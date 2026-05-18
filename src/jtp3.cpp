@@ -13,7 +13,14 @@ namespace foxburrow {
 
 namespace {
 
-constexpr double kViTNormEps = 1e-6;
+// All LayerNorms in the reference instantiate as `LayerNorm(dim)` with no
+// explicit eps → PyTorch's default 1e-5. Same for the backbone's final
+// norm and HydraPool's ff_norm. Don't use 1e-6 here; the mid-rank
+// activations drift if epsilon is too tight on small magnitudes (every
+// LayerNorm output is squeezed by a slightly different factor, which
+// compounds across 27 blocks and biases the per-class projection).
+constexpr double kViTNormEps = 1e-5;
+// RMSNorm in HydraPool is explicit: `RMSNorm(head_dim, eps=1e-5, …)`.
 constexpr double kRmsNormEps = 1e-5;
 
 foxburrow::nn::LayerNorm make_ln(int dim, bool affine = true) {
@@ -194,7 +201,11 @@ torch::Tensor HydraPoolImpl::forward(const torch::Tensor& x,
     const auto B = x.size(0);
     const auto S = x.size(1);
 
-    // q is already RMSNorm'd in the saved state (q_normed=True). Just expand.
+    // q is pre-normalized in the saved state. The reference's app.py
+    // injects `state_dict["attn_pool._extra_state"] = {"q_normed": True}`
+    // before loading, so HydraPool's `_forward_q()` returns `self.q`
+    // as-is. Empirically the saved tensor has RMS=1.0 ± 0.0004 per
+    // (head, class) row, confirming the norm is already baked in.
     // q: [H, C, D] → [B, H, C, D]
     auto q_b = q.unsqueeze(0).expand({B, n_heads_, cfg_.n_classes, cfg_.head_dim})
                 .to(x.dtype());

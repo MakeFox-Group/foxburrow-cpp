@@ -1,0 +1,313 @@
+#include "foxburrow/vae.hpp"
+
+#include "foxburrow/state_dict_loader.hpp"
+
+#include <cmath>
+
+namespace foxburrow {
+
+namespace {
+
+constexpr int kGroupNormGroups = 32;
+constexpr double kGroupNormEps = 1e-6;
+
+foxburrow::nn::GroupNorm make_gn(int channels) {
+    return foxburrow::nn::GroupNorm(kGroupNormGroups, channels, kGroupNormEps, /*affine=*/true);
+}
+
+foxburrow::nn::Conv2d make_conv3x3(int in_ch, int out_ch) {
+    return foxburrow::nn::Conv2d(in_ch, out_ch, /*kernel=*/3, /*stride=*/1, /*padding=*/1);
+}
+
+foxburrow::nn::Conv2d make_conv1x1(int in_ch, int out_ch) {
+    return foxburrow::nn::Conv2d(in_ch, out_ch, /*kernel=*/1, /*stride=*/1, /*padding=*/0);
+}
+
+}  // namespace
+
+// ---------- AttnBlock ----------
+
+VAEAttnBlockImpl::VAEAttnBlockImpl(int channels) {
+    norm     = register_module("norm",     make_gn(channels));
+    q        = register_module("q",        make_conv1x1(channels, channels));
+    k        = register_module("k",        make_conv1x1(channels, channels));
+    v        = register_module("v",        make_conv1x1(channels, channels));
+    proj_out = register_module("proj_out", make_conv1x1(channels, channels));
+}
+
+torch::Tensor VAEAttnBlockImpl::forward(const torch::Tensor& x) {
+    auto h = norm->forward(x);
+    auto qv = q->forward(h);
+    auto kv = k->forward(h);
+    auto vv = v->forward(h);
+
+    const auto B = qv.size(0);
+    const auto C = qv.size(1);
+    const auto H = qv.size(2);
+    const auto W = qv.size(3);
+    const auto HW = H * W;
+
+    auto qr = qv.reshape({B, C, HW}).permute({0, 2, 1});  // [B, HW, C]
+    auto kr = kv.reshape({B, C, HW});                      // [B, C, HW]
+    auto vr = vv.reshape({B, C, HW});                      // [B, C, HW]
+
+    auto attn = torch::bmm(qr, kr);                        // [B, HW, HW]
+    attn = attn * (1.0 / std::sqrt(static_cast<double>(C)));
+    attn = torch::softmax(attn, /*dim=*/-1);
+
+    auto out = torch::bmm(vr, attn.permute({0, 2, 1}));   // [B, C, HW]
+    out = out.reshape({B, C, H, W});
+    out = proj_out->forward(out);
+    return x + out;
+}
+
+// ---------- ResnetBlock ----------
+
+VAEResnetBlockImpl::VAEResnetBlockImpl(int in_ch, int out_ch) : has_shortcut_(in_ch != out_ch) {
+    norm1 = register_module("norm1", make_gn(in_ch));
+    conv1 = register_module("conv1", make_conv3x3(in_ch, out_ch));
+    norm2 = register_module("norm2", make_gn(out_ch));
+    conv2 = register_module("conv2", make_conv3x3(out_ch, out_ch));
+    if (has_shortcut_) {
+        nin_shortcut = register_module("nin_shortcut", make_conv1x1(in_ch, out_ch));
+    }
+}
+
+torch::Tensor VAEResnetBlockImpl::forward(const torch::Tensor& x) {
+    auto h = conv1->forward(torch::silu(norm1->forward(x)));
+    h = conv2->forward(torch::silu(norm2->forward(h)));
+    if (has_shortcut_) {
+        return nin_shortcut->forward(x) + h;
+    }
+    return x + h;
+}
+
+// ---------- Upsample ----------
+
+VAEUpsampleImpl::VAEUpsampleImpl(int channels) {
+    conv = register_module("conv", make_conv3x3(channels, channels));
+}
+
+torch::Tensor VAEUpsampleImpl::forward(const torch::Tensor& x) {
+    auto up = torch::nn::functional::interpolate(
+        x, torch::nn::functional::InterpolateFuncOptions()
+               .scale_factor(std::vector<double>{2.0, 2.0})
+               .mode(torch::kNearest));
+    return conv->forward(up);
+}
+
+// ---------- Up stage ----------
+
+VAEUpStageImpl::VAEUpStageImpl(int in_ch, int out_ch, int num_blocks, bool has_upsample)
+    : has_upsample_(has_upsample) {
+    block = register_module("block", torch::nn::ModuleList());
+    for (int i = 0; i < num_blocks; ++i) {
+        const int b_in  = (i == 0) ? in_ch : out_ch;
+        block->push_back(VAEResnetBlock(b_in, out_ch));
+    }
+    if (has_upsample_) {
+        upsample = register_module("upsample", VAEUpsample(out_ch));
+    }
+}
+
+torch::Tensor VAEUpStageImpl::forward(const torch::Tensor& x) {
+    auto h = x;
+    for (auto& b : *block) {
+        h = b->as<VAEResnetBlockImpl>()->forward(h);
+    }
+    if (has_upsample_) {
+        h = upsample->forward(h);
+    }
+    return h;
+}
+
+// ---------- Decoder mid ----------
+
+VAEDecoderMidImpl::VAEDecoderMidImpl(int channels) {
+    block_1 = register_module("block_1", VAEResnetBlock(channels, channels));
+    attn_1  = register_module("attn_1",  VAEAttnBlock(channels));
+    block_2 = register_module("block_2", VAEResnetBlock(channels, channels));
+}
+
+torch::Tensor VAEDecoderMidImpl::forward(const torch::Tensor& x) {
+    auto h = block_1->forward(x);
+    h = attn_1->forward(h);
+    h = block_2->forward(h);
+    return h;
+}
+
+// ---------- Decoder ----------
+
+VAEDecoderImpl::VAEDecoderImpl() {
+    // SDXL VAE constants.
+    const int ch = 128;
+    const std::vector<int> ch_mult = {1, 2, 4, 4};
+    const int num_res_blocks = 2;          // decoder uses num_res_blocks + 1 = 3
+    const int z_channels = 4;
+    const int out_channels = 3;
+    const int blocks_per_stage = num_res_blocks + 1;
+
+    const int n_stages = static_cast<int>(ch_mult.size());
+
+    // Channels at the bottom (deepest, lowest res).
+    int block_in = ch * ch_mult.back();   // 128 * 4 = 512
+
+    conv_in = register_module("conv_in", make_conv3x3(z_channels, block_in));
+    mid     = register_module("mid", VAEDecoderMid(block_in));
+
+    // Build up stages 0..n_stages-1 with INDICES MATCHING THE FILE.
+    // Decoder executes from up[n_stages-1] down to up[0].
+    // For stage i: in_ch = ch * ch_mult[i+1] if i < n_stages-1 else ch * ch_mult[i] (= block_in from mid)
+    //              out_ch = ch * ch_mult[i]
+    //              has_upsample = (i > 0)  (no upsample on the highest-res stage)
+    up = register_module("up", torch::nn::ModuleList());
+    // Populate placeholder entries so we can register them in the correct index order.
+    // (ModuleList push_back assigns indices 0,1,2,3 in order.)
+    for (int i = 0; i < n_stages; ++i) {
+        const int out_ch = ch * ch_mult[i];
+        const int in_ch  = (i == n_stages - 1) ? block_in : (ch * ch_mult[i + 1]);
+        const bool has_upsample = (i > 0);
+        up->push_back(VAEUpStage(in_ch, out_ch, blocks_per_stage, has_upsample));
+    }
+
+    const int final_ch = ch * ch_mult[0];  // 128
+    norm_out = register_module("norm_out", make_gn(final_ch));
+    conv_out = register_module("conv_out", make_conv3x3(final_ch, out_channels));
+}
+
+torch::Tensor VAEDecoderImpl::forward(const torch::Tensor& z) {
+    auto h = conv_in->forward(z);
+    h = mid->forward(h);
+    // Execute stages from highest index DOWN to 0.
+    for (int i = static_cast<int>(up->size()) - 1; i >= 0; --i) {
+        h = up[i]->as<VAEUpStageImpl>()->forward(h);
+    }
+    h = torch::silu(norm_out->forward(h));
+    h = conv_out->forward(h);
+    return h;
+}
+
+// ---------- Downsample (asymmetric pad + stride-2 conv) ----------
+
+VAEDownsampleImpl::VAEDownsampleImpl(int channels) {
+    // LDM convention: 3x3, stride=2, padding=0 (asymmetric pad applied in forward).
+    conv = register_module(
+        "conv",
+        foxburrow::nn::Conv2d(channels, channels, /*kernel=*/3, /*stride=*/2, /*padding=*/0));
+}
+
+torch::Tensor VAEDownsampleImpl::forward(const torch::Tensor& x) {
+    namespace F = torch::nn::functional;
+    // pad (left=0, right=1, top=0, bottom=1) — matches torch.nn.functional.pad order.
+    auto padded = F::pad(x, F::PadFuncOptions({0, 1, 0, 1}).mode(torch::kConstant).value(0.0));
+    return conv->forward(padded);
+}
+
+// ---------- Down stage ----------
+
+VAEDownStageImpl::VAEDownStageImpl(int in_ch, int out_ch, int num_blocks, bool has_downsample)
+    : has_downsample_(has_downsample) {
+    block = register_module("block", torch::nn::ModuleList());
+    for (int i = 0; i < num_blocks; ++i) {
+        const int b_in = (i == 0) ? in_ch : out_ch;
+        block->push_back(VAEResnetBlock(b_in, out_ch));
+    }
+    if (has_downsample_) {
+        downsample = register_module("downsample", VAEDownsample(out_ch));
+    }
+}
+
+torch::Tensor VAEDownStageImpl::forward(const torch::Tensor& x) {
+    auto h = x;
+    for (auto& b : *block) {
+        h = b->as<VAEResnetBlockImpl>()->forward(h);
+    }
+    if (has_downsample_) {
+        h = downsample->forward(h);
+    }
+    return h;
+}
+
+// ---------- Encoder ----------
+
+VAEEncoderImpl::VAEEncoderImpl() {
+    // SDXL VAE encoder constants (mirror of decoder).
+    const int ch = 128;
+    const std::vector<int> ch_mult = {1, 2, 4, 4};
+    const int num_res_blocks = 2;        // encoder uses exactly num_res_blocks
+    const int z_channels = 4;
+    const int in_channels = 3;
+    const int n_stages = static_cast<int>(ch_mult.size());
+
+    conv_in = register_module("conv_in", make_conv3x3(in_channels, ch * ch_mult[0]));
+
+    down = register_module("down", torch::nn::ModuleList());
+    int cur_in = ch * ch_mult[0];  // 128
+    for (int i = 0; i < n_stages; ++i) {
+        const int out_ch = ch * ch_mult[i];
+        const bool has_downsample = (i < n_stages - 1);
+        down->push_back(VAEDownStage(cur_in, out_ch, num_res_blocks, has_downsample));
+        cur_in = out_ch;
+    }
+
+    mid      = register_module("mid", VAEDecoderMid(cur_in));   // 512
+    norm_out = register_module("norm_out", make_gn(cur_in));
+    // Output is 2*z_channels (mean ∥ logvar) = 8.
+    conv_out = register_module("conv_out", make_conv3x3(cur_in, 2 * z_channels));
+}
+
+torch::Tensor VAEEncoderImpl::forward(const torch::Tensor& x) {
+    auto h = conv_in->forward(x);
+    for (size_t i = 0; i < down->size(); ++i) {
+        h = down[i]->as<VAEDownStageImpl>()->forward(h);
+    }
+    h = mid->forward(h);
+    h = torch::silu(norm_out->forward(h));
+    h = conv_out->forward(h);
+    return h;
+}
+
+// ---------- AutoencoderKL ----------
+
+AutoencoderKLImpl::AutoencoderKLImpl(bool include_encoder) : has_encoder_(include_encoder) {
+    decoder         = register_module("decoder",         VAEDecoder());
+    post_quant_conv = register_module("post_quant_conv", make_conv1x1(4, 4));
+    if (include_encoder) {
+        encoder    = register_module("encoder",    VAEEncoder());
+        quant_conv = register_module("quant_conv", make_conv1x1(8, 8));
+    }
+}
+
+torch::Tensor AutoencoderKLImpl::decode(const torch::Tensor& z) {
+    auto h = post_quant_conv->forward(z);
+    return decoder->forward(h);
+}
+
+torch::Tensor AutoencoderKLImpl::encode_mean(const torch::Tensor& x) {
+    if (!has_encoder_) {
+        throw std::runtime_error("AutoencoderKL::encode_mean: encoder not loaded "
+                                 "(construct with include_encoder=true)");
+    }
+    auto h = encoder->forward(x);                      // [B, 8, h, w]
+    auto moments = quant_conv->forward(h);             // [B, 8, h, w]
+    auto chunks = moments.chunk(2, /*dim=*/1);
+    return chunks[0];                                  // mean only — img2img convention
+}
+
+// ---------- Build helper ----------
+
+AutoencoderKL build_vae_from_safetensors(SafetensorsFile& weights, torch::Device device,
+                                         bool include_encoder)
+{
+    auto m = AutoencoderKL(include_encoder);
+    // Force fp32 per A1111 — VAE produces NaNs in fp16.
+    m->to(device, c10::kFloat);
+    auto stats = load_state_dict_with_prefix(
+        *m, weights,
+        "first_stage_model.",
+        device, c10::kFloat);
+    (void)stats;
+    return m;
+}
+
+}  // namespace foxburrow

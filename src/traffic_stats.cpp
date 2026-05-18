@@ -1,0 +1,158 @@
+#include "foxburrow/traffic_stats.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace foxburrow {
+
+namespace {
+
+// Conservative fallback predictions used when we have no history yet.
+// Sized so a cold worker doesn't look infinitely cheap to the Router —
+// pessimism here is fine, the moment a real sample arrives it takes over.
+constexpr double kDefaultMs[5] = {
+    /*Generate*/ 12000.0,
+    /*Upscale*/   1500.0,
+    /*Tag*/        200.0,
+    /*Bgremove*/   600.0,
+    /*Caption*/  60000.0,
+};
+
+}  // namespace
+
+TrafficStats::TrafficStats(std::size_t samples_per_series,
+                           std::size_t samples_per_kind)
+    : samples_per_series_(samples_per_series),
+      samples_per_kind_(samples_per_kind) {}
+
+std::string TrafficStats::make_key(JobKind k, const std::string& model, int gpu) {
+    std::string out;
+    out.reserve(model.size() + 16);
+    out.append(job_kind_str(k));
+    out.push_back(':');
+    out.append(model.empty() ? "*" : model);
+    out.push_back(':');
+    out.append(std::to_string(gpu));
+    return out;
+}
+
+double TrafficStats::percentile(const std::deque<double>& samples, double p) {
+    if (samples.empty()) return 0.0;
+    std::vector<double> sorted(samples.begin(), samples.end());
+    std::sort(sorted.begin(), sorted.end());
+    const double idx_f = p * (sorted.size() - 1);
+    const std::size_t lo = static_cast<std::size_t>(std::floor(idx_f));
+    const std::size_t hi = static_cast<std::size_t>(std::ceil(idx_f));
+    if (lo == hi) return sorted[lo];
+    const double frac = idx_f - lo;
+    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle.
+// ---------------------------------------------------------------------------
+
+void TrafficStats::on_submit(JobKind k) {
+    queued_[kind_index(k)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void TrafficStats::on_assigned(JobKind k) {
+    queued_[kind_index(k)].fetch_sub(1, std::memory_order_relaxed);
+    in_flight_[kind_index(k)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void TrafficStats::on_cancelled(JobKind k) {
+    queued_[kind_index(k)].fetch_sub(1, std::memory_order_relaxed);
+}
+
+void TrafficStats::on_complete(JobKind k, const std::string& model,
+                               int worker_index, double runtime_ms) {
+    in_flight_[kind_index(k)].fetch_sub(1, std::memory_order_relaxed);
+    completed_lifetime_[kind_index(k)].fetch_add(1, std::memory_order_relaxed);
+
+    const auto now = std::chrono::steady_clock::now();
+    const std::string key = make_key(k, model, worker_index);
+
+    std::unique_lock lk(mu_);
+
+    // Specific series.
+    auto& s = series_[key];
+    s.push_back(runtime_ms);
+    while (s.size() > samples_per_series_) s.pop_front();
+
+    // Per-kind catch-all.
+    auto& ks = kind_series_[kind_index(k)];
+    ks.push_back(runtime_ms);
+    while (ks.size() > samples_per_kind_) ks.pop_front();
+
+    // Completion timestamps for "completed_last_hour".
+    auto& cs = completions_[kind_index(k)];
+    cs.push_back(now);
+    const auto cutoff = now - std::chrono::hours(1);
+    while (!cs.empty() && cs.front() < cutoff) cs.pop_front();
+}
+
+// ---------------------------------------------------------------------------
+// Reads.
+// ---------------------------------------------------------------------------
+
+double TrafficStats::predicted_runtime_ms(JobKind k, const std::string& model,
+                                          int worker_index) const {
+    constexpr std::size_t kMinSamples = 5;
+    const std::string key = make_key(k, model, worker_index);
+
+    {
+        std::shared_lock lk(mu_);
+        auto it = series_.find(key);
+        if (it != series_.end() && it->second.size() >= kMinSamples) {
+            return percentile(it->second, 0.5);
+        }
+        const auto& ks = kind_series_[kind_index(k)];
+        if (ks.size() >= kMinSamples) {
+            return percentile(ks, 0.5);
+        }
+    }
+    return kDefaultMs[kind_index(k)];
+}
+
+std::array<TrafficStats::EndpointStats, 5> TrafficStats::snapshot() const {
+    std::array<EndpointStats, 5> out{};
+    const auto now = std::chrono::steady_clock::now();
+    const auto cutoff = now - std::chrono::hours(1);
+
+    std::shared_lock lk(mu_);
+    for (std::size_t i = 0; i < kKindCount; ++i) {
+        auto& e = out[i];
+        e.in_flight          = in_flight_[i].load(std::memory_order_relaxed);
+        e.queued             = queued_[i].load(std::memory_order_relaxed);
+        e.completed_lifetime = completed_lifetime_[i].load(std::memory_order_relaxed);
+
+        const auto& ks = kind_series_[i];
+        e.p50_ms = percentile(ks, 0.5);
+        e.p95_ms = percentile(ks, 0.95);
+
+        // completions_ is mutated only in on_complete (write lock), so under
+        // shared_lock here we walk it without popping. Count entries newer
+        // than cutoff.
+        const auto& cs = completions_[i];
+        auto it = std::lower_bound(cs.begin(), cs.end(), cutoff);
+        e.completed_last_hour = static_cast<std::size_t>(cs.end() - it);
+    }
+    return out;
+}
+
+std::size_t TrafficStats::in_flight(JobKind k) const {
+    return in_flight_[kind_index(k)].load(std::memory_order_relaxed);
+}
+
+std::size_t TrafficStats::queued(JobKind k) const {
+    return queued_[kind_index(k)].load(std::memory_order_relaxed);
+}
+
+TrafficStats& global_traffic_stats() {
+    static TrafficStats inst;
+    return inst;
+}
+
+}  // namespace foxburrow

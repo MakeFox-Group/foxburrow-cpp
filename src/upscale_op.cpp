@@ -1,0 +1,157 @@
+#include "foxburrow/upscale_op.hpp"
+
+#include "foxburrow/image_io.hpp"
+#include "foxburrow/png_writer.hpp"
+#include "foxburrow/realesrgan.hpp"
+#include "foxburrow/trt_rrdbnet.hpp"
+#include "foxburrow/upscaler_cache.hpp"
+
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <chrono>
+#include <span>
+#include <stdexcept>
+
+namespace foxburrow {
+
+namespace {
+
+std::string resolve_upscaler_name(const std::string& requested) {
+    if (!requested.empty()) return requested;
+    auto names = global_upscaler_cache().available_names();
+    if (names.empty()) {
+        throw std::runtime_error("no upscaler models found in --upscalers-dir");
+    }
+    auto pick = std::find(names.begin(), names.end(),
+                          std::string("RealESRGAN_x2plus"));
+    return (pick != names.end()) ? *pick : names.front();
+}
+
+}  // namespace
+
+UpscaleResult run_upscale(const UpscaleParams& params,
+                          torch::Device device,
+                          const GpuConfig& gpu,
+                          const DefaultsConfig& defaults) {
+    if (params.input.empty()) {
+        throw std::runtime_error("empty body (expected image bytes)");
+    }
+
+    UpscaleResult out;
+    out.channels_last = params.channels_last;
+    out.resolved_upscaler = resolve_upscaler_name(params.upscaler_name);
+
+    // Effective tile_batch — explicit override wins; fall back to per-card
+    // default; floor at 1.
+    int eff_tile_batch = params.tile_batch_override;
+    if (eff_tile_batch <= 0) {
+        eff_tile_batch = std::max(1, eff_upscale_tile_batch(gpu, defaults));
+    }
+    out.tile_batch = eff_tile_batch;
+
+    // ---- Decode -----------------------------------------------------------
+    const auto t0 = std::chrono::steady_clock::now();
+    auto img_hwc = decode_image_bytes(params.input, /*prefer_rgba=*/false);
+    out.input_h = static_cast<int>(img_hwc.size(0));
+    out.input_w = static_cast<int>(img_hwc.size(1));
+    const int Ci = static_cast<int>(img_hwc.size(2));
+    if (Ci < 3) throw std::runtime_error("upscale needs RGB input");
+    auto rgb = (Ci == 4) ? img_hwc.slice(2, 0, 3).contiguous() : img_hwc;
+    auto img01 = rgb.to(torch::kFloat32).div_(255.0f)
+                     .permute({2, 0, 1}).unsqueeze(0)
+                     .contiguous().to(device);
+    const auto t1 = std::chrono::steady_clock::now();
+    out.decode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+    // ---- Pick model + engine ---------------------------------------------
+    auto slot = global_upscaler_cache().get_slot(out.resolved_upscaler, device);
+    auto& net = slot.net;
+    out.model_scale = net->scale_;
+
+    int tile_size = params.tile_size_override;
+    if (tile_size == 0) {
+        std::size_t budget = 0;
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard guard(device);
+            std::size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            budget = static_cast<std::size_t>(double(free_b) * 0.85);
+        } else {
+            budget = SIZE_MAX;
+        }
+        tile_size = pick_rrdbnet_tile_size(
+            out.model_scale, out.input_h, out.input_w,
+            eff_tile_batch, budget, params.tile_pad);
+    }
+    out.tile_size = tile_size;
+
+    TrtRrdbnet* engine = nullptr;
+    if (params.trt) {
+        std::size_t free_b = 0, total_b = 0;
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard guard(device);
+            cudaMemGetInfo(&free_b, &total_b);
+        }
+        const std::size_t budget =
+            static_cast<std::size_t>(double(free_b) * 0.85);
+        engine = pick_upscale_engine(slot, out.input_h, out.input_w,
+                                     budget, params.forced_engine);
+    }
+    out.used_trt = engine != nullptr;
+    out.engine_kind = engine ? engine->kind() : "libtorch";
+
+    RrdbnetTiledOptions opts;
+    opts.tile_size     = tile_size;
+    opts.tile_pad      = params.tile_pad;
+    opts.tile_batch    = eff_tile_batch;
+    opts.channels_last = params.channels_last;
+    opts.trt           = engine;
+    // notile/static engines: force the single-shot fast path by making the
+    // tile big enough to swallow the whole input — rrdbnet_tiled_forward
+    // skips the tiling loop when (Hi ≤ tile_size && Wi ≤ tile_size).
+    if (engine && engine->use() != "tile") {
+        opts.tile_size = std::max(out.input_h, out.input_w);
+    }
+
+    // ---- Forward ----------------------------------------------------------
+    const auto t2 = std::chrono::steady_clock::now();
+    torch::Tensor up;
+    {
+        std::lock_guard<std::mutex> fwd_lock(*slot.mu);
+        up = rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
+    }
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard guard(device);
+        torch::cuda::synchronize(device.index());
+    }
+    const auto t3 = std::chrono::steady_clock::now();
+    out.forward_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count();
+
+    out.output_h = static_cast<int>(up.size(2));
+    out.output_w = static_cast<int>(up.size(3));
+
+    // ---- Encode -----------------------------------------------------------
+    auto out_u8 = (up * 255.0f).round().clamp(0.0f, 255.0f)
+                      .to(torch::kUInt8).cpu()
+                      .squeeze(0).permute({1, 2, 0}).contiguous();
+    const auto t4 = std::chrono::steady_clock::now();
+    std::span<const std::uint8_t> rgb_span(
+        out_u8.data_ptr<std::uint8_t>(),
+        static_cast<std::size_t>(out.output_w) * out.output_h * 3);
+    out.png = encode_png_rgb(out.output_w, out.output_h, rgb_span);
+    const auto t5 = std::chrono::steady_clock::now();
+    out.encode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t5 - t4).count();
+
+    spdlog::info("upscale: gpu={} model={} engine={} {}x{}→{}x{} "
+                 "decode={}ms forward={}ms encode={}ms",
+                 device.is_cuda() ? device.index() : -1,
+                 out.resolved_upscaler, out.engine_kind,
+                 out.input_w, out.input_h, out.output_w, out.output_h,
+                 out.decode_ms, out.forward_ms, out.encode_ms);
+    return out;
+}
+
+}  // namespace foxburrow

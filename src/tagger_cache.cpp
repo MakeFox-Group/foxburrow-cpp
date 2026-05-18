@@ -1,0 +1,350 @@
+#include "foxburrow/tagger_cache.hpp"
+
+#include "foxburrow/image_io.hpp"
+#include "foxburrow/jtp3.hpp"
+#include "foxburrow/safetensors.hpp"
+
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <spdlog/spdlog.h>
+
+#include <set>
+
+namespace foxburrow {
+
+namespace {
+
+// Sum the byte size of all parameters in a torch::nn::Module subtree.
+template <typename Module>
+std::size_t module_parameter_bytes(const Module& m) {
+    std::size_t b = 0;
+    for (const auto& p : m->parameters()) b += p.nbytes();
+    for (const auto& p : m->buffers())    b += p.nbytes();
+    return b;
+}
+
+}  // namespace
+
+// ---------- PILOT2 wrapper ----------
+
+PILOT2Tagger::PILOT2Tagger(LoadedTagger&& inner)
+    : model_(std::move(inner.model)), tags_(std::move(inner.tags)) {
+    bytes_ = module_parameter_bytes(model_);
+}
+
+torch::Tensor PILOT2Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
+                                          torch::Device device,
+                                          c10::ScalarType dtype)
+{
+    auto x = jtp_preprocess(rgba_u8_hwc, device, dtype);
+    torch::Tensor probs;
+    {
+        torch::NoGradGuard ng;
+        probs = model_->forward(x)[0];   // [num_tags] (post-GatedHead, already sigmoid×sigmoid)
+        if (device.is_cuda()) torch::cuda::synchronize();
+    }
+    return probs.to(torch::kFloat32).cpu().contiguous();
+}
+
+// ---------- JTP-3 wrapper ----------
+
+JTP3Tagger::JTP3Tagger(LoadedJTP3&& inner)
+    : model_(std::move(inner.model)), tags_(std::move(inner.tags)) {
+    bytes_ = module_parameter_bytes(model_);
+}
+
+torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
+                                        torch::Device device,
+                                        c10::ScalarType /*requested_dtype*/)
+{
+    // JTP-3 weights live in bf16. Force the input to match — ignore the
+    // caller's requested dtype (which may have been chosen for PILOT2).
+    auto p = jtp3_preprocess(rgba_u8_hwc, device, c10::kBFloat16);
+    torch::Tensor logits;
+    {
+        torch::NoGradGuard ng;
+        logits = model_->forward(p.patches, p.patch_coord, p.patch_valid)[0];
+        if (device.is_cuda()) torch::cuda::synchronize();
+    }
+    // JTP-3 outputs raw logits — apply sigmoid here so all Tagger subclasses
+    // present the same probability interface to callers.
+    return logits.to(torch::kFloat32).cpu().contiguous().sigmoid();
+}
+
+// ---------- Cache ----------
+
+namespace {
+
+std::string make_key(const std::string& name, torch::Device device) {
+    return name + "|" + device.str();
+}
+
+// Identify which model is in `dir/<name>` (or the bare file path).
+// Returns one of "pilot2", "jtp3", or "" if not recognized.
+struct ResolvedTaggerFiles {
+    std::string kind;                       // "pilot2" or "jtp3"
+    std::filesystem::path weights;
+    std::filesystem::path tags_json;        // only for pilot2; empty for jtp3
+};
+
+ResolvedTaggerFiles resolve_tagger(const std::vector<std::filesystem::path>& dirs,
+                                   const std::string& name)
+{
+    namespace fs = std::filesystem;
+    for (const auto& d : dirs) {
+        std::error_code ec;
+        if (!fs::is_directory(d, ec)) continue;
+
+        // 1) <root>/<name>/ — could be either PILOT2 (model.safetensors+tags.json)
+        //    or JTP-3 (single .safetensors with arch metadata).
+        auto sub = d / name;
+        if (fs::is_directory(sub, ec)) {
+            auto pilot_w = sub / "model.safetensors";
+            auto pilot_t = sub / "tags.json";
+            if (fs::exists(pilot_w, ec) && fs::exists(pilot_t, ec)) {
+                return {"pilot2", pilot_w, pilot_t};
+            }
+            // Any .safetensors in the subdir → assume JTP-3 single-file layout.
+            for (auto& de : fs::directory_iterator(sub, ec)) {
+                if (de.is_regular_file(ec) && de.path().extension() == ".safetensors") {
+                    return {"jtp3", de.path(), {}};
+                }
+            }
+        }
+
+        // 2) <root>/<name>.safetensors with sibling tags.json (legacy single-tagger).
+        auto pilot_w_flat = d / (name + ".safetensors");
+        auto pilot_t_flat = d / "tags.json";
+        if (fs::exists(pilot_w_flat, ec) && fs::exists(pilot_t_flat, ec)) {
+            return {"pilot2", pilot_w_flat, pilot_t_flat};
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+void TaggerCache::set_dirs(std::vector<std::filesystem::path> dirs) {
+    std::unique_lock lk(mu_);
+    dirs_ = std::move(dirs);
+}
+
+std::vector<std::filesystem::path> TaggerCache::dirs() const {
+    std::shared_lock lk(mu_);
+    return dirs_;
+}
+
+std::vector<std::string> TaggerCache::available_names() const {
+    namespace fs = std::filesystem;
+    std::shared_lock lk(mu_);
+    std::set<std::string> uniq;
+    for (const auto& d : dirs_) {
+        std::error_code ec;
+        if (!fs::is_directory(d, ec)) continue;
+        for (const auto& de : fs::directory_iterator(d, ec)) {
+            std::error_code ec2;
+            if (de.is_directory(ec2)) {
+                auto pilot_w = de.path() / "model.safetensors";
+                auto pilot_t = de.path() / "tags.json";
+                if (fs::exists(pilot_w, ec2) && fs::exists(pilot_t, ec2)) {
+                    uniq.insert(de.path().filename().string());
+                    continue;
+                }
+                // JTP-3 single-file in subdir
+                for (auto& d2 : fs::directory_iterator(de.path(), ec2)) {
+                    if (d2.is_regular_file(ec2) && d2.path().extension() == ".safetensors") {
+                        uniq.insert(de.path().filename().string());
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (de.is_regular_file(ec2) && de.path().extension() == ".safetensors") {
+                if (fs::exists(d / "tags.json", ec2)) {
+                    uniq.insert(de.path().stem().string());
+                }
+            }
+        }
+    }
+    return {uniq.begin(), uniq.end()};
+}
+
+std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
+                                          torch::Device device,
+                                          c10::ScalarType /*dtype*/)
+{
+    const std::string k = make_key(name, device);
+    {
+        std::shared_lock rl(mu_);
+        auto it = by_key_.find(k);
+        if (it != by_key_.end()) {
+            // Touch the registry entry on hit so it doesn't drift to the back
+            // of the LRU just because we haven't reloaded the model.
+            if (auto* reg = vram_registry_for(device); reg && it->second.token) {
+                reg->touch(it->second.token);
+            }
+            return it->second.tagger;
+        }
+    }
+    std::shared_ptr<std::mutex> lock_ptr;
+    {
+        std::unique_lock wl(mu_);
+        auto& slot = load_locks_[k];
+        if (!slot) slot = std::make_shared<std::mutex>();
+        lock_ptr = slot;
+    }
+    std::lock_guard load_guard(*lock_ptr);
+    {
+        std::shared_lock rl(mu_);
+        auto it = by_key_.find(k);
+        if (it != by_key_.end()) {
+            if (auto* reg = vram_registry_for(device); reg && it->second.token) {
+                reg->touch(it->second.token);
+            }
+            return it->second.tagger;
+        }
+    }
+
+    auto resolved = resolve_tagger(dirs_, name);
+    if (resolved.kind.empty()) {
+        throw std::runtime_error("tagger not found: '" + name +
+            "' (checked " + std::to_string(dirs_.size()) + " dir(s))");
+    }
+
+    spdlog::info("TaggerCache: loading '{}' ({}) on {}", name, resolved.kind, device.str());
+
+    std::shared_ptr<Tagger> tagger;
+    if (resolved.kind == "pilot2") {
+        auto loaded = build_jtp_tagger(resolved.weights, resolved.tags_json, device, c10::kHalf);
+        tagger = std::make_shared<PILOT2Tagger>(std::move(loaded));
+    } else if (resolved.kind == "jtp3") {
+        auto loaded = build_jtp3_tagger(resolved.weights, device, c10::kBFloat16);
+        tagger = std::make_shared<JTP3Tagger>(std::move(loaded));
+    } else {
+        throw std::runtime_error("internal: unknown tagger kind '" + resolved.kind + "'");
+    }
+
+    // Register with the per-device VRAMRegistry so cross-cache eviction sees
+    // taggers in its LRU view. The unload hook drops our map entry; we use
+    // weak_ptr-by-name to avoid capturing `this` lifetime issues (the
+    // TaggerCache is a process-wide singleton).
+    VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+    if (auto* reg = vram_registry_for(device)) {
+        const bool is_pinned = pinned_.count(k) > 0;
+        VRAMRegistry::Entry re;
+        re.family  = "tagger";
+        re.subkind = resolved.kind;       // "pilot2" or "jtp3"
+        re.label   = name;
+        re.bytes   = tagger->parameter_bytes();
+        re.pinned  = is_pinned;
+        re.unload  = [this, k]() {
+            std::unique_lock wl(mu_);
+            auto it = by_key_.find(k);
+            if (it == by_key_.end()) return;
+            spdlog::info("TaggerCache: registry-unload '{}' on {}",
+                         k.substr(0, k.find('|')), k.substr(k.find('|') + 1));
+            by_key_.erase(it);
+        };
+        token = reg->register_entry(std::move(re));
+    }
+
+    {
+        std::unique_lock wl(mu_);
+        Entry ent;
+        ent.tagger = tagger;
+        ent.token  = token;
+        ent.device = device;
+        by_key_[k] = std::move(ent);
+        return tagger;
+    }
+}
+
+// ---------- EvictableCache surface ----------
+
+namespace {
+// Extract the device half of a "name|device" cache key.
+std::string device_of_key(const std::string& key) {
+    auto bar = key.find('|');
+    return bar == std::string::npos ? "" : key.substr(bar + 1);
+}
+}  // namespace
+
+std::size_t TaggerCache::bytes_on_device(torch::Device device) const {
+    std::shared_lock rl(mu_);
+    const std::string dev_str = device.str();
+    std::size_t total = 0;
+    for (const auto& [key, ent] : by_key_) {
+        if (device_of_key(key) != dev_str) continue;
+        if (!ent.tagger) continue;
+        total += ent.tagger->parameter_bytes();
+    }
+    return total;
+}
+
+std::size_t TaggerCache::evict_from(torch::Device device) {
+    // Collect tokens to unload BEFORE we touch the map — the registry's
+    // unload hook acquires our mu_ and would deadlock if we held it.
+    std::vector<VRAMRegistry::Token> to_unload;
+    std::size_t skipped_pinned = 0;
+    {
+        std::shared_lock rl(mu_);
+        const std::string dev_str = device.str();
+        for (const auto& [key, ent] : by_key_) {
+            if (device_of_key(key) != dev_str) continue;
+            if (pinned_.count(key)) {
+                if (ent.tagger) skipped_pinned += ent.tagger->parameter_bytes();
+                continue;
+            }
+            if (ent.token) to_unload.push_back(ent.token);
+        }
+    }
+    std::size_t freed = 0;
+    if (auto* reg = vram_registry_for(device)) {
+        for (auto t : to_unload) freed += reg->unload(t);
+    } else {
+        // No registry installed — fall back to direct erasure (test paths).
+        std::unique_lock wl(mu_);
+        const std::string dev_str = device.str();
+        for (auto it = by_key_.begin(); it != by_key_.end(); ) {
+            if (device_of_key(it->first) != dev_str) { ++it; continue; }
+            if (pinned_.count(it->first)) { ++it; continue; }
+            if (it->second.tagger) freed += it->second.tagger->parameter_bytes();
+            it = by_key_.erase(it);
+        }
+    }
+    if (skipped_pinned > 0) {
+        spdlog::info("TaggerCache: evicted {:.1f} MiB from {} ({:.1f} MiB pinned, kept)",
+                     freed / (1024.0 * 1024.0), device.str(),
+                     skipped_pinned / (1024.0 * 1024.0));
+    } else {
+        spdlog::info("TaggerCache: evicted {:.1f} MiB from {}",
+                     freed / (1024.0 * 1024.0), device.str());
+    }
+    return freed;
+}
+
+void TaggerCache::pin_model(const std::string& name, torch::Device device) {
+    const std::string k = make_key(name, device);
+    VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+    {
+        std::unique_lock wl(mu_);
+        pinned_.insert(k);
+        auto it = by_key_.find(k);
+        if (it != by_key_.end()) token = it->second.token;
+    }
+    if (token != VRAMRegistry::kInvalidToken) {
+        if (auto* reg = vram_registry_for(device)) reg->pin(token, true);
+    }
+}
+
+bool TaggerCache::is_pinned(const std::string& name, torch::Device device) const {
+    std::shared_lock rl(mu_);
+    return pinned_.count(make_key(name, device)) > 0;
+}
+
+TaggerCache& global_tagger_cache() {
+    static TaggerCache inst;
+    return inst;
+}
+
+}  // namespace foxburrow

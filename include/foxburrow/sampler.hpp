@@ -1,0 +1,177 @@
+#pragma once
+
+#include "foxburrow/unet.hpp"
+
+#include <torch/torch.h>
+
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace foxburrow {
+
+// SDXL noise schedule (matches Stability AI's official config).
+//   num_timesteps = 1000
+//   beta_start = 0.00085, beta_end = 0.012  (scaled_linear)
+struct DDPMSchedule {
+    static constexpr int num_timesteps = 1000;
+    static constexpr double beta_start = 0.00085;
+    static constexpr double beta_end   = 0.012;
+
+    // Precompute alphas_cumprod and the resulting sigmas for epsilon-prediction.
+    // Lives on CPU (small, accessed per-step for sigma->t mapping).
+    DDPMSchedule();
+
+    // sigmas[t] for t in [0, num_timesteps).
+    torch::Tensor sigmas;        // [1000], float32
+    torch::Tensor log_sigmas;    // [1000], float32
+
+    // Convert a continuous sigma to a continuous timestep index via
+    // log-linear interpolation over log_sigmas.
+    torch::Tensor sigma_to_t(const torch::Tensor& sigma) const;
+};
+
+// ---------------------------------------------------------------------------
+// Schedulers — generate the sigma trajectory for the denoise loop.
+//
+//   Normal  — sample the DDPM sigma table at uniformly-spaced timestep
+//             indices (the diffusers "linspace" / A1111 default). Slower
+//             initial denoising, faster terminal denoising.
+//   Karras  — Karras et al. 2022 schedule. Smooth ρ=7 ramp from σ_max
+//             to σ_min in 1/ρ-space. Better mid-range step distribution
+//             at small step counts; the de-facto default for DPM++ family.
+// ---------------------------------------------------------------------------
+enum class SigmaScheduler { Normal, Karras };
+
+const char* to_string(SigmaScheduler s);
+std::optional<SigmaScheduler> parse_scheduler(const std::string& s);
+
+// Build a sigma trajectory of length `steps + 1` (with sigma=0 sentinel
+// appended). The DDPMSchedule provides the underlying sigma table; any
+// zSNR rescaling should already be applied to it. Lives on `device`.
+torch::Tensor build_sigmas(SigmaScheduler sched, int steps,
+                           const DDPMSchedule& ddpm,
+                           torch::Device device);
+
+// Karras (et al. 2022) sigma schedule of length `steps+1` (with sigma=0 appended).
+//   sigma_i = ((sigma_max^(1/rho)) + i/(steps-1) * (sigma_min^(1/rho) - sigma_max^(1/rho)))^rho
+//   rho = 7
+// Exposed because callers (img2img, hires fix) construct it directly from
+// the rescaled DDPM bounds.
+torch::Tensor karras_sigmas(int steps, double sigma_min, double sigma_max, double rho = 7.0,
+                            torch::Device device = torch::kCPU);
+
+// Linspace ("Normal") sigma schedule of length `steps+1`. Picks `steps`
+// uniformly-spaced timestep indices from [N-1, 0] and reads them off the
+// DDPM sigma table; appends 0. Matches diffusers' "set_timesteps" with
+// `timestep_spacing='linspace'`.
+torch::Tensor linspace_sigmas(int steps, const DDPMSchedule& ddpm,
+                              torch::Device device);
+
+// Rescale a per-timestep sigma schedule so that the terminal SNR is zero
+// (alphas_bar at the last timestep ≈ 0, sigma → ~∞). Used by v-pred SDXL
+// models like NoobAI-XL-Vpred. Direct port of forge's rescale_zero_terminal_snr_sigmas.
+torch::Tensor rescale_zero_terminal_snr_sigmas(const torch::Tensor& sigmas);
+
+// ---------------------------------------------------------------------------
+// Samplers — given x_init (scaled by sigmas[0]), a sigma trajectory, and a
+// denoise function, walk the trajectory and return x_final.
+//
+// Naming matches A1111 / sd-webui conventions:
+//   EulerA       — Euler ancestral (k-diffusion's `sample_euler_ancestral`).
+//                  Stochastic; injects noise per step. Robust default.
+//   Euler        — Deterministic Euler (k-diffusion's `sample_euler`).
+//                  Same as Euler A with eta=0.
+//   Heun         — 2nd-order deterministic. Two denoise calls per step.
+//   DPM++ 2M     — 2nd-order deterministic multistep. Re-uses previous
+//                  step's denoised — single denoise call per step but
+//                  better-than-Euler accuracy.
+//   DPM++ 2M SDE — 2M variant with stochastic noise injection (eta*h).
+//   DPM++ SDE   — Single-step stochastic DPM++. Two denoise calls per step.
+//   DPM++ 2S a   — 2-step ancestral DPM++. Two denoise calls per step,
+//                  stochastic.
+//   UniPC        — Zhao et al. 2023. Multistep predictor-corrector with
+//                  BH2 parameterization. Stateful (history buffer).
+//   DDIM         — In sigma parameterization with eta=0, mathematically
+//                  equivalent to deterministic Euler. Aliased.
+// ---------------------------------------------------------------------------
+enum class Sampler {
+    EulerA,
+    Euler,
+    Heun,
+    DPMPP_2M,
+    DPMPP_2M_SDE,
+    DPMPP_SDE,
+    DPMPP_2S_A,
+    UniPC,
+    DDIM,
+};
+
+const char* to_string(Sampler s);
+std::optional<Sampler> parse_sampler(const std::string& s);
+bool sampler_is_stochastic(Sampler s);
+
+// The denoise function signature: takes noisy x and sigma, returns x_denoised.
+//   x_in = x / sqrt(sigma^2 + 1)
+//   t    = sigma_to_t(sigma)
+//   eps  = unet(x_in, t, context, y)
+//   x_denoised = x - sigma * eps
+using DenoiseFn = std::function<torch::Tensor(const torch::Tensor& x, double sigma)>;
+
+// Per-sampler functions. The dispatcher `sample(...)` below picks the right
+// one by enum, but they're exported so callers can wire test harnesses
+// directly without going through the enum.
+torch::Tensor sample_euler(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise);
+
+torch::Tensor sample_euler_ancestral(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator = nullptr,
+    double eta = 1.0, double s_noise = 1.0);
+
+torch::Tensor sample_heun(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise);
+
+torch::Tensor sample_dpmpp_2m(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise);
+
+torch::Tensor sample_dpmpp_2m_sde(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator = nullptr,
+    double eta = 1.0, double s_noise = 1.0);
+
+torch::Tensor sample_dpmpp_sde(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator = nullptr,
+    double eta = 1.0, double s_noise = 1.0);
+
+torch::Tensor sample_dpmpp_2s_ancestral(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator = nullptr,
+    double eta = 1.0, double s_noise = 1.0);
+
+torch::Tensor sample_unipc(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    int order = 2);
+
+// Dispatcher: picks the right sample_*() for `s`. For stochastic samplers,
+// `generator` controls per-step noise; for deterministic ones it's ignored.
+torch::Tensor sample(
+    Sampler s,
+    const torch::Tensor& x_init,
+    const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator = nullptr,
+    double eta = 1.0,
+    double s_noise = 1.0);
+
+}  // namespace foxburrow

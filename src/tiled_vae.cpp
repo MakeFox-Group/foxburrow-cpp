@@ -1,0 +1,243 @@
+#include "foxburrow/tiled_vae.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+#include <vector>
+
+namespace foxburrow {
+
+namespace {
+
+// Build a 1-D linear feather mask of length `n` with `overlap` latent units
+// fading in/out on each side. Returns a [n] float tensor on `device`.
+//
+// Each tile has full weight in the center and linearly drops to ~0 at the
+// edges (matching forge/A1111-style alpha blending). The interior of a tile
+// (away from any edge) is 1.0.
+torch::Tensor make_feather_1d(int n, int overlap, torch::Device device) {
+    auto mask = torch::ones({n}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+    if (overlap <= 0) return mask;
+    const int o = std::min(overlap, n / 2);
+    auto ramp = torch::linspace(0.0f, 1.0f, o + 1,
+                                torch::TensorOptions().dtype(torch::kFloat32).device(device))
+                    .slice(0, 1, o + 1);  // [o], excludes 0
+    mask.slice(0, 0, o) = ramp;
+    mask.slice(0, n - o, n) = ramp.flip({0});
+    return mask;
+}
+
+// Generic tiled decode core, parameterized on the VAE decode call.
+//   tile_batch > 1: pack multiple tiles into the batch dim and call decode_fn
+//   once per group. Trade: VRAM for fewer kernel launches and one weight read
+//   per group. The batch dim grows × tile_batch — caller must ensure activation
+//   budget can absorb that.
+template <typename DecodeFn>
+torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
+                                    int tile_size, int overlap,
+                                    DecodeFn&& decode_fn,
+                                    torch::Device vae_device,
+                                    int tile_batch)
+{
+    if (z.dim() != 4) throw std::invalid_argument("tiled_vae_decode: z must be 4-D [B,C,H,W]");
+    if (tile_batch < 1) tile_batch = 1;
+
+    auto z_in = z.to(torch::kFloat32);
+    if (z_in.device() != vae_device) {
+        z_in = z_in.to(vae_device);
+    }
+
+    const auto B = z_in.size(0);
+    const auto Hl = static_cast<int>(z_in.size(2));
+    const auto Wl = static_cast<int>(z_in.size(3));
+
+    if (tile_size <= 0 || (tile_size >= Hl && tile_size >= Wl)) {
+        return decode_fn(z_in);
+    }
+
+    if (overlap < 0) overlap = 0;
+    if (overlap >= tile_size) overlap = tile_size / 4;
+
+    const int stride = tile_size - overlap;
+    if (stride <= 0) throw std::invalid_argument("tiled_vae_decode: bad tile_size/overlap");
+
+    auto compute_starts = [&](int extent) {
+        std::vector<int> starts;
+        for (int s = 0; s < extent; s += stride) {
+            if (s + tile_size >= extent) {
+                starts.push_back(std::max(0, extent - tile_size));
+                break;
+            }
+            starts.push_back(s);
+        }
+        if (starts.size() >= 2 && starts[starts.size() - 1] == starts[starts.size() - 2]) {
+            starts.pop_back();
+        }
+        return starts;
+    };
+    auto starts_h = compute_starts(Hl);
+    auto starts_w = compute_starts(Wl);
+
+    const int image_scale = 8;
+    const int Hi = Hl * image_scale;
+    const int Wi = Wl * image_scale;
+    const auto device = z_in.device();
+
+    auto accum   = torch::zeros({B, 3, Hi, Wi}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+    auto weights = torch::zeros({1, 1, Hi, Wi}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+
+    auto feather_full_h = make_feather_1d(tile_size * image_scale, overlap * image_scale, device);
+    auto feather_full_w = make_feather_1d(tile_size * image_scale, overlap * image_scale, device);
+    auto feather_2d = feather_full_h.unsqueeze(1) * feather_full_w.unsqueeze(0);
+    auto feather_4d = feather_2d.unsqueeze(0).unsqueeze(0);
+
+    // Flatten the 2-D tile grid into a 1-D list so we can chunk it by tile_batch.
+    struct TilePos { int sh, sw; };
+    std::vector<TilePos> tiles;
+    tiles.reserve(starts_h.size() * starts_w.size());
+    for (int sh : starts_h)
+        for (int sw : starts_w)
+            tiles.push_back({sh, sw});
+
+    for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
+        const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
+        // Gather B*tile_batch slices of the input.
+        std::vector<torch::Tensor> z_tiles;
+        z_tiles.reserve(end - i);
+        for (size_t t = i; t < end; ++t) {
+            const int sh = tiles[t].sh, sw = tiles[t].sw;
+            z_tiles.push_back(
+                z_in.slice(2, sh, sh + tile_size).slice(3, sw, sw + tile_size));
+        }
+        // cat on batch dim: [B*K, C, t, t]
+        auto z_group = torch::cat(z_tiles, /*dim=*/0).contiguous();
+        auto img_group = decode_fn(z_group);   // [B*K, 3, t*8, t*8]
+
+        // Split back and scatter into accum/weights.
+        const int64_t tile_img = static_cast<int64_t>(tile_size) * image_scale;
+        for (size_t t = i; t < end; ++t) {
+            const size_t k = t - i;
+            auto img_tile = img_group.slice(0, k * B, (k + 1) * B);
+            const int sh_i = tiles[t].sh * image_scale;
+            const int sw_i = tiles[t].sw * image_scale;
+            accum.slice(2, sh_i, sh_i + tile_img).slice(3, sw_i, sw_i + tile_img)
+                 += img_tile * feather_4d;
+            weights.slice(2, sh_i, sh_i + tile_img).slice(3, sw_i, sw_i + tile_img)
+                 += feather_4d;
+        }
+    }
+    return accum / weights.clamp_min(1e-6f);
+}
+
+}  // namespace
+
+torch::Tensor tiled_vae_decode(AutoencoderKL& vae, const torch::Tensor& z,
+                               int tile_size, int overlap, int tile_batch) {
+    auto dev = vae->parameters().begin()->device();
+    return tiled_vae_decode_impl(
+        z, tile_size, overlap,
+        [&](const torch::Tensor& t) { return vae->decode(t); },
+        dev, tile_batch);
+}
+
+torch::Tensor tiled_vae_decode(FluxAutoencoderKL& vae, const torch::Tensor& z,
+                               int tile_size, int overlap, int tile_batch) {
+    auto dev = vae->parameters().begin()->device();
+    return tiled_vae_decode_impl(
+        z, tile_size, overlap,
+        [&](const torch::Tensor& t) { return vae->decode(t); },
+        dev, tile_batch);
+}
+
+torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img,
+                                    int tile_size, int overlap, int tile_batch)
+{
+    if (img.dim() != 4) throw std::invalid_argument("tiled_vae_encode_mean: img must be 4-D");
+    if (tile_batch < 1) tile_batch = 1;
+    auto dev = vae->parameters().begin()->device();
+    auto x = img.to(torch::kFloat32);
+    if (x.device() != dev) x = x.to(dev);
+
+    const auto B = x.size(0);
+    const auto Hi = static_cast<int>(x.size(2));
+    const auto Wi = static_cast<int>(x.size(3));
+
+    if (Hi % 8 || Wi % 8) {
+        throw std::invalid_argument("tiled_vae_encode_mean: image dims must be multiples of 8");
+    }
+
+    // No tiling — single encode.
+    if (tile_size <= 0 || (tile_size >= Hi && tile_size >= Wi)) {
+        return vae->encode_mean(x);
+    }
+
+    // Snap tile_size/overlap to multiples of 8 so the latent space lines up.
+    auto round_down_to_8 = [](int v) { return (v / 8) * 8; };
+    tile_size = std::max(64, round_down_to_8(tile_size));
+    overlap   = std::max(0,  round_down_to_8(overlap));
+    if (overlap >= tile_size) overlap = tile_size / 4;
+    const int stride = tile_size - overlap;
+    if (stride <= 0) throw std::invalid_argument("tiled_vae_encode_mean: bad tile_size/overlap");
+
+    auto compute_starts = [&](int extent) {
+        std::vector<int> starts;
+        for (int s = 0; s < extent; s += stride) {
+            if (s + tile_size >= extent) {
+                starts.push_back(std::max(0, extent - tile_size));
+                break;
+            }
+            starts.push_back(s);
+        }
+        if (starts.size() >= 2 && starts.back() == starts[starts.size() - 2]) {
+            starts.pop_back();
+        }
+        return starts;
+    };
+    auto starts_h = compute_starts(Hi);
+    auto starts_w = compute_starts(Wi);
+
+    const int Hl = Hi / 8, Wl = Wi / 8;
+    auto accum   = torch::zeros({B, 4, Hl, Wl},
+                                torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+    auto weights = torch::zeros({1, 1, Hl, Wl},
+                                torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+
+    auto feather_h = make_feather_1d(tile_size / 8, overlap / 8, dev);
+    auto feather_w = make_feather_1d(tile_size / 8, overlap / 8, dev);
+    auto feather_2d = feather_h.unsqueeze(1) * feather_w.unsqueeze(0);
+    auto feather_4d = feather_2d.unsqueeze(0).unsqueeze(0);
+
+    struct TilePos { int sh, sw; };
+    std::vector<TilePos> tiles;
+    tiles.reserve(starts_h.size() * starts_w.size());
+    for (int sh : starts_h)
+        for (int sw : starts_w)
+            tiles.push_back({sh, sw});
+
+    const int tile_lat = tile_size / 8;
+    for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
+        const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
+        std::vector<torch::Tensor> x_tiles;
+        x_tiles.reserve(end - i);
+        for (size_t t = i; t < end; ++t) {
+            const int sh = tiles[t].sh, sw = tiles[t].sw;
+            x_tiles.push_back(
+                x.slice(2, sh, sh + tile_size).slice(3, sw, sw + tile_size));
+        }
+        auto x_group = torch::cat(x_tiles, /*dim=*/0).contiguous();   // [B*K, 3, tile, tile]
+        auto z_group = vae->encode_mean(x_group);                     // [B*K, 4, tile/8, tile/8]
+
+        for (size_t t = i; t < end; ++t) {
+            const size_t k = t - i;
+            auto z_tile = z_group.slice(0, k * B, (k + 1) * B);
+            const int sh_l = tiles[t].sh / 8;
+            const int sw_l = tiles[t].sw / 8;
+            accum.slice(2, sh_l, sh_l + tile_lat).slice(3, sw_l, sw_l + tile_lat)
+                 += z_tile * feather_4d;
+            weights.slice(2, sh_l, sh_l + tile_lat).slice(3, sw_l, sw_l + tile_lat)
+                 += feather_4d;
+        }
+    }
+    return accum / weights.clamp_min(1e-6f);
+}
+
+}  // namespace foxburrow

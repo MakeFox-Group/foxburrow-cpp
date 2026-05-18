@@ -1,0 +1,198 @@
+#pragma once
+
+#include "foxburrow/model_family.hpp"
+#include "foxburrow/safetensors.hpp"
+
+#include <torch/torch.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace foxburrow {
+
+// ---------- Common request/response types (family-agnostic) ----------
+
+enum class PredictionType {
+    Epsilon,        // SDXL eps (default, Xavier etc.)
+    VPrediction,    // SDXL v-pred (NoobAI vpred etc.)
+    // Z-Image uses flow matching; its pipeline ignores PredictionType.
+};
+
+struct LoraRequest {
+    std::string name;
+    float scale = 1.0f;
+};
+
+struct GenerateRequest {
+    std::string positive_prompt;
+    std::string negative_prompt;
+
+    // Checkpoint short-name. For Z-Image, this is the bundle name (the registry
+    // resolves the matching DiT/VAE/text-encoder files together).
+    std::string model;
+
+    // Optional per-request VAE override. Precedence:
+    //   "" (empty)   → use [vae].<family> default from foxburrow.ini (or
+    //                   embedded if no default set)
+    //   "embedded"   → force the checkpoint's bundled VAE (bypass any default)
+    //   "<stem>"     → bare-name lookup in [dirs].vaes / <stem>.safetensors
+    // The HTTP layer rejects values containing path separators.
+    std::string vae_override;
+
+    // LoRAs to apply on top of the base for this request. SDXL-only for now;
+    // ignored by Z-Image. Names are resolved by the dispatcher before pipeline.
+    std::vector<LoraRequest> loras;
+    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> resolved_loras;
+
+    int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
+    int height = 1024;
+    int steps  = 8;             // Z-Image-Turbo default
+    float cfg_scale = 3.5f;     // SDXL default; Z-Image-Turbo uses 0.0
+    int64_t seed = -1;
+
+    // ---- Regional prompting (SDXL only) ----
+    // Mode for ADDCOL / ADDROW / ADDBASE / ADDCOMM prompts:
+    //   "attn"   — DEFAULT. One UNet pass per step; cross-attention layers
+    //              run per-region attention and spatially-composite results.
+    //              Fast (~same cost as a normal generate). Soft region
+    //              boundaries since self-attention isn't masked.
+    //   "latent" — One full UNet pass PER REGION per step (so N× the UNet
+    //              cost). Per-region eps/v predictions are spatially mixed
+    //              via the region masks before each sigma step. Sharp
+    //              boundaries; each region's denoise is fully isolated.
+    //   "off"    — Disable regional even if keywords are detected. The
+    //              keywords stay in the prompt text and are CLIP-encoded
+    //              verbatim (probably garbage; only useful for debugging).
+    // Ignored when the prompt contains no regional keywords.
+    std::string regional_mode = "attn";
+
+    // ---- img2img (SDXL only, ignored by Z-Image for now) ----
+    // When non-empty: switches the base pass from text-to-image to
+    // image-to-image. The pipeline:
+    //   1. Decodes init_image bytes → uint8 HWC
+    //   2. Lanczos-resizes to (width, height) — same convention as A1111:
+    //      caller sets the output dims, we fit the input to it
+    //   3. VAE-encodes to latent z0
+    //   4. Truncates the Karras sigma schedule by denoising_strength:
+    //        start_idx = round((1 - strength) * (N - 1))
+    //   5. x_init = z0 + noise * sigma_start
+    //   6. Runs the standard denoise loop on the truncated schedule
+    //   7. VAE-decodes (same as t2i)
+    // denoising_strength = 0.0  → encode/decode roundtrip (near-identity)
+    // denoising_strength = 1.0  → equivalent to t2i (full noise)
+    // Typical values 0.3–0.75. Default mirrors A1111.
+    std::vector<std::uint8_t> init_image;
+    float                     denoising_strength = 0.75f;
+    int vae_tile_size = 0;      // 0 = no tiling (full image)
+    int vae_tile_overlap = 8;
+    // How many tiles to run per VAE forward. 1 = serial, >1 = batched along
+    // dim 0 (one cat → one decode → split). VRAM scales linearly with this.
+    int vae_tile_batch = 1;
+    // Same idea but for the VAE encoder in the hires-fix pixel path. 0 = use
+    // vae_tile_batch as the default; >0 overrides specifically for encode.
+    int vae_enc_tile_batch = 0;
+    // Tiles per net->forward() in the RealESRGAN hires-fix path. 0 = use the
+    // per-card default. >0 overrides per-call.
+    int upscale_tile_batch = 0;
+
+    // ---- Hires fix (SDXL only, ignored by Z-Image for now) ----
+    // Upscale factor applied to BOTH width/height for the second pass. 1.0 = off.
+    float hires_upscale = 1.0f;
+    // Steps for the hires (second) pass. If 0, falls back to req.steps.
+    int   hires_steps = 0;
+    // Denoise strength for hires pass: 0.0 = no change, 1.0 = full re-noise.
+    // Typical values 0.4–0.7.
+    float hires_denoise = 0.5f;
+    // Which upscaler to use for hires fix. Empty or "latent" → bilinear latent
+    // upscale. Otherwise the stem-name of an entry in the upscalers dir
+    // (e.g. "RealESRGAN_x2plus"); we VAE-decode → upscale pixels → VAE-encode
+    // → noise → denoise.
+    std::string hires_upscaler;
+
+    // ---- DeepCache (SDXL only, see unet.hpp UNetCache) ----
+    // interval ≤ 1 disables caching. branch_id ∈ {0, 1, 2} (1 is the
+    // recommended SDXL default). hires_interval applies to the hires denoise
+    // pass only; 0 = inherit `cache_interval`.
+    int cache_interval       = 1;
+    int cache_branch_id      = 1;
+    int hires_cache_interval = 0;
+
+    // SDXL-specific (ignored by ZImage):
+    PredictionType prediction = PredictionType::Epsilon;
+    int zsnr = -1;
+
+    // Sampler + scheduler (k-diffusion / A1111 conventions). The pipeline
+    // resolves these to enums via parse_sampler / parse_scheduler; an
+    // unrecognised value falls back to defaults below.
+    //   sampler:   euler, euler_a, heun, dpmpp_2m, dpmpp_2m_sde, dpmpp_sde,
+    //              dpmpp_2s_a, unipc, ddim   (synonyms with -/_/space ok,
+    //              "DPM++ 2M" ↔ "dpmpp_2m" ↔ "dpmpp2m")
+    //   scheduler: normal (a.k.a. linear / linspace / default) or karras
+    std::string sampler   = "euler_a";   // historical default
+    std::string scheduler = "karras";    // historical default
+};
+
+struct GeneratedImage {
+    int width;
+    int height;
+    std::vector<uint8_t> rgb;
+};
+
+// ---------- Pipeline abstract base ----------
+//
+// One Pipeline instance per (worker, model family). Lives for the worker's
+// lifetime; binds to checkpoints lazily via set_checkpoint(). Generation
+// happens on the worker's thread (synchronous; called by dispatcher).
+class Pipeline {
+public:
+    virtual ~Pipeline() = default;
+
+    virtual ModelFamily family() const = 0;
+
+    // Bind the pipeline to a specific checkpoint. For multi-file families
+    // (Z-Image) the dispatcher resolves and passes all relevant SafetensorsFile
+    // handles; the pipeline picks what it needs from the bundle.
+    struct Bundle {
+        // SDXL: { "checkpoint": <single file> }
+        // ZImage: { "dit": <file>, "vae": <file>, "text_encoder": <file> }
+        std::shared_ptr<SafetensorsFile> primary;     // checkpoint (SDXL) or DiT (ZImage)
+        std::shared_ptr<SafetensorsFile> vae;         // ZImage only
+        std::shared_ptr<SafetensorsFile> text_encoder;// ZImage only
+    };
+    virtual void set_bundle(Bundle bundle) = 0;
+
+    // Forget loaded GPU components so the next get_*() reloads pristine weights.
+    // Used after LoRA-style in-place patching to ensure the next request starts
+    // from a clean state.
+    virtual void invalidate_loaded() = 0;
+
+    // Run a single generation end-to-end. Throws on error.
+    virtual GeneratedImage generate(const GenerateRequest& req) = 0;
+
+    // Can these two requests share one UNet pass? Default = no. Pipelines that
+    // batch override this; the dispatcher uses it to coalesce compatible jobs.
+    virtual bool can_batch(const GenerateRequest& /*a*/,
+                           const GenerateRequest& /*b*/) const { return false; }
+
+    // Run N samples in one batched pass. Default falls back to N sequential
+    // generate() calls so any pipeline works correctly; only pipelines that
+    // override are actually batched.
+    virtual std::vector<GeneratedImage>
+    generate_batch(const std::vector<GenerateRequest>& reqs) {
+        std::vector<GeneratedImage> out;
+        out.reserve(reqs.size());
+        for (const auto& r : reqs) out.push_back(generate(r));
+        return out;
+    }
+};
+
+// Forge-style auto-detection on a SDXL checkpoint state_dict.
+struct SDXLMarkers {
+    bool v_pred = false;
+    bool ztsnr  = false;
+};
+SDXLMarkers detect_sdxl_markers(SafetensorsFile& f);
+
+}  // namespace foxburrow

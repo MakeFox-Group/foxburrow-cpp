@@ -1,0 +1,189 @@
+#pragma once
+
+#include "foxburrow/clip_g.hpp"
+#include "foxburrow/clip_l.hpp"
+#include "foxburrow/safetensors.hpp"
+#include "foxburrow/unet.hpp"
+#include "foxburrow/vae.hpp"
+#include "foxburrow/vram_registry.hpp"
+
+#include <torch/torch.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <unordered_set>
+
+namespace foxburrow {
+
+enum class ComponentKind { CLIP_L, CLIP_G, UNet, VAE };
+
+inline constexpr int kComponentCount = 4;
+
+// Fallback param-byte estimates used by the predictor when the safetensors
+// index hasn't been scanned yet (or for tests). The PRIMARY source of truth
+// is ComponentManager::real_size_for(), which sums the actual safetensors
+// entries under each component's prefix scaled by the GPU-side dtype.
+struct ComponentSizes {
+    static constexpr std::size_t clip_l_bytes    = 250ULL * 1024 * 1024;
+    static constexpr std::size_t clip_g_bytes    = 1400ULL * 1024 * 1024;
+    static constexpr std::size_t unet_bytes      = 5100ULL * 1024 * 1024;
+    static constexpr std::size_t vae_bytes_fp32  = 340ULL * 1024 * 1024;
+};
+
+// Per-GPU manager of one SDXL checkpoint's four components (CLIP-L, CLIP-G,
+// UNet, VAE). Multiple ComponentManagers can co-exist on the same device —
+// the Worker holds a map keyed by checkpoint name so different checkpoints'
+// components can co-reside in VRAM when memory allows. All eviction is
+// delegated to the per-device VRAMRegistry.
+//
+// Threading: one ComponentManager is touched only by its owning worker
+// thread for the lifecycle methods (set_checkpoint, get_*, unload_*). The
+// VRAMRegistry coordinates cross-checkpoint and cross-cache eviction; its
+// unload hooks may invoke unload_* on this manager from the registry's
+// thread of choice. Those hooks acquire no locks of their own — they
+// simply drop the torch::nn module to release VRAM.
+class ComponentManager {
+public:
+    ComponentManager(torch::Device device,
+                     c10::ScalarType inference_dtype,
+                     VRAMRegistry* registry);
+
+    ComponentManager(const ComponentManager&) = delete;
+    ComponentManager& operator=(const ComponentManager&) = delete;
+
+    ~ComponentManager();
+
+    // Bind to a (different) checkpoint. Loaded components for the previous
+    // checkpoint are unloaded — they belonged to that file and would be
+    // semantically wrong to keep with new weights. (Multi-checkpoint co-
+    // residence is achieved by the Worker holding MULTIPLE ComponentManager
+    // instances, one per checkpoint; not by one CM holding multiple.)
+    void set_checkpoint(std::shared_ptr<SafetensorsFile> ckpt);
+    std::shared_ptr<SafetensorsFile> current_checkpoint() const { return weights_; }
+
+    // Bind an override VAE file. When non-null, get_vae() loads weights from
+    // this file with empty prefix instead of the checkpoint's
+    // `first_stage_model.*` keys. Setting to nullptr reverts to embedded.
+    void set_vae_override(std::shared_ptr<SafetensorsFile> vae);
+    std::shared_ptr<SafetensorsFile> current_vae_override() const { return vae_override_; }
+
+    // Force-destroy all loaded components (used on shutdown).
+    void invalidate_loaded();
+
+    // Construct + load on first call; return the live module on subsequent
+    // calls. Bumps the registry's last-used timestamp on every call.
+    // CLIP/UNet are owned per-checkpoint by this CM. VAE goes through the
+    // global VAECache (one (file, prefix, device) entry shared across
+    // checkpoints), so get_vae() returns a value-typed handle — its
+    // underlying impl is reference-counted internally.
+    CLIPLEncoder&  get_clip_l();
+    CLIPGEncoder&  get_clip_g();
+    SDXLUNet&      get_unet();
+    AutoencoderKL  get_vae();
+
+    // Destroy the module (releases VRAM). Idempotent. Unregisters from the
+    // VRAMRegistry. Also called by the registry's eviction hook.
+    void unload_clip_l();
+    void unload_clip_g();
+    void unload_unet();
+    void unload_vae();
+
+    // Return free VRAM in bytes (or SIZE_MAX for CPU).
+    std::size_t free_vram() const;
+
+    // Pre-stage hook: ask the registry to make `activation_bytes` of room
+    // available, KEEPING the components in `keep` resident plus any already-
+    // loaded component the caller didn't include in `keep` IF it's currently
+    // active in another stage (caller tracks via tokens). The registry's LRU
+    // picks the lowest-scored non-active non-pinned entries to evict, stops
+    // when enough space is reserved. Replaces the old ad-hoc eviction logic.
+    void ensure_vram_for_stage(std::size_t activation_bytes,
+                               const std::set<ComponentKind>& keep);
+
+    // Bytes available for activations IF only the components in `keep` were
+    // resident on this device. Used by the pipeline to decide whether a
+    // "keep UNet through VAE" strategy is feasible.
+    std::size_t available_for_activations(const std::set<ComponentKind>& keep);
+
+    // Real bytes a component would occupy on this GPU under the bound
+    // checkpoint. Cached per checkpoint; uses safetensors index.
+    std::size_t real_size_for(ComponentKind k);
+
+    torch::Device device() const { return device_; }
+    c10::ScalarType inference_dtype() const { return inference_dtype_; }
+    VRAMRegistry& registry() { return *registry_; }
+
+    bool has_clip_l() const { return clip_l_loaded_; }
+    bool has_clip_g() const { return clip_g_loaded_; }
+    bool has_unet()   const { return unet_loaded_; }
+    // VAE residency is tracked by the global VAECache + VRAMRegistry, not
+    // by this CM. has_vae() reflects whether we've SEEN a load through
+    // this CM (i.e. tok_vae_ was last assigned to a still-valid token).
+    bool has_vae()    const { return tok_vae_ != VRAMRegistry::kInvalidToken; }
+
+    bool detected_v_prediction() const { return v_pred_detected_; }
+    bool detected_ztsnr() const { return ztsnr_detected_; }
+
+    void set_cudnn_workspace_bytes(std::size_t bytes) { cudnn_workspace_bytes_ = bytes; }
+    std::size_t cudnn_workspace_bytes() const { return cudnn_workspace_bytes_; }
+
+    // Per-component VRAMRegistry tokens — exposed so callers can build the
+    // "active" set for OOM-recovery / ensure_vram_for_stage. 0 means
+    // "component not loaded / not registered".
+    VRAMRegistry::Token token_clip_l() const { return tok_clip_l_; }
+    VRAMRegistry::Token token_clip_g() const { return tok_clip_g_; }
+    VRAMRegistry::Token token_unet()   const { return tok_unet_; }
+    VRAMRegistry::Token token_vae()    const { return tok_vae_; }
+
+    // Set the human-readable label registered alongside each component (the
+    // checkpoint short-name, e.g. "xavier_v10"). Used by /vram + /gpus.
+    void set_label(std::string label);
+    const std::string& label() const { return label_; }
+
+private:
+    // Measure cudaMemGetInfo deltas around `load_fn`, register the freshly-
+    // loaded component with the registry, return the assigned token.
+    // The `module_size_fn` reports module-parameter byte count AFTER the
+    // load — used as a floor since cudaMemGetInfo deltas can underreport
+    // under concurrent allocator activity.
+    template <typename LoadFn, typename UnloadFn, typename ModuleSizeFn>
+    VRAMRegistry::Token register_load(const char* subkind,
+                                      LoadFn&& load_fn,
+                                      UnloadFn&& unload_fn,
+                                      ModuleSizeFn&& module_size_fn);
+
+    torch::Device device_;
+    c10::ScalarType inference_dtype_;
+    VRAMRegistry* registry_;
+    std::shared_ptr<SafetensorsFile> weights_;
+    std::shared_ptr<SafetensorsFile> vae_override_;
+    std::string label_;   // e.g. checkpoint short-name
+
+    // Module holders. Null when unloaded; populated by get_*(). VAE no
+    // longer lives here — it's served by the global VAECache.
+    CLIPLEncoder  clip_l_{nullptr};
+    CLIPGEncoder  clip_g_{nullptr};
+    SDXLUNet      unet_{nullptr};
+
+    bool clip_l_loaded_ = false;
+    bool clip_g_loaded_ = false;
+    bool unet_loaded_   = false;
+
+    VRAMRegistry::Token tok_clip_l_ = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token tok_clip_g_ = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token tok_unet_   = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token tok_vae_    = VRAMRegistry::kInvalidToken;
+
+    bool v_pred_detected_ = false;
+    bool ztsnr_detected_  = false;
+
+    std::array<std::size_t, kComponentCount> real_sizes_{};
+
+    std::size_t cudnn_workspace_bytes_ = 256ULL * 1024 * 1024;
+};
+
+}  // namespace foxburrow

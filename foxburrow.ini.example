@@ -1,0 +1,113 @@
+# =============================================================================
+# foxburrow-cpp daemon configuration
+#
+# Copy to ./foxburrow.ini (or pass --config <path>). The daemon refuses to
+# start until [server] enabled = true.
+#
+# Per-GPU sections are keyed by canonical CUDA UUID. Get yours from:
+#     nvidia-smi -L
+# e.g. "GPU 0: NVIDIA GeForce RTX 4070 SUPER (UUID: GPU-521d36e6-...)".
+# Only GPUs with a matching enabled section will be used.
+# =============================================================================
+
+[server]
+address = 0.0.0.0
+port    = 8080
+io_threads     = 4
+hasher_threads = 4
+
+# Master safety switch — flip to true after reviewing the rest of this file.
+enabled = false
+
+[dirs]
+checkpoints = /home/makefoxbot/foxburrow-cpp/models/sdxl
+loras       = /home/makefoxbot/foxburrow-cpp/models/loras
+zimage      = /home/makefoxbot/foxburrow-cpp/models/zimage
+upscalers   = /home/makefoxbot/foxburrow-cpp/models/upscalers
+
+[tokenizers]
+# CLIP-L + CLIP-G share this dir (vocab.json + merges.txt).
+# Also used by SD 1.5 when that pipeline lands.
+clip  = /home/makefoxbot/foxburrow-cpp/assets/tokenizer
+# Qwen3 tokenizer (tokenizer.json) — used by Z-Image.
+qwen3 = /home/makefoxbot/foxburrow-cpp/assets/qwen3_tokenizer
+
+[caches]
+# Pinned host RAM for safetensors files.
+checkpoint_gib = 20
+lora_gib       =  4
+
+# -----------------------------------------------------------------------------
+# Per-card defaults. Each [GPU-...] section may override.
+# -----------------------------------------------------------------------------
+[defaults]
+# Request batching: wait up to `batch_window_ms` for compatible peers, then
+# fire a single UNet pass with up to `batch_max` samples. 0/1 disables.
+batch_window_ms = 0
+batch_max       = 1
+
+# VAE tile-batched forward — pack this many tiles into one VAE forward call.
+# Applies to BOTH decode and encode paths (hires-fix uses both). Trade: VRAM
+# for fewer kernel launches / weight re-reads. Per-card sweet spots measured:
+#   4070 SUPER (504 GB/s, 48 MB L2):  1 — L2 already keeps VAE weights warm
+#   4060 Ti    (288 GB/s, 32 MB L2):  4 — 1.5-1.7× win on both encode/decode
+# Smaller-L2 cards win more because the 160 MB VAE weights don't fit in cache,
+# so each sequential tile pays a full weight refetch from VRAM.
+vae_tile_batch  = 1
+
+# Bytes (MiB) reserved on each GPU for cuDNN convolution workspaces. The
+# autotuner picks fast algorithms that allocate temporary buffers; 256 MiB is
+# enough for typical SDXL/Z-Image conv stacks at fp16. Bump higher if you see
+# OOM in the forward pass on tight 8 GB cards.
+# (The daemon also measures CUDA context overhead at startup — no fudge factor
+# for that, it's a real number per GPU.)
+cudnn_workspace_mib = 256
+
+# Maximum image edge (in pixels) the daemon will accept / produce.
+max_input_edge  = 4096
+max_output_edge = 4096
+
+# -----------------------------------------------------------------------------
+# Capability tags (used in `capabilities = ...` per-GPU):
+#
+#   sdxl          SDXL generate at base resolution                   IMPLEMENTED
+#   sdxl_hires    SDXL + hires-fix pixel path (ESRGAN + VAE encode)  IMPLEMENTED
+#   sd15          SD 1.5 generate                                    RESERVED
+#   sd15_hires    SD 1.5 + hires                                     RESERVED
+#   zimage        Z-Image-Turbo generate (bf16 or fp8)               IMPLEMENTED
+#   zimage_hires  Z-Image + future hires path                        RESERVED
+#   upscale       Standalone ESRGAN /upscale endpoint                PARTIAL
+#   tags          WD14-style image tagger                            RESERVED
+#   bgremove      Background removal (RMBG / rembg)                  RESERVED
+#
+# RESERVED tags are accepted but not yet routable — they document intent so
+# that when the feature lands, your config already declares the right cards.
+# -----------------------------------------------------------------------------
+
+# --- 4070 SUPER: the big card, runs hires happily, no batching gain ---
+[GPU-521d36e6-59d0-2c51-bd0b-5a2cecc2151f]
+name         = RTX 4070 SUPER
+enabled      = true
+capabilities = sdxl, sdxl_hires, sd15, sd15_hires, zimage, zimage_hires, upscale, tags, bgremove
+# 4070 SUPER's 48 MB L2 already keeps VAE weights warm — batching wastes VRAM
+vae_tile_batch  = 1
+# Batching is a tiny win on this card; leave off unless queue depth >1 sustains
+batch_window_ms = 0
+batch_max       = 1
+max_output_edge = 4096
+
+# --- 4060 Ti: 8 GB, can't reliably hires-2x, but loves tile-batching ---
+[GPU-376e41bc-0718-5dfa-177d-9f20f8130baa]
+name         = RTX 4060 Ti
+enabled      = true
+# Skip *_hires here — the 2x decode/encode is tight on 8 GB
+capabilities = sdxl, sd15, zimage, upscale, tags, bgremove
+# 1.5–1.7× win measured on this card (160 MB VAE weights > 32 MB L2)
+vae_tile_batch  = 4
+# 8 GB needs more breathing room for cuDNN workspaces — bump to 384 MiB
+cudnn_workspace_mib = 384
+# ~10–12% throughput win measured at B=2 on this card
+batch_window_ms = 200
+batch_max       = 2
+# Keep output reasonable on the tight card
+max_output_edge = 2048

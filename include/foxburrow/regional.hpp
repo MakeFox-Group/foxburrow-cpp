@@ -1,0 +1,126 @@
+#pragma once
+
+// Regional prompting — A1111 / sd-webui-regional-prompter "ADDCOMM/ADDCOL/
+// ADDROW/ADDBASE" syntax in the positive (and optionally the negative)
+// prompt. Splits a single prompt into N spatial regions, each with its
+// own text conditioning and a binary spatial mask. The UNet's cross-
+// attention (attn2) layers then composite per-region attention outputs
+// via the masks; self-attention (attn1) passes through unchanged.
+//
+// Syntax:
+//   "<base> ADDBASE <a> ADDCOL <b>"                → ADDBASE prefix, 2 cols
+//   "<common> ADDCOMM <a> ADDCOL <b>"              → ADDCOMM is appended
+//                                                     to every region
+//   "<a> ADDCOL <b> ADDCOL <c>"                    → 3 cols (default 1:1:1)
+//   "<a> ADDCOL:2 <b> ADDCOL <c>"                  → widths 1/4 : 2/4 : 1/4
+//   "<top> ADDROW <bot>"                           → 2 rows
+//   "<a> ADDROW <b> ADDCOL <c>"                    → 2D grid, row-major
+//
+// Negative prompt: if it contains matching keywords, it gets split the
+// same way and paired region-by-region. Otherwise the same negative is
+// used for every region. ADDCOMM in the negative is appended to every
+// region's negative.
+//
+// Threading model: regional state is held in a thread_local pointer (see
+// current_regional_state). One pipeline session per worker thread; the
+// pipeline pushes its state before the denoise loop and pops on exit
+// (RAII via RegionalScope).
+
+#include <torch/torch.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace foxburrow {
+
+struct RegionInfo {
+    std::string prompt;
+    std::string negative;       // per-region negative
+    float x0, y0, x1, y1;       // normalized [0, 1]
+};
+
+struct RegionalPromptResult {
+    std::vector<RegionInfo> regions;
+    std::string              base_prompt;          // ADDBASE prefix or "" if none
+    std::string              negative_prompt;      // original full negative
+    float                    base_ratio = 0.2f;    // unused for now
+    bool                     has_per_region_neg = false;
+};
+
+// Lightweight keyword sniff. Avoids building the full result when the
+// caller just wants to gate "is this a regional prompt at all?".
+bool detect_regional_keywords(const std::string& prompt);
+
+// Parse positive (+ negative). Always returns at least one region — if no
+// keywords are present, returns a single full-image region with the
+// original prompts verbatim. has_per_region_neg = true iff the negatives
+// differ across regions.
+RegionalPromptResult parse_regional_prompt(const std::string& positive,
+                                           const std::string& negative);
+
+// Build binary masks at latent resolution. Output shape [N, 1, lat_h, lat_w]
+// in `dtype` on `device`. Renormalised so every spatial position has
+// masks summing to 1.0; pixels not covered by any region (due to integer
+// rounding) get uniform 1/N.
+torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
+                                 int64_t lat_h, int64_t lat_w,
+                                 torch::Device device, c10::ScalarType dtype);
+
+// Active regional state shared by all cross-attention layers in one denoise.
+//
+// region_embeds:        [N, 77, embed_dim] bf16/fp16 — cond text embeddings
+//                       per region (the pipeline encodes each region's
+//                       prompt separately).
+// region_masks:         [N, 1, lat_h, lat_w] bf16/fp16 — spatial gating
+//                       mask, sums to 1 across N at every (y, x).
+// uncond_region_embeds: optional [N, 77, embed_dim]. Set when negatives
+//                       differ across regions. The cross-attn layer
+//                       uses these for the uncond half of CFG.
+// uncond_text_embeds:   optional [1, 77, embed_dim]. Used for the uncond
+//                       half when negatives are shared across regions —
+//                       a single SDPA pass, no compositing.
+//
+// Caching: cross-attention is called many times per denoise step (one per
+// SpatialTransformer block) at different spatial resolutions. We cache
+// the down-sampled masks by sequence length.
+class RegionalAttnState {
+public:
+    RegionalAttnState() = default;
+
+    bool                active = false;     // disabled by default
+    torch::Tensor       region_embeds;
+    torch::Tensor       region_masks;       // [N, 1, lat_h, lat_w]
+    torch::Tensor       uncond_region_embeds;
+    torch::Tensor       uncond_text_embeds;
+
+    // Get the per-region mask resized for an attention layer at the given
+    // sequence length (lat_h × lat_w → some lh × lw such that lh*lw == seq_len).
+    // The result is [N, 1, lh, lw], renormalised. Cached.
+    torch::Tensor mask_for_seq_len(int64_t seq_len);
+
+private:
+    struct CachedMask { int64_t seq_len; torch::Tensor mask; };
+    std::vector<CachedMask> cache_;
+};
+
+// Thread-local active state pointer. Set to non-null by the pipeline
+// during regional denoise; nullptr otherwise. The cross-attention layer
+// reads this once per call.
+RegionalAttnState* current_regional_state();
+void               set_current_regional_state(RegionalAttnState* s);
+
+// RAII guard: sets the thread-local on construction, clears on destruction.
+class RegionalScope {
+public:
+    explicit RegionalScope(RegionalAttnState* s) : prev_(current_regional_state()) {
+        set_current_regional_state(s);
+    }
+    ~RegionalScope() { set_current_regional_state(prev_); }
+    RegionalScope(const RegionalScope&) = delete;
+    RegionalScope& operator=(const RegionalScope&) = delete;
+private:
+    RegionalAttnState* prev_;
+};
+
+}  // namespace foxburrow

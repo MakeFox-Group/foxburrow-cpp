@@ -1,0 +1,186 @@
+#pragma once
+
+// VRAMRegistry — per-device source of truth for GPU-resident state.
+//
+// Every cache that can hold weights on a CUDA device (SDXL ComponentManager,
+// UpscalerCache, TaggerCache, BgremoverCache, override VAE files held in
+// vae_cache) registers each loaded item with the per-device registry. The
+// registry owns:
+//
+//   • Identity        — a unique Token per loaded item, with kind/family/
+//                       label so /vram can render it without each cache
+//                       having to expose internals.
+//   • Size            — bytes actually resident, MEASURED at register time
+//                       (cudaMemGetInfo delta around the load) — never a
+//                       hardcoded estimate.
+//   • Recency         — last_used updated on every touch; drives LRU.
+//   • Pin             — never-evict marker (operator-controlled).
+//   • Unload hook     — std::function<void()> the cache provides; the
+//                       registry calls this when evicting. The cache is
+//                       responsible for actually dropping the tensors and
+//                       calling empty_cache() inside the hook.
+//
+// Eviction is the registry's job alone — caches do not decide what to drop.
+// Callers ask the registry to make room (`reserve_for`) or to handle an OOM
+// (`recover_oom`); the registry picks the LRU non-active non-pinned entries,
+// invokes their unload hooks in order, and reports bytes freed.
+//
+// Concurrency: thread-safe. Held by Dispatcher::Worker (one per CUDA worker),
+// looked up via Dispatcher::vram_registry(device) for cross-thread loaders.
+
+#include "foxburrow/stage_peak_meter.hpp"
+
+#include <torch/torch.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace foxburrow {
+
+class VRAMRegistry {
+public:
+    using Token = std::uint64_t;
+    static constexpr Token kInvalidToken = 0;
+
+    // Identity + lifecycle metadata stored per resident entry.
+    struct Entry {
+        Token       token = kInvalidToken;
+        std::string family;             // "sdxl", "zimage", "upscaler", "tagger", "bgremover", "vae_override"
+        std::string subkind;            // for sdxl: "clip_l"/"clip_g"/"unet"/"vae"
+        std::string label;              // human-readable id (e.g. "xavier_v10", "RealESRGAN_x2plus")
+        std::size_t bytes = 0;          // measured at register
+        std::chrono::steady_clock::time_point loaded_at;
+        std::chrono::steady_clock::time_point last_used;
+        std::uint64_t access_count = 0; // real touch() count — drives frequency_factor
+        bool pinned = false;
+        std::function<void()> unload;   // called by registry on eviction
+    };
+
+    // Snapshot used by /vram and /gpus.
+    struct EntrySnapshot {
+        Token         token;
+        std::string   family;
+        std::string   subkind;
+        std::string   label;
+        std::size_t   bytes;
+        double        age_s;
+        double        idle_s;
+        std::uint64_t access_count;
+        double        score;   // current eviction score; lower = evict first
+        bool          pinned;
+    };
+
+    explicit VRAMRegistry(torch::Device device);
+
+    VRAMRegistry(const VRAMRegistry&) = delete;
+    VRAMRegistry& operator=(const VRAMRegistry&) = delete;
+
+    torch::Device device() const { return device_; }
+
+    // Register a freshly-loaded entry. The caller has just finished the load
+    // (weights on GPU). `bytes_measured` should be the actual cudaMemGetInfo
+    // delta from before-load to after-load on this device. Returns the Token
+    // that the caller will use to touch/pin/unregister.
+    Token register_entry(Entry e);
+
+    // Mark the entry "used now" — moves it to the front of the LRU list.
+    void touch(Token t);
+
+    // Set/clear pinned status. Pinned entries are never evicted.
+    void pin(Token t, bool pinned);
+
+    // Unregister WITHOUT calling unload (caller already dropped the state).
+    void forget(Token t);
+
+    // Force-unload one entry. Returns the bytes that were freed (the entry's
+    // recorded `bytes`), or 0 if the token was unknown.
+    std::size_t unload(Token t);
+
+    // Free space for an upcoming allocation. Walks LRU oldest-first, skipping
+    // pinned entries and any token in `active`, and unloads until either:
+    //   - cumulative_freed >= bytes_needed   (returns bytes_freed)
+    //   - nothing left to evict              (returns bytes_freed; caller
+    //                                         must decide whether to proceed)
+    // Always calls c10::cuda::CUDACachingAllocator::emptyCache() after at
+    // least one unload so the freed VRAM is actually returned to the OS.
+    std::size_t reserve_for(std::size_t bytes_needed,
+                            const std::unordered_set<Token>& active);
+
+    // OOM recovery: pick the single LRU non-active non-pinned entry, unload
+    // it, empty_cache, return bytes freed. Returns 0 when there is nothing
+    // left to free (caller must propagate the OOM). Designed to be called in
+    // a retry loop.
+    std::size_t recover_one_oom(const std::unordered_set<Token>& active);
+
+    // True if any non-active non-pinned entries remain.
+    bool has_evictable(const std::unordered_set<Token>& active) const;
+
+    // Current resident-byte total (sum of all entries on this device).
+    std::size_t bytes_resident() const;
+
+    // Bytes of resident state that an incoming request for `checkpoint_label`
+    // could reuse (zero PCIe reload). Counts:
+    //   - any SDXL component whose label matches checkpoint_label
+    //     (CLIP-L, CLIP-G, UNet, embedded VAE for this exact checkpoint)
+    //   - any standalone VAE (family="vae", subkind="standalone") — these
+    //     are operator-configured overrides shared across all SDXL
+    //     checkpoints, so they help every SDXL request regardless of
+    //     which checkpoint first loaded them
+    // This is the "byte-weighted locality score" the Scheduler uses to
+    // pick a worker. Higher = more PCIe transactions avoided.
+    std::size_t resident_bytes_for_sdxl(const std::string& checkpoint_label) const;
+
+    // Generic single-cache locality: bytes of an entry matching the given
+    // (family, label) — used for upscalers/taggers/bgremovers where each
+    // request asks for exactly one model. Returns 0 if not found.
+    std::size_t resident_bytes_for(const std::string& family,
+                                   const std::string& label) const;
+
+    // Free / total VRAM via cudaMemGetInfo on this device.
+    std::size_t free_vram() const;
+    std::size_t total_vram() const;
+
+    // Snapshot for /vram and /gpus. Oldest-last (most recent first).
+    std::vector<EntrySnapshot> snapshot() const;
+
+    // Stage peak meter for this device — fed by every stage that runs here.
+    StagePeakMeter& peaks() { return peaks_; }
+
+private:
+    // LRU ordering — we keep a list-like vector for O(1) at-front move via
+    // generation counters; the snapshot reads them sorted by `last_used`.
+    struct InternalEntry {
+        Entry e;
+    };
+
+    mutable std::shared_mutex mu_;
+    torch::Device   device_;
+    std::atomic<Token> next_token_{1};
+    std::unordered_map<Token, InternalEntry> entries_;
+    std::size_t     resident_bytes_ = 0;
+    StagePeakMeter  peaks_;
+};
+
+// Global per-device accessor. The Dispatcher creates one per Worker at
+// construction and registers it here; caches look up via this when they
+// need to register/touch/unload on a device they were called with. Returns
+// nullptr if no Worker for that device exists yet.
+VRAMRegistry* vram_registry_for(torch::Device device);
+
+// Internal: Dispatcher calls this once per Worker at construction.
+void install_vram_registry(VRAMRegistry* reg);
+
+// Internal: Dispatcher calls this on shutdown.
+void uninstall_vram_registry(VRAMRegistry* reg);
+
+}  // namespace foxburrow

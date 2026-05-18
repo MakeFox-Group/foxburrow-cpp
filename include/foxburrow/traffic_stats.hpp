@@ -1,0 +1,119 @@
+#pragma once
+
+// TrafficStats — per-(kind, model, gpu) rolling runtime statistics + per-kind
+// in-flight/queued/throughput counters.
+//
+// Read by:
+//   - RequestRouter           → predicted_runtime_ms() to forecast a worker's
+//                               free-by time for a candidate job.
+//   - CapacityAdvertiser      → snapshot() folded into /capacity JSON.
+//   - LayoutPlanner (phase 3) → weighted throughput scoring per template.
+//
+// Written by:
+//   - JobStore submit path    → on_submit()        (Queued)
+//   - Scheduler placement     → on_assigned()      (Queued → Assigned)
+//   - Worker on completion    → on_complete(...)   (Running → Done/Failed)
+//
+// Storage model:
+//   Per (kind, model, gpu) — a ring of the last N runtime samples.
+//   Per kind                — a wider ring of all recent runtimes (catch-all
+//                              fallback when a specific (model, gpu) hasn't
+//                              been seen yet on this worker).
+//   Per kind                — a deque of completion timestamps for the rolling
+//                              "completed in last hour" counter on /capacity.
+//   Per kind                — atomic in_flight, queued, completed_lifetime.
+//
+// Thread safety:
+//   Hot counters are atomics — on_submit/on_assigned/on_complete are lock-free
+//   on the counter side. Series mutation (push to ring) takes mu_ in unique
+//   mode; snapshot/predict take it in shared mode. With ~few-hundred-Hz peak
+//   request rate, contention is irrelevant.
+
+#include "foxburrow/job.hpp"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+
+namespace foxburrow {
+
+class TrafficStats {
+public:
+    explicit TrafficStats(std::size_t samples_per_series = 100,
+                          std::size_t samples_per_kind   = 400);
+
+    // ---- Lifecycle hooks ------------------------------------------------
+
+    // Increment queued count. Called from JobStore::insert path.
+    void on_submit(JobKind k);
+
+    // Move job from queued to in-flight. Called by Scheduler immediately
+    // before pushing to a worker queue. (We treat "assigned" as the start
+    // of in-flight wall-clock from the dispatcher's POV — the brief gap
+    // until the worker actually wakes is negligible vs runtime.)
+    void on_assigned(JobKind k);
+
+    // Record a completed (Done or Failed) job. runtime_ms is the
+    // worker-measured run time (started→completed). Failed jobs are also
+    // recorded so the histogram includes failure-mode latency.
+    void on_complete(JobKind k, const std::string& model,
+                     int worker_index, double runtime_ms);
+
+    // Decrement queued count without promotion (cancelled while Queued).
+    void on_cancelled(JobKind k);
+
+    // ---- Reads ----------------------------------------------------------
+
+    // Predicted runtime in ms for a future (kind, model, gpu) job.
+    // Fallback ladder:
+    //   1. p50 of the specific (kind, model, gpu) series, if ≥ 5 samples.
+    //   2. p50 of the per-kind catch-all series, if ≥ 5 samples.
+    //   3. Hard-coded conservative default for the kind.
+    double predicted_runtime_ms(JobKind k, const std::string& model,
+                                int worker_index) const;
+
+    // Snapshot of per-kind aggregate state for /capacity.
+    struct EndpointStats {
+        std::size_t in_flight           = 0;
+        std::size_t queued              = 0;
+        double      p50_ms              = 0.0;
+        double      p95_ms              = 0.0;
+        std::size_t completed_last_hour = 0;
+        std::size_t completed_lifetime  = 0;
+    };
+    std::array<EndpointStats, 5> snapshot() const;
+
+    // Cheap individual accessors (used by the Router).
+    std::size_t in_flight(JobKind k) const;
+    std::size_t queued(JobKind k) const;
+
+private:
+    static constexpr std::size_t kKindCount = 5;
+    static std::size_t kind_index(JobKind k) { return static_cast<std::size_t>(k); }
+
+    static std::string make_key(JobKind k, const std::string& model, int gpu);
+
+    // Compute percentile of a sample buffer. Returns 0.0 for empty.
+    static double percentile(const std::deque<double>& samples, double p);
+
+    std::array<std::atomic<std::size_t>, kKindCount> in_flight_{};
+    std::array<std::atomic<std::size_t>, kKindCount> queued_{};
+    std::array<std::atomic<std::size_t>, kKindCount> completed_lifetime_{};
+
+    mutable std::shared_mutex mu_;
+    std::unordered_map<std::string, std::deque<double>> series_;
+    std::array<std::deque<double>,                                          kKindCount> kind_series_;
+    std::array<std::deque<std::chrono::steady_clock::time_point>,           kKindCount> completions_;
+
+    const std::size_t samples_per_series_;
+    const std::size_t samples_per_kind_;
+};
+
+TrafficStats& global_traffic_stats();
+
+}  // namespace foxburrow

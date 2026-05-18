@@ -1,0 +1,105 @@
+#pragma once
+
+// VAECache — global, per-(file, prefix, device) cache of loaded AutoencoderKL
+// modules. Centralises VAE residency so that:
+//
+//   • Multiple SDXL checkpoints using the SAME override VAE (e.g.
+//     sdxl-vae-fp16-fix) only load it ONCE per device, not once per
+//     checkpoint.
+//   • Cross-GPU VAE handoff is trivial — request the VAE on any target
+//     device and the cache loads it there if not already resident.
+//   • VRAMRegistry sees every loaded VAE as a first-class entry with
+//     measured bytes, last_used, access_count, score.
+//
+// Every load registers with the per-device VRAMRegistry (looked up via the
+// global table) so the registry's LRU eviction can drop the VAE when
+// memory pressure rises. The unload hook clears the cache entry.
+
+#include "foxburrow/safetensors.hpp"
+#include "foxburrow/vae.hpp"
+#include "foxburrow/vram_registry.hpp"
+
+#include <torch/torch.h>
+
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+
+namespace foxburrow {
+
+// A handle to a loaded VAE. Both fields are valid for the lifetime of the
+// returned struct; the underlying AutoencoderKL is held by the cache (the
+// torch::nn module is internally reference-counted, so passing this around
+// is cheap).
+struct LoadedVAE {
+    AutoencoderKL          model{nullptr};
+    VRAMRegistry::Token    token = VRAMRegistry::kInvalidToken;
+    torch::Device          device{torch::kCPU};
+    std::string            label;   // operator-friendly id (file stem)
+};
+
+class VAECache {
+public:
+    // Get-or-load the VAE encoded under `prefix` in `weights`, on `device`.
+    // `prefix == ""` is the standalone-file convention (encoder.*, decoder.*);
+    // `prefix == "first_stage_model."` is the embedded-in-SDXL convention.
+    // `label` is the human-readable id shown in /vram (typically the
+    // checkpoint short-name for embedded, the override file stem otherwise).
+    //
+    // Threadsafe. Repeated calls with the same (weights_ptr, prefix, device)
+    // return the same module without reloading; the registry's last_used is
+    // touched on every hit.
+    LoadedVAE get(const std::shared_ptr<SafetensorsFile>& weights,
+                  const std::string& prefix,
+                  torch::Device device,
+                  std::string label);
+
+    // Force-drop a specific entry (used by the registry's unload hook when
+    // it evicts).
+    void drop(SafetensorsFile* file_ptr, const std::string& prefix,
+              torch::Device device);
+
+    // Cheap query: is the (file, prefix, device) entry currently loaded?
+    // The cross-GPU VAE handoff picker uses this to prefer aux devices
+    // that already have the requested VAE resident — saving the 320 MiB
+    // load that would otherwise hit PCIe.
+    bool has_entry(SafetensorsFile* file_ptr, const std::string& prefix,
+                   torch::Device device) const;
+
+private:
+    struct Key {
+        const SafetensorsFile* file;
+        std::string            prefix;
+        std::string            device_str;
+        bool operator==(const Key& o) const {
+            return file == o.file && prefix == o.prefix && device_str == o.device_str;
+        }
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const noexcept {
+            return std::hash<const void*>{}(k.file)
+                 ^ (std::hash<std::string>{}(k.prefix) << 1)
+                 ^ (std::hash<std::string>{}(k.device_str) << 2);
+        }
+    };
+    struct Entry {
+        AutoencoderKL       model{nullptr};
+        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+        std::string         label;
+        // Pinned the safetensors file so it can't be deallocated while we
+        // hold a reference to its raw pointer in the key.
+        std::shared_ptr<SafetensorsFile> weights;
+    };
+
+    mutable std::shared_mutex mu_;
+    std::unordered_map<Key, Entry, KeyHash> by_key_;
+    // Per-key load mutex so two concurrent get() calls for the same key
+    // serialize on the load without serialising unrelated loads.
+    std::unordered_map<Key, std::shared_ptr<std::mutex>, KeyHash> load_locks_;
+};
+
+VAECache& global_vae_cache();
+
+}  // namespace foxburrow

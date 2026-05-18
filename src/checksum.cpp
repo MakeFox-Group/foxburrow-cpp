@@ -1,0 +1,167 @@
+#include "foxburrow/checksum.hpp"
+
+#include <openssl/evp.h>
+
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace foxburrow {
+
+namespace {
+
+std::string hex_digest(const unsigned char* d, unsigned int n) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(n * 2, '\0');
+    for (unsigned i = 0; i < n; ++i) {
+        out[2 * i]     = kHex[d[i] >> 4];
+        out[2 * i + 1] = kHex[d[i] & 0xF];
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string sha256_file(const std::filesystem::path& path,
+                        std::size_t chunk_bytes,
+                        const std::function<bool(std::uintmax_t, std::uintmax_t)>& progress)
+{
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return {};
+
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!ctx || !EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr)) {
+        std::fclose(fp);
+        return {};
+    }
+
+    std::uintmax_t total = std::filesystem::file_size(path);
+    std::uintmax_t done = 0;
+    std::vector<unsigned char> buf(chunk_bytes);
+
+    while (true) {
+        std::size_t n = std::fread(buf.data(), 1, buf.size(), fp);
+        if (n == 0) break;
+        if (!EVP_DigestUpdate(ctx.get(), buf.data(), n)) {
+            std::fclose(fp);
+            return {};
+        }
+        done += n;
+        if (progress && !progress(done, total)) {
+            std::fclose(fp);
+            return {};
+        }
+    }
+    std::fclose(fp);
+
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digest_len = 0;
+    if (!EVP_DigestFinal_ex(ctx.get(), digest, &digest_len)) return {};
+    return hex_digest(digest, digest_len);
+}
+
+std::optional<SafetensorsHashes> compute_safetensors_hashes(
+    const std::filesystem::path& path,
+    std::size_t chunk_bytes,
+    const std::function<bool(std::uintmax_t, std::uintmax_t)>& progress)
+{
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return std::nullopt;
+
+    // Parse the 8-byte little-endian header length so we know where the data
+    // section starts. If the file isn't a valid safetensors (too short, header
+    // length absurdly large) we still compute sha256_full and just leave
+    // sha256_data empty.
+    std::uint64_t header_len = 0;
+    bool have_header_offset = false;
+    std::uintmax_t data_start = 0;
+    {
+        unsigned char prefix[8];
+        if (std::fread(prefix, 1, 8, fp) == 8) {
+            // little-endian u64
+            for (int i = 0; i < 8; ++i) {
+                header_len |= static_cast<std::uint64_t>(prefix[i]) << (i * 8);
+            }
+            // Cap at 256 MiB — anything larger is almost certainly garbage.
+            if (header_len > 0 && header_len < (256ULL * 1024 * 1024)) {
+                data_start = 8ULL + header_len;
+                have_header_offset = true;
+            }
+        }
+        // Rewind for the main read.
+        std::rewind(fp);
+    }
+
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> full_ctx(
+        EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> data_ctx(
+        EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!full_ctx || !data_ctx ||
+        !EVP_DigestInit_ex(full_ctx.get(), EVP_sha256(), nullptr) ||
+        !EVP_DigestInit_ex(data_ctx.get(), EVP_sha256(), nullptr))
+    {
+        std::fclose(fp);
+        return std::nullopt;
+    }
+
+    std::error_code ec;
+    const std::uintmax_t total = std::filesystem::file_size(path, ec);
+    std::uintmax_t done = 0;
+    std::vector<unsigned char> buf(chunk_bytes);
+
+    while (true) {
+        const std::size_t n = std::fread(buf.data(), 1, buf.size(), fp);
+        if (n == 0) break;
+
+        if (!EVP_DigestUpdate(full_ctx.get(), buf.data(), n)) {
+            std::fclose(fp);
+            return std::nullopt;
+        }
+
+        // Update the data-section context with whatever portion of this
+        // chunk falls past the JSON header boundary. Two-buffer logic:
+        // if the chunk straddles the boundary, hash only the tail.
+        if (have_header_offset) {
+            if (done + n <= data_start) {
+                // Entire chunk is in the header — skip.
+            } else if (done >= data_start) {
+                // Entire chunk is in the data section.
+                if (!EVP_DigestUpdate(data_ctx.get(), buf.data(), n)) {
+                    std::fclose(fp);
+                    return std::nullopt;
+                }
+            } else {
+                // Chunk straddles. Skip the first (data_start - done) bytes.
+                const std::size_t skip = static_cast<std::size_t>(data_start - done);
+                if (!EVP_DigestUpdate(data_ctx.get(),
+                                      buf.data() + skip, n - skip))
+                {
+                    std::fclose(fp);
+                    return std::nullopt;
+                }
+            }
+        }
+
+        done += n;
+        if (progress && !progress(done, total)) {
+            std::fclose(fp);
+            return std::nullopt;
+        }
+    }
+    std::fclose(fp);
+
+    SafetensorsHashes out;
+    unsigned char d[EVP_MAX_MD_SIZE];
+    unsigned int dn = 0;
+    if (!EVP_DigestFinal_ex(full_ctx.get(), d, &dn)) return std::nullopt;
+    out.sha256_full = hex_digest(d, dn);
+    if (have_header_offset) {
+        if (!EVP_DigestFinal_ex(data_ctx.get(), d, &dn)) return std::nullopt;
+        out.sha256_data = hex_digest(d, dn);
+    }
+    return out;
+}
+
+}  // namespace foxburrow

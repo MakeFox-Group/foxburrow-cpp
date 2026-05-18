@@ -1,0 +1,625 @@
+#include "foxburrow/model_registry.hpp"
+
+#include "foxburrow/checksum.hpp"
+#include "foxburrow/safetensors.hpp"
+
+#include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <fstream>
+
+namespace foxburrow {
+
+namespace {
+
+std::string to_lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::int64_t file_mtime_ns(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto ftime = std::filesystem::last_write_time(p, ec);
+    if (ec) return 0;
+    // Convert file_clock to system epoch ns; portable-ish via duration_cast.
+    auto sys = std::chrono::file_clock::to_sys(ftime);
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(sys.time_since_epoch()).count();
+}
+
+// Read the JSON header of a safetensors file without mapping the data section.
+// Returns parsed JSON; empty object on failure.
+nlohmann::json read_safetensors_header(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return nlohmann::json::object();
+    std::uint64_t header_len = 0;
+    f.read(reinterpret_cast<char*>(&header_len), 8);
+    if (!f || header_len == 0 || header_len > (256ULL * 1024 * 1024)) {
+        return nlohmann::json::object();
+    }
+    std::string buf;
+    buf.resize(header_len);
+    f.read(buf.data(), static_cast<std::streamsize>(header_len));
+    if (!f) return nlohmann::json::object();
+    try {
+        return nlohmann::json::parse(buf);
+    } catch (...) {
+        return nlohmann::json::object();
+    }
+}
+
+// Pull the first integer in a "[a,b,c]" JSON shape list. Helper for cheap
+// shape probes on the safetensors header without materializing anything.
+int shape_at(const nlohmann::json& entry, std::size_t idx) {
+    if (!entry.is_object() || !entry.contains("shape")) return -1;
+    const auto& s = entry["shape"];
+    if (!s.is_array() || idx >= s.size()) return -1;
+    return s[idx].get<int>();
+}
+
+// Classify a safetensors header (already loaded as JSON) into a ModelKind +
+// extract any per-kind markers. Forge's classification heuristics:
+//   SDXL:    has conditioner.embedders.0 AND .1 (or label_emb in the UNet)
+//   SD1.5:   has cond_stage_model.* (single CLIP-L) and model.diffusion_model.*
+//   LoRA:    has lora_unet_*, lora_te*, no model.diffusion_model.* keys
+//   LoRA arch (sdxl vs sd15): inferred from cross-attn context_dim — SDXL is
+//                             2048, SD1.5 is 768 — visible in any
+//                             lora_unet_*.attn2.to_k.lora_down.weight shape.
+void classify(const nlohmann::json& header, ModelEntry& out) {
+    bool has_unet_keys = false;
+    bool has_lora_keys = false;
+    bool has_sdxl_clip_g = false;
+    bool has_sdxl_label_emb = false;
+    bool has_sd15_cond_stage = false;
+    int lora_cross_attn_context_dim = -1;
+
+    // Z-Image discriminators:
+    bool zi_dit_x_embedder = false;     // S3-DiT signature: top-level x_embedder.weight
+    bool zi_dit_refiner    = false;     // noise_refiner.* or context_refiner.*
+    bool zi_vae_decoder    = false;     // top-level decoder.conv_in.* (no SGM prefix)
+    int  zi_vae_latent_ch  = -1;        // from decoder.conv_in.weight shape[1]
+    bool zi_qwen3_embed    = false;     // model.embed_tokens.weight present
+    int  zi_qwen3_vocab    = -1;        // from model.embed_tokens.weight shape[0]
+    bool zi_lora_keys      = false;     // diffusion_model.layers.N.<x>.lora_A/B.weight
+
+    for (auto it = header.begin(); it != header.end(); ++it) {
+        const std::string& k = it.key();
+        if (k == "__metadata__") continue;
+        if (k == "v_pred")  out.sdxl_v_pred = true;
+        if (k == "ztsnr")   out.sdxl_ztsnr = true;
+
+        if (k.rfind("model.diffusion_model.", 0) == 0) {
+            has_unet_keys = true;
+            if (k.rfind("model.diffusion_model.label_emb.", 0) == 0) {
+                has_sdxl_label_emb = true;
+            }
+        }
+        if (k.rfind("conditioner.embedders.1.", 0) == 0)   has_sdxl_clip_g = true;
+        if (k.rfind("cond_stage_model.", 0) == 0)          has_sd15_cond_stage = true;
+
+        if (k.rfind("lora_unet_", 0) == 0 ||
+            k.rfind("lora_te1_", 0) == 0 ||
+            k.rfind("lora_te2_", 0) == 0 ||
+            k.rfind("lora_te_",  0) == 0)
+        {
+            has_lora_keys = true;
+            if (lora_cross_attn_context_dim < 0 &&
+                k.find("attn2_to_k.lora_down.weight") != std::string::npos)
+            {
+                lora_cross_attn_context_dim = shape_at(it.value(), 1);
+            }
+        }
+
+        // Z-Image DiT signatures. Two file variants exist in the wild:
+        //   * Comfy-Org split files: bare keys (e.g. "x_embedder.weight")
+        //   * ComfyUI full-checkpoint / FP8 variants: "model.diffusion_model." prefix
+        const auto matches_dit_x = (k == "x_embedder.weight" || k == "x_embedder.bias" ||
+                                    k == "model.diffusion_model.x_embedder.weight" ||
+                                    k == "model.diffusion_model.x_embedder.bias");
+        const auto matches_dit_refiner = (k.rfind("noise_refiner.", 0) == 0 ||
+                                          k.rfind("context_refiner.", 0) == 0 ||
+                                          k.rfind("model.diffusion_model.noise_refiner.", 0) == 0 ||
+                                          k.rfind("model.diffusion_model.context_refiner.", 0) == 0);
+        if (matches_dit_x)       zi_dit_x_embedder = true;
+        if (matches_dit_refiner) zi_dit_refiner    = true;
+
+        // Z-Image (Flux) VAE: top-level decoder.* without first_stage_model prefix.
+        if (k == "decoder.conv_in.weight") {
+            zi_vae_decoder = true;
+            zi_vae_latent_ch = shape_at(it.value(), 1);  // [out, in, k, k]
+        }
+        if (k.rfind("decoder.", 0) == 0 || k.rfind("encoder.", 0) == 0) {
+            // Could be Flux VAE — promotes if we also have the conv_in signature.
+            if (k == "decoder.conv_in.weight" || k == "encoder.conv_in.weight") {
+                if (!zi_vae_decoder && k == "decoder.conv_in.weight") {
+                    zi_vae_decoder = true;
+                    zi_vae_latent_ch = shape_at(it.value(), 1);
+                }
+            }
+        }
+
+        // Qwen3-4B text encoder: model.embed_tokens.weight + model.layers.*
+        if (k == "model.embed_tokens.weight") {
+            zi_qwen3_embed = true;
+            zi_qwen3_vocab = shape_at(it.value(), 0);
+        }
+
+        // Z-Image LoRA: diffusion_model.layers.N.<target>.lora_A/B.weight
+        // (No `model.` prefix, no `lora_unet_` prefix — distinguishes from SDXL.)
+        if (k.rfind("diffusion_model.layers.", 0) == 0 &&
+            (k.find(".lora_A.weight") != std::string::npos ||
+             k.find(".lora_B.weight") != std::string::npos))
+        {
+            zi_lora_keys = true;
+        }
+    }
+
+    // ---- Z-Image LoRA classification (before generic LoRA) ----
+    if (zi_lora_keys && !has_unet_keys && !has_lora_keys) {
+        out.kind = ModelKind::LoRA;
+        out.lora_arch = "zimage";
+        return;
+    }
+
+    // ---- Z-Image classification ----
+    if (zi_dit_x_embedder || zi_dit_refiner) {
+        out.kind = ModelKind::ZImageDiT;
+        return;
+    }
+    if (zi_vae_decoder && zi_vae_latent_ch == 16) {
+        out.kind = ModelKind::ZImageVAE;
+        return;
+    }
+    if (zi_qwen3_embed && zi_qwen3_vocab == 151936) {
+        out.kind = ModelKind::ZImageTextEncoder;
+        return;
+    }
+
+    // ---- SDXL/SD1.5/LoRA classification ----
+    if (has_lora_keys && !has_unet_keys) {
+        out.kind = ModelKind::LoRA;
+        if (lora_cross_attn_context_dim == 2048) out.lora_arch = "sdxl";
+        else if (lora_cross_attn_context_dim == 768) out.lora_arch = "sd15";
+        else out.lora_arch = "sdxl";
+    } else if (has_unet_keys && (has_sdxl_clip_g || has_sdxl_label_emb)) {
+        out.kind = ModelKind::SDXLCheckpoint;
+    } else if (has_unet_keys && has_sd15_cond_stage) {
+        out.kind = ModelKind::SD15Checkpoint;
+    } else if (has_unet_keys) {
+        out.kind = ModelKind::SDXLCheckpoint;
+    } else {
+        out.kind = ModelKind::Unknown;
+    }
+}
+
+}  // namespace
+
+ModelRegistry::ModelRegistry(Config cfg) : cfg_(std::move(cfg)) {
+    // FpCaches are created lazily per-subdirectory during scan(). This way
+    // /loras/style/.fpcache and /loras/character/.fpcache are independent
+    // files — moving or renaming a category subtree never invalidates the
+    // fingerprints of other categories.
+}
+
+FpCache* ModelRegistry::cache_for_dir(const std::filesystem::path& dir) {
+    const std::string key = dir.string();
+    std::lock_guard lk(caches_mu_);
+    auto it = dir_to_cache_.find(key);
+    if (it != dir_to_cache_.end()) return it->second;
+    auto c = std::make_unique<FpCache>(dir);
+    c->load();
+    FpCache* raw = c.get();
+    dir_to_cache_[key] = raw;
+    caches_.push_back(std::move(c));
+    return raw;
+}
+
+ModelRegistry::~ModelRegistry() {
+    stopping_ = true;
+    q_cv_.notify_all();
+    for (auto& t : hashers_) if (t.joinable()) t.join();
+}
+
+void ModelRegistry::start() {
+    if (started_.exchange(true)) return;
+
+    // Scan synchronously: stats are cheap, no I/O reads on file bodies yet.
+    auto t0 = std::chrono::steady_clock::now();
+    for (const auto& d : cfg_.checkpoint_dirs) scan_directory(d, ModelKind::SDXLCheckpoint);
+    for (const auto& d : cfg_.lora_dirs)       scan_directory(d, ModelKind::LoRA);
+    for (const auto& d : cfg_.zimage_dirs)     scan_directory(d, ModelKind::Unknown);
+    auto t1 = std::chrono::steady_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+    std::size_t total = 0, ready = 0;
+    {
+        std::shared_lock lock(mu_);
+        total = by_path_.size();
+        for (const auto& [_, e] : by_path_) if (e->status == HashStatus::Ready) ++ready;
+    }
+    spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash)",
+                 total, ms, ready, total - ready);
+
+    // Start hasher threads.
+    for (int i = 0; i < std::max(1, cfg_.hasher_threads); ++i) {
+        hashers_.emplace_back(&ModelRegistry::hasher_loop, this);
+    }
+}
+
+void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind hint) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        spdlog::warn("registry: not a directory: {}", dir.string());
+        return;
+    }
+
+    for (auto& de : std::filesystem::recursive_directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!de.is_regular_file(ec)) continue;
+        if (de.path().extension() != ".safetensors") continue;
+
+        // Per-subdirectory fpcache: each containing directory gets its own
+        // .fpcache file so categories stay independent at 200k+ entries.
+        auto* cache = cache_for_dir(de.path().parent_path());
+
+        auto e = std::make_shared<ModelEntry>();
+        e->path = de.path();
+        e->name = de.path().stem().string();
+        e->size_bytes = std::filesystem::file_size(de.path(), ec);
+        e->mtime_ns = file_mtime_ns(de.path());
+        e->kind = hint;  // refined after header inspection
+
+        // Check fpcache for a still-valid entry. Schema v2 requires both
+        // the full-file sha256 AND the data-section sha256 to be cached so
+        // we don't have to re-read every LoRA after a schema bump.
+        bool cached_ready = false;
+        if (cache) {
+            const std::string fname = de.path().filename().string();
+            auto row = cache->get(fname);
+            const bool size_mtime_match =
+                row && row->size == e->size_bytes && row->mtime_ns == e->mtime_ns;
+            auto vit = row ? row->extras.find("v") : decltype(row->extras.find("v")){};
+            const bool schema_ok = row && vit != row->extras.end() && vit->second == "2";
+            if (size_mtime_match && schema_ok && !row->sha256.empty()) {
+                e->sha256 = row->sha256;
+                auto sd = row->extras.find("sha256_data");
+                if (sd != row->extras.end()) e->sha256_data = sd->second;
+                auto vp = row->extras.find("v_pred");      if (vp != row->extras.end()) e->sdxl_v_pred = (vp->second == "1");
+                auto zt = row->extras.find("ztsnr");       if (zt != row->extras.end()) e->sdxl_ztsnr  = (zt->second == "1");
+                auto la = row->extras.find("lora_arch");   if (la != row->extras.end()) e->lora_arch = la->second;
+                auto md = row->extras.find("metadata");    if (md != row->extras.end()) e->metadata_json = md->second;
+                auto kk = row->extras.find("kind");
+                if (kk != row->extras.end()) {
+                    if      (kk->second == "sdxl")  e->kind = ModelKind::SDXLCheckpoint;
+                    else if (kk->second == "sd15")  e->kind = ModelKind::SD15Checkpoint;
+                    else if (kk->second == "lora")  e->kind = ModelKind::LoRA;
+                    else if (kk->second == "zi_dit") e->kind = ModelKind::ZImageDiT;
+                    else if (kk->second == "zi_vae") e->kind = ModelKind::ZImageVAE;
+                    else if (kk->second == "zi_te")  e->kind = ModelKind::ZImageTextEncoder;
+                }
+                e->status = HashStatus::Ready;
+                cached_ready = true;
+            }
+        }
+
+        // Register in maps.
+        {
+            std::unique_lock lock(mu_);
+            const std::string lname = to_lower(e->name);
+            by_path_[de.path().string()] = e;
+            if (e->kind == ModelKind::LoRA) {
+                lora_by_lname_[lname] = e;
+            } else if (e->kind == ModelKind::SDXLCheckpoint ||
+                       e->kind == ModelKind::SD15Checkpoint ||
+                       e->kind == ModelKind::ZImageDiT) {
+                // Z-Image DiT is the user-visible "checkpoint" for the family;
+                // VAE/text_encoder are auto-discovered separately.
+                ckpt_by_lname_[lname] = e;
+            }
+            // Unknown / ZImageVAE / ZImageTextEncoder kinds wait for the hasher
+            // to classify; they go into by_path_ but aren't user-selectable by
+            // short-name. The pipeline pulls them via first_zimage_vae() etc.
+        }
+
+        if (!cached_ready) {
+            std::lock_guard ql(q_mu_);
+            queue_.push_back(e);
+            q_cv_.notify_one();
+        }
+    }
+}
+
+void ModelRegistry::hasher_loop() {
+    while (true) {
+        std::shared_ptr<ModelEntry> e;
+        {
+            std::unique_lock lock(q_mu_);
+            q_cv_.wait(lock, [&]{ return stopping_ || !queue_.empty(); });
+            if (stopping_ && queue_.empty()) return;
+            e = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        process_entry(std::move(e));
+    }
+}
+
+void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
+    {
+        std::unique_lock lock(mu_);
+        e->status = HashStatus::Hashing;
+    }
+
+    // Inspect safetensors header (fast — just reads first N MB at most).
+    auto header = read_safetensors_header(e->path);
+    if (!header.is_object() || header.empty()) {
+        std::unique_lock lock(mu_);
+        e->status = HashStatus::Failed;
+        ready_cv_.notify_all();
+        return;
+    }
+    classify(header, *e);
+
+    // Pull the kohya `__metadata__` block while we still have the parsed
+    // header in hand. The block is conventionally an object whose values
+    // are all strings (kohya nests JSON-as-strings); we keep the whole
+    // object verbatim as a JSON string for downstream consumers (trigger
+    // words, training set, dataset hashes, etc.).
+    if (header.contains("__metadata__") && header["__metadata__"].is_object()
+        && !header["__metadata__"].empty())
+    {
+        e->metadata_json = header["__metadata__"].dump();
+    }
+
+    // Compute both A1111/Forge hashes in a single read pass.
+    //   sha256       full-file (A1111 UI / `cache.json` "sha256")
+    //   sha256_data  data-section only (kohya/AddNet/civitai AutoV2)
+    auto hashes = compute_safetensors_hashes(e->path);
+    if (!hashes || hashes->sha256_full.empty()) {
+        std::unique_lock lock(mu_);
+        e->status = HashStatus::Failed;
+        ready_cv_.notify_all();
+        return;
+    }
+
+    // Persist to the file's own subdirectory .fpcache (per-subdir, not
+    // top-level — categories stay independent at 200k+ entries).
+    if (auto* cache = cache_for_dir(e->path.parent_path())) {
+        FpRow r;
+        r.file = e->path.filename().string();
+        r.size = e->size_bytes;
+        r.mtime_ns = e->mtime_ns;
+        r.sha256 = hashes->sha256_full;
+        r.extras["v"] = "2";
+        if (!hashes->sha256_data.empty()) {
+            r.extras["sha256_data"] = hashes->sha256_data;
+        }
+        if      (e->kind == ModelKind::SDXLCheckpoint)    r.extras["kind"] = "sdxl";
+        else if (e->kind == ModelKind::SD15Checkpoint)    r.extras["kind"] = "sd15";
+        else if (e->kind == ModelKind::LoRA)              r.extras["kind"] = "lora";
+        else if (e->kind == ModelKind::ZImageDiT)         r.extras["kind"] = "zi_dit";
+        else if (e->kind == ModelKind::ZImageVAE)         r.extras["kind"] = "zi_vae";
+        else if (e->kind == ModelKind::ZImageTextEncoder) r.extras["kind"] = "zi_te";
+        if (e->sdxl_v_pred) r.extras["v_pred"] = "1";
+        if (e->sdxl_ztsnr)  r.extras["ztsnr"]  = "1";
+        if (!e->lora_arch.empty()) r.extras["lora_arch"] = e->lora_arch;
+        if (!e->metadata_json.empty()) r.extras["metadata"] = e->metadata_json;
+        cache->put(r);
+    }
+
+    // Promote into kind-specific maps now that we know the type.
+    {
+        std::unique_lock lock(mu_);
+        e->sha256 = hashes->sha256_full;
+        e->sha256_data = hashes->sha256_data;
+        e->status = HashStatus::Ready;
+        const std::string lname = to_lower(e->name);
+        if (e->kind == ModelKind::SDXLCheckpoint ||
+            e->kind == ModelKind::SD15Checkpoint ||
+            e->kind == ModelKind::ZImageDiT) {
+            ckpt_by_lname_[lname] = e;
+        } else if (e->kind == ModelKind::LoRA) {
+            lora_by_lname_[lname] = e;
+        }
+    }
+    ready_cv_.notify_all();
+    // (Pre-existing dangling-pointer bug fixed: build the kind label as a
+    // std::string so the LoRA branch's temporary string outlives the log
+    // call — the old `.c_str()` of a temporary was UB.)
+    std::string kind_str;
+    switch (e->kind) {
+        case ModelKind::SDXLCheckpoint:    kind_str = "sdxl"; break;
+        case ModelKind::SD15Checkpoint:    kind_str = "sd15"; break;
+        case ModelKind::ZImageDiT:         kind_str = "zimage/dit"; break;
+        case ModelKind::ZImageVAE:         kind_str = "zimage/vae"; break;
+        case ModelKind::ZImageTextEncoder: kind_str = "zimage/qwen3"; break;
+        case ModelKind::LoRA:
+            kind_str = e->lora_arch.empty() ? "lora" : "lora/" + e->lora_arch;
+            break;
+        default:                            kind_str = "unknown"; break;
+    }
+    spdlog::info("registry: hashed {} ({}, {:.2f} MiB) [{}]",
+                 e->path.filename().string(), kind_str,
+                 e->size_bytes / (1024.0 * 1024.0),
+                 e->sha256.substr(0, 10));
+}
+
+std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) const {
+    const std::string lname = to_lower(std::string(name));
+    std::shared_lock lock(mu_);
+    auto it = ckpt_by_lname_.find(lname);
+    if (it == ckpt_by_lname_.end()) return std::nullopt;
+    return *it->second;
+}
+
+std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const {
+    const std::string lname = to_lower(std::string(name));
+    std::shared_lock lock(mu_);
+    auto it = lora_by_lname_.find(lname);
+    if (it == lora_by_lname_.end()) return std::nullopt;
+    return *it->second;
+}
+
+std::optional<ModelEntry> ModelRegistry::await_ready(
+    const std::filesystem::path& path, std::chrono::milliseconds timeout)
+{
+    std::shared_ptr<ModelEntry> e;
+    {
+        std::shared_lock lock(mu_);
+        auto it = by_path_.find(path.string());
+        if (it == by_path_.end()) return std::nullopt;
+        e = it->second;
+    }
+    if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) return *e;
+
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    if (!ready_cv_.wait_for(lock, timeout, [&]{
+        return e->status == HashStatus::Ready || e->status == HashStatus::Failed;
+    })) {
+        return *e;
+    }
+    return *e;
+}
+
+void ModelRegistry::prioritize(const std::filesystem::path& path) {
+    std::lock_guard ql(q_mu_);
+    // Linear walk is fine — backlog size is bounded by the file count under
+    // the configured model dirs (hundreds of thousands at most), and this
+    // path only runs when a live request hits an un-hashed dependency.
+    auto it = std::find_if(queue_.begin(), queue_.end(),
+        [&path](const std::shared_ptr<ModelEntry>& e) {
+            return e->path == path;
+        });
+    if (it == queue_.end()) return;     // not queued (already hashing or terminal)
+    if (it == queue_.begin()) return;   // already at front
+    auto e = std::move(*it);
+    queue_.erase(it);
+    queue_.push_front(std::move(e));
+    q_cv_.notify_one();
+}
+
+ModelRegistry::Stats ModelRegistry::stats() const {
+    Stats s;
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind == ModelKind::SDXLCheckpoint) {
+            ++s.total_checkpoints;
+            if (e->status == HashStatus::Ready) ++s.ready_checkpoints;
+        } else if (e->kind == ModelKind::LoRA) {
+            ++s.total_loras;
+            if (e->status == HashStatus::Ready) ++s.ready_loras;
+        }
+        if (e->status == HashStatus::Failed) ++s.failed;
+    }
+    return s;
+}
+
+std::vector<std::string> ModelRegistry::checkpoint_names() const {
+    std::vector<std::string> out;
+    std::shared_lock lock(mu_);
+    out.reserve(ckpt_by_lname_.size());
+    for (auto& [_, e] : ckpt_by_lname_) out.push_back(e->name);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<std::string> ModelRegistry::lora_names() const {
+    std::vector<std::string> out;
+    std::shared_lock lock(mu_);
+    out.reserve(lora_by_lname_.size());
+    for (auto& [_, e] : lora_by_lname_) out.push_back(e->name);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<ModelEntry> ModelRegistry::list_checkpoints_of_kind(ModelKind kind) const {
+    std::vector<ModelEntry> out;
+    std::shared_lock lock(mu_);
+    out.reserve(ckpt_by_lname_.size());
+    for (auto& [_, e] : ckpt_by_lname_) {
+        if (e->kind == kind) out.push_back(*e);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
+    return out;
+}
+
+std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::string_view arch) const {
+    std::vector<ModelEntry> out;
+    std::shared_lock lock(mu_);
+    out.reserve(lora_by_lname_.size());
+    for (auto& [_, e] : lora_by_lname_) {
+        if (arch.empty() || e->lora_arch == arch) out.push_back(*e);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
+    return out;
+}
+
+std::vector<ModelEntry> ModelRegistry::list_all() const {
+    std::vector<ModelEntry> out;
+    std::shared_lock lock(mu_);
+    out.reserve(by_path_.size());
+    for (auto& [_, e] : by_path_) out.push_back(*e);
+    std::sort(out.begin(), out.end(),
+              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
+    return out;
+}
+
+// ---- Z-Image helpers ----
+
+std::optional<ModelEntry> ModelRegistry::find_zimage_dit(std::string_view name) const {
+    const std::string lname = to_lower(std::string(name));
+    std::shared_lock lock(mu_);
+    auto it = ckpt_by_lname_.find(lname);
+    if (it == ckpt_by_lname_.end()) return std::nullopt;
+    if (it->second->kind != ModelKind::ZImageDiT) return std::nullopt;
+    return *it->second;
+}
+
+std::optional<ModelEntry> ModelRegistry::first_zimage_vae() const {
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind == ModelKind::ZImageVAE && e->status == HashStatus::Ready) {
+            return *e;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<ModelEntry> ModelRegistry::first_zimage_text_encoder(
+    ZImageTEPref pref) const
+{
+    // When multiple Qwen3 variants are available (bf16 + fp8_mixed):
+    //   Smallest — fp8 fits on the 8 GB card; bf16 doesn't.
+    //   Largest  — full bf16 for highest-quality runs on big GPUs.
+    //   Auto     — same as Smallest for now (callers should pick explicitly).
+    std::shared_lock lock(mu_);
+    std::optional<ModelEntry> best;
+    const bool want_larger = (pref == ZImageTEPref::Largest);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind != ModelKind::ZImageTextEncoder) continue;
+        if (e->status != HashStatus::Ready) continue;
+        if (!best ||
+            (want_larger  ? e->size_bytes > best->size_bytes
+                          : e->size_bytes < best->size_bytes))
+        {
+            best = *e;
+        }
+    }
+    return best;
+}
+
+std::vector<ModelEntry> ModelRegistry::list_zimage_dits() const {
+    std::vector<ModelEntry> out;
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : ckpt_by_lname_) {
+        if (e->kind == ModelKind::ZImageDiT) out.push_back(*e);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
+    return out;
+}
+
+}  // namespace foxburrow

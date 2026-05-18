@@ -1,0 +1,198 @@
+#pragma once
+
+#include "foxburrow/fp_cache.hpp"
+#include "foxburrow/model_family.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace foxburrow {
+
+enum class ModelKind {
+    Unknown,
+    SDXLCheckpoint,
+    SD15Checkpoint,
+    LoRA,
+    // Z-Image split files (one per family component):
+    ZImageDiT,         // diffusion transformer (3840-d S3-DiT)
+    ZImageVAE,         // Flux AutoencoderKL (16 latent channels)
+    ZImageTextEncoder, // Qwen3-4B
+};
+
+// Map a ModelKind to its top-level family.
+inline ModelFamily family_of(ModelKind k) {
+    switch (k) {
+        case ModelKind::SDXLCheckpoint:    return ModelFamily::SDXL;
+        case ModelKind::SD15Checkpoint:    return ModelFamily::SD15;
+        case ModelKind::ZImageDiT:
+        case ModelKind::ZImageVAE:
+        case ModelKind::ZImageTextEncoder: return ModelFamily::ZImage;
+        case ModelKind::LoRA:
+        case ModelKind::Unknown:
+        default:                            return ModelFamily::Unknown;
+    }
+}
+
+// Architecture string for LoRAs and (eventually) other adapters. We use it to
+// route requests: an SDXL request must reject SD1.5 LoRAs and vice-versa.
+//   "sdxl"  → SDXL base (UNet context_dim=2048, label_emb present)
+//   "sd15"  → SD1.5 base (UNet context_dim=768, no label_emb)
+//   ""      → unknown / could not classify
+
+enum class HashStatus {
+    Pending,    // discovered, not yet queued or in flight
+    Hashing,    // worker thread is computing sha256
+    Ready,      // sha256 known + safetensors header parsed
+    Failed,     // unreadable or bad format
+};
+
+// One file in the model registry. Lookup by `name` (file basename without
+// .safetensors extension) or by `path`. Status transitions: Pending → Hashing
+// → Ready (or Failed). State is mutable behind the registry mutex.
+struct ModelEntry {
+    std::filesystem::path path;
+    std::string name;                       // basename without .safetensors
+    std::uintmax_t size_bytes = 0;
+    std::int64_t mtime_ns = 0;
+
+    ModelKind kind = ModelKind::Unknown;
+    HashStatus status = HashStatus::Pending;
+
+    // A1111/Forge-compatible fingerprints. Both empty until Ready.
+    //   sha256       full-file SHA-256 (A1111 `cache.json` "sha256" / UI hash;
+    //                short hash = first 10 hex chars).
+    //   sha256_data  safetensors data-section SHA-256 (kohya/AddNet/civitai
+    //                AutoV2). Stable across `__metadata__` edits.
+    //                Only populated for safetensors files.
+    std::string sha256;
+    std::string sha256_data;
+
+    // SDXL checkpoint markers (forge style):
+    bool sdxl_v_pred = false;
+    bool sdxl_ztsnr  = false;
+
+    // LoRA architecture string (e.g. "sdxl", "sd15") inferred from key prefixes.
+    std::string lora_arch;
+
+    // Kohya `__metadata__` JSON blob serialized as a string (or empty if the
+    // file has none). Cached so 200k+ LoRAs don't re-read headers per request.
+    // String values only — kohya nests JSON-as-strings, which we keep as-is.
+    std::string metadata_json;
+};
+
+class ModelRegistry {
+public:
+    struct Config {
+        std::vector<std::filesystem::path> checkpoint_dirs;
+        std::vector<std::filesystem::path> lora_dirs;
+        // Z-Image bundle directories. Each holds a DiT, VAE, and Qwen3
+        // text-encoder safetensors file. All three get classified by header
+        // inspection and grouped by directory.
+        std::vector<std::filesystem::path> zimage_dirs;
+        // Number of background hasher threads. CPU-bound (~500 MB/s per core).
+        int hasher_threads = 4;
+    };
+
+    explicit ModelRegistry(Config cfg);
+    ~ModelRegistry();
+
+    ModelRegistry(const ModelRegistry&) = delete;
+    ModelRegistry& operator=(const ModelRegistry&) = delete;
+
+    // Start scanning + background hashing. Non-blocking. Safe to call once.
+    void start();
+
+    // Name lookups are case-insensitive on the stored basename. Returns a copy
+    // of the entry; if the entry is still hashing, the returned status reflects
+    // that, and the caller can choose to await_ready().
+    std::optional<ModelEntry> find_checkpoint(std::string_view name) const;
+    std::optional<ModelEntry> find_lora(std::string_view name) const;
+
+    // Block until the entry at `path` is Ready or Failed, or `timeout` elapses.
+    // If the entry isn't in the registry, returns nullopt.
+    std::optional<ModelEntry> await_ready(const std::filesystem::path& path,
+                                          std::chrono::milliseconds timeout = std::chrono::minutes(5));
+
+    // Move a queued entry to the FRONT of the hash queue. Used by the
+    // dispatcher to bump LoRAs/checkpoints a live request depends on past
+    // the rest of the cold-scan backlog. No-op if the entry isn't in the
+    // queue (already being hashed, already Ready, or already Failed).
+    // Wakes one hasher in case all were idle.
+    void prioritize(const std::filesystem::path& path);
+
+    // Status snapshot for /status.
+    struct Stats {
+        std::size_t total_checkpoints = 0;
+        std::size_t ready_checkpoints = 0;
+        std::size_t total_loras = 0;
+        std::size_t ready_loras = 0;
+        std::size_t failed = 0;
+    };
+    Stats stats() const;
+
+    // List names (alphabetical). Useful for /status or a /models endpoint.
+    std::vector<std::string> checkpoint_names() const;
+    std::vector<std::string> lora_names() const;
+
+    // Filtered listings (alphabetical) for the typed endpoints.
+    std::vector<ModelEntry> list_checkpoints_of_kind(ModelKind kind) const;
+    std::vector<ModelEntry> list_loras_of_arch(std::string_view arch) const;
+    std::vector<ModelEntry> list_all() const;
+
+    // Z-Image components (multi-file family). The "name" is the DiT short name;
+    // VAE and TextEncoder are auto-discovered in the same directory.
+    enum class ZImageTEPref { Smallest, Largest, Auto };
+    std::optional<ModelEntry> find_zimage_dit(std::string_view name) const;
+    std::optional<ModelEntry> first_zimage_vae() const;
+    std::optional<ModelEntry> first_zimage_text_encoder(
+        ZImageTEPref pref = ZImageTEPref::Smallest) const;
+    std::vector<ModelEntry> list_zimage_dits() const;
+
+private:
+    void scan_directory(const std::filesystem::path& dir, ModelKind hint);
+    void hasher_loop();
+    void process_entry(std::shared_ptr<ModelEntry> e);
+
+    // Returns the FpCache for a directory, creating + loading it on first
+    // use. Caches live in the same directory as the file (e.g.
+    // /loras/style/.fpcache for files under /loras/style/) — this keeps each
+    // category's fingerprints local to the category, so renaming or moving
+    // a subtree doesn't trigger re-hashing of unrelated dirs.
+    FpCache* cache_for_dir(const std::filesystem::path& dir);
+
+    Config cfg_;
+    std::mutex caches_mu_;                              // guards caches_ + dir_to_cache_
+    std::vector<std::unique_ptr<FpCache>> caches_;      // owned; one per actual containing dir
+    std::unordered_map<std::string, FpCache*> dir_to_cache_;
+
+    mutable std::shared_mutex mu_;
+    std::unordered_map<std::string, std::shared_ptr<ModelEntry>> by_path_;
+    std::unordered_map<std::string, std::shared_ptr<ModelEntry>> ckpt_by_lname_;
+    std::unordered_map<std::string, std::shared_ptr<ModelEntry>> lora_by_lname_;
+
+    // Hash queue. Workers pull from front; new entries pushed to back.
+    std::mutex q_mu_;
+    std::condition_variable q_cv_;
+    std::deque<std::shared_ptr<ModelEntry>> queue_;
+
+    // Wake any awaiters when an entry transitions to Ready/Failed.
+    std::condition_variable_any ready_cv_;
+
+    std::vector<std::thread> hashers_;
+    std::atomic<bool> started_{false};
+    std::atomic<bool> stopping_{false};
+};
+
+}  // namespace foxburrow

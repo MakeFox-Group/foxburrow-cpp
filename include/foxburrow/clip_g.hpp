@@ -1,0 +1,99 @@
+#pragma once
+
+#include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/safetensors.hpp"
+
+#include <torch/torch.h>
+
+#include <utility>
+
+namespace foxburrow {
+
+// OpenCLIP-G text encoder (CLIP-bigG-14-laion2B). Used as SDXL's second text encoder.
+// Hidden=1280, layers=32, heads=20, FFN=5120, vocab=49408, max_pos=77.
+// Activation: GELU (real one, not QuickGELU — OpenCLIP uses standard GELU).
+// Pre-norm transformer with causal attention. Fused QKV projection.
+//
+// Submodule naming mirrors the OpenCLIP convention so safetensors load is
+// a prefix-only lookup:
+//   token_embedding.weight
+//   positional_embedding                  (raw [max_pos, hidden] parameter)
+//   text_projection                       (raw [hidden, hidden] parameter)
+//   ln_final.{weight,bias}
+//   transformer.resblocks.{0..31}.ln_{1,2}.{weight,bias}
+//   transformer.resblocks.{0..31}.attn.in_proj_{weight,bias}
+//   transformer.resblocks.{0..31}.attn.out_proj.{weight,bias}
+//   transformer.resblocks.{0..31}.mlp.c_{fc,proj}.{weight,bias}
+
+struct CLIPGAttentionImpl : torch::nn::Module {
+    CLIPGAttentionImpl(int hidden_size, int num_heads);
+    torch::Tensor forward(const torch::Tensor& x);
+
+    // Fused QKV: in_proj_weight is [3H, H]; in_proj_bias is [3H].
+    torch::Tensor in_proj_weight;
+    torch::Tensor in_proj_bias;
+    foxburrow::nn::Linear out_proj{nullptr};
+
+    int num_heads_;
+    int head_dim_;
+};
+TORCH_MODULE(CLIPGAttention);
+
+struct CLIPGMLPImpl : torch::nn::Module {
+    CLIPGMLPImpl(int hidden_size, int ffn_size);
+    torch::Tensor forward(const torch::Tensor& x);
+    foxburrow::nn::Linear c_fc{nullptr};
+    foxburrow::nn::Linear c_proj{nullptr};
+};
+TORCH_MODULE(CLIPGMLP);
+
+struct CLIPGResBlockImpl : torch::nn::Module {
+    CLIPGResBlockImpl(int hidden_size, int num_heads, int ffn_size);
+    torch::Tensor forward(const torch::Tensor& x);
+    CLIPGAttention attn{nullptr};
+    foxburrow::nn::LayerNorm ln_1{nullptr};
+    CLIPGMLP mlp{nullptr};
+    foxburrow::nn::LayerNorm ln_2{nullptr};
+};
+TORCH_MODULE(CLIPGResBlock);
+
+struct CLIPGTransformerImpl : torch::nn::Module {
+    CLIPGTransformerImpl(int hidden_size, int num_heads, int ffn_size, int num_layers);
+    torch::nn::ModuleList resblocks{nullptr};
+};
+TORCH_MODULE(CLIPGTransformer);
+
+struct CLIPGEncoderImpl : torch::nn::Module {
+    CLIPGEncoderImpl(int hidden_size = 1280,
+                     int num_heads  = 20,
+                     int ffn_size   = 5120,
+                     int num_layers = 32,
+                     int vocab_size = 49408,
+                     int max_pos    = 77);
+
+    // input_ids: [B, T] int64.
+    // Returns a pair:
+    //   .first  = sequence hidden state at `return_layer` (e.g. -2 penultimate for SDXL)
+    //   .second = pooled feature (1280-d), from last layer + ln_final + select(EOS) + text_projection.
+    std::pair<torch::Tensor, torch::Tensor>
+    forward(const torch::Tensor& input_ids, int return_layer = -2);
+
+    foxburrow::nn::Embedding token_embedding{nullptr};
+    torch::Tensor positional_embedding;   // [max_pos, hidden]
+    CLIPGTransformer transformer{nullptr};
+    foxburrow::nn::LayerNorm ln_final{nullptr};
+    torch::Tensor text_projection;        // [hidden, hidden]
+
+    int num_layers_;
+    int hidden_size_;
+    int max_pos_;
+};
+TORCH_MODULE(CLIPGEncoder);
+
+// Build a fresh CLIP-G on `device`/`dtype`, load weights from `weights`.
+CLIPGEncoder build_clip_g_from_safetensors(
+    SafetensorsFile& weights,
+    torch::Device device,
+    c10::ScalarType dtype = c10::kHalf);
+
+}  // namespace foxburrow

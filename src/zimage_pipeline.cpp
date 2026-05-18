@@ -1,0 +1,692 @@
+#include "foxburrow/zimage_pipeline.hpp"
+
+#include "foxburrow/flow_match_sampler.hpp"
+#include "foxburrow/flux_vae.hpp"
+#include "foxburrow/qwen3_encoder.hpp"
+#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/qwen3_tokenizer.hpp"
+#include "foxburrow/s3_dit.hpp"
+#include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/tiled_vae.hpp"
+
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+#include <spdlog/spdlog.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+
+namespace foxburrow {
+
+namespace {
+
+// Swap each param/buffer of a module to a freshly-allocated GPU tensor.
+// Same pattern as ComponentManager::allocate_storage_on — see component_manager.cpp.
+void allocate_storage_on(torch::nn::Module& m, torch::Device dev,
+                         c10::ScalarType float_dtype)
+{
+    torch::NoGradGuard no_grad;
+    for (auto& kv : m.named_parameters(/*recurse=*/true)) {
+        auto& t = kv.value();
+        if (!t.defined() || t.numel() == 0) continue;
+        auto tdt = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
+        t.set_data(at::empty(t.sizes(),
+                             at::TensorOptions().device(dev).dtype(tdt)));
+    }
+    for (auto& kv : m.named_buffers(/*recurse=*/true)) {
+        auto& t = kv.value();
+        if (!t.defined() || t.numel() == 0) continue;
+        auto tdt = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
+        t.set_data(at::empty(t.sizes(),
+                             at::TensorOptions().device(dev).dtype(tdt)));
+    }
+}
+
+// Build a mapper for the S3-DiT comfy format → our module naming.
+std::function<std::optional<std::string>(const std::string&)> make_dit_key_mapper() {
+    return [](const std::string& name) -> std::optional<std::string> {
+        // Module-relative name → safetensors key.
+        // Most names are 1:1; only a handful need remapping.
+        // Note: we receive `name` as our module's name; we return the file key.
+
+        // adaLN_modulation.0.* (in main layers / noise_refiner / context_refiner)
+        //   our name: layers.X.adaln.weight  -> file: layers.X.adaLN_modulation.0.weight
+        //   our name: layers.X.adaln.bias    -> file: layers.X.adaLN_modulation.0.bias
+        // final_layer.adaln.* -> final_layer.adaLN_modulation.1.*
+        auto replace_one = [](const std::string& s, const std::string& from, const std::string& to) {
+            auto pos = s.find(from);
+            if (pos == std::string::npos) return std::string{};
+            return s.substr(0, pos) + to + s.substr(pos + from.size());
+        };
+
+        // final_layer.adaln.* → final_layer.adaLN_modulation.1.*  (note .1)
+        if (name.rfind("final_layer.adaln.", 0) == 0) {
+            auto r = replace_one(name, "final_layer.adaln.", "final_layer.adaLN_modulation.1.");
+            if (!r.empty()) return r;
+        }
+        // any other .adaln.* → .adaLN_modulation.0.*
+        if (name.find(".adaln.") != std::string::npos) {
+            auto r = replace_one(name, ".adaln.", ".adaLN_modulation.0.");
+            if (!r.empty()) return r;
+        }
+        // t_embedder.mlp0/mlp2 → t_embedder.mlp.0 / t_embedder.mlp.2
+        if (name.rfind("t_embedder.mlp0.", 0) == 0) {
+            auto r = replace_one(name, "t_embedder.mlp0.", "t_embedder.mlp.0.");
+            if (!r.empty()) return r;
+        }
+        if (name.rfind("t_embedder.mlp2.", 0) == 0) {
+            auto r = replace_one(name, "t_embedder.mlp2.", "t_embedder.mlp.2.");
+            if (!r.empty()) return r;
+        }
+        // cap_embedder.norm.* → cap_embedder.0.*
+        if (name.rfind("cap_embedder.norm.", 0) == 0) {
+            auto r = replace_one(name, "cap_embedder.norm.", "cap_embedder.0.");
+            if (!r.empty()) return r;
+        }
+        // cap_embedder.proj.* → cap_embedder.1.*
+        if (name.rfind("cap_embedder.proj.", 0) == 0) {
+            auto r = replace_one(name, "cap_embedder.proj.", "cap_embedder.1.");
+            if (!r.empty()) return r;
+        }
+        return name;
+    };
+}
+
+template <typename ModuleT>
+void load_with_mapper(ModuleT& m, SafetensorsFile& w,
+                      const std::function<std::optional<std::string>(const std::string&)>& mapper,
+                      torch::Device device, c10::ScalarType dtype,
+                      const char* who)
+{
+    auto t0 = std::chrono::steady_clock::now();
+    allocate_storage_on(*m, device, dtype);
+    if (device.is_cuda()) cudaDeviceSynchronize();
+    auto t1 = std::chrono::steady_clock::now();
+    auto stats = load_state_dict(*m, w, mapper, device, dtype);
+    if (device.is_cuda()) cudaDeviceSynchronize();
+    auto t2 = std::chrono::steady_clock::now();
+    auto ms = [](auto a, auto b) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    spdlog::info("  [{}] alloc={}ms, load={}ms (params={} MB={:.1f} missing={} mismatched={})",
+                 who, ms(t0, t1), ms(t1, t2),
+                 stats.params_loaded,
+                 stats.bytes_copied / (1024.0 * 1024.0),
+                 stats.missing.size(), stats.shape_mismatches.size());
+    if (!stats.shape_mismatches.empty()) {
+        for (std::size_t i = 0; i < std::min<std::size_t>(5, stats.shape_mismatches.size()); ++i) {
+            spdlog::warn("    MISMATCH: {}", stats.shape_mismatches[i]);
+        }
+    }
+    if (stats.missing.size() > 50) {
+        spdlog::warn("  [{}] {} MISSING (sample): {}", who, stats.missing.size(),
+                     stats.missing[0]);
+    }
+}
+
+// ComfyUI's `fp8_mixed` Qwen3 stores each Linear weight as fp8_e4m3fn plus a
+// matching `_scale` (f32 scalar) per-tensor scale, while leaving norms,
+// embeddings, and some attention projections in bf16. To use the file we
+// need to dequantize at load time: `bf16 = fp8.to(bf16) * scale`.
+//
+// Returns the load stats so the caller can log.
+[[maybe_unused]] static LoadStats load_qwen_with_fp8_dequant(
+    torch::nn::Module& module,
+    SafetensorsFile& w,
+    torch::Device device,
+    c10::ScalarType inference_dtype)
+{
+    torch::NoGradGuard ng;
+    LoadStats stats;
+
+    // Allocate GPU storage for every param.
+    for (auto& kv : module.named_parameters(/*recurse=*/true)) {
+        auto& t = kv.value();
+        if (!t.defined() || t.numel() == 0) continue;
+        auto tdt = at::isFloatingType(t.scalar_type()) ? inference_dtype : t.scalar_type();
+        t.set_data(at::empty(t.sizes(),
+                             at::TensorOptions().device(device).dtype(tdt)));
+    }
+
+    // Per-param load.
+    for (auto& kv : module.named_parameters(/*recurse=*/true)) {
+        const std::string& name = kv.key();
+        auto& dst = kv.value();
+        const std::string file_key = "model." + name;   // Qwen3 prefix
+
+        auto entry = w.get(file_key);
+        if (!entry) {
+            stats.missing.push_back(file_key);
+            continue;
+        }
+
+        if (entry->dtype == "F8_E4M3") {
+            const std::string scale_key = file_key + "_scale";
+            auto scale_entry = w.get(scale_key);
+            if (scale_entry) {
+                // Dequantize on CPU then a single H2D copy into the pre-
+                // allocated GPU dst. Going through `.to(device)` would
+                // allocate a GPU temp of the same size, peaking memory at 2x.
+                auto fp8_cpu   = w.materialize(file_key);
+                auto scale_cpu = w.materialize(scale_key);
+                const float scale = scale_cpu.item<float>();
+                auto bf16_cpu = fp8_cpu.to(torch::kFloat32).mul_(scale).to(torch::kBFloat16);
+                dst.data().copy_(bf16_cpu, /*non_blocking=*/true);
+                stats.bytes_copied += entry->bytes;
+            } else {
+                spdlog::warn("Qwen3 fp8: missing scale for {}", file_key);
+                stats.missing.push_back(scale_key);
+            }
+        } else {
+            // BF16 / F32 / etc — convert on CPU first, then a single H2D copy
+            // into dst (avoid the GPU temp from .to(device)).
+            auto src = w.materialize(file_key);
+            if (src.scalar_type() != dst.scalar_type()) {
+                src = src.to(dst.scalar_type());
+            }
+            dst.data().copy_(src, /*non_blocking=*/true);
+            stats.bytes_copied += entry->bytes;
+        }
+        ++stats.params_loaded;
+    }
+
+    if (device.is_cuda()) {
+        auto stream = at::cuda::getCurrentCUDAStream(device.index());
+        cudaStreamSynchronize(stream.stream());
+    }
+    return stats;
+}
+
+}  // namespace
+
+struct ZImagePipeline::Impl {
+    torch::Device device;
+    c10::ScalarType inference_dtype;
+    const Qwen3Tokenizer& tokenizer;
+    Bundle bundle;
+
+    // Components live as long as they're loaded; null when evicted.
+    Qwen3Model       qwen{nullptr};
+    bool             qwen_loaded = false;
+    VRAMRegistry::Token tok_qwen = VRAMRegistry::kInvalidToken;
+    S3DiT            dit{nullptr};
+    bool             dit_loaded = false;
+    VRAMRegistry::Token tok_dit = VRAMRegistry::kInvalidToken;
+    FluxAutoencoderKL vae{nullptr};
+    bool             vae_loaded = false;
+    VRAMRegistry::Token tok_vae = VRAMRegistry::kInvalidToken;
+
+    Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& tok)
+        : device(d), inference_dtype(dt), tokenizer(tok) {}
+
+    void empty_cache() {
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard g(device);
+            c10::cuda::CUDACachingAllocator::emptyCache();
+        }
+    }
+    // Sum every defined parameter + buffer byte count in a torch::nn module.
+    template <typename Module>
+    static std::size_t module_bytes(const Module& m) {
+        if (!m) return 0;
+        std::size_t total = 0;
+        for (const auto& kv : m->named_parameters(/*recurse=*/true)) {
+            if (kv.value().defined() && kv.value().device() == kv.value().device())
+                total += kv.value().nbytes();
+        }
+        for (const auto& kv : m->named_buffers(/*recurse=*/true)) {
+            if (kv.value().defined())
+                total += kv.value().nbytes();
+        }
+        return total;
+    }
+    void unload_qwen() {
+        if (qwen_loaded) {
+            spdlog::info("[{}] unloading Qwen3", device.str());
+            if (tok_qwen != VRAMRegistry::kInvalidToken) {
+                if (auto* reg = vram_registry_for(device)) reg->forget(tok_qwen);
+                tok_qwen = VRAMRegistry::kInvalidToken;
+            }
+            qwen = Qwen3Model(nullptr); qwen_loaded = false; empty_cache();
+        }
+    }
+    void unload_dit() {
+        if (dit_loaded) {
+            spdlog::info("[{}] unloading S3-DiT", device.str());
+            if (tok_dit != VRAMRegistry::kInvalidToken) {
+                if (auto* reg = vram_registry_for(device)) reg->forget(tok_dit);
+                tok_dit = VRAMRegistry::kInvalidToken;
+            }
+            dit = S3DiT(nullptr); dit_loaded = false; empty_cache();
+        }
+    }
+    void unload_vae() {
+        if (vae_loaded) {
+            spdlog::info("[{}] unloading VAE", device.str());
+            if (tok_vae != VRAMRegistry::kInvalidToken) {
+                if (auto* reg = vram_registry_for(device)) reg->forget(tok_vae);
+                tok_vae = VRAMRegistry::kInvalidToken;
+            }
+            vae = FluxAutoencoderKL(nullptr); vae_loaded = false; empty_cache();
+        }
+    }
+
+    // Register a freshly-loaded Z-Image component with the per-device
+    // VRAMRegistry so it shows up in /vram and participates in LRU.
+    template <typename Module>
+    VRAMRegistry::Token register_zimage(const char* subkind,
+                                        const std::string& label,
+                                        const Module& m,
+                                        std::function<void()> unload_hook)
+    {
+        auto* reg = vram_registry_for(device);
+        if (!reg) return VRAMRegistry::kInvalidToken;
+        VRAMRegistry::Entry e;
+        e.family  = "zimage";
+        e.subkind = subkind;
+        e.label   = label;
+        e.bytes   = module_bytes(m);
+        e.unload  = std::move(unload_hook);
+        return reg->register_entry(std::move(e));
+    }
+    void unload_all() {
+        unload_qwen();
+        unload_dit();
+        unload_vae();
+    }
+
+    Qwen3Model& load_qwen() {
+        if (qwen_loaded) return qwen;
+        if (!bundle.text_encoder) throw std::runtime_error("Z-Image: no text encoder bundle");
+
+        // Auto-detect fp8_mixed vs bf16.
+        const bool is_fp8_mixed =
+            bundle.text_encoder->get("model.layers.0.mlp.gate_proj.weight_scale").has_value();
+        spdlog::info("[{}] loading Qwen3-4B text encoder ({}, streaming layers)",
+                     device.str(), is_fp8_mixed ? "fp8_mixed" : "bf16");
+        qwen = Qwen3Model();
+
+        // Resident-load embeddings + final norm only. The 36 decoder layers
+        // (~200 MiB each at bf16) are streamed per-forward, keeping peak GPU
+        // usage at ~1 GiB instead of 7.3 GiB — lets the 8 GB card fit.
+        auto t0 = std::chrono::steady_clock::now();
+        torch::NoGradGuard ng;
+        for (auto& kv : qwen->named_parameters(/*recurse=*/true)) {
+            auto& t = kv.value();
+            if (!t.defined() || t.numel() == 0) continue;
+            if (kv.key().rfind("layers.", 0) == 0) continue;  // streamed
+            auto tdt = at::isFloatingType(t.scalar_type()) ? inference_dtype : t.scalar_type();
+            t.set_data(at::empty(t.sizes(),
+                                 at::TensorOptions().device(device).dtype(tdt)));
+        }
+
+        // Load the non-streamed params (embed_tokens.weight, norm.weight).
+        std::size_t resident_bytes = 0, resident_count = 0;
+        for (auto& kv : qwen->named_parameters(/*recurse=*/true)) {
+            auto& dst = kv.value();
+            if (!dst.defined() || dst.numel() == 0) continue;
+            if (kv.key().rfind("layers.", 0) == 0) continue;  // streamed later
+
+            const std::string file_key = "model." + kv.key();
+            auto entry = bundle.text_encoder->get(file_key);
+            if (!entry) {
+                spdlog::warn("Qwen3: missing eager param {}", file_key);
+                continue;
+            }
+
+            auto cpu = bundle.text_encoder->materialize(file_key);
+            if (cpu.scalar_type() != dst.scalar_type()) {
+                cpu = cpu.to(dst.scalar_type());
+            }
+            dst.data().copy_(cpu, /*non_blocking=*/true);
+            resident_bytes += entry->bytes;
+            ++resident_count;
+        }
+        if (device.is_cuda()) cudaDeviceSynchronize();
+        auto t1 = std::chrono::steady_clock::now();
+        spdlog::info("  [Qwen3] resident-load {}ms (params={}, MB={:.1f}); layers streamed on demand",
+                     std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
+                     resident_count,
+                     resident_bytes / (1024.0 * 1024.0));
+
+        Qwen3StreamingSource src;
+        src.file = bundle.text_encoder.get();
+        src.is_fp8_mixed = is_fp8_mixed;
+        src.device = device;
+        src.dtype = inference_dtype;
+        qwen->set_streaming_source(std::move(src));
+
+        qwen_loaded = true;
+        tok_qwen = register_zimage("qwen3", "zimage", qwen,
+            [this]{ unload_qwen(); });
+        return qwen;
+    }
+
+    S3DiT& load_dit() {
+        if (dit_loaded) return dit;
+        if (!bundle.primary) throw std::runtime_error("Z-Image: no DiT bundle");
+
+        // Detect key prefix variant: Comfy-Org split (bare keys) vs full
+        // ComfyUI checkpoint (model.diffusion_model.* prefix).
+        std::string file_prefix;
+        if (bundle.primary->get("model.diffusion_model.x_embedder.weight").has_value()) {
+            file_prefix = "model.diffusion_model.";
+        }
+
+        // Sample first param to learn the file's dtype (bf16 vs fp8).
+        auto sample_entry = bundle.primary->get(file_prefix + "x_embedder.weight");
+        const std::string file_dtype = sample_entry ? sample_entry->dtype : "BF16";
+        spdlog::info("[{}] loading S3-DiT (file={} prefix='{}', streaming layers)",
+                     device.str(), file_dtype, file_prefix);
+        dit = S3DiT();
+        auto base_mapper = make_dit_key_mapper();
+        auto mapper = [file_prefix, base_mapper](const std::string& name) -> std::optional<std::string> {
+            auto k = base_mapper(name);
+            if (!k) return std::nullopt;
+            return file_prefix + *k;
+        };
+
+        // PARTIAL load: GPU-resident params are everything EXCEPT the 30 main
+        // layers + 2 noise_refiner + 2 context_refiner blocks. Those are
+        // streamed in/out per block during forward (see DiTStreamingSource).
+        // This drops the GPU footprint from 11.5 GiB to ~50 MiB.
+        auto t0 = std::chrono::steady_clock::now();
+        {
+            torch::NoGradGuard ng;
+            for (auto& kv : dit->named_parameters(/*recurse=*/true)) {
+                auto& t = kv.value();
+                if (!t.defined() || t.numel() == 0) continue;
+                if (zdit_is_streamable_param(kv.key())) continue;  // leave on CPU
+                auto tdt = at::isFloatingType(t.scalar_type()) ? inference_dtype : t.scalar_type();
+                t.set_data(at::empty(t.sizes(),
+                                     at::TensorOptions().device(device).dtype(tdt)));
+            }
+        }
+        // Mapper that skips streamable params entirely.
+        auto filtered = [mapper](const std::string& name) -> std::optional<std::string> {
+            if (zdit_is_streamable_param(name)) return std::nullopt;
+            return mapper(name);
+        };
+        auto stats = load_state_dict(*dit, *bundle.primary, filtered, device, inference_dtype);
+        if (device.is_cuda()) cudaDeviceSynchronize();
+        auto t1 = std::chrono::steady_clock::now();
+        spdlog::info("  [S3-DiT] resident-load {} ms (params={}, MB={:.1f}); blocks streamed on demand",
+                     std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
+                     stats.params_loaded,
+                     stats.bytes_copied / (1024.0 * 1024.0));
+
+        DiTStreamingSource src;
+        src.file = bundle.primary.get();
+        src.mapper = mapper;   // shares the same prefix-aware mapper
+        src.device = device;
+        src.dtype = inference_dtype;
+        dit->set_streaming_source(std::move(src));
+
+        dit_loaded = true;
+        tok_dit = register_zimage("s3_dit", "zimage", dit,
+            [this]{ unload_dit(); });
+        return dit;
+    }
+
+    FluxAutoencoderKL& load_vae() {
+        if (vae_loaded) return vae;
+        if (!bundle.vae) throw std::runtime_error("Z-Image: no VAE bundle");
+        spdlog::info("[{}] loading Flux VAE (fp32)", device.str());
+        vae = FluxAutoencoderKL();
+        // No prefix — Flux VAE keys are bare `decoder.*` etc.
+        auto mapper = [](const std::string& name) -> std::optional<std::string> {
+            return name;
+        };
+        load_with_mapper(vae, *bundle.vae, mapper, device, c10::kFloat, "Flux-VAE");
+        vae_loaded = true;
+        tok_vae = register_zimage("flux_vae", "zimage", vae,
+            [this]{ unload_vae(); });
+        return vae;
+    }
+};
+
+ZImagePipeline::ZImagePipeline(torch::Device device,
+                               c10::ScalarType inference_dtype,
+                               const Qwen3Tokenizer& tokenizer)
+    : impl_(std::make_unique<Impl>(device, inference_dtype, tokenizer)) {}
+
+ZImagePipeline::~ZImagePipeline() = default;
+
+void ZImagePipeline::set_bundle(Bundle bundle) {
+    impl_->unload_all();
+    impl_->bundle = std::move(bundle);
+    spdlog::info("[{}] Z-Image bundle set (dit={}, vae={}, te={})",
+                 impl_->device.str(),
+                 impl_->bundle.primary ? "ok" : "missing",
+                 impl_->bundle.vae ? "ok" : "missing",
+                 impl_->bundle.text_encoder ? "ok" : "missing");
+}
+
+void ZImagePipeline::invalidate_loaded() {
+    impl_->unload_all();
+}
+
+GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
+    c10::cuda::CUDAGuard guard(impl_->device);
+    torch::NoGradGuard no_grad;
+
+    if (req.width % 16 != 0 || req.height % 16 != 0) {
+        throw std::invalid_argument("Z-Image: width/height must be multiples of 16");
+    }
+
+    const auto device = impl_->device;
+    const auto dtype  = impl_->inference_dtype;
+
+    // ---- 1) Tokenize + encode text ----
+    spdlog::info("[{}] Z-Image: tokenizing prompt ({} chars)",
+                 device.str(), req.positive_prompt.size());
+    // Z-Image's diffusers pipeline applies Qwen3's chat template (no system
+    // message, with `enable_thinking=True`). The model was trained on the
+    // hidden state immediately after the post-`<think>\n` token — feeding raw
+    // text instead just gives garbage embeddings.
+    auto wrapped = impl_->tokenizer.apply_chat_template(req.positive_prompt, /*enable_thinking=*/true);
+    auto ids = impl_->tokenizer.encode(wrapped);
+    if (ids.empty()) ids.push_back(impl_->tokenizer.bos_id);
+    spdlog::info("[{}] Z-Image: chat-templated to {} tokens", device.str(), ids.size());
+    auto input_ids = torch::from_blob(
+        ids.data(),
+        {1, static_cast<int64_t>(ids.size())},
+        torch::TensorOptions().dtype(torch::kLong))
+        .clone()
+        .to(device);
+
+    auto& qwen = impl_->load_qwen();
+    auto t_enc0 = std::chrono::steady_clock::now();
+    auto text_hidden = qwen->encode_penultimate(input_ids);  // [1, T, 2560]
+    if (device.is_cuda()) cudaDeviceSynchronize();
+    auto t_enc1 = std::chrono::steady_clock::now();
+    {
+        auto h32 = text_hidden.to(torch::kFloat32);
+        spdlog::info("[{}] Qwen3 encode: T={} hidden=[1,{},{}] in {}ms  mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                     device.str(), ids.size(), text_hidden.size(1), text_hidden.size(2),
+                     std::chrono::duration_cast<std::chrono::milliseconds>(t_enc1 - t_enc0).count(),
+                     h32.mean().item<float>(), h32.std().item<float>(),
+                     h32.min().item<float>(), h32.max().item<float>());
+    }
+
+    // ---- 2) Build initial latent noise ----
+    const int64_t H_lat = req.height / 8;
+    const int64_t W_lat = req.width  / 8;
+
+    int64_t seed = req.seed;
+    if (seed < 0) {
+        std::random_device rd;
+        seed = (static_cast<int64_t>(rd()) << 32) | rd();
+        if (seed < 0) seed = -seed;
+    }
+    torch::manual_seed(static_cast<uint64_t>(seed));
+    // Latents stay in fp32 throughout sampling per the Tongyi-MAI reference;
+    // only cast to bf16 for the model input. Avoids bf16 accumulation error
+    // across the 8 Euler steps.
+    auto x = torch::randn({1, 16, H_lat, W_lat},
+                          torch::TensorOptions().dtype(torch::kFloat32).device(device));
+    spdlog::info("[{}] init latent: [1,16,{},{}] fp32 seed={}",
+                 device.str(), H_lat, W_lat, seed);
+
+    // The encoded prompt is tiny ([1,T,2560] bf16, ~70 KiB) — keep it on the
+    // GPU but free the 7.6 GiB Qwen3 weights before loading the 11.7 GiB DiT.
+    impl_->unload_qwen();
+
+    // ---- 3) Flow-match Euler sampling ----
+    auto& dit = impl_->load_dit();
+    // Install Z-Image LoRAs (if any) onto the streamer. Names come from req.loras
+    // (LoraRequest) so they get logged sensibly. The dispatcher already filtered
+    // resolved_loras down to zimage-arch entries.
+    {
+        std::vector<ZImageLora> dit_loras;
+        dit_loras.reserve(req.resolved_loras.size());
+        for (std::size_t i = 0; i < req.resolved_loras.size(); ++i) {
+            ZImageLora L;
+            L.file  = req.resolved_loras[i].first;
+            L.scale = req.resolved_loras[i].second;
+            L.name  = (i < req.loras.size()) ? req.loras[i].name : ("lora#" + std::to_string(i));
+            dit_loras.emplace_back(std::move(L));
+        }
+        if (!dit_loras.empty()) {
+            spdlog::info("[{}] Z-Image LoRAs: {} active", device.str(), dit_loras.size());
+            for (const auto& l : dit_loras) {
+                spdlog::info("  - {} (scale={:.3f})", l.name, l.scale);
+            }
+        }
+        dit->set_streamer_loras(std::move(dit_loras));
+    }
+    const int N_img_tokens = static_cast<int>((H_lat * W_lat) / 4);  // patch_size 2 → /4
+    auto schedule = make_flow_match_schedule(req.steps, N_img_tokens);
+    spdlog::info("[{}] flow-match schedule: {} steps, sigma_first={:.4f}, sigma_last={:.4f}",
+                 device.str(), req.steps, schedule.sigmas.front(), schedule.sigmas.back());
+
+    int step_counter = 0;
+    auto denoise = [&](const torch::Tensor& xt_f32, float t_val, double sigma) {
+        auto t_b = torch::tensor({t_val},
+                                 torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        // Cast input to bf16 for the model, then cast output back to fp32
+        // for the Euler step. Latents themselves stay in fp32 throughout.
+        auto xt_bf16 = xt_f32.to(dtype);
+        auto raw = dit->forward(xt_bf16, t_b, text_hidden);
+        // Tongyi-MAI pipeline NEGATES the model output before the Euler step
+        // (`noise_pred = -noise_pred`). The DiT is trained to predict the
+        // opposite direction; without this flip the schedule moves AWAY from
+        // clean and v_std grows step-over-step instead of converging.
+        auto v = (-raw).to(torch::kFloat32);
+        if (step_counter < 2 || step_counter == 7) {
+            auto v32 = v.to(torch::kFloat32);
+            spdlog::info("  step={} sigma={:.4f} t={:.1f}  v mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                         step_counter, sigma, t_val,
+                         v32.mean().item<float>(), v32.std().item<float>(),
+                         v32.min().item<float>(), v32.max().item<float>());
+        }
+        ++step_counter;
+        return v;
+    };
+
+    auto t_dn0 = std::chrono::steady_clock::now();
+    auto x_final = sample_flow_match_euler(x, schedule, denoise);
+    if (device.is_cuda()) cudaDeviceSynchronize();
+    auto t_dn1 = std::chrono::steady_clock::now();
+    {
+        auto xf = x_final.to(torch::kFloat32);
+        spdlog::info("[{}] DiT sampling: {}ms  x_final mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                     device.str(),
+                     std::chrono::duration_cast<std::chrono::milliseconds>(t_dn1 - t_dn0).count(),
+                     xf.mean().item<float>(), xf.std().item<float>(),
+                     xf.min().item<float>(), xf.max().item<float>());
+    }
+
+    // Before VAE decode, free the 11.7 GiB DiT — the latent is small.
+    impl_->unload_dit();
+
+    // ---- 4) VAE decode (auto-tile based on available VRAM) ----
+    auto& vae = impl_->load_vae();
+    auto z_for_vae = x_final.to(torch::kFloat32);
+    const auto Hl = static_cast<int>(z_for_vae.size(2));
+    const auto Wl = static_cast<int>(z_for_vae.size(3));
+
+    // Pick a tile size. Caller can pin via req.vae_tile_size > 0; otherwise
+    // we query free VRAM and pick the largest square tile that fits the Flux
+    // VAE fp32 decode budget.
+    //
+    // Empirical model for Flux VAE peak activation memory (fp32 decode):
+    //   peak ≈ kFluxVAEBytesPerImagePixel * image_h * image_w
+    // Tuned so 1024×1024 (~4.5 GiB) fits on an 8 GB card after DiT/Qwen3 are
+    // unloaded — we saw 1024×1024 succeed on a 4060 Ti with ~7.8 GiB free.
+    // Add a 10% safety margin so we don't OOM on first try.
+    constexpr double kFluxVAEBytesPerImagePixel = 4500.0;
+    constexpr double kVAEDecodeSafetyMargin    = 0.90;
+
+    int tile_lat       = req.vae_tile_size;
+    int tile_overlap   = req.vae_tile_overlap;
+    bool auto_picked   = false;
+    if (tile_lat <= 0 && device.is_cuda()) {
+        // Free VRAM on this device (after DiT unload, with VAE weights resident).
+        std::size_t free_b = 0, total_b = 0;
+        {
+            c10::cuda::CUDAGuard g(device);
+            cudaMemGetInfo(&free_b, &total_b);
+        }
+        const double budget_b = static_cast<double>(free_b) * kVAEDecodeSafetyMargin;
+        const double full_need = kFluxVAEBytesPerImagePixel * (8.0 * Hl) * (8.0 * Wl);
+        if (full_need <= budget_b) {
+            tile_lat = 0;  // full-frame fits
+        } else {
+            // Largest square image tile that fits the budget (in image pixels).
+            const double max_pixels_per_tile = budget_b / kFluxVAEBytesPerImagePixel;
+            int max_tile_img = static_cast<int>(std::floor(std::sqrt(max_pixels_per_tile)));
+            // Round down to a multiple of 64 image-pixels (= 8 latent units).
+            max_tile_img = (max_tile_img / 64) * 64;
+            if (max_tile_img < 256) max_tile_img = 256;  // minimum sensible tile
+            tile_lat = max_tile_img / 8;
+            // If the picked tile covers the smaller dim, no tiling.
+            const int min_lat = std::min(Hl, Wl);
+            if (tile_lat >= min_lat) tile_lat = 0;
+            else {
+                if (tile_overlap <= 0) tile_overlap = std::max(8, tile_lat / 8);
+                auto_picked = true;
+            }
+        }
+        spdlog::info("[{}] Flux VAE: free={:.2f} GiB; full-decode need~{:.2f} GiB → {}",
+                     device.str(),
+                     free_b / (1024.0 * 1024.0 * 1024.0),
+                     full_need / (1024.0 * 1024.0 * 1024.0),
+                     tile_lat > 0
+                         ? "TILED (tile_lat=" + std::to_string(tile_lat) +
+                           ", overlap=" + std::to_string(tile_overlap) +
+                           (auto_picked ? ", auto)" : ", user)")
+                         : std::string("FULL-FRAME"));
+    }
+
+    torch::Tensor img;
+    if (tile_lat > 0 && (tile_lat < Hl || tile_lat < Wl)) {
+        spdlog::info("[{}] Flux VAE: tiled decode tile={} (overlap={}) latent={}x{}",
+                     device.str(), tile_lat, tile_overlap, Hl, Wl);
+        img = tiled_vae_decode(vae, z_for_vae, tile_lat, tile_overlap);
+    } else {
+        spdlog::info("[{}] Flux VAE: full-frame decode latent={}x{}",
+                     device.str(), Hl, Wl);
+        img = vae->decode(z_for_vae);
+    }
+    if (device.is_cuda()) cudaDeviceSynchronize();
+
+    // ---- 5) Pack to uint8 RGB ----
+    auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
+    auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();
+    auto img_chw = img_u8.squeeze(0).contiguous();
+    auto img_hwc = img_chw.permute({1, 2, 0}).contiguous();
+
+    GeneratedImage out;
+    out.width  = req.width;
+    out.height = req.height;
+    out.rgb.assign(img_hwc.data_ptr<uint8_t>(),
+                   img_hwc.data_ptr<uint8_t>() + (req.width * req.height * 3));
+    return out;
+}
+
+}  // namespace foxburrow

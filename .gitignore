@@ -1,0 +1,31 @@
+build/
+.cache/
+compile_commands.json
+*.o
+*.a
+*.so
+*.so.*
+core
+core.*
+
+# IDE
+.vscode/
+.idea/
+.vs/
+
+# Local config that shouldn't be committed
+conf/foxburrow.ini
+foxburrow.ini
+data/
+
+# Models — never checked in
+models/
+
+# Generated TRT engines / planfiles
+*.plan
+*.engine
+engines.jsonl
+
+# Logs / scratch
+*.log
+.fpcache

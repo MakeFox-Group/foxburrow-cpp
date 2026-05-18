@@ -1,0 +1,143 @@
+#pragma once
+
+// Real-ESRGAN RRDBNet — exact architecture from BasicSR's
+// `basicsr.archs.rrdbnet_arch.RRDBNet`. Two configs supported:
+//
+//   scale=4 : num_in_ch=3,  no pixel-unshuffle. RealESRGAN_x4plus etc.
+//   scale=2 : num_in_ch=12, pixel-unshuffle(2) at the input. RealESRGAN_x2plus.
+//
+// The body always does a 4× spatial upsample (two `interpolate(scale=2)` +
+// conv stages). scale=2 models compensate with a 2× pixel-unshuffle at the
+// input so the net effect is 2×.
+//
+// Always loaded in fp32 (file dtype) then cast to inference dtype at runtime.
+
+#include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/safetensors.hpp"
+
+#include <torch/torch.h>
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <unordered_map>
+
+namespace foxburrow {
+
+// 5-conv residual dense block (the building block of RRDB).
+struct ResidualDenseBlockImpl : torch::nn::Module {
+    ResidualDenseBlockImpl(int num_feat = 64, int num_grow_ch = 32);
+    torch::Tensor forward(const torch::Tensor& x);
+    foxburrow::nn::Conv2d conv1{nullptr}, conv2{nullptr}, conv3{nullptr},
+                          conv4{nullptr}, conv5{nullptr};
+};
+TORCH_MODULE(ResidualDenseBlock);
+
+// 3 RDBs in series + residual + 0.2 scale.
+struct RRDBImpl : torch::nn::Module {
+    RRDBImpl(int num_feat = 64, int num_grow_ch = 32);
+    torch::Tensor forward(const torch::Tensor& x);
+    ResidualDenseBlock rdb1{nullptr}, rdb2{nullptr}, rdb3{nullptr};
+};
+TORCH_MODULE(RRDB);
+
+struct RRDBNetImpl : torch::nn::Module {
+    // scale ∈ {2, 4}.
+    RRDBNetImpl(int scale, int num_in_ch = 3, int num_out_ch = 3,
+                int num_feat = 64, int num_block = 23, int num_grow_ch = 32);
+
+    // x: [B, 3, H, W] in [0, 1]. Returns [B, 3, scale*H, scale*W].
+    torch::Tensor forward(const torch::Tensor& x);
+
+    int scale_;
+    foxburrow::nn::Conv2d conv_first{nullptr};
+    torch::nn::Sequential body{nullptr};
+    foxburrow::nn::Conv2d conv_body{nullptr};
+    foxburrow::nn::Conv2d conv_up1{nullptr}, conv_up2{nullptr};
+    foxburrow::nn::Conv2d conv_hr{nullptr};
+    foxburrow::nn::Conv2d conv_last{nullptr};
+};
+TORCH_MODULE(RRDBNet);
+
+// Build + load an RRDBNet from a .pth state dict on disk. Inspects
+// conv_first.weight shape to pick scale=2 vs scale=4. Always returns on CPU
+// in fp32; caller `.to(device).to(dtype)` after.
+RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path);
+
+// Tile-based forward — runs the net on overlapping `tile_size`-input-pixel
+// tiles to bound activation memory. tile_pad is the overlap on each edge that
+// gets cropped off the output (after multiplying by scale).
+//
+// `tile_batch` > 1 packs multiple uniform-sized tiles into a single
+// `net->forward()` so the small per-tile launch overhead amortizes. We pad
+// the input image with `reflect` so that EVERY tile becomes
+// (tile_size + 2*tile_pad)² — that way every batched forward sees the same
+// input shape and we can `torch::cat` safely along dim=0.
+//
+// `channels_last` runs the convolution stack in NHWC, which lets cuDNN pick
+// Tensor-Core kernels on Ampere/Ada at fp16. Callers should also have
+// converted the net's params to channels_last (UpscalerCache does this).
+//
+// The net's dtype determines the compute dtype — we cast the input to match,
+// run the forward, then cast the output back to the input's dtype so callers
+// never see a dtype change.
+// Forward-declare so the header doesn't pull in TRT.
+class TrtRrdbnet;
+
+struct RrdbnetTiledOptions {
+    int tile_size     = 256;
+    int tile_pad      = 10;
+    int tile_batch    = 1;          // tiles per net->forward()
+    bool channels_last = false;
+    // If non-null, the tiled forward routes each batched tile through this
+    // TRT engine instead of `net`. Batched profile is currently {B=1 only},
+    // so the orchestrator drops to tile_batch=1 when TRT is engaged. The
+    // libtorch `net` is still required as fallback for shapes outside the
+    // engine's profile.
+    TrtRrdbnet* trt = nullptr;
+};
+
+torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
+                                    const torch::Tensor& img,
+                                    const RrdbnetTiledOptions& opts);
+
+// Back-compat overload — keeps the old call sites working.
+inline torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
+                                           const torch::Tensor& img,
+                                           int tile_size = 256,
+                                           int tile_pad = 10)
+{
+    RrdbnetTiledOptions o; o.tile_size = tile_size; o.tile_pad = tile_pad;
+    return rrdbnet_tiled_forward(net, img, o);
+}
+
+// ---------- VRAM-aware tile-size picker ----------
+
+// Predicted peak activation bytes for a single forward of RRDBNet at the
+// given input tile dims + batch + scale. Closed-form, conservative:
+//   peak ≈ batch × internal_ch × (scale * tile_in)² × 2B × FUDGE
+// Calibrated against the OOM boundaries from scripts/bench_tile_size.sh —
+// FUDGE = 3× covers input + output + cuDNN workspace + dense-block
+// intermediates within the single largest spatial dim.
+//
+// Use this BEFORE allocating to decide if a given (tile, batch) will fit;
+// don't rely on catching cudaErrorMemoryAllocation after the fact.
+std::size_t estimate_rrdbnet_peak_bytes(int tile_in, int batch, int scale,
+                                        int internal_ch = 64);
+
+// Pick the largest tile_size from a sane candidate list ({1024, 512, 256,
+// 128}) that fits within `budget_bytes`. The candidate 768 is deliberately
+// skipped — empirically it hits a 2–3× slower cuDNN algorithm path on both
+// Ada and Ampere. Tile sizes greater than the image dimension cap to the
+// image (no point in padding past it).
+//
+// `batch` is the requested tile_batch; the picker caps it by the actual
+// tile count for very small images (avoids over-allocating when there's
+// only 1–2 tiles total).
+//
+// Returns 128 as a last resort if even that doesn't fit — caller can still
+// try, will OOM cleanly if the budget really is too small.
+int pick_rrdbnet_tile_size(int scale, int img_h, int img_w, int batch,
+                           std::size_t budget_bytes, int tile_pad = 10);
+
+}  // namespace foxburrow

@@ -1,0 +1,135 @@
+#pragma once
+
+#include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/safetensors.hpp"
+
+#include <torch/torch.h>
+
+#include <cstdint>
+#include <vector>
+
+namespace foxburrow {
+
+// ---------- RMSNorm ----------
+//
+// Qwen3 uses RMSNorm (no bias, no mean centering): y = x * weight / rms(x).
+struct RMSNormImpl : torch::nn::Cloneable<RMSNormImpl> {
+    RMSNormImpl(int64_t dim, double eps = 1e-6) : dim_(dim), eps_(eps) {
+        RMSNormImpl::reset();
+    }
+    void reset() override {
+        weight = register_parameter("weight", torch::empty({dim_}));
+    }
+    torch::Tensor forward(const torch::Tensor& x) {
+        // Cast to fp32 for the variance calc, then cast back — matches HF.
+        auto orig_dtype = x.scalar_type();
+        auto x32 = x.to(torch::kFloat32);
+        auto rms = torch::rsqrt(x32.pow(2).mean(-1, /*keepdim=*/true) + eps_);
+        return (x32 * rms).to(orig_dtype) * weight;
+    }
+    torch::Tensor weight;
+    int64_t dim_;
+    double eps_;
+};
+TORCH_MODULE(RMSNorm);
+
+// ---------- Qwen3 attention (grouped-query, with q/k RMSNorm + RoPE) ----------
+struct Qwen3AttentionImpl : torch::nn::Module {
+    Qwen3AttentionImpl(int hidden_size, int num_heads, int num_kv_heads,
+                       int head_dim, double rope_theta);
+    // input: [B, T, hidden]; rope: [T, head_dim/2] complex (precomputed)
+    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& freqs_cos,
+                          const torch::Tensor& freqs_sin);
+
+    foxburrow::nn::Linear q_proj{nullptr};
+    foxburrow::nn::Linear k_proj{nullptr};
+    foxburrow::nn::Linear v_proj{nullptr};
+    foxburrow::nn::Linear o_proj{nullptr};
+    RMSNorm q_norm{nullptr};
+    RMSNorm k_norm{nullptr};
+
+    int hidden_;
+    int num_heads_;
+    int num_kv_heads_;
+    int head_dim_;
+};
+TORCH_MODULE(Qwen3Attention);
+
+// ---------- Qwen3 SwiGLU MLP ----------
+struct Qwen3MLPImpl : torch::nn::Module {
+    Qwen3MLPImpl(int hidden_size, int intermediate_size);
+    torch::Tensor forward(const torch::Tensor& x);
+    foxburrow::nn::Linear gate_proj{nullptr};
+    foxburrow::nn::Linear up_proj{nullptr};
+    foxburrow::nn::Linear down_proj{nullptr};
+};
+TORCH_MODULE(Qwen3MLP);
+
+// ---------- Qwen3 decoder layer ----------
+struct Qwen3DecoderLayerImpl : torch::nn::Module {
+    Qwen3DecoderLayerImpl(int hidden_size, int intermediate_size,
+                          int num_heads, int num_kv_heads,
+                          int head_dim, double rope_theta);
+    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& freqs_cos,
+                          const torch::Tensor& freqs_sin);
+
+    Qwen3Attention self_attn{nullptr};
+    Qwen3MLP mlp{nullptr};
+    RMSNorm input_layernorm{nullptr};
+    RMSNorm post_attention_layernorm{nullptr};
+};
+TORCH_MODULE(Qwen3DecoderLayer);
+
+// Streaming source for Qwen3 decoder layers. When set, each layer's weights
+// are loaded from the pinned host safetensors buffer (with optional fp8→bf16
+// dequant) just before its forward, then freed afterwards. Lets the 8 GB
+// 4060 Ti run Qwen3-4B which doesn't fit at bf16 (~8 GiB params).
+struct Qwen3StreamingSource {
+    SafetensorsFile* file = nullptr;
+    bool is_fp8_mixed = false;        // true for ComfyUI's fp8_mixed Qwen3
+    torch::Device device{torch::kCPU};
+    c10::ScalarType dtype = c10::kBFloat16;
+    bool enabled() const { return file != nullptr; }
+};
+
+// ---------- Qwen3 model (text encoder for Z-Image) ----------
+//
+// Returns the penultimate hidden state (the input to the last layer, after
+// the second-to-last layer's residual update — matches HF's
+// hidden_states[-2]). Shape: [B, T, 2560]. No final RMSNorm applied.
+struct Qwen3ModelImpl : torch::nn::Module {
+    Qwen3ModelImpl(int vocab_size = 151936,
+                   int hidden_size = 2560,
+                   int num_layers = 36,
+                   int num_heads = 32,
+                   int num_kv_heads = 8,
+                   int head_dim = 128,
+                   int intermediate_size = 9728,
+                   double rope_theta = 1000000.0,
+                   int max_pos = 40960);
+
+    // input_ids: [B, T] int64. Returns penultimate hidden state [B, T, hidden].
+    torch::Tensor encode_penultimate(const torch::Tensor& input_ids);
+
+    foxburrow::nn::Embedding embed_tokens{nullptr};
+    torch::nn::ModuleList layers{nullptr};
+    RMSNorm norm{nullptr};   // final norm (not applied in encode_penultimate, but loaded for completeness)
+
+    int num_layers_;
+    int head_dim_;
+    int max_pos_;
+    double rope_theta_;
+
+    // Cached cos/sin tensors for RoPE. Built lazily on first forward.
+    torch::Tensor cached_cos_;
+    torch::Tensor cached_sin_;
+    void build_freqs_(int seq_len, torch::Device device, c10::ScalarType dtype);
+
+    // If set, decoder layers stream their weights from pinned host RAM on
+    // demand (one layer resident at a time, ~200 MiB instead of 7.3 GiB).
+    void set_streaming_source(Qwen3StreamingSource src) { streamer_ = std::move(src); }
+    Qwen3StreamingSource streamer_;
+};
+TORCH_MODULE(Qwen3Model);
+
+}  // namespace foxburrow

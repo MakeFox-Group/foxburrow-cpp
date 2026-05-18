@@ -1,0 +1,152 @@
+#include "foxburrow/image_ops.hpp"
+
+#include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/birefnet.hpp"
+#include "foxburrow/image_io.hpp"
+#include "foxburrow/png_writer.hpp"
+#include "foxburrow/tagger.hpp"
+#include "foxburrow/tagger_cache.hpp"
+#include "foxburrow/vlm_cache.hpp"
+
+#include <chrono>
+
+#include <c10/cuda/CUDAGuard.h>
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace foxburrow {
+
+namespace {
+
+std::string resolve_tagger(const std::string& requested) {
+    if (!requested.empty()) return requested;
+    auto names = global_tagger_cache().available_names();
+    if (names.empty()) {
+        throw std::runtime_error("no tagger models found in --taggers-dir");
+    }
+    auto it = std::find(names.begin(), names.end(), std::string("JTP_PILOT2"));
+    return (it != names.end()) ? *it : names.front();
+}
+
+std::string resolve_bgremover(const std::string& requested) {
+    if (!requested.empty()) return requested;
+    auto names = global_bgremover_cache().available_names();
+    if (names.empty()) {
+        throw std::runtime_error("no bgremover models found in --bgremovers-dir");
+    }
+    auto it = std::find(names.begin(), names.end(), std::string("RMBG-2.0"));
+    return (it != names.end()) ? *it : names.front();
+}
+
+}  // namespace
+
+nlohmann::json run_tag(const TagParams& params, torch::Device device) {
+    if (params.input.empty()) {
+        throw std::runtime_error("empty body (expected image bytes)");
+    }
+    const std::string mname = resolve_tagger(params.tagger_name);
+
+    auto img_hwc = decode_image_bytes(params.input, /*prefer_rgba=*/true);
+    auto tagger  = global_tagger_cache().get(mname, device);
+    auto probs   = tagger->forward_image(img_hwc, device, c10::kHalf);
+    auto top     = jtp_top_tags(probs, tagger->tags(),
+                                params.threshold, params.top_k);
+
+    nlohmann::json out;
+    out["model"]        = mname;
+    out["architecture"] = tagger->architecture();
+    out["device"]       = device.str();
+    out["count"]        = top.size();
+    nlohmann::json arr  = nlohmann::json::array();
+    for (const auto& r : top) {
+        arr.push_back({{"tag", r.tag}, {"score", r.score}});
+    }
+    out["tags"] = std::move(arr);
+    return out;
+}
+
+std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
+                                       torch::Device device) {
+    if (params.input.empty()) {
+        throw std::runtime_error("empty body (expected image bytes)");
+    }
+    const std::string mname = resolve_bgremover(params.bgremover_name);
+
+    auto img_hwc = decode_image_bytes(params.input, /*prefer_rgba=*/false);
+    const int H = static_cast<int>(img_hwc.size(0));
+    const int W = static_cast<int>(img_hwc.size(1));
+    const int C = static_cast<int>(img_hwc.size(2));
+
+    auto loaded = global_bgremover_cache().get(mname, device);
+    auto inp    = birefnet_preprocess(img_hwc, device, c10::kHalf);
+    torch::Tensor logit;
+    {
+        torch::NoGradGuard ng;
+        auto outs = loaded.model->forward(inp);
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard g(device);
+            torch::cuda::synchronize(device.index());
+        }
+        logit = outs.back().squeeze(0).squeeze(0);
+    }
+    auto alpha = birefnet_postprocess_alpha(logit, H, W);
+    const std::uint8_t* a   = alpha.data_ptr<std::uint8_t>();
+    const std::uint8_t* src = img_hwc.data_ptr<std::uint8_t>();
+
+    if (params.output_format == "alpha") {
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(H) * W * 3);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(H) * W; ++i) {
+            rgb[3 * i + 0] = a[i];
+            rgb[3 * i + 1] = a[i];
+            rgb[3 * i + 2] = a[i];
+        }
+        return encode_png_rgb(W, H, rgb);
+    }
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(H) * W * 4);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(H) * W; ++i) {
+        if (C >= 3) {
+            rgba[4 * i + 0] = src[C * i + 0];
+            rgba[4 * i + 1] = src[C * i + 1];
+            rgba[4 * i + 2] = src[C * i + 2];
+        } else {
+            rgba[4 * i + 0] = src[i];
+            rgba[4 * i + 1] = src[i];
+            rgba[4 * i + 2] = src[i];
+        }
+        rgba[4 * i + 3] = a[i];
+    }
+    return encode_png_rgba(W, H, rgba);
+}
+
+nlohmann::json run_caption(const CaptionParams& params, torch::Device device) {
+    if (params.input.empty()) {
+        throw std::runtime_error("empty body (expected image bytes)");
+    }
+    if (!device.is_cuda()) {
+        throw std::runtime_error("caption requires a CUDA device");
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto jc = global_vlm_cache().get(device);
+
+    JoyCaptionOptions opts;
+    opts.max_new_tokens = params.max_new_tokens;
+    opts.temperature    = params.temperature;
+    opts.top_p          = params.top_p;
+    opts.seed           = params.seed;
+
+    auto caption = jc->caption(params.input, params.system_prompt,
+                               params.user_prompt, opts);
+    auto t1 = std::chrono::steady_clock::now();
+    auto ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    nlohmann::json out;
+    out["model"]    = VLMCache::kModelName;
+    out["device"]   = device.str();
+    out["caption"]  = caption;
+    out["total_ms"] = ms;
+    return out;
+}
+
+}  // namespace foxburrow

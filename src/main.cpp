@@ -1,0 +1,331 @@
+// foxburrow-cpp daemon entry point.
+//
+//   foxburrowd [--models-dir DIR ...]
+//              [--loras-dir DIR ...]
+//              [--port 8080]
+//              [--devices cuda:0,cuda:1]
+//              [--io-threads 4]
+//              [--hasher-threads 4]
+//              [--ckpt-cache-gib 20]
+//              [--lora-cache-gib 4]
+//              [--assets <path/to/assets/tokenizer>]
+//
+// Models and LoRAs are enumerated on startup; SHA-256 + safetensors header
+// inspection runs on a background thread pool. The daemon is ready to serve
+// requests as soon as listening begins; per-model hashing finishes
+// in the background. Requests that hit a still-hashing model block until
+// it's done.
+
+#include "foxburrow/config.hpp"
+#include "foxburrow/dispatcher.hpp"
+#include "foxburrow/http_server.hpp"
+#include "foxburrow/job_store.hpp"
+#include "foxburrow/layout_planner.hpp"
+#include "foxburrow/scheduler.hpp"
+#include "foxburrow/traffic_stats.hpp"
+
+#include <spdlog/spdlog.h>
+#include <torch/torch.h>
+
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+std::vector<std::string> split(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, sep)) {
+        if (!item.empty()) out.push_back(item);
+    }
+    return out;
+}
+
+void usage() {
+    std::cerr <<
+        "foxburrowd [--models-dir DIR]... [--loras-dir DIR]...\n"
+        "           [--port 8080]\n"
+        "           [--devices cuda:0,cuda:1]   (default: all visible CUDA devices)\n"
+        "           [--io-threads 4]\n"
+        "           [--hasher-threads 4]\n"
+        "           [--ckpt-cache-gib 20] [--lora-cache-gib 4]\n"
+        "           [--assets /home/makefoxbot/foxburrow-cpp/assets/tokenizer]\n";
+}
+
+}
+
+int main(int argc, char** argv) {
+    spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");
+    // Default info; bump via FOXBURROW_LOG=debug for connection-level traces.
+    if (const char* lvl = std::getenv("FOXBURROW_LOG")) {
+        spdlog::set_level(spdlog::level::from_str(lvl));
+    }
+
+    std::string config_path = "./foxburrow.ini";
+    bool config_required = false;   // set true via --config <path>
+
+    std::vector<std::string> models_dirs;
+    std::vector<std::string> loras_dirs;
+    std::vector<std::string> zimage_dirs;
+    std::vector<std::string> upscalers_dirs;
+    std::vector<std::string> taggers_dirs;
+    std::vector<std::string> bgremovers_dirs;
+    std::string vlm_dir;
+    int port = 8080;
+    int io_threads = 4;
+    int hasher_threads = 4;
+    int ckpt_cache_gib = 20;
+    int lora_cache_gib = 4;
+    int vae_cache_gib  = 4;
+    std::string vaes_dir;
+    std::string vae_sdxl_default;
+    std::string vae_sd15_default;
+    std::string vae_zimage_default;
+    int batch_window_ms = 0;   // 0 = no batching
+    int batch_max = 1;
+    std::string devices_str;
+    std::string assets_dir = "/home/makefoxbot/foxburrow-cpp/assets/tokenizer";
+    std::string qwen3_tokenizer_dir = "/home/makefoxbot/foxburrow-cpp/assets/qwen3_tokenizer";
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need = [&](const char* opt) {
+            if (i + 1 >= argc) { spdlog::error("{} needs an arg", opt); usage(); std::exit(2); }
+            return std::string(argv[++i]);
+        };
+        if      (a == "--config")          { config_path = need("--config"); config_required = true; }
+        else if (a == "--models-dir")      models_dirs.push_back(need("--models-dir"));
+        else if (a == "--loras-dir")       loras_dirs.push_back(need("--loras-dir"));
+        else if (a == "--port")            port = std::stoi(need("--port"));
+        else if (a == "--devices")         devices_str = need("--devices");
+        else if (a == "--io-threads")      io_threads = std::stoi(need("--io-threads"));
+        else if (a == "--hasher-threads")  hasher_threads = std::stoi(need("--hasher-threads"));
+        else if (a == "--ckpt-cache-gib")  ckpt_cache_gib = std::stoi(need("--ckpt-cache-gib"));
+        else if (a == "--lora-cache-gib")  lora_cache_gib = std::stoi(need("--lora-cache-gib"));
+        else if (a == "--assets")          assets_dir = need("--assets");
+        else if (a == "--zimage-dir")      zimage_dirs.push_back(need("--zimage-dir"));
+        else if (a == "--upscalers-dir")   upscalers_dirs.push_back(need("--upscalers-dir"));
+        else if (a == "--taggers-dir")     taggers_dirs.push_back(need("--taggers-dir"));
+        else if (a == "--bgremovers-dir")  bgremovers_dirs.push_back(need("--bgremovers-dir"));
+        else if (a == "--vlm-dir")         vlm_dir = need("--vlm-dir");
+        else if (a == "--qwen3-tokenizer") qwen3_tokenizer_dir = need("--qwen3-tokenizer");
+        else if (a == "--batch-window-ms") batch_window_ms = std::stoi(need("--batch-window-ms"));
+        else if (a == "--batch-max")       batch_max = std::stoi(need("--batch-max"));
+        else if (a == "-h" || a == "--help") { usage(); return 0; }
+        else { spdlog::error("unknown arg: {}", a); usage(); return 2; }
+    }
+
+    // ----------------------------------------------------------------------
+    // Load INI config (foxburrow.ini). CLI flags above can override.
+    // ----------------------------------------------------------------------
+    foxburrow::Config ini;
+    bool have_ini = std::filesystem::exists(config_path);
+    if (config_required && !have_ini) {
+        spdlog::error("--config '{}': file not found", config_path);
+        return 2;
+    }
+    if (have_ini) {
+        spdlog::info("loading config from {}", config_path);
+        try {
+            ini = foxburrow::load_config_from_ini(config_path);
+        } catch (const std::exception& e) {
+            spdlog::error("config: {}", e.what());
+            return 2;
+        }
+        if (!ini.server.enabled) {
+            spdlog::error("{}: [server] enabled=false — refusing to start. Set "
+                          "`enabled = true` once you've reviewed the file.", config_path);
+            return 2;
+        }
+        // Apply INI server settings (CLI didn't override → use INI value).
+        port           = ini.server.port;
+        io_threads     = ini.server.io_threads;
+        hasher_threads = ini.server.hasher_threads;
+        // Dirs from INI.
+        if (!ini.dirs.checkpoints.empty()) models_dirs.push_back(ini.dirs.checkpoints.string());
+        if (!ini.dirs.loras.empty())       loras_dirs.push_back(ini.dirs.loras.string());
+        if (!ini.dirs.zimage.empty())      zimage_dirs.push_back(ini.dirs.zimage.string());
+        if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
+        if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
+        if (!ini.dirs.bgremovers.empty())  bgremovers_dirs.push_back(ini.dirs.bgremovers.string());
+        if (!ini.dirs.vlm.empty())         vlm_dir = ini.dirs.vlm.string();
+        if (!ini.dirs.vaes.empty())        vaes_dir = ini.dirs.vaes.string();
+        if (!ini.tokenizers.clip.empty())  assets_dir = ini.tokenizers.clip.string();
+        if (!ini.tokenizers.qwen3.empty()) qwen3_tokenizer_dir = ini.tokenizers.qwen3.string();
+        ckpt_cache_gib = ini.caches.checkpoint_gib;
+        lora_cache_gib = ini.caches.lora_gib;
+        vae_cache_gib  = ini.caches.vae_gib;
+        vae_sdxl_default   = ini.vae.sdxl;
+        vae_sd15_default   = ini.vae.sd15;
+        vae_zimage_default = ini.vae.zimage;
+    }
+
+    // Sensible defaults if no dirs given.
+    if (models_dirs.empty()) {
+        models_dirs.push_back("/home/makefoxbot/foxburrow-cpp/models/sdxl");
+    }
+    if (loras_dirs.empty()) {
+        loras_dirs.push_back("/home/makefoxbot/foxburrow-cpp/models/loras");
+    }
+    if (zimage_dirs.empty()) {
+        // Default: only auto-discover if the directory actually exists, so
+        // people without Z-Image installed don't get warnings.
+        const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/zimage";
+        if (std::filesystem::is_directory(def)) {
+            zimage_dirs.push_back(def.string());
+        }
+    }
+    if (upscalers_dirs.empty()) {
+        const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/upscalers";
+        if (std::filesystem::is_directory(def)) {
+            upscalers_dirs.push_back(def.string());
+        }
+    }
+    if (taggers_dirs.empty()) {
+        const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/taggers";
+        if (std::filesystem::is_directory(def)) {
+            taggers_dirs.push_back(def.string());
+        }
+    }
+    if (bgremovers_dirs.empty()) {
+        const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/bgremovers";
+        if (std::filesystem::is_directory(def)) {
+            bgremovers_dirs.push_back(def.string());
+        }
+    }
+    if (vlm_dir.empty()) {
+        const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/vlm";
+        if (std::filesystem::is_directory(def)) {
+            vlm_dir = def.string();
+        }
+    }
+
+    std::vector<torch::Device> devices;
+    std::vector<foxburrow::GpuConfig> per_gpu;
+
+    if (!torch::cuda::is_available()) {
+        spdlog::error("no CUDA devices available");
+        return 1;
+    }
+    const int n_cuda = static_cast<int>(torch::cuda::device_count());
+
+    if (have_ini) {
+        // INI is authoritative — only enable cards whose UUID matches a
+        // [GPU-...] section AND has enabled=true.
+        std::unordered_map<std::string, const foxburrow::GpuConfig*> by_uuid;
+        for (const auto& g : ini.gpus) by_uuid[g.uuid] = &g;
+        for (int i = 0; i < n_cuda; ++i) {
+            std::string uuid;
+            try { uuid = foxburrow::cuda_device_uuid(i); }
+            catch (const std::exception& e) {
+                spdlog::warn("device {}: {} — skipping", i, e.what()); continue;
+            }
+            auto it = by_uuid.find(uuid);
+            if (it == by_uuid.end()) {
+                spdlog::info("device {} ({}): not in config, skipping", i, uuid);
+                continue;
+            }
+            if (!it->second->enabled) {
+                spdlog::info("device {} ({}): [GPU-...] enabled=false, skipping", i, uuid);
+                continue;
+            }
+            devices.emplace_back(torch::Device(torch::kCUDA, i));
+            per_gpu.push_back(*it->second);
+        }
+        if (devices.empty()) {
+            spdlog::error("no enabled GPUs from config — exiting");
+            return 1;
+        }
+    } else if (!devices_str.empty()) {
+        for (const auto& s : split(devices_str, ',')) {
+            devices.emplace_back(s);
+        }
+    } else {
+        // Default: all visible CUDA devices.
+        for (int i = 0; i < n_cuda; ++i) {
+            devices.emplace_back(torch::Device(torch::kCUDA, i));
+        }
+    }
+
+    spdlog::info("devices: {}", [&]{
+        std::string s;
+        for (size_t i = 0; i < devices.size(); ++i) { if (i) s += ", "; s += devices[i].str(); }
+        return s;
+    }());
+
+    foxburrow::Dispatcher::Config cfg;
+    for (const auto& d : models_dirs)    cfg.checkpoint_dirs.emplace_back(d);
+    for (const auto& d : loras_dirs)     cfg.lora_dirs.emplace_back(d);
+    for (const auto& d : zimage_dirs)    cfg.zimage_dirs.emplace_back(d);
+    for (const auto& d : upscalers_dirs) cfg.upscaler_dirs.emplace_back(d);
+    for (const auto& d : taggers_dirs)   cfg.tagger_dirs.emplace_back(d);
+    for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);
+    if (!vlm_dir.empty()) cfg.vlm_dir = vlm_dir;
+    cfg.checkpoint_cache_bytes = static_cast<std::size_t>(ckpt_cache_gib) * 1024 * 1024 * 1024ULL;
+    cfg.lora_cache_bytes       = static_cast<std::size_t>(lora_cache_gib) * 1024 * 1024 * 1024ULL;
+    cfg.vae_cache_bytes        = static_cast<std::size_t>(vae_cache_gib)  * 1024 * 1024 * 1024ULL;
+    if (!vaes_dir.empty()) cfg.vaes_dir = vaes_dir;
+    cfg.vae_sdxl_default   = vae_sdxl_default;
+    cfg.vae_sd15_default   = vae_sd15_default;
+    cfg.vae_zimage_default = vae_zimage_default;
+    cfg.hasher_threads = hasher_threads;
+    cfg.batch_window_ms = batch_window_ms;
+    cfg.batch_max = batch_max;
+    cfg.per_gpu = std::move(per_gpu);
+    cfg.defaults = ini.defaults;
+    if (batch_window_ms > 0 && batch_max > 1) {
+        spdlog::info("batching: window={}ms, max={}", batch_window_ms, batch_max);
+    }
+    cfg.devices = std::move(devices);
+    cfg.inference_dtype = c10::kHalf;
+    cfg.tokenizer_vocab  = std::filesystem::path(assets_dir) / "vocab.json";
+    cfg.tokenizer_merges = std::filesystem::path(assets_dir) / "merges.txt";
+    auto qwen_tok_path = std::filesystem::path(qwen3_tokenizer_dir) / "tokenizer.json";
+    if (std::filesystem::exists(qwen_tok_path)) {
+        cfg.qwen3_tokenizer_json = qwen_tok_path;
+    }
+
+    foxburrow::Dispatcher dispatcher(std::move(cfg));
+
+    // Async scheduler: drains the JobStore, routes Queued jobs to workers.
+    // Globals (job_store, traffic_stats) are lazily constructed on first use.
+    foxburrow::Scheduler scheduler(foxburrow::global_job_store(),
+                                   foxburrow::global_traffic_stats(),
+                                   dispatcher);
+    scheduler.start();
+
+    // Adaptive layout planner — observes traffic mix every 60s and (when
+    // auto-apply is enabled) migrates pinned models / role assignments to
+    // match. Off by default; the operator opts in via foxburrow.ini if they
+    // want the system to self-rebalance.
+    foxburrow::LayoutPlanner planner(dispatcher,
+                                     foxburrow::global_traffic_stats(),
+                                     /*auto_apply=*/false);
+    planner.start();
+
+    foxburrow::HttpServer server(dispatcher, static_cast<uint16_t>(port), io_threads,
+                                  ini.server.api_token);
+    if (ini.server.api_token.empty()) {
+        spdlog::warn("foxburrow is running UNAUTHENTICATED — set [server] api_token = "
+                     "<secret> in foxburrow.ini to require Bearer / ?apikey= on /api/v1");
+    } else {
+        spdlog::info("API authentication enabled (token configured)");
+    }
+
+    // Graceful shutdown on SIGINT/SIGTERM.
+    static foxburrow::HttpServer* g_server = &server;
+    std::signal(SIGINT,  [](int){ if (g_server) g_server->stop(); });
+    std::signal(SIGTERM, [](int){ if (g_server) g_server->stop(); });
+
+    server.run();
+    planner.stop();
+    scheduler.stop();
+    return 0;
+}

@@ -1,0 +1,361 @@
+#include "foxburrow/realesrgan.hpp"
+
+#include "foxburrow/pth_loader.hpp"
+#include "foxburrow/trt_rrdbnet.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace foxburrow {
+
+// ---------- ResidualDenseBlock ----------
+
+ResidualDenseBlockImpl::ResidualDenseBlockImpl(int num_feat, int num_grow_ch) {
+    conv1 = register_module("conv1",
+        foxburrow::nn::Conv2d(num_feat,                    num_grow_ch, 3, 1, 1));
+    conv2 = register_module("conv2",
+        foxburrow::nn::Conv2d(num_feat + num_grow_ch,      num_grow_ch, 3, 1, 1));
+    conv3 = register_module("conv3",
+        foxburrow::nn::Conv2d(num_feat + 2 * num_grow_ch,  num_grow_ch, 3, 1, 1));
+    conv4 = register_module("conv4",
+        foxburrow::nn::Conv2d(num_feat + 3 * num_grow_ch,  num_grow_ch, 3, 1, 1));
+    conv5 = register_module("conv5",
+        foxburrow::nn::Conv2d(num_feat + 4 * num_grow_ch,  num_feat,    3, 1, 1));
+}
+
+torch::Tensor ResidualDenseBlockImpl::forward(const torch::Tensor& x) {
+    auto x1 = torch::leaky_relu(conv1->forward(x), 0.2);
+    auto x2 = torch::leaky_relu(conv2->forward(torch::cat({x, x1}, 1)), 0.2);
+    auto x3 = torch::leaky_relu(conv3->forward(torch::cat({x, x1, x2}, 1)), 0.2);
+    auto x4 = torch::leaky_relu(conv4->forward(torch::cat({x, x1, x2, x3}, 1)), 0.2);
+    auto x5 = conv5->forward(torch::cat({x, x1, x2, x3, x4}, 1));
+    return x5.mul(0.2).add(x);
+}
+
+// ---------- RRDB ----------
+
+RRDBImpl::RRDBImpl(int num_feat, int num_grow_ch) {
+    rdb1 = register_module("rdb1", ResidualDenseBlock(num_feat, num_grow_ch));
+    rdb2 = register_module("rdb2", ResidualDenseBlock(num_feat, num_grow_ch));
+    rdb3 = register_module("rdb3", ResidualDenseBlock(num_feat, num_grow_ch));
+}
+
+torch::Tensor RRDBImpl::forward(const torch::Tensor& x) {
+    auto out = rdb3->forward(rdb2->forward(rdb1->forward(x)));
+    return out.mul(0.2).add(x);
+}
+
+// ---------- RRDBNet ----------
+
+namespace {
+
+// pixel_unshuffle: inverse of pixel_shuffle.
+// [B, C, H*s, W*s] -> [B, C*s*s, H, W].
+torch::Tensor pixel_unshuffle(const torch::Tensor& x, int scale) {
+    auto b = x.size(0), c = x.size(1), h = x.size(2), w = x.size(3);
+    auto out_c = c * scale * scale;
+    auto out_h = h / scale;
+    auto out_w = w / scale;
+    auto y = x.view({b, c, out_h, scale, out_w, scale});
+    return y.permute({0, 1, 3, 5, 2, 4}).contiguous().view({b, out_c, out_h, out_w});
+}
+
+}  // namespace
+
+RRDBNetImpl::RRDBNetImpl(int scale, int num_in_ch, int num_out_ch,
+                         int num_feat, int num_block, int num_grow_ch)
+    : scale_(scale)
+{
+    // The first conv sees pre-unshuffled channels for scale=2.
+    int conv_first_in = num_in_ch;
+    if (scale == 2)      conv_first_in = num_in_ch * 4;
+    else if (scale == 1) conv_first_in = num_in_ch * 16;
+
+    conv_first = register_module("conv_first",
+        foxburrow::nn::Conv2d(conv_first_in, num_feat, 3, 1, 1));
+
+    body = register_module("body", torch::nn::Sequential());
+    for (int i = 0; i < num_block; ++i) {
+        body->push_back(RRDB(num_feat, num_grow_ch));
+    }
+
+    conv_body = register_module("conv_body",
+        foxburrow::nn::Conv2d(num_feat, num_feat, 3, 1, 1));
+    conv_up1  = register_module("conv_up1",
+        foxburrow::nn::Conv2d(num_feat, num_feat, 3, 1, 1));
+    conv_up2  = register_module("conv_up2",
+        foxburrow::nn::Conv2d(num_feat, num_feat, 3, 1, 1));
+    conv_hr   = register_module("conv_hr",
+        foxburrow::nn::Conv2d(num_feat, num_feat, 3, 1, 1));
+    conv_last = register_module("conv_last",
+        foxburrow::nn::Conv2d(num_feat, num_out_ch, 3, 1, 1));
+}
+
+torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x) {
+    torch::Tensor feat;
+    if (scale_ == 2)      feat = pixel_unshuffle(x, 2);
+    else if (scale_ == 1) feat = pixel_unshuffle(x, 4);
+    else                  feat = x;
+
+    feat = conv_first->forward(feat);
+    auto body_feat = conv_body->forward(body->forward(feat));
+    feat = feat + body_feat;
+
+    // Two stages of 2× nearest-neighbour upsample + 3x3 conv + LeakyReLU.
+    namespace F = torch::nn::functional;
+    feat = F::interpolate(feat,
+        F::InterpolateFuncOptions().scale_factor(std::vector<double>{2.0, 2.0})
+            .mode(torch::kNearest));
+    feat = torch::leaky_relu(conv_up1->forward(feat), 0.2);
+    feat = F::interpolate(feat,
+        F::InterpolateFuncOptions().scale_factor(std::vector<double>{2.0, 2.0})
+            .mode(torch::kNearest));
+    feat = torch::leaky_relu(conv_up2->forward(feat), 0.2);
+    auto out = conv_last->forward(torch::leaky_relu(conv_hr->forward(feat), 0.2));
+    return out;
+}
+
+// ---------- Loader ----------
+
+RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path) {
+    auto sd = load_pth_state_dict(path);
+    auto it = sd.find("conv_first.weight");
+    if (it == sd.end()) {
+        throw std::runtime_error("rrdbnet: missing conv_first.weight in " + path.string());
+    }
+    const int64_t in_ch = it->second.size(1);
+    int scale = 0;
+    if      (in_ch == 3)  scale = 4;
+    else if (in_ch == 12) scale = 2;
+    else if (in_ch == 48) scale = 1;
+    else throw std::runtime_error("rrdbnet: unexpected conv_first in-channels " +
+                                  std::to_string(in_ch));
+
+    // num_block from highest body.N
+    int num_block = 0;
+    for (const auto& [k, _] : sd) {
+        if (k.rfind("body.", 0) != 0) continue;
+        size_t dot = k.find('.', 5);
+        if (dot == std::string::npos) continue;
+        int n = std::atoi(k.substr(5, dot - 5).c_str());
+        if (n + 1 > num_block) num_block = n + 1;
+    }
+    if (num_block == 0) num_block = 23;
+
+    spdlog::info("RRDBNet: loading {} (scale={}, num_block={}, params={})",
+                 path.filename().string(), scale, num_block, sd.size());
+
+    auto net = RRDBNet(scale, /*num_in_ch=*/3, /*num_out_ch=*/3,
+                       /*num_feat=*/64, num_block, /*num_grow_ch=*/32);
+
+    // Copy weights into the freshly-constructed module by name. We didn't go
+    // through ComponentManager — this is a small standalone net.
+    torch::NoGradGuard ng;
+    int loaded = 0, missing = 0;
+    for (auto& kv : net->named_parameters(/*recurse=*/true)) {
+        auto sit = sd.find(kv.key());
+        if (sit == sd.end()) { ++missing; continue; }
+        if (sit->second.sizes() != kv.value().sizes()) {
+            throw std::runtime_error("rrdbnet: shape mismatch on " + kv.key());
+        }
+        kv.value().set_data(sit->second.clone());
+        ++loaded;
+    }
+    if (missing > 0) {
+        spdlog::warn("RRDBNet: {} param(s) missing in {}", missing, path.string());
+    }
+    spdlog::info("  RRDBNet weight-load: {} params loaded", loaded);
+    return net;
+}
+
+// ---------- Tiled forward ----------
+
+namespace {
+
+// Pick the net's compute dtype from one of its parameters. We need this so
+// the caller can hand us fp32 input and we'll automatically downcast for an
+// fp16 net (and re-cast the output back to fp32 before returning).
+c10::ScalarType net_dtype(const RRDBNet& net) {
+    for (const auto& kv : net->named_parameters()) {
+        return kv.value().scalar_type();
+    }
+    return torch::kFloat32;
+}
+
+}  // namespace
+
+torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
+                                    const torch::Tensor& img,
+                                    const RrdbnetTiledOptions& opts)
+{
+    if (img.dim() != 4) throw std::invalid_argument("rrdbnet_tiled_forward: img must be [B,C,H,W]");
+    const int scale = net->scale_;
+    const int64_t B = img.size(0), C = img.size(1);
+    const int64_t H = img.size(2), W = img.size(3);
+    const int tile_size  = opts.tile_size;
+    const int tile_pad   = opts.tile_pad;
+    // Cap tile_batch by the TRT engine's profile max when routing through it.
+    const int tile_batch = opts.trt
+        ? std::clamp(opts.tile_batch < 1 ? 1 : opts.tile_batch, 1, opts.trt->max_batch())
+        : std::max(1, opts.tile_batch);
+    const auto compute_dtype = opts.trt ? torch::kHalf : net_dtype(net);
+    const auto caller_dtype  = img.scalar_type();
+    const auto mem_format    = opts.channels_last && !opts.trt
+        ? at::MemoryFormat::ChannelsLast : at::MemoryFormat::Contiguous;
+
+    auto to_compute = [&](const torch::Tensor& t) {
+        return t.to(compute_dtype).contiguous(mem_format);
+    };
+    auto forward_one = [&](const torch::Tensor& x) {
+        return opts.trt ? opts.trt->forward(x) : net->forward(x);
+    };
+
+    // No tiling if tile_size <= 0 or input fits inside a single tile.
+    if (tile_size <= 0 || (H <= tile_size && W <= tile_size)) {
+        torch::NoGradGuard ng;
+        auto out = forward_one(to_compute(img));
+        return out.to(caller_dtype);
+    }
+
+    const int tiles_x = static_cast<int>((W + tile_size - 1) / tile_size);
+    const int tiles_y = static_cast<int>((H + tile_size - 1) / tile_size);
+
+    // Pad input so every tile is exactly (tile_size + 2*tile_pad)² — that way
+    // each batched forward sees an identical input shape and `torch::cat`
+    // along dim=0 just works without any per-tile shape juggling.
+    //   • left/top pad = tile_pad (the usual overlap margin)
+    //   • right/bottom pad = tile_pad + how-many-pixels-the-last-tile-
+    //                                     extends-past-the-image
+    namespace F = torch::nn::functional;
+    const int64_t pad_right  = tiles_x * tile_size - W + tile_pad;
+    const int64_t pad_bottom = tiles_y * tile_size - H + tile_pad;
+    auto padded = F::pad(img,
+        F::PadFuncOptions({tile_pad, pad_right, tile_pad, pad_bottom})
+            .mode(torch::kReflect));
+    const int64_t tile_full = tile_size + 2 * tile_pad;
+
+    // Accumulate the (padded, upscaled) output into `out_padded`, then crop
+    // to the actual H*scale × W*scale at the end.
+    const int64_t out_h_padded = tiles_y * tile_size * scale;
+    const int64_t out_w_padded = tiles_x * tile_size * scale;
+    auto out_padded = at::empty({B, C, out_h_padded, out_w_padded},
+                                img.options().dtype(compute_dtype));
+    if (opts.channels_last) {
+        out_padded = out_padded.contiguous(at::MemoryFormat::ChannelsLast);
+    }
+
+    const int64_t pad_out       = int64_t(tile_pad)  * scale;
+    const int64_t tile_core_out = int64_t(tile_size) * scale;
+
+    const int total_tiles = tiles_x * tiles_y;
+    std::vector<torch::Tensor> batch_slices;
+    batch_slices.reserve(static_cast<std::size_t>(tile_batch));
+
+    auto flush_batch = [&](int batch_first_idx) {
+        if (batch_slices.empty()) return;
+        torch::NoGradGuard ng;
+        // Each slice is [B, C, tile_full, tile_full] — cat along dim=0 gives
+        // [B * n, C, tile_full, tile_full]; the net is fully convolutional so
+        // batch dim is independent.
+        auto stacked = to_compute(torch::cat(batch_slices, /*dim=*/0));
+        auto stacked_out = forward_one(stacked);
+
+        const int n_in_batch = static_cast<int>(batch_slices.size());
+        for (int j = 0; j < n_in_batch; ++j) {
+            const int idx = batch_first_idx + j;
+            const int ty = idx / tiles_x;
+            const int tx = idx % tiles_x;
+            // Strip the pad margin and write the tile_core_out × tile_core_out
+            // patch into the padded output canvas.
+            auto piece = stacked_out
+                .slice(0, int64_t(j) * B, int64_t(j + 1) * B)
+                .slice(2, pad_out, pad_out + tile_core_out)
+                .slice(3, pad_out, pad_out + tile_core_out);
+            out_padded
+                .slice(2, int64_t(ty) * tile_core_out, int64_t(ty + 1) * tile_core_out)
+                .slice(3, int64_t(tx) * tile_core_out, int64_t(tx + 1) * tile_core_out)
+                .copy_(piece);
+        }
+        batch_slices.clear();
+    };
+
+    for (int idx = 0; idx < total_tiles; ++idx) {
+        const int ty = idx / tiles_x;
+        const int tx = idx % tiles_x;
+        const int64_t y0 = int64_t(ty) * tile_size;
+        const int64_t x0 = int64_t(tx) * tile_size;
+        // padded coords: the tile spans [y0, y0 + tile_full) in the padded
+        // image — `tile_pad` already baked into y0=0 mapping to the first
+        // valid pixel of the unpadded image after stripping `pad_out`.
+        auto tile_in = padded.slice(2, y0, y0 + tile_full)
+                             .slice(3, x0, x0 + tile_full);
+        batch_slices.push_back(tile_in);
+        if (static_cast<int>(batch_slices.size()) == tile_batch) {
+            flush_batch(idx + 1 - tile_batch);
+        }
+    }
+    flush_batch(total_tiles - static_cast<int>(batch_slices.size()));
+
+    // Crop the padded canvas down to the actual output size, restore the
+    // caller's memory format + dtype, return.
+    auto out = out_padded
+        .slice(2, 0, H * scale)
+        .slice(3, 0, W * scale)
+        .contiguous();
+    return out.to(caller_dtype);
+}
+
+// ---------- VRAM-aware tile-size picker ----------
+
+std::size_t estimate_rrdbnet_peak_bytes(int tile_in, int batch, int scale,
+                                        int internal_ch)
+{
+    // RRDBNet's biggest single intermediate is after the final upsample:
+    //   shape = [batch, internal_ch, scale*tile_in, scale*tile_in]
+    // We multiply by 3× to account for input + output liveness plus cuDNN's
+    // workspace for the 3×3 convs. fp16 = 2 bytes. Calibrated to land between
+    // the observed OK / OOM cells in scripts/bench_tile_size.sh.
+    constexpr double kBytesPerElem = 2.0;   // fp16
+    constexpr double kFudge        = 3.0;
+    const double out_spatial = double(scale) * double(tile_in);
+    return static_cast<std::size_t>(
+        double(batch) * double(internal_ch) *
+        out_spatial * out_spatial *
+        kBytesPerElem * kFudge);
+}
+
+int pick_rrdbnet_tile_size(int scale, int img_h, int img_w, int batch,
+                           std::size_t budget_bytes, int tile_pad)
+{
+    if (batch < 1) batch = 1;
+    const int max_img = std::max(img_h, img_w);
+
+    // Biggest → smallest. 768 left out on purpose (cuDNN trap on both Ada
+    // and Ampere — runs 2–3× slower than its neighbors).
+    constexpr int kCandidates[] = {1024, 512, 256, 128};
+    for (int tile : kCandidates) {
+        // Skip candidates bigger than the image — otherwise we'd waste
+        // memory padding past the image edge. (E.g. for a 768² input, this
+        // skips tile=1024 and lands on tile=512, sidestepping the 768 cuDNN
+        // trap that a naive `std::min(candidate, image)` cap would create.)
+        if (tile > max_img) continue;
+
+        const int tile_in = tile + 2 * tile_pad;
+        const int tiles_x = (img_w + tile - 1) / tile;
+        const int tiles_y = (img_h + tile - 1) / tile;
+        const int total_tiles = tiles_x * tiles_y;
+        const int eff_batch = std::min(batch, total_tiles);
+
+        const auto peak = estimate_rrdbnet_peak_bytes(tile_in, eff_batch, scale);
+        if (peak <= budget_bytes) return tile;
+    }
+    // Image smaller than 128 OR even tile=128 doesn't fit the budget —
+    // return 128 anyway so the caller gets an actual forward attempt
+    // (will pad up to 128) instead of silently doing nothing.
+    return 128;
+}
+
+}  // namespace foxburrow

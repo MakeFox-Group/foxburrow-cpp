@@ -2,7 +2,7 @@
 //
 //   foxburrowd [--models-dir DIR ...]
 //              [--loras-dir DIR ...]
-//              [--port 8080]
+//              [--port 15888]
 //              [--devices cuda:0,cuda:1]
 //              [--io-threads 4]
 //              [--hasher-threads 4]
@@ -51,7 +51,7 @@ std::vector<std::string> split(const std::string& s, char sep) {
 void usage() {
     std::cerr <<
         "foxburrowd [--models-dir DIR]... [--loras-dir DIR]...\n"
-        "           [--port 8080]\n"
+        "           [--port 15888]\n"
         "           [--devices cuda:0,cuda:1]   (default: all visible CUDA devices)\n"
         "           [--io-threads 4]\n"
         "           [--hasher-threads 4]\n"
@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> taggers_dirs;
     std::vector<std::string> bgremovers_dirs;
     std::string vlm_dir;
-    int port = 8080;
+    int port = 15888;
     int io_threads = 4;
     int hasher_threads = 4;
     int ckpt_cache_gib = 20;

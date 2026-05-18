@@ -114,6 +114,30 @@ public:
     // Convenience for the common JSON-text case.
     void push_json(const nlohmann::json& j) { push_text(j.dump()); }
 
+    // Push a text+binary pair atomically. Critical for the result_ready
+    // protocol — the bot reads the text frame to learn how big the
+    // attachment is, then expects the next binary frame to be that
+    // attachment. If two completion handlers fire concurrently and we
+    // pushed text/binary as two independent calls, the queue could
+    // interleave: text-A, text-B, bin-A, bin-B → the bot would attribute
+    // bin-A to result B. This method takes the per-session mutex once
+    // for both pushes so the pair always lands contiguously.
+    void push_text_then_binary(std::string text, std::string bin) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (closing_) return;
+            if (outbound_.size() > 1022) {   // leave room for the pair
+                spdlog::warn("ws: session backlog at cap, closing");
+                closing_ = true;
+                cv_.notify_all();
+                return;
+            }
+            outbound_.push_back(OutboundFrame{false, std::move(text)});
+            outbound_.push_back(OutboundFrame{true,  std::move(bin)});
+        }
+        cv_.notify_one();
+    }
+
     void mark_closing() {
         std::lock_guard<std::mutex> lk(mu_);
         closing_ = true;
@@ -619,12 +643,14 @@ void ws_push_result_ready(WSSession& session,
     std::visit([&](auto&& r) {
         using T = std::decay_t<decltype(r)>;
         if constexpr (std::is_same_v<T, std::vector<std::uint8_t>>) {
-            // Binary result — PNG (or RGBA cutout for bgremove).
+            // Binary result — PNG (or RGBA cutout for bgremove). Push
+            // metadata + binary as an ATOMIC pair so concurrent
+            // completion broadcasts can't interleave between them.
             const char* ct = "image/png";
             meta["content_type"] = ct;
             meta["bytes"]        = r.size();
-            session.push_json(meta);
-            session.push_binary(std::string(r.begin(), r.end()));
+            session.push_text_then_binary(meta.dump(),
+                                          std::string(r.begin(), r.end()));
         } else if constexpr (std::is_same_v<T, nlohmann::json>) {
             meta["content_type"] = "application/json";
             meta["result"]       = r;

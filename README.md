@@ -108,14 +108,14 @@ daemon logs an `UNAUTHENTICATED` warning at startup).
 Health check:
 
 ```sh
-curl http://127.0.0.1:8080/api/v1/capacity
+curl http://127.0.0.1:15888/api/v1/capacity
 ```
 
 Generate an image:
 
 ```sh
 curl -o out.png \
-  "http://127.0.0.1:8080/api/v1/jobs/generate?wait=true&wait_timeout=120000&prompt=a%20fox&steps=20&model=<checkpoint-stem>"
+  "http://127.0.0.1:15888/api/v1/jobs/generate?wait=true&wait_timeout=120000&prompt=a%20fox&steps=20&model=<checkpoint-stem>"
 ```
 
 Stream job events:
@@ -123,7 +123,7 @@ Stream job events:
 ```python
 import asyncio, json, websockets
 async def watch():
-    async with websockets.connect("ws://127.0.0.1:8080/api/v1/ws") as ws:
+    async with websockets.connect("ws://127.0.0.1:15888/api/v1/ws") as ws:
         async for msg in ws:
             print(json.loads(msg))
 asyncio.run(watch())

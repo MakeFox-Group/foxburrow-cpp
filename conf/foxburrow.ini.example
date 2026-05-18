@@ -13,7 +13,7 @@
 
 [server]
 address = 0.0.0.0
-port    = 8080
+port    = 15888
 io_threads     = 4
 hasher_threads = 4
 

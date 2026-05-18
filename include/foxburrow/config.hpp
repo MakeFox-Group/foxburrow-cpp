@@ -48,7 +48,7 @@ extern const std::set<std::string>& known_capabilities();
 
 struct ServerConfig {
     std::string address = "0.0.0.0";
-    int  port = 8080;
+    int  port = 15888;
     int  io_threads     = 4;
     int  hasher_threads = 4;
     // Master switch — daemon refuses to start unless explicitly true.

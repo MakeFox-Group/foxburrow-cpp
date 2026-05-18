@@ -20,7 +20,7 @@
 // (e.g. `GPU-1a2b3c4d-...`). At startup the daemon discovers all CUDA devices
 // via `cudaDeviceGetUuid` and matches each to a [GPU-<uuid>] section. Cards
 // without a section are NOT enabled. The master [server] enabled flag must be
-// `true` for the daemon to start at all (safety, per old foxburrow).
+// `true` for the daemon to start at all (safety switch).
 
 #include <filesystem>
 #include <optional>

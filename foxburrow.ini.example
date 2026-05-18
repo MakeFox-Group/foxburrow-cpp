@@ -19,26 +19,53 @@ hasher_threads = 4
 # Master safety switch — flip to true after reviewing the rest of this file.
 enabled = false
 
+# Shared bearer token for the API. Accepted as `Authorization: Bearer <t>`
+# header or `?apikey=<t>` query. Empty / commented out = auth disabled
+# (dev mode; the daemon logs an UNAUTHENTICATED warning at startup).
+# api_token = change-me-to-a-long-random-string
+
 [dirs]
-checkpoints = /home/makefoxbot/foxburrow-cpp/models/sdxl
-loras       = /home/makefoxbot/foxburrow-cpp/models/loras
-zimage      = /home/makefoxbot/foxburrow-cpp/models/zimage
-upscalers   = /home/makefoxbot/foxburrow-cpp/models/upscalers
+# Required directories. Each is scanned recursively for .safetensors;
+# the daemon refuses to start if a configured directory doesn't exist.
+checkpoints = /var/lib/foxburrow/models/sdxl
+loras       = /var/lib/foxburrow/models/loras
+zimage      = /var/lib/foxburrow/models/zimage
+upscalers   = /var/lib/foxburrow/models/upscalers
+
+# Optional directories.
+# taggers     = /var/lib/foxburrow/models/taggers
+# bgremovers  = /var/lib/foxburrow/models/bgremovers
+# vlm         = /var/lib/foxburrow/models/vlm
+
+# VAE files referenced by [vae] or by ?vae=<stem> at call time. Bare names
+# resolve as "<vaes>/<name>.safetensors"; absolute paths are taken as-is.
+# vaes        = /var/lib/foxburrow/models/vae
+
+# Per-family default VAE override. Each value is either a bare stem (looked
+# up under [dirs].vaes) or an absolute path. Override at call time with
+# ?vae=<name>; pass ?vae=embedded to force the checkpoint's bundled VAE.
+[vae]
+sdxl   = sdxl-vae-fp16-fix
+# sd15   =
+# zimage =
 
 [tokenizers]
 # CLIP-L + CLIP-G share this dir (vocab.json + merges.txt).
 # Also used by SD 1.5 when that pipeline lands.
-clip  = /home/makefoxbot/foxburrow-cpp/assets/tokenizer
+clip  = /var/lib/foxburrow/assets/tokenizer
 # Qwen3 tokenizer (tokenizer.json) — used by Z-Image.
-qwen3 = /home/makefoxbot/foxburrow-cpp/assets/qwen3_tokenizer
+qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
 
 [caches]
-# Pinned host RAM for safetensors files.
+# Pinned host RAM for safetensors files. The respective Cache objects evict
+# LRU when their pinned bytes exceed these caps. Bytes are real (mlock-style),
+# so set conservatively relative to system RAM.
 checkpoint_gib = 20
 lora_gib       =  4
+vae_gib        =  4
 
 # -----------------------------------------------------------------------------
-# Per-card defaults. Each [GPU-...] section may override.
+# Per-card defaults. Each [GPU-...] section may override any key listed below.
 # -----------------------------------------------------------------------------
 [defaults]
 # Request batching: wait up to `batch_window_ms` for compatible peers, then
@@ -48,12 +75,16 @@ batch_max       = 1
 
 # VAE tile-batched forward — pack this many tiles into one VAE forward call.
 # Applies to BOTH decode and encode paths (hires-fix uses both). Trade: VRAM
-# for fewer kernel launches / weight re-reads. Per-card sweet spots measured:
-#   4070 SUPER (504 GB/s, 48 MB L2):  1 — L2 already keeps VAE weights warm
-#   4060 Ti    (288 GB/s, 32 MB L2):  4 — 1.5-1.7× win on both encode/decode
+# for fewer kernel launches / weight re-reads. Per-card sweet spots:
+#   Cards with large L2 (4070 SUPER+):  1 — L2 already keeps VAE weights warm
+#   Cards with smaller L2 (4060 Ti, 3060):  4 — 1.5–1.7× win on both paths
 # Smaller-L2 cards win more because the 160 MB VAE weights don't fit in cache,
 # so each sequential tile pays a full weight refetch from VRAM.
-vae_tile_batch  = 1
+vae_tile_batch     = 1
+
+# RealESRGAN tile-batched upscale forward. Similar trade-off as vae_tile_batch
+# but for the upscaler. 1 = sequential tiles (safe everywhere).
+upscale_tile_batch = 1
 
 # Bytes (MiB) reserved on each GPU for cuDNN convolution workspaces. The
 # autotuner picks fast algorithms that allocate temporary buffers; 256 MiB is
@@ -67,6 +98,28 @@ cudnn_workspace_mib = 256
 max_input_edge  = 4096
 max_output_edge = 4096
 
+# DeepCache — SDXL UNet block-level feature caching (Ma et al. 2023, arxiv
+# 2312.00858). On steps where step_idx % interval != 0, the deep input
+# blocks + entire middle_block + inner output_blocks are skipped and a
+# cached feature from the previous full step is reused.
+#
+# OFF by default. Per-request override via /jobs/generate?cache_interval=N…
+#
+#   cache_interval        Base pass: 1 = off, 3 = balanced (~1.8×; visually
+#                         indistinguishable on subject; some background
+#                         softening with branch=0).
+#   cache_branch_id       0 = aggressive (most skipping, biggest speedup, more
+#                                         quality risk)
+#                         1 = balanced — recommended for SDXL
+#                         2 = conservative (only mid_block skipped, ~no win)
+#   hires_cache_interval  Hires denoise pass: 1 = off. Hires tolerates caching
+#                         MUCH better than base (shorter trajectory).
+#                         Recommended hires-only setting: 5 + branch=1 → ~1.8×
+#                         with no perceptible loss.
+cache_interval       = 1
+cache_branch_id      = 1
+hires_cache_interval = 5
+
 # -----------------------------------------------------------------------------
 # Capability tags (used in `capabilities = ...` per-GPU):
 #
@@ -76,19 +129,27 @@ max_output_edge = 4096
 #   sd15_hires    SD 1.5 + hires                                     RESERVED
 #   zimage        Z-Image-Turbo generate (bf16 or fp8)               IMPLEMENTED
 #   zimage_hires  Z-Image + future hires path                        RESERVED
-#   upscale       Standalone ESRGAN /upscale endpoint                PARTIAL
-#   tags          WD14-style image tagger                            RESERVED
-#   bgremove      Background removal (RMBG / rembg)                  RESERVED
+#   upscale       Standalone ESRGAN /jobs/upscale endpoint           IMPLEMENTED
+#   tags          WD14/JTP image tagger (also requires `pinned =`)   IMPLEMENTED
+#   bgremove      Background removal (RMBG / BiRefNet)               IMPLEMENTED
+#   vlm           JoyCaption / VLM caption endpoint                  IMPLEMENTED
 #
 # RESERVED tags are accepted but not yet routable — they document intent so
 # that when the feature lands, your config already declares the right cards.
 # -----------------------------------------------------------------------------
 
-# --- 4070 SUPER: the big card, runs hires happily, no batching gain ---
+# --- 4070 SUPER (12 GB): runs hires comfortably, no batching gain ---
 [GPU-521d36e6-59d0-2c51-bd0b-5a2cecc2151f]
 name         = RTX 4070 SUPER
 enabled      = true
-capabilities = sdxl, sdxl_hires, sd15, sd15_hires, zimage, zimage_hires, upscale, tags, bgremove
+# role        = mixed                    # primary | aux | mixed (default mixed)
+capabilities = sdxl, sdxl_hires, zimage, zimage_hires, upscale, tags, bgremove, vlm
+
+# Tagger / bgremover models to keep VRAM-resident on THIS card. Tag/caption
+# requests only route to GPUs that have the relevant model pinned here. If
+# no enabled GPU pins a tagger, /api/v1/jobs/tag returns 503.
+pinned       = JTP-3
+
 # 4070 SUPER's 48 MB L2 already keeps VAE weights warm — batching wastes VRAM
 vae_tile_batch  = 1
 # Batching is a tiny win on this card; leave off unless queue depth >1 sustains
@@ -96,12 +157,12 @@ batch_window_ms = 0
 batch_max       = 1
 max_output_edge = 4096
 
-# --- 4060 Ti: 8 GB, can't reliably hires-2x, but loves tile-batching ---
+# --- 4060 Ti (8 GB): can't reliably hires-2x, but loves tile-batching ---
 [GPU-376e41bc-0718-5dfa-177d-9f20f8130baa]
 name         = RTX 4060 Ti
 enabled      = true
 # Skip *_hires here — the 2x decode/encode is tight on 8 GB
-capabilities = sdxl, sd15, zimage, upscale, tags, bgremove
+capabilities = sdxl, zimage, upscale, bgremove
 # 1.5–1.7× win measured on this card (160 MB VAE weights > 32 MB L2)
 vae_tile_batch  = 4
 # 8 GB needs more breathing room for cuDNN workspaces — bump to 384 MiB

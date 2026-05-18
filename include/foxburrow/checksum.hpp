@@ -9,7 +9,7 @@
 namespace foxburrow {
 
 // Compute the SHA-256 of the file at `path` and return the hex-encoded digest.
-// Streams the file in `chunk_bytes` chunks (default 8 MiB) like old-foxburrow.
+// Streams the file in `chunk_bytes` chunks (default 8 MiB).
 //
 // `progress` (optional): called with (bytes_read, total_bytes) periodically.
 //   Return false to abort early — function then returns an empty string.

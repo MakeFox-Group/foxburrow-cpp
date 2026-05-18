@@ -13,19 +13,37 @@ core.*
 .idea/
 .vs/
 
-# Local config that shouldn't be committed
+# Local working copy of the daemon config (the canonical template lives in
+# conf/foxburrow.ini.example and IS tracked).
 conf/foxburrow.ini
 foxburrow.ini
 data/
 
-# Models — never checked in
-models/
+# Models — only the directory layout (README.md placeholders) is tracked.
+# Everything else under models/ is local: weights, tokenizers, config
+# blobs, TRT caches, fingerprint caches.
+/models/**
+!/models/
+!/models/**/
+!/models/**/README.md
+
+# (Repeat the weight extensions outside models/ in case someone drops a
+# weight elsewhere by accident — we never want these in the repo.)
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.onnx
+*.gguf
 
 # Generated TRT engines / planfiles
 *.plan
 *.engine
 engines.jsonl
 
+# Per-subdirectory fingerprint cache (regenerated on first scan)
+.fpcache
+
 # Logs / scratch
 *.log
-.fpcache

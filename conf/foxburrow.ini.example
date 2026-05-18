@@ -1,8 +1,9 @@
 # =============================================================================
 # foxburrow-cpp daemon configuration
 #
-# Copy to ./foxburrow.ini (or pass --config <path>). The daemon refuses to
-# start until [server] enabled = true.
+# Copy this file to conf/foxburrow.ini (gitignored) — or anywhere on disk
+# and point the daemon at it via `foxburrowd --config <path>`. The daemon
+# refuses to start until [server] enabled = true.
 #
 # Per-GPU sections are keyed by canonical CUDA UUID. Get yours from:
 #     nvidia-smi -L

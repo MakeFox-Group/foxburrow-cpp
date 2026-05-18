@@ -93,29 +93,26 @@ class WSSession : public std::enable_shared_from_this<WSSession> {
 public:
     using Stream = websocket::stream<tcp::socket>;
 
-    explicit WSSession(Stream stream)
-        : ws_(std::move(stream)) {}
+    WSSession(Stream stream, std::uint64_t session_id)
+        : ws_(std::move(stream)), session_id_(session_id) {}
 
     Stream& stream() { return ws_; }
+    std::uint64_t session_id() const { return session_id_; }
 
-    // Push a JSON text frame onto the outbound queue. Wakes the writer.
-    // Safe to call from any thread (incl. JobStore event callback threads).
-    void push(std::string frame) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (closing_) return;
-            // Hard cap: never let one slow client OOM the daemon. If the
-            // queue gets pathological we mark the session for close.
-            if (outbound_.size() > 1024) {
-                spdlog::warn("ws: session backlog > 1024 frames, closing");
-                closing_ = true;
-                cv_.notify_all();
-                return;
-            }
-            outbound_.emplace_back(std::move(frame));
-        }
-        cv_.notify_one();
-    }
+    // Outbound frames carry both their payload AND their type discriminator
+    // so the writer thread can flip ws_.binary() / ws_.text() correctly
+    // per-frame. Binary frames are used for result bytes (PNG, RGBA upscale,
+    // bgremove cutouts); text frames carry every command and event.
+    struct OutboundFrame {
+        bool binary;
+        std::string data;
+    };
+
+    void push_text(std::string frame)   { push_frame(false, std::move(frame)); }
+    void push_binary(std::string bytes) { push_frame(true,  std::move(bytes)); }
+
+    // Convenience for the common JSON-text case.
+    void push_json(const nlohmann::json& j) { push_text(j.dump()); }
 
     void mark_closing() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -138,25 +135,57 @@ public:
         subs_.erase(topic);
     }
 
-    // Run the writer loop. Returns when closing_ goes true and queue drains
-    // (or fatal beast error). Caller must `mark_closing()` from the reader
-    // thread on disconnect.
+    // ----- Pending submit handshake (text frame followed by binary). -----
+    //
+    // The bot's submit protocol is:
+    //   text:   {"type":"submit_<kind>","req_id":"...","params":{...},
+    //            "payload_bytes":N}     // N=0 → no binary attachment
+    //   binary: <N bytes of image data> (only if N>0)
+    //
+    // We stash the parsed text command here so the next incoming binary
+    // frame on this session can be matched to it. Only one submit-with-
+    // attachment may be pending per session — the bot serializes submits
+    // through its single writer lane, so this is a non-issue in practice.
+    struct PendingSubmit {
+        std::string  req_id;
+        std::string  kind_str;
+        nlohmann::json params;
+        std::size_t  expected_bytes = 0;
+    };
+
+    void set_pending_submit(PendingSubmit p) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pending_submit_ = std::move(p);
+    }
+    std::optional<PendingSubmit> take_pending_submit() {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto p = std::move(pending_submit_);
+        pending_submit_.reset();
+        return p;
+    }
+    bool has_pending_submit() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pending_submit_.has_value();
+    }
+
+    // Writer thread loop. Returns when closing_ goes true and the queue
+    // drains, or on a fatal beast write error. Caller calls mark_closing()
+    // from the reader thread on disconnect.
     void writer_loop() {
         for (;;) {
-            std::string frame;
+            OutboundFrame f;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&]{ return closing_ || !outbound_.empty(); });
                 if (outbound_.empty() && closing_) return;
-                frame = std::move(outbound_.front());
+                f = std::move(outbound_.front());
                 outbound_.pop_front();
             }
             beast::error_code ec;
-            ws_.text(true);
-            ws_.write(asio::buffer(frame), ec);
+            ws_.binary(f.binary);
+            ws_.write(asio::buffer(f.data), ec);
             if (ec) {
                 spdlog::debug("ws write: {}", ec.message());
-                // Stop the writer; reader will notice on next read.
                 std::lock_guard<std::mutex> lk(mu_);
                 closing_ = true;
                 return;
@@ -165,17 +194,43 @@ public:
     }
 
 private:
+    void push_frame(bool binary, std::string data) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (closing_) return;
+            // Hard cap: never let one slow client OOM the daemon. If the
+            // queue gets pathological we mark the session for close. Result
+            // bytes can be MB-sized, so cap on the queue length not the
+            // total bytes here — a sustained backlog of any length is the
+            // real failure mode.
+            if (outbound_.size() > 1024) {
+                spdlog::warn("ws: session backlog > 1024 frames, closing");
+                closing_ = true;
+                cv_.notify_all();
+                return;
+            }
+            outbound_.push_back(OutboundFrame{binary, std::move(data)});
+        }
+        cv_.notify_one();
+    }
+
     Stream ws_;
+    std::uint64_t session_id_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<std::string> outbound_;
+    std::deque<OutboundFrame> outbound_;
     std::unordered_set<std::string> subs_{"all"};   // default
+    std::optional<PendingSubmit> pending_submit_;
     bool closing_ = false;
 };
 
 class WSManager {
 public:
     static WSManager& get() { static WSManager m; return m; }
+
+    std::uint64_t next_session_id() {
+        return next_session_id_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
 
     void add(const std::shared_ptr<WSSession>& s) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -191,6 +246,9 @@ public:
                     return !sp || sp.get() == s.get();
                 }),
             sessions_.end());
+        // Drop any stale submitter pointers for this session — if a job
+        // it submitted is still running, we'll just discover the dead
+        // weak_ptr at result-routing time.
     }
 
     // Fan out a frame to all sessions whose subscription set intersects
@@ -213,7 +271,46 @@ public:
                 ++it;
             }
         }
-        for (auto& s : sinks) s->push(frame);
+        for (auto& s : sinks) s->push_text(frame);
+    }
+
+    // Same fanout but for a binary blob (e.g. server-pushed image bytes).
+    // Used by point-to-point result_ready delivery via lookup_submitter
+    // rather than topic broadcast — callers pass a single session.
+    static void send_binary_to(const std::shared_ptr<WSSession>& s,
+                               std::string bytes)
+    {
+        s->push_binary(std::move(bytes));
+    }
+
+    // Track which session submitted which job (and the client's req_id),
+    // so when the job completes we can deliver the result point-to-point
+    // back to that specific session. HTTP-submitted jobs never register,
+    // and the lookup returns null — broadcast topics still get the
+    // job_event, just no result_ready handshake.
+    struct SubmitterInfo {
+        std::weak_ptr<WSSession> session;
+        std::string              req_id;
+    };
+
+    void register_submitter(const std::string& job_id,
+                            const std::shared_ptr<WSSession>& s,
+                            std::string req_id)
+    {
+        std::lock_guard<std::mutex> lk(submit_mu_);
+        SubmitterInfo info;
+        info.session = s;
+        info.req_id  = std::move(req_id);
+        submitters_[job_id] = std::move(info);
+    }
+
+    std::optional<SubmitterInfo> pop_submitter(const std::string& job_id) {
+        std::lock_guard<std::mutex> lk(submit_mu_);
+        auto it = submitters_.find(job_id);
+        if (it == submitters_.end()) return std::nullopt;
+        auto info = std::move(it->second);
+        submitters_.erase(it);
+        return info;
     }
 
     std::size_t size() {
@@ -225,6 +322,85 @@ private:
     WSManager() = default;
     std::mutex mu_;
     std::vector<std::weak_ptr<WSSession>> sessions_;
+    std::atomic<std::uint64_t> next_session_id_{0};
+
+    std::mutex submit_mu_;
+    std::unordered_map<std::string, SubmitterInfo> submitters_;
+};
+
+// ===========================================================================
+// StatusBroadcaster — pushes the canonical capacity snapshot to all sessions
+// subscribed to the `status` topic. Two trigger sources:
+//   1. dirty-flag (notify_dirty()), fired on every state transition that
+//      affects in_flight / max_concurrent / residency; debounced to a
+//      minimum 100ms inter-push interval so a flurry of state changes
+//      coalesces to a single frame.
+//   2. heartbeat (every 5s), so a freshly-connected client always sees a
+//      recent snapshot regardless of activity.
+//
+// Carries a monotonic `seq` so the bot can detect missed events (e.g. across
+// a dropped connection) and force a fresh `fetch_inventory` resync.
+// ===========================================================================
+
+class StatusBroadcaster {
+public:
+    static StatusBroadcaster& get() {
+        static StatusBroadcaster inst;
+        return inst;
+    }
+
+    // Wired once at HttpServer construction. Idempotent: a second call
+    // with the same pointer is a no-op; a different pointer logs and
+    // ignores (we only support one dispatcher per process).
+    void install(Dispatcher* d) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (dispatcher_ && dispatcher_ != d) {
+            spdlog::warn("StatusBroadcaster: dispatcher re-install ignored");
+            return;
+        }
+        if (running_) return;
+        dispatcher_ = d;
+        running_ = true;
+        stop_ = false;
+        thr_ = std::thread(&StatusBroadcaster::loop, this);
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!running_) return;
+            stop_ = true;
+            cv_.notify_all();
+        }
+        if (thr_.joinable()) thr_.join();
+        std::lock_guard<std::mutex> lk(mu_);
+        running_ = false;
+    }
+
+    // Wake the loop for an immediate (debounced) push. Cheap; safe to call
+    // from any thread including the JobStore event callback path.
+    void notify_dirty() {
+        std::lock_guard<std::mutex> lk(mu_);
+        dirty_ = true;
+        cv_.notify_one();
+    }
+
+    ~StatusBroadcaster() { shutdown(); }
+
+private:
+    StatusBroadcaster() = default;
+    void loop();
+    nlohmann::json build_snapshot();
+
+    Dispatcher* dispatcher_ = nullptr;
+    std::thread thr_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    bool dirty_ = false;
+    bool running_ = false;
+    std::atomic<std::uint64_t> seq_{0};
+    std::chrono::steady_clock::time_point last_push_{};
 };
 
 // Translate a JobEvent into a JSON frame.
@@ -239,6 +415,477 @@ std::string ws_format_job_event(const JobStore::JobEvent& ev) {
     if (ev.worker_index) j["worker_index"] = *ev.worker_index;
     if (!ev.error.empty()) j["error"] = ev.error;
     return j.dump();
+}
+
+// Forward declarations for helpers defined later in this TU but used by
+// the WebSocket submit / inventory / status paths below. The actual
+// definitions live alongside their HTTP-path siblings (parse_generate_query
+// for params, entry_to_json for inventory entries).
+nlohmann::json entry_to_json(const ModelEntry& e);
+GenerateRequest parse_generate_query(
+    const std::unordered_map<std::string, std::string>& q);
+
+// get_or<T> template — primary declared once, specialized below; both
+// the HTTP and WS paths consume the same overload set, so we forward-
+// declare here. Explicit instantiations are at the original definition
+// site further down.
+template <typename T>
+T get_or(const std::unordered_map<std::string, std::string>& q,
+         const std::string& k, T def);
+template <> std::string get_or(const std::unordered_map<std::string, std::string>&,
+                               const std::string&, std::string);
+template <> int         get_or(const std::unordered_map<std::string, std::string>&,
+                               const std::string&, int);
+template <> float       get_or(const std::unordered_map<std::string, std::string>&,
+                               const std::string&, float);
+template <> int64_t     get_or(const std::unordered_map<std::string, std::string>&,
+                               const std::string&, int64_t);
+template <> double      get_or(const std::unordered_map<std::string, std::string>&,
+                               const std::string&, double);
+
+// ===========================================================================
+// WebSocket-only submit/result helpers.
+//
+// Foxburrow-cpp's REST POST /api/v1/jobs/<kind> stays available for tooling
+// (curl, dashboards, smoke tests), but the bot driver talks ONLY over WS.
+// These helpers mirror the HTTP submit path with two changes:
+//   1. params come in as a JSON object rather than URL query.
+//   2. image-input kinds get their bytes from a binary frame following the
+//      command, not from the HTTP body.
+// ===========================================================================
+
+// Per-process stable identifier. Generated once at first call. Format is
+// "fxb-<8-hex>" — short, log-friendly, no PII; uniqueness is good enough
+// to disambiguate which daemon a WS client is talking to. The bot uses
+// this to scope its local mirror state per-burrow.
+const std::string& ws_instance_id() {
+    static const std::string id = []{
+        std::random_device rd;
+        std::mt19937_64 rng(rd());
+        std::uniform_int_distribution<std::uint64_t> pick;
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "fxb-%08lx",
+                      static_cast<unsigned long>(pick(rng) & 0xFFFFFFFFULL));
+        return std::string(buf);
+    }();
+    return id;
+}
+
+// Translate a JSON params object into the same string-map shape the
+// existing parse_generate_query / parse_*_query helpers consume. Lets
+// the WS path reuse the HTTP code's mature param-parsing without
+// re-implementing every field.
+std::unordered_map<std::string, std::string>
+json_object_to_query_map(const nlohmann::json& obj)
+{
+    std::unordered_map<std::string, std::string> out;
+    if (!obj.is_object()) return out;
+    for (auto it = obj.begin(); it != obj.end(); ++it) {
+        const auto& v = it.value();
+        if      (v.is_string())  out[it.key()] = v.get<std::string>();
+        else if (v.is_boolean()) out[it.key()] = v.get<bool>() ? "true" : "false";
+        else if (v.is_number_integer())
+                                 out[it.key()] = std::to_string(v.get<std::int64_t>());
+        else if (v.is_number())  out[it.key()] = std::to_string(v.get<double>());
+        else if (v.is_null())    /* skip */;
+        else                     out[it.key()] = v.dump();   // arrays/objects: keep raw
+    }
+    return out;
+}
+
+// Push the inventory snapshot to one session. Sent right after `welcome`
+// (so a fresh client has everything in hand before its first request)
+// and on demand via `{"type":"fetch_inventory"}`.
+//
+// For large LoRA libraries (200k+ on production), the LoRA list is
+// chunked: an initial `inventory` frame carries small lists inline + the
+// first LoRA page; follow-up `inventory_loras` frames stream the
+// remaining pages; `inventory_done` marks completion. Chunk size is
+// chosen so each frame stays under ~1 MiB JSON.
+void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
+    auto& reg = dispatcher.registry();
+
+    nlohmann::json head;
+    head["type"]        = "inventory";
+    head["instance_id"] = ws_instance_id();
+
+    // Capabilities union and per-kind ceiling — duplicated from welcome
+    // so a one-shot fetch_inventory delivers a self-contained snapshot.
+    nlohmann::json caps = nlohmann::json::array();
+    for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
+    head["capabilities"] = std::move(caps);
+    nlohmann::json mc;
+    for (auto kind : {JobKind::Generate, JobKind::Upscale, JobKind::Tag,
+                      JobKind::Bgremove, JobKind::Caption})
+    {
+        mc[job_kind_str(kind)] = dispatcher.max_concurrent(kind);
+    }
+    head["max_concurrent"] = std::move(mc);
+
+    // Checkpoints — typically tens, not thousands. Inline.
+    nlohmann::json ckpts = nlohmann::json::array();
+    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::SDXLCheckpoint)) {
+        ckpts.push_back(entry_to_json(e));
+    }
+    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::ZImageDiT)) {
+        ckpts.push_back(entry_to_json(e));
+    }
+    head["checkpoints"] = std::move(ckpts);
+
+    // Pull the LoRA list up-front; we'll chunk it.
+    const auto all_loras = reg.list_loras_of_arch("");
+    head["loras_total"] = all_loras.size();
+
+    static constexpr std::size_t kPageSize = 1000;
+    nlohmann::json first_page = nlohmann::json::array();
+    const std::size_t first_n = std::min<std::size_t>(kPageSize, all_loras.size());
+    for (std::size_t i = 0; i < first_n; ++i) {
+        first_page.push_back(entry_to_json(all_loras[i]));
+    }
+    head["loras"] = std::move(first_page);
+    head["loras_more"] = all_loras.size() > kPageSize;
+    session.push_json(head);
+
+    // Subsequent pages.
+    for (std::size_t off = kPageSize; off < all_loras.size(); off += kPageSize) {
+        nlohmann::json page;
+        page["type"]      = "inventory_loras";
+        page["page_off"]  = off;
+        page["page_size"] = std::min(kPageSize, all_loras.size() - off);
+        nlohmann::json arr = nlohmann::json::array();
+        const std::size_t end = std::min(off + kPageSize, all_loras.size());
+        for (std::size_t i = off; i < end; ++i) {
+            arr.push_back(entry_to_json(all_loras[i]));
+        }
+        page["loras"] = std::move(arr);
+        page["more"]  = end < all_loras.size();
+        session.push_json(page);
+    }
+
+    nlohmann::json done;
+    done["type"]         = "inventory_done";
+    done["loras_total"]  = all_loras.size();
+    session.push_json(done);
+}
+
+// Push the result of a finished job back to its submitting session.
+// Image-result kinds get a {type:"result_ready", ...} text frame
+// describing the binary payload, immediately followed by the binary
+// frame itself. Tag / caption kinds embed the JSON result inline (no
+// binary frame). Failed jobs deliver `{type:"result_ready",ok:false,
+// error:"..."}` with no binary frame.
+void ws_push_result_ready(WSSession& session,
+                          const WSManager::SubmitterInfo& info,
+                          const std::string& job_id)
+{
+    auto jv = global_job_store().get(job_id);
+    if (!jv) {
+        // Job evicted between completion and result delivery — extremely
+        // unlikely (jobs are retained for 1 hour by default), but harmless.
+        return;
+    }
+    nlohmann::json meta;
+    meta["type"]   = "result_ready";
+    meta["req_id"] = info.req_id;
+    meta["job_id"] = job_id;
+    meta["kind"]   = job_kind_str(jv->kind);
+    const auto state = jv->state.load();
+    if (state == JobState::Failed) {
+        meta["ok"]    = false;
+        meta["error"] = jv->error;
+        session.push_json(meta);
+        return;
+    }
+    if (state == JobState::Cancelled) {
+        meta["ok"]      = false;
+        meta["reason"]  = "cancelled";
+        session.push_json(meta);
+        return;
+    }
+    if (state != JobState::Done) {
+        // Caller fired this on a non-terminal event by mistake — defer.
+        return;
+    }
+    if (jv->result_evicted.load()) {
+        meta["ok"]     = false;
+        meta["reason"] = "result_evicted";
+        session.push_json(meta);
+        return;
+    }
+    meta["ok"] = true;
+
+    // Image kinds carry std::vector<std::uint8_t>; tag / caption carry
+    // nlohmann::json. Visit the variant to pick the right framing.
+    std::visit([&](auto&& r) {
+        using T = std::decay_t<decltype(r)>;
+        if constexpr (std::is_same_v<T, std::vector<std::uint8_t>>) {
+            // Binary result — PNG (or RGBA cutout for bgremove).
+            const char* ct = "image/png";
+            meta["content_type"] = ct;
+            meta["bytes"]        = r.size();
+            session.push_json(meta);
+            session.push_binary(std::string(r.begin(), r.end()));
+        } else if constexpr (std::is_same_v<T, nlohmann::json>) {
+            meta["content_type"] = "application/json";
+            meta["result"]       = r;
+            session.push_json(meta);
+        } else {
+            // std::monostate or future variants — emit metadata only.
+            session.push_json(meta);
+        }
+    }, jv->result);
+}
+
+// Centralised submit path. Builds a Job from (kind, params, image_bytes),
+// inserts into JobStore, registers the WS session as the submitter so the
+// eventual result_ready lands point-to-point. Tag jobs additionally go
+// onto the dispatcher's central tagger queue. Errors return early with
+// a `submit_error` frame; success emits `submitted`.
+void ws_handle_submit(WSSession& session,
+                      Dispatcher& dispatcher,
+                      const std::string& req_id,
+                      const std::string& kind_str,
+                      const nlohmann::json& params,
+                      std::vector<std::uint8_t>&& image_bytes)
+{
+    auto& store = global_job_store();
+    auto& stats = global_traffic_stats();
+
+    auto err = [&](const std::string& code, const std::string& msg) {
+        nlohmann::json e;
+        e["type"]    = "submit_error";
+        e["req_id"]  = req_id;
+        e["code"]    = code;
+        e["message"] = msg;
+        session.push_json(e);
+    };
+
+    Job job;
+    bool kind_ok = false;
+    try {
+        const auto q = json_object_to_query_map(params);
+        if (kind_str == "generate") {
+            job.kind   = JobKind::Generate;
+            job.params = parse_generate_query(q);
+            kind_ok    = true;
+        } else if (kind_str == "img2img") {
+            auto g = parse_generate_query(q);
+            g.denoising_strength = get_or<float>(q, "denoising_strength", 0.75f);
+            if (image_bytes.empty()) {
+                return err("missing_payload",
+                           "img2img: expected binary attachment with init image");
+            }
+            g.init_image = std::move(image_bytes);
+            job.kind = JobKind::Generate;
+            job.params = std::move(g);
+            kind_ok = true;
+        } else if (kind_str == "upscale") {
+            UpscaleParams p;
+            p.upscaler_name       = get_or<std::string>(q, "upscaler", "");
+            p.forced_engine       = get_or<std::string>(q, "engine", "");
+            p.tile_size_override  = std::max(0, get_or<int>(q, "tile_size", 0));
+            p.tile_pad            = std::max(0, get_or<int>(q, "tile_pad", 10));
+            p.tile_batch_override = std::max(0, get_or<int>(q, "tile_batch", 0));
+            p.channels_last       = get_or<int>(q, "channels_last", 1) != 0;
+            p.trt                 = get_or<int>(q, "trt", 1) != 0;
+            if (image_bytes.empty()) {
+                return err("missing_payload", "upscale: expected binary attachment");
+            }
+            p.input = std::move(image_bytes);
+            job.kind = JobKind::Upscale;
+            job.params = std::move(p);
+            kind_ok = true;
+        } else if (kind_str == "tag") {
+            TagParams p;
+            p.tagger_name = get_or<std::string>(q, "model", "");
+            p.threshold   = get_or<float>(q, "threshold", 0.2f);
+            p.top_k       = std::max(1, get_or<int>(q, "top_k", 250));
+            if (image_bytes.empty()) {
+                return err("missing_payload", "tag: expected binary attachment");
+            }
+            p.input = std::move(image_bytes);
+            job.kind = JobKind::Tag;
+            job.params = std::move(p);
+            kind_ok = true;
+        } else if (kind_str == "bgremove") {
+            BgremoveParams p;
+            p.bgremover_name = get_or<std::string>(q, "model", "");
+            p.output_format  = get_or<std::string>(q, "format", "rgba");
+            if (image_bytes.empty()) {
+                return err("missing_payload", "bgremove: expected binary attachment");
+            }
+            p.input = std::move(image_bytes);
+            job.kind = JobKind::Bgremove;
+            job.params = std::move(p);
+            kind_ok = true;
+        } else if (kind_str == "caption") {
+            CaptionParams p;
+            if (auto it = q.find("system_prompt"); it != q.end()) p.system_prompt = it->second;
+            if (auto it = q.find("user_prompt");   it != q.end()) p.user_prompt   = it->second;
+            p.max_new_tokens = std::max(1, get_or<int>(q, "max_new_tokens", 256));
+            p.temperature    = get_or<double>(q, "temperature", 0.6);
+            p.top_p          = get_or<double>(q, "top_p", 0.9);
+            p.seed           = get_or<std::int64_t>(q, "seed", -1);
+            if (image_bytes.empty()) {
+                return err("missing_payload", "caption: expected binary attachment");
+            }
+            p.input = std::move(image_bytes);
+            job.kind = JobKind::Caption;
+            job.params = std::move(p);
+            kind_ok = true;
+        }
+    } catch (const std::exception& e) {
+        return err("bad_params", e.what());
+    }
+    if (!kind_ok) {
+        return err("unknown_kind", "unrecognized submit kind: " + kind_str);
+    }
+
+    // Tag fast-path: validate provisioning BEFORE inserting so a 503
+    // analog comes back immediately, not as a fail-state job.
+    if (job.kind == JobKind::Tag) {
+        const auto& tp = std::get<TagParams>(job.params);
+        if (!dispatcher.tagging_available()) {
+            return err("tagging_unavailable",
+                "no GPU has a tagger model pinned in foxburrow.ini");
+        }
+        const std::string resolved = dispatcher.resolve_pinned_tagger(tp.tagger_name);
+        if (!dispatcher.tagger_model_available(resolved)) {
+            return err("tagger_unavailable",
+                "requested tagger '" + resolved + "' is not pinned on any GPU");
+        }
+        std::get<TagParams>(job.params).tagger_name = resolved;
+    }
+
+    stats.on_submit(job.kind);
+    const std::string id = store.insert(std::move(job));
+
+    // Register THIS session as the submitter so result_ready routes
+    // back point-to-point — even if the session is also subscribed to
+    // the `jobs` topic broadcast.
+    WSManager::get().register_submitter(
+        id,
+        std::const_pointer_cast<WSSession>(session.shared_from_this()),
+        req_id);
+
+    if (kind_str == "tag") {
+        dispatcher.enqueue_tag(id);
+    }
+
+    nlohmann::json ok;
+    ok["type"]          = "submitted";
+    ok["req_id"]        = req_id;
+    ok["job_id"]        = id;
+    ok["kind"]          = kind_str;
+    ok["submitted_at"]  = [&]{
+        auto jv = store.get(id);
+        return jv ? job_to_json(*jv)["submitted_at"] : nlohmann::json(nullptr);
+    }();
+    session.push_json(ok);
+}
+
+// Build the status_update snapshot. Pulled out of StatusBroadcaster::loop
+// so we can also use it as the canonical /api/v1/status REST shape.
+nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
+    nlohmann::json out;
+    auto& stats = global_traffic_stats();
+    auto snap = stats.snapshot();
+    static const std::array<JobKind, 5> kKinds = {
+        JobKind::Generate, JobKind::Upscale, JobKind::Tag,
+        JobKind::Bgremove, JobKind::Caption,
+    };
+    nlohmann::json endpoints;
+    for (std::size_t i = 0; i < kKinds.size(); ++i) {
+        nlohmann::json e;
+        e["max_concurrent"]      = dispatcher.max_concurrent(kKinds[i]);
+        e["in_flight"]           = snap[i].in_flight;
+        e["queue_depth"]         = snap[i].queued;
+        e["p50_ms"]              = snap[i].p50_ms;
+        e["p95_ms"]              = snap[i].p95_ms;
+        e["completed_last_hour"] = snap[i].completed_last_hour;
+        e["completed_lifetime"]  = snap[i].completed_lifetime;
+        endpoints[job_kind_str(kKinds[i])] = std::move(e);
+    }
+    out["endpoints"] = std::move(endpoints);
+
+    nlohmann::json caps = nlohmann::json::array();
+    for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
+    out["capabilities"] = std::move(caps);
+
+    // Per-GPU snapshot — names, free/used VRAM, the resident model set.
+    nlohmann::json gpus = nlohmann::json::array();
+    std::unordered_set<std::string> resident;
+    for (const auto& wst : dispatcher.worker_statuses()) {
+        nlohmann::json g;
+        g["device"]     = wst.device;          // "cuda:0"
+        g["name"]       = wst.device_name;
+        g["index"]      = wst.index;
+        g["busy"]       = wst.busy;
+        g["draining"]   = wst.draining;
+        g["queue"]      = wst.queue_depth;
+        g["jobs_done"]  = wst.jobs_completed;
+        g["total_mib"]  = wst.total_vram_bytes / (1024 * 1024);
+        g["free_mib"]   = wst.free_vram_bytes  / (1024 * 1024);
+        nlohmann::json loaded = nlohmann::json::array();
+        for (const auto& r : wst.loaded_models) {
+            loaded.push_back(r.label);
+            resident.insert(r.label);
+        }
+        g["loaded_models"] = std::move(loaded);
+        gpus.push_back(std::move(g));
+    }
+    out["gpus"] = std::move(gpus);
+
+    nlohmann::json mr = nlohmann::json::array();
+    for (const auto& s : resident) mr.push_back(s);
+    out["models_resident"] = std::move(mr);
+
+    // LoRA count rather than full list — the bot got the list via the
+    // initial inventory frame and tracks deltas. Sending 200k names per
+    // tick would saturate.
+    out["loras_total"] = dispatcher.registry().stats().total_loras;
+    return out;
+}
+
+void StatusBroadcaster::loop() {
+    // Debounce so a flurry of state changes coalesces. The bot is
+    // tolerant of slightly-stale state (it does its own optimistic slot
+    // accounting), but we still want the first push within ~50 ms of
+    // anything actually changing.
+    constexpr auto kDebounce  = std::chrono::milliseconds(100);
+    constexpr auto kHeartbeat = std::chrono::seconds(5);
+
+    while (true) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait_for(lk, kHeartbeat, [this]{ return stop_ || dirty_; });
+        if (stop_) return;
+        const bool was_dirty = dirty_;
+        dirty_ = false;
+        lk.unlock();
+
+        // If we got dirty very recently, sleep the debounce remainder.
+        if (was_dirty) {
+            auto since = std::chrono::steady_clock::now() - last_push_;
+            if (since < kDebounce) {
+                std::this_thread::sleep_for(kDebounce - since);
+                lk.lock();
+                // Coalesce any extra dirty flags that arrived in the meantime.
+                dirty_ = false;
+                lk.unlock();
+            }
+        }
+
+        if (!dispatcher_) continue;
+        nlohmann::json snap = build_snapshot();
+        snap["type"] = "status_update";
+        snap["seq"]  = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+        WSManager::get().broadcast({"status"}, snap.dump());
+        last_push_ = std::chrono::steady_clock::now();
+    }
+}
+
+nlohmann::json StatusBroadcaster::build_snapshot() {
+    return status_snapshot_json(*dispatcher_);
 }
 
 // URL-decode utility (handles %XX and + as space).
@@ -855,17 +1502,41 @@ void handle_one_request(
                         spdlog::warn("ws accept: {}", ec.message());
                         return;
                     }
-                    auto session = std::make_shared<WSSession>(std::move(ws));
+                    const std::uint64_t sid = WSManager::get().next_session_id();
+                    auto session = std::make_shared<WSSession>(std::move(ws), sid);
                     WSManager::get().add(session);
 
-                    // Welcome frame.
+                    // Welcome frame — instance metadata + capability union
+                    // + per-kind concurrency ceiling so the bot can route
+                    // immediately, without waiting for the first
+                    // status_update tick.
                     {
                         nlohmann::json welcome;
-                        welcome["type"] = "welcome";
-                        welcome["version"] = "v1";
+                        welcome["type"]           = "welcome";
+                        welcome["version"]        = "v1";
+                        welcome["instance_id"]    = ws_instance_id();
+                        welcome["session_id"]     = sid;
                         welcome["default_topics"] = nlohmann::json::array({"all"});
-                        session->push(welcome.dump());
+                        nlohmann::json caps = nlohmann::json::array();
+                        for (const auto& c : dispatcher.capabilities_union()) {
+                            caps.push_back(c);
+                        }
+                        welcome["capabilities"] = std::move(caps);
+                        nlohmann::json mc;
+                        for (auto kind : {JobKind::Generate, JobKind::Upscale,
+                                          JobKind::Tag, JobKind::Bgremove,
+                                          JobKind::Caption}) {
+                            mc[job_kind_str(kind)] = dispatcher.max_concurrent(kind);
+                        }
+                        welcome["max_concurrent"] = std::move(mc);
+                        session->push_json(welcome);
                     }
+
+                    // Immediately follow welcome with the inventory snapshot
+                    // (models + loras + GPU residency). The bot uses this to
+                    // pre-populate its routing decisions; later changes
+                    // arrive as deltas + via status_update.
+                    ws_push_inventory(*session, dispatcher);
 
                     // Writer thread.
                     std::thread writer([session]{
@@ -875,7 +1546,8 @@ void handle_one_request(
                         }
                     });
 
-                    // Reader loop runs on this io thread.
+                    // Reader loop runs on this io thread. Handles BOTH
+                    // text (commands) and binary (image-attachment) frames.
                     try {
                         for (;;) {
                             beast::flat_buffer rb;
@@ -886,14 +1558,42 @@ void handle_one_request(
                                 spdlog::debug("ws read: {}", rec.message());
                                 break;
                             }
-                            if (!session->stream().got_text()) {
-                                nlohmann::json err;
-                                err["type"] = "error";
-                                err["code"] = "binary_unsupported";
-                                err["message"] = "send JSON text frames only";
-                                session->push(err.dump());
+
+                            // Binary frame: must match a previously-stashed
+                            // pending submit (the bot announces payload_bytes
+                            // in the text frame, then sends the binary).
+                            if (session->stream().got_binary()) {
+                                auto pending = session->take_pending_submit();
+                                if (!pending) {
+                                    nlohmann::json err;
+                                    err["type"]    = "error";
+                                    err["code"]    = "unexpected_binary";
+                                    err["message"] = "received binary frame "
+                                        "without a preceding submit_* text frame "
+                                        "declaring payload_bytes";
+                                    session->push_json(err);
+                                    continue;
+                                }
+                                std::string bytes = beast::buffers_to_string(rb.data());
+                                if (bytes.size() != pending->expected_bytes) {
+                                    nlohmann::json err;
+                                    err["type"]    = "error";
+                                    err["code"]    = "payload_size_mismatch";
+                                    err["req_id"]  = pending->req_id;
+                                    err["expected"]= pending->expected_bytes;
+                                    err["got"]     = bytes.size();
+                                    session->push_json(err);
+                                    continue;
+                                }
+                                std::vector<std::uint8_t> img(bytes.begin(), bytes.end());
+                                ws_handle_submit(*session, dispatcher,
+                                                 pending->req_id,
+                                                 pending->kind_str,
+                                                 pending->params,
+                                                 std::move(img));
                                 continue;
                             }
+
                             std::string msg = beast::buffers_to_string(rb.data());
                             nlohmann::json j;
                             try { j = nlohmann::json::parse(msg); }
@@ -902,19 +1602,19 @@ void handle_one_request(
                                 err["type"] = "error";
                                 err["code"] = "bad_json";
                                 err["message"] = e.what();
-                                session->push(err.dump());
+                                session->push_json(err);
                                 continue;
                             }
                             const std::string type = j.value("type", "");
                             if (type == "ping") {
                                 nlohmann::json p; p["type"] = "pong";
-                                session->push(p.dump());
+                                session->push_json(p);
                             } else if (type == "hello") {
                                 nlohmann::json a;
                                 a["type"]   = "ack";
                                 a["of"]     = "hello";
                                 a["client"] = j.value("client", "");
-                                session->push(a.dump());
+                                session->push_json(a);
                             } else if (type == "subscribe" || type == "unsubscribe") {
                                 auto apply = [&](const std::string& t) {
                                     if (type == "subscribe") session->subscribe(t);
@@ -930,10 +1630,10 @@ void handle_one_request(
                                     }
                                 }
                                 nlohmann::json a;
-                                a["type"] = "ack";
-                                a["of"]   = type;
-                                a["topic"]= j.value("topic", nlohmann::json());
-                                session->push(a.dump());
+                                a["type"]  = "ack";
+                                a["of"]    = type;
+                                a["topic"] = j.value("topic", nlohmann::json());
+                                session->push_json(a);
                             } else if (type == "cancel") {
                                 const std::string jid = j.value("job_id", "");
                                 const bool ok = !jid.empty() && global_job_store().cancel(jid);
@@ -943,13 +1643,46 @@ void handle_one_request(
                                 a["job_id"] = jid;
                                 a["ok"]     = ok;
                                 if (!ok) a["reason"] = "missing or already past Queued";
-                                session->push(a.dump());
+                                session->push_json(a);
+                            } else if (type == "fetch_inventory") {
+                                ws_push_inventory(*session, dispatcher);
+                            } else if (type.rfind("submit_", 0) == 0) {
+                                // submit_generate / submit_img2img /
+                                // submit_upscale / submit_tag / submit_bgremove
+                                // / submit_caption.
+                                const std::string kind_str = type.substr(7);
+                                const std::string req_id   = j.value("req_id", "");
+                                const std::size_t bytes    = j.value("payload_bytes", 0ULL);
+                                nlohmann::json params      = j.value("params", nlohmann::json::object());
+                                if (bytes > 0) {
+                                    // Stash and wait for the binary frame.
+                                    if (session->has_pending_submit()) {
+                                        nlohmann::json err;
+                                        err["type"]    = "error";
+                                        err["code"]    = "submit_inflight";
+                                        err["req_id"]  = req_id;
+                                        err["message"] = "a previous submit_* "
+                                            "with payload_bytes>0 is still "
+                                            "awaiting its binary frame";
+                                        session->push_json(err);
+                                        continue;
+                                    }
+                                    WSSession::PendingSubmit p;
+                                    p.req_id         = req_id;
+                                    p.kind_str       = kind_str;
+                                    p.params         = std::move(params);
+                                    p.expected_bytes = bytes;
+                                    session->set_pending_submit(std::move(p));
+                                } else {
+                                    ws_handle_submit(*session, dispatcher,
+                                                     req_id, kind_str, params, {});
+                                }
                             } else {
                                 nlohmann::json err;
-                                err["type"] = "error";
-                                err["code"] = "unknown_command";
+                                err["type"]    = "error";
+                                err["code"]    = "unknown_command";
                                 err["message"] = "type='" + type + "' not recognized";
-                                session->push(err.dump());
+                                session->push_json(err);
                             }
                         }
                     } catch (const std::exception& e) {
@@ -2214,14 +2947,43 @@ HttpServer::HttpServer(Dispatcher& dispatcher, uint16_t port, int io_threads,
       api_token_(std::move(api_token)),
       impl_(std::make_unique<Impl>(port))
 {
-    // Wire JobStore → WebSocket broadcast. Registered once at construction.
-    // Listeners get a snapshot, never a reference, so it's safe to outlive
-    // any store lock. We fan out to both the catch-all "jobs" topic and the
-    // per-id "job:<id>" topic so clients can pick their granularity.
+    // Start the live-status broadcaster — pushes per-kind capacity over
+    // WS to all sessions subscribed to the `status` topic. Sleeping
+    // 5s heartbeat + immediate wake on every job state transition.
+    StatusBroadcaster::get().install(&dispatcher_);
+
+    // Wire JobStore → WebSocket. Three things happen on every event:
+    //   1. Broadcast a `job_event` frame to the catch-all `jobs` topic
+    //      and the per-id `job:<id>` topic, so any subscriber sees the
+    //      lifecycle progression in real time.
+    //   2. On TERMINAL transitions (Done / Failed / Cancelled), look up
+    //      the submitting WS session (if any) and deliver `result_ready`
+    //      point-to-point — text frame + optional binary attachment for
+    //      image results, inline JSON for tag/caption.
+    //   3. Wake the StatusBroadcaster so the bot's slot mirror
+    //      reconverges within the debounce window. In_flight changes
+    //      whenever a job transitions Assigned/Done/Failed/Cancelled.
     global_job_store().register_event_callback(
         [](const JobStore::JobEvent& ev) {
             const std::string frame = ws_format_job_event(ev);
             WSManager::get().broadcast({"jobs", "job:" + ev.id}, frame);
+
+            if (ev.new_state == JobState::Done ||
+                ev.new_state == JobState::Failed ||
+                ev.new_state == JobState::Cancelled)
+            {
+                if (auto info = WSManager::get().pop_submitter(ev.id)) {
+                    if (auto sp = info->session.lock()) {
+                        ws_push_result_ready(*sp, *info, ev.id);
+                    }
+                }
+            }
+
+            // Anything that touches in_flight counters is interesting to
+            // the capacity broadcaster: assignment, completion, failure,
+            // cancel. The Queued→Queued sentinel that fires on insert is
+            // also useful because queue_depth bumps.
+            StatusBroadcaster::get().notify_dirty();
         });
 }
 

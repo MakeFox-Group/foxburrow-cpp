@@ -240,6 +240,30 @@ bool JobStore::set_started(const std::string& id) {
     return true;
 }
 
+bool JobStore::set_progress(const std::string& id, int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 99) pct = 99;   // 100 is reserved for set_result
+    std::shared_ptr<Job> job;
+    std::vector<EventCallback> evs;
+    {
+        std::shared_lock lk(mu_);
+        auto it = by_id_.find(id);
+        if (it == by_id_.end()) return false;
+        job = it->second;
+        evs = event_listeners_;
+    }
+    // Drop redundant updates so the listener fanout doesn't flood when a
+    // sampler reports more granularity than progress can show. atomic
+    // compare-store: only emit if the value actually changed.
+    int prev = job->progress_pct.load(std::memory_order_relaxed);
+    if (prev == pct) return true;
+    job->progress_pct.store(pct, std::memory_order_relaxed);
+    fire_event(*this, JobEvent{id, job->kind, JobState::Running, JobState::Running,
+                               job->worker_index, "", pct,
+                               std::chrono::system_clock::now()}, evs);
+    return true;
+}
+
 bool JobStore::set_result(const std::string& id, JobResult&& result, std::size_t result_bytes) {
     JobKind kind;
     JobState old_state;
@@ -373,6 +397,25 @@ std::size_t JobStore::result_bytes_in_use() const {
 void JobStore::register_new_job_callback(NewJobCallback cb) {
     std::unique_lock lk(mu_);
     notifiers_.push_back(std::move(cb));
+}
+
+// Per-thread progress hook. Each worker thread sets this before calling
+// pipe->generate() and clears it after; pipeline code calls report_step()
+// from inside its denoise lambda. Thread-local so concurrent workers
+// don't trample each other.
+namespace {
+thread_local ProgressHook tls_progress_hook;
+}
+void set_thread_progress_hook(ProgressHook hook) {
+    tls_progress_hook = std::move(hook);
+}
+void report_step(int step, int total) {
+    if (tls_progress_hook) {
+        try { tls_progress_hook(step, total); }
+        catch (const std::exception& e) {
+            spdlog::warn("progress hook threw: {}", e.what());
+        }
+    }
 }
 
 void JobStore::register_event_callback(EventCallback cb) {

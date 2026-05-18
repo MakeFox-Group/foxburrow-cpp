@@ -2,6 +2,7 @@
 
 #include "foxburrow/flow_match_sampler.hpp"
 #include "foxburrow/flux_vae.hpp"
+#include "foxburrow/job_store.hpp"        // for report_step()
 #include "foxburrow/qwen3_encoder.hpp"
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
@@ -565,7 +566,9 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
                  device.str(), req.steps, schedule.sigmas.front(), schedule.sigmas.back());
 
     int step_counter = 0;
+    const int progress_total = static_cast<int>(schedule.sigmas.size()) - 1;
     auto denoise = [&](const torch::Tensor& xt_f32, float t_val, double sigma) {
+        report_step(step_counter, progress_total);
         auto t_b = torch::tensor({t_val},
                                  torch::TensorOptions().dtype(torch::kFloat32).device(device));
         // Cast input to bf16 for the model, then cast output back to fp32

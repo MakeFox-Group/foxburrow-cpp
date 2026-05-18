@@ -544,7 +544,9 @@ int Dispatcher::pick_worker_for_submit() const {
     return best;
 }
 
-std::future<GeneratedImage> Dispatcher::submit(GenerateRequest req, int worker_index) {
+std::future<GeneratedImage> Dispatcher::submit(GenerateRequest req, int worker_index,
+                                               std::string job_id)
+{
     if (worker_index < 0) {
         worker_index = pick_worker_for_submit();
     }
@@ -553,7 +555,8 @@ std::future<GeneratedImage> Dispatcher::submit(GenerateRequest req, int worker_i
     }
 
     Job j;
-    j.req = std::move(req);
+    j.req    = std::move(req);
+    j.job_id = std::move(job_id);
     auto fut = j.result.get_future();
     auto& w = workers_[worker_index];
     {
@@ -993,11 +996,32 @@ void Dispatcher::worker_loop(Worker* w) {
                 }
                 reqs.push_back(std::move(req_copy));
             }
+            // Per-step progress for THIS run. Thread-local so the
+            // pipeline's denoise lambda stays job-agnostic. Cleared
+            // after generate returns so a follow-up batch doesn't
+            // inherit a stale hook. Skips silently if the legacy
+            // direct-submit caller didn't carry a job_id (job_id "").
+            if (!batch[0].job_id.empty()) {
+                const std::string head_id = batch[0].job_id;
+                set_thread_progress_hook([head_id](int step, int total) {
+                    const int pct = total > 0
+                        ? std::min(99, (step * 100) / total)
+                        : 0;
+                    global_job_store().set_progress(head_id, pct);
+                });
+            }
             if (reqs.size() == 1) {
                 auto img = pipe->generate(reqs[0]);
+                set_thread_progress_hook(nullptr);
                 batch[0].result.set_value(std::move(img));
             } else {
+                // Batched gen: peers share one sampling loop, so
+                // progress reports go against the head job's id only.
+                // The bot tracks them as parallel jobs that step in
+                // lockstep — fine for ETA, and a single hook fan-out
+                // keeps event volume manageable on big batches.
                 auto imgs = pipe->generate_batch(reqs);
+                set_thread_progress_hook(nullptr);
                 if (imgs.size() != batch.size()) {
                     throw std::runtime_error("generate_batch returned wrong count");
                 }
@@ -1313,7 +1337,10 @@ void Dispatcher::async_loop(Worker* w) {
                     // submit → wait → PNG-encode → write back to the store.
                     auto req = std::get<GenerateRequest>(job_view->params);
                     const std::string model = req.model;
-                    auto fut = this->submit(std::move(req), w->index);
+                    // Pass the JobStore id through so the worker thread
+                    // can publish a per-step progress hook against this
+                    // specific job.
+                    auto fut = this->submit(std::move(req), w->index, job_id);
                     auto img = fut.get();
                     auto png = encode_png_rgb(img.width, img.height, img.rgb);
                     const std::size_t bytes = png.size();
@@ -1406,6 +1433,55 @@ bool Dispatcher::tagging_available() const {
         if (!w->tagger_models_loaded.empty()) return true;
     }
     return false;
+}
+
+std::size_t Dispatcher::max_concurrent(JobKind k) const {
+    // Walk the worker pool once; a worker contributes 1 slot per kind it
+    // can host given its current state. Draining and warming-up workers
+    // are excluded — they can't take new work at this instant.
+    std::size_t n = 0;
+    for (const auto& w : workers_) {
+        if (w->draining.load(std::memory_order_relaxed)) continue;
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        std::shared_lock lk(w->gpu_mu);
+        const auto& caps = w->gpu.capabilities;
+        switch (k) {
+            case JobKind::Generate:
+                // SDXL and Z-Image generate paths share the same family
+                // discriminator — we don't subdivide further here; the
+                // bot's model-arch check on the resident set already
+                // routes that decision. img2img reuses this lane.
+                if (caps.count("sdxl") || caps.count("zimage")) ++n;
+                break;
+            case JobKind::Upscale:
+                if (caps.count("upscale")) ++n;
+                break;
+            case JobKind::Tag:
+                // Tagger is gated on a pinned model, not just the cap —
+                // a "tags"-capable card with no pinned tagger is dark.
+                if (!w->tagger_models_loaded.empty()) ++n;
+                break;
+            case JobKind::Bgremove:
+                if (caps.count("bgremove")) ++n;
+                break;
+            case JobKind::Caption:
+                if (caps.count("vlm")) ++n;
+                break;
+        }
+    }
+    return n;
+}
+
+std::set<std::string> Dispatcher::capabilities_union() const {
+    std::set<std::string> out;
+    for (const auto& w : workers_) {
+        std::shared_lock lk(w->gpu_mu);
+        for (const auto& c : w->gpu.capabilities) out.insert(c);
+        // Surface tagger availability as `tags` even on the union — a
+        // pinned-tagger card has the cap by construction, but be defensive.
+        if (!w->tagger_models_loaded.empty()) out.insert("tags");
+    }
+    return out;
 }
 
 std::string Dispatcher::resolve_pinned_tagger(const std::string& requested) const {

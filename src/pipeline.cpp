@@ -3,6 +3,7 @@
 
 #include "foxburrow/component_manager.hpp"
 #include "foxburrow/image_io.hpp"
+#include "foxburrow/job_store.hpp"        // for report_step()
 #include "foxburrow/lora.hpp"
 #include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/realesrgan.hpp"
@@ -540,7 +541,18 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // this keeps the regional helpers all in one place).
     torch::Tensor latent_masks;   // [N, 1, H_lat, W_lat] in inference dtype
 
+    // Step counter for live progress reporting. The pipeline doesn't
+    // know its job_id; instead the dispatcher publishes a thread-local
+    // hook (set_thread_progress_hook) before calling generate(), and
+    // we ping it once per sampling step here. The hook translates
+    // (step/total) → 0..99 % into a JobStore::set_progress call, which
+    // fires a job_event so WS subscribers get the update without
+    // polling.
+    int progress_step = 0;
+    const int progress_total = static_cast<int>(sigmas.size(0)) - 1;
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
+        report_step(progress_step, progress_total);
+        ++progress_step;
         // Same preconditioning for both eps and v-pred: scale x by 1/sqrt(σ²+1)
         // before the UNet (sigma_data = 1).
         const double c_in = 1.0 / std::sqrt(sigma * sigma + 1.0);
@@ -1379,7 +1391,12 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
     const bool v_pred = (reqs[0].prediction == PredictionType::VPrediction);
 
+    // Live progress (batched path).
+    int progress_step = 0;
+    const int progress_total = static_cast<int>(sigmas.size(0)) - 1;
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
+        report_step(progress_step, progress_total);
+        ++progress_step;
         const double c_in = 1.0 / std::sqrt(sigma * sigma + 1.0);
         auto x_scaled = x_in * c_in;                       // [N, 4, H, W]
         auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);  // [2N, 4, H, W]

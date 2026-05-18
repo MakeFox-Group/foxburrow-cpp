@@ -3,6 +3,7 @@
 #include "foxburrow/component_manager.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/file_cache.hpp"
+#include "foxburrow/job.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/pipeline.hpp"
@@ -118,7 +119,8 @@ public:
     // Submit a job. worker_index < 0 → pick shortest queue (load-balance).
     // worker_index >= 0 → submit specifically to that GPU. Throws
     // std::out_of_range if index is invalid.
-    std::future<GeneratedImage> submit(GenerateRequest req, int worker_index = -1);
+    std::future<GeneratedImage> submit(GenerateRequest req, int worker_index = -1,
+                                       std::string job_id = "");
 
     // Sum of queue depths across all workers.
     std::size_t queue_size() const;
@@ -292,6 +294,11 @@ private:
     struct Job {
         GenerateRequest req;
         std::promise<GeneratedImage> result;
+        // Carries the JobStore id when an async caller has one. Worker
+        // loop publishes it as the thread-local progress hook target so
+        // the pipeline's per-step reports flow to set_progress(id, pct).
+        // Empty for legacy direct-submit paths (no live progress).
+        std::string job_id;
     };
 
     struct Worker {
@@ -403,6 +410,25 @@ public:
     // exists anywhere — callers should have already gated on
     // tagging_available().
     std::string resolve_pinned_tagger(const std::string& requested) const;
+
+    // ---- Live capacity, used by /api/v1/status and the WS status_update
+    // broadcaster. The bot consumes this to load-balance across burrows;
+    // it's the canonical "what can this daemon actually do right now"
+    // primitive.
+
+    // Per-kind concurrency ceiling given the current worker pool. Tag
+    // counts cards with at least one pinned tagger; upscale/bgremove/
+    // caption count cards advertising the corresponding capability;
+    // generate/img2img count cards able to host an SDXL or Z-Image
+    // pipeline (sdxl or zimage capability). Workers currently `draining`
+    // or `!enabled` are excluded.
+    std::size_t max_concurrent(JobKind k) const;
+
+    // Union of all enabled workers' capability sets. Used on `welcome`
+    // and in `status_update` so the bot can immediately filter out
+    // burrows that simply can't do a given kind (e.g. routing a
+    // bgremove request to a burrow without the `bgremove` capability).
+    std::set<std::string> capabilities_union() const;
 
 private:
     int pick_worker_for_submit() const;  // load-balance: shortest queue

@@ -63,6 +63,14 @@ public:
                     std::size_t result_bytes);
     bool set_failed(const std::string& id, std::string error);
 
+    // Update the running progress (0..100). Stores atomically AND emits a
+    // job_event so WebSocket subscribers can push the new percentage
+    // straight through to the user without polling. The event uses
+    // old==new==Running and carries the fresh progress_pct in the
+    // existing frame schema — no new event type required. Cheap: one
+    // atomic store + a snapshot-listener fanout out-of-lock.
+    bool set_progress(const std::string& id, int pct);
+
     // Cancel a Queued job. Returns false if missing or already past Queued.
     bool cancel(const std::string& id);
 
@@ -121,5 +129,23 @@ private:
 // Process-wide instance. Created on first call; later calls return the
 // same instance. The Dispatcher owns lifecycle (sets cap from INI).
 JobStore& global_job_store();
+
+// ---------------------------------------------------------------------------
+// Per-thread progress reporting bridge.
+//
+// The pipeline's denoise lambda runs once per sampling step; it doesn't
+// know which job_id it's serving (request types deliberately avoid the
+// coupling). Instead, the dispatcher publishes a thread-local progress
+// hook before calling pipe->generate(), and the pipeline calls
+// foxburrow::report_step(step, total) inside the inner loop. The hook
+// translates (step/total) into a 0..99 percentage and forwards to
+// JobStore::set_progress, which fires a job_event so WS subscribers
+// get the live percent without polling. Cleared by the dispatcher after
+// generate returns; calling report_step with no active hook is a no-op.
+// ---------------------------------------------------------------------------
+
+using ProgressHook = std::function<void(int step, int total)>;
+void set_thread_progress_hook(ProgressHook hook);
+void report_step(int step, int total);
 
 }  // namespace foxburrow

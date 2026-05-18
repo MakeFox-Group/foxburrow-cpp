@@ -516,9 +516,14 @@ JTP3Patches jtp3_preprocess(const torch::Tensor& rgba_or_rgb_u8_hwc,
     }
     valid.slice(0, 0, n).fill_(true);
 
-    // 6. To model dtype/device, with [1, ...] batch dim. Convert patches to
-    //    float [0, 1] in the model dtype — same range PIL's ToTensor produces.
-    auto patches_f = patches.to(torch::kFloat32).div_(255.0f)
+    // 6. To model dtype/device, with [1, ...] batch dim. JTP-3 normalizes
+    //    uint8 [0, 255] → fp [-1, 1] (the same shift the reference does:
+    //    `patches.to(bfloat16).div_(127.5).sub_(1.0)`). This matches the
+    //    SigLIP 2 NaFleX preconditioning the first patch-embed Linear was
+    //    trained against; feeding [0, 1] instead of [-1, 1] biases every
+    //    activation downstream and produces nonsense tags (e.g. "human"
+    //    > 0.5 on a fox).
+    auto patches_f = patches.to(torch::kFloat32).div_(127.5f).sub_(1.0f)
                             .unsqueeze(0)
                             .to(device, dtype);
     auto coords_d  = coords.unsqueeze(0).to(device);

@@ -36,8 +36,11 @@
 //     3. Lanczos resize to (Hp*16, Wp*16) — PIL-compatible
 //     4. Premultiply RGBA → RGB (composite on transparent background)
 //     5. Patchify into [N=Hp*Wp, 768] uint8 + coords + valid mask
-//     6. Convert to fp32, /255, normalize? No — JTP-3 uses raw [0,1] inputs!
-//        (No mean/std normalize — confirmed via siglip2 preprocessing.)
+//     6. Convert to fp, normalize uint8 [0,255] → [-1,1] via x/127.5-1
+//        (matches the reference `div_(127.5).sub_(1.0)` step on bf16).
+//        No separate mean/std normalize — the (127.5, 127.5) shift IS
+//        the equivalent of SigLIP 2's mean=[0.5]*3, std=[0.5]*3 applied
+//        to a [0,1]-range input.
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"

@@ -326,41 +326,38 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             c.input_xfer_ms = 0.0;
 
             // Eviction cost: if running this stage on this worker would
-            // require evicting other models (i.e. there isn't enough
-            // free VRAM for `bytes_to_load + stage.predicted_bytes`),
-            // those evictions create future reload work the next time
-            // anyone needs the evicted model. We charge that reload
-            // cost against this placement's score so the scheduler
-            // prefers cards that DON'T require evictions, even if
-            // they're slightly busier or have less of the model
-            // already resident.
+            // require evicting other models, those evictions create future
+            // reload work the next time anyone needs the evicted model.
+            // We charge that reload cost against this placement's score.
             //
-            // The estimate is non-mutating: it only returns the
-            // hypothetical bytes-freeable + reload-cost. Actual
-            // eviction (if this worker is chosen) happens later inside
-            // ensure_vram_for_stage.
+            // Memory accounting: stage.predicted_bytes ALREADY includes
+            // the stage's weights (whether resident or not). bytes_to_load
+            // counts only the missing-weight PCIe cost — it's a SCORE
+            // input, not an additive memory cost. Double-counting them
+            // (as the previous version did) made stage.predicted_bytes
+            // appear ~2× larger than reality and falsely rejected workers
+            // with enough free VRAM. The fit check needs predicted_bytes
+            // ONLY, compared against free_now and evictable bytes.
             //
-            // If estimate.sufficient is false — i.e. even evicting
-            // EVERYTHING evictable on this card doesn't fit the stage
-            // — we return std::nullopt so the scheduler doesn't pick
-            // this worker. That avoids the "assign-then-OOM-then-fail"
-            // path entirely.
+            // estimate_eviction returns sufficient=false when no subset
+            // of evictables can cover the deficit. That CAN happen
+            // legitimately (e.g. a stage bigger than the whole GPU after
+            // unloading everything). In that case we reject the worker
+            // so the scheduler doesn't assign-then-OOM.
             double eviction_cost_ms = 0.0;
             if (w->vram) {
                 const std::size_t free_now = w->vram->free_vram();
-                const std::size_t projected_need =
-                    bytes_to_load + stage.predicted_bytes;
-                if (projected_need > free_now) {
-                    const std::size_t deficit = projected_need - free_now;
+                if (stage.predicted_bytes > free_now) {
+                    const std::size_t deficit = stage.predicted_bytes - free_now;
                     auto est = w->vram->estimate_eviction(
                         deficit,
                         /*hard_active=*/{},
                         /*soft_active=*/{});
                     if (!est.sufficient && stage.predicted_bytes > 0) {
-                        spdlog::debug("cost[{}]: REJECT — projected need "
-                                      "{} MiB > free {} + evict {} MiB",
+                        spdlog::debug("cost[{}]: REJECT — predicted {} MiB > "
+                                      "free {} + evictable {} MiB",
                                       wi,
-                                      projected_need / (1024 * 1024),
+                                      stage.predicted_bytes / (1024 * 1024),
                                       free_now / (1024 * 1024),
                                       est.bytes_freeable / (1024 * 1024));
                         return std::nullopt;
@@ -990,7 +987,10 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
         if (w->device.is_cuda()) {
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, w->device.index()) == cudaSuccess) {
-                s.device_name = prop.name;
+                // Prefer the operator-supplied display name (e.g. "5080-1"
+                // for distinguishing identical SKUs across hosts) — fall
+                // back to the nvidia-reported model when no name set.
+                s.device_name = w->gpu.name.empty() ? std::string(prop.name) : w->gpu.name;
                 s.total_vram_bytes = prop.totalGlobalMem;
             }
             // Querying free VRAM needs the device to be current — but doing

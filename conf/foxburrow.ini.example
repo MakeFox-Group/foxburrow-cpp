@@ -176,7 +176,11 @@ hires_cache_interval = 5
 
 # --- 4070 SUPER (12 GB): runs everything, including hires + tagging --------
 [GPU-521d36e6-59d0-2c51-bd0b-5a2cecc2151f]
-name         = RTX 4070 SUPER
+# Operator display name — surfaced to clients via /status and WS messages
+# (e.g. shown in "Assigned to GPU X" in the bot). Use it to distinguish
+# identical SKUs across hosts (e.g. "4070S-1" vs "4070S-2"). Empty / unset
+# falls back to the nvidia-reported model name (e.g. "RTX 4070 SUPER").
+name         = 4070S-1
 enabled      = true
 # role        = mixed                    # primary | aux | mixed (default mixed)
 # (allow_ops / deny_ops / allow_models / deny_models all empty = unrestricted)

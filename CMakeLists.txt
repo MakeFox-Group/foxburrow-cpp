@@ -1,4 +1,18 @@
 cmake_minimum_required(VERSION 3.27)
+
+# CUDA toolchain MUST be configured before project(LANGUAGES CUDA), otherwise
+# CMake's CUDA compiler detection runs without nvcc on PATH and without an
+# arch list, then fails to identify the compiler. Both vars are repeated
+# (idempotent) lower down for clarity.
+if(NOT DEFINED CMAKE_CUDA_COMPILER)
+    set(CMAKE_CUDA_COMPILER "/usr/local/cuda/bin/nvcc")
+endif()
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    # 89  — Ada Lovelace (RTX 40-series)
+    # 120 — Blackwell consumer (RTX 50-series)
+    set(CMAKE_CUDA_ARCHITECTURES 89-real 120-real 120-virtual)
+endif()
+
 project(foxburrow LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -25,19 +39,6 @@ if(CCACHE_PROGRAM)
     set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
 endif()
 
-# Point CMake at the system CUDA toolkit (nvcc isn't in default PATH on this box).
-if(NOT DEFINED CMAKE_CUDA_COMPILER)
-    set(CMAKE_CUDA_COMPILER "/usr/local/cuda/bin/nvcc")
-endif()
-# Target arches:
-#   89 — Ada Lovelace (RTX 40-series: 4060 Ti, 4070 SUPER, etc.)
-#   120 — Blackwell consumer (RTX 50-series: 5070, 5080, 5090)
-# The trailing PTX (compute_120) is JIT'd by the driver onto any future arch,
-# so this binary forward-compats to whatever ships after Blackwell.
-# Override at configure time if building for a different host.
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 89-real 120-real 120-virtual)
-endif()
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
@@ -47,16 +48,39 @@ if(NOT DEFINED Torch_DIR)
 endif()
 find_package(Torch REQUIRED)
 
-# libtorch's libkineto.a (profiler) references libcupti, which lives bundled in
-# libtorch/lib with a hash suffix and isn't added to TORCH_LIBRARIES. Pin it.
+# libtorch's libkineto.a (profiler) references libcupti. 2.11 bundled cupti
+# in libtorch/lib with a hash suffix; 2.12 dropped the bundle and expects
+# the system CUDA toolkit's cupti. Prefer system, fall back to bundled.
 get_filename_component(_TORCH_LIB_DIR "${Torch_DIR}/../../../lib" ABSOLUTE)
 file(GLOB _TORCH_CUPTI "${_TORCH_LIB_DIR}/libcupti*.so*")
 if(_TORCH_CUPTI)
     list(GET _TORCH_CUPTI 0 TORCH_CUPTI_LIBRARY)
     message(STATUS "Using bundled CUPTI: ${TORCH_CUPTI_LIBRARY}")
 else()
-    message(FATAL_ERROR "Could not find bundled CUPTI in ${_TORCH_LIB_DIR}")
+    find_library(TORCH_CUPTI_LIBRARY cupti
+        PATHS /usr/local/cuda/targets/x86_64-linux/lib /usr/local/cuda/lib64
+        NO_DEFAULT_PATH)
+    if(NOT TORCH_CUPTI_LIBRARY)
+        find_library(TORCH_CUPTI_LIBRARY cupti REQUIRED)
+    endif()
+    message(STATUS "Using system CUPTI: ${TORCH_CUPTI_LIBRARY}")
 endif()
+
+# libtorch 2.12 stopped bundling NVSHMEM. libtorch_nvshmem.so is still part
+# of the distribution and is pulled in transitively by libtorch.so, so the
+# final executable must be able to resolve its NEEDED libnvshmem_host.so.3.
+# The Fedora libnvshmem3-cuda-13 package installs into a non-standard
+# /usr/lib64/nvshmem/13, so add an explicit -L there for the link step and
+# RPATH it into the daemon binary so we don't need LD_LIBRARY_PATH at run.
+find_library(NVSHMEM_HOST_LIBRARY nvshmem_host
+    PATHS /usr/lib64/nvshmem/13 /usr/lib/x86_64-linux-gnu/nvshmem/13
+    NO_DEFAULT_PATH)
+if(NOT NVSHMEM_HOST_LIBRARY)
+    message(FATAL_ERROR
+        "libnvshmem_host.so.3 not found. Install: sudo dnf install libnvshmem3-cuda-13")
+endif()
+get_filename_component(NVSHMEM_LIB_DIR "${NVSHMEM_HOST_LIBRARY}" DIRECTORY)
+message(STATUS "NVSHMEM: ${NVSHMEM_HOST_LIBRARY}")
 
 find_package(Boost REQUIRED COMPONENTS system)
 find_package(spdlog REQUIRED)
@@ -151,6 +175,7 @@ target_include_directories(foxburrow_core PRIVATE third_party ${TRT_INCLUDE_DIR}
 target_link_libraries(foxburrow_core PUBLIC
     ${TORCH_LIBRARIES}
     ${TORCH_CUPTI_LIBRARY}
+    ${NVSHMEM_HOST_LIBRARY}
     ${TRT_NVINFER_LIB}
     ${TRT_NVINFER_PLUGIN_LIB}
     Boost::system
@@ -159,6 +184,17 @@ target_link_libraries(foxburrow_core PUBLIC
     PNG::PNG
     spdlog::spdlog_header_only
 )
+# RPATH the nvshmem dir into anything linking foxburrow_core so the daemon
+# binary resolves libnvshmem_host.so.3 without LD_LIBRARY_PATH at runtime.
+# --disable-new-dtags is critical: it emits DT_RPATH instead of DT_RUNPATH,
+# and only DT_RPATH propagates to transitive sharedlib loads. libtorch_nvshmem.so
+# is loaded transitively by libtorch.so and needs libnvshmem_host.so.3 — without
+# DT_RPATH, our RUNPATH only resolves DIRECT NEEDED entries and the transitive
+# nvshmem load fails at runtime.
+set_property(TARGET foxburrow_core APPEND PROPERTY
+    INTERFACE_LINK_OPTIONS
+        "-Wl,-rpath,${NVSHMEM_LIB_DIR}"
+        "-Wl,--disable-new-dtags")
 target_compile_options(foxburrow_core PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )

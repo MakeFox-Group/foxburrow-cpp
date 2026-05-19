@@ -3007,6 +3007,11 @@ go.addEventListener('click', async () => {
                 out["fleet"]["gpus"] = dispatcher.worker_count();
                 // Per-GPU detail.
                 nlohmann::json gpus = nlohmann::json::array();
+                // worker_statuses() carries device_name (operator-supplied
+                // GpuConfig.name, falling back to nvidia model). Walk them
+                // in parallel with the VRAM registries so the snapshot
+                // includes the display name clients show to users.
+                auto wsts = dispatcher.worker_statuses();
                 for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
                     auto* reg = dispatcher.vram_registry(static_cast<int>(i));
                     nlohmann::json g;
@@ -3016,6 +3021,9 @@ go.addEventListener('click', async () => {
                         g["vram"]["free"]     = reg->free_vram();
                         g["vram"]["total"]    = reg->total_vram();
                         g["vram"]["resident"] = reg->bytes_resident();
+                    }
+                    if (i < wsts.size()) {
+                        g["name"] = wsts[i].device_name;
                     }
                     gpus.push_back(std::move(g));
                 }

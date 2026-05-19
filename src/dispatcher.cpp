@@ -1,5 +1,6 @@
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/sdxl_stages.hpp"
+#include "foxburrow/zimage_stages.hpp"
 
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/clip_l.hpp"
@@ -2543,17 +2544,23 @@ bool Dispatcher::submit_generate_via_stages(const std::string& job_id,
     if (jv->kind != JobKind::Generate) return false;
 
     const auto& req = std::get<GenerateRequest>(jv->params);
-    // Family-aware dispatch. Today only SDXL has a stage builder
-    // (build_sdxl_stage_graph). Z-Image generates fall back to the
-    // legacy enqueue_async path until ZImagePipeline grows
-    // generate_base_only / generate_hires_from_image counterparts
-    // and a build_zimage_stage_graph variant. Returning false here
-    // signals the scheduler to use the legacy fallback for this job.
+    // Family-aware dispatch. SDXL and Z-Image both have stage builders.
+    // Unknown families (or hires Z-Image, which doesn't yet have a stage
+    // decomposition) fall back to the legacy enqueue_async path by
+    // returning false here.
+    ModelFamily fam = ModelFamily::Unknown;
     if (registry_) {
-        auto entry = registry_->find_checkpoint(req.model);
-        if (entry && family_of(entry->kind) != ModelFamily::SDXL) {
-            return false;
+        if (auto entry = registry_->find_checkpoint(req.model)) {
+            fam = family_of(entry->kind);
         }
+    }
+    if (fam != ModelFamily::SDXL && fam != ModelFamily::ZImage) {
+        return false;
+    }
+    // Hires is SDXL-only territory for now; the Z-Image stage builder
+    // doesn't model the upscaler / re-encode / second-pass dance.
+    if (fam == ModelFamily::ZImage && req.hires_upscale > 1.001f) {
+        return false;
     }
 
     // Mark the job assigned so the scheduler's main loop doesn't
@@ -2586,29 +2593,40 @@ bool Dispatcher::submit_generate_via_stages(const std::string& job_id,
     // via the scheduler's pinned_worker on the entry Job, which we honor
     // by pinning the FIRST stage of the DAG (text_encode) to that
     // worker. Subsequent stages route freely.)
-    auto jctx = std::make_shared<SDXLOpJobCtx>();
-    jctx->req = req;
-    // Propagate the user-pin flag into the request so downstream
-    // stage helpers can suppress cross-card aux-finder usage when
-    // the caller explicitly pinned the job (see GenerateRequest::
-    // hard_pinned). Scheduler-picked workers leave this false.
-    jctx->req.hard_pinned = jv->pinned_worker.has_value();
-    jctx->job_id = job_id;
-    jctx->checkpoint_label = req.model;
-    jctx->dispatcher = this;
-    {
-        int64_t seed = req.seed;
-        if (seed < 0) {
-            // Borrow the high-resolution clock — no <random> include needed
-            // here and it's fine for non-cryptographic seed generation.
-            const auto t = std::chrono::system_clock::now().time_since_epoch().count();
-            seed = (static_cast<int64_t>(t) ^ (t >> 32));
-            if (seed < 0) seed = -seed;
-        }
-        jctx->seed = seed;
+    // Pre-resolved seed used by both family ctxs (so SDXL + Z-Image
+    // have the same seed-derivation policy).
+    int64_t resolved_seed = req.seed;
+    if (resolved_seed < 0) {
+        const auto t = std::chrono::system_clock::now().time_since_epoch().count();
+        resolved_seed = (static_cast<int64_t>(t) ^ (t >> 32));
+        if (resolved_seed < 0) resolved_seed = -resolved_seed;
     }
 
-    auto graph = build_sdxl_op_stage_graph(jctx);
+    StageGraph graph;
+    if (fam == ModelFamily::SDXL) {
+        auto jctx = std::make_shared<SDXLOpJobCtx>();
+        jctx->req = req;
+        // Propagate the user-pin flag into the request so downstream
+        // stage helpers can suppress cross-card aux-finder usage when
+        // the caller explicitly pinned the job (see
+        // GenerateRequest::hard_pinned). Scheduler-picked workers leave
+        // this false.
+        jctx->req.hard_pinned = jv->pinned_worker.has_value();
+        jctx->job_id = job_id;
+        jctx->checkpoint_label = req.model;
+        jctx->dispatcher = this;
+        jctx->seed = resolved_seed;
+        graph = build_sdxl_op_stage_graph(std::move(jctx));
+    } else {
+        // ModelFamily::ZImage — txt2img only (hires gated above).
+        auto jctx = std::make_shared<ZImageOpJobCtx>();
+        jctx->req = req;
+        jctx->req.hard_pinned = jv->pinned_worker.has_value();
+        jctx->job_id = job_id;
+        jctx->dispatcher = this;
+        jctx->seed = resolved_seed;
+        graph = build_zimage_op_stage_graph(std::move(jctx));
+    }
 
     // Submit-time fit validation: every stage's predicted_bytes must
     // fit on at least ONE worker's total VRAM. If a stage's footprint
@@ -2666,8 +2684,13 @@ bool Dispatcher::submit_generate_via_stages(const std::string& job_id,
             s.pinned_worker = worker_index;
         }
     } else {
+        // Pin only the entry stage — its kind is family-specific
+        // (SDXL = "text_encode_pos", Z-Image = also "text_encode_pos",
+        // but stage IDs differ by suffix). Match on kind to stay
+        // family-agnostic; the entry stage is the unique kTextEncodePos
+        // in either graph.
         for (auto& s : graph.stages) {
-            if (s.id == job_id + ".text_encode") {
+            if (std::string(s.kind) == stage_kind::kTextEncodePos) {
                 s.pinned_worker = worker_index;
                 break;
             }

@@ -488,6 +488,122 @@ void ZImagePipeline::invalidate_loaded() {
     impl_->unload_all();
 }
 
+// ──────────────────────────────────────────────────────────────────────────
+// Stage-DAG accessors — used by zimage_stages.cpp. These all delegate to
+// the existing Impl so the monolithic generate() above keeps working with
+// the same backing state.
+// ──────────────────────────────────────────────────────────────────────────
+
+torch::Device       ZImagePipeline::device()           const { return impl_->device; }
+c10::ScalarType     ZImagePipeline::inference_dtype()  const { return impl_->inference_dtype; }
+const Qwen3Tokenizer& ZImagePipeline::tokenizer()      const { return impl_->tokenizer; }
+const ZImagePipeline::Bundle& ZImagePipeline::current_bundle() const {
+    return impl_->bundle;
+}
+
+Qwen3Model& ZImagePipeline::load_qwen()        { return impl_->load_qwen(); }
+void        ZImagePipeline::unload_qwen()      { impl_->unload_qwen(); }
+bool        ZImagePipeline::qwen_loaded() const { return impl_->qwen_loaded; }
+VRAMRegistry::Token ZImagePipeline::qwen_token() const { return impl_->tok_qwen; }
+
+S3DiT&      ZImagePipeline::load_dit()         { return impl_->load_dit(); }
+void        ZImagePipeline::unload_dit()       { impl_->unload_dit(); }
+bool        ZImagePipeline::dit_loaded()  const { return impl_->dit_loaded; }
+VRAMRegistry::Token ZImagePipeline::dit_token()  const { return impl_->tok_dit; }
+
+FluxAutoencoderKL& ZImagePipeline::load_vae()  { return impl_->load_vae(); }
+void               ZImagePipeline::unload_vae(){ impl_->unload_vae(); }
+bool               ZImagePipeline::vae_loaded() const { return impl_->vae_loaded; }
+VRAMRegistry::Token ZImagePipeline::vae_token() const { return impl_->tok_vae; }
+
+// Two-tier eviction front-end for Z-Image. Mirrors
+// ComponentManager::ensure_vram_for_stage — hard_active is the set of
+// loaded components in `keep` (must NOT be evicted to run this stage);
+// soft_active is the set of OTHER loaded Z-Image components (preferred-
+// keep — the next stage probably needs them, but evictable as fallback
+// once stale-tier entries can't satisfy the deficit).
+void ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
+                                           const std::set<Component>& keep)
+{
+    auto* d = impl_.get();
+    if (!d->device.is_cuda()) return;
+    c10::cuda::CUDAGuard guard(d->device);
+
+    std::size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
+
+    // For each Z-Image component in `keep` that's NOT currently loaded,
+    // account for its bytes too — we'll need that headroom for the load
+    // that's about to happen. We don't have per-component byte
+    // predictions on the pipeline (those live in zimage_stages.cpp), so
+    // use the file_size of the bundle entry as a coarse upper bound at
+    // bf16. That over-counts vs streaming, which is the SAFE direction
+    // for an ensure_room check.
+    std::size_t unloaded_keep_bytes = 0;
+    auto bytes_if_unloaded = [&](Component c, bool is_loaded, std::size_t file_bytes) {
+        if (!keep.count(c)) return;
+        if (is_loaded) return;
+        unloaded_keep_bytes += file_bytes;
+    };
+    const std::size_t qwen_file_bytes = d->bundle.text_encoder
+        ? d->bundle.text_encoder->file_size() : 0;
+    const std::size_t dit_file_bytes  = d->bundle.primary
+        ? d->bundle.primary->file_size() : 0;
+    const std::size_t vae_file_bytes  = d->bundle.vae
+        ? d->bundle.vae->file_size() : 0;
+    bytes_if_unloaded(Component::Qwen3, d->qwen_loaded, qwen_file_bytes);
+    bytes_if_unloaded(Component::DiT,   d->dit_loaded,  dit_file_bytes);
+    bytes_if_unloaded(Component::VAE,   d->vae_loaded,  vae_file_bytes);
+
+    // 256 MiB cuDNN workspace allowance — matches the SDXL path's
+    // constant and the default in foxburrow.ini's [defaults] section.
+    constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
+    const std::size_t needed = activation_bytes + kCudnnWs + unloaded_keep_bytes;
+    if (free_b >= needed) return;
+    const std::size_t deficit = needed - free_b;
+
+    auto* reg = vram_registry_for(d->device);
+    if (!reg) return;
+
+    // Build hard/soft active sets from the live tokens.
+    std::unordered_set<VRAMRegistry::Token> hard_active;
+    std::unordered_set<VRAMRegistry::Token> soft_active;
+    auto sort_into = [&](Component c, VRAMRegistry::Token t) {
+        if (t == VRAMRegistry::kInvalidToken) return;
+        if (keep.count(c)) hard_active.insert(t);
+        else               soft_active.insert(t);
+    };
+    sort_into(Component::Qwen3, d->tok_qwen);
+    sort_into(Component::DiT,   d->tok_dit);
+    sort_into(Component::VAE,   d->tok_vae);
+
+    auto keep_summary = [&]{
+        std::string s;
+        auto add = [&](const char* n, bool y){ if (y) { if (!s.empty()) s += ","; s += n; } };
+        add("Qwen3", keep.count(Component::Qwen3));
+        add("DiT",   keep.count(Component::DiT));
+        add("VAE",   keep.count(Component::VAE));
+        return s.empty() ? std::string("<none>") : s;
+    }();
+    spdlog::info("[{}] ensure_vram (zimage): deficit {:.1f} MiB keep={{{}}}; "
+                 "need {:.1f} MiB free [act={:.0f} + cudnn=256 + unloaded-keep={:.0f}], "
+                 "have {:.1f} MiB. hard_active={} entr(ies), soft_active={} entr(ies).",
+                 d->device.str(),
+                 deficit / (1024.0 * 1024.0),
+                 keep_summary,
+                 needed  / (1024.0 * 1024.0),
+                 activation_bytes / (1024.0 * 1024.0),
+                 unloaded_keep_bytes / (1024.0 * 1024.0),
+                 free_b  / (1024.0 * 1024.0),
+                 hard_active.size(), soft_active.size());
+
+    const std::size_t freed = reg->reserve_for(deficit, hard_active, soft_active);
+    spdlog::info("[{}] ensure_vram (zimage): freed {:.1f} MiB (deficit was {:.1f} MiB)",
+                 d->device.str(),
+                 freed / (1024.0 * 1024.0),
+                 deficit / (1024.0 * 1024.0));
+}
+
 GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
     c10::cuda::CUDAGuard guard(impl_->device);
     torch::NoGradGuard no_grad;

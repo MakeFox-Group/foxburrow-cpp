@@ -135,6 +135,7 @@ add_library(foxburrow_core STATIC
     src/scheduler.cpp
     src/sdxl_helpers.cpp
     src/sdxl_stages.cpp
+    src/zimage_stages.cpp
     src/stage.cpp
     src/stage_peak_meter.cpp
     src/stage_scheduler.cpp

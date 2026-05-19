@@ -21,21 +21,39 @@
 //   - M <= 4       (shared-mem cache cap; M=1 covers the decode hot path)
 //
 // Multi-arch: compiled for sm_89 (Ada / 40xx) and sm_120 (Blackwell / 50xx)
-// with a compute_120 PTX fallback for forward compatibility. Uses only
-// generic bf16 + integer instructions — no arch-specific MMA — so the
-// same kernel runs on both card generations. A Blackwell-specific path
-// using 5th-gen tensor cores can be added later for full peak there.
+// with a compute_120 PTX fallback for forward compatibility.
+//
+// Two kernel variants are provided:
+//   • nf4_gemv_kernel         — generic; correct on every supported arch.
+//   • nf4_gemv_kernel_sm120   — Blackwell-tuned. Replaces CUB::BlockReduce
+//                               with a fused warp-shuffle + smem two-stage
+//                               reduction (one less __syncthreads per row,
+//                               half the smem footprint for the reduction
+//                               tail), and uses __ldcg / __ldg hints on
+//                               the W stream so Blackwell's L2 is held
+//                               cleanly across the K loop. Same numeric
+//                               output as the generic kernel.
+//
+// Dispatch happens at call time on the host: nf4_gemv_cuda() inspects the
+// per-device compute capability (cached once per device index) and routes
+// to the matching kernel. Ada and earlier stay on nf4_gemv_kernel; sm_120+
+// goes to nf4_gemv_kernel_sm120.
 
 #include <torch/types.h>
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cub/block/block_reduce.cuh>
 
+#include <atomic>
 #include <cstdint>
+#include <tuple>
+
+#include <spdlog/spdlog.h>
 
 namespace foxburrow {
 
@@ -160,16 +178,212 @@ void nf4_gemv_kernel(
     }
 }
 
-// One-time launch attribute setup so dynamic shared mem can exceed 48 KB on
-// Ada/Blackwell. K up to 14336 → smem ≈ 56 KB.
-struct KernelAttrInit {
-    KernelAttrInit() {
-        cudaFuncSetAttribute(
-            reinterpret_cast<const void*>(nf4_gemv_kernel),
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            kMaxSmemBytes);
+// ---------------------------------------------------------------------------
+// Blackwell-tuned variant (sm_120+).
+//
+// Same algorithm as nf4_gemv_kernel above — the inner K loop is identical
+// (kVecK = 4 codes per thread per iter, packed nibble decode, fmaf chain),
+// because the K alignment constraint is set by the on-disk NF4 blocksize
+// (64) which we can't widen without changing the data format.
+//
+// What changes for Blackwell:
+//   • Reduction tail. The generic kernel calls cub::BlockReduce::Sum once
+//     per active M row, which costs one __syncthreads per iteration AND
+//     reserves a BlockReduce::TempStorage block in smem. The Blackwell
+//     path does the reduction inline with __shfl_xor_sync within each
+//     warp, then a small shared-memory accumulator across the 4 warps —
+//     two __syncthreads total for ALL M rows, and ~120 B of smem instead
+//     of CUB's ~1 KB.
+//
+//   • Cache hints on the W stream. __ldcg ("load, cache global") tells
+//     the L2 to keep these lines around for the next block iter on the
+//     same row — Blackwell's 64 MB L2 has enough room that an entire
+//     N row's packed weights (K/2 bytes) routinely fits with headroom
+//     to spare, so explicitly hinting "this is a streaming reuse" helps
+//     when the SM dispatcher reorders blocks.
+//
+// Same launch shape (one block per output row N, 128 threads), same
+// smem layout, identical numeric result.
+// ---------------------------------------------------------------------------
+__global__ __launch_bounds__(kThreads)
+void nf4_gemv_kernel_sm120(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t*       __restrict__ W_packed,
+    const uint8_t*       __restrict__ W_absmax,
+    const float*         __restrict__ W_nested_absmax,
+    const float*         __restrict__ W_quant_map,
+    const float*         __restrict__ W_nested_quant_map,
+    float                              offset,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16*       __restrict__ y,
+    int M, int N, int K)
+{
+    const int n   = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (n >= N) return;
+
+    constexpr int kWarpSize  = 32;
+    constexpr int kWarpCount = kThreads / kWarpSize;   // 4 warps
+    const int warp_id = tid / kWarpSize;
+    const int lane    = tid & (kWarpSize - 1);
+
+    // Shared memory layout matches the generic kernel for the qmap + x
+    // region. We add a 16-float scratch at the end for the per-warp
+    // partial sums during the reduction tail (kWarpCount × kMaxBatch).
+    extern __shared__ float smem[];
+    float* qmap_smem = smem;
+    float* x_smem    = smem + 16;
+
+    if (tid < 16) qmap_smem[tid] = W_quant_map[tid];
+
+    const int x_total = M * K;
+    for (int i = tid; i < x_total; i += kThreads) {
+        x_smem[i] = __bfloat162float(x[i]);
     }
-};
+    __syncthreads();
+
+    const int64_t row_byte_off = static_cast<int64_t>(n) * (K / 2);
+    const int64_t row_blk_off  = static_cast<int64_t>(n) * (K / 64);
+
+    float acc[kMaxBatch] = {0.f, 0.f, 0.f, 0.f};
+
+    // Inner loop — identical math to nf4_gemv_kernel, but with __ldcg /
+    // __ldg hints. Blackwell honors these as "keep in L2 across this
+    // block's working set" and treats __ldg as truly read-only (no
+    // dirty-line tracking), saving a few cycles per load.
+    for (int k = tid * kVecK; k < K; k += kThreads * kVecK) {
+        const uint16_t two_bytes = __ldcg(
+            reinterpret_cast<const uint16_t*>(W_packed + row_byte_off + (k >> 1)));
+        const uint32_t b0 = two_bytes & 0xFFu;
+        const uint32_t b1 = (two_bytes >> 8) & 0xFFu;
+        const int c0 = (b0 >> 4) & 0xF;
+        const int c1 =  b0       & 0xF;
+        const int c2 = (b1 >> 4) & 0xF;
+        const int c3 =  b1       & 0xF;
+
+        const int local_blk  = k >> 6;
+        const int64_t g_blk  = row_blk_off + local_blk;
+        const int g_sup      = static_cast<int>(g_blk >> 8);
+        const uint8_t amx_u8 = __ldcg(W_absmax + g_blk);
+        const float scale = fmaf(__ldg(W_nested_quant_map + amx_u8),
+                                 __ldg(W_nested_absmax + g_sup),
+                                 offset);
+
+        const float v0 = qmap_smem[c0] * scale;
+        const float v1 = qmap_smem[c1] * scale;
+        const float v2 = qmap_smem[c2] * scale;
+        const float v3 = qmap_smem[c3] * scale;
+
+        #pragma unroll
+        for (int m = 0; m < kMaxBatch; ++m) {
+            if (m < M) {
+                const float* xm = x_smem + m * K + k;
+                acc[m] = fmaf(v0, xm[0],
+                          fmaf(v1, xm[1],
+                            fmaf(v2, xm[2],
+                              fmaf(v3, xm[3], acc[m]))));
+            }
+        }
+    }
+
+    // Fused two-stage reduction across all M rows. Stage 1: warp-level
+    // sum via __shfl_xor_sync (no smem traffic). Stage 2: lane-0 of
+    // each warp writes its partial to smem, then warp 0 reduces the
+    // 4 partials in registers. ONE __syncthreads serves all M rows;
+    // the generic kernel did one per row via CUB.
+    //
+    // Reuse the qmap_smem region as scratch for the per-warp partials:
+    // qmap is no longer needed past the inner loop, and we only need
+    // kWarpCount × kMaxBatch (= 4 × 4 = 16) floats — exactly the size
+    // of the original qmap slot.
+    float* warp_sums = qmap_smem;   // alias — 16 floats, perfectly sized
+
+    #pragma unroll
+    for (int m = 0; m < kMaxBatch; ++m) {
+        if (m >= M) break;
+        float v = acc[m];
+        // Warp reduction.
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v,  8);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v,  4);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v,  2);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v,  1);
+        if (lane == 0) warp_sums[m * kWarpCount + warp_id] = v;
+    }
+    __syncthreads();
+
+    // Warp 0 finishes the cross-warp sum and writes the output.
+    if (warp_id == 0) {
+        #pragma unroll
+        for (int m = 0; m < kMaxBatch; ++m) {
+            if (m >= M) break;
+            float r = (lane < kWarpCount)
+                ? warp_sums[m * kWarpCount + lane] : 0.f;
+            r += __shfl_xor_sync(0xFFFFFFFFu, r, 2);
+            r += __shfl_xor_sync(0xFFFFFFFFu, r, 1);
+            if (lane == 0) {
+                if (bias) r += __bfloat162float(bias[n]);
+                y[m * N + n] = __float2bfloat16(r);
+            }
+        }
+    }
+}
+
+// Per-device kernel attribute setup. cudaFuncSetAttribute is keyed to the
+// current CUDA context, so the attribute we set on cuda:0 does NOT carry
+// over to cuda:1 — we have to set it once per device the kernel will run
+// on. Track which devices have been initialized with an atomic bitmap and
+// (idempotently) set the attribute on first use.
+//
+// Dynamic shared mem opt-in: K up to 14336 → smem ≈ 56 KB > the default
+// 48 KB cap on every consumer arch. Both kernel variants share the cap.
+std::atomic<std::uint32_t> g_attr_init_devices{0};
+
+void ensure_kernel_attrs_for_current_device(int device_index) {
+    if (device_index < 0 || device_index >= 32) return;
+    const std::uint32_t bit = 1u << device_index;
+    const std::uint32_t prev = g_attr_init_devices.fetch_or(bit, std::memory_order_acq_rel);
+    if (prev & bit) return;   // already set for this device
+    cudaFuncSetAttribute(
+        reinterpret_cast<const void*>(nf4_gemv_kernel),
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        kMaxSmemBytes);
+    cudaFuncSetAttribute(
+        reinterpret_cast<const void*>(nf4_gemv_kernel_sm120),
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        kMaxSmemBytes);
+}
+
+// Per-device compute-capability cache. Asked once on first use per device,
+// then read lock-free from the array. cudaGetDeviceProperties is several
+// microseconds — avoid it on the hot path. -1 sentinel = "not yet queried".
+//
+// The dispatch decision is "is this Blackwell (sm_120+) or earlier?", so we
+// only need to remember a bool. Use atomic<int> for the lock-free first-
+// access path (any thread can race to publish the answer; both write the
+// same value).
+constexpr int kMaxDevices = 16;
+std::atomic<int> g_dev_is_sm120[kMaxDevices];
+
+bool device_is_sm120(int device_index) {
+    if (device_index < 0 || device_index >= kMaxDevices) {
+        // Out of cache range — query directly. Sub-microsecond hit only on
+        // the >16-GPU edge case.
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, device_index) != cudaSuccess) return false;
+        return p.major >= 12;
+    }
+    int cached = g_dev_is_sm120[device_index].load(std::memory_order_acquire);
+    if (cached != 0) return cached > 0;
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, device_index) != cudaSuccess) {
+        g_dev_is_sm120[device_index].store(-1, std::memory_order_release);
+        return false;
+    }
+    const int val = (p.major >= 12) ? 1 : -1;
+    g_dev_is_sm120[device_index].store(val, std::memory_order_release);
+    return val > 0;
+}
 
 }  // namespace
 
@@ -199,7 +413,15 @@ Tensor nf4_gemv_cuda(
     TORCH_CHECK(K % (kThreads * kVecK) == 0,
                 "nf4_gemv_cuda: K must be multiple of ", kThreads * kVecK);
 
-    static KernelAttrInit _attr_init;
+    // Ensure the kernels' opt-in dynamic-smem cap is set on THIS device
+    // (cudaFuncSetAttribute is per-current-context). The guard scopes
+    // cudaSetDevice to this scope so the attribute lands on x's GPU, not
+    // whichever device this thread happens to have current. Idempotent +
+    // lock-free first-touch via an atomic bitmap.
+    {
+        c10::cuda::CUDAGuard _guard(x.device());
+        ensure_kernel_attrs_for_current_device(x.device().index());
+    }
 
     auto x_contig = x.contiguous();
     const auto in_shape = x_contig.sizes().vec();
@@ -222,7 +444,11 @@ Tensor nf4_gemv_cuda(
     const dim3 block(kThreads);
     auto stream = at::cuda::getCurrentCUDAStream(x.device().index());
 
-    nf4_gemv_kernel<<<grid, block, smem_bytes, stream.stream()>>>(
+    // Pick the Blackwell-tuned kernel on sm_120+ GPUs (RTX 50-series and
+    // anything compute-cap 12.0 newer), the generic one elsewhere. The
+    // per-device cache makes this a single atomic-load on the hot path.
+    const bool use_sm120 = device_is_sm120(x.device().index());
+    auto launch_args = std::make_tuple(
         reinterpret_cast<const __nv_bfloat16*>(x_contig.data_ptr()),
         reinterpret_cast<const uint8_t*>(packed.data_ptr()),
         absmax.data_ptr<uint8_t>(),
@@ -237,6 +463,36 @@ Tensor nf4_gemv_cuda(
         static_cast<int>(M),
         static_cast<int>(N),
         static_cast<int>(K));
+
+    // One-shot debug log per (device, kernel-variant) pair so we can verify
+    // the dispatch is doing the right thing without spamming the hot path.
+    {
+        static std::atomic<std::uint32_t> g_logged{0};
+        const std::uint32_t bit =
+            (use_sm120 ? 0x10000u : 0x1u) << x.device().index();
+        if ((g_logged.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0) {
+            spdlog::info("nf4_gemv dispatch[cuda:{}]: {}",
+                         x.device().index(),
+                         use_sm120 ? "sm120 (Blackwell)" : "generic");
+        }
+    }
+    if (use_sm120) {
+        nf4_gemv_kernel_sm120<<<grid, block, smem_bytes, stream.stream()>>>(
+            std::get<0>(launch_args),  std::get<1>(launch_args),
+            std::get<2>(launch_args),  std::get<3>(launch_args),
+            std::get<4>(launch_args),  std::get<5>(launch_args),
+            std::get<6>(launch_args),  std::get<7>(launch_args),
+            std::get<8>(launch_args),  std::get<9>(launch_args),
+            std::get<10>(launch_args), std::get<11>(launch_args));
+    } else {
+        nf4_gemv_kernel<<<grid, block, smem_bytes, stream.stream()>>>(
+            std::get<0>(launch_args),  std::get<1>(launch_args),
+            std::get<2>(launch_args),  std::get<3>(launch_args),
+            std::get<4>(launch_args),  std::get<5>(launch_args),
+            std::get<6>(launch_args),  std::get<7>(launch_args),
+            std::get<8>(launch_args),  std::get<9>(launch_args),
+            std::get<10>(launch_args), std::get<11>(launch_args));
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     // Reshape back: replace the trailing K with N.

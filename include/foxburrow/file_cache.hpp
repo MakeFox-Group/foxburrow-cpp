@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -42,6 +43,14 @@ public:
     std::size_t max_bytes() const { return max_bytes_; }
     void set_max_bytes(std::size_t b);
 
+    // Called when an entry is evicted from the cache map. External holders
+    // (e.g. SDXLPipeline::weights_) prevent the file from destructing — so
+    // the callback lets the dispatcher drop those holders too, releasing
+    // the pinned-host slot back to the pool promptly. Invoked OUT OF LOCK
+    // so the callback can re-enter FileCache or take other locks safely.
+    using OnEvict = std::function<void(const std::filesystem::path& path)>;
+    void set_on_evict(OnEvict cb);
+
 private:
     struct Entry {
         std::filesystem::path path;
@@ -55,6 +64,7 @@ private:
     std::list<std::string> lru_;     // front = most recent, back = oldest
     std::size_t resident_bytes_ = 0;
     std::size_t max_bytes_;
+    OnEvict on_evict_;
 };
 
 }  // namespace foxburrow

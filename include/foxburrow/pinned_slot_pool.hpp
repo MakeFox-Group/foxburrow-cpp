@@ -1,0 +1,106 @@
+#pragma once
+
+// PinnedSlotPool — process-wide pool of pre-pinned host memory slots.
+//
+// cudaHostAlloc on a multi-GiB region is slow (~500 ms/GiB on this box)
+// because the kernel must page-lock every page for DMA. When that cost
+// lands on the hot path of a cold model load it adds 3+ seconds per
+// SDXL checkpoint. The pool front-loads the cost into daemon startup
+// (in a background thread) and recycles slots after FileCache eviction.
+//
+// Sizing strategy: two size classes (large for SDXL/Z-Image checkpoints,
+// medium for taggers/VAEs/big LoRAs). Files outside either class get an
+// ad-hoc cudaHostAlloc on the calling thread (slow path, but rare).
+//
+// Lifecycle: the pool is process-lifetime. SafetensorsFile destruction
+// returns slots; the pool itself never deallocates them.
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace foxburrow {
+
+class PinnedSlotPool {
+public:
+    PinnedSlotPool(std::size_t slot_bytes, std::size_t num_slots, const char* name);
+    ~PinnedSlotPool();
+
+    PinnedSlotPool(const PinnedSlotPool&) = delete;
+    PinnedSlotPool& operator=(const PinnedSlotPool&) = delete;
+
+    struct Slot {
+        void*       ptr   = nullptr;
+        std::size_t bytes = 0;     // capacity, not requested-bytes
+        int         id    = -1;    // pool index; -1 == ad-hoc (cudaHostAlloc fallback)
+    };
+
+    // Start pre-allocating slots in a background thread. Idempotent.
+    // Allocation is serial: cudaHostAlloc serializes on the kernel
+    // mm_struct lock anyway, so parallel calls don't help.
+    void start_warm();
+
+    // True once every pool slot has been backed by real memory (or warming
+    // gave up on a CUDA error). Used by stats / log lines.
+    bool warm_complete() const { return warm_complete_.load(std::memory_order_acquire); }
+
+    // Acquire a slot whose capacity is ≥ bytes.
+    //   • If bytes > slot_bytes_, returns an ad-hoc cudaHostAlloc (slot.id = -1).
+    //   • If no pool slot is free, waits up to wait_ms_ for one — if still
+    //     none, falls back to ad-hoc alloc rather than block the load.
+    //   • If a slot is allocated AND free, returns it (slot.id ≥ 0).
+    Slot acquire(std::size_t bytes);
+
+    void release(Slot s);
+
+    struct Stats {
+        std::size_t num_slots          = 0;
+        std::size_t slot_bytes         = 0;
+        std::size_t in_use             = 0;
+        std::size_t allocated          = 0;  // pool slots backed by real memory
+        std::size_t ad_hoc_outstanding = 0;
+    };
+    Stats stats() const;
+    const char* name() const { return name_; }
+
+private:
+    void warm_fn_();
+
+    struct PoolEntry {
+        void* ptr       = nullptr;
+        bool  in_use    = false;
+        bool  allocated = false;
+    };
+
+    mutable std::mutex      mu_;
+    std::condition_variable cv_;
+    std::vector<PoolEntry>  slots_;
+    std::size_t             slot_bytes_;
+    std::size_t             ad_hoc_outstanding_ = 0;
+    bool                    warm_started_       = false;
+    std::atomic<bool>       warm_complete_{false};
+    std::thread             warm_thread_;
+    const char*             name_ = "pool";
+
+    // How long acquire() waits for a free slot before falling back.
+    static constexpr int kWaitMs = 5000;
+};
+
+// Process-wide accessors. Sizes are picked by the dispatcher at startup
+// from the file-cache budgets in config; the pools are warmed
+// asynchronously so daemon startup doesn't block.
+PinnedSlotPool* global_large_pinned_pool();   // SDXL / Z-Image checkpoints
+PinnedSlotPool* global_medium_pinned_pool();  // taggers, VAEs, big LoRAs
+
+void init_global_pinned_pools(std::size_t large_slot_bytes, std::size_t large_num_slots,
+                              std::size_t medium_slot_bytes, std::size_t medium_num_slots);
+
+// Pick the best pool for `bytes`. Returns nullptr if neither pool is
+// initialized or the request is too big for both — caller does
+// ad-hoc cudaHostAlloc in that case.
+PinnedSlotPool* pick_pinned_pool_for(std::size_t bytes);
+
+}  // namespace foxburrow

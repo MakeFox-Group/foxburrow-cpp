@@ -106,10 +106,16 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
     AutoencoderKL model(/*include_encoder=*/true);
     const auto before = free_vram_on(device);
     allocate_storage_on(*model, device, c10::kFloat);
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
     auto stats = load_state_dict_with_prefix(*model, *weights, prefix,
                                              device, c10::kFloat);
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
     const auto after = free_vram_on(device);
 
     const std::size_t delta_bytes  = (before > after) ? (before - after) : 0;

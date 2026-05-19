@@ -94,6 +94,17 @@ public:
     torch::Tensor       uncond_region_embeds;
     torch::Tensor       uncond_text_embeds;
 
+    // ADDBASE for attention mode. When base_embeds is defined and
+    // base_ratio > 0, the cross-attention layer runs an extra non-
+    // regional SDPA with base_embeds and blends its output into the
+    // mask-composited cond output as:
+    //   cond_out = cond_out * (1 - base_ratio) + base_out * base_ratio
+    // Cost: one extra SDPA per cross-attn layer per step (no mask
+    // compositing — base is full-image). Skipped when undefined or
+    // base_ratio == 0.
+    torch::Tensor       base_embeds;        // [1, S, embed_dim] — cond half only
+    float               base_ratio = 0.0f;  // [0, 1]
+
     // Get the per-region mask resized for an attention layer at the given
     // sequence length (lat_h × lat_w → some lh × lw such that lh*lw == seq_len).
     // The result is [N, 1, lh, lw], renormalised. Cached.

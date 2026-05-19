@@ -68,6 +68,26 @@ struct GenerateRequest {
     // Ignored when the prompt contains no regional keywords.
     std::string regional_mode = "attn";
 
+    // Set by submit_generate_via_stages when the job has an explicit
+    // `?worker=N` pin. When true, intra-stage cross-card auxiliaries
+    // (VAE handoff via vae_aux_finder, ESRGAN handoff via the upscaler
+    // finder) get suppressed so the entire job stays on the pinned
+    // card. Required for accurate per-card benchmarking — otherwise
+    // the VAE decode opportunistically migrates to whichever card has
+    // the module already resident, and the bench measures the wrong
+    // card. Production traffic leaves this false to keep the
+    // cross-card optimization active.
+    bool hard_pinned = false;
+
+    // ADDBASE blend weight. When the positive prompt contains ADDBASE,
+    // the text before the keyword becomes a "base" prompt encoded
+    // separately and blended into every region's denoise at this ratio.
+    // Matches sd-webui-regional-prompter's `bratios` default (0.2).
+    // Ignored when no ADDBASE keyword is present (no base prompt = no
+    // extra UNet pass). Range [0.0, 1.0]; 0 = base contributes nothing,
+    // 1 = regions contribute nothing.
+    float regional_base_ratio = 0.2f;
+
     // ---- img2img (SDXL only, ignored by Z-Image for now) ----
     // When non-empty: switches the base pass from text-to-image to
     // image-to-image. The pipeline:

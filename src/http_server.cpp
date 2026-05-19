@@ -438,6 +438,7 @@ std::string ws_format_job_event(const JobStore::JobEvent& ev) {
     j["progress_pct"] = ev.progress_pct;
     if (ev.worker_index) j["worker_index"] = *ev.worker_index;
     if (!ev.error.empty()) j["error"] = ev.error;
+    if (!ev.stage.empty()) j["stage"] = ev.stage;
     return j.dump();
 }
 
@@ -543,6 +544,24 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
                       JobKind::Bgremove, JobKind::Caption})
     {
         mc[job_kind_str(kind)] = dispatcher.max_concurrent(kind);
+    }
+    // Aggregate main-lane ceiling: how many non-tag jobs can ACTUALLY
+    // run in parallel on this burrow. The async_thread serializes
+    // generate/upscale/bgremove/caption per worker, so the honest cap
+    // is the number of main-lane-capable workers, not the sum of
+    // per-kind values. Clients gate non-tag dispatch on this single
+    // number; per-kind values stay for telemetry.
+    mc["main_lane"] = dispatcher.max_concurrent_main_lane();
+    // Per-capability counts: how many workers can host this specific
+    // capability. The bot uses these as ADDITIONAL gates on top of
+    // main_lane — e.g. sdxl_hires=1 means at most one hires job can
+    // be in flight no matter how many main_lane slots are free,
+    // because only one card is big enough to do the hires denoise.
+    for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
+                            "zimage", "zimage_hires", "upscale",
+                            "bgremove", "vlm"})
+    {
+        mc[cap] = dispatcher.max_concurrent_for_capability(cap);
     }
     head["max_concurrent"] = std::move(mc);
 
@@ -783,6 +802,42 @@ void ws_handle_submit(WSSession& session,
         std::get<TagParams>(job.params).tagger_name = resolved;
     }
 
+    // Admission backstop: reject submissions that would push us past the
+    // ceiling. The bot already tracks max_concurrent and is supposed to
+    // throttle itself, but a buggy/old client can leak through — so the
+    // daemon enforces too. We allow a small queue (ceiling itself, i.e.
+    // ~1× pipeline depth) so steady-state pipelining isn't penalized.
+    // A client hitting this should retry on its next scheduling tick.
+    //
+    // Tag uses its own per-kind counter (tagger_thread is independent).
+    // All other kinds share each worker's async_thread, so we gate
+    // them on the cross-kind main-lane aggregate — otherwise a
+    // /upscale + /generate + /hires burst could each pass per-kind
+    // checks and still overflow the burrow's parallel capacity.
+    if (job.kind == JobKind::Tag) {
+        const std::size_t ceiling = dispatcher.max_concurrent(JobKind::Tag);
+        if (ceiling > 0) {
+            const std::size_t active = store.count_active_for_kind(JobKind::Tag);
+            if (active >= ceiling * 2) {
+                return err("queue_full",
+                    "burrow at capacity for tag: " + std::to_string(active) +
+                    " active vs ceiling " + std::to_string(ceiling) +
+                    " — retry shortly");
+            }
+        }
+    } else {
+        const std::size_t ceiling = dispatcher.max_concurrent_main_lane();
+        if (ceiling > 0) {
+            const std::size_t active = store.count_active_main_lane();
+            if (active >= ceiling * 2) {
+                return err("queue_full",
+                    "burrow main lane at capacity (kind '" + kind_str +
+                    "'): " + std::to_string(active) + " active vs ceiling " +
+                    std::to_string(ceiling) + " — retry shortly");
+            }
+        }
+    }
+
     stats.on_submit(job.kind);
     const std::string id = store.insert(std::move(job));
 
@@ -834,9 +889,64 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     }
     out["endpoints"] = std::move(endpoints);
 
+    // Cross-kind main-lane ceiling — see Dispatcher::max_concurrent_main_lane.
+    // Lives at the top level so the bot's status_update parser picks it up
+    // alongside the per-endpoint values without nesting weirdness.
+    out["max_concurrent_main_lane"] = dispatcher.max_concurrent_main_lane();
+
+    // Per-capability ceilings — how many workers can host each cap.
+    // The bot enforces these as ADDITIONAL gates on top of main_lane
+    // (so e.g. dispatching a 2nd sdxl_hires job is blocked when only
+    // one card has the cap, even if main_lane still has a free slot).
+    nlohmann::json cap_caps;
+    for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
+                            "zimage", "zimage_hires", "upscale",
+                            "bgremove", "vlm"}) {
+        cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
+    }
+    out["max_concurrent_caps"] = std::move(cap_caps);
+
     nlohmann::json caps = nlohmann::json::array();
     for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
     out["capabilities"] = std::move(caps);
+
+    // Operator-level capability advertisement (the new system —
+    // the bot's PickBurrowFor logic reads job_kinds + models_available
+    // to decide which burrow can handle each request type). The old
+    // `capabilities` array above is back-compat and will be retired
+    // once every bot deployment has migrated.
+    {
+        auto ad = dispatcher.build_ops_advertisement();
+        nlohmann::json ops = nlohmann::json::array();
+        for (const auto& o : ad.ops_available) ops.push_back(o);
+        out["ops_available"] = std::move(ops);
+
+        nlohmann::json models = nlohmann::json::object();
+        for (const auto& [group, set] : ad.models_available) {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& m : set) arr.push_back(m);
+            models[group] = std::move(arr);
+        }
+        out["models_available"] = std::move(models);
+
+        nlohmann::json jk;
+        jk["generate"]        = ad.job_kinds.generate;
+        jk["generate_hires"]  = ad.job_kinds.generate_hires;
+        jk["tag"]             = ad.job_kinds.tag;
+        jk["upscale"]         = ad.job_kinds.upscale;
+        jk["bgremove"]        = ad.job_kinds.bgremove;
+        jk["caption"]         = ad.job_kinds.caption;
+        out["job_kinds"] = std::move(jk);
+
+        // Pixel-area limits — used by the bot to gate assignment
+        // upfront (so out-of-budget jobs get a clean error instead
+        // of a 5× retry storm).
+        auto lim = dispatcher.pixel_limits();
+        nlohmann::json pl;
+        pl["generate"]        = lim.generate_pixels;
+        pl["generate_hires"]  = lim.generate_hires_pixels;
+        out["pixel_limits"] = std::move(pl);
+    }
 
     // Per-GPU snapshot — names, free/used VRAM, the resident model set.
     nlohmann::json gpus = nlohmann::json::array();
@@ -1412,6 +1522,8 @@ GenerateRequest parse_generate_query(
             g.regional_mode = std::move(m);
         }
     }
+    g.regional_base_ratio = std::clamp(
+        get_or<float>(q, "regional_base_ratio", 0.2f), 0.0f, 1.0f);
     {
         auto s = get_or<std::string>(q, "sampler", "");
         if (!s.empty()) g.sampler = std::move(s);
@@ -1553,6 +1665,13 @@ void handle_one_request(
                                           JobKind::Tag, JobKind::Bgremove,
                                           JobKind::Caption}) {
                             mc[job_kind_str(kind)] = dispatcher.max_concurrent(kind);
+                        }
+                        mc["main_lane"] = dispatcher.max_concurrent_main_lane();
+                        for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
+                                                "sd15_hires", "zimage",
+                                                "zimage_hires", "upscale",
+                                                "bgremove", "vlm"}) {
+                            mc[cap] = dispatcher.max_concurrent_for_capability(cap);
                         }
                         welcome["max_concurrent"] = std::move(mc);
                         session->push_json(welcome);
@@ -2903,11 +3022,15 @@ go.addEventListener('click', async () => {
                 out["gpus"] = std::move(gpus);
                 // Per-kind capacity.
                 auto snap = global_traffic_stats().snapshot();
+                static const std::array<JobKind, 5> jks =
+                    {JobKind::Generate, JobKind::Upscale, JobKind::Tag,
+                     JobKind::Bgremove, JobKind::Caption};
                 static const std::array<const char*, 5> kinds =
                     {"generate","upscale","tag","bgremove","caption"};
                 nlohmann::json endpoints = nlohmann::json::object();
                 for (std::size_t i = 0; i < kinds.size(); ++i) {
                     nlohmann::json e;
+                    e["max_concurrent"]       = dispatcher.max_concurrent(jks[i]);
                     e["in_flight"]            = snap[i].in_flight;
                     e["queue_depth"]          = snap[i].queued;
                     e["p50_ms"]               = snap[i].p50_ms;
@@ -2917,6 +3040,51 @@ go.addEventListener('click', async () => {
                     endpoints[kinds[i]] = std::move(e);
                 }
                 out["endpoints"] = std::move(endpoints);
+                out["max_concurrent_main_lane"] = dispatcher.max_concurrent_main_lane();
+                // Per-capability ceilings (sdxl, sdxl_hires, etc.) — the
+                // bot consults these in addition to main_lane so a
+                // sub-cap like sdxl_hires with fewer slots than
+                // main_lane gets its own admission gate.
+                nlohmann::json cap_caps;
+                for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
+                                        "sd15_hires", "zimage",
+                                        "zimage_hires", "upscale",
+                                        "bgremove", "vlm"}) {
+                    cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
+                }
+                out["max_concurrent_caps"] = std::move(cap_caps);
+
+                // Operator-level advertisement (phase 7). Mirrors the
+                // status_update WS frame so REST polls and WS pushes
+                // expose the same view.
+                {
+                    auto ad = dispatcher.build_ops_advertisement();
+                    nlohmann::json ops = nlohmann::json::array();
+                    for (const auto& o : ad.ops_available) ops.push_back(o);
+                    out["ops_available"] = std::move(ops);
+                    nlohmann::json models = nlohmann::json::object();
+                    for (const auto& [group, set] : ad.models_available) {
+                        nlohmann::json arr = nlohmann::json::array();
+                        for (const auto& m : set) arr.push_back(m);
+                        models[group] = std::move(arr);
+                    }
+                    out["models_available"] = std::move(models);
+                    nlohmann::json jk;
+                    jk["generate"]       = ad.job_kinds.generate;
+                    jk["generate_hires"] = ad.job_kinds.generate_hires;
+                    jk["tag"]            = ad.job_kinds.tag;
+                    jk["upscale"]        = ad.job_kinds.upscale;
+                    jk["bgremove"]       = ad.job_kinds.bgremove;
+                    jk["caption"]        = ad.job_kinds.caption;
+                    out["job_kinds"]     = std::move(jk);
+
+                    auto lim = dispatcher.pixel_limits();
+                    nlohmann::json pl;
+                    pl["generate"]       = lim.generate_pixels;
+                    pl["generate_hires"] = lim.generate_hires_pixels;
+                    out["pixel_limits"]  = std::move(pl);
+                }
+
                 if (!write_json(out)) break;
                 if (!req.keep_alive()) break;
                 continue;
@@ -2963,8 +3131,20 @@ go.addEventListener('click', async () => {
 struct HttpServer::Impl {
     asio::io_context ioc;
     tcp::acceptor acceptor;
-    Impl(uint16_t port)
-        : acceptor(ioc, tcp::endpoint(tcp::v4(), port)) {}
+    Impl(uint16_t port) : acceptor(ioc) {
+        // Build the acceptor manually so we can set SO_REUSEADDR
+        // BEFORE bind. The convenient acceptor(ioc, endpoint)
+        // constructor binds immediately, so a restart-after-kill
+        // race can hit EADDRINUSE while the previous instance's
+        // socket is still in TIME_WAIT. Common, harmless, but
+        // looks scary ("Aborted (core dumped)" via uncaught
+        // boost::system_error from acceptor's terminate handler).
+        tcp::endpoint ep(tcp::v4(), port);
+        acceptor.open(ep.protocol());
+        acceptor.set_option(asio::socket_base::reuse_address(true));
+        acceptor.bind(ep);
+        acceptor.listen();
+    }
 };
 
 HttpServer::HttpServer(Dispatcher& dispatcher, uint16_t port, int io_threads,

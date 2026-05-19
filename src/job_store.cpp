@@ -217,7 +217,8 @@ bool JobStore::set_assigned(const std::string& id, int worker_index) {
     job->state = JobState::Assigned;
     fire_event(*this, JobEvent{id, job->kind, old, JobState::Assigned,
                                worker_index, "", job->progress_pct.load(),
-                               std::chrono::system_clock::now()}, evs);
+                               std::chrono::system_clock::now(),
+                               job->active_stage}, evs);
     return true;
 }
 
@@ -236,7 +237,8 @@ bool JobStore::set_started(const std::string& id) {
     job->state = JobState::Running;
     fire_event(*this, JobEvent{id, job->kind, old, JobState::Running,
                                job->worker_index, "", job->progress_pct.load(),
-                               std::chrono::system_clock::now()}, evs);
+                               std::chrono::system_clock::now(),
+                               job->active_stage}, evs);
     return true;
 }
 
@@ -260,7 +262,34 @@ bool JobStore::set_progress(const std::string& id, int pct) {
     job->progress_pct.store(pct, std::memory_order_relaxed);
     fire_event(*this, JobEvent{id, job->kind, JobState::Running, JobState::Running,
                                job->worker_index, "", pct,
-                               std::chrono::system_clock::now()}, evs);
+                               std::chrono::system_clock::now(),
+                               job->active_stage}, evs);
+    return true;
+}
+
+bool JobStore::set_active_stage(const std::string& id, int worker_index,
+                                std::string stage) {
+    std::shared_ptr<Job> job;
+    std::vector<EventCallback> evs;
+    {
+        std::shared_lock lk(mu_);
+        auto it = by_id_.find(id);
+        if (it == by_id_.end()) return false;
+        job = it->second;
+        evs = event_listeners_;
+    }
+    // Dedupe: skip the emit if neither the active GPU nor the stage label
+    // moved. Pipelines call this freely at stage boundaries; without the
+    // check a busy upscale loop could fire dozens of redundant frames.
+    const auto same_worker =
+        job->worker_index.has_value() && *job->worker_index == worker_index;
+    if (same_worker && job->active_stage == stage) return true;
+    job->worker_index = worker_index;
+    job->active_stage = stage;
+    fire_event(*this, JobEvent{id, job->kind, JobState::Running, JobState::Running,
+                               worker_index, "", job->progress_pct.load(),
+                               std::chrono::system_clock::now(),
+                               std::move(stage)}, evs);
     return true;
 }
 
@@ -340,6 +369,40 @@ bool JobStore::cancel(const std::string& id) {
     return true;
 }
 
+std::size_t JobStore::count_active_for_kind(JobKind kind) const {
+    std::size_t n = 0;
+    std::shared_lock lk(mu_);
+    for (const auto& [_, j] : by_id_) {
+        if (j->kind != kind) continue;
+        const auto s = j->state.load();
+        if (s == JobState::Queued
+         || s == JobState::Assigned
+         || s == JobState::Running) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+std::size_t JobStore::count_active_main_lane() const {
+    std::size_t n = 0;
+    std::shared_lock lk(mu_);
+    for (const auto& [_, j] : by_id_) {
+        // Main-lane kinds share each worker's async_thread; tag uses a
+        // separate lane and doesn't belong in this aggregate.
+        const auto k = j->kind;
+        if (k != JobKind::Generate && k != JobKind::Upscale
+         && k != JobKind::Bgremove && k != JobKind::Caption) continue;
+        const auto s = j->state.load();
+        if (s == JobState::Queued
+         || s == JobState::Assigned
+         || s == JobState::Running) {
+            ++n;
+        }
+    }
+    return n;
+}
+
 std::vector<std::shared_ptr<const Job>>
 JobStore::list(std::optional<JobState> filter_state, std::optional<JobKind> filter_kind) const {
     std::vector<std::shared_ptr<const Job>> out;
@@ -414,6 +477,40 @@ void report_step(int step, int total) {
         try { tls_progress_hook(step, total); }
         catch (const std::exception& e) {
             spdlog::warn("progress hook threw: {}", e.what());
+        }
+    }
+}
+
+// Per-thread active-stage hook. Same pattern as progress hook — installed
+// by the dispatcher around each pipe->generate() call, cleared after.
+// Pipeline code calls report_active_stage(device, PipelineStage::X) at
+// stage boundaries; the dispatcher's installed callback resolves the
+// device to a worker_index and forwards to JobStore::set_active_stage
+// (which converts the enum to the wire id string). Calling with no hook
+// installed is a no-op (legacy direct-submit path).
+const char* stage_to_id(PipelineStage s) {
+    switch (s) {
+        case PipelineStage::None:        return "";
+        case PipelineStage::Generating:  return "generating";
+        case PipelineStage::Upscaling:   return "upscaling";
+        case PipelineStage::Encoding:    return "encoding";
+        case PipelineStage::Refining:    return "refining";
+        case PipelineStage::Decoding:    return "decoding";
+    }
+    return "";   // unreachable; satisfies -Wreturn-type
+}
+
+namespace {
+thread_local ActiveStageHook tls_active_stage_hook;
+}
+void set_thread_active_stage_hook(ActiveStageHook hook) {
+    tls_active_stage_hook = std::move(hook);
+}
+void report_active_stage(c10::Device d, PipelineStage stage) {
+    if (tls_active_stage_hook) {
+        try { tls_active_stage_hook(d, stage); }
+        catch (const std::exception& e) {
+            spdlog::warn("active-stage hook threw: {}", e.what());
         }
     }
 }

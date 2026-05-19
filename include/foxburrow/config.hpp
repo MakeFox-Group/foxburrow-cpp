@@ -23,6 +23,7 @@
 // `true` for the daemon to start at all (safety switch).
 
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -30,21 +31,28 @@
 
 namespace foxburrow {
 
-// All currently-recognized capability tags. Daemon validates against this list
-// when parsing GPU sections; unknown tags log a warning. Tags marked
-// "reserved" are accepted into the config but the daemon can't dispatch to
-// them yet — they document intent for future features.
+// Canonical set of operator tags the daemon can run. Every Stage in a
+// JobGraph declares a tag from this list; the per-card allow/deny lists
+// (foxburrow.ini) accept these names + the group aliases defined in
+// op_groups() (e.g. "generate" → all clip/unet/vae ops). Unknown names
+// hard-error at config load.
 //
-//   sdxl          implemented
-//   sdxl_hires    implemented
-//   sd15          reserved
-//   sd15_hires    reserved
-//   zimage        implemented
-//   zimage_hires  reserved
-//   upscale       partial (needs /upscale route)
-//   tags          reserved
-//   bgremove      reserved
-extern const std::set<std::string>& known_capabilities();
+// Order matters only for diagnostics — keep grouped by family.
+extern const std::set<std::string>& known_op_tags();
+
+// Group aliases for foxburrow.ini ergonomics. Listing a group in
+// allow_ops/deny_ops expands to its member ops at config load. The set
+// returned is the in-memory expansion (flat — no nested groups).
+extern const std::map<std::string, std::set<std::string>>& op_groups();
+
+// Canonical model-group aliases for allow_models/deny_models. Expansion
+// is dynamic (depends on what the registry has discovered), so this
+// function takes a populated registry. Empty registry → empty
+// expansions. The runtime path uses these to flatten groups against the
+// actual model corpus at config-finalize time, after registry::start().
+class ModelRegistry;
+std::map<std::string, std::set<std::string>>
+model_groups_for(const ModelRegistry& registry);
 
 struct ServerConfig {
     std::string address = "0.0.0.0";
@@ -133,10 +141,37 @@ struct GpuConfig {
     GpuRole role = GpuRole::Mixed;
     // Model stems (e.g. "RealESRGAN_x2plus", "RMBG-2.0", "JTP_PILOT2") that
     // should NEVER be evicted from this card. ComponentManager + the caches
-    // honor this in their eviction loops. Typical aux-card config pins the
-    // upscaler + tagger + bgremover so they stay warm forever.
+    // honor this in their eviction loops. Pinned models are also eager-loaded
+    // at dispatcher startup (across upscaler/tagger/bgremover caches), so
+    // the first request after boot pays no load cost.
     std::set<std::string> pinned_models;
-    std::set<std::string> capabilities;
+    // Models to eager-load at startup but allow the LRU to evict under VRAM
+    // pressure. Same union of cache kinds as pinned_models. Use this for
+    // commonly-used auxiliaries that should be warm but can step aside when a
+    // bigger pipeline (e.g. SDXL hires-fix) needs the VRAM.
+    std::set<std::string> preload_models;
+    // Operator-level allow/deny gates (foxburrow.ini: allow_ops, deny_ops).
+    // Empty allow_ops = allow all. deny_ops is always applied. Group names
+    // (e.g. "generate", "upscale") are expanded at load time so these sets
+    // hold flat op tags only. Combined gate: op O passes iff
+    //   (allow_ops empty || O in allow_ops) && (O not in deny_ops)
+    std::set<std::string> allow_ops;
+    std::set<std::string> deny_ops;
+    // Model-level allow/deny gates (foxburrow.ini: allow_models, deny_models).
+    // Same logic as ops. Listing a checkpoint label matches the label AND
+    // all of its <label>.<subkind> sub-components (clip_l, clip_g, unet,
+    // vae). Group names (e.g. "upscalers", "loras") are expanded at
+    // config-finalize time, after the model registry has discovered the
+    // on-disk corpus.
+    std::set<std::string> allow_models;
+    std::set<std::string> deny_models;
+    // Derived from allow_ops/deny_ops after parsing — a legacy capability
+    // set ("sdxl", "sdxl_hires", "upscale", "tag", "bgremove", "vlm",
+    // ...) for back-compat with code that hasn't migrated to the
+    // operator-level gates yet. Computed in compute_derived_caps()
+    // immediately after expand_op_gates(). Will go away when every
+    // call site has moved to gpu_allows_op() directly.
+    std::set<std::string> capabilities_derived;
     // Per-card overrides — std::nullopt = inherit from [defaults]
     std::optional<int> batch_window_ms;
     std::optional<int> batch_max;
@@ -170,8 +205,56 @@ struct Config {
 // Returns the populated Config. Missing keys take their struct-default values.
 Config load_config_from_ini(const std::filesystem::path& path);
 
-// Helper: query whether a given GpuConfig declares the capability.
+// Check whether this card is permitted to run the named operator.
+// `op_tag` must be a canonical op tag from known_op_tags() (groups are
+// already expanded by the loader). Returns true unless the card's
+// configured gates exclude it.
+bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag);
+
+// Check whether this card is permitted to use the named model.
+// `model_id` can be a top-level label (e.g. "yiffymix_v61XL",
+// "RealESRGAN_x2plus", "sdxl-vae-fp16-fix") or a sub-component
+// (e.g. "yiffymix_v61XL.unet"). If a top-level checkpoint label is in
+// the gate set, all its sub-components inherit the same answer. The
+// allow_models / deny_models sets stored on g are already
+// group-expanded at config-finalize time.
+bool gpu_allows_model(const GpuConfig& g, const std::string& model_id);
+
+// Convert raw allow_ops/deny_ops/allow_models/deny_models strings (as
+// parsed from the INI, with group names un-expanded) into their flat
+// forms. Throws on unknown op tag. Model groups need the registry —
+// see finalize_gpu_model_gates().
+void expand_op_gates(GpuConfig& g);
+
+// Populate g.capabilities_derived from the expanded allow/deny op
+// gates. A legacy capability C is "derived as available" iff every op
+// tag implied by C passes the card's gates. Map:
+//   sdxl, zimage → {clip_l_encode, clip_g_encode, unet_sample, vae_decode}
+//   sd15         → {clip_l_encode, unet_sample, vae_decode}
+//   *_hires      → corresponding base + {vae_encode, esrgan, bicubic}
+//   upscale      → {esrgan}
+//   tag          → {tag}
+//   bgremove     → {bgremove}
+//   vlm          → {vlm_caption}
+// This is a back-compat shim and will be removed once every
+// gpu_has_capability(...) caller migrates to gpu_allows_op(...).
+void compute_derived_caps(GpuConfig& g);
+
+// Compat-only query: does the card declare the legacy capability?
+// Returns g.capabilities_derived.count(cap) > 0. Migrate call sites
+// to gpu_allows_op() when feasible.
 bool gpu_has_capability(const GpuConfig& g, const std::string& cap);
+
+// Legacy alias used by code that still wants the union of registered
+// capability strings (HTTP /capacity, layout planner). Returns a
+// pointer to a static set populated lazily on first call.
+const std::set<std::string>& known_capabilities();
+
+// Resolve model groups against the discovered registry. Call AFTER
+// the registry has populated. Throws on unknown model group name; an
+// unknown bare label is allowed (operator might be a name we haven't
+// discovered yet — diagnostic warning, not an error).
+void finalize_gpu_model_gates(GpuConfig& g, const ModelRegistry& registry);
 
 // Helper: resolve effective per-card value (override > defaults).
 inline int eff_batch_window_ms(const GpuConfig& g, const DefaultsConfig& d) {

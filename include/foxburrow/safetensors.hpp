@@ -67,12 +67,20 @@ private:
     std::size_t map_size_ = 0;
     bool host_registered_ = false;
 
-    // When non-null, weights live in pinned host memory (cudaHostAlloc'd).
-    // Tensors materialize() as views into this buffer; H→D copies become
-    // fast DMA from page-locked memory at full PCIe bandwidth.
+    // When non-null, weights live in pinned host memory backed by a
+    // PinnedSlotPool slot (preferred — zero hostAlloc cost on hot path)
+    // or an ad-hoc cudaHostAlloc fallback. Tensors materialize() as
+    // views into this buffer; H→D copies become fast DMA from page-locked
+    // memory at full PCIe bandwidth.
     void* pinned_buffer_ = nullptr;
     std::size_t pinned_size_ = 0;
     const std::byte* pinned_data_section_ = nullptr;
+    // Slot bookkeeping — release path needs the pool that owns the slot
+    // and the slot's id. pinned_pool_ == nullptr ⟹ ad-hoc cudaHostAlloc
+    // fallback (we own the buffer and must cudaFreeHost it ourselves).
+    class PinnedSlotPool* pinned_pool_ = nullptr;
+    int pinned_slot_id_ = -1;
+    std::string debug_name_;
 
     const std::byte* data_section_ = nullptr;
     std::unordered_map<std::string, TensorEntry> index_;

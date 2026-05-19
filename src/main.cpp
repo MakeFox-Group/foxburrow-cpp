@@ -21,6 +21,7 @@
 #include "foxburrow/http_server.hpp"
 #include "foxburrow/job_store.hpp"
 #include "foxburrow/layout_planner.hpp"
+#include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/traffic_stats.hpp"
 
@@ -67,6 +68,17 @@ int main(int argc, char** argv) {
     if (const char* lvl = std::getenv("FOXBURROW_LOG")) {
         spdlog::set_level(spdlog::level::from_str(lvl));
     }
+
+    // cuDNN tuning. By default cuDNN's benchmark mode tries every algorithm
+    // for each unique conv shape and picks the fastest — but "fastest" can
+    // require multi-GB workspace scratch that doesn't show up in our memory
+    // accounting. At hires resolutions with full residency (UNet + CLIPs +
+    // VAE + upscaler), this causes OOM on the conv even when the *output*
+    // tensor is small. Disabling benchmark forces cuDNN's heuristic
+    // algorithm choice, which picks lower-workspace tactics. The perf cost
+    // is small (a few % on conv-heavy stages) and the predictability is
+    // worth it for production stability.
+    at::globalContext().setBenchmarkCuDNN(false);
 
     std::string config_path = "./foxburrow.ini";
     bool config_required = false;   // set true via --config <path>
@@ -290,6 +302,31 @@ int main(int argc, char** argv) {
     auto qwen_tok_path = std::filesystem::path(qwen3_tokenizer_dir) / "tokenizer.json";
     if (std::filesystem::exists(qwen_tok_path)) {
         cfg.qwen3_tokenizer_json = qwen_tok_path;
+    }
+
+    // Warm the pinned-host-memory pool BEFORE the dispatcher constructs.
+    // The dispatcher's startup loads pinned/preload checkpoints, which goes
+    // through SafetensorsFile::open → wants a pool slot. Kicking the warm
+    // thread off now means slot 0 is usually ready by the time the first
+    // load asks for it.
+    //
+    // Sizing: the pool must have at least as many slots as the FileCache
+    // will hold files at peak, otherwise loads block waiting for a slot.
+    // SDXL checkpoints are ~6.5 GiB; we size slots at 8 GiB for headroom
+    // (Z-Image / fatter fp32 VAE-embedded ckpts) and ceil(budget/6.5) the
+    // slot count so we never starve. This OVER-pins host RAM relative to
+    // the FileCache budget — fine on this fleet (220 GiB host RAM).
+    {
+        const std::size_t large_slot         = 8ULL  * 1024 * 1024 * 1024;
+        const std::size_t medium_slot        = 1536ULL * 1024 * 1024;
+        const std::size_t typical_ckpt_bytes = 6500ULL * 1024 * 1024;
+        const std::size_t typical_med_bytes  =  768ULL * 1024 * 1024;
+        const std::size_t ckpt_bytes = static_cast<std::size_t>(ckpt_cache_gib) * 1024 * 1024 * 1024ULL;
+        const std::size_t aux_bytes  = static_cast<std::size_t>(lora_cache_gib + vae_cache_gib) * 1024 * 1024 * 1024ULL;
+        std::size_t large_n  = std::max<std::size_t>(2, (ckpt_bytes + typical_ckpt_bytes - 1) / typical_ckpt_bytes);
+        std::size_t medium_n = std::max<std::size_t>(4, (aux_bytes  + typical_med_bytes  - 1) / typical_med_bytes);
+        foxburrow::init_global_pinned_pools(large_slot, large_n,
+                                            medium_slot, medium_n);
     }
 
     foxburrow::Dispatcher dispatcher(std::move(cfg));

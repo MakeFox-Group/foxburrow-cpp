@@ -1,5 +1,7 @@
 #include "foxburrow/config.hpp"
 
+#include "foxburrow/model_registry.hpp"
+
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
@@ -12,24 +14,206 @@
 
 namespace foxburrow {
 
+// ---------------------------------------------------------------------------
+// Canonical operator tags + group expansions.
+// ---------------------------------------------------------------------------
+
+const std::set<std::string>& known_op_tags() {
+    static const std::set<std::string> tags = {
+        // SDXL leaves
+        "clip_l_encode", "clip_g_encode",
+        "unet_sample",
+        "vae_encode", "vae_decode",
+        "esrgan", "bicubic",
+        // standalone job kinds (these are also leaves — each one IS its
+        // whole pipeline today; the operator tag and the job kind match)
+        "tag", "bgremove", "vlm_caption",
+    };
+    return tags;
+}
+
+const std::map<std::string, std::set<std::string>>& op_groups() {
+    static const std::map<std::string, std::set<std::string>> groups = {
+        // The "generate" pipeline as a whole
+        {"generate",   {"clip_l_encode", "clip_g_encode", "unet_sample",
+                        "vae_encode", "vae_decode", "esrgan", "bicubic"}},
+        // /upscale and the upscale half of hires-fix
+        {"upscale",    {"esrgan", "bicubic"}},
+        // VAE-only convenience
+        {"vae",        {"vae_encode", "vae_decode"}},
+        // Single-op groups so users can write "tag" / "bgremove" / "caption"
+        // in their ops list and have it Just Work (the canonical op tag
+        // for caption is vlm_caption).
+        {"tag",        {"tag"}},
+        {"bgremove",   {"bgremove"}},
+        {"caption",    {"vlm_caption"}},
+    };
+    return groups;
+}
+
+std::map<std::string, std::set<std::string>>
+model_groups_for(const ModelRegistry& registry) {
+    std::map<std::string, std::set<std::string>> out;
+    // Walk discovered checkpoints by kind.
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::SDXLCheckpoint)) {
+        out["sdxl_checkpoints"].insert(e.name);
+        // Sub-component aliases. Listing the checkpoint label covers all
+        // sub-components implicitly (see gpu_allows_model below), so
+        // sdxl_checkpoints expansion only needs the bare label.
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::SD15Checkpoint)) {
+        out["sd15_checkpoints"].insert(e.name);
+    }
+    // Z-Image components (one entry per ModelKind: DiT, VAE, TextEncoder).
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageDiT)) {
+        out["zimage_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageVAE)) {
+        out["zimage_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageTextEncoder)) {
+        out["zimage_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LoRA)) {
+        out["loras"].insert(e.name);
+    }
+    // Cache-discovered models (upscalers/taggers/bgremovers/vlms) live
+    // in their own caches, not the ModelRegistry. We expand those groups
+    // by walking the global cache rosters at finalize time — but to
+    // keep this function side-effect-free we leave them empty here and
+    // let finalize_gpu_model_gates() top them up.
+    return out;
+}
+
+bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
+    if (g.deny_ops.count(op_tag) > 0) return false;
+    if (g.allow_ops.empty()) return true;
+    return g.allow_ops.count(op_tag) > 0;
+}
+
+bool gpu_allows_model(const GpuConfig& g, const std::string& model_id) {
+    auto check = [&](const std::set<std::string>& s) {
+        if (s.count(model_id) > 0) return true;
+        // Sub-component fallback: a top-level label in the set covers
+        // <label>.<subkind>. Strip after the first '.' and re-check.
+        const auto dot = model_id.find('.');
+        if (dot != std::string::npos) {
+            return s.count(model_id.substr(0, dot)) > 0;
+        }
+        return false;
+    };
+    if (check(g.deny_models)) return false;
+    if (g.allow_models.empty()) return true;
+    return check(g.allow_models);
+}
+
+void expand_op_gates(GpuConfig& g) {
+    const auto& groups = op_groups();
+    const auto& known  = known_op_tags();
+    auto expand_into = [&](std::set<std::string>& s, const char* which) {
+        std::set<std::string> expanded;
+        for (const auto& tok : s) {
+            auto git = groups.find(tok);
+            if (git != groups.end()) {
+                for (const auto& m : git->second) expanded.insert(m);
+                continue;
+            }
+            if (known.count(tok) == 0) {
+                throw std::runtime_error(
+                    "[GPU-" + g.uuid + "]: " + which + " contains unknown op '"
+                    + tok + "' — must be a tag from known_op_tags() or a "
+                    "group from op_groups()");
+            }
+            expanded.insert(tok);
+        }
+        s = std::move(expanded);
+    };
+    expand_into(g.allow_ops, "allow_ops");
+    expand_into(g.deny_ops,  "deny_ops");
+}
+
+void compute_derived_caps(GpuConfig& g) {
+    g.capabilities_derived.clear();
+    auto allows = [&](std::initializer_list<const char*> ops) {
+        for (const char* op : ops) {
+            if (!gpu_allows_op(g, op)) return false;
+        }
+        return true;
+    };
+    if (allows({"clip_l_encode", "clip_g_encode", "unet_sample", "vae_decode"})) {
+        g.capabilities_derived.insert("sdxl");
+        g.capabilities_derived.insert("zimage");
+        if (allows({"vae_encode", "esrgan", "bicubic"})) {
+            g.capabilities_derived.insert("sdxl_hires");
+            g.capabilities_derived.insert("zimage_hires");
+        }
+    }
+    if (allows({"clip_l_encode", "unet_sample", "vae_decode"})) {
+        g.capabilities_derived.insert("sd15");
+        if (allows({"vae_encode", "esrgan", "bicubic"})) {
+            g.capabilities_derived.insert("sd15_hires");
+        }
+    }
+    if (gpu_allows_op(g, "esrgan"))      g.capabilities_derived.insert("upscale");
+    if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tag");
+    if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tags"); // legacy plural
+    if (gpu_allows_op(g, "bgremove"))    g.capabilities_derived.insert("bgremove");
+    if (gpu_allows_op(g, "vlm_caption")) g.capabilities_derived.insert("vlm");
+}
+
+bool gpu_has_capability(const GpuConfig& g, const std::string& cap) {
+    return g.capabilities_derived.count(cap) > 0;
+}
+
 const std::set<std::string>& known_capabilities() {
     static const std::set<std::string> caps = {
-        "sdxl",
-        "sdxl_hires",
-        "sd15",
-        "sd15_hires",
-        "zimage",
-        "zimage_hires",
-        "upscale",
-        "tags",
-        "bgremove",
-        "vlm",
+        "sdxl", "sdxl_hires",
+        "sd15", "sd15_hires",
+        "zimage", "zimage_hires",
+        "upscale", "tag", "tags", "bgremove", "vlm",
     };
     return caps;
 }
 
-bool gpu_has_capability(const GpuConfig& g, const std::string& cap) {
-    return g.capabilities.count(cap) > 0;
+void finalize_gpu_model_gates(GpuConfig& g, const ModelRegistry& registry) {
+    auto groups = model_groups_for(registry);
+    auto expand_into = [&](std::set<std::string>& s, const char* which) {
+        std::set<std::string> expanded;
+        for (const auto& tok : s) {
+            auto git = groups.find(tok);
+            if (git != groups.end()) {
+                for (const auto& m : git->second) expanded.insert(m);
+                continue;
+            }
+            // Bare label — accept verbatim. Validation against the
+            // upscaler/tagger/bgremover/vlm caches happens at startup
+            // when those entries are walked; spurious labels just don't
+            // match anything (warned, not errored — the operator might
+            // not have been discovered yet but could appear at runtime
+            // via dir scan refresh).
+            expanded.insert(tok);
+        }
+        s = std::move(expanded);
+        // Sanity warning: any literal entry that doesn't match a
+        // known group AND doesn't appear in the registry's flat name
+        // lists is probably a typo.
+        for (const auto& m : s) {
+            if (groups.count(m) > 0) continue;
+            const auto dot = m.find('.');
+            const std::string base = (dot != std::string::npos)
+                ? m.substr(0, dot) : m;
+            const bool known =
+                registry.find_checkpoint(base).has_value()
+                || registry.find_lora(base).has_value();
+            if (!known) {
+                spdlog::warn("[GPU-{}] {}: '{}' is not a known model or group",
+                             g.uuid, which, m);
+            }
+        }
+        (void)which;
+    };
+    expand_into(g.allow_models, "allow_models");
+    expand_into(g.deny_models,  "deny_models");
 }
 
 // ---------------------------------------------------------------------------
@@ -246,12 +430,42 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         for (const auto& m : split_csv(get_or<std::string>(s, "pinned", ""))) {
             g.pinned_models.insert(m);
         }
-        for (const auto& cap : split_csv(get_or<std::string>(s, "capabilities", ""))) {
-            if (!known_capabilities().count(cap)) {
-                spdlog::warn("config: [{}]: unknown capability '{}' (will be ignored)",
-                             name, cap);
+        for (const auto& m : split_csv(get_or<std::string>(s, "preload", ""))) {
+            if (g.pinned_models.count(m)) {
+                // Pinned implies preload (load at startup) plus never-evict.
+                // Avoid double-loading by skipping the duplicate.
+                continue;
             }
-            g.capabilities.insert(cap);
+            g.preload_models.insert(m);
+        }
+        // Hard-error on the retired `capabilities` key. The user knows
+        // exactly which file to edit (this is a single-installation
+        // daemon, not a fleet of generic boxes), so a clean break is
+        // worth more than a deprecation warning that nobody reads.
+        if (s.count("capabilities") > 0) {
+            throw std::runtime_error(
+                "[" + name + "]: 'capabilities' is retired. Replace with "
+                "allow_ops/deny_ops + allow_models/deny_models lists. See "
+                "conf/foxburrow.ini.example for the new syntax.");
+        }
+        // allow_ops / deny_ops — expand groups now, validate against
+        // the canonical op list. Unknown names hard-error.
+        for (const auto& t : split_csv(get_or<std::string>(s, "allow_ops", ""))) {
+            g.allow_ops.insert(t);
+        }
+        for (const auto& t : split_csv(get_or<std::string>(s, "deny_ops", ""))) {
+            g.deny_ops.insert(t);
+        }
+        expand_op_gates(g);
+        compute_derived_caps(g);
+        // allow_models / deny_models — store raw; model groups need the
+        // registry, so finalization happens later via
+        // finalize_gpu_model_gates() once registry::start() has run.
+        for (const auto& m : split_csv(get_or<std::string>(s, "allow_models", ""))) {
+            g.allow_models.insert(m);
+        }
+        for (const auto& m : split_csv(get_or<std::string>(s, "deny_models", ""))) {
+            g.deny_models.insert(m);
         }
         g.batch_window_ms       = get_opt_int(s, "batch_window_ms");
         g.batch_max             = get_opt_int(s, "batch_max");

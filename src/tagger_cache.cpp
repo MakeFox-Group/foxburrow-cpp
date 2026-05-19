@@ -66,9 +66,19 @@ torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
         logits = model_->forward(p.patches, p.patch_coord, p.patch_valid)[0];
         if (device.is_cuda()) torch::cuda::synchronize();
     }
-    // JTP-3 outputs raw logits — apply sigmoid here so all Tagger subclasses
-    // present the same probability interface to callers.
-    return logits.to(torch::kFloat32).cpu().contiguous().sigmoid();
+    // JTP-3 outputs raw logits. Apply sigmoid → [0, 1], then the RR Hydra
+    // display rescale `2σ-1` that the official HF demo uses (app.py:
+    //   `probits = logits[0].float().sigmoid_().mul_(2.0).sub_(1.0)  # scale to -1 to 1`).
+    // In JTP-3's training convention `logit = 0` (sigmoid 0.5) means "no
+    // opinion / absent" — NOT 50% probability of presence. The rescale shifts
+    // that baseline to 0 so a threshold like 0.2 matches HF's slider.
+    // We clamp negatives to 0 (definitely absent → filtered out by any
+    // non-negative threshold). Returned tensor is in [0, 1], same interface
+    // as PILOT2 — but interpreted on the HF scale. Threshold filtering MUST
+    // happen on this post-rescale value (which jtp_top_tags does).
+    auto probs = logits.to(torch::kFloat32).cpu().contiguous().sigmoid_();
+    probs.mul_(2.0f).sub_(1.0f).clamp_(0.0f, 1.0f);
+    return probs;
 }
 
 // ---------- Cache ----------

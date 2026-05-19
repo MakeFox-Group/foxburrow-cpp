@@ -94,6 +94,7 @@ add_library(foxburrow_core STATIC
     src/llava_projector.cpp
     src/lora.cpp
     src/model_registry.cpp
+    src/operators.cpp
     src/flow_match_sampler.cpp
     src/flux_vae.cpp
     src/pipeline.cpp
@@ -108,7 +109,11 @@ add_library(foxburrow_core STATIC
     src/nf4_kernel.cu
     src/layout_planner.cpp
     src/scheduler.cpp
+    src/sdxl_helpers.cpp
+    src/sdxl_stages.cpp
+    src/stage.cpp
     src/stage_peak_meter.cpp
+    src/stage_scheduler.cpp
     src/traffic_stats.cpp
     src/trt_rrdbnet.cpp
     src/upscale_op.cpp
@@ -124,6 +129,7 @@ add_library(foxburrow_core STATIC
     src/qwen3_tokenizer.cpp
     src/s3_dit.cpp
     src/safetensors.cpp
+    src/pinned_slot_pool.cpp
     src/sampler.cpp
     src/siglip2.cpp
     src/image_io.cpp
@@ -136,6 +142,7 @@ add_library(foxburrow_core STATIC
     src/unet.cpp
     src/upscaler_cache.cpp
     src/vae.cpp
+    src/vae_tile_selector.cpp
     src/weight_store.cpp
     src/zimage_pipeline.cpp
 )
@@ -186,6 +193,13 @@ target_link_libraries(test_pth PRIVATE
 
 add_executable(test_tagger src/test_tagger.cpp)
 target_link_libraries(test_tagger PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+add_executable(test_stage_scheduler src/test_stage_scheduler.cpp)
+target_link_libraries(test_stage_scheduler PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads

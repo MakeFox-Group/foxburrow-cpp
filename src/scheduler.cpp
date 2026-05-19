@@ -116,9 +116,33 @@ void Scheduler::loop() {
 
             store_.set_assigned(jp->id, worker_index);
             stats_.on_assigned(jp->kind);
-            dispatcher_.enqueue_async(worker_index, jp->id);
-            spdlog::info("scheduler: job {} → worker[{}] ({})",
-                         jp->id, worker_index, job_kind_str(jp->kind));
+            // All Generate jobs (both hires and non-hires) route through
+            // the stage-DAG path. The stage scheduler is the universal
+            // dispatch mechanism — every job decomposes into a DAG that
+            // exposes its internal data dependencies, lets the scheduler
+            // overlap independent work across GPUs, and lets future
+            // optimizations (per-stage placement, continuation-style aux,
+            // multi-stage coalescing) plug in without touching the
+            // routing layer. The 1-stage SDXL graph (just base + finalize)
+            // covers non-hires; the 2-stage graph (base + hires_tail +
+            // finalize) covers hires.
+            //
+            // Tag jobs use the tagger fast-path (skipped earlier in this
+            // loop). Upscale, Bgremove, Caption don't have stage builders
+            // yet — they fall back to legacy enqueue_async. Their stage
+            // builders will follow once Generate's path is stable on
+            // production traffic.
+            bool routed_via_stages = false;
+            if (jp->kind == JobKind::Generate) {
+                routed_via_stages =
+                    dispatcher_.submit_generate_via_stages(jp->id, worker_index);
+            }
+            if (!routed_via_stages) {
+                dispatcher_.enqueue_async(worker_index, jp->id);
+            }
+            spdlog::info("scheduler: job {} → worker[{}] ({}{})",
+                         jp->id, worker_index, job_kind_str(jp->kind),
+                         routed_via_stages ? ", stages" : "");
         }
 
         store_.purge_expired();
@@ -146,6 +170,43 @@ int tier_rank(JobKind kind, GpuRole role) {
 int Scheduler::route(const Job& job, std::string& reason) {
     const char*       needed_cap = required_capability(job.kind);
     const std::string model      = model_name_for(job);
+
+    // Stage-DAG note: hires Generate jobs go through a 2-stage graph
+    // (base + hires_tail). The BASE stage needs only `sdxl` capability;
+    // the HIRES_TAIL stage requires `sdxl_hires` and is routed
+    // independently by the stage scheduler. So the entry-point routing
+    // here uses the BASE-stage cap (`sdxl`), which load-balances the
+    // base sample across all sdxl-capable workers. Without this, both
+    // jobs of a 2-up burst would stack on the lone sdxl_hires-capable
+    // card even though one base could be running in parallel on a
+    // sibling card.
+    //
+    // Legacy non-stage paths (Upscale, Bgremove, Caption, Z-Image
+    // Generate until its stage builder is wired) need the
+    // _hires-promoted cap so the legacy worker_loop's per-batch
+    // capability check doesn't reject them after assignment. We only
+    // demote when we know the stage builder will handle it.
+    bool is_hires = false;
+    if (job.kind == JobKind::Generate) {
+        const auto& g = std::get<GenerateRequest>(job.params);
+        if (g.hires_upscale > 1.001f) {
+            is_hires = true;
+            // For SDXL: needed_cap stays `sdxl` (base-stage routing).
+            // For Z-Image (no stage builder yet): bump to `zimage_hires`.
+            const bool sdxl_stage_path =
+                dispatcher_.has_sdxl_stage_path_for(g.model);
+            if (!sdxl_stage_path) {
+                needed_cap = "zimage_hires";
+            }
+        }
+    }
+    // Non-hires SDXL Generate jobs are the only ones SDXLPipeline::can_batch
+    // will coalesce. For those, locality should dominate so the scheduler
+    // STACKS them on a single warm card (where batching gives ~Nx speedup).
+    // Hires jobs (and all other kinds) can't batch, so cross-card fan-out
+    // wins as soon as the cold-load amortizes against a queued wait.
+    const bool job_benefits_from_batching =
+        (job.kind == JobKind::Generate) && !is_hires;
 
     // Submitter-pinned worker (`?worker=N` on the POST). Bypasses scoring;
     // honored only if the worker has the capability and isn't draining.
@@ -280,7 +341,19 @@ int Scheduler::route(const Job& job, std::string& reason) {
         }
         // Normalise to MiB; the cost term subtracts this from a saturation
         // ceiling so cards with no matches score worst.
-        constexpr std::size_t kSaturationMiB = 8192;  // 8 GiB worth of locality saturates
+        //
+        // Saturation is JOB-AWARE:
+        //   • Batchable Generate (non-hires): 8192 MiB. A 5-second wait on
+        //     the warm card is preferred to a cold start because batching
+        //     might collapse the queued jobs into a single UNet pass.
+        //   • Non-batchable (hires, upscale, tag, bgremove, vlm): 3000 MiB.
+        //     ~3 s of cold-load cost on Gen3 (3 GiB stack + cuDNN init).
+        //     A 4-second wait on the warm card now LOSES to a cold start
+        //     on an idle card, so back-to-back hires fan out across cards.
+        //     This is the lever that converts a serial 2-hires-on-cuda:0
+        //     run (~20 s) into a parallel one (~12 s).
+        const std::size_t kSaturationMiB =
+            job_benefits_from_batching ? 8192 : 3000;
         const double match_mib   = resident_match_bytes / (1024.0 * 1024.0);
         const double saved_mib   = std::min(match_mib, double(kSaturationMiB));
         const double locality_cost = double(kSaturationMiB) - saved_mib;
@@ -313,12 +386,28 @@ int Scheduler::route(const Job& job, std::string& reason) {
             // (over-estimates).
             predicted_ms += 0.5 * stats_.predicted_runtime_ms(job.kind, model, wi);
         }
+        // Also account for Generate jobs routed via the stage path —
+        // they don't show up in async_queue_info but they DO occupy
+        // the worker's stage_thread. Without this, simultaneous
+        // submits all see "idle" and stack on the first warm card.
+        const int stage_pending = dispatcher_.stage_pending_for(wi);
+        if (stage_pending > 0) {
+            predicted_ms += stage_pending
+                * stats_.predicted_runtime_ms(JobKind::Generate, model, wi);
+        }
 
-        const std::size_t depth = info.queued_job_ids.size();
+        const std::size_t depth = info.queued_job_ids.size() + stage_pending;
+        // Locality cost is in MiB and goes head-to-head with predicted_ms
+        // (which is in ms). The comment above describes the intended
+        // trade-off as "1 GiB of avoided PCIe ≈ 1000 cost units ≈ 180 ms"
+        // — i.e. 1 MiB ≈ 1 cost unit ≈ 1 ms. A prior `* 1e3` multiplier
+        // here made locality dominate predicted_ms by ~1000× and pinned
+        // every gen on the first warm card regardless of queue depth, so
+        // a fleet with even a slight cache asymmetry never load-balanced.
         const double score =
             static_cast<double>(tier)        * 1e12 +
             static_cast<double>(pin_penalty) * 1e9 +
-            locality_cost                    * 1e3 +    // MiB-of-cold-load
+            locality_cost +                              // MiB ~= ms-equivalent
             predicted_ms +
             static_cast<double>(depth);
         cands.push_back({wi, score});

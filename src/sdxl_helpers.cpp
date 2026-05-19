@@ -1,0 +1,571 @@
+#include "foxburrow/sdxl_helpers.hpp"
+
+#include "foxburrow/job_store.hpp"
+#include "foxburrow/oom_recovery.hpp"
+#include "foxburrow/realesrgan.hpp"
+#include "foxburrow/stage_peak_meter.hpp"
+#include "foxburrow/tiled_vae.hpp"
+#include "foxburrow/trt_rrdbnet.hpp"
+#include "foxburrow/upscale_op.hpp"
+#include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/vae.hpp"
+#include "foxburrow/vae_cache.hpp"
+#include "foxburrow/vae_tile_selector.hpp"
+#include "foxburrow/vram_registry.hpp"
+
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+
+#include <spdlog/spdlog.h>
+
+#include <chrono>
+
+namespace foxburrow {
+
+// ---------------------------------------------------------------------------
+// sdxl_vae_decode_to_image
+//
+// Carved verbatim out of sdxl_generate_impl's Stage 3 (former lines
+// 1059–1213 of pipeline.cpp). Pure-tensor I/O — caller provides the
+// latent + tile parameters + optional vae_aux_finder; we return the
+// decoded image (still on mgr.device(), still in [-1, 1] float).
+//
+// Behaviors preserved from the inline version:
+//   • Predict activation bytes BEFORE eviction so the cross-GPU
+//     decision sees the actual free state on each candidate card.
+//   • vae_aux_finder consulted with the operator-configured VAE file
+//     pointer + prefix so VAECache residency checks match across
+//     checkpoints (operator override = one file shared by all SDXL
+//     checkpoints, so a sibling with that file loaded for ANOTHER
+//     checkpoint still counts as a cache hit).
+//   • Local path uses mgr.get_vae() (registered VAE token) so the
+//     OOM-recovery loop's "active" set protects the VAE from
+//     self-eviction.
+//   • Aux path goes through global_vae_cache().get() with the same
+//     file pointer so cross-checkpoint reuse works. Tile_batch is
+//     forced to 1 for the aux path so the worst-case activation peak
+//     stays well under the would-have-been-OOM-on-local case.
+//   • StagePeakMeter probes both paths so the learned activation
+//     estimate converges per-tile-shape.
+//   • Final transfer back to mgr.device() so callers see the image
+//     locally regardless of where it was decoded.
+// ---------------------------------------------------------------------------
+torch::Tensor sdxl_vae_decode_to_image(
+    ComponentManager& mgr,
+    const torch::Tensor& x_latent,
+    int tile_size,
+    int tile_overlap,
+    int tile_batch,
+    const VAEAuxFinder& vae_aux_finder)
+{
+    int sdxl_tile_size  = tile_size > 0 ? tile_size : 64;
+    int sdxl_tile_batch = std::max(1, tile_batch);
+
+    // Output image dims from latent dims (x_latent is [B, 4, H/8, W/8]).
+    const int out_h = static_cast<int>(x_latent.size(2)) * 8;
+    const int out_w = static_cast<int>(x_latent.size(3)) * 8;
+
+    // ── VRAM-aware tile selection ─────────────────────────────────
+    // The tile selector compares (a) shrinking tile_size/batch (slower
+    // but always fits) vs (b) evicting other resident components to
+    // make a bigger tile fit (faster decode but pays reload-on-next).
+    // It picks the lowest total-cost option. Both the user-passed
+    // tile_size (≠0) AND the heuristic default (=0 → would pick 64)
+    // are treated as a STARTING point that the selector may revise
+    // upward (bigger if room) or downward (smaller to avoid eviction).
+    //
+    // Skip the selector when the caller passed an explicit non-zero
+    // tile_size — they know what they want, don't override.
+    std::vector<VRAMRegistry::Token> pre_evict_tokens;
+    std::size_t selector_peak_bytes = 0;
+    if (tile_size <= 0 && mgr.device().is_cuda()) {
+        auto choice = pick_vae_tile_decode(
+            mgr.registry(),
+            mgr.free_vram(),
+            out_h, out_w,
+            sdxl_tile_batch,
+            /*active_tokens=*/{mgr.token_vae()});
+        sdxl_tile_size  = choice.tile_size;
+        sdxl_tile_batch = choice.tile_batch;
+        pre_evict_tokens = std::move(choice.components_to_evict);
+        selector_peak_bytes = choice.predicted_peak_bytes;
+    }
+
+    // Activation prediction for eviction sizing. Three sources, in
+    // precedence order:
+    //   1. Selector's peak (when selector ran) — most accurate, based
+    //      on the same calibration as the tile choice itself.
+    //   2. StagePeakMeter measured value — from a prior run at this
+    //      exact (tile_size, tile_batch) shape.
+    //   3. Conservative seed formula — the old 1400 MiB × ratio × batch
+    //      heuristic, used when neither selector nor meter has data.
+    //
+    // Using the seed alone was causing eviction thrash: the seed
+    // returns ~12 GiB for tile=96 batch=4 (vs the selector's accurate
+    // ~2.8 GiB), forcing evict-and-reload of UNet on every hires VAE
+    // step. Trust the selector first.
+    const std::size_t predicted_vae_activations = [&]{
+        if (selector_peak_bytes > 0) {
+            // Selector's peak already includes weights + accumulator;
+            // subtract those for the activation-only number that
+            // ensure_vram_for_stage expects (it adds weights itself).
+            constexpr std::size_t kWeightsAndAccumGuess = 400ULL * 1024 * 1024;
+            return selector_peak_bytes > kWeightsAndAccumGuess
+                ? selector_peak_bytes - kWeightsAndAccumGuess
+                : selector_peak_bytes;
+        }
+        const auto key = StagePeakMeter::Key{
+            "sdxl:vae_decode",
+            hash_shape({sdxl_tile_size, sdxl_tile_batch})};
+        const std::size_t measured = mgr.registry().peaks().predicted(key);
+        const int tile_pixels = sdxl_tile_size * 8 * sdxl_tile_size * 8;
+        const std::size_t seed = static_cast<std::size_t>(
+            1400.0 * 1024 * 1024 * (double)tile_pixels / (512.0 * 512.0)
+            * sdxl_tile_batch);
+        return measured > 0 ? measured : seed;
+    }();
+    const std::size_t predicted_vae_bytes =
+        predicted_vae_activations +
+        320ULL * 1024 * 1024 +    // VAE weights
+        256ULL * 1024 * 1024;      // cuDNN workspace headroom
+
+    torch::Device decode_device = mgr.device();
+    if (vae_aux_finder) {
+        const auto* vae_file = mgr.current_vae_override()
+                             ? mgr.current_vae_override().get()
+                             : mgr.current_checkpoint().get();
+        const std::string vae_prefix =
+            mgr.current_vae_override() ? "" : "first_stage_model.";
+        if (auto aux = vae_aux_finder(predicted_vae_bytes, vae_file, vae_prefix); aux) {
+            decode_device = *aux;
+        }
+    }
+
+    // Local decode: actually evict the components the selector said
+    // we should drop, BEFORE starting the decode. Pre-evicting (vs
+    // reacting to OOM mid-decode) is the whole point — in-flight conv
+    // activations can't be freed once started.
+    if (decode_device == mgr.device()) {
+        for (auto tok : pre_evict_tokens) {
+            mgr.registry().unload(tok);
+        }
+        mgr.ensure_vram_for_stage(predicted_vae_activations,
+                                  {ComponentKind::VAE});
+    }
+
+    // Bracket the VAE decode in cuda syncs so the wall-clock timer
+    // reflects actual GPU completion. Use torch::cuda::synchronize(idx)
+    // with an explicit CUDAGuard rather than bare cudaDeviceSynchronize()
+    // — the bare call targets the calling thread's current device, which
+    // in a multi-GPU process is not guaranteed to match the device the
+    // VAE work was queued on. The old logging measured "kernel launch
+    // returned" instead of "kernel finished" and read 16 ms for a 650 ms
+    // job. The cross-device branch below already does this correctly;
+    // the local branch was sloppy.
+    auto vae_t0 = std::chrono::steady_clock::now();
+    if (mgr.device().is_cuda()) {
+        c10::cuda::CUDAGuard g(mgr.device());
+        torch::cuda::synchronize(mgr.device().index());
+    }
+    report_active_stage(decode_device, PipelineStage::Decoding);
+
+    torch::Tensor img;
+    if (decode_device == mgr.device()) {
+        auto vae_ref = mgr.get_vae();
+        auto z_for_vae = (x_latent.to(torch::kFloat32) / kSDXLScalingFactor);
+        spdlog::info("z_for_vae: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                     z_for_vae.mean().item<float>(), z_for_vae.std().item<float>(),
+                     z_for_vae.min().item<float>(), z_for_vae.max().item<float>());
+
+        // Tile-fallback OOM recovery. with_oom_recovery handles
+        // "evict and retry SAME config" — but for high-tile-size
+        // failures (cuDNN's workspace exceeds the freed budget) the
+        // SAME config will OOM again no matter how aggressively we
+        // evict. The outer fallback halves the tile config and tries
+        // again, walking down to (tile=32, batch=1) before giving
+        // up. Combined with the selector's pre-flight eviction this
+        // should be unreachable in practice, but it makes the
+        // recovery actually robust against shape/algorithm combos
+        // we didn't predict.
+        int cur_T = sdxl_tile_size;
+        int cur_B = sdxl_tile_batch;
+        auto attempt = [&] {
+            StagePeakMeter::Probe probe(
+                mgr.registry().peaks(),
+                StagePeakMeter::Key{"sdxl:vae_decode",
+                                    hash_shape({cur_T, cur_B})});
+            auto result = with_oom_recovery(
+                mgr.device(), mgr.registry(),
+                std::unordered_set<VRAMRegistry::Token>{mgr.token_vae()},
+                [&]{
+                    return tiled_vae_decode(vae_ref, z_for_vae,
+                                            cur_T, tile_overlap, cur_B);
+                });
+            if (mgr.device().is_cuda()) {
+                c10::cuda::CUDAGuard g(mgr.device());
+                torch::cuda::synchronize(mgr.device().index());
+            }
+            probe.sample();
+            return result;
+        };
+        // Reduce (T, B) on OOM. Returns false when nothing left to try.
+        auto reduce_config = [&]() -> bool {
+            if (cur_B > 1) { cur_B = std::max(1, cur_B / 2); return true; }
+            if (cur_T == 0) { cur_T = 64; return true; }   // no-tile → tile
+            if (cur_T > 32) { cur_T /= 2; return true; }
+            return false;
+        };
+        bool done = false;
+        while (!done) {
+            try {
+                img = attempt();
+                done = true;
+            } catch (const c10::OutOfMemoryError& e) {
+                if (!reduce_config()) throw;
+                spdlog::warn("[{}] VAE decode OOM after recovery — fallback to tile={} batch={}",
+                             mgr.device().str(), cur_T, cur_B);
+                c10::cuda::CUDAGuard g(mgr.device());
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            } catch (const c10::Error& e) {
+                if (!is_cuda_oom(e) || !reduce_config()) throw;
+                spdlog::warn("[{}] VAE decode OOM (c10::Error) — fallback to tile={} batch={}",
+                             mgr.device().str(), cur_T, cur_B);
+                c10::cuda::CUDAGuard g(mgr.device());
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
+        }
+        sdxl_tile_size = cur_T;       // for the "VAE decode: ..." log below
+        sdxl_tile_batch = cur_B;
+    } else {
+        const auto t_xfer_start = std::chrono::steady_clock::now();
+        auto x_latent_aux = x_latent.to(decode_device, /*non_blocking=*/true);
+        if (decode_device.is_cuda()) {
+            c10::cuda::CUDAGuard g(decode_device);
+            torch::cuda::synchronize(decode_device.index());
+        }
+        const auto ms_xfer = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_xfer_start).count();
+        spdlog::info("vae-aux: latent {:.1f} KiB transferred {} → {} in {:.1f} ms",
+                     (x_latent.numel() * x_latent.element_size()) / 1024.0,
+                     mgr.device().str(), decode_device.str(), ms_xfer);
+
+        auto* aux_registry = vram_registry_for(decode_device);
+        if (!aux_registry) aux_registry = &mgr.registry();
+
+        auto vae_file = mgr.current_vae_override()
+                      ? mgr.current_vae_override()
+                      : mgr.current_checkpoint();
+        const std::string prefix =
+            mgr.current_vae_override() ? "" : "first_stage_model.";
+        auto handle = global_vae_cache().get(
+            vae_file, prefix, decode_device, mgr.label());
+        auto z_for_vae = (x_latent_aux.to(torch::kFloat32) / kSDXLScalingFactor);
+
+        // Cross-GPU we'd rather clamp tile_batch to 1 — the target was
+        // chosen because it has more free VRAM, not because it's gigantic.
+        const int aux_tile_batch = 1;
+
+        StagePeakMeter::Probe probe(
+            aux_registry->peaks(),
+            StagePeakMeter::Key{"sdxl:vae_decode",
+                                hash_shape({sdxl_tile_size, aux_tile_batch})});
+        img = with_oom_recovery(
+            decode_device, *aux_registry,
+            std::unordered_set<VRAMRegistry::Token>{handle.token},
+            [&]{
+                return tiled_vae_decode(handle.model, z_for_vae,
+                                         sdxl_tile_size,
+                                         tile_overlap, aux_tile_batch);
+            });
+        if (decode_device.is_cuda()) {
+            c10::cuda::CUDAGuard g(decode_device);
+            torch::cuda::synchronize(decode_device.index());
+        }
+        probe.sample();
+
+        // Transfer image back to the original device. Sync via the
+        // explicit device index — bare cudaDeviceSynchronize() targets
+        // the calling thread's current device which may not be the
+        // intended one in a multi-GPU process.
+        const auto t_back_start = std::chrono::steady_clock::now();
+        img = img.to(mgr.device(), /*non_blocking=*/true);
+        if (mgr.device().is_cuda()) {
+            c10::cuda::CUDAGuard g(mgr.device());
+            torch::cuda::synchronize(mgr.device().index());
+        }
+        const auto ms_back = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_back_start).count();
+        spdlog::info("vae-aux: image {:.1f} MiB transferred {} → {} in {:.1f} ms",
+                     (img.numel() * img.element_size()) / (1024.0 * 1024.0),
+                     decode_device.str(), mgr.device().str(), ms_back);
+    }
+    auto vae_t1 = std::chrono::steady_clock::now();
+    spdlog::info("VAE decode: {} ms (tile={}lat={}px, overlap={}, tile_batch={})",
+                 std::chrono::duration_cast<std::chrono::milliseconds>(vae_t1 - vae_t0).count(),
+                 sdxl_tile_size, sdxl_tile_size * 8, tile_overlap, sdxl_tile_batch);
+    spdlog::info("vae img: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                 img.mean().item<float>(), img.std().item<float>(),
+                 img.min().item<float>(), img.max().item<float>());
+
+    return img;
+}
+
+// ---------------------------------------------------------------------------
+// sdxl_esrgan_upscale
+//
+// Pixel-space RealESRGAN tile-batched upscale. Carved out of the
+// hires-fix ESRGAN block (former lines 793–865 of pipeline.cpp).
+// Responsibilities:
+//   • Cross-device transfer of the RGB image to whatever card the
+//     caller's UpscalerAuxFinder picked (aux_dev may be {} = local).
+//   • Per-card activation budget (local: mgr.available_for_activations,
+//     aux: cudaMemGetInfo × 0.85 — we don't manage the aux card's
+//     ComponentManager from here).
+//   • Engine selection via global_upscaler_cache().get_slot + the
+//     TrtRrdbnet preference for that engine's tiling rules.
+//   • Returns the upscaled tensor on whichever device ran it. Caller
+//     decides whether to transfer back or run the next stage (VAE
+//     encode) on the same device (coordinated placement).
+//
+// What this helper deliberately does NOT do:
+//   • Bicubic resize to the requested hires target (hr_height, hr_width)
+//     — that lives with the caller because it depends on caller-level
+//     parameters not visible here.
+//   • The keep-UNet decision — the caller has the budget context.
+//     Caller passes aux_dev already resolved so we don't risk picking
+//     a different device than the one used in the eviction calc.
+// ---------------------------------------------------------------------------
+EsrganResult sdxl_esrgan_upscale(
+    ComponentManager& mgr,
+    const torch::Tensor& img01,
+    const std::string& upscaler_name,
+    int tile_batch,
+    std::optional<torch::Device> aux_dev,
+    const std::set<ComponentKind>& keep_components)
+{
+    const torch::Device device = mgr.device();
+    const torch::Device esrgan_dev = aux_dev.value_or(device);
+    const bool ran_remote = (esrgan_dev != device);
+
+    torch::Tensor img01_for_esrgan = img01;
+    if (ran_remote) {
+        auto t_xfer = std::chrono::steady_clock::now();
+        img01_for_esrgan = img01.to(esrgan_dev, /*non_blocking=*/true);
+        if (esrgan_dev.is_cuda()) {
+            c10::cuda::CUDAGuard g(esrgan_dev);
+            torch::cuda::synchronize(esrgan_dev.index());
+        }
+        auto ms_xfer = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_xfer).count();
+        spdlog::info("hires-fix ESRGAN: handing off to {} (aux) — "
+                     "image xfer {:.1f} ms ({:.1f} MiB)",
+                     esrgan_dev.str(), ms_xfer,
+                     (img01.numel() * img01.element_size()) / (1024.0 * 1024.0));
+    }
+    report_active_stage(esrgan_dev, PipelineStage::Upscaling);
+
+    auto slot = global_upscaler_cache().get_slot(upscaler_name, esrgan_dev);
+    auto& net = slot.net;
+
+    std::size_t esrgan_budget;
+    if (!ran_remote) {
+        esrgan_budget = mgr.available_for_activations(keep_components);
+    } else {
+        c10::cuda::CUDAGuard g(esrgan_dev);
+        std::size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        esrgan_budget = static_cast<std::size_t>(double(free_b) * 0.85);
+    }
+    const int img_h = static_cast<int>(img01_for_esrgan.size(2));
+    const int img_w = static_cast<int>(img01_for_esrgan.size(3));
+    TrtRrdbnet* engine = pick_upscale_engine(slot, img_h, img_w, esrgan_budget);
+    const int up_tile_batch = std::max(1, tile_batch);
+    const int auto_tile = pick_rrdbnet_tile_size(
+        net->scale_, img_h, img_w, up_tile_batch,
+        esrgan_budget, /*tile_pad=*/10);
+    RrdbnetTiledOptions up_opts;
+    up_opts.tile_size     = (engine && engine->use() != "tile")
+                            ? std::max(img_h, img_w)
+                            : auto_tile;
+    up_opts.tile_pad      = 10;
+    up_opts.tile_batch    = up_tile_batch;
+    up_opts.channels_last = true;
+    up_opts.trt           = engine;
+    spdlog::info("hires-fix ESRGAN: dev={} engine={} tile_size={} (scale={} budget={:.1f} MiB)",
+                 esrgan_dev.str(),
+                 engine ? engine->kind() : "libtorch",
+                 up_opts.tile_size, net->scale_,
+                 esrgan_budget / (1024.0 * 1024.0));
+    torch::Tensor up;
+    {
+        std::lock_guard<std::mutex> fwd_lock(*slot.mu);
+        up = rrdbnet_tiled_forward(net, img01_for_esrgan, up_opts).clamp(0.0f, 1.0f);
+    }
+    spdlog::info("hires-fix ESRGAN: '{}' upscaled to [{}, {}] on {}",
+                 upscaler_name, up.size(2), up.size(3), esrgan_dev.str());
+
+    return EsrganResult{std::move(up), esrgan_dev, ran_remote};
+}
+
+// ---------------------------------------------------------------------------
+// sdxl_bicubic_to_target
+// ---------------------------------------------------------------------------
+torch::Tensor sdxl_bicubic_to_target(
+    const torch::Tensor& up,
+    int target_h,
+    int target_w)
+{
+    if (up.size(2) == target_h && up.size(3) == target_w) return up;
+    namespace F = torch::nn::functional;
+    return F::interpolate(up,
+        F::InterpolateFuncOptions()
+            .size(std::vector<int64_t>{int64_t(target_h), int64_t(target_w)})
+            .mode(torch::kBicubic)
+            .align_corners(false))
+        .clamp(0.0f, 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// sdxl_vae_encode_to_latent
+//
+// Carved out of the hires-fix encode step (former lines 909–965 of
+// pipeline.cpp). The caller has already done the [0,1] → bicubic
+// resize to the hires target; we do the [0,1] → [-1,1] flip + the
+// tiled encode + the kSDXLScalingFactor scale.
+// ---------------------------------------------------------------------------
+torch::Tensor sdxl_vae_encode_to_latent(
+    ComponentManager& mgr,
+    const torch::Tensor& img01,
+    torch::Device encode_dev,
+    torch::Dtype out_dtype,
+    int tile_size,
+    int tile_overlap,
+    int tile_batch,
+    const std::set<ComponentKind>& keep_components)
+{
+    int sdxl_tile_size  = tile_size;
+    int enc_tile_batch  = std::max(1, tile_batch);
+
+    // ── VRAM-aware tile selection (encode) ────────────────────────
+    // Mirror of the decode path. When the caller passes tile_size <= 0
+    // (== "auto"), invoke the selector to pick (tile_size, tile_batch)
+    // that minimizes total cost = decode_time + reload_cost_for_evicted.
+    // The hires-fix encode path explicitly passes tile_size=512 to keep
+    // peak memory bounded; the txt2img-img2img path passes 0 → selector.
+    std::vector<VRAMRegistry::Token> pre_evict_tokens;
+    std::size_t selector_peak_bytes = 0;
+    if (sdxl_tile_size <= 0 && encode_dev.is_cuda() && encode_dev == mgr.device()) {
+        const int in_h = static_cast<int>(img01.size(2));
+        const int in_w = static_cast<int>(img01.size(3));
+        auto choice = pick_vae_tile_encode(
+            mgr.registry(),
+            mgr.free_vram(),
+            in_h, in_w,
+            enc_tile_batch,
+            /*active_tokens=*/{mgr.token_vae()});
+        sdxl_tile_size  = choice.tile_size;
+        enc_tile_batch  = choice.tile_batch;
+        pre_evict_tokens = std::move(choice.components_to_evict);
+        selector_peak_bytes = choice.predicted_peak_bytes;
+    }
+
+    // Activation prediction for eviction sizing. Prefer the selector's
+    // peak (when selector ran) over the conservative seed formula —
+    // the seed overestimates by ~3-4× at typical tile sizes, causing
+    // eviction thrash (UNet evicted then immediately reloaded for the
+    // next stage). See the matching comment in sdxl_vae_decode_to_image.
+    const int budget_px = (sdxl_tile_size > 0) ? sdxl_tile_size
+                                               : std::max(static_cast<int>(img01.size(2)),
+                                                          static_cast<int>(img01.size(3)));
+    const std::size_t encode_act_bytes = selector_peak_bytes > 0
+        ? (selector_peak_bytes > 400ULL * 1024 * 1024
+            ? selector_peak_bytes - 400ULL * 1024 * 1024
+            : selector_peak_bytes)
+        : static_cast<std::size_t>(1400.0 * 1024 * 1024
+            * double(budget_px * budget_px) / (512.0 * 512.0) * enc_tile_batch);
+
+    auto img_pm1 = img01.mul(2.0f).sub(1.0f);
+
+    if (encode_dev == mgr.device()) {
+        // Pre-evict before ensure_vram so the selector's plan actually
+        // takes effect (ensure_vram only frees up to a threshold).
+        for (auto tok : pre_evict_tokens) {
+            mgr.registry().unload(tok);
+        }
+        mgr.ensure_vram_for_stage(encode_act_bytes, keep_components);
+    }
+    report_active_stage(encode_dev, PipelineStage::Encoding);
+
+    auto enc_t0 = std::chrono::steady_clock::now();
+    torch::Tensor z_mean;
+    if (encode_dev == mgr.device()) {
+        auto vae_ref = mgr.get_vae();
+        // Device-specific syncs so the timer reflects actual GPU
+        // completion on the right card. See the VAE decode comment
+        // above; same multi-GPU sync-target hazard with bare
+        // cudaDeviceSynchronize().
+        if (mgr.device().is_cuda()) {
+            c10::cuda::CUDAGuard g(mgr.device());
+            torch::cuda::synchronize(mgr.device().index());
+        }
+        // Tile-fallback OOM recovery — same pattern as decode above.
+        int cur_T = sdxl_tile_size;
+        int cur_B = enc_tile_batch;
+        auto reduce_config = [&]() -> bool {
+            if (cur_B > 1) { cur_B = std::max(1, cur_B / 2); return true; }
+            if (cur_T == 0) { cur_T = 64; return true; }
+            if (cur_T > 32) { cur_T /= 2; return true; }
+            return false;
+        };
+        bool done = false;
+        while (!done) {
+            try {
+                z_mean = tiled_vae_encode_mean(vae_ref, img_pm1,
+                                                /*tile=*/cur_T,
+                                                /*overlap=*/tile_overlap,
+                                                /*tile_batch=*/cur_B);
+                done = true;
+            } catch (const c10::OutOfMemoryError& e) {
+                if (!reduce_config()) throw;
+                spdlog::warn("[{}] VAE encode OOM — fallback to tile={} batch={}",
+                             mgr.device().str(), cur_T, cur_B);
+                c10::cuda::CUDAGuard g(mgr.device());
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            } catch (const c10::Error& e) {
+                if (!is_cuda_oom(e) || !reduce_config()) throw;
+                spdlog::warn("[{}] VAE encode OOM (c10::Error) — fallback to tile={} batch={}",
+                             mgr.device().str(), cur_T, cur_B);
+                c10::cuda::CUDAGuard g(mgr.device());
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
+        }
+        sdxl_tile_size = cur_T;
+        enc_tile_batch = cur_B;
+        if (mgr.device().is_cuda()) {
+            c10::cuda::CUDAGuard g(mgr.device());
+            torch::cuda::synchronize(mgr.device().index());
+        }
+    } else {
+        auto vae_file = mgr.current_vae_override()
+                      ? mgr.current_vae_override()
+                      : mgr.current_checkpoint();
+        const std::string vae_prefix =
+            mgr.current_vae_override() ? "" : "first_stage_model.";
+        auto handle = global_vae_cache().get(
+            vae_file, vae_prefix, encode_dev, mgr.label());
+        c10::cuda::CUDAGuard g(encode_dev);
+        z_mean = tiled_vae_encode_mean(handle.model, img_pm1,
+                                        /*tile=*/sdxl_tile_size,
+                                        /*overlap=*/tile_overlap,
+                                        /*tile_batch=*/enc_tile_batch);
+        torch::cuda::synchronize(encode_dev.index());
+    }
+    auto enc_t1 = std::chrono::steady_clock::now();
+    spdlog::info("hires-fix VAE.encode: {} ms on {}",
+                 std::chrono::duration_cast<std::chrono::milliseconds>(enc_t1 - enc_t0).count(),
+                 encode_dev.str());
+
+    return (z_mean * kSDXLScalingFactor).to(out_dtype);
+}
+
+}  // namespace foxburrow

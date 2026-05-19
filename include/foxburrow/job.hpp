@@ -175,6 +175,14 @@ struct Job {
     // loop. For other kinds: 0 until Done, then 100.
     std::atomic<int>  progress_pct{0};
 
+    // User-friendly stage label set by the pipeline at stage boundaries
+    // (e.g. "Generating", "Upscaling", "Encoding"). Carried in every
+    // outgoing job_event so the bot can render the current step on a
+    // second line of the status message. Empty before the first stage
+    // is reported. Mutated only under JobStore's write lock — read
+    // freely; writers serialize via set_active_stage.
+    std::string  active_stage;
+
     std::string  error;                 // populated on Failed
 
     // Approximate result-bytes size, used by the LRU evictor. Set when
@@ -196,6 +204,7 @@ struct Job {
           result(std::move(other.result)),
           result_evicted(other.result_evicted.load()),
           progress_pct(other.progress_pct.load()),
+          active_stage(std::move(other.active_stage)),
           error(std::move(other.error)),
           result_bytes(other.result_bytes) {}
     Job& operator=(Job&& other) noexcept {
@@ -210,6 +219,7 @@ struct Job {
             result = std::move(other.result);
             result_evicted.store(other.result_evicted.load());
             progress_pct.store(other.progress_pct.load());
+            active_stage = std::move(other.active_stage);
             error = std::move(other.error);
             result_bytes = other.result_bytes;
         }

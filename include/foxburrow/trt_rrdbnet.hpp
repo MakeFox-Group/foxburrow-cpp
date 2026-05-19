@@ -55,8 +55,18 @@ struct TrtRrdbnetOptions {
         /*min_w=*/128,  /*opt_w=*/532,   /*max_w=*/1044,
     };
 
-    // Builder workspace (max scratch TRT may allocate during compilation).
-    // 4 GiB comfortably fits SDXL-sized conv stacks on Ada at fp16.
+    // Builder workspace cap (transient — allocated during compilation,
+    // released when the plan is serialized; NOT a runtime cost).
+    //
+    // The right value depends on the GPU: bigger archs introduce
+    // tactics with higher workspace requirements (Blackwell sm_120
+    // wants ~4.03 GiB for x4plus.notile_256_1024 where Ada sm_89 was
+    // happy with <4 GiB), and smaller cards can't spare 6 GiB during
+    // build without OOMing other resident components.
+    //
+    // Callers should set this dynamically based on the target card's
+    // free VRAM at build time. Keep the default modest as a
+    // last-resort floor for cards that can't be queried.
     std::size_t workspace_bytes = 4ULL * 1024 * 1024 * 1024;
 };
 

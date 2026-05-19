@@ -1,4 +1,5 @@
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/sdxl_helpers.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 
 #include "foxburrow/component_manager.hpp"
@@ -148,12 +149,34 @@ void align_chunk_counts(EncodedSide& a, EncodedSide& b,
 
 // Static helper holding the full SDXL generation pipeline. Called by
 // SDXLPipeline::generate() at the bottom of this file.
+// Stage-DAG resume mode. When `resume_base_image` is non-null, the function
+// skips img2img encode + initial-noise + the base UNet sample loop entirely,
+// and populates img01 inside the hires-fix block directly from the provided
+// image. Text-encode + schedule + UNet/LoRA setup still run (the hires
+// sample needs them all). Caller must set req.hires_upscale > 1 — resume
+// mode without hires is meaningless (the function would have nothing to do).
+//
+// `resume_image_pre_upscaled`: relevant only when resume_base_image is set.
+//   false (default) — the image is at BASE resolution (req.height×req.width).
+//                     The hires-fix block runs ESRGAN + bicubic to the
+//                     target before encode+sample+decode. Used by the
+//                     2-stage SDXL graph (base → hires_tail) and by direct
+//                     `generate_hires_from_image()` callers.
+//   true            — the image is ALREADY at hires resolution
+//                     (hr_height×hr_width). The hires-fix block skips
+//                     ESRGAN+bicubic and goes straight to encode. Used by
+//                     the 3-stage SDXL graph (base → hires_pre →
+//                     hires_post) where hires_pre already did the
+//                     pixel-space upscale on a (possibly different)
+//                     worker.
 static GeneratedImage sdxl_generate_impl(ComponentManager& mgr,
                                          const ClipBPE& bpe,
                                          const AuxDeviceFinder& aux_finder,
                                          const VAEAuxFinder& vae_aux_finder,
                                          const UpscalerAuxFinder& upscaler_aux_finder,
-                                         const GenerateRequest& req_in);
+                                         const GenerateRequest& req_in,
+                                         const GeneratedImage* resume_base_image = nullptr,
+                                         bool resume_image_pre_upscaled = false);
 
 }  // anonymous namespace
 
@@ -162,11 +185,19 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                   const AuxDeviceFinder& aux_finder,
                                   const VAEAuxFinder& vae_aux_finder,
                                   const UpscalerAuxFinder& upscaler_aux_finder,
-                                  const GenerateRequest& req_in) {
+                                  const GenerateRequest& req_in,
+                                  const GeneratedImage* resume_base_image,
+                                  bool resume_image_pre_upscaled) {
     auto aux_finder_ = aux_finder;
     auto vae_aux_finder_ = vae_aux_finder;
     auto upscaler_aux_finder_ = upscaler_aux_finder;
     GenerateRequest req = req_in;  // local copy we may patch with auto-detected defaults
+    const bool resume_mode = (resume_base_image != nullptr);
+    if (resume_mode && req.hires_upscale <= 1.001f) {
+        throw std::invalid_argument(
+            "sdxl_generate_impl: resume mode requires hires_upscale > 1.0 "
+            "(nothing to do otherwise)");
+    }
     if (req.width % 8 != 0 || req.height % 8 != 0) {
         throw std::invalid_argument("width and height must be multiples of 8");
     }
@@ -403,8 +434,12 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // forge convention as the hires-fix tail path: clamp denoising_strength
     // to [0, 1], start at idx = round((1 - strength) * (N - 1)), keep the
     // suffix of sigmas.
+    //
+    // Skipped in stage-DAG resume mode: there's no base sample, so nothing
+    // would consume init_latent. The hires-fix block populates img01 from
+    // resume_base_image directly.
     torch::Tensor init_latent;          // defined only when img2img
-    if (!req.init_image.empty()) {
+    if (!resume_mode && !req.init_image.empty()) {
         spdlog::info("img2img: init_image={} bytes, denoising_strength={:.3f}, target {}×{}",
                      req.init_image.size(), req.denoising_strength,
                      req.width, req.height);
@@ -435,7 +470,17 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         mgr.ensure_vram_for_stage(encode_act_bytes, {ComponentKind::VAE});
         auto vae_for_enc = mgr.get_vae();
 
-        if (device.is_cuda()) cudaDeviceSynchronize();
+        // Device-specific syncs so the timer brackets actual GPU work.
+        // Bare cudaDeviceSynchronize() syncs the calling thread's
+        // current device — not guaranteed to be `device` in a
+        // multi-GPU process (see sdxl_helpers VAE-decode comment).
+        auto sync_dev = [&]{
+            if (device.is_cuda()) {
+                c10::cuda::CUDAGuard g(device);
+                torch::cuda::synchronize(device.index());
+            }
+        };
+        sync_dev();
         auto t_enc0 = std::chrono::steady_clock::now();
         // Use the request's vae_tile_size (0 = full image) and the encode
         // tile-batch override if the caller set one, else fall back to
@@ -448,7 +493,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                             /*tile=*/enc_tile,
                                             /*overlap=*/req.vae_tile_overlap,
                                             /*tile_batch=*/enc_tile_batch);
-        if (device.is_cuda()) cudaDeviceSynchronize();
+        sync_dev();
         auto t_enc1 = std::chrono::steady_clock::now();
         spdlog::info("img2img VAE.encode: {} ms (latent [{},{},{},{}], tile={}, batch={})",
                      std::chrono::duration_cast<std::chrono::milliseconds>(t_enc1 - t_enc0).count(),
@@ -483,7 +528,9 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     torch::manual_seed(static_cast<uint64_t>(seed));
 
     torch::Tensor x;
-    if (init_latent.defined()) {
+    if (resume_mode) {
+        // No base sample to seed — x stays empty (unused below in resume).
+    } else if (init_latent.defined()) {
         // img2img: x_init = init_latent + noise * sigma_start.
         auto noise = torch::randn({1, 4, H_latent, W_latent},
                                   torch::TensorOptions().dtype(torch::kFloat32).device(device));
@@ -629,8 +676,9 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         return calc_denoised(out);
     };
 
-    // Diagnostics: initial noise + context stats
-    {
+    // Diagnostics: initial noise + context stats. Skipped in resume mode
+    // since x is intentionally empty there (no base sample to seed).
+    if (!resume_mode) {
         auto x_f = x.to(torch::kFloat32);
         spdlog::info("init x: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
                      x_f.mean().item<float>(), x_f.std().item<float>(),
@@ -665,15 +713,24 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     }
 
     // ---------- Sampling loop ----------
+    // Tell the bot we're entering the base SDXL UNet pass on this device.
+    // We emit stable lowercase IDs ("generating", "upscaling", …) rather
+    // than display strings — the bot looks up "Queue.Stage.<Id>" against
+    // its localized resx, so this label translates per-user. The
+    // dispatcher's installed hook translates the device to a worker_index
+    // and emits a single job_event.
     torch::Tensor x_final;
-    {
+    if (!resume_mode) {
+        report_active_stage(device, PipelineStage::Generating);
         RegionalScope rscope(regional_attn ? &rstate : nullptr);
         x_final = sample(sampler_choice, x, sigmas, denoise,
                          /*generator=*/nullptr,
                          /*eta=*/1.0, /*s_noise=*/1.0);
     }
+    // In resume mode x_final stays empty; the hires-fix block populates img01
+    // directly from resume_base_image and never reads x_final.
 
-    {
+    if (!resume_mode) {
         auto xf = x_final.to(torch::kFloat32);
         spdlog::info("x_final: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
                      xf.mean().item<float>(), xf.std().item<float>(),
@@ -700,15 +757,29 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         if (use_esrgan) {
             // Pixel path: VAE decode → ESRGAN upscale → resize → VAE encode.
             //
-            // The worst stage memory-wise is the VAE encode at upscaled res
-            // (~4 GiB activations at 2048²). Historically we evicted UNet
-            // for the duration and reloaded it for the hires denoise pass,
-            // costing ~1–2 s of reload over PCIe.
-            //
-            // New policy: try to keep UNet + VAE both resident. The encode
-            // is already tiled (512 px / 64 latent), so its activation peak
-            // is bounded. If even the smallest tiled stage doesn't fit
-            // alongside UNet, fall back to the old evict-UNet behavior.
+            // Decide WHERE each stage runs BEFORE deciding what to evict.
+            // Historically we computed worst_stage as if ESRGAN+encode ran
+            // locally, then evicted UNet when that exceeded the budget —
+            // costing a ~5 s UNet reload after the aux path completed,
+            // even though the aux ran on a different card and never
+            // touched local VRAM. Now: probe the upscaler placer up
+            // front. If the placer would pick an aux device, exclude
+            // those stages from the worst-case local budget.
+            constexpr std::size_t kEsrganPredictedBytes = 1500ULL * 1024 * 1024;
+            std::optional<torch::Device> aux_dev;
+            // In 3-stage resume mode the prior `hires_pre` stage already
+            // ran ESRGAN — don't probe the aux finder here, that would
+            // trigger a wasted placement decision (with potential eviction
+            // side effects) for work we're not doing.
+            if (!resume_image_pre_upscaled) {
+                if (upscaler_aux_finder_) {
+                    aux_dev = upscaler_aux_finder_(req.hires_upscaler, kEsrganPredictedBytes);
+                } else if (aux_finder_) {
+                    aux_dev = aux_finder_(req.hires_upscaler);
+                }
+            }
+            const bool esrgan_will_go_aux = aux_dev.has_value() && *aux_dev != device;
+
             const std::size_t base_decode_act = static_cast<std::size_t>(
                 1400.0 * 1024 * 1024
                 * double(req.width * req.height) / (512.0 * 512.0));
@@ -721,213 +792,152 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             // Smallest ESRGAN tile we'd ever try: 128 (+ 20 pad) at batch=1.
             const std::size_t esrgan_min_act = estimate_rrdbnet_peak_bytes(
                 /*tile_in=*/148, /*batch=*/1, /*scale=*/2);
-            const std::size_t worst_stage = std::max({
-                base_decode_act, enc_act_per_tile, esrgan_min_act});
+            // Resume mode: no local base VAE decode happens (the prior stage
+            // already produced the RGB image), so base_decode_act doesn't
+            // count toward the keep-UNet budget. When ESRGAN goes aux, VAE
+            // encode follows it there too — both stages skip local VRAM.
+            //   normal + esrgan_aux       → base_decode_act
+            //   normal + local            → max(base_decode_act, enc_per_tile, esrgan_min)
+            //   resume + esrgan_aux       → 0 (nothing local)
+            //   resume + local            → max(enc_per_tile, esrgan_min)
+            //   pre_upscaled (resume)     → enc_per_tile (encode runs local,
+            //                                no esrgan)
+            const std::size_t worst_stage = [&]() -> std::size_t {
+                if (resume_mode && resume_image_pre_upscaled) {
+                    return enc_act_per_tile;
+                }
+                if (resume_mode) {
+                    return esrgan_will_go_aux
+                        ? 0
+                        : std::max(enc_act_per_tile, esrgan_min_act);
+                }
+                return esrgan_will_go_aux
+                    ? base_decode_act
+                    : std::max({base_decode_act, enc_act_per_tile, esrgan_min_act});
+            }();
 
             const std::size_t budget_if_kept =
                 mgr.available_for_activations({ComponentKind::UNet, ComponentKind::VAE});
             const bool can_keep_unet = worst_stage <= budget_if_kept;
             if (can_keep_unet) {
                 spdlog::info("hires-fix: keeping UNet+VAE resident "
-                             "(worst stage {:.1f} MiB ≤ budget {:.1f} MiB)",
+                             "(worst stage {:.1f} MiB ≤ budget {:.1f} MiB, esrgan_aux={})",
                              worst_stage / (1024.0 * 1024.0),
-                             budget_if_kept / (1024.0 * 1024.0));
+                             budget_if_kept / (1024.0 * 1024.0),
+                             esrgan_will_go_aux);
             } else {
-                spdlog::info("hires-fix: budget tight ({:.1f} MiB needed > {:.1f} MiB free w/ UNet kept) "
-                             "— evicting UNet for decode→upscale→encode",
+                spdlog::info("hires-fix: budget tight ({:.1f} MiB needed > {:.1f} MiB free w/ UNet kept, "
+                             "esrgan_aux={}) — evicting UNet for decode→upscale→encode",
                              worst_stage / (1024.0 * 1024.0),
-                             budget_if_kept / (1024.0 * 1024.0));
+                             budget_if_kept / (1024.0 * 1024.0),
+                             esrgan_will_go_aux);
                 mgr.unload_unet();
             }
 
-            // 1) Decode current latent to image at base resolution.
+            // 1) Get the base-resolution image. Three paths:
+            //   • Normal mode: VAE-decode x_final (the base latent).
+            //   • resume_mode + !pre_upscaled (2-stage graph): wrap the
+            //     provided base-resolution image into a tensor.
+            //   • resume_mode + pre_upscaled (3-stage graph): wrap the
+            //     image (already at hires res) into a tensor; the ESRGAN
+            //     and bicubic-to-target steps below will be skipped.
             const std::set<ComponentKind> keep_decode = can_keep_unet
                 ? std::set<ComponentKind>{ComponentKind::UNet, ComponentKind::VAE}
                 : std::set<ComponentKind>{ComponentKind::VAE};
-            mgr.ensure_vram_for_stage(base_decode_act, keep_decode);
-            auto vae_dec = mgr.get_vae();
-            auto z_for_dec = x_final.to(torch::kFloat32) / kSDXLScalingFactor;
-            auto img = vae_dec->decode(z_for_dec);  // [1,3,H,W] in [-1,1]
-            // Convert to [0,1] for ESRGAN.
-            auto img01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
-
-            // Drop the decoded latent so we don't carry it through ESRGAN.
-            x_final = torch::Tensor();
-
-            // 2) Run ESRGAN — handoff to a card with the upscaler already
-            // resident (any card, not just pinned). Falls back to a card
-            // with enough free VRAM, then to local with eviction. Uses
-            // the unified placement algorithm shared with VAE handoff.
-            //
-            // Predicted bytes: libtorch RRDBNet (~140 MiB) + TRT engine if
-            // any (~35 MiB weights + ~1152 MiB scratch) + activation peak
-            // (depends on tile size, typically <500 MiB at default tile).
-            // Estimate ~1.5 GiB for placement decision; the actual loaded
-            // engine + tile pick happen after the device is chosen.
-            constexpr std::size_t kEsrganPredictedBytes = 1500ULL * 1024 * 1024;
-            std::optional<torch::Device> aux_dev;
-            if (upscaler_aux_finder_) {
-                aux_dev = upscaler_aux_finder_(req.hires_upscaler, kEsrganPredictedBytes);
-            } else if (aux_finder_) {
-                // Legacy fallback if the smart finder isn't wired up.
-                aux_dev = aux_finder_(req.hires_upscaler);
-            }
-            const torch::Device esrgan_dev = aux_dev.value_or(device);
-            torch::Tensor img01_for_esrgan = img01;
-            if (esrgan_dev != device) {
-                auto t_xfer = std::chrono::steady_clock::now();
-                img01_for_esrgan = img01.to(esrgan_dev, /*non_blocking=*/true);
-                if (esrgan_dev.is_cuda()) {
-                    c10::cuda::CUDAGuard g(esrgan_dev);
-                    torch::cuda::synchronize(esrgan_dev.index());
+            torch::Tensor img01;
+            if (resume_mode) {
+                const int64_t H_in = resume_base_image->height;
+                const int64_t W_in = resume_base_image->width;
+                const int64_t expected_h = resume_image_pre_upscaled
+                    ? hr_height : req.height;
+                const int64_t expected_w = resume_image_pre_upscaled
+                    ? hr_width  : req.width;
+                if (H_in != expected_h || W_in != expected_w) {
+                    throw std::invalid_argument(
+                        std::string("resume image dimensions ")
+                        + std::to_string(W_in) + "x" + std::to_string(H_in)
+                        + " do not match expected "
+                        + std::to_string(expected_w) + "x"
+                        + std::to_string(expected_h)
+                        + (resume_image_pre_upscaled ? " (hires)" : " (base)"));
                 }
-                auto ms_xfer = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t_xfer).count();
-                spdlog::info("hires-fix ESRGAN: handing off to {} (pinned aux) — "
-                             "image xfer {:.1f} ms ({:.1f} MiB)",
-                             esrgan_dev.str(), ms_xfer,
-                             (img01.numel() * img01.element_size()) / (1024.0 * 1024.0));
-            }
-
-            auto slot = global_upscaler_cache().get_slot(req.hires_upscaler, esrgan_dev);
-            auto& net = slot.net;
-            // Pick budget locally on whichever card actually runs ESRGAN.
-            std::size_t esrgan_budget;
-            if (esrgan_dev == device) {
-                esrgan_budget = mgr.available_for_activations(keep_decode);
+                auto cpu_u8 = torch::from_blob(
+                    const_cast<uint8_t*>(resume_base_image->rgb.data()),
+                    {H_in, W_in, 3},
+                    torch::TensorOptions().dtype(torch::kUInt8)).clone();
+                img01 = cpu_u8.to(device, dtype)
+                              .permute({2, 0, 1})
+                              .unsqueeze(0)
+                              .div(255.0f)
+                              .clamp(0.0f, 1.0f);
             } else {
-                // Aux card — use raw free VRAM (we don't manage that card's
-                // ComponentManager from here).
-                c10::cuda::CUDAGuard g(esrgan_dev);
-                std::size_t free_b = 0, total_b = 0;
-                cudaMemGetInfo(&free_b, &total_b);
-                esrgan_budget = static_cast<std::size_t>(double(free_b) * 0.85);
-            }
-            const int img_h = static_cast<int>(img01_for_esrgan.size(2));
-            const int img_w = static_cast<int>(img01_for_esrgan.size(3));
-            TrtRrdbnet* engine = pick_upscale_engine(slot, img_h, img_w, esrgan_budget);
-            const int auto_tile = pick_rrdbnet_tile_size(
-                net->scale_, img_h, img_w,
-                std::max(1, req.upscale_tile_batch),
-                esrgan_budget, /*tile_pad=*/10);
-            RrdbnetTiledOptions up_opts;
-            up_opts.tile_size     = (engine && engine->use() != "tile")
-                                    ? std::max(img_h, img_w)
-                                    : auto_tile;
-            up_opts.tile_pad      = 10;
-            up_opts.tile_batch    = std::max(1, req.upscale_tile_batch);
-            up_opts.channels_last = true;
-            up_opts.trt           = engine;
-            spdlog::info("hires-fix ESRGAN: dev={} engine={} tile_size={} (scale={} budget={:.1f} MiB)",
-                         esrgan_dev.str(),
-                         engine ? engine->kind() : "libtorch",
-                         up_opts.tile_size, net->scale_,
-                         esrgan_budget / (1024.0 * 1024.0));
-            torch::Tensor up_remote;
-            {
-                std::lock_guard<std::mutex> fwd_lock(*slot.mu);
-                up_remote = rrdbnet_tiled_forward(net, img01_for_esrgan, up_opts).clamp(0.0f, 1.0f);
-            }
-            // Keep the image on `esrgan_dev` if it's an aux card — the VAE
-            // encode below will run there too (coordinated placement),
-            // saving the 30+ MiB image transfer back-and-forth. Only the
-            // small latent crosses back at the end. If ESRGAN ran locally,
-            // up_remote is already on `device`.
-            torch::Tensor up = up_remote;
-            // Track where the encode will happen — same as ESRGAN by default,
-            // unless overridden below for purely-local case.
-            const bool esrgan_was_remote = (esrgan_dev != device);
-            spdlog::info("hires-fix ESRGAN: '{}' upscaled to [{}, {}]",
-                         req.hires_upscaler, up.size(2), up.size(3));
-            img01 = torch::Tensor();   // free original-res image
-
-            // 3) Resize ESRGAN output to the requested hr resolution (bicubic).
-            //    Model output may be 2× or 4× the input — independent of
-            //    req.hires_upscale. We follow A1111: rescale to the requested
-            //    target size as a final step.
-            if (up.size(2) != hr_height || up.size(3) != hr_width) {
-                namespace F = torch::nn::functional;
-                up = F::interpolate(up,
-                    F::InterpolateFuncOptions()
-                        .size(std::vector<int64_t>{int64_t(hr_height), int64_t(hr_width)})
-                        .mode(torch::kBicubic)
-                        .align_corners(false))
-                    .clamp(0.0f, 1.0f);
+                mgr.ensure_vram_for_stage(base_decode_act, keep_decode);
+                auto vae_dec = mgr.get_vae();
+                auto z_for_dec = x_final.to(torch::kFloat32) / kSDXLScalingFactor;
+                auto img = vae_dec->decode(z_for_dec);  // [1,3,H,W] in [-1,1]
+                // Convert to [0,1] for ESRGAN.
+                img01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
+                // Drop the decoded latent so we don't carry it through ESRGAN.
+                x_final = torch::Tensor();
             }
 
-            // 4) Back to [-1,1] for the VAE encoder.
-            auto img_pm1 = up.mul(2.0f).sub(1.0f);
-            up = torch::Tensor();   // free pre-conversion image
+            // 2) ESRGAN upscale + bicubic-to-target. In 3-stage resume mode
+            //    (resume_image_pre_upscaled=true), a prior `hires_pre` stage
+            //    already produced the image at the hires target — we skip
+            //    both steps and pass img01 straight to the VAE encode.
+            torch::Tensor up;
+            torch::Device esrgan_dev = device;
+            bool          esrgan_was_remote = false;
+            if (resume_image_pre_upscaled) {
+                up = std::move(img01);
+                img01 = torch::Tensor();
+                // up is on `device` already (resume_mode img01 ran .to(device)).
+            } else {
+                //    aux_dev was already resolved above (BEFORE the keep-UNet
+                //    eviction decision) so we pass the same answer in — calling
+                //    the placer a second time would risk a different device if
+                //    VRAM shifted between calls.
+                auto esrgan = sdxl_esrgan_upscale(
+                    mgr, img01, req.hires_upscaler,
+                    req.upscale_tile_batch, aux_dev, keep_decode);
+                up = std::move(esrgan.img_upscaled);
+                esrgan_dev = esrgan.device;
+                esrgan_was_remote = esrgan.ran_remote;
+                img01 = torch::Tensor();   // free original-res image
 
-            // 5) Encode → latent mean. Tile the encode at large resolutions —
+                //    RRDBNet output is 2× or 4× the input — independent of
+                //    req.hires_upscale. A1111 convention: bicubic to the
+                //    requested target.
+                up = sdxl_bicubic_to_target(up, hr_height, hr_width);
+            }
+
+            // 4) Encode → latent mean → scale. Tile at large resolutions —
             //    a single-shot encode of a 2048² image needs >5 GiB of fp32
             //    activations. 512-pixel tiles (= 64 latent units) match the
-            //    decoder tile size and give clean seam-free reconstruction.
+            //    decoder tile size and give seam-free reconstruction. Encode
+            //    runs wherever ESRGAN landed (coordinated placement keeps
+            //    the big image off PCIe; only the latent crosses back).
             const int enc_tile = (hr_width > 1024 || hr_height > 1024) ? 512 : 0;
             const int enc_overlap = 64;
-            // enc_tile_batch: explicit request > vae_tile_batch > 1.
             const int enc_tile_batch =
                 req.vae_enc_tile_batch > 0 ? req.vae_enc_tile_batch
                                            : std::max(1, req.vae_tile_batch);
-            // Activation budget for a (tile_batch) tiles or full image.
-            const int budget_px = (enc_tile > 0) ? enc_tile : std::max(hr_width, hr_height);
-            const std::size_t encode_act_bytes =
-                static_cast<std::size_t>(1400.0 * 1024 * 1024
-                    * double(budget_px * budget_px) / (512.0 * 512.0) * enc_tile_batch);
-
-            // Choose the encode device:
-            //   - If ESRGAN ran on an aux, the image is already there →
-            //     encode on the aux (coordinated placement), latent
-            //     crosses back at the end (5-10x smaller than image).
-            //   - Else (ESRGAN ran local), encode local; eviction wraps
-            //     in ensure_vram_for_stage as before.
             const torch::Device encode_dev = esrgan_was_remote ? esrgan_dev : device;
-
-            if (encode_dev == device) {
-                mgr.ensure_vram_for_stage(encode_act_bytes, keep_decode);
-            }
             spdlog::info("hires-fix VAE.encode: image [{}x{}], tile={}, overlap={}, "
                          "tile_batch={}, on {} (esrgan_was_remote={})",
                          hr_width, hr_height, enc_tile, enc_overlap, enc_tile_batch,
                          encode_dev.str(), esrgan_was_remote);
 
-            torch::Tensor z_mean;
-            auto enc_t0 = std::chrono::steady_clock::now();
-            if (encode_dev == device) {
-                if (mgr.device().is_cuda()) cudaDeviceSynchronize();
-                z_mean = tiled_vae_encode_mean(vae_dec, img_pm1,
-                                               /*tile=*/enc_tile,
-                                               /*overlap=*/enc_overlap,
-                                               /*tile_batch=*/enc_tile_batch);
-                if (mgr.device().is_cuda()) cudaDeviceSynchronize();
-            } else {
-                // Cross-GPU encode: image is already on encode_dev (from
-                // ESRGAN handoff); load VAE there via the global cache.
-                auto vae_file = mgr.current_vae_override()
-                              ? mgr.current_vae_override()
-                              : mgr.current_checkpoint();
-                const std::string vae_prefix =
-                    mgr.current_vae_override() ? "" : "first_stage_model.";
-                auto handle = global_vae_cache().get(
-                    vae_file, vae_prefix, encode_dev, mgr.label());
-                {
-                    c10::cuda::CUDAGuard g(encode_dev);
-                    z_mean = tiled_vae_encode_mean(handle.model, img_pm1,
-                                                    /*tile=*/enc_tile,
-                                                    /*overlap=*/enc_overlap,
-                                                    /*tile_batch=*/enc_tile_batch);
-                    torch::cuda::synchronize(encode_dev.index());
-                }
-            }
-            auto enc_t1 = std::chrono::steady_clock::now();
-            spdlog::info("hires-fix VAE.encode: {} ms on {}",
-                         std::chrono::duration_cast<std::chrono::milliseconds>(enc_t1 - enc_t0).count(),
-                         encode_dev.str());
+            auto z_scaled = sdxl_vae_encode_to_latent(
+                mgr, up, encode_dev, dtype,
+                enc_tile, enc_overlap, enc_tile_batch, keep_decode);
+            up = torch::Tensor();   // free pre-encode image
+
             // Transfer latent back to local device for hires denoise (UNet
             // lives there). Latent is tiny (~few hundred KiB at hires).
             if (encode_dev != device) {
                 auto t_back = std::chrono::steady_clock::now();
-                z_mean = z_mean.to(device, /*non_blocking=*/true);
+                z_scaled = z_scaled.to(device, /*non_blocking=*/true);
                 if (device.is_cuda()) {
                     c10::cuda::CUDAGuard g(device);
                     torch::cuda::synchronize(device.index());
@@ -936,9 +946,9 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                     std::chrono::steady_clock::now() - t_back).count();
                 spdlog::info("hires-fix VAE.encode: latent xfer {} → {} in {:.1f} ms ({:.1f} KiB)",
                              encode_dev.str(), device.str(), ms_back,
-                             (z_mean.numel() * z_mean.element_size()) / 1024.0);
+                             (z_scaled.numel() * z_scaled.element_size()) / 1024.0);
             }
-            x_hr = (z_mean * kSDXLScalingFactor).to(dtype);
+            x_hr = z_scaled;
             spdlog::info("hires-fix ESRGAN→VAE.encode: latent [{},{},{},{}] mean={:.4f} std={:.4f}",
                          x_hr.size(0), x_hr.size(1), x_hr.size(2), x_hr.size(3),
                          x_hr.to(torch::kFloat32).mean().item<float>(),
@@ -1020,6 +1030,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
         // 6) Re-sample from the noised hires latent through the truncated schedule.
         //    Hires-fix uses the same sampler the user picked for the base pass.
+        // Hires denoise runs on the local card (UNet was just reloaded above).
+        report_active_stage(device, PipelineStage::Refining);
         x_final = sample(sampler_choice, x_hr, sigmas_hr, denoise,
                          /*generator=*/nullptr, /*eta=*/1.0, /*s_noise=*/1.0);
         out_width  = hr_width;
@@ -1032,167 +1044,17 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     }
 
     // ---------- Stage 3: VAE decode (tiled) ----------
-    // VAE decodes one tile at a time. Per-tile fp32 peak (cuDNN workspace +
-    // intermediate activations + skip residuals chained across the decoder)
-    // measured at ~1.4 GiB on SDXL at 64-latent / 512px tiles — the 400 MiB
-    // figure that originally lived here was off by ~3× and triggered an OOM
-    // on the 4060 Ti once the predictor decided UNet could co-reside with VAE.
-    // Scale with tile area; tile_batch multiplies peak directly.
-    const int sdxl_tile_size = req.vae_tile_size > 0 ? req.vae_tile_size : 64;
-    const int sdxl_tile_batch = std::max(1, req.vae_tile_batch);
-    // Predict VAE peak BEFORE ensure_vram_for_stage so the cross-GPU
-    // decision sees the actual current free state — running eviction
-    // first would always make the local card "have room" and the cross-
-    // GPU branch would never fire even when transferring would be cheaper.
-    const std::size_t predicted_vae_activations = [&]{
-        const auto key = StagePeakMeter::Key{
-            "sdxl:vae_decode",
-            hash_shape({sdxl_tile_size, sdxl_tile_batch})};
-        const std::size_t measured = mgr.registry().peaks().predicted(key);
-        const int tile_pixels = sdxl_tile_size * 8 * sdxl_tile_size * 8;
-        const std::size_t seed = static_cast<std::size_t>(
-            1400.0 * 1024 * 1024 * (double)tile_pixels / (512.0 * 512.0)
-            * sdxl_tile_batch);
-        return measured > 0 ? measured : seed;
-    }();
-    // Full bytes the local card would have to clear for an in-place decode:
-    // activations + cuDNN workspace + the VAE weights themselves if not yet
-    // resident. The aux finder returns a sibling device when local can't
-    // meet this WITHOUT eviction — i.e. we'd rather pay one small latent
-    // transfer than evict a 5 GiB UNet and reload it later.
-    const std::size_t predicted_vae_bytes =
-        predicted_vae_activations +
-        320ULL * 1024 * 1024 +    // VAE weights
-        256ULL * 1024 * 1024;      // cuDNN workspace headroom
-
-    torch::Device decode_device = mgr.device();
-    if (vae_aux_finder_) {
-        // Pass the exact VAE file pointer + prefix so the finder can check
-        // VAECache residency on each sibling. With the operator-configured
-        // override in foxburrow.ini, all SDXL checkpoints share the same
-        // VAE file — a sibling that loaded it for a DIFFERENT checkpoint
-        // is still a cache hit for this request.
-        const auto* vae_file = mgr.current_vae_override()
-                             ? mgr.current_vae_override().get()
-                             : mgr.current_checkpoint().get();
-        const std::string vae_prefix =
-            mgr.current_vae_override() ? "" : "first_stage_model.";
-        if (auto aux = vae_aux_finder_(predicted_vae_bytes, vae_file, vae_prefix); aux) {
-            decode_device = *aux;
-        }
-    }
-
-    // Only run local-side eviction if we're staying local — cross-GPU
-    // handoff means we DON'T want to evict our UNet just so VAE could
-    // co-reside, because the whole point of going cross-GPU is to keep
-    // the UNet where it is.
-    if (decode_device == mgr.device()) {
-        mgr.ensure_vram_for_stage(predicted_vae_activations,
-                                  {ComponentKind::VAE});
-    }
-
-    auto vae_t0 = std::chrono::steady_clock::now();
-    if (mgr.device().is_cuda()) cudaDeviceSynchronize();
-
-    torch::Tensor img;
-    if (decode_device == mgr.device()) {
-        // Local path — load VAE OUTSIDE the recovery scope so its token
-        // can be put in `active`. Otherwise the recovery loop happily
-        // evicts the just-loaded VAE on every retry (it has the lowest
-        // score: tiny + acc=1) and we thrash forever.
-        auto vae_ref = mgr.get_vae();
-        auto z_for_vae = (x_final.to(torch::kFloat32) / kSDXLScalingFactor);
-        spdlog::info("z_for_vae: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                     z_for_vae.mean().item<float>(), z_for_vae.std().item<float>(),
-                     z_for_vae.min().item<float>(), z_for_vae.max().item<float>());
-
-        StagePeakMeter::Probe probe(
-            mgr.registry().peaks(),
-            StagePeakMeter::Key{"sdxl:vae_decode",
-                                hash_shape({sdxl_tile_size, sdxl_tile_batch})});
-        img = with_oom_recovery(
-            mgr.device(), mgr.registry(),
-            std::unordered_set<VRAMRegistry::Token>{mgr.token_vae()},
-            [&]{
-                return tiled_vae_decode(vae_ref, z_for_vae, sdxl_tile_size,
-                                         req.vae_tile_overlap, sdxl_tile_batch);
-            });
-        if (mgr.device().is_cuda()) cudaDeviceSynchronize();
-        probe.sample();
-    } else {
-        // Cross-GPU path — transfer latent, decode on aux via VAECache.
-        const auto t_xfer_start = std::chrono::steady_clock::now();
-        auto x_final_aux = x_final.to(decode_device, /*non_blocking=*/true);
-        if (decode_device.is_cuda()) {
-            c10::cuda::CUDAGuard g(decode_device);
-            torch::cuda::synchronize(decode_device.index());
-        }
-        const auto ms_xfer = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_xfer_start).count();
-        spdlog::info("vae-aux: latent {:.1f} KiB transferred {} → {} in {:.1f} ms",
-                     (x_final.numel() * x_final.element_size()) / 1024.0,
-                     mgr.device().str(), decode_device.str(), ms_xfer);
-
-        auto* aux_registry = vram_registry_for(decode_device);
-        if (!aux_registry) aux_registry = &mgr.registry();  // best-effort fallback
-
-        // Load VAE on aux BEFORE entering recovery so the token can sit
-        // in the active set — otherwise recovery would evict the just-
-        // loaded VAE on every retry.
-        auto vae_file = mgr.current_vae_override()
-                      ? mgr.current_vae_override()
-                      : mgr.current_checkpoint();
-        const std::string prefix =
-            mgr.current_vae_override() ? "" : "first_stage_model.";
-        auto handle = global_vae_cache().get(
-            vae_file, prefix, decode_device, mgr.label());
-        auto z_for_vae = (x_final_aux.to(torch::kFloat32) / kSDXLScalingFactor);
-
-        // Cross-GPU we'd rather clamp tile_batch to 1 — the target was
-        // chosen because it has more free VRAM, not because it's gigantic.
-        // Forcing 1 keeps the worst-case activation peak well below local
-        // (would-have-been-OOM) and respects the spirit of the handoff.
-        const int aux_tile_batch = 1;
-
-        StagePeakMeter::Probe probe(
-            aux_registry->peaks(),
-            StagePeakMeter::Key{"sdxl:vae_decode",
-                                hash_shape({sdxl_tile_size, aux_tile_batch})});
-        img = with_oom_recovery(
-            decode_device, *aux_registry,
-            std::unordered_set<VRAMRegistry::Token>{handle.token},
-            [&]{
-                return tiled_vae_decode(handle.model, z_for_vae,
-                                         sdxl_tile_size,
-                                         req.vae_tile_overlap, aux_tile_batch);
-            });
-        if (decode_device.is_cuda()) {
-            c10::cuda::CUDAGuard g(decode_device);
-            torch::cuda::synchronize(decode_device.index());
-        }
-        probe.sample();
-
-        // Transfer image back to the original device so the rest of the
-        // pipeline (encoding, output assembly) works without surprises.
-        const auto t_back_start = std::chrono::steady_clock::now();
-        img = img.to(mgr.device(), /*non_blocking=*/true);
-        if (mgr.device().is_cuda()) cudaDeviceSynchronize();
-        const auto ms_back = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_back_start).count();
-        spdlog::info("vae-aux: image {:.1f} MiB transferred {} → {} in {:.1f} ms",
-                     (img.numel() * img.element_size()) / (1024.0 * 1024.0),
-                     decode_device.str(), mgr.device().str(), ms_back);
-    }
-    auto vae_t1 = std::chrono::steady_clock::now();
-    spdlog::info("VAE decode: {} ms (tile={}lat={}px, overlap={}, tile_batch={})",
-                 std::chrono::duration_cast<std::chrono::milliseconds>(vae_t1 - vae_t0).count(),
-                 sdxl_tile_size, sdxl_tile_size * 8, req.vae_tile_overlap, sdxl_tile_batch);
-    {
-        spdlog::info("vae img: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                     img.mean().item<float>(), img.std().item<float>(),
-                     img.min().item<float>(), img.max().item<float>());
-    }
-    // Keep VAE warm too — next request's ensure_vram_for will evict if needed.
+    // Decoupled into sdxl_vae_decode_to_image (see sdxl_helpers.cpp) so
+    // the stage-DAG builder can compose it independently of the rest
+    // of the pipeline. Behavior is byte-identical to the prior inline
+    // version: aux finder, OOM recovery, peak metering, cross-GPU
+    // image transfer back to mgr.device().
+    auto img = sdxl_vae_decode_to_image(
+        mgr, x_final,
+        req.vae_tile_size,
+        req.vae_tile_overlap,
+        req.vae_tile_batch,
+        vae_aux_finder_);
 
     // [-1, 1] → [0, 1] → uint8 RGB row-major
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);                 // [1, 3, H, W]
@@ -1421,9 +1283,22 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         return x_in - sigma * out;
     };
 
+    // Device-specific syncs so the timer reflects actual completion of
+    // the sampler's last UNet step, not just the host-side wrapper
+    // return. Without this, `sample()` may return while the last
+    // denoise forward is still in flight on the GPU.
+    auto sync_unet_dev = [&]{
+        const auto& dev = mgr.device();
+        if (dev.is_cuda()) {
+            c10::cuda::CUDAGuard g(dev);
+            torch::cuda::synchronize(dev.index());
+        }
+    };
+    sync_unet_dev();
     auto t_unet0 = std::chrono::steady_clock::now();
     auto x_final = sample(sampler_choice, x, sigmas, denoise,
                           /*generator=*/nullptr, /*eta=*/1.0, /*s_noise=*/1.0);
+    sync_unet_dev();
     auto t_unet1 = std::chrono::steady_clock::now();
     spdlog::info("[batch] UNet sampling: {} ms ({} samples, {} steps)",
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_unet1 - t_unet0).count(),
@@ -1448,8 +1323,10 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     }
     auto z_for_vae = x_final.to(torch::kFloat32) / kSDXLScalingFactor;
     auto vae = mgr.get_vae();
+    sync_unet_dev();   // sync before timing the VAE
     auto t_vae0 = std::chrono::steady_clock::now();
     auto img = tiled_vae_decode(vae, z_for_vae, sdxl_tile_size, reqs[0].vae_tile_overlap, sdxl_tile_batch);  // [N, 3, H, W]
+    sync_unet_dev();
     auto t_vae1 = std::chrono::steady_clock::now();
     spdlog::info("[batch] VAE decode: {} ms",
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_vae1 - t_vae0).count());
@@ -1497,6 +1374,104 @@ void SDXLPipeline::set_bundle(Bundle bundle) {
 GeneratedImage SDXLPipeline::generate(const GenerateRequest& req) {
     return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
                               upscaler_aux_finder_, req);
+}
+
+GeneratedImage SDXLPipeline::generate_base_only(const GenerateRequest& req) {
+    // Force hires_upscale = 1.0 so the function's hires-fix branch is skipped
+    // and the final VAE decode runs at base resolution. Caller is responsible
+    // for invoking generate_hires_from_image() on the result if the original
+    // request was a hires job.
+    GenerateRequest patched = req;
+    patched.hires_upscale = 1.0f;
+    return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+                              upscaler_aux_finder_, patched);
+}
+
+GeneratedImage SDXLPipeline::generate_hires_from_image(const GeneratedImage& base,
+                                                       const GenerateRequest& req) {
+    if (req.hires_upscale <= 1.001f) {
+        throw std::invalid_argument(
+            "generate_hires_from_image called with hires_upscale <= 1");
+    }
+    return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+                              upscaler_aux_finder_, req, /*resume_base_image=*/&base);
+}
+
+GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
+                                                const GenerateRequest& req)
+{
+    // hires_pre is purely pixel-space: load the base image as a tensor,
+    // run RealESRGAN tile-batched on this worker's device, then bicubic
+    // to the requested hires target. Returns the upscaled RGB image so
+    // it can flow over the StageBus to a hires_post stage on another
+    // (possibly different) worker.
+    if (req.hires_upscale <= 1.001f) {
+        throw std::invalid_argument(
+            "generate_hires_pre called with hires_upscale <= 1");
+    }
+    if (req.hires_upscaler.empty() || req.hires_upscaler == "latent") {
+        throw std::invalid_argument(
+            "generate_hires_pre requires a pixel-space upscaler (req.hires_upscaler)");
+    }
+    const auto device = mgr_.device();
+    const auto dtype  = mgr_.inference_dtype();
+    const int hr_width  = static_cast<int>(std::round(req.width  * req.hires_upscale / 8.0)) * 8;
+    const int hr_height = static_cast<int>(std::round(req.height * req.hires_upscale / 8.0)) * 8;
+
+    // base image (uint8 H×W×3) → device tensor [1,3,H,W] in [0,1] in dtype.
+    if (base.height != req.height || base.width != req.width) {
+        throw std::invalid_argument(
+            "generate_hires_pre: base image dimensions do not match req");
+    }
+    auto cpu_u8 = torch::from_blob(
+        const_cast<uint8_t*>(base.rgb.data()),
+        {base.height, base.width, 3},
+        torch::TensorOptions().dtype(torch::kUInt8)).clone();
+    auto img01 = cpu_u8.to(device, dtype)
+                       .permute({2, 0, 1})
+                       .unsqueeze(0)
+                       .div(255.0f)
+                       .clamp(0.0f, 1.0f);
+
+    // We're standalone — no aux_dev probing, the stage scheduler already
+    // routed us to the card it picked. Pass keep={} so ESRGAN can use
+    // the maximum available activations budget (we don't need to
+    // preserve any SDXL components on this stage).
+    auto esrgan = sdxl_esrgan_upscale(
+        mgr_, img01, req.hires_upscaler,
+        req.upscale_tile_batch, /*aux_dev=*/std::nullopt,
+        /*keep_components=*/{});
+    auto up = std::move(esrgan.img_upscaled);
+    up = sdxl_bicubic_to_target(up, hr_height, hr_width);
+
+    // Convert back to GeneratedImage (uint8 row-major H×W×3).
+    auto up_u8 = (up * 255.0f).round().to(torch::kUInt8).cpu();   // [1, 3, H, W]
+    auto chw = up_u8.squeeze(0).contiguous();
+    auto hwc = chw.permute({1, 2, 0}).contiguous();
+    GeneratedImage out;
+    out.height = hr_height;
+    out.width  = hr_width;
+    out.rgb.assign(hwc.data_ptr<uint8_t>(),
+                   hwc.data_ptr<uint8_t>() + (hr_width * hr_height * 3));
+    return out;
+}
+
+GeneratedImage SDXLPipeline::generate_hires_post(const GeneratedImage& upscaled,
+                                                 const GenerateRequest& req)
+{
+    if (req.hires_upscale <= 1.001f) {
+        throw std::invalid_argument(
+            "generate_hires_post called with hires_upscale <= 1");
+    }
+    // The input is already at hires resolution — sdxl_generate_impl's
+    // resume mode skips the base sample; we additionally tell it to
+    // skip the ESRGAN+bicubic step inside the hires-fix block because
+    // hires_pre already did it. The dimension check inside the resume
+    // block validates the input matches hr_height×hr_width.
+    return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+                              upscaler_aux_finder_, req,
+                              /*resume_base_image=*/&upscaled,
+                              /*resume_image_pre_upscaled=*/true);
 }
 
 namespace {

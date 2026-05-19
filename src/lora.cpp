@@ -3,6 +3,9 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
+#include <optional>
+#include <string_view>
 
 namespace foxburrow {
 
@@ -21,6 +24,146 @@ std::string to_lora_stem(const std::string& module_param_name) {
     return s;
 }
 
+// ---------------------------------------------------------------------------
+// SDXL SGM → diffusers LoRA stem remapping.
+//
+// SDXL LoRAs in the wild come in two flavors of UNet key naming:
+//   • SGM / kohya-ss default: `lora_unet_input_blocks_4_1_transformer_blocks_0_attn1_to_q`
+//   • diffusers / many civitai uploads: `lora_unet_down_blocks_1_attentions_0_transformer_blocks_0_attn1_to_q`
+//
+// Our UNet is SGM-named (input_blocks / middle_block / output_blocks), so the
+// to_lora_stem above always produces SGM keys. apply_lora's first lookup hits
+// SGM-named files directly. When that misses, we try the diffusers-equivalent
+// for the same parameter — so the SAME apply_lora call works against both.
+//
+// The mapping is FIXED for SDXL's UNet topology (3 channel-mult stages,
+// attention only in stages 1 and 2 of the encoder / stages 0 and 1 of the
+// decoder). It is NOT general to other UNets; if/when SD1.5 LoRAs become a
+// concern, this table needs a per-family branch.
+// ---------------------------------------------------------------------------
+
+// SDXL UNet layout table. One row per (sgm_block_idx, sgm_sub_idx) pair.
+// SdxlMap::diff is the diffusers infix (no trailing '.') that replaces
+// `{block}_{N}_{sub}` in the SGM stem.
+//
+// Encoder (input_blocks): index 0 is conv_in (no LoRA target). 1..8 follow
+// SDXL's get_unet config (channel_mult=[1,2,4], attn at stages 1 & 2).
+// Decoder (output_blocks): up_blocks 0..2; last output_block of stages 0/1
+// also contains an upsampler.
+struct SdxlMap {
+    int idx;
+    int sub;
+    const char* diff;
+};
+
+constexpr SdxlMap kInputMap[] = {
+    {1, 0, "down_blocks_0_resnets_0"},
+    {2, 0, "down_blocks_0_resnets_1"},
+    {3, 0, "down_blocks_0_downsamplers_0_conv"},   // Downsample.op
+    {4, 0, "down_blocks_1_resnets_0"},
+    {4, 1, "down_blocks_1_attentions_0"},
+    {5, 0, "down_blocks_1_resnets_1"},
+    {5, 1, "down_blocks_1_attentions_1"},
+    {6, 0, "down_blocks_1_downsamplers_0_conv"},
+    {7, 0, "down_blocks_2_resnets_0"},
+    {7, 1, "down_blocks_2_attentions_0"},
+    {8, 0, "down_blocks_2_resnets_1"},
+    {8, 1, "down_blocks_2_attentions_1"},
+};
+
+constexpr SdxlMap kOutputMap[] = {
+    {0, 0, "up_blocks_0_resnets_0"},
+    {0, 1, "up_blocks_0_attentions_0"},
+    {1, 0, "up_blocks_0_resnets_1"},
+    {1, 1, "up_blocks_0_attentions_1"},
+    {2, 0, "up_blocks_0_resnets_2"},
+    {2, 1, "up_blocks_0_attentions_2"},
+    {2, 2, "up_blocks_0_upsamplers_0_conv"},
+    {3, 0, "up_blocks_1_resnets_0"},
+    {3, 1, "up_blocks_1_attentions_0"},
+    {4, 0, "up_blocks_1_resnets_1"},
+    {4, 1, "up_blocks_1_attentions_1"},
+    {5, 0, "up_blocks_1_resnets_2"},
+    {5, 1, "up_blocks_1_attentions_2"},
+    {5, 2, "up_blocks_1_upsamplers_0_conv"},
+    {6, 0, "up_blocks_2_resnets_0"},
+    {7, 0, "up_blocks_2_resnets_1"},
+    {8, 0, "up_blocks_2_resnets_2"},
+};
+
+// Convert an SGM-style UNet LoRA stem to its diffusers equivalent.
+// Returns nullopt when the input isn't a UNet stem or the SGM index is
+// outside the SDXL UNet layout (e.g. input_blocks_0 = conv_in, no LoRA
+// target).
+//
+// `sgm_stem` looks like
+//   "lora_unet_input_blocks_4_1_transformer_blocks_0_attn1_to_q"
+// Returns
+//   "lora_unet_down_blocks_1_attentions_0_transformer_blocks_0_attn1_to_q"
+std::optional<std::string> sgm_to_diffusers_unet_stem(const std::string& sgm_stem) {
+    constexpr std::string_view kPrefix = "lora_unet_";
+    if (sgm_stem.compare(0, kPrefix.size(), kPrefix) != 0) return std::nullopt;
+    std::string_view rest{sgm_stem.data() + kPrefix.size(),
+                          sgm_stem.size() - kPrefix.size()};
+
+    auto try_table = [&](std::string_view tag, const SdxlMap* table, std::size_t N)
+        -> std::optional<std::string>
+    {
+        if (rest.compare(0, tag.size(), tag) != 0) return std::nullopt;
+        std::string_view tail = rest.substr(tag.size());
+        // tail should start with "{idx}_{sub}..." — idx is one or two
+        // digits, sub is one digit, separated by '_'.
+        std::size_t pos = 0;
+        int idx = 0;
+        while (pos < tail.size() && tail[pos] >= '0' && tail[pos] <= '9') {
+            idx = idx * 10 + (tail[pos] - '0');
+            ++pos;
+        }
+        if (pos == 0 || pos >= tail.size() || tail[pos] != '_') return std::nullopt;
+        ++pos;   // skip '_'
+        if (pos >= tail.size() || tail[pos] < '0' || tail[pos] > '9') return std::nullopt;
+        int sub = tail[pos] - '0';
+        ++pos;
+        std::string_view suffix = tail.substr(pos);   // possibly empty
+        for (std::size_t i = 0; i < N; ++i) {
+            const auto& row = table[i];
+            if (row.idx == idx && row.sub == sub) {
+                std::string out;
+                out.reserve(kPrefix.size() + std::strlen(row.diff) + suffix.size());
+                out.append(kPrefix);
+                out.append(row.diff);
+                out.append(suffix);
+                return out;
+            }
+        }
+        return std::nullopt;
+    };
+
+    if (auto r = try_table("input_blocks_",
+                           kInputMap, std::size(kInputMap))) return r;
+    if (auto r = try_table("output_blocks_",
+                           kOutputMap, std::size(kOutputMap))) return r;
+    // middle_block_{0|1|2} → mid_block_{resnets_0|attentions_0|resnets_1}.
+    if (rest.compare(0, 13, "middle_block_") == 0 && rest.size() >= 14) {
+        const char idx = rest[13];
+        std::string_view suffix = rest.substr(14);
+        const char* infix = nullptr;
+        switch (idx) {
+            case '0': infix = "mid_block_resnets_0"; break;
+            case '1': infix = "mid_block_attentions_0"; break;
+            case '2': infix = "mid_block_resnets_1"; break;
+            default:  return std::nullopt;
+        }
+        std::string out;
+        out.reserve(kPrefix.size() + std::strlen(infix) + suffix.size());
+        out.append(kPrefix);
+        out.append(infix);
+        out.append(suffix);
+        return out;
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
@@ -28,6 +171,7 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
 {
     torch::NoGradGuard nograd;
     int patched = 0;
+    int patched_diffusers = 0;   // diagnostic: how many keys came via remap
 
     for (auto& kv : module.named_parameters(/*recurse=*/true)) {
         const std::string& name = kv.key();
@@ -36,13 +180,33 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
         auto& target = kv.value();
         if (target.dim() != 2) continue;  // Linear only for now
 
-        const std::string stem = prefix + to_lora_stem(name);
+        const std::string sgm_stem = prefix + to_lora_stem(name);
+
+        // Two-step lookup:
+        //   1. Try the SGM stem verbatim (kohya-default-named LoRAs hit this)
+        //   2. Try the diffusers-equivalent (civitai uploads exported from
+        //      the diffusers training stack hit this)
+        // We pick whichever variant has BOTH lora_down and lora_up present
+        // in the file. If neither, the param isn't covered by this LoRA.
+        auto file_has = [&](const std::string& stem) {
+            return lora.get(stem + ".lora_down.weight") &&
+                   lora.get(stem + ".lora_up.weight");
+        };
+        std::string stem;
+        bool came_from_diffusers = false;
+        if (file_has(sgm_stem)) {
+            stem = sgm_stem;
+        } else if (auto diff = sgm_to_diffusers_unet_stem(sgm_stem);
+                   diff && file_has(*diff))
+        {
+            stem = std::move(*diff);
+            came_from_diffusers = true;
+        } else {
+            continue;
+        }
+
         const std::string k_down = stem + ".lora_down.weight";
         const std::string k_up   = stem + ".lora_up.weight";
-
-        auto down_entry = lora.get(k_down);
-        auto up_entry   = lora.get(k_up);
-        if (!down_entry || !up_entry) continue;
 
         // Materialize on the target's device + an fp32 working type for
         // numerical stability of the matmul.
@@ -71,6 +235,12 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
         auto delta = torch::matmul(up, down) * (scale * alpha_over_rank);
         target.data().add_(delta.to(target.dtype()));
         ++patched;
+        if (came_from_diffusers) ++patched_diffusers;
+    }
+    if (patched_diffusers > 0) {
+        spdlog::info("lora: {}/{} weights matched via diffusers→SGM key remap "
+                     "(prefix={}, scale={:.2f})",
+                     patched_diffusers, patched, prefix, scale);
     }
     return patched;
 }

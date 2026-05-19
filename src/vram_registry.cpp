@@ -149,40 +149,254 @@ std::size_t VRAMRegistry::unload(Token t) {
     return freed;
 }
 
+namespace {
+
+// Per-entry view used by reserve_for + estimate_eviction. Carries the
+// data needed for subset-sum selection + verbose logging.
+struct EvictCand {
+    VRAMRegistry::Token token;
+    double      score;        // lower = preferred-to-evict (cheaper reload)
+    std::size_t bytes;
+    std::string label;
+    bool        pinned;
+    bool        hard_active;
+    bool        soft_active;
+};
+
+// Reload-cost estimator (bytes -> ms). PCIe Gen3 ceiling + cached I/O
+// throughput. Calibrated to ~10 GB/s effective rate (warm page cache).
+// Used for tie-breaking eviction picks AND scoring entries by reload
+// cost in the scheduler.
+constexpr double kReloadGbps    = 10.0;
+constexpr double kReloadFixedMs = 25.0;
+inline double reload_cost_ms(std::size_t bytes) {
+    const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+    return kReloadFixedMs + gb * 1000.0 / kReloadGbps;
+}
+
+// Solve: minimum subset of `cands` (by bytes) whose sum >= need.
+// Tie-break: minimum sum of reload-cost (cheapest to re-fetch).
+//
+// For N ≤ 16 (typical: 3-8 candidates) we enumerate 2^N subsets — the
+// truly optimal selection that never over-evicts more than necessary.
+// For N > 16 we fall back to bytes-asc greedy, which is near-optimal
+// in practice and still very fast.
+std::vector<const EvictCand*> pick_min_subset(
+    const std::vector<const EvictCand*>& cands,
+    std::size_t need)
+{
+    if (need == 0 || cands.empty()) return {};
+
+    if (cands.size() <= 16) {
+        std::vector<const EvictCand*> best;
+        std::size_t best_bytes = SIZE_MAX;
+        double      best_reload = std::numeric_limits<double>::infinity();
+        const std::size_t N = cands.size();
+        const std::size_t lim = (1u << N);
+        for (std::size_t mask = 1; mask < lim; ++mask) {
+            std::size_t b = 0;
+            double      r = 0.0;
+            for (std::size_t i = 0; i < N; ++i) {
+                if (mask & (1u << i)) {
+                    b += cands[i]->bytes;
+                    r += reload_cost_ms(cands[i]->bytes);
+                }
+            }
+            if (b < need) continue;
+            if (b < best_bytes ||
+                (b == best_bytes && r < best_reload))
+            {
+                best_bytes = b;
+                best_reload = r;
+                best.clear();
+                for (std::size_t i = 0; i < N; ++i) {
+                    if (mask & (1u << i)) best.push_back(cands[i]);
+                }
+            }
+        }
+        return best;
+    }
+
+    // Fallback greedy: smallest-bytes first to minimize over-eviction.
+    auto sorted = cands;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const EvictCand* a, const EvictCand* b) {
+                  return a->bytes < b->bytes;
+              });
+    std::vector<const EvictCand*> pick;
+    std::size_t cum = 0;
+    for (const auto* c : sorted) {
+        pick.push_back(c);
+        cum += c->bytes;
+        if (cum >= need) break;
+    }
+    return pick;
+}
+
+}  // anonymous namespace
+
+VRAMRegistry::EvictionEstimate VRAMRegistry::estimate_eviction(
+    std::size_t bytes_needed,
+    const std::unordered_set<Token>& hard_active,
+    const std::unordered_set<Token>& soft_active) const
+{
+    EvictionEstimate est;
+    if (bytes_needed == 0) { est.sufficient = true; return est; }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<EvictCand> all;
+    {
+        std::shared_lock lk(mu_);
+        all.reserve(entries_.size());
+        for (const auto& [tok, ie] : entries_) {
+            EvictCand c;
+            c.token       = tok;
+            c.score       = score_entry(ie.e, ie.e.access_count, now);
+            c.bytes       = ie.e.bytes;
+            c.label       = ie.e.family + ":" + ie.e.subkind + " '" + ie.e.label + "'";
+            c.pinned      = ie.e.pinned;
+            c.hard_active = (hard_active.count(tok) > 0);
+            c.soft_active = (soft_active.count(tok) > 0) && !c.hard_active;
+            all.push_back(std::move(c));
+        }
+    }
+    std::vector<const EvictCand*> p1, p2;
+    for (const auto& c : all) {
+        if (c.pinned || c.hard_active) continue;
+        if (c.soft_active) p2.push_back(&c);
+        else               p1.push_back(&c);
+    }
+
+    auto pick1 = pick_min_subset(p1, bytes_needed);
+    std::size_t freed = 0;
+    for (const auto* c : pick1) { freed += c->bytes; est.reload_cost_ms += reload_cost_ms(c->bytes); }
+    est.entries_evicted += static_cast<int>(pick1.size());
+
+    if (freed < bytes_needed) {
+        // Phase 2: also consider soft-active.
+        const std::size_t still = bytes_needed - freed;
+        auto pick2 = pick_min_subset(p2, still);
+        for (const auto* c : pick2) { freed += c->bytes; est.reload_cost_ms += reload_cost_ms(c->bytes); }
+        est.entries_evicted += static_cast<int>(pick2.size());
+    }
+    est.bytes_freeable = freed;
+    est.sufficient = (freed >= bytes_needed);
+    return est;
+}
+
 std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
-                                      const std::unordered_set<Token>& active)
+                                      const std::unordered_set<Token>& hard_active,
+                                      const std::unordered_set<Token>& soft_active)
 {
     if (bytes_needed == 0) return 0;
     const auto now = std::chrono::steady_clock::now();
 
-    // Sort candidates by score ascending — lowest first.
-    struct Cand {
-        Token token;
-        double score;
-        std::size_t bytes;
-    };
-    std::vector<Cand> cands;
+    std::vector<EvictCand> all;
     {
         std::shared_lock lk(mu_);
-        cands.reserve(entries_.size());
+        all.reserve(entries_.size());
         for (const auto& [tok, ie] : entries_) {
-            if (ie.e.pinned) continue;
-            if (active.count(tok)) continue;
-            cands.push_back({tok, score_entry(ie.e, ie.e.access_count, now),
-                             ie.e.bytes});
+            EvictCand c;
+            c.token       = tok;
+            c.score       = score_entry(ie.e, ie.e.access_count, now);
+            c.bytes       = ie.e.bytes;
+            c.label       = ie.e.family + ":" + ie.e.subkind + " '" + ie.e.label + "'";
+            c.pinned      = ie.e.pinned;
+            c.hard_active = (hard_active.count(tok) > 0);
+            c.soft_active = (soft_active.count(tok) > 0) && !c.hard_active;
+            all.push_back(std::move(c));
         }
     }
-    std::sort(cands.begin(), cands.end(),
-              [](const Cand& a, const Cand& b){ return a.score < b.score; });
 
-    std::size_t freed = 0;
-    for (const auto& c : cands) {
-        if (freed >= bytes_needed) break;
-        freed += unload(c.token);
+    // Verbose residency log: shows EVERY entry with its tier tag so the
+    // operator can see exactly why each picked / wasn't picked.
+    std::sort(all.begin(), all.end(),
+              [](const EvictCand& a, const EvictCand& b) { return a.score < b.score; });
+    if (!all.empty()) {
+        spdlog::info("[{}] vram-registry: reserve_for need={:.1f} MiB; "
+                     "residency ({} entries, score asc, [tag] = eviction tier):",
+                     device_.str(),
+                     bytes_needed / (1024.0 * 1024.0),
+                     all.size());
+        for (const auto& c : all) {
+            const char* tag =
+                c.pinned      ? "PIN " :          // never evict
+                c.hard_active ? "HARD" :          // never evict (this step)
+                c.soft_active ? "SOFT" :          // phase-2 only
+                                "STALE";          // phase-1
+            spdlog::info("[{}] vram-registry:   [{}] score={:8.3f} bytes={:7.1f} MiB  "
+                         "(reload≈{:.0f}ms)  {}",
+                         device_.str(), tag, c.score,
+                         c.bytes / (1024.0 * 1024.0),
+                         reload_cost_ms(c.bytes),
+                         c.label);
+        }
     }
+
+    // Build per-tier eviction pools.
+    std::vector<const EvictCand*> phase1, phase2;
+    for (const auto& c : all) {
+        if (c.pinned || c.hard_active) continue;
+        if (c.soft_active) phase2.push_back(&c);
+        else               phase1.push_back(&c);
+    }
+
+    auto evict_and_log = [&](const std::vector<const EvictCand*>& pick,
+                             const char* phase_label) -> std::size_t {
+        std::size_t freed_local = 0;
+        std::vector<std::string> labels;
+        for (const auto* c : pick) {
+            const auto f = unload(c->token);
+            freed_local += f;
+            labels.push_back(c->label);
+        }
+        if (freed_local > 0) {
+            std::string joined;
+            for (size_t i = 0; i < labels.size(); ++i) {
+                if (i) joined += ", ";
+                joined += labels[i];
+            }
+            spdlog::info("[{}] vram-registry: phase-{} evicted {} entr{} totaling "
+                         "{:.1f} MiB: {}",
+                         device_.str(), phase_label, labels.size(),
+                         labels.size() == 1 ? "y" : "ies",
+                         freed_local / (1024.0 * 1024.0),
+                         joined);
+        }
+        return freed_local;
+    };
+
+    // Phase 1: stale (other-model / non-current) entries first.
+    std::size_t freed = 0;
+    auto pick1 = pick_min_subset(phase1, bytes_needed);
+    freed += evict_and_log(pick1, "1 (stale)");
+
+    // Phase 2: still short? Dip into soft_active.
+    if (freed < bytes_needed) {
+        const std::size_t still = bytes_needed - freed;
+        auto pick2 = pick_min_subset(phase2, still);
+        if (!pick2.empty()) {
+            spdlog::warn("[{}] vram-registry: phase-1 freed {:.1f} MiB but need "
+                         "{:.1f} MiB more — falling back to evict same-model "
+                         "components (next-job reload penalty incoming)",
+                         device_.str(),
+                         freed / (1024.0 * 1024.0),
+                         still / (1024.0 * 1024.0));
+        }
+        freed += evict_and_log(pick2, "2 (current-model)");
+    }
+
     if (freed > 0) {
         c10::cuda::CUDAGuard g(device_);
         c10::cuda::CUDACachingAllocator::emptyCache();
+    }
+    if (freed < bytes_needed) {
+        spdlog::warn("[{}] vram-registry: reserve_for INSUFFICIENT — freed {:.1f} MiB, "
+                     "needed {:.1f} MiB (shortfall {:.1f} MiB); caller must handle OOM",
+                     device_.str(),
+                     freed / (1024.0 * 1024.0),
+                     bytes_needed / (1024.0 * 1024.0),
+                     (bytes_needed - freed) / (1024.0 * 1024.0));
     }
     return freed;
 }

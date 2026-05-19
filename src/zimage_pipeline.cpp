@@ -103,12 +103,23 @@ void load_with_mapper(ModuleT& m, SafetensorsFile& w,
                       torch::Device device, c10::ScalarType dtype,
                       const char* who)
 {
+    // Device-specific syncs so the timer reflects work on the right
+    // GPU. Bare cudaDeviceSynchronize() targets the calling thread's
+    // current device which is not guaranteed to match `device` in a
+    // multi-GPU process — that bug was reading "kernel launch returned"
+    // instead of "kernel finished" in the SDXL VAE timer.
+    auto sync_device = [&]{
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard g(device);
+            torch::cuda::synchronize(device.index());
+        }
+    };
     auto t0 = std::chrono::steady_clock::now();
     allocate_storage_on(*m, device, dtype);
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    sync_device();
     auto t1 = std::chrono::steady_clock::now();
     auto stats = load_state_dict(*m, w, mapper, device, dtype);
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    sync_device();
     auto t2 = std::chrono::steady_clock::now();
     auto ms = [](auto a, auto b) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
@@ -347,7 +358,10 @@ struct ZImagePipeline::Impl {
             resident_bytes += entry->bytes;
             ++resident_count;
         }
-        if (device.is_cuda()) cudaDeviceSynchronize();
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard g(device);
+            torch::cuda::synchronize(device.index());
+        }
         auto t1 = std::chrono::steady_clock::now();
         spdlog::info("  [Qwen3] resident-load {}ms (params={}, MB={:.1f}); layers streamed on demand",
                      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
@@ -413,7 +427,10 @@ struct ZImagePipeline::Impl {
             return mapper(name);
         };
         auto stats = load_state_dict(*dit, *bundle.primary, filtered, device, inference_dtype);
-        if (device.is_cuda()) cudaDeviceSynchronize();
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard g(device);
+            torch::cuda::synchronize(device.index());
+        }
         auto t1 = std::chrono::steady_clock::now();
         spdlog::info("  [S3-DiT] resident-load {} ms (params={}, MB={:.1f}); blocks streamed on demand",
                      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
@@ -503,7 +520,10 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
     auto& qwen = impl_->load_qwen();
     auto t_enc0 = std::chrono::steady_clock::now();
     auto text_hidden = qwen->encode_penultimate(input_ids);  // [1, T, 2560]
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
     auto t_enc1 = std::chrono::steady_clock::now();
     {
         auto h32 = text_hidden.to(torch::kFloat32);
@@ -593,7 +613,10 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
 
     auto t_dn0 = std::chrono::steady_clock::now();
     auto x_final = sample_flow_match_euler(x, schedule, denoise);
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
     auto t_dn1 = std::chrono::steady_clock::now();
     {
         auto xf = x_final.to(torch::kFloat32);
@@ -676,7 +699,10 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
                      device.str(), Hl, Wl);
         img = vae->decode(z_for_vae);
     }
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
 
     // ---- 5) Pack to uint8 RGB ----
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);

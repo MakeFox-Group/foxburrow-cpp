@@ -106,15 +106,60 @@ public:
     // recorded `bytes`), or 0 if the token was unknown.
     std::size_t unload(Token t);
 
-    // Free space for an upcoming allocation. Walks LRU oldest-first, skipping
-    // pinned entries and any token in `active`, and unloads until either:
-    //   - cumulative_freed >= bytes_needed   (returns bytes_freed)
-    //   - nothing left to evict              (returns bytes_freed; caller
-    //                                         must decide whether to proceed)
-    // Always calls c10::cuda::CUDACachingAllocator::emptyCache() after at
-    // least one unload so the freed VRAM is actually returned to the OS.
+    // Free space for an upcoming allocation. Two-tier eviction policy:
+    //
+    //   • `hard_active` MUST NOT be evicted. These are the tokens the
+    //     CURRENT step is actively using (the keep set passed to
+    //     ensure_vram_for_stage).
+    //
+    //   • `soft_active` is preferred-keep. Typically the OTHER components
+    //     of the SAME model that the next stage / next job will need —
+    //     evicting them is allowed but only AFTER all non-active
+    //     non-pinned entries have been considered.
+    //
+    // Algorithm:
+    //   Phase 1: Among (non-pinned ∧ ∉ hard_active ∧ ∉ soft_active)
+    //            candidates, pick the MINIMUM subset whose sum-of-bytes
+    //            ≥ bytes_needed. Tie-break on minimum total reload
+    //            cost (sum of per-entry scores). For ≤16 candidates,
+    //            optimal via subset enumeration; falls back to greedy
+    //            (smallest-first then cheapest-score) for larger.
+    //   Phase 2: If Phase 1 still short, repeat allowing soft_active
+    //            entries to be evicted. Same minimum-subset rule.
+    //
+    // Always calls c10::cuda::CUDACachingAllocator::emptyCache() after
+    // at least one unload so freed VRAM goes back to CUDA, not the
+    // torch allocator's cache.
+    //
+    // Returns total bytes freed across both phases. Verbose log shows
+    // the residency snapshot before, candidates considered per tier,
+    // and exact picks with rationale.
     std::size_t reserve_for(std::size_t bytes_needed,
-                            const std::unordered_set<Token>& active);
+                            const std::unordered_set<Token>& hard_active,
+                            const std::unordered_set<Token>& soft_active);
+
+    // Single-tier overload — back-compat for legacy callers. Treats
+    // `active` as hard_active; soft_active is empty.
+    std::size_t reserve_for(std::size_t bytes_needed,
+                            const std::unordered_set<Token>& active) {
+        return reserve_for(bytes_needed, active, {});
+    }
+
+    // Predictive eviction cost — for the cross-card placement
+    // decision. Returns (bytes_freeable, sum_of_reload_ms_for_evicted)
+    // WITHOUT actually evicting. Allows the scheduler to estimate
+    // "what would running this stage on this card cost?" before
+    // committing to the worker.
+    struct EvictionEstimate {
+        std::size_t bytes_freeable = 0;   // total bytes that would be freed
+        double      reload_cost_ms = 0.0; // sum of reload-on-next costs
+        bool        sufficient = false;   // freeable >= bytes_needed?
+        int         entries_evicted = 0;
+    };
+    EvictionEstimate estimate_eviction(
+        std::size_t bytes_needed,
+        const std::unordered_set<Token>& hard_active,
+        const std::unordered_set<Token>& soft_active) const;
 
     // OOM recovery: pick the single LRU non-active non-pinned entry, unload
     // it, empty_cache, return bytes freed. Returns 0 when there is nothing

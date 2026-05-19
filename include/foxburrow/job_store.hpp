@@ -24,6 +24,8 @@
 
 #include "foxburrow/job.hpp"
 
+#include <c10/core/Device.h>
+
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -31,6 +33,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -71,6 +74,17 @@ public:
     // atomic store + a snapshot-listener fanout out-of-lock.
     bool set_progress(const std::string& id, int pct);
 
+    // Update the active GPU + user-facing stage label and emit a job_event.
+    // Pipelines call this at stage boundaries so the bot can re-edit the
+    // Telegram "Assigned to" message when a stage hands off to another card
+    // (e.g. hires-fix ESRGAN to an aux GPU). `worker_index` becomes the
+    // active worker for subsequent progress events too; `stage` is a short
+    // user-friendly label like "Generating", "Upscaling", "Encoding".
+    // Skips the emit if both fields match the last-reported values, so
+    // pipelines can call this freely without spamming WS frames.
+    bool set_active_stage(const std::string& id, int worker_index,
+                          std::string stage);
+
     // Cancel a Queued job. Returns false if missing or already past Queued.
     bool cancel(const std::string& id);
 
@@ -78,6 +92,21 @@ public:
     std::vector<std::shared_ptr<const Job>>
     list(std::optional<JobState> filter_state = std::nullopt,
          std::optional<JobKind>  filter_kind  = std::nullopt) const;
+
+    // Count jobs of `kind` in non-terminal states (Queued / Assigned /
+    // Running). Used by the submit path as an admission backstop so a
+    // misbehaving client can't over-commit past the dispatcher's
+    // max_concurrent ceiling. Cheap: one pass over the table under a
+    // shared lock, with state filtering done via atomic loads.
+    std::size_t count_active_for_kind(JobKind kind) const;
+
+    // Like count_active_for_kind, but aggregates across all main-lane
+    // kinds (Generate, Upscale, Bgremove, Caption). Mirrors the bot's
+    // cross-kind clamp: a worker's async_thread serializes those four,
+    // so the honest "how many can be in flight" is the sum across them
+    // against `max_concurrent_main_lane`. Tag stays out of this bucket
+    // — it runs on the separate tagger_thread.
+    std::size_t count_active_main_lane() const;
 
     // Drop terminal jobs whose completed_at is older than `metadata_ttl_`.
     // Returns the number of jobs removed. Called periodically by the
@@ -107,6 +136,10 @@ public:
         std::string          error;          // populated on Failed
         int                  progress_pct;
         std::chrono::system_clock::time_point ts;
+        // User-friendly stage label ("Generating", "Upscaling", "Encoding",
+        // …) or empty for events that don't carry stage info. Placed last
+        // so existing positional brace-init call sites keep working.
+        std::string          stage;
     };
     using EventCallback = std::function<void(const JobEvent&)>;
     void register_event_callback(EventCallback cb);
@@ -147,5 +180,31 @@ JobStore& global_job_store();
 using ProgressHook = std::function<void(int step, int total)>;
 void set_thread_progress_hook(ProgressHook hook);
 void report_step(int step, int total);
+
+// Pipeline stages reported to the bot via job_event.stage. The enum is the
+// canonical source of truth on the daemon side; conversion to the wire
+// string (lowercase id, e.g. "generating") happens via stage_to_id below.
+// The bot side has a mirror C# enum (PipelineStage) that round-trips the
+// same string. Add a new variant here AND in the C# enum together.
+enum class PipelineStage {
+    None,
+    Generating,    // base SDXL/Z-Image sampling loop
+    Upscaling,     // ESRGAN pixel-space hires-fix upscale
+    Encoding,      // VAE encode (hires-fix, img2img)
+    Refining,      // hires-fix denoise loop on the upscaled latent
+    Decoding,      // final VAE decode to image
+};
+const char* stage_to_id(PipelineStage s);
+
+// Per-thread active-stage reporting bridge. Same shape as ProgressHook —
+// pipelines call `report_active_stage(device, PipelineStage::Upscaling)`
+// at stage boundaries; the dispatcher installs a thread-local hook that
+// translates (device, stage) → JobStore::set_active_stage(head_id,
+// worker_index, stage_to_id(stage)). Empty hook = silent no-op (e.g.
+// legacy direct-submit caller without a job id). Cleared by the
+// dispatcher after generate() returns.
+using ActiveStageHook = std::function<void(c10::Device, PipelineStage)>;
+void set_thread_active_stage_hook(ActiveStageHook hook);
+void report_active_stage(c10::Device d, PipelineStage stage);
 
 }  // namespace foxburrow

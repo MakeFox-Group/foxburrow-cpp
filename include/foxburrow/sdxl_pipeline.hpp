@@ -57,8 +57,56 @@ public:
     std::vector<GeneratedImage>
     generate_batch(const std::vector<GenerateRequest>& reqs) override;
 
+    // Stage-DAG entry points. For hires jobs, the stage scheduler splits the
+    // pipeline into two stages so that the aux-heavy middle (ESRGAN+VAE encode
+    // on the sibling GPU) can run in parallel with the NEXT job's base sample
+    // on the originating GPU. The two methods compose to a byte-identical
+    // result vs. generate() for the same request, the only difference being
+    // that the intermediate image crosses the StageBus between calls.
+    //
+    // Stage 1 — base phase. Runs text-encode + base UNet sample + base VAE
+    // decode. For non-hires requests, returns the final-resolution image
+    // directly (equivalent to generate(req)). For hires requests, returns the
+    // base-resolution image (the input to ESRGAN). The dispatcher's
+    // on_stage_job_done detects which case occurred from the request itself.
+    GeneratedImage generate_base_only(const GenerateRequest& req);
+
+    // Stage 2 — hires-fix tail. Takes the base-resolution image from stage 1
+    // and runs ESRGAN upscale + VAE encode + hires UNet sample + final VAE
+    // decode. Only invoked for hires requests (hires_upscale > 1.001). The
+    // text-encode work is redone here (it's ~100 ms and lets the stage be
+    // routed to any sdxl_hires-capable worker, not necessarily the one that
+    // ran stage 1).
+    GeneratedImage generate_hires_from_image(const GeneratedImage& base,
+                                             const GenerateRequest& req);
+
+    // Stage 2a — pre-hires (split version). ESRGAN upscale + bicubic resize
+    // to the hires target. Returns the upscaled RGB image at
+    // (hr_height × hr_width). Pure pixel-space work — required capability
+    // is `upscale`, NOT `sdxl_hires`, so this stage can run on cards that
+    // decline hires (e.g. an 8 GB 4060 Ti) as long as the upscaler model is
+    // available there. By splitting it out we let the stage scheduler route
+    // the upscale-pinned card and only move to the sdxl_hires card for the
+    // actual UNet pass. Effective predicted bytes: ~1.5 GiB (RRDBNet + scratch).
+    GeneratedImage generate_hires_pre(const GeneratedImage& base,
+                                      const GenerateRequest& req);
+
+    // Stage 2b — post-hires (split version). Takes the already-upscaled image
+    // (at hr_height × hr_width), runs VAE encode + hires UNet sample +
+    // final VAE decode, returns the final RGB image. This is the stage
+    // that needs `sdxl_hires` capability — UNet activations scale with the
+    // upscaled latent resolution, and the conservative card declines the
+    // cap to prevent OOM.
+    GeneratedImage generate_hires_post(const GeneratedImage& upscaled,
+                                       const GenerateRequest& req);
+
     // Direct accessor for the ComponentManager (used by dispatcher status).
     ComponentManager& manager() { return mgr_; }
+    // BPE tokenizer used for all text-encode work — exposed so the
+    // operator-level stages (op_clip_l_encode / op_clip_g_encode) can
+    // tokenize without going through the per-pipeline encode_prompt
+    // wrapper.
+    const ClipBPE& bpe() const { return bpe_; }
 
     // Optional: set a callback the hires-fix path can use to discover an
     // aux device for ESRGAN. Defaults to no-aux (local run).

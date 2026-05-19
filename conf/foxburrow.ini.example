@@ -122,34 +122,81 @@ cache_branch_id      = 1
 hires_cache_interval = 5
 
 # -----------------------------------------------------------------------------
-# Capability tags (used in `capabilities = ...` per-GPU):
+# Per-GPU policy: allow_ops / deny_ops / allow_models / deny_models.
 #
-#   sdxl          SDXL generate at base resolution                   IMPLEMENTED
-#   sdxl_hires    SDXL + hires-fix pixel path (ESRGAN + VAE encode)  IMPLEMENTED
-#   sd15          SD 1.5 generate                                    RESERVED
-#   sd15_hires    SD 1.5 + hires                                     RESERVED
-#   zimage        Z-Image-Turbo generate (bf16 or fp8)               IMPLEMENTED
-#   zimage_hires  Z-Image + future hires path                        RESERVED
-#   upscale       Standalone ESRGAN /jobs/upscale endpoint           IMPLEMENTED
-#   tags          WD14/JTP image tagger (also requires `pinned =`)   IMPLEMENTED
-#   bgremove      Background removal (RMBG / BiRefNet)               IMPLEMENTED
-#   vlm           JoyCaption / VLM caption endpoint                  IMPLEMENTED
+# allow_ops / deny_ops  — operator-level access control. Empty allow_ops =
+#                         allow everything; deny_ops always subtracts.
 #
-# RESERVED tags are accepted but not yet routable — they document intent so
-# that when the feature lands, your config already declares the right cards.
+#   Op tags:
+#     clip_l_encode    CLIP-L text encode (SDXL + SD1.5)
+#     clip_g_encode    CLIP-G text encode (SDXL only)
+#     unet_sample      UNet denoise loop (base + hires use the same op)
+#     vae_encode       image → latent
+#     vae_decode       latent → image
+#     esrgan           RealESRGAN tile-batched upscale
+#     bicubic          bicubic resize
+#     tag              JTP tagger forward
+#     bgremove         BiRefNet background removal
+#     vlm_caption      JoyCaption / LLaVA caption forward
+#
+#   Op groups (sugar; expanded at load):
+#     generate  →  clip_l_encode, clip_g_encode, unet_sample, vae_encode,
+#                   vae_decode, esrgan, bicubic
+#     upscale   →  esrgan, bicubic
+#     vae       →  vae_encode, vae_decode
+#     tag       →  tag
+#     bgremove  →  bgremove
+#     caption   →  vlm_caption
+#
+# allow_models / deny_models  — model-level access control. Listing a
+#                         checkpoint label (e.g. `yiffymix_v61XL`) matches
+#                         every sub-component (.clip_l, .clip_g, .unet,
+#                         .vae). Use `<label>.<subkind>` syntax for
+#                         sub-component-level control.
+#
+#   Model groups:
+#     sdxl_checkpoints  every SDXL checkpoint discovered
+#     sd15_checkpoints  every SD1.5 checkpoint
+#     zimage_components every Z-Image DiT/VAE/text-encoder file
+#     loras             every LoRA file
+#     upscalers         every upscaler
+#     taggers           every tagger
+#     bgremovers        every bgremover
+#     vlms              every VLM
+#     standalone_vaes   operator-override VAEs (sdxl-vae-fp16-fix, ...)
+#
+# Combined rule: a card runs op O on model M iff
+#     (allow_ops empty || O ∈ allow_ops)  AND  O ∉ deny_ops
+#     AND  for each model m needed by O:
+#         (allow_models empty || m ∈ allow_models)  AND  m ∉ deny_models
+#
+# If both lists are empty, the runtime fit check (per-stage VRAM cost)
+# is the only filter — let the scheduler decide.
 # -----------------------------------------------------------------------------
 
-# --- 4070 SUPER (12 GB): runs hires comfortably, no batching gain ---
+# --- 4070 SUPER (12 GB): runs everything, including hires + tagging --------
 [GPU-521d36e6-59d0-2c51-bd0b-5a2cecc2151f]
 name         = RTX 4070 SUPER
 enabled      = true
 # role        = mixed                    # primary | aux | mixed (default mixed)
-capabilities = sdxl, sdxl_hires, zimage, zimage_hires, upscale, tags, bgremove, vlm
+# (allow_ops / deny_ops / allow_models / deny_models all empty = unrestricted)
 
-# Tagger / bgremover models to keep VRAM-resident on THIS card. Tag/caption
-# requests only route to GPUs that have the relevant model pinned here. If
-# no enabled GPU pins a tagger, /api/v1/jobs/tag returns 503.
+# Upscaler / tagger / bgremover model stems with strong residency on THIS
+# card. Two flavors:
+#
+#   pinned  = X, Y    Eager-loaded at startup AND marked never-evict. Use for
+#                     models that must stay warm forever (e.g. a tagger this
+#                     GPU is dedicated to).
+#   preload = X, Y    Eager-loaded at startup but evictable. The LRU steps
+#                     these aside when a bigger pipeline (SDXL hires-fix,
+#                     VAE encode) needs the VRAM. Good for "want it warm,
+#                     don't insist".
+#
+# TRT engine warmup at startup also keys off this list: only upscalers in
+# pinned ∪ preload (across any GPU sharing this arch) get TRT-compiled
+# proactively. Everything else compiles lazily on first use.
 pinned       = JTP-3
+# preload    = RealESRGAN_x2plus
 
 # 4070 SUPER's 48 MB L2 already keeps VAE weights warm — batching wastes VRAM
 vae_tile_batch  = 1
@@ -158,12 +205,21 @@ batch_window_ms = 0
 batch_max       = 1
 max_output_edge = 4096
 
-# --- 4060 Ti (8 GB): can't reliably hires-2x, but loves tile-batching ---
+# --- 4060 Ti (8 GB): can't fit a 2× hires UNet pass; otherwise capable -----
 [GPU-376e41bc-0718-5dfa-177d-9f20f8130baa]
 name         = RTX 4060 Ti
 enabled      = true
-# Skip *_hires here — the 2x decode/encode is tight on 8 GB
-capabilities = sdxl, zimage, upscale, bgremove
+# Operator policy: this card MAY handle base-resolution work + esrgan
+# + vae encode/decode. The hires UNet pass typically doesn't fit on 8 GB
+# — but rather than forbidding it statically we leave it unrestricted
+# here and let the runtime fit check reject those specific stages at
+# scheduling time. Override below if you want a hard exclusion:
+#   deny_ops = unet_sample       # never run UNet here, period
+#
+# Cross-GPU hires handoff: pinning x2plus means a 4070-originated hires
+# job hands the ESRGAN+VAE-encode burst over to this card instead of
+# fighting for cuda:0 VRAM.
+pinned       = RealESRGAN_x2plus
 # 1.5–1.7× win measured on this card (160 MB VAE weights > 32 MB L2)
 vae_tile_batch  = 4
 # 8 GB needs more breathing room for cuDNN workspaces — bump to 384 MiB
@@ -173,3 +229,14 @@ batch_window_ms = 200
 batch_max       = 2
 # Keep output reasonable on the tight card
 max_output_edge = 2048
+
+# --- Example: small card reserved for ESRGAN/tag/bgremove only --------------
+# [GPU-3060-small-card-uuid-here]
+# name         = RTX 3060
+# allow_ops    = upscale, tag, bgremove, caption
+# # Also allow per-stage helping with VAE encode in case a big card asks:
+# # allow_ops    = upscale, tag, bgremove, caption, vae_encode, vae_decode
+# allow_models = upscalers, taggers, bgremovers, vlms
+# # Or via deny:
+# # deny_ops     = clip_l_encode, clip_g_encode, unet_sample
+# # deny_models  = sdxl_checkpoints, sd15_checkpoints, loras

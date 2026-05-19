@@ -51,10 +51,16 @@ void load_into(Module& m,
 {
     auto t0 = std::chrono::steady_clock::now();
     allocate_storage_on(*m, device, dtype);
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
     auto t1 = std::chrono::steady_clock::now();
     auto stats = load_state_dict_with_prefix(*m, weights, prefix, device, dtype);
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
     auto t2 = std::chrono::steady_clock::now();
     auto ms = [](auto a, auto b) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
@@ -249,6 +255,7 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
 
 CLIPLEncoder& ComponentManager::get_clip_l() {
     if (!clip_l_loaded_) {
+        const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading CLIP-L ({})", device_.str(), label_);
         clip_l_ = CLIPLEncoder();
         tok_clip_l_ = register_load("clip_l",
@@ -267,6 +274,11 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
             },
             [this]{ return module_total_bytes(clip_l_); });
         clip_l_loaded_ = true;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        spdlog::info("[{}] loaded CLIP-L ({}) in {} ms ({:.1f} MiB)",
+                     device_.str(), label_, ms,
+                     module_total_bytes(clip_l_) / (1024.0 * 1024.0));
     }
     if (tok_clip_l_) registry_->touch(tok_clip_l_);
     return clip_l_;
@@ -274,6 +286,7 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
 
 CLIPGEncoder& ComponentManager::get_clip_g() {
     if (!clip_g_loaded_) {
+        const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading CLIP-G ({})", device_.str(), label_);
         clip_g_ = CLIPGEncoder();
         tok_clip_g_ = register_load("clip_g",
@@ -292,6 +305,11 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
             },
             [this]{ return module_total_bytes(clip_g_); });
         clip_g_loaded_ = true;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        spdlog::info("[{}] loaded CLIP-G ({}) in {} ms ({:.1f} MiB)",
+                     device_.str(), label_, ms,
+                     module_total_bytes(clip_g_) / (1024.0 * 1024.0));
     }
     if (tok_clip_g_) registry_->touch(tok_clip_g_);
     return clip_g_;
@@ -299,6 +317,7 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
 
 SDXLUNet& ComponentManager::get_unet() {
     if (!unet_loaded_) {
+        const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading UNet ({})", device_.str(), label_);
         unet_ = SDXLUNet();
         tok_unet_ = register_load("unet",
@@ -317,6 +336,11 @@ SDXLUNet& ComponentManager::get_unet() {
             },
             [this]{ return module_total_bytes(unet_); });
         unet_loaded_ = true;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        spdlog::info("[{}] loaded UNet ({}) in {} ms ({:.1f} MiB)",
+                     device_.str(), label_, ms,
+                     module_total_bytes(unet_) / (1024.0 * 1024.0));
     }
     if (tok_unet_) registry_->touch(tok_unet_);
     return unet_;
@@ -367,21 +391,22 @@ std::size_t ComponentManager::free_vram() const {
     return free_vram_on(device_);
 }
 
-std::size_t ComponentManager::real_size_for(ComponentKind k) {
-    auto& cached = real_sizes_[static_cast<int>(k)];
-    if (cached > 0) return cached;
-    if (!weights_) return fallback_size(k);
-
-    const bool vae_from_override = (k == ComponentKind::VAE) && vae_override_;
-    const SafetensorsFile& source = vae_from_override ? *vae_override_ : *weights_;
-    const char* prefix = vae_from_override ? "" : prefix_for(k);
-    const c10::ScalarType tgt = target_dtype_for(k, inference_dtype_);
+// Free-function: walk a SafetensorsFile and sum tensor bytes for the
+// component, applying target-dtype conversion. Shared by
+// ComponentManager::real_size_for and stage-builder predictions.
+std::size_t sdxl_component_bytes_on_device(
+    const SafetensorsFile& file,
+    ComponentKind kind,
+    c10::ScalarType inference_dtype,
+    bool vae_from_override)
+{
+    const char* prefix = vae_from_override ? "" : prefix_for(kind);
+    const c10::ScalarType tgt = target_dtype_for(kind, inference_dtype);
     const std::size_t tgt_size = c10::elementSize(tgt);
-
     std::size_t total = 0;
-    for (const auto& key : source.keys()) {
+    for (const auto& key : file.keys()) {
         if (*prefix && !starts_with(key, prefix)) continue;
-        auto entry = source.get(key);
+        auto entry = file.get(key);
         if (!entry) continue;
         const bool is_fp = (entry->dtype == "F16" || entry->dtype == "F32" ||
                             entry->dtype == "BF16" || entry->dtype == "F64");
@@ -390,6 +415,18 @@ std::size_t ComponentManager::real_size_for(ComponentKind k) {
         for (int64_t d : entry->shape) numel *= static_cast<std::size_t>(d);
         total += numel * elem;
     }
+    return total;
+}
+
+std::size_t ComponentManager::real_size_for(ComponentKind k) {
+    auto& cached = real_sizes_[static_cast<int>(k)];
+    if (cached > 0) return cached;
+    if (!weights_) return fallback_size(k);
+
+    const bool vae_from_override = (k == ComponentKind::VAE) && vae_override_;
+    const SafetensorsFile& source = vae_from_override ? *vae_override_ : *weights_;
+    const std::size_t total = sdxl_component_bytes_on_device(
+        source, k, inference_dtype_, vae_from_override);
     if (total == 0) return fallback_size(k);
     cached = total;
     return cached;
@@ -423,29 +460,76 @@ void ComponentManager::ensure_vram_for_stage(std::size_t activation_bytes,
     if (free_b >= needed) return;
     const std::size_t deficit = needed - free_b;
 
-    // "Active" set: tokens for components in `keep` that are already loaded
-    // — those we DON'T want evicted to satisfy this stage.
-    std::unordered_set<VRAMRegistry::Token> active;
-    auto add_active = [&](ComponentKind k, VRAMRegistry::Token t){
-        if (keep.count(k) && t != VRAMRegistry::kInvalidToken) active.insert(t);
+    // Two-tier active sets — passed to registry::reserve_for so it
+    // does tiered eviction (stale first, current-model second).
+    //
+    //   hard_active = tokens for components in `keep` that are LOADED.
+    //                 The caller explicitly requires these for THIS
+    //                 step. Registry will not evict them under any
+    //                 circumstance.
+    //
+    //   soft_active = OTHER current-model components that are LOADED
+    //                 but not in `keep`. These are preferred-keep
+    //                 because the next stage / next job will likely
+    //                 need them — but evictable if stale-tier alone
+    //                 can't satisfy the deficit.
+    //
+    // OTHER models' components live in the registry as "stale" and
+    // get evicted FIRST, automatically — they're neither hard_active
+    // nor soft_active here.
+    std::unordered_set<VRAMRegistry::Token> hard_active;
+    std::unordered_set<VRAMRegistry::Token> soft_active;
+    auto add_hard = [&](ComponentKind k, VRAMRegistry::Token t) {
+        if (keep.count(k) && t != VRAMRegistry::kInvalidToken) hard_active.insert(t);
     };
-    add_active(ComponentKind::CLIP_L, tok_clip_l_);
-    add_active(ComponentKind::CLIP_G, tok_clip_g_);
-    add_active(ComponentKind::UNet,   tok_unet_);
-    add_active(ComponentKind::VAE,    tok_vae_);
+    auto add_soft = [&](ComponentKind k, VRAMRegistry::Token t) {
+        if (!keep.count(k) && t != VRAMRegistry::kInvalidToken) soft_active.insert(t);
+    };
+    add_hard(ComponentKind::CLIP_L, tok_clip_l_);
+    add_hard(ComponentKind::CLIP_G, tok_clip_g_);
+    add_hard(ComponentKind::UNet,   tok_unet_);
+    add_hard(ComponentKind::VAE,    tok_vae_);
+    add_soft(ComponentKind::CLIP_L, tok_clip_l_);
+    add_soft(ComponentKind::CLIP_G, tok_clip_g_);
+    add_soft(ComponentKind::UNet,   tok_unet_);
+    add_soft(ComponentKind::VAE,    tok_vae_);
 
-    spdlog::info("[{}] ensure_vram: deficit {:.1f} MiB (need {:.1f} MiB free [act={:.0f} + cudnn={:.0f} + unloaded-keep={:.0f}], "
-                 "have {:.1f} MiB) — asking registry to evict",
+    // Build a human-readable summary of the "why" — what kinds the
+    // caller passed in `keep`, and the in-flight tok_* state. Saves
+    // the operator a code dive when diagnosing eviction logs.
+    std::string keep_summary;
+    auto kn = [&](ComponentKind k, const char* name) {
+        if (keep.count(k)) {
+            if (!keep_summary.empty()) keep_summary += ",";
+            keep_summary += name;
+        }
+    };
+    kn(ComponentKind::CLIP_L, "CLIP_L");
+    kn(ComponentKind::CLIP_G, "CLIP_G");
+    kn(ComponentKind::UNet,   "UNet");
+    kn(ComponentKind::VAE,    "VAE");
+    if (keep_summary.empty()) keep_summary = "<none>";
+
+    spdlog::info("[{}] ensure_vram: deficit {:.1f} MiB for model='{}' keep={{{}}}; "
+                 "need {:.1f} MiB free [act={:.0f} + cudnn={:.0f} + unloaded-keep={:.0f}], "
+                 "have {:.1f} MiB. hard_active={} entr(ies), soft_active={} entr(ies). "
+                 "Asking registry to evict (phase-1: stale; phase-2: same-model fallback)",
                  device_.str(),
                  deficit / (1024.0 * 1024.0),
+                 label_, keep_summary,
                  needed  / (1024.0 * 1024.0),
                  activation_bytes / (1024.0 * 1024.0),
                  cudnn_workspace_bytes_ / (1024.0 * 1024.0),
                  unloaded_keep_bytes / (1024.0 * 1024.0),
-                 free_b  / (1024.0 * 1024.0));
-    const std::size_t freed = registry_->reserve_for(deficit, active);
-    spdlog::info("[{}] ensure_vram: freed {:.1f} MiB",
-                 device_.str(), freed / (1024.0 * 1024.0));
+                 free_b  / (1024.0 * 1024.0),
+                 hard_active.size(), soft_active.size());
+
+    const std::size_t freed = registry_->reserve_for(
+        deficit, hard_active, soft_active);
+    spdlog::info("[{}] ensure_vram: freed {:.1f} MiB (deficit was {:.1f} MiB)",
+                 device_.str(),
+                 freed / (1024.0 * 1024.0),
+                 deficit / (1024.0 * 1024.0));
 }
 
 std::size_t ComponentManager::available_for_activations(

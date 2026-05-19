@@ -1,5 +1,7 @@
 #include "foxburrow/tiled_vae.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <stdexcept>
 #include <vector>

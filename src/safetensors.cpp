@@ -1,6 +1,7 @@
 #include "foxburrow/safetensors.hpp"
 
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/pinned_slot_pool.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -29,6 +30,8 @@ namespace {
 
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path) {
     auto self = std::shared_ptr<SafetensorsFile>(new SafetensorsFile());
+    self->debug_name_ = path.filename().string();
+    const auto t_start = std::chrono::steady_clock::now();
 
     self->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (self->fd_ < 0) throw_errno("open(" + path.string() + ")");
@@ -41,14 +44,24 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
         throw std::runtime_error("File too small to be a safetensors archive: " + path.string());
     }
 
+    // Hint the kernel: we will read this file sequentially front-to-back and
+    // then never again — readahead aggressively, evict pages after we drain
+    // them so we don't blow out the page cache with a 7 GB file.
+    ::posix_fadvise(self->fd_, 0, self->map_size_, POSIX_FADV_SEQUENTIAL);
+    ::posix_fadvise(self->fd_, 0, self->map_size_, POSIX_FADV_WILLNEED);
+
+    const auto t_after_open = std::chrono::steady_clock::now();
+
     self->map_ = ::mmap(nullptr, self->map_size_, PROT_READ, MAP_SHARED, self->fd_, 0);
     if (self->map_ == MAP_FAILED) {
         self->map_ = nullptr;
         throw_errno("mmap");
     }
 
-    // Advise sequential-then-random: header is read once, tensors accessed at random.
-    ::madvise(self->map_, self->map_size_, MADV_RANDOM);
+    // Sequential — we're about to stream the whole file front-to-back into
+    // a pinned buffer. MADV_SEQUENTIAL turns on aggressive readahead.
+    ::madvise(self->map_, self->map_size_, MADV_SEQUENTIAL);
+    const auto t_after_mmap = std::chrono::steady_clock::now();
 
     const auto* bytes = static_cast<const std::byte*>(self->map_);
 
@@ -73,6 +86,8 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
     // Initially point at mmap; we'll redirect to the pinned buffer after the copy.
     self->data_section_ = mmap_data_section;
 
+    const auto t_after_header = std::chrono::steady_clock::now();
+
     // Allocate a pinned host buffer for the *data section* of the file. mmap+
     // cudaHostRegister can fail on some kernels (we hit cudaErrorInvalidValue),
     // so instead we pay an explicit pin allocation + one big memcpy from mmap
@@ -80,19 +95,70 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
     // page-locked memory (~PCIe bandwidth) instead of a synchronous transfer
     // through libtorch's internal staging (~1-3 GB/s, the cause of the
     // multi-second-per-component load times).
-    if (auto err = cudaHostAlloc(&self->pinned_buffer_, data_section_bytes, cudaHostAllocPortable);
-        err != cudaSuccess)
-    {
-        spdlog::warn("cudaHostAlloc({:.2f} GiB) failed: {}. Falling back to pageable transfers (slow).",
-                     data_section_bytes / (1024.0 * 1024.0 * 1024.0), cudaGetErrorString(err));
-        self->pinned_buffer_ = nullptr;
+    auto t_alloc_start = std::chrono::steady_clock::now();
+    bool pool_hit = false;
+    if (auto* pool = pick_pinned_pool_for(data_section_bytes)) {
+        auto slot = pool->acquire(data_section_bytes);
+        if (slot.ptr && slot.id >= 0) {
+            // Pool slot — bookkeep so destructor returns it.
+            self->pinned_buffer_   = slot.ptr;
+            self->pinned_size_     = slot.bytes;
+            self->pinned_pool_     = pool;
+            self->pinned_slot_id_  = slot.id;
+            pool_hit = true;
+        } else if (slot.ptr) {
+            // Ad-hoc fallback from inside the pool (request exceeded slot size,
+            // or no slot free in time). We own the buffer.
+            self->pinned_buffer_   = slot.ptr;
+            self->pinned_size_     = slot.bytes;
+            self->pinned_pool_     = nullptr;
+            self->pinned_slot_id_  = -1;
+        }
     } else {
+        // No pool initialized (early startup / tests). Direct hostAlloc.
+        if (auto err = cudaHostAlloc(&self->pinned_buffer_, data_section_bytes,
+                                     cudaHostAllocPortable);
+            err != cudaSuccess)
+        {
+            spdlog::warn("cudaHostAlloc({:.2f} GiB) failed: {}. Falling back to pageable transfers (slow).",
+                         data_section_bytes / (1024.0 * 1024.0 * 1024.0),
+                         cudaGetErrorString(err));
+            self->pinned_buffer_ = nullptr;
+        } else {
+            self->pinned_size_ = data_section_bytes;
+            self->pinned_pool_ = nullptr;
+            self->pinned_slot_id_ = -1;
+        }
+    }
+    if (self->pinned_buffer_) {
+        const auto t_alloc_end = std::chrono::steady_clock::now();
         std::memcpy(self->pinned_buffer_, mmap_data_section, data_section_bytes);
-        self->pinned_size_ = data_section_bytes;
+        const auto t_copy_end = std::chrono::steady_clock::now();
         self->pinned_data_section_ = static_cast<const std::byte*>(self->pinned_buffer_);
         self->data_section_ = self->pinned_data_section_;
-        spdlog::info("safetensors data pinned: {:.2f} GiB (host page-locked)",
-                     data_section_bytes / (1024.0 * 1024.0 * 1024.0));
+
+        auto ms = [](auto a, auto b) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+        };
+        const auto alloc_ms = ms(t_alloc_start, t_alloc_end);
+        const auto copy_ms  = ms(t_alloc_end,   t_copy_end);
+        const double gib    = data_section_bytes / (1024.0 * 1024.0 * 1024.0);
+        const double gbps   = copy_ms > 0
+            ? (data_section_bytes / 1e9) / (copy_ms / 1000.0)
+            : 0.0;
+        spdlog::info("safetensors[{}] pinned-fill: {:.2f} GiB in {} ms ({:.2f} GB/s) "
+                     "[open+fadvise={}ms mmap={}ms header={}ms slot-acquire={}ms ({})]",
+                     path.filename().string(),
+                     gib, copy_ms, gbps,
+                     ms(t_start,        t_after_open),
+                     ms(t_after_open,   t_after_mmap),
+                     ms(t_after_mmap,   t_after_header),
+                     alloc_ms,
+                     pool_hit ? "pool" : "ad-hoc");
+        // We're done streaming the file — release page-cache pages to RAM.
+        // The pinned buffer is now the source of truth, the mmap is just for
+        // tensor-pointer offsets and never read again after this point.
+        ::posix_fadvise(self->fd_, 0, self->map_size_, POSIX_FADV_DONTNEED);
     }
 
     self->index_.reserve(header.size());
@@ -156,7 +222,15 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
 
 SafetensorsFile::~SafetensorsFile() {
     if (pinned_buffer_) {
-        cudaFreeHost(pinned_buffer_);
+        if (pinned_pool_) {
+            spdlog::debug("safetensors[{}]: releasing slot {} ({:.2f} GiB) back to pool",
+                          debug_name_, pinned_slot_id_,
+                          pinned_size_ / (1024.0 * 1024.0 * 1024.0));
+            pinned_pool_->release(PinnedSlotPool::Slot{
+                pinned_buffer_, pinned_size_, pinned_slot_id_});
+        } else {
+            cudaFreeHost(pinned_buffer_);
+        }
     }
     if (map_ && map_ != MAP_FAILED) {
         if (host_registered_) {

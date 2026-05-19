@@ -3,6 +3,7 @@
 #include "foxburrow/regional.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
@@ -204,12 +205,37 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
             //   negatives), or standard SDPA with uncond_text_embeds
             //   (shared negative)
             const auto B = x.size(0);
+            // Run an extra non-regional SDPA on `qsrc` using the base
+            // prompt's K/V (state->base_embeds). Returns [1, seq, inner]
+            // pre-to_out. Used only when ADDBASE is active.
+            auto base_attn_for = [&](const torch::Tensor& qsrc) -> torch::Tensor {
+                const auto H = num_heads_;
+                const auto D = head_dim_;
+                const auto Tq = qsrc.size(1);
+                const auto& bex = state->base_embeds;
+                const auto Tk = bex.size(1);
+                auto q = to_q->forward(qsrc).view({1, Tq, H, D}).transpose(1, 2);
+                auto k = to_k->forward(bex).view({1, Tk, H, D}).transpose(1, 2);
+                auto v = to_v->forward(bex).view({1, Tk, H, D}).transpose(1, 2);
+                auto a = at::scaled_dot_product_attention(
+                    q, k, v, /*attn_mask=*/{}, 0.0, /*is_causal=*/false);
+                return a.transpose(1, 2).contiguous().view({1, Tq, H * D});
+            };
             if (B == 2) {
                 auto uncond_hs = x.slice(0, 0, 1);
                 auto cond_hs   = x.slice(0, 1, 2);
                 auto cond_out  = forward_regional_single_(cond_hs,
                                                           state->region_embeds,
                                                           state);
+                // ADDBASE blend on the cond side only (the uncond side
+                // uses the shared negative which the base shouldn't
+                // override). One extra SDPA against base_embeds, then
+                //   cond_out = cond_out*(1-r) + base_out*r
+                if (state->base_embeds.defined() && state->base_ratio > 0.0f) {
+                    auto base_out = base_attn_for(cond_hs);
+                    const float r = state->base_ratio;
+                    cond_out = cond_out * (1.0f - r) + base_out * r;
+                }
                 torch::Tensor uncond_out;
                 if (state->uncond_region_embeds.defined()) {
                     uncond_out = forward_regional_single_(uncond_hs,
@@ -237,6 +263,11 @@ torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::T
             // Single-sample fallback (no CFG batching).
             if (B == 1) {
                 auto out = forward_regional_single_(x, state->region_embeds, state);
+                if (state->base_embeds.defined() && state->base_ratio > 0.0f) {
+                    auto base_out = base_attn_for(x);
+                    const float r = state->base_ratio;
+                    out = out * (1.0f - r) + base_out * r;
+                }
                 return to_out->forward(out);
             }
             // Anything else (B>2) doesn't happen in this pipeline; fall
@@ -738,13 +769,19 @@ SDXLUNet build_unet_from_safetensors(SafetensorsFile& weights, torch::Device dev
     auto m = SDXLUNet();
     auto t_to = std::chrono::steady_clock::now();
     m->to(device, dtype);
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
     auto t_load = std::chrono::steady_clock::now();
     auto stats = load_state_dict_with_prefix(
         *m, weights,
         "model.diffusion_model.",
         device, dtype);
-    if (device.is_cuda()) cudaDeviceSynchronize();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
     auto t_done = std::chrono::steady_clock::now();
 
     auto ms = [](auto a, auto b) {

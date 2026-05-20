@@ -122,6 +122,17 @@ struct DefaultsConfig {
     int cache_interval        = 1;
     int cache_branch_id       = 1;
     int hires_cache_interval  = 1;
+    // Z-Image DiT block-streaming prefetch depth: how many block weight
+    // loads the prefetcher keeps in flight ahead of the forward loop.
+    // 1 = sequential (legacy), 2 = full PCIe/compute overlap (recommended),
+    // 3+ = extra slots for variance smoothing — empirically WORSE on this
+    // fleet because CUDA caching allocator overhead beats the variance
+    // win. Empirical bench (z_image_turbo_bf16 / 1024² / 10-step):
+    //   5080: D=1 10.32s, D=2 10.32s, D=3 10.32s, D=4 10.35s
+    //   4070S: D=1 17.91s, D=2 17.11s, D=3 17.96s, D=4 18.00s
+    // FOXBURROW_PREFETCH_DEPTH env var overrides this for one-off
+    // debugging — not for production tuning.
+    int prefetch_depth        = 2;
 };
 
 // What this card primarily serves. Drives the endpoint-aware router.
@@ -180,6 +191,7 @@ struct GpuConfig {
     std::optional<int> cudnn_workspace_mib;
     std::optional<int> max_input_edge;
     std::optional<int> max_output_edge;
+    std::optional<int> prefetch_depth;
 };
 
 // Per-family default VAE overrides. Each entry is either a bare stem
@@ -271,6 +283,9 @@ inline int eff_upscale_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
 }
 inline int eff_cudnn_workspace_mib(const GpuConfig& g, const DefaultsConfig& d) {
     return g.cudnn_workspace_mib.value_or(d.cudnn_workspace_mib);
+}
+inline int eff_prefetch_depth(const GpuConfig& g, const DefaultsConfig& d) {
+    return g.prefetch_depth.value_or(d.prefetch_depth);
 }
 inline int eff_max_input_edge(const GpuConfig& g, const DefaultsConfig& d) {
     return g.max_input_edge.value_or(d.max_input_edge);

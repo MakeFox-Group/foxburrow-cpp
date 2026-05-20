@@ -37,6 +37,12 @@ public:
     void invalidate_loaded() override;
     GeneratedImage generate(const GenerateRequest& req) override;
 
+    // Per-card BlockPrefetcher depth, passed to S3DiT's streaming source
+    // when load_dit() runs. 0 = auto-tune from VRAM headroom. Set by the
+    // dispatcher at pipeline creation time from the INI's
+    // [GPU-...] prefetch_depth (with [defaults] fallback).
+    void set_dit_prefetch_depth(int n);
+
     // ────────────────────────────────────────────────────────────────────
     // Stage-DAG accessors — used by zimage_stages.cpp when the stage
     // scheduler decomposes a Z-Image generate into per-op stages. The

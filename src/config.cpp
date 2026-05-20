@@ -406,6 +406,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.vae_tile_batch        = get_or<int>(*s, "vae_tile_batch",        c.defaults.vae_tile_batch);
         c.defaults.upscale_tile_batch    = get_or<int>(*s, "upscale_tile_batch",    c.defaults.upscale_tile_batch);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
+        c.defaults.prefetch_depth        = get_or<int>(*s, "prefetch_depth",        c.defaults.prefetch_depth);
         c.defaults.max_input_edge        = get_or<int>(*s, "max_input_edge",        c.defaults.max_input_edge);
         c.defaults.max_output_edge       = get_or<int>(*s, "max_output_edge",       c.defaults.max_output_edge);
         c.defaults.cache_interval        = get_or<int>(*s, "cache_interval",        c.defaults.cache_interval);
@@ -472,6 +473,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         g.vae_tile_batch        = get_opt_int(s, "vae_tile_batch");
         g.upscale_tile_batch    = get_opt_int(s, "upscale_tile_batch");
         g.cudnn_workspace_mib   = get_opt_int(s, "cudnn_workspace_mib");
+        g.prefetch_depth        = get_opt_int(s, "prefetch_depth");
         g.max_input_edge        = get_opt_int(s, "max_input_edge");
         g.max_output_edge       = get_opt_int(s, "max_output_edge");
         c.gpus.push_back(std::move(g));

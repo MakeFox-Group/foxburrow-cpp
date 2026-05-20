@@ -7,6 +7,7 @@
 #include <torch/torch.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,6 +35,10 @@ struct DiTStreamingSource {
     // Optional LoRAs to merge into each block after the base weights load.
     // Empty = no LoRA. Applied additively in fp32 then cast back to dtype.
     std::vector<ZImageLora> loras;
+    // BlockPrefetcher depth (0 = auto-tune from VRAM headroom).
+    // Resolved by the dispatcher from the per-GPU INI value
+    // (`[GPU-...] prefetch_depth`) falling back to `[defaults] prefetch_depth`.
+    int prefetch_depth = 0;
     bool enabled() const { return file != nullptr; }
 };
 
@@ -171,6 +176,13 @@ TORCH_MODULE(ZCapEmbedder);
 //
 // Returns velocity prediction [B, 16, H_lat, W_lat] (same dtype as x).
 struct S3DiTImpl : torch::nn::Module {
+    // Destructor declared (not = default in header) so the auto-generated
+    // unique_ptr<BlockPrefetcher>::~unique_ptr<> doesn't need
+    // BlockPrefetcher to be complete in this header — it's defined out-
+    // of-line in s3_dit.cpp where the full BlockPrefetcher header is
+    // visible.
+    ~S3DiTImpl();
+
     S3DiTImpl(int dim = 3840,
               int num_heads = 30,
               int num_layers = 30,
@@ -219,6 +231,9 @@ struct S3DiTImpl : torch::nn::Module {
     std::vector<int> axes_lens_;
 
     DiTStreamingSource streamer_;
+    // Forward-declared so the header doesn't drag in cuda_runtime / event
+    // machinery. Lives in s3_dit.cpp.
+    std::unique_ptr<class BlockPrefetcher> prefetcher_;
 };
 TORCH_MODULE(S3DiT);
 

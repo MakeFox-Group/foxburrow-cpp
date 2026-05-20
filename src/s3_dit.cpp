@@ -1,5 +1,6 @@
 #include "foxburrow/s3_dit.hpp"
 
+#include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 
 #include <cuda_runtime.h>
@@ -142,6 +143,12 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
     }
 }
 
+// Forward decl — defined below stream_load_block. Applies any Z-Image
+// LoRAs that match the block's prefix; no-op for refiner blocks.
+void apply_block_loras(torch::nn::Module& block,
+                       const DiTStreamingSource& src,
+                       const std::string& block_prefix);
+
 // Allocate fresh GPU storage on each param of `block` (using its current shape,
 // which we preserve across the unload/load cycle), then load the actual weights
 // from the safetensors source via load_state_dict.
@@ -182,26 +189,30 @@ void stream_load_block(torch::nn::Module& block,
         }
     }
 
-    // Phase 3: apply LoRAs (if any). The LoRA file keys are
-    //   diffusion_model.<block_prefix><target>.lora_{A,B}.weight
-    // — we only target the main `layers.N.` stack; refiners are skipped silently
-    // since the LoRAs in the wild don't contain them.
-    if (!src.loras.empty() && block_prefix.rfind("layers.", 0) == 0) {
-        // ZAttention hidden dim = qkv_out_dim / 3.
-        int dim = 0;
-        for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-            if (kv.key() == "attention.qkv.weight" && kv.value().defined()) {
-                dim = static_cast<int>(kv.value().size(0) / 3);
-                break;
-            }
+    apply_block_loras(block, src, block_prefix);
+}
+
+// Public helper — apply Z-Image LoRAs to a block. Extracted from the
+// streaming loader so the prefetcher path can call it after waiting on
+// the async load event (LoRAs need the just-loaded weights present, then
+// run a few small matmuls on the compute stream).
+void apply_block_loras(torch::nn::Module& block,
+                       const DiTStreamingSource& src,
+                       const std::string& block_prefix)
+{
+    if (src.loras.empty() || block_prefix.rfind("layers.", 0) != 0) return;
+    int dim = 0;
+    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
+        if (kv.key() == "attention.qkv.weight" && kv.value().defined()) {
+            dim = static_cast<int>(kv.value().size(0) / 3);
+            break;
         }
-        if (dim > 0) {
-            const std::string lora_prefix = "diffusion_model." + block_prefix;
-            for (const auto& lora : src.loras) {
-                apply_one_zimage_lora_to_block(block, lora_prefix, *lora.file,
-                                               lora.scale, src.device, dim, lora.name);
-            }
-        }
+    }
+    if (dim <= 0) return;
+    const std::string lora_prefix = "diffusion_model." + block_prefix;
+    for (const auto& lora : src.loras) {
+        apply_one_zimage_lora_to_block(block, lora_prefix, *lora.file,
+                                       lora.scale, src.device, dim, lora.name);
     }
 }
 
@@ -503,6 +514,8 @@ torch::Tensor ZCapEmbedderImpl::forward(const torch::Tensor& cap) {
 }
 
 // ---------- S3DiT ----------
+S3DiTImpl::~S3DiTImpl() = default;
+
 S3DiTImpl::S3DiTImpl(int dim, int num_heads, int num_layers, int n_refiner_layers,
                      int intermediate, int in_channels, int patch_size,
                      int cap_feat_dim, int t_freq_dim, int adaln_in_dim,
@@ -672,28 +685,98 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     t_freq = t_freq.to(dtype);
     auto adaln = t_embedder->forward(t_freq);                   // [B, adaln_in_dim]
 
-    // ---- 7) Refine context (modulation=false, no adaln).
-    torch::Tensor empty_adaln;
-    for (std::size_t i = 0; i < context_refiner->size(); ++i) {
-        auto& block = *context_refiner[i];
-        if (streamer_.enabled()) {
-            stream_load_block(block, "context_refiner." + std::to_string(i) + ".", streamer_);
-        }
-        cap_tok = block.as<ZBlockImpl>()->forward(
-            cap_tok, cap_cos, cap_sin, empty_adaln, cap_mask);
-        if (streamer_.enabled()) stream_unload_block(block);
+    // ---- Prefetcher init (lazy, once per pipeline lifetime).
+    // The prefetcher overlaps each block's H→D weight load with the
+    // PREVIOUS block's forward compute. Without it, PCIe and SMs run
+    // sequentially (one half-utilized while the other works).
+    // FOXBURROW_PREFETCH_DEPTH=1 disables the overlap (1-block window
+    // = legacy behavior); used by the benchmark to measure the
+    // speedup attributable to prefetching.
+    if (streamer_.enabled() && !prefetcher_) {
+        prefetcher_ = std::make_unique<BlockPrefetcher>(
+            streamer_.device, streamer_.dtype);
+        prefetcher_->configure(streamer_.file, streamer_.mapper);
+        // Per-GPU INI value (resolved by the dispatcher into
+        // streamer_.prefetch_depth). 0 = auto-tune.
+        prefetcher_->configure_lookahead(*context_refiner[0],
+                                         streamer_.prefetch_depth);
+        if (noise_refiner->size() > 0)
+            prefetcher_->configure_lookahead(*noise_refiner[0],
+                                             streamer_.prefetch_depth);
+        if (layers->size() > 0)
+            prefetcher_->configure_lookahead(*layers[0],
+                                             streamer_.prefetch_depth);
     }
 
-    // ---- 8) Refine noise (modulation=true).
-    for (std::size_t i = 0; i < noise_refiner->size(); ++i) {
-        auto& block = *noise_refiner[i];
-        if (streamer_.enabled()) {
-            stream_load_block(block, "noise_refiner." + std::to_string(i) + ".", streamer_);
+    auto run_block_group = [&](torch::nn::ModuleList& group,
+                                const std::string& prefix_kind,
+                                auto block_forward_fn)
+    {
+        const int N = static_cast<int>(group->size());
+        if (!streamer_.enabled() || !prefetcher_) {
+            // Fall-through: legacy non-prefetched path. Kept so tests
+            // and configurations without a streamer still work.
+            for (int i = 0; i < N; ++i) {
+                block_forward_fn(*group[i]);
+            }
+            return;
         }
-        x_tok = block.as<ZBlockImpl>()->forward(
-            x_tok, img_cos, img_sin, adaln, img_mask);
-        if (streamer_.enabled()) stream_unload_block(block);
-    }
+
+        prefetcher_->reset();
+        const int D = std::min(prefetcher_->lookahead(), N);
+
+        // Pre-prime the pipeline: kick off the first D loads. They
+        // start streaming H→D on the copy CUDA stream immediately.
+        for (int j = 0; j < D; ++j) {
+            prefetcher_->prefetch(*group[j],
+                prefix_kind + std::to_string(j) + ".");
+        }
+
+        for (int i = 0; i < N; ++i) {
+            // Compute stream waits for block i's load event. Front-of-
+            // queue is always the oldest outstanding prefetch (= block i).
+            prefetcher_->wait_for_next();
+
+            // LoRAs need just-loaded weights present; apply on compute
+            // stream after the event has been waited on.
+            apply_block_loras(*group[i], streamer_,
+                prefix_kind + std::to_string(i) + ".");
+
+            // Forward on the compute stream.
+            block_forward_fn(*group[i]);
+
+            // Issue the next prefetch (block i+D) on the copy stream.
+            const int next = i + D;
+            if (next < N) {
+                prefetcher_->prefetch(*group[next],
+                    prefix_kind + std::to_string(next) + ".");
+            }
+
+            // Release block i's GPU storage. libtorch's caching
+            // allocator defers the actual free until in-flight ops
+            // on this storage complete, so this is safe even though
+            // the compute stream may still be running block i's
+            // forward asynchronously.
+            stream_unload_block(*group[i]);
+        }
+        // No-op when queue is empty; drains any stragglers.
+        prefetcher_->synchronize();
+    };
+
+    // ---- 7) Refine context (modulation=false, no adaln).
+    torch::Tensor empty_adaln;
+    run_block_group(context_refiner, "context_refiner.",
+        [&](torch::nn::Module& blk) {
+            cap_tok = blk.as<ZBlockImpl>()->forward(
+                cap_tok, cap_cos, cap_sin, empty_adaln, cap_mask);
+        });
+
+    // ---- 8) Refine noise (modulation=true).
+    run_block_group(noise_refiner, "noise_refiner.",
+        [&](torch::nn::Module& blk) {
+            x_tok = blk.as<ZBlockImpl>()->forward(
+                x_tok, img_cos, img_sin, adaln, img_mask);
+        });
 
     // ---- 9) Concat into unified sequence.  Basic mode is [x | cap] per the
     // DiffSynth reference (`_build_unified_sequence`).  Get the order wrong
@@ -704,15 +787,11 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     torch::Tensor u_mask;   // undefined → SDPA runs unmasked
 
     // ---- 10) Main transformer.
-    for (std::size_t i = 0; i < layers->size(); ++i) {
-        auto& block = *layers[i];
-        if (streamer_.enabled()) {
-            stream_load_block(block, "layers." + std::to_string(i) + ".", streamer_);
-        }
-        unified = block.as<ZBlockImpl>()->forward(
-            unified, u_cos, u_sin, adaln, u_mask);
-        if (streamer_.enabled()) stream_unload_block(block);
-    }
+    run_block_group(layers, "layers.",
+        [&](torch::nn::Module& blk) {
+            unified = blk.as<ZBlockImpl>()->forward(
+                unified, u_cos, u_sin, adaln, u_mask);
+        });
 
     // ---- 11) Final layer + unpatchify (image tokens only).
     // Unpatchify reverses the channel-innermost layout:

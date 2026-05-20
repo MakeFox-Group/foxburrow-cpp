@@ -1,0 +1,298 @@
+#include "foxburrow/block_prefetcher.hpp"
+
+#include "foxburrow/dtype.hpp"
+#include "foxburrow/safetensors.hpp"
+#include "foxburrow/vram_registry.hpp"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cstdlib>
+
+namespace foxburrow {
+
+namespace {
+
+// Bytes a block would occupy on GPU at the target inference dtype. Walks
+// the module's params + buffers (non-recursive vs recursive doesn't matter
+// here, named_parameters with recurse=true covers everything).
+std::size_t module_bytes_at_dtype(torch::nn::Module& m, c10::ScalarType dtype) {
+    std::size_t total = 0;
+    const auto fp_elem = c10::elementSize(dtype);
+    for (auto& kv : m.named_parameters(/*recurse=*/true)) {
+        auto& t = kv.value();
+        if (!t.defined()) continue;
+        std::size_t numel = 1;
+        for (auto d : t.sizes()) numel *= static_cast<std::size_t>(d);
+        const auto elem = at::isFloatingType(t.scalar_type()) ? fp_elem
+                                                              : c10::elementSize(t.scalar_type());
+        total += numel * elem;
+    }
+    for (auto& kv : m.named_buffers(/*recurse=*/true)) {
+        auto& t = kv.value();
+        if (!t.defined()) continue;
+        std::size_t numel = 1;
+        for (auto d : t.sizes()) numel *= static_cast<std::size_t>(d);
+        total += numel * c10::elementSize(t.scalar_type());
+    }
+    return total;
+}
+
+}  // namespace
+
+BlockPrefetcher::BlockPrefetcher(torch::Device device, c10::ScalarType inference_dtype)
+    : device_(device), dtype_(inference_dtype) {}
+
+BlockPrefetcher::~BlockPrefetcher() = default;
+
+void BlockPrefetcher::configure(SafetensorsFile* file, KeyMapper mapper) {
+    file_ = file;
+    mapper_ = std::move(mapper);
+}
+
+// ---------------------------------------------------------------------------
+// Eviction-aware depth selection.
+//
+// We pick depth D in [1..6] that maximizes the net benefit of prefetching:
+//
+//   net(D) = pipeline_gain(D) - eviction_cost(D)
+//
+// pipeline_gain(D) — bench-derived, this fleet (z_image_turbo_bf16 / 1024²
+//   / 10-step / PCIe Gen3):
+//     • D=1: 0 (no overlap — sequential load + forward)
+//     • D=2: ~6 s (full 2-way PCIe/compute overlap, saturates the bus)
+//     • D=3+: 0 incremental (CUDA caching allocator overhead beats variance
+//       smoothing; bench showed D=3 .. D=4 a slight LOSS vs D=2)
+//
+// eviction_cost(D) — uses VRAMRegistry::estimate_eviction to predict the
+//   reload-ms cost of any models we'd have to displace from this GPU to
+//   make room for `(D-1) × block_bytes` of extra resident scratch beyond
+//   what's currently free. Honors pinned components (registry excludes
+//   them from the eviction set) — so a misconfigured INI value can't
+//   force eviction of JTP-3, sd-vae-fp16-fix, or any operator-pinned
+//   model. If even evicting everything evictable still can't satisfy
+//   the depth, that D is infeasible and skipped.
+//
+// The formula uses a 1.5 GiB activation reserve — enough to cover the
+// 1024² Z-Image working set with margin. Larger image sizes will see a
+// smaller free pool and (correctly) pick smaller depths.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Bench-derived pipeline gain estimate. Keyed to D=2 being the steady-
+// state win; D=3+ saturated (CUDA allocator overhead dominates any
+// variance-smoothing benefit). Numbers are in ms saved over the
+// no-prefetch (D=1) baseline.
+double estimated_pipeline_gain_ms(int D) {
+    // From bench: 5080 went 10.32s with D=2, vs 16.74s baseline (D=1) —
+    // 6.4 s saved. 4070S went 17.11s with D=2 vs 28.5s baseline —
+    // 11.4 s saved. Take the SMALLER of the two as conservative.
+    constexpr double kFullPipelineGainMs = 6000.0;
+    if (D <= 1) return 0.0;
+    return kFullPipelineGainMs;   // saturates at D=2
+}
+
+}  // namespace
+
+void BlockPrefetcher::configure_lookahead(torch::nn::Module& sample_block,
+                                          int requested)
+{
+    const std::size_t b = module_bytes_at_dtype(sample_block, dtype_);
+    largest_block_bytes_ = std::max(largest_block_bytes_, b);
+
+    // Resolution order: env (debug) > eviction-aware net-benefit formula.
+    if (const char* env = std::getenv("FOXBURROW_PREFETCH_DEPTH"); env && *env) {
+        const int n = std::atoi(env);
+        if (n >= 1 && n <= 32) {
+            lookahead_ = n;
+            spdlog::info("BlockPrefetcher[{}]: lookahead={} (env override)",
+                         device_.str(), lookahead_);
+            return;
+        }
+    }
+
+    if (!device_.is_cuda() || largest_block_bytes_ == 0) {
+        lookahead_ = std::max(1, requested);
+        return;
+    }
+
+    // Activation + cuDNN reserve — sized for 1024² Z-Image (matches bench).
+    // Larger images would need a bigger reserve; conservative is fine here
+    // because we err toward LESS prefetch, not too much.
+    constexpr std::size_t kReserveBytes = 1536ULL * 1024 * 1024;
+    std::size_t free_b = 0, total_b = 0;
+    {
+        c10::cuda::CUDAGuard g(device_);
+        cudaMemGetInfo(&free_b, &total_b);
+    }
+    const std::size_t headroom = (free_b > kReserveBytes) ? (free_b - kReserveBytes) : 0;
+
+    // Operator's requested upper bound. 0 = no ceiling (let formula pick freely).
+    const int max_d = (requested > 0) ? std::min(requested, 6) : 6;
+
+    auto* reg = vram_registry_for(device_);
+
+    // Net-benefit scan. Pick the D that maximizes (gain - cost). Walk in
+    // increasing order; the first D that exceeds the running max is kept.
+    int best_d = 1;
+    double best_net = 0.0;
+    std::string best_reason = "D=1 baseline";
+
+    for (int D = 1; D <= max_d; ++D) {
+        const std::size_t needed = static_cast<std::size_t>(D) * largest_block_bytes_;
+        std::size_t deficit = (needed > headroom) ? (needed - headroom) : 0;
+        double eviction_ms = 0.0;
+        bool feasible = true;
+        if (deficit > 0) {
+            if (!reg) {
+                // No registry available — fall back to a flat "1 ms per MiB
+                // to reload" cost estimate (matches the registry's default
+                // formula). Conservative: discourages eviction without
+                // knowing what's actually evictable.
+                eviction_ms = (deficit / (1024.0 * 1024.0));
+            } else {
+                auto est = reg->estimate_eviction(deficit, {}, {});
+                if (!est.sufficient) {
+                    feasible = false;
+                } else {
+                    eviction_ms = est.reload_cost_ms;
+                }
+            }
+        }
+        if (!feasible) continue;
+
+        const double gain = estimated_pipeline_gain_ms(D);
+        const double net  = gain - eviction_ms;
+        if (net > best_net + 1e-3) {   // small epsilon so we DON'T flip on ties
+            best_net = net;
+            best_d   = D;
+            best_reason = (deficit == 0)
+                ? "fits in headroom"
+                : "evict-cost " + std::to_string(static_cast<int>(eviction_ms)) +
+                  " ms < gain " + std::to_string(static_cast<int>(gain)) + " ms";
+        }
+    }
+
+    lookahead_ = best_d;
+    spdlog::info("BlockPrefetcher[{}]: lookahead={} (block≈{:.1f} MiB, "
+                 "free={:.1f} GiB, reserve={:.1f} GiB, headroom={:.1f} GiB; "
+                 "INI cap={}; reason: {})",
+                 device_.str(), lookahead_,
+                 largest_block_bytes_ / (1024.0 * 1024.0),
+                 free_b   / (1024.0 * 1024.0 * 1024.0),
+                 kReserveBytes / (1024.0 * 1024.0 * 1024.0),
+                 headroom / (1024.0 * 1024.0 * 1024.0),
+                 requested > 0 ? std::to_string(requested) : std::string("auto"),
+                 best_reason);
+}
+
+void BlockPrefetcher::set_lookahead(int n) {
+    lookahead_ = std::max(1, n);
+}
+
+void BlockPrefetcher::reset() {
+    // Drain in-flight events so a new block-group starts with an empty
+    // pipeline. Synchronize first (it's cheap when there's nothing to
+    // wait on) so we don't keep stale events that point at storage
+    // that's about to be reassigned.
+    if (!events_.empty()) {
+        synchronize();
+    }
+}
+
+void BlockPrefetcher::synchronize() {
+    while (!events_.empty()) {
+        events_.front().synchronize();
+        events_.pop_front();
+    }
+}
+
+void BlockPrefetcher::allocate_storage_(torch::nn::Module& block) {
+    torch::NoGradGuard ng;
+    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
+        auto& t = kv.value();
+        if (!t.defined() || t.numel() == 0) continue;
+        const auto tdt = at::isFloatingType(t.scalar_type()) ? dtype_ : t.scalar_type();
+        t.set_data(at::empty(t.sizes(),
+                             at::TensorOptions().device(device_).dtype(tdt)));
+    }
+    // Buffers (e.g. RoPE caches) — handled the same way.
+    for (auto& kv : block.named_buffers(/*recurse=*/true)) {
+        auto& t = kv.value();
+        if (!t.defined() || t.numel() == 0) continue;
+        t.set_data(at::empty(t.sizes(),
+                             at::TensorOptions().device(device_).dtype(t.scalar_type())));
+    }
+}
+
+void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
+                                    const std::string& block_prefix)
+{
+    // Per-param: read from the file's pinned host buffer, cudaMemcpyAsync
+    // to GPU storage. The CUDAStreamGuard above this scope has redirected
+    // the current stream to copy_stream_ so libtorch's at::Tensor::copy_
+    // and any aten ops we hit (dtype conversions) all run on copy_stream_.
+    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
+        auto& dst = kv.value();
+        if (!dst.defined() || dst.numel() == 0) continue;
+        const std::string rel = kv.key();
+        const std::string full_relkey = block_prefix + rel;
+        auto mapped = mapper_ ? mapper_(full_relkey) : std::optional<std::string>(full_relkey);
+        if (!mapped) continue;
+        auto entry = file_->get(*mapped);
+        if (!entry) continue;
+        // Same dtype: direct async copy from pinned host (fastest path).
+        if (safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type()) {
+            const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
+            cudaMemcpyAsync(dst.data_ptr(), entry->data, entry->bytes,
+                            cudaMemcpyHostToDevice, stream.stream());
+            continue;
+        }
+        // Dtype convert: libtorch's copy_(non_blocking=true) honors the
+        // current stream and runs the conversion on it.
+        auto src_t = file_->materialize(*mapped);
+        dst.data().copy_(src_t, /*non_blocking=*/true);
+    }
+}
+
+void BlockPrefetcher::prefetch(torch::nn::Module& block,
+                               const std::string& block_prefix)
+{
+    if (!file_) return;
+
+    // Lazy stream creation — needs a CUDA context, which only exists
+    // after the first CUDAGuard has run on this device.
+    if (!copy_stream_.has_value()) {
+        c10::cuda::CUDAGuard g(device_);
+        copy_stream_ = at::cuda::getStreamFromPool(/*isHighPriority=*/false,
+                                                    device_.index());
+    }
+
+    // Allocate the block's GPU storage. Doing the alloc on the COPY
+    // stream is important — set_data + at::empty submit work to the
+    // current stream, and we want subsequent copies (also on copy_stream)
+    // to see those allocations as ordered before them.
+    c10::cuda::CUDAStreamGuard guard(*copy_stream_);
+    allocate_storage_(block);
+    issue_copies_(block, block_prefix);
+
+    // Record an event so the compute side knows when the load is done.
+    at::cuda::CUDAEvent ev;
+    ev.record(*copy_stream_);
+    events_.push_back(std::move(ev));
+}
+
+void BlockPrefetcher::wait_for_next() {
+    if (events_.empty()) return;
+    // Make the CURRENT compute stream wait for the front-of-queue event.
+    // Note: block(stream) is the cuda-stream-wait-for-event op — submits
+    // a wait to the compute stream, doesn't sync the host.
+    events_.front().block(at::cuda::getCurrentCUDAStream(device_.index()));
+    events_.pop_front();
+}
+
+}  // namespace foxburrow

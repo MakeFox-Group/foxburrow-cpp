@@ -232,6 +232,10 @@ struct ZImagePipeline::Impl {
     bool             vae_loaded = false;
     VRAMRegistry::Token tok_vae = VRAMRegistry::kInvalidToken;
 
+    // Set by the dispatcher from the per-GPU INI value before load_dit()
+    // runs. 0 = auto-tune. See ZImagePipeline::set_dit_prefetch_depth.
+    int dit_prefetch_depth = 0;
+
     Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& tok)
         : device(d), inference_dtype(dt), tokenizer(tok) {}
 
@@ -442,6 +446,7 @@ struct ZImagePipeline::Impl {
         src.mapper = mapper;   // shares the same prefix-aware mapper
         src.device = device;
         src.dtype = inference_dtype;
+        src.prefetch_depth = dit_prefetch_depth;  // 0 = auto
         dit->set_streaming_source(std::move(src));
 
         dit_loaded = true;
@@ -482,6 +487,10 @@ void ZImagePipeline::set_bundle(Bundle bundle) {
                  impl_->bundle.primary ? "ok" : "missing",
                  impl_->bundle.vae ? "ok" : "missing",
                  impl_->bundle.text_encoder ? "ok" : "missing");
+}
+
+void ZImagePipeline::set_dit_prefetch_depth(int n) {
+    impl_->dit_prefetch_depth = std::max(0, n);
 }
 
 void ZImagePipeline::invalidate_loaded() {

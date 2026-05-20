@@ -1,0 +1,112 @@
+#pragma once
+
+// BlockPrefetcher — multi-slot async stream-ahead for layer-by-layer
+// streaming models (Z-Image S3-DiT, Qwen3 text encoder).
+//
+// The streaming pattern these models use ("load block N, forward block N,
+// drop block N, repeat") wastes the PCIe bus during compute and the GPU
+// SMs during transfer. With this prefetcher, the next K block weights are
+// loaded asynchronously on a dedicated copy CUDA stream while the
+// compute stream forwards the current block. cudaEvents synchronize
+// "weights ready" before the compute stream actually starts forward on
+// that block.
+//
+// Auto-sized lookahead:
+//   At startup the prefetcher measures the largest block's byte
+//   footprint (param sizes × inference dtype), queries free VRAM via
+//   cudaMemGetInfo, and computes a lookahead depth that leaves headroom
+//   for activations, cuDNN workspace, and the rest of the runtime's
+//   working set. Clamped to a sensible [1..6] range. Override at
+//   runtime with `FOXBURROW_PREFETCH_DEPTH=N` if you want to pin it.
+//
+// Memory cost: `lookahead × per_block_bytes` of additional resident
+// GPU storage relative to non-prefetched streaming. e.g. DiT with
+// 325 MiB blocks at depth=3 ≈ 1 GiB extra. Cheap for what it buys.
+
+#include <torch/torch.h>
+#include <ATen/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDAStream.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <optional>
+#include <string>
+
+namespace foxburrow {
+
+class SafetensorsFile;
+
+class BlockPrefetcher {
+public:
+    using KeyMapper = std::function<std::optional<std::string>(const std::string&)>;
+
+    BlockPrefetcher(torch::Device device, c10::ScalarType inference_dtype);
+    ~BlockPrefetcher();
+
+    BlockPrefetcher(const BlockPrefetcher&) = delete;
+    BlockPrefetcher& operator=(const BlockPrefetcher&) = delete;
+
+    // Tell the prefetcher about the data source. `mapper` translates
+    // (block_prefix + relative_param_name) → full safetensors key.
+    void configure(SafetensorsFile* file, KeyMapper mapper);
+
+    // Pre-flight: pick a lookahead depth. Resolution order:
+    //   1. `FOXBURROW_PREFETCH_DEPTH` env var (debug override; clamped to [1..32]).
+    //   2. `requested` if > 0 (the INI value: [defaults] prefetch_depth or
+    //      [GPU-...] prefetch_depth, resolved by the dispatcher). Capped at
+    //      `floor((free_vram - 2 GiB activation reserve) / block_bytes)` so
+    //      a misconfigured INI can't force eviction of pinned components.
+    //   3. `requested == 0` → auto-tune from VRAM headroom (3 GiB reserve,
+    //      clamped to [1..6]).
+    // May be called more than once with different sample blocks; the
+    // largest seen block_bytes wins (covers the worst-case slot size).
+    // Pure read; no GPU allocation.
+    void configure_lookahead(torch::nn::Module& sample_block, int requested = 0);
+
+    int  lookahead() const { return lookahead_; }
+    void set_lookahead(int n);   // manual override (mostly for benching)
+
+    // Reset prefetch state when switching block groups (e.g. moving
+    // from context_refiner.* to layers.*). Drains any in-flight cuda
+    // events so the new group starts with an empty pipeline.
+    void reset();
+
+    // Issue an async load: allocate fresh GPU storage on each of `block`'s
+    // params (sized for the dtype), then queue cudaMemcpyAsync from the
+    // file's pinned host buffer on the copy stream. Records a cudaEvent
+    // so a later wait_for() knows when the load is complete.
+    //
+    // The `block_prefix` is the per-block path component (e.g.
+    // "layers.5." or "context_refiner.0.") — the mapper composes it
+    // with each relative param name to produce the full file key.
+    //
+    // After calling this, the host thread can safely move on to compute
+    // OTHER blocks; the load proceeds in parallel on the copy stream.
+    void prefetch(torch::nn::Module& block, const std::string& block_prefix);
+
+    // Make the current compute stream wait until the OLDEST queued
+    // prefetch completes. Pops it from the queue. Call this once per
+    // forward iteration, just before `block.forward(...)`.
+    void wait_for_next();
+
+    // Block until ALL pending prefetches complete. Used at end-of-group
+    // cleanup if the caller wants synchronous-looking behavior.
+    void synchronize();
+
+private:
+    void allocate_storage_(torch::nn::Module& block);
+    void issue_copies_(torch::nn::Module& block, const std::string& block_prefix);
+
+    torch::Device      device_;
+    c10::ScalarType    dtype_;
+    SafetensorsFile*   file_ = nullptr;
+    KeyMapper          mapper_;
+    int                lookahead_ = 2;
+    std::size_t        largest_block_bytes_ = 0;
+    std::optional<at::cuda::CUDAStream> copy_stream_;  // lazy: needs a CUDA context
+    std::deque<at::cuda::CUDAEvent> events_;  // FIFO of in-flight loads
+};
+
+}  // namespace foxburrow

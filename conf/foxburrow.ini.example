@@ -95,6 +95,26 @@ upscale_tile_batch = 1
 # for that, it's a real number per GPU.)
 cudnn_workspace_mib = 256
 
+# Z-Image S3-DiT block-streaming prefetch depth. The DiT's 34 transformer
+# blocks are too big to keep all resident at once (11.5 GiB at bf16), so
+# each block's weights are streamed H→D right before its forward. With
+# prefetch_depth > 1 the next block's H→D transfer overlaps the current
+# block's compute on a dedicated copy CUDA stream — hides PCIe latency.
+#
+# Empirical sweep on this fleet (z_image_turbo_bf16, 1024² / 10-step):
+#   D=1: 5080 10.32s   4070S 17.91s   (sequential, no overlap)
+#   D=2: 5080 10.32s   4070S 17.11s   (winner: full PCIe/compute overlap)
+#   D=3: 5080 10.32s   4070S 17.96s   (extra slot — no gain, slight loss)
+#   D=4: 5080 10.35s   4070S 18.00s   (CUDA allocator overhead dominates)
+#
+# 2 is the sweet spot everywhere. Higher values waste VRAM (the prefetcher
+# holds depth × ~325 MiB resident scratch) without buying anything because
+# load_ms ≈ forward_ms ≈ 27 ms, so 2-way overlap is sufficient.
+#
+# 0 = auto-tune from VRAM headroom (clamped to [1..6]).
+# Per-card override available in [GPU-...] sections.
+prefetch_depth = 2
+
 # Maximum image edge (in pixels) the daemon will accept / produce.
 max_input_edge  = 4096
 max_output_edge = 4096

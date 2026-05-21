@@ -11,6 +11,7 @@
 #include <chrono>
 
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -91,6 +92,19 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
         logit = outs.back().squeeze(0).squeeze(0);
     }
     auto alpha = birefnet_postprocess_alpha(logit, H, W);
+    // Drop intermediates and drain the caching allocator. Same rationale
+    // as run_upscale: BiRefNet produces a logit tensor at the input
+    // resolution which can be tens of MiB at high-res; without an
+    // explicit drain the caching pool grows monotonically across
+    // back-to-back /bgremove calls. See [foxburrow upscale leak] for
+    // the symptom this prevents.
+    inp.reset();
+    logit.reset();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    }
     const std::uint8_t* a   = alpha.data_ptr<std::uint8_t>();
     const std::uint8_t* src = img_hwc.data_ptr<std::uint8_t>();
 

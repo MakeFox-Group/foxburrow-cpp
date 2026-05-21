@@ -115,6 +115,15 @@ cudnn_workspace_mib = 256
 # Per-card override available in [GPU-...] sections.
 prefetch_depth = 2
 
+# SDXL UNet fp8 weight promotion. When true, 2-D Linear weights in the
+# UNet are quantized to fp8_e4m3 + per-tensor scale at load time and
+# routed through the custom WMMA kernel in src/fp8_weight_gemm.cu.
+# Halves UNet weight VRAM (~2.4 GB freed per resident UNet) and
+# preserves image quality, BUT is ~2× slower than cuBLAS bf16 on
+# 4070S/5080. Only flip this on if you're VRAM-bound, not wall-time-
+# bound. Default off.
+# sdxl_unet_fp8 = false
+
 # Maximum image edge (in pixels) the daemon will accept / produce.
 max_input_edge  = 4096
 max_output_edge = 4096
@@ -253,6 +262,15 @@ batch_window_ms = 200
 batch_max       = 2
 # Keep output reasonable on the tight card
 max_output_edge = 2048
+
+# --- deny_capabilities: hard subtraction from the derived cap set ------------
+# Useful when allow_ops/deny_ops can't isolate a family. Flux2 + Z-Image +
+# SDXL all share the same op set ("clip_l_encode", "unet_sample",
+# "vae_decode"), so this is the only way to keep SDXL on a card while
+# routing Flux2 elsewhere. Validated at load — unknown caps hard-error.
+#   deny_capabilities = flux2, flux2_hires   # this card runs SDXL/Z-Image only
+# Known caps: sdxl, sdxl_hires, sd15, sd15_hires, zimage, zimage_hires,
+#             flux2, flux2_hires, upscale, tag, bgremove, vlm
 
 # --- Example: small card reserved for ESRGAN/tag/bgremove only --------------
 # [GPU-3060-small-card-uuid-here]

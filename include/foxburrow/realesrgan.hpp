@@ -81,20 +81,11 @@ RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path);
 // The net's dtype determines the compute dtype — we cast the input to match,
 // run the forward, then cast the output back to the input's dtype so callers
 // never see a dtype change.
-// Forward-declare so the header doesn't pull in TRT.
-class TrtRrdbnet;
-
 struct RrdbnetTiledOptions {
     int tile_size     = 256;
     int tile_pad      = 10;
     int tile_batch    = 1;          // tiles per net->forward()
     bool channels_last = false;
-    // If non-null, the tiled forward routes each batched tile through this
-    // TRT engine instead of `net`. Batched profile is currently {B=1 only},
-    // so the orchestrator drops to tile_batch=1 when TRT is engaged. The
-    // libtorch `net` is still required as fallback for shapes outside the
-    // engine's profile.
-    TrtRrdbnet* trt = nullptr;
 };
 
 torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,

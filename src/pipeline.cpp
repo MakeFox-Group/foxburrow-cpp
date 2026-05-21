@@ -519,8 +519,10 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
     // Seed RNG (process-global). For the single-threaded prototype this is fine;
     // multi-GPU dispatcher will move to per-call generators.
+    // -1 means "pick a random seed". Any other negative is a valid signed
+    // seed (bot's GetRandomInt32 returns signed int32).
     int64_t seed = req.seed;
-    if (seed < 0) {
+    if (seed == -1) {
         std::random_device rd;
         seed = (static_cast<int64_t>(rd()) << 32) | rd();
         if (seed < 0) seed = -seed;
@@ -1213,8 +1215,10 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     std::vector<torch::Tensor> noise_rows;
     noise_rows.reserve(N);
     for (int i = 0; i < N; ++i) {
+        // -1 means "pick a random seed". Any other negative is a valid
+        // signed seed (bot's GetRandomInt32 returns signed int32).
         int64_t seed = reqs[i].seed;
-        if (seed < 0) {
+        if (seed == -1) {
             std::random_device rd;
             seed = (static_cast<int64_t>(rd()) << 32) | rd();
             if (seed < 0) seed = -seed;

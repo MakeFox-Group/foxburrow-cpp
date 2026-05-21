@@ -71,6 +71,7 @@ struct DirsConfig {
     std::filesystem::path checkpoints;
     std::filesystem::path loras;
     std::filesystem::path zimage;
+    std::filesystem::path flux2;
     std::filesystem::path upscalers;
     std::filesystem::path taggers;
     std::filesystem::path bgremovers;
@@ -133,6 +134,15 @@ struct DefaultsConfig {
     // FOXBURROW_PREFETCH_DEPTH env var overrides this for one-off
     // debugging — not for production tuning.
     int prefetch_depth        = 2;
+
+    // SDXL UNet: promote 2-D Linear weights to fp8_e4m3 + per-tensor scale
+    // at load time, dispatch the matmul through the custom WMMA kernel in
+    // src/fp8_weight_gemm.cu. Halves UNet weight VRAM (~2.4 GB per
+    // resident UNet) and preserves image quality, BUT is ~2× slower than
+    // cuBLAS bf16 on our 4070S/5080 — only enable if you're VRAM-bound,
+    // not wall-time-bound. See [[foxburrow-sdxl-fp8-kernel]] for the
+    // bench numbers. Default off.
+    bool sdxl_unet_fp8        = false;
 };
 
 // What this card primarily serves. Drives the endpoint-aware router.
@@ -176,6 +186,13 @@ struct GpuConfig {
     // on-disk corpus.
     std::set<std::string> allow_models;
     std::set<std::string> deny_models;
+    // Hard-deny list at the capability level (e.g. "flux2", "flux2_hires").
+    // Subtracted from capabilities_derived in compute_derived_caps. Use
+    // this when allow_ops/deny_ops can't cleanly isolate a family — Flux2
+    // and Z-Image share the same op-set as SDXL ("clip_l_encode",
+    // "unet_sample", "vae_decode"), so the only way to keep SDXL on a
+    // card while denying Flux2 is via this set.
+    std::set<std::string> deny_capabilities;
     // Derived from allow_ops/deny_ops after parsing — a legacy capability
     // set ("sdxl", "sdxl_hires", "upscale", "tag", "bgremove", "vlm",
     // ...) for back-compat with code that hasn't migrated to the

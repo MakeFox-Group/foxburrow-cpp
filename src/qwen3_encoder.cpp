@@ -1,5 +1,7 @@
 #include "foxburrow/qwen3_encoder.hpp"
 
+#include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/fp8_native.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -21,6 +23,12 @@ namespace {
 // Per ComfyUI/comfy/float.py: quantize divides by (per_tensor_scale * block_scale_fp8),
 // so dequant multiplies them back: x = fp4_val * block_scale * global_scale.
 // FP4_E2M1 LUT: {0, 0.5, 1, 1.5, 2, 3, 4, 6} with sign bit 8..15 flipping signs.
+// Device-agnostic NVFP4 dequant. The original ran exclusively on CPU and got
+// called inside the prefetcher's loader callback — which executes on the
+// caller's thread → stalled the main compute thread for hundreds of ms per
+// layer (311 NVFP4 weights × 36 layers in Qwen3-8B = a lot). Calling this
+// with GPU tensors keeps the work on the prefetcher's copy stream, so it
+// pipelines properly with the previous layer's compute.
 torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
                                     const torch::Tensor& weight_scale_fp8,
                                     float global_scale,
@@ -43,16 +51,19 @@ torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
         throw std::runtime_error("nvfp4: in_dim not divisible by scale_blocks");
     }
 
+    const auto device = weight_u8.device();
+
     // Unpack nibbles. HIGH = even col (2i), LOW = odd col (2i+1).
     auto u8_long = weight_u8.to(torch::kLong);
     auto high = u8_long.bitwise_right_shift(4).bitwise_and(0x0F);  // [out, in/2]
     auto low  = u8_long.bitwise_and(0x0F);                         // [out, in/2]
 
-    // LUT on CPU.
+    // LUT on the same device as the inputs so the index_select doesn't
+    // implicitly cross device.
     auto lut = torch::from_blob(
         const_cast<float*>(kFp4Lut), {16},
         torch::TensorOptions().dtype(torch::kFloat32)
-    ).clone();
+    ).clone().to(device);
 
     auto fp_even = lut.index_select(0, high.flatten()).view({out_dim, in_half});
     auto fp_odd  = lut.index_select(0, low.flatten()).view({out_dim, in_half});
@@ -74,12 +85,54 @@ torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
 // Stream a single Qwen3DecoderLayer in: allocate GPU storage for each of its
 // params, then for each one either dequant-load from fp8+scale or direct-load
 // from bf16. Keys in the file: "model.layers.{idx}.{tail}".
+//
+// `sync_at_end` defaults to true (legacy behavior — block until H→D finishes
+// so the caller can immediately use the loaded weights). The prefetcher
+// callback path passes false: it lets the prefetcher's own cudaEvent
+// handle ordering, and a sync here would defeat the whole overlap.
+// Raw async H→D from the safetensors file's pinned buffer pointer. The
+// libtorch path (Tensor::copy_(non_blocking=true)) was silently degrading
+// to a SYNCHRONOUS memcpy because tensors made via at::from_blob over a
+// safetensors-owned pinned buffer don't carry the `is_pinned()` flag, and
+// non_blocking only takes effect when the source is marked pinned. Going
+// through raw cudaMemcpyAsync with the known-pinned pointer recovers the
+// real async behavior the BlockPrefetcher relies on.
+static inline void async_h2d_pinned(void* dst_gpu, const void* src_pinned,
+                                    std::size_t bytes, cudaStream_t stream)
+{
+    cudaError_t err = cudaMemcpyAsync(dst_gpu, src_pinned, bytes,
+                                      cudaMemcpyHostToDevice, stream);
+    TORCH_CHECK(err == cudaSuccess,
+                "cudaMemcpyAsync H→D failed: ", cudaGetErrorString(err));
+}
+
 void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
-                            const Qwen3StreamingSource& src)
+                            const Qwen3StreamingSource& src,
+                            bool sync_at_end = true)
 {
     torch::NoGradGuard ng;
 
     const std::string prefix = "model.layers." + std::to_string(layer_idx) + ".";
+
+    // Stream for raw cudaMemcpyAsync. Inside the BlockPrefetcher loader the
+    // current stream IS the prefetcher's copy_stream (guarded by the caller),
+    // so this picks the right one automatically. When called for one-shot
+    // loads outside the prefetcher, it picks the worker's default stream.
+    cudaStream_t raw_stream = nullptr;
+    if (src.device.is_cuda()) {
+        raw_stream = at::cuda::getCurrentCUDAStream(src.device.index()).stream();
+    }
+
+    // Build a map: "self_attn.q_proj" → LinearImpl* so the fp8 native
+    // path can poke fp8 storage into the unregistered members
+    // (weight_fp8, weight_scale) WITHOUT going through Variable's
+    // set_data (which rejects bf16 ↔ fp8 transitions).
+    std::unordered_map<std::string, foxburrow::nn::LinearImpl*> linears;
+    for (auto& mk : layer.named_modules()) {
+        if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
+            linears.emplace(mk.key(), lin);
+        }
+    }
 
     for (auto& kv : layer.named_parameters(/*recurse=*/true)) {
         auto& dst = kv.value();
@@ -93,40 +146,94 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         }
 
         // Allocate GPU storage of the original (model-expected) shape, target dtype.
-        auto tdt = at::isFloatingType(dst.scalar_type()) ? src.dtype : dst.scalar_type();
-        dst.set_data(at::empty(dst.sizes(),
-                               at::TensorOptions().device(src.device).dtype(tdt)));
+        // FP8 weights take a separate path below — for the Parameter
+        // slot we still allocate bf16 storage so set_data doesn't
+        // reject a fp8 transition.
         const auto dst_sizes = dst.sizes();
+        auto tdt = at::isFloatingType(dst.scalar_type()) ? src.dtype : dst.scalar_type();
+        dst.set_data(at::empty(dst_sizes,
+                               at::TensorOptions().device(src.device).dtype(tdt)));
+
+        // Re-fetch scale lookups (used by NVFP4 + fp8 branches below).
+        const auto scale_entry  = src.file->get(file_key + "_scale");
+        const auto scale2_entry = src.file->get(file_key + "_scale_2");
 
         // ---- NVFP4 path: weight_scale_2 (F32 scalar) exists → packed fp4 in U8.
-        const auto scale_entry = src.file->get(file_key + "_scale");
-        const auto scale2_entry = src.file->get(file_key + "_scale_2");
+        //
+        // Hot path: raw async H→D of the packed u8 weight + fp8 block scales
+        // straight from the pinned safetensors buffer, then do the dequant
+        // ON GPU on the prefetcher's copy stream. The previous CPU dequant
+        // was stalling the prefetcher's calling thread (~300+ ms / layer
+        // accumulated across 8-9 NVFP4 params), preventing any overlap with
+        // the previous layer's GPU compute. With the dequant on GPU, the
+        // loader callback is just memcpy + a few cheap kernels and returns
+        // immediately so the next layer's compute can fire.
         if (entry->dtype == "U8" && scale_entry && scale2_entry) {
-            auto u8_cpu     = src.file->materialize(file_key);
-            auto scale_cpu  = src.file->materialize(file_key + "_scale");      // F8_E4M3 [out, in/16]
-            auto scale2_cpu = src.file->materialize(file_key + "_scale_2");    // F32 scalar
-            const float gscale = scale2_cpu.to(torch::kFloat32).item<float>();
             if (dst_sizes.size() != 2) {
                 throw std::runtime_error("nvfp4: expected 2D weight at " + file_key);
             }
-            auto bf16_cpu = dequant_nvfp4_to_bf16(u8_cpu, scale_cpu, gscale, dst_sizes[1]);
-            if (bf16_cpu.sizes() != dst_sizes) {
+            // scale_2 is a single F32 — cheap to read as item().
+            auto scale2_cpu = src.file->materialize(file_key + "_scale_2");
+            const float gscale = scale2_cpu.to(torch::kFloat32).item<float>();
+
+            // Stage the u8 packed weight on GPU. Shape from the file entry.
+            auto u8_gpu = at::empty(
+                c10::IntArrayRef(entry->shape),
+                at::TensorOptions().device(src.device).dtype(torch::kUInt8));
+            if (raw_stream) {
+                async_h2d_pinned(u8_gpu.data_ptr(), entry->data,
+                                 entry->bytes, raw_stream);
+            } else {
+                auto u8_cpu = src.file->materialize(file_key);
+                u8_gpu.copy_(u8_cpu, /*non_blocking=*/true);
+            }
+
+            // Same for the per-block fp8 scales.
+            auto scale_gpu = at::empty(
+                c10::IntArrayRef(scale_entry->shape),
+                at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
+            if (raw_stream) {
+                async_h2d_pinned(scale_gpu.data_ptr(), scale_entry->data,
+                                 scale_entry->bytes, raw_stream);
+            } else {
+                auto scale_cpu = src.file->materialize(file_key + "_scale");
+                scale_gpu.copy_(scale_cpu, /*non_blocking=*/true);
+            }
+
+            // GPU dequant. dequant_nvfp4_to_bf16 is device-agnostic; with GPU
+            // inputs every op (bitwise_*, index_select, stack, mul) runs on
+            // the current stream (= copy stream inside prefetcher).
+            auto bf16_gpu = dequant_nvfp4_to_bf16(u8_gpu, scale_gpu, gscale, dst_sizes[1]);
+            if (bf16_gpu.sizes() != dst_sizes) {
                 std::string ds, bs;
                 for (auto d : dst_sizes)        { ds += std::to_string(d) + "x"; }
-                for (auto d : bf16_cpu.sizes()) { bs += std::to_string(d) + "x"; }
+                for (auto d : bf16_gpu.sizes()) { bs += std::to_string(d) + "x"; }
                 spdlog::error("Qwen3 stream layer {}: NVFP4 dequant size mismatch '{}' dst=[{}] bf16=[{}]",
                               layer_idx, kv.key(), ds, bs);
                 throw std::runtime_error("qwen3 nvfp4 dequant size mismatch on " + file_key);
             }
-            dst.data().copy_(bf16_cpu, /*non_blocking=*/true);
+            // GPU→GPU copy into the param slot — same stream, no sync.
+            dst.data().copy_(bf16_gpu, /*non_blocking=*/true);
             continue;
         }
 
         // ---- FP8 path: F8_E4M3 weight + F32 scalar scale (per-tensor scale).
+        //
+        // TWO sub-paths, picked by whether the device has fp8 tensor cores:
+        //
+        //   (a) NATIVE FP8 (sm_89+): keep the weight as fp8 e4m3 on GPU,
+        //       leave dequant to foxburrow::nn::LinearImpl::forward via
+        //       at::_scaled_mm. The corresponding weight_scale buffer
+        //       is filled in a separate buffer-loading pass below
+        //       (so the buffer's value lives on the same module as the
+        //       weight, where forward can find it).
+        //
+        //   (b) DEQUANT FALLBACK (older GPUs): fp8 → bf16 on GPU, scaled
+        //       by the per-tensor scale. Was the only path before; kept
+        //       for completeness even though every card in the foxburrow
+        //       fleet currently supports fp8 tensor cores.
         if (entry->dtype == "F8_E4M3" && scale_entry && src.is_fp8_mixed) {
-            auto fp8_cpu   = src.file->materialize(file_key);
-            auto sc_cpu    = src.file->materialize(file_key + "_scale");
-            // Validate shape matches the model param.
+            auto fp8_cpu = src.file->materialize(file_key);
             if (fp8_cpu.sizes() != dst_sizes) {
                 std::string ds, fs;
                 for (auto d : dst_sizes)       { ds += std::to_string(d) + "x"; }
@@ -135,9 +242,50 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                               layer_idx, kv.key(), ds, fs);
                 throw std::runtime_error("qwen3 fp8 shape mismatch on " + file_key);
             }
-            const float scale = sc_cpu.to(torch::kFloat32).item<float>();
-            auto bf16_cpu = fp8_cpu.to(torch::kFloat32).mul_(scale).to(torch::kBFloat16);
-            dst.data().copy_(bf16_cpu, /*non_blocking=*/true);
+            // Lookup the parent LinearImpl from the parameter name
+            // (e.g. "self_attn.q_proj.weight" → "self_attn.q_proj").
+            const auto& param_key = kv.key();
+            auto dot = param_key.rfind('.');
+            foxburrow::nn::LinearImpl* lin = nullptr;
+            if (dot != std::string::npos) {
+                auto it = linears.find(param_key.substr(0, dot));
+                if (it != linears.end()) lin = it->second;
+            }
+            // Plain fp8 native path is intentionally disabled — see
+            // install_block_fp8_weights in s3_dit.cpp for the full
+            // rationale. Short version: at B=1 the dynamic activation
+            // quant in fp8_scaled_linear cancels (or exceeds) the fp8
+            // tensor-core gain, so we'd be measurably slower than
+            // dequant→bf16→at::linear. Re-enable only when a real
+            // MXFP8/NVFP4 path makes it a win (or for batched
+            // workloads). The dequant path below stays. [[foxburrow-fp8-native]]
+            if (false /* lin && foxburrow::fp8::has_fp8_tensorcores(src.device) */) {
+                // NATIVE FP8 PATH (disabled): would store fp8 storage
+                // on LinearImpl::weight_fp8 + per-tensor scale.
+                auto fp8_gpu = at::empty(dst_sizes,
+                    at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
+                fp8_gpu.copy_(fp8_cpu, /*non_blocking=*/true);
+                lin->weight_fp8 = std::move(fp8_gpu);
+                auto sc_cpu = src.file->materialize(file_key + "_scale");
+                auto sc_gpu = at::empty({1}, at::TensorOptions()
+                                                .device(src.device)
+                                                .dtype(torch::kFloat32));
+                sc_gpu.copy_(sc_cpu.to(torch::kFloat32), /*non_blocking=*/true);
+                lin->weight_scale = std::move(sc_gpu);
+            } else {
+                // Fallback: dequant fp8 → bf16, write to the Parameter.
+                auto sc_cpu = src.file->materialize(file_key + "_scale");
+                const float scale = sc_cpu.to(torch::kFloat32).item<float>();
+                auto fp8_gpu = at::empty(dst_sizes,
+                    at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
+                // Raw async H→D from the pinned safetensors buffer (bypass the
+                // libtorch copy_ path that was forcing this synchronous).
+                async_h2d_pinned(fp8_gpu.data_ptr(), entry->data,
+                                 entry->bytes, raw_stream);
+                dst.data().copy_(
+                    fp8_gpu.to(torch::kFloat32).mul_(scale).to(torch::kBFloat16),
+                    /*non_blocking=*/true);
+            }
             continue;
         }
 
@@ -151,12 +299,26 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                           layer_idx, kv.key(), ds, cs, entry->dtype);
             throw std::runtime_error("qwen3 direct-load shape mismatch on " + file_key);
         }
-        if (cpu.scalar_type() != dst.scalar_type()) {
-            cpu = cpu.to(dst.scalar_type());
+        if (cpu.scalar_type() == dst.scalar_type() && raw_stream) {
+            // Same-dtype fast path: raw async H→D direct from the pinned
+            // safetensors buffer. Skips libtorch's copy_ which goes sync
+            // on from_blob sources.
+            async_h2d_pinned(dst.data_ptr(), entry->data, entry->bytes, raw_stream);
+        } else {
+            // Cross-dtype: CPU convert (rare for Qwen3 norms/embeds), then
+            // pinned-host stage so the GPU copy is genuinely async too.
+            auto staged = cpu;
+            if (staged.scalar_type() != dst.scalar_type()) {
+                staged = staged.to(dst.scalar_type());
+            }
+            // pin_memory() copies bytes into a cudaHostAlloc'd buffer, which
+            // libtorch DOES recognize as pinned → non_blocking copy honored.
+            staged = staged.pin_memory();
+            dst.data().copy_(staged, /*non_blocking=*/true);
         }
-        dst.data().copy_(cpu, /*non_blocking=*/true);
     }
-    if (src.device.is_cuda()) {
+
+    if (sync_at_end && src.device.is_cuda()) {
         auto stream = at::cuda::getCurrentCUDAStream(src.device.index());
         cudaStreamSynchronize(stream.stream());
     }
@@ -171,6 +333,17 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
         // storage drops as soon as no other tensor references it.
         t.set_data(at::empty(t.sizes(),
                              at::TensorOptions().device(torch::kCPU).dtype(t.scalar_type())));
+    }
+    // Drop fp8-native scratch tensors held outside the Module's
+    // parameter/buffer machinery. These are populated by the loader
+    // via dynamic_cast<LinearImpl*>; we walk the same way here.
+    for (auto& mk : layer.named_modules()) {
+        if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
+            lin->weight_fp8         = torch::Tensor{};
+            lin->weight_scale       = torch::Tensor{};
+            lin->weight_scale_block = torch::Tensor{};
+            lin->loras.clear();
+        }
     }
 }
 
@@ -298,6 +471,8 @@ torch::Tensor Qwen3DecoderLayerImpl::forward(const torch::Tensor& x,
 
 // ---------- Qwen3Model ----------
 
+Qwen3ModelImpl::~Qwen3ModelImpl() = default;
+
 Qwen3ModelImpl::Qwen3ModelImpl(int vocab_size, int hidden_size, int num_layers,
                                int num_heads, int num_kv_heads, int head_dim,
                                int intermediate_size, double rope_theta, int max_pos)
@@ -355,18 +530,178 @@ torch::Tensor Qwen3ModelImpl::encode_penultimate(const torch::Tensor& input_ids)
     // so hidden_states[-2] = layerN-1_out (output of the final decoder layer,
     // BEFORE final norm). We therefore run ALL layers and skip self->norm.
     const auto N = layers->size();
-    for (std::size_t i = 0; i < N; ++i) {
-        auto& block = *layers[i];
-        if (streamer_.enabled()) {
-            stream_load_qwen_layer(block, static_cast<int>(i), streamer_);
-        }
-        h = block.as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
-        if (streamer_.enabled()) {
-            stream_unload_qwen_layer(block);
-        }
+
+    // Lazy prefetcher init — same pattern as S3DiT. When enabled, each
+    // layer's H→D weight load runs on a dedicated copy CUDA stream while
+    // the compute stream forwards the previous layer. Per-tensor FP8 /
+    // NVFP4 dispatch from stream_load_qwen_layer still runs inside the
+    // loader callback, so the prefetcher stays format-agnostic.
+    if (streamer_.enabled() && !prefetcher_ && N > 0) {
+        prefetcher_ = std::make_unique<BlockPrefetcher>(
+            streamer_.device, streamer_.dtype);
+        // No mapper needed for the callback variant — stream_load_qwen_layer
+        // composes its own keys.
+        prefetcher_->configure(streamer_.file, /*mapper=*/{});
+        prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
     }
+
+    if (!streamer_.enabled() || !prefetcher_) {
+        for (std::size_t i = 0; i < N; ++i) {
+            h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
+        }
+        (void)B;
+        return h;
+    }
+
+    prefetcher_->reset();
+    const int D = std::min(prefetcher_->lookahead(), static_cast<int>(N));
+
+    // Pre-prime the pipeline: kick off the first D async loads.
+    for (int j = 0; j < D; ++j) {
+        auto& block = *layers[j];
+        const int layer_idx = j;
+        prefetcher_->prefetch_via_loader([&block, layer_idx, this]() {
+            stream_load_qwen_layer(block, layer_idx, streamer_,
+                                   /*sync_at_end=*/false);
+        });
+    }
+
+    for (std::size_t i = 0; i < N; ++i) {
+        // Compute stream waits for layer i's load event to complete.
+        prefetcher_->wait_for_next();
+
+        // Forward on compute stream.
+        h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
+
+        // Issue the next prefetch (layer i+D) on the copy stream.
+        const int next = static_cast<int>(i) + D;
+        if (next < static_cast<int>(N)) {
+            auto& nblock = *layers[next];
+            const int nidx = next;
+            prefetcher_->prefetch_via_loader([&nblock, nidx, this]() {
+                stream_load_qwen_layer(nblock, nidx, streamer_,
+                                       /*sync_at_end=*/false);
+            });
+        }
+
+        // Drop layer i's GPU storage. libtorch's caching allocator defers
+        // the actual free until the in-flight forward kernels complete,
+        // so this is safe even though the compute stream may still be
+        // running layer i's forward asynchronously.
+        stream_unload_qwen_layer(*layers[i]);
+    }
+    prefetcher_->synchronize();
     (void)B;
     return h;
+}
+
+// ---------------------------------------------------------------------------
+// encode_concat_layers — capture hidden states after layers in
+// `layer_idxs` (0-indexed) and concatenate along feature dim. Used by
+// FLUX.2-klein-9B's text-encoder convention.
+// ---------------------------------------------------------------------------
+torch::Tensor Qwen3ModelImpl::encode_concat_layers(
+    const torch::Tensor& input_ids,
+    const std::vector<int>& layer_idxs)
+{
+    // Inference-only. Without this, the autograd graph keeps a reference to
+    // every layer's parameters AS WE FORWARD THROUGH THEM, so the subsequent
+    // stream_unload_qwen_layer's set_data(CPU empty) doesn't actually drop
+    // the GPU storage (refcount never reaches zero) → 36 layers worth of
+    // GPU memory accumulates and OOMs on Qwen3-8B.
+    torch::NoGradGuard ng;
+
+    if (input_ids.dim() != 2) {
+        throw std::invalid_argument("Qwen3: input_ids must be [B, T]");
+    }
+    const auto T = input_ids.size(1);
+    auto device = input_ids.device();
+    auto h = embed_tokens->forward(input_ids);
+
+    build_freqs_(static_cast<int>(T), device, h.scalar_type());
+    auto cos = cached_cos_.slice(0, 0, T);
+    auto sin = cached_sin_.slice(0, 0, T);
+
+    const auto N = layers->size();
+
+    // Validate / pre-sort layer indices for the capture pass.
+    std::vector<int> wanted(layer_idxs.begin(), layer_idxs.end());
+    for (int idx : wanted) {
+        TORCH_CHECK(idx >= 0 && idx < static_cast<int>(N),
+            "encode_concat_layers: layer idx ", idx,
+            " out of range [0, ", N, ")");
+    }
+    std::vector<torch::Tensor> captures(wanted.size());
+    auto maybe_capture = [&](int layer_i, const torch::Tensor& hi) {
+        for (size_t j = 0; j < wanted.size(); ++j) {
+            if (wanted[j] == layer_i) captures[j] = hi.clone();
+        }
+    };
+
+    // Lazy prefetcher init — same pattern as encode_penultimate. Without
+    // this the streaming branch is skipped and the non-streaming path
+    // forwards on the layers' CPU-empty placeholder weights (→ device-
+    // mismatch crash at the first matmul against the GPU activations).
+    if (streamer_.enabled() && !prefetcher_ && N > 0) {
+        prefetcher_ = std::make_unique<BlockPrefetcher>(
+            streamer_.device, streamer_.dtype);
+        prefetcher_->configure(streamer_.file, /*mapper=*/{});
+        prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
+    }
+
+    auto trace_mem = [&](const char* tag) {
+        if (!streamer_.device.is_cuda()) return;
+        c10::cuda::CUDAGuard g(streamer_.device);
+        std::size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        spdlog::info("[qwen3] {}: free={:.2f}GB used={:.2f}GB",
+            tag, free_b / 1024.0 / 1024.0 / 1024.0,
+            (total_b - free_b) / 1024.0 / 1024.0 / 1024.0);
+    };
+    trace_mem("encode_concat_layers start");
+
+    if (!streamer_.enabled() || !prefetcher_) {
+        for (std::size_t i = 0; i < N; ++i) {
+            h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
+            maybe_capture(static_cast<int>(i), h);
+        }
+    } else {
+        prefetcher_->reset();
+        const int D = std::min(prefetcher_->lookahead(), static_cast<int>(N));
+        for (int j = 0; j < D; ++j) {
+            auto& block = *layers[j];
+            const int layer_idx = j;
+            prefetcher_->prefetch_via_loader([&block, layer_idx, this]() {
+                stream_load_qwen_layer(block, layer_idx, streamer_,
+                                       /*sync_at_end=*/false);
+            });
+        }
+        for (std::size_t i = 0; i < N; ++i) {
+            prefetcher_->wait_for_next();
+            h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
+            maybe_capture(static_cast<int>(i), h);
+            const int next = static_cast<int>(i) + D;
+            if (next < static_cast<int>(N)) {
+                auto& nblock = *layers[next];
+                const int nidx = next;
+                prefetcher_->prefetch_via_loader([&nblock, nidx, this]() {
+                    stream_load_qwen_layer(nblock, nidx, streamer_,
+                                           /*sync_at_end=*/false);
+                });
+            }
+            stream_unload_qwen_layer(*layers[i]);
+            if (i % 8 == 0 || i + 1 == N) {
+                trace_mem(("after layer " + std::to_string(i)).c_str());
+            }
+        }
+        prefetcher_->synchronize();
+    }
+
+    for (size_t j = 0; j < captures.size(); ++j) {
+        TORCH_CHECK(captures[j].defined(),
+            "encode_concat_layers: layer ", wanted[j], " not captured");
+    }
+    return torch::cat(captures, /*dim=*/-1);
 }
 
 }  // namespace foxburrow

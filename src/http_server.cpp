@@ -558,7 +558,8 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // be in flight no matter how many main_lane slots are free,
     // because only one card is big enough to do the hires denoise.
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
-                            "zimage", "zimage_hires", "upscale",
+                            "zimage", "zimage_hires",
+                            "flux2", "flux2_hires", "upscale",
                             "bgremove", "vlm"})
     {
         mc[cap] = dispatcher.max_concurrent_for_capability(cap);
@@ -571,6 +572,9 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
         ckpts.push_back(entry_to_json(e));
     }
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::ZImageDiT)) {
+        ckpts.push_back(entry_to_json(e));
+    }
+    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::Flux2DiT)) {
         ckpts.push_back(entry_to_json(e));
     }
     head["checkpoints"] = std::move(ckpts);
@@ -962,6 +966,15 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         g["jobs_done"]  = wst.jobs_completed;
         g["total_mib"]  = wst.total_vram_bytes / (1024 * 1024);
         g["free_mib"]   = wst.free_vram_bytes  / (1024 * 1024);
+        // Worker health. The bot reads `health == "quarantined"` and
+        // treats this card as offline — zero slots, no routing. The
+        // dispatcher already excludes quarantined workers from
+        // max_concurrent_* and ops_available, so a bot that doesn't
+        // know about `health` still sees the lowered capacity. New
+        // bot clients can additionally surface the reason to operators.
+        g["health"]                  = wst.health;
+        g["health_reason"]           = wst.health_reason;
+        g["health_quarantined_at"]   = wst.health_quarantined_at_ms;
         nlohmann::json loaded = nlohmann::json::array();
         for (const auto& r : wst.loaded_models) {
             loaded.push_back(r.label);
@@ -1111,9 +1124,11 @@ nlohmann::json entry_to_json(const ModelEntry& e) {
         e.status == HashStatus::Ready   ? "ready" :
         e.status == HashStatus::Failed  ? "failed" : "unknown";
     switch (e.kind) {
-        case ModelKind::SDXLCheckpoint: j["kind"] = "sdxl"; break;
-        case ModelKind::SD15Checkpoint: j["kind"] = "sd15"; break;
-        case ModelKind::LoRA:           j["kind"] = "lora"; break;
+        case ModelKind::SDXLCheckpoint: j["kind"] = "sdxl";   break;
+        case ModelKind::SD15Checkpoint: j["kind"] = "sd15";   break;
+        case ModelKind::ZImageDiT:      j["kind"] = "zimage"; break;
+        case ModelKind::Flux2DiT:       j["kind"] = "flux2";  break;
+        case ModelKind::LoRA:           j["kind"] = "lora";   break;
         default:                        j["kind"] = "unknown"; break;
     }
     if (e.kind == ModelKind::SDXLCheckpoint) {
@@ -1222,73 +1237,6 @@ http::response<http::string_body> make_error_response(
     return res;
 }
 
-// Parse the JSON body of the request. Returns empty object on empty body
-// or non-JSON content type. Throws std::runtime_error on malformed JSON
-// (caller turns this into 400 bad_request).
-nlohmann::json parse_json_body(const http::request<http::string_body>& req) {
-    if (req.body().empty()) return nlohmann::json::object();
-    auto ct = req.find(http::field::content_type);
-    if (ct != req.end()) {
-        std::string_view v(ct->value().data(), ct->value().size());
-        if (v.find("application/json") == std::string_view::npos) {
-            return nlohmann::json::object();   // raw bytes / other
-        }
-    }
-    try {
-        return nlohmann::json::parse(req.body());
-    } catch (const std::exception& e) {
-        throw std::runtime_error(std::string("invalid JSON body: ") + e.what());
-    }
-}
-
-// Try to parse `v` (string from a URL query) into the same JSON type as
-// `existing` would have. If `existing` is integer-typed, parse as int. If
-// boolean, accept "true"/"false"/"1"/"0". Else leave as string.
-nlohmann::json coerce_query_value(const std::string& v, const nlohmann::json& existing) {
-    if (existing.is_number_integer()) {
-        try { return std::stoll(v); } catch (...) {}
-    }
-    if (existing.is_number_float()) {
-        try { return std::stod(v); } catch (...) {}
-    }
-    if (existing.is_boolean()) {
-        if (v == "true"  || v == "1") return true;
-        if (v == "false" || v == "0") return false;
-    }
-    return v;   // string fallback
-}
-
-// Merge URL query parameters into the body JSON. Query values override
-// body values per-field. New fields supplied only via query are added as
-// strings unless they match a known integer/float/bool field name (we
-// don't have a schema, so type coercion is conservative — strings unless
-// the body already has a typed value for that key).
-void merge_query_overrides(
-    nlohmann::json& body,
-    const std::unordered_map<std::string, std::string>& query)
-{
-    if (!body.is_object()) body = nlohmann::json::object();
-    for (const auto& [k, v] : query) {
-        // Reserved keys for transport / auth — not request params.
-        if (k == "apikey" || k == "wait" || k == "wait_timeout") continue;
-        if (auto it = body.find(k); it != body.end()) {
-            *it = coerce_query_value(v, *it);
-        } else {
-            body[k] = v;
-        }
-    }
-}
-
-// Build the standard 202 Accepted body for an async job submission.
-nlohmann::json submitted_envelope(const std::string& job_id, const Job& j) {
-    nlohmann::json out;
-    out["job_id"]       = job_id;
-    out["kind"]         = job_kind_str(j.kind);
-    out["state"]        = job_state_str(j.state.load());
-    out["submitted_at"] = job_to_json(j)["submitted_at"];
-    return out;
-}
-
 // Poll the JobStore for a job's completion up to `timeout_ms`. Returns
 // the final state on completion/failure/cancellation; returns Queued if
 // it timed out (the job is still alive in the store; caller can poll).
@@ -1305,58 +1253,6 @@ JobState wait_for_job_completion(JobStore& store, const std::string& id, int tim
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     return JobState::Queued;   // timed out
-}
-
-// Pull the raw bytes for an image-upload route. Two transport modes:
-//   - application/octet-stream (or image/*): body IS the image bytes.
-//   - application/json with `image_b64`: base64-decode into bytes.
-//
-// Throws std::runtime_error on bad input (handler maps to 400).
-std::vector<std::uint8_t> extract_image_bytes(
-    const http::request<http::string_body>& req,
-    const nlohmann::json& body)
-{
-    auto ct = req.find(http::field::content_type);
-    std::string_view ctv;
-    if (ct != req.end()) ctv = std::string_view(ct->value().data(), ct->value().size());
-
-    const bool is_json = ctv.find("application/json") != std::string_view::npos;
-    if (!is_json && !req.body().empty()) {
-        return std::vector<std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(req.body().data()),
-            reinterpret_cast<const std::uint8_t*>(req.body().data()) + req.body().size());
-    }
-    if (is_json) {
-        if (!body.contains("image_b64")) return {};
-        const auto& s = body.at("image_b64");
-        if (!s.is_string()) {
-            throw std::runtime_error("image_b64 must be a string");
-        }
-        // Inline base64 decoder (RFC 4648 §4, MIME-tolerant).
-        const std::string& src = s.get_ref<const std::string&>();
-        std::vector<std::uint8_t> out;
-        out.reserve(src.size() * 3 / 4);
-        std::uint32_t buf = 0;
-        int bits = 0;
-        for (char c : src) {
-            int v;
-            if      (c >= 'A' && c <= 'Z') v = c - 'A';
-            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
-            else if (c >= '0' && c <= '9') v = c - '0' + 52;
-            else if (c == '+' || c == '-') v = 62;
-            else if (c == '/' || c == '_') v = 63;
-            else if (c == '=' || c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
-            else throw std::runtime_error("image_b64: invalid character");
-            buf = (buf << 6) | static_cast<std::uint32_t>(v);
-            bits += 6;
-            if (bits >= 8) {
-                bits -= 8;
-                out.push_back(static_cast<std::uint8_t>((buf >> bits) & 0xff));
-            }
-        }
-        return out;
-    }
-    return {};
 }
 
 // Helpers used by handlers to compute the default for ?wait.
@@ -1497,6 +1393,22 @@ GenerateRequest parse_generate_query(
     g.steps  = get_or<int>(q, "steps", 20);
     g.cfg_scale = get_or<float>(q, "cfg", 3.5f);
     g.seed = get_or<int64_t>(q, "seed", -1);
+
+    // Variation seed (A1111 "subseed", Forge "variation_seed"). The bot
+    // sends `subseed` + `subseed_strength`; accept both spellings.
+    {
+        int64_t sub = -1;
+        if (auto it = q.find("subseed");        it != q.end()) sub = std::stoll(it->second);
+        else if (auto it2 = q.find("variation_seed"); it2 != q.end()) sub = std::stoll(it2->second);
+        g.subseed = sub;
+    }
+    {
+        float strength = 0.0f;
+        if (auto it = q.find("subseed_strength"); it != q.end()) strength = std::stof(it->second);
+        else if (auto it2 = q.find("variation_strength"); it2 != q.end()) strength = std::stof(it2->second);
+        g.subseed_strength = std::clamp(strength, 0.0f, 1.0f);
+    }
+
     g.vae_tile_size    = get_or<int>(q, "tile_size", 0);
     g.vae_tile_overlap = get_or<int>(q, "tile_overlap", 8);
     g.vae_tile_batch     = std::max(1, get_or<int>(q, "tile_batch",     1));
@@ -1530,6 +1442,65 @@ GenerateRequest parse_generate_query(
         auto sch = get_or<std::string>(q, "scheduler", "");
         if (!sch.empty()) g.scheduler = std::move(sch);
     }
+
+    // ---- Inpainting params (A1111/Forge-compatible) ----
+    // The mask itself is sent via `mask_b64` (base64-encoded PNG). For HTTP
+    // /api/v1/jobs/img2img and WS submit_img2img, the init image still
+    // arrives via the existing binary-attachment path; only the mask is
+    // base64-inlined.
+    {
+        auto it = q.find("mask_b64");
+        if (it != q.end() && !it->second.empty()) {
+            // Decode RFC 4648 base64 (with optional padding). Whitespace
+            // tolerated. Inline impl to avoid pulling a dep just for this.
+            const auto& s = it->second;
+            std::vector<std::uint8_t> out;
+            out.reserve((s.size() * 3) / 4);
+            int val = 0, bits = -8;
+            for (unsigned char c : s) {
+                int d;
+                if (c >= 'A' && c <= 'Z') d = c - 'A';
+                else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+                else if (c >= '0' && c <= '9') d = c - '0' + 52;
+                else if (c == '+' || c == '-') d = 62;        // url-safe '-'
+                else if (c == '/' || c == '_') d = 63;        // url-safe '_'
+                else if (c == '=' || c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+                else continue;   // tolerate unknown
+                val = (val << 6) | d;
+                bits += 6;
+                if (bits >= 0) {
+                    out.push_back(static_cast<std::uint8_t>((val >> bits) & 0xFF));
+                    bits -= 8;
+                }
+            }
+            g.init_mask = std::move(out);
+        }
+    }
+    g.inpaint_fill              = std::clamp(get_or<int>(q, "inpaint_fill", 0), 0, 3);
+    g.mask_blur                 = std::max(0, get_or<int>(q, "mask_blur", 10));
+    g.inpaint_full_res          = get_or<int>(q, "inpaint_full_res", 1) != 0;
+    g.inpaint_full_res_padding  = std::max(0, get_or<int>(q, "inpaint_full_res_padding", 32));
+    g.mask_invert               = get_or<int>(q, "mask_invert", 0) != 0;
+
+    // Soft inpainting (Forge soft-inpainting extension). Defaults match
+    // Forge's SoftInpaintingSettings(1, 0.5, 4, 0, 0.5, 2).
+    g.soft_inpainting           = get_or<int>(q, "soft_inpainting", 0) != 0;
+    g.soft_mask_blend_power     =
+        std::clamp(get_or<float>(q, "soft_mask_blend_power", 1.0f), 0.0f, 8.0f);
+    g.soft_mask_blend_scale     =
+        std::clamp(get_or<float>(q, "soft_mask_blend_scale", 0.5f), 0.0f, 8.0f);
+    g.soft_inpaint_detail_preservation =
+        std::clamp(get_or<float>(q, "soft_inpaint_detail_preservation", 4.0f),
+                   1.0f, 32.0f);
+    g.soft_composite_mask_influence =
+        std::clamp(get_or<float>(q, "soft_composite_mask_influence", 0.0f),
+                   0.0f, 1.0f);
+    g.soft_composite_difference_threshold =
+        std::clamp(get_or<float>(q, "soft_composite_difference_threshold", 0.5f),
+                   0.0f, 8.0f);
+    g.soft_composite_difference_contrast =
+        std::clamp(get_or<float>(q, "soft_composite_difference_contrast", 2.0f),
+                   0.0f, 8.0f);
     return g;
 }
 
@@ -1555,8 +1526,12 @@ void handle_one_request(
         for (;;) {
             // Use a parser with a 64 MiB body limit so POSTed images (tagger,
             // bgremove, future img2img) aren't truncated. Default is 1 MiB.
+            // Header limit lifted from default 8KB → 1 MiB so inpaint
+            // requests carrying mask_b64 inline don't trip Beast's
+            // header-too-large check.
             http::request_parser<http::string_body> parser;
             parser.body_limit(64ULL * 1024 * 1024);
+            parser.header_limit(1ULL * 1024 * 1024);
             beast::error_code ec;
             http::read(socket, buf, parser, ec);
             auto& req = parser.get();
@@ -2200,7 +2175,8 @@ go.addEventListener('click', async () => {
             // /models           → all checkpoints AND loras (back-compat-ish; JSON now)
             // /models/sdxl      → SDXL checkpoints only
             // /models/sd15      → SD1.5 checkpoints only
-            // /models/all       → both kinds of checkpoints (no loras)
+            // /models/zimage    → Z-Image DiT checkpoints only
+            // /models/all       → every checkpoint kind (no loras)
             // /loras            → all LoRAs
             // /loras/sdxl       → SDXL-compatible LoRAs
             // /loras/sd15       → SD1.5-compatible LoRAs
@@ -2210,6 +2186,8 @@ go.addEventListener('click', async () => {
                 for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::SDXLCheckpoint))
                     body["checkpoints"].push_back(entry_to_json(e));
                 for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::SD15Checkpoint))
+                    body["checkpoints"].push_back(entry_to_json(e));
+                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::ZImageDiT))
                     body["checkpoints"].push_back(entry_to_json(e));
                 body["loras"] = entries_to_json(dispatcher.registry().list_loras_of_arch(""));
                 if (!write_json(body)) break;
@@ -2228,11 +2206,27 @@ go.addEventListener('click', async () => {
                 if (!req.keep_alive()) break;
                 continue;
             }
+            if (path_only == "/models/zimage") {
+                auto entries = dispatcher.registry().list_checkpoints_of_kind(ModelKind::ZImageDiT);
+                if (!write_json(entries_to_json(entries))) break;
+                if (!req.keep_alive()) break;
+                continue;
+            }
+            if (path_only == "/models/flux2") {
+                auto entries = dispatcher.registry().list_checkpoints_of_kind(ModelKind::Flux2DiT);
+                if (!write_json(entries_to_json(entries))) break;
+                if (!req.keep_alive()) break;
+                continue;
+            }
             if (path_only == "/models/all") {
                 nlohmann::json arr = nlohmann::json::array();
                 for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::SDXLCheckpoint))
                     arr.push_back(entry_to_json(e));
                 for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::SD15Checkpoint))
+                    arr.push_back(entry_to_json(e));
+                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::ZImageDiT))
+                    arr.push_back(entry_to_json(e));
+                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::Flux2DiT))
                     arr.push_back(entry_to_json(e));
                 if (!write_json(arr)) break;
                 if (!req.keep_alive()) break;
@@ -3165,6 +3159,13 @@ HttpServer::HttpServer(Dispatcher& dispatcher, uint16_t port, int io_threads,
     // WS to all sessions subscribed to the `status` topic. Sleeping
     // 5s heartbeat + immediate wake on every job state transition.
     StatusBroadcaster::get().install(&dispatcher_);
+    // Let the dispatcher tickle the broadcaster directly when a worker
+    // quarantines/recovers. Without this hook the next periodic push
+    // (up to 5 s heartbeat) is the bot's only signal — too slow when
+    // we want the bot to stop routing the very next dispatch tick.
+    dispatcher_.set_status_dirty_hook([]{
+        StatusBroadcaster::get().notify_dirty();
+    });
 
     // Wire JobStore → WebSocket. Three things happen on every event:
     //   1. Broadcast a `job_event` frame to the catch-all `jobs` topic

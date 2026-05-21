@@ -159,6 +159,23 @@ std::string JobStore::insert(Job&& j) {
         ns  = notifiers_;
         evs = event_listeners_;
     }
+    // Arrival log — the FIRST trace of any job. Pairs with the
+    // scheduler "→ worker[N]" line (after assignment) and the per-stage
+    // begin/end logs (during execution). Grep `job_id=X` to follow the
+    // entire chain. Kind label keeps the log compact; the JSON
+    // payload (model / dims / etc.) is large so we don't dump it.
+    spdlog::info("jobstore: job {} ARRIVED kind={} queue_depth_now={}",
+                 id, [k = job_sp->kind]{
+                     switch (k) {
+                         case JobKind::Generate: return "generate";
+                         case JobKind::Upscale:  return "upscale";
+                         case JobKind::Tag:      return "tag";
+                         case JobKind::Bgremove: return "bgremove";
+                         case JobKind::Caption:  return "caption";
+                     }
+                     return "?";
+                 }(),
+                 by_id_.size());
     // Notify out-of-lock.
     for (auto& cb : ns) cb(id);
     JobEvent ev{
@@ -320,6 +337,13 @@ bool JobStore::set_result(const std::string& id, JobResult&& result, std::size_t
         j.state = JobState::Done;
         evs = event_listeners_;
     }
+    spdlog::info("jobstore: job {} COMPLETED (kind={}, {} bytes)",
+                 id, kind == JobKind::Generate ? "generate"
+                    : kind == JobKind::Upscale  ? "upscale"
+                    : kind == JobKind::Tag      ? "tag"
+                    : kind == JobKind::Bgremove ? "bgremove"
+                    : kind == JobKind::Caption  ? "caption"  : "?",
+                 result_bytes);
     fire_event(*this, JobEvent{id, kind, old_state, JobState::Done,
                                worker_index, "", 100,
                                std::chrono::system_clock::now()}, evs);
@@ -340,6 +364,7 @@ bool JobStore::set_failed(const std::string& id, std::string error) {
     job->error = std::move(error);
     job->timings.completed_at = std::chrono::system_clock::now();
     job->state = JobState::Failed;
+    spdlog::warn("jobstore: job {} FAILED — {}", id, job->error);
     fire_event(*this, JobEvent{id, job->kind, old, JobState::Failed,
                                job->worker_index, job->error,
                                job->progress_pct.load(),
@@ -362,6 +387,7 @@ bool JobStore::cancel(const std::string& id) {
         return false;   // already past Queued — too late
     }
     job->timings.completed_at = std::chrono::system_clock::now();
+    spdlog::info("jobstore: job {} CANCELLED", id);
     fire_event(*this, JobEvent{id, job->kind, JobState::Queued, JobState::Cancelled,
                                job->worker_index, "",
                                job->progress_pct.load(),

@@ -39,6 +39,12 @@ struct DiTStreamingSource {
     // Resolved by the dispatcher from the per-GPU INI value
     // (`[GPU-...] prefetch_depth`) falling back to `[defaults] prefetch_depth`.
     int prefetch_depth = 0;
+    // MXFP8 file: weights stored as Float8_E4M3FN + per-32-element E8M0
+    // block scales (the `<name>.weight_scale: U8 [N, K/32]` entries).
+    // Detected at set_bundle time by ZImagePipeline; toggles the
+    // stream_load_block fast path that loads block scales into the
+    // Linear's weight_scale_block member instead of dequant-to-bf16.
+    bool is_mxfp8 = false;
     bool enabled() const { return file != nullptr; }
 };
 

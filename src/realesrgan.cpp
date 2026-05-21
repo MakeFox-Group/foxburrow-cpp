@@ -1,7 +1,6 @@
 #include "foxburrow/realesrgan.hpp"
 
 #include "foxburrow/pth_loader.hpp"
-#include "foxburrow/trt_rrdbnet.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -197,20 +196,17 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
     const int64_t H = img.size(2), W = img.size(3);
     const int tile_size  = opts.tile_size;
     const int tile_pad   = opts.tile_pad;
-    // Cap tile_batch by the TRT engine's profile max when routing through it.
-    const int tile_batch = opts.trt
-        ? std::clamp(opts.tile_batch < 1 ? 1 : opts.tile_batch, 1, opts.trt->max_batch())
-        : std::max(1, opts.tile_batch);
-    const auto compute_dtype = opts.trt ? torch::kHalf : net_dtype(net);
+    const int tile_batch = std::max(1, opts.tile_batch);
+    const auto compute_dtype = net_dtype(net);
     const auto caller_dtype  = img.scalar_type();
-    const auto mem_format    = opts.channels_last && !opts.trt
+    const auto mem_format    = opts.channels_last
         ? at::MemoryFormat::ChannelsLast : at::MemoryFormat::Contiguous;
 
     auto to_compute = [&](const torch::Tensor& t) {
         return t.to(compute_dtype).contiguous(mem_format);
     };
     auto forward_one = [&](const torch::Tensor& x) {
-        return opts.trt ? opts.trt->forward(x) : net->forward(x);
+        return net->forward(x);
     };
 
     // No tiling if tile_size <= 0 or input fits inside a single tile.

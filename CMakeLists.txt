@@ -89,15 +89,6 @@ find_package(Threads REQUIRED)
 find_package(PNG REQUIRED)
 find_package(OpenSSL REQUIRED)
 
-# TensorRT (system install — Fedora `tensorrt-devel` package). Headers in
-# /usr/include, libs in /usr/lib64. We link nvinfer + nvinfer_plugin; the
-# ONNX parser is intentionally NOT linked (we build the RRDBNet INetworkDefinition
-# directly in C++, no Python/ONNX runtime dependency).
-find_path(TRT_INCLUDE_DIR NvInfer.h REQUIRED)
-find_library(TRT_NVINFER_LIB nvinfer REQUIRED)
-find_library(TRT_NVINFER_PLUGIN_LIB nvinfer_plugin REQUIRED)
-message(STATUS "TensorRT: include=${TRT_INCLUDE_DIR} libs=${TRT_NVINFER_LIB};${TRT_NVINFER_PLUGIN_LIB}")
-
 # libtorch ships its own CUDA runtime (cudart, cublas, cudnn) in libtorch/lib.
 # RPATH it in so we don't need LD_LIBRARY_PATH at runtime.
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
@@ -118,6 +109,7 @@ add_library(foxburrow_core STATIC
     src/llava_projector.cpp
     src/lora.cpp
     src/model_registry.cpp
+    src/noise_blend.cpp
     src/operators.cpp
     src/flow_match_sampler.cpp
     src/flux_vae.cpp
@@ -131,6 +123,10 @@ add_library(foxburrow_core STATIC
     src/joycaption.cpp
     src/nf4.cpp
     src/nf4_kernel.cu
+    src/fp8_weight_gemm.cu
+    src/flux2_dit.cpp
+    src/flux2_vae.cpp
+    src/flux2_pipeline.cpp
     src/layout_planner.cpp
     src/scheduler.cpp
     src/sdxl_helpers.cpp
@@ -140,7 +136,6 @@ add_library(foxburrow_core STATIC
     src/stage_peak_meter.cpp
     src/stage_scheduler.cpp
     src/traffic_stats.cpp
-    src/trt_rrdbnet.cpp
     src/upscale_op.cpp
     src/vae_cache.cpp
     src/vlm_cache.cpp
@@ -156,6 +151,7 @@ add_library(foxburrow_core STATIC
     src/safetensors.cpp
     src/pinned_slot_pool.cpp
     src/block_prefetcher.cpp
+    src/fp8_native.cpp
     src/sampler.cpp
     src/siglip2.cpp
     src/image_io.cpp
@@ -173,13 +169,11 @@ add_library(foxburrow_core STATIC
     src/zimage_pipeline.cpp
 )
 target_include_directories(foxburrow_core PUBLIC include)
-target_include_directories(foxburrow_core PRIVATE third_party ${TRT_INCLUDE_DIR})
+target_include_directories(foxburrow_core PRIVATE third_party)
 target_link_libraries(foxburrow_core PUBLIC
     ${TORCH_LIBRARIES}
     ${TORCH_CUPTI_LIBRARY}
     ${NVSHMEM_HOST_LIBRARY}
-    ${TRT_NVINFER_LIB}
-    ${TRT_NVINFER_PLUGIN_LIB}
     Boost::system
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
@@ -229,6 +223,13 @@ target_link_libraries(test_pth PRIVATE
     Threads::Threads
 )
 
+add_executable(test_flux2 src/test_flux2.cpp)
+target_link_libraries(test_flux2 PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 add_executable(test_tagger src/test_tagger.cpp)
 target_link_libraries(test_tagger PRIVATE
     foxburrow_core
@@ -266,13 +267,6 @@ target_link_libraries(test_xfer PRIVATE
 
 add_executable(test_split src/test_split.cpp)
 target_link_libraries(test_split PRIVATE
-    foxburrow_core
-    spdlog::spdlog_header_only
-    Threads::Threads
-)
-
-add_executable(test_trt_upscale src/test_trt_upscale.cpp)
-target_link_libraries(test_trt_upscale PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads

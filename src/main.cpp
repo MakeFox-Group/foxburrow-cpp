@@ -18,6 +18,7 @@
 
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/fp8_native.hpp"
 #include "foxburrow/http_server.hpp"
 #include "foxburrow/job_store.hpp"
 #include "foxburrow/layout_planner.hpp"
@@ -86,6 +87,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> models_dirs;
     std::vector<std::string> loras_dirs;
     std::vector<std::string> zimage_dirs;
+    std::vector<std::string> flux2_dirs;
     std::vector<std::string> upscalers_dirs;
     std::vector<std::string> taggers_dirs;
     std::vector<std::string> bgremovers_dirs;
@@ -123,6 +125,7 @@ int main(int argc, char** argv) {
         else if (a == "--lora-cache-gib")  lora_cache_gib = std::stoi(need("--lora-cache-gib"));
         else if (a == "--assets")          assets_dir = need("--assets");
         else if (a == "--zimage-dir")      zimage_dirs.push_back(need("--zimage-dir"));
+        else if (a == "--flux2-dir")       flux2_dirs.push_back(need("--flux2-dir"));
         else if (a == "--upscalers-dir")   upscalers_dirs.push_back(need("--upscalers-dir"));
         else if (a == "--taggers-dir")     taggers_dirs.push_back(need("--taggers-dir"));
         else if (a == "--bgremovers-dir")  bgremovers_dirs.push_back(need("--bgremovers-dir"));
@@ -164,6 +167,7 @@ int main(int argc, char** argv) {
         if (!ini.dirs.checkpoints.empty()) models_dirs.push_back(ini.dirs.checkpoints.string());
         if (!ini.dirs.loras.empty())       loras_dirs.push_back(ini.dirs.loras.string());
         if (!ini.dirs.zimage.empty())      zimage_dirs.push_back(ini.dirs.zimage.string());
+        if (!ini.dirs.flux2.empty())       flux2_dirs.push_back(ini.dirs.flux2.string());
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
         if (!ini.dirs.bgremovers.empty())  bgremovers_dirs.push_back(ini.dirs.bgremovers.string());
@@ -192,6 +196,17 @@ int main(int argc, char** argv) {
         const std::filesystem::path def = "/home/makefoxbot/foxburrow-cpp/models/zimage";
         if (std::filesystem::is_directory(def)) {
             zimage_dirs.push_back(def.string());
+        }
+    }
+    if (flux2_dirs.empty()) {
+        // Conventional install location: ~/dev/foxburrow-cpp/models/flux2/
+        // also covered by canonical /home/makefoxbot/foxburrow-cpp path.
+        for (const auto& p : {"/home/makefoxbot/dev/foxburrow-cpp/models/flux2",
+                              "/home/makefoxbot/foxburrow-cpp/models/flux2"}) {
+            if (std::filesystem::is_directory(p)) {
+                flux2_dirs.push_back(p);
+                break;
+            }
         }
     }
     if (upscalers_dirs.empty()) {
@@ -276,6 +291,7 @@ int main(int argc, char** argv) {
     for (const auto& d : models_dirs)    cfg.checkpoint_dirs.emplace_back(d);
     for (const auto& d : loras_dirs)     cfg.lora_dirs.emplace_back(d);
     for (const auto& d : zimage_dirs)    cfg.zimage_dirs.emplace_back(d);
+    for (const auto& d : flux2_dirs)     cfg.flux2_dirs.emplace_back(d);
     for (const auto& d : upscalers_dirs) cfg.upscaler_dirs.emplace_back(d);
     for (const auto& d : taggers_dirs)   cfg.tagger_dirs.emplace_back(d);
     for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);
@@ -292,6 +308,14 @@ int main(int argc, char** argv) {
     cfg.batch_max = batch_max;
     cfg.per_gpu = std::move(per_gpu);
     cfg.defaults = ini.defaults;
+    // Plumb the SDXL fp8 toggle into the process-wide flag that
+    // ComponentManager::get_unet reads (see [[foxburrow-sdxl-fp8-kernel]]).
+    foxburrow::fp8::set_sdxl_unet_fp8_enabled(cfg.defaults.sdxl_unet_fp8);
+    if (cfg.defaults.sdxl_unet_fp8) {
+        spdlog::info("config: sdxl_unet_fp8 = true — UNet Linears will "
+                     "promote to fp8 at load (custom kernel, ~2× slower "
+                     "than bf16 cuBLAS, halves UNet VRAM)");
+    }
     if (batch_window_ms > 0 && batch_max > 1) {
         spdlog::info("batching: window={}ms, max={}", batch_window_ms, batch_max);
     }

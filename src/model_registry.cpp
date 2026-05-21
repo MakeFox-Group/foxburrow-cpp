@@ -84,6 +84,15 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     int  zi_qwen3_vocab    = -1;        // from model.embed_tokens.weight shape[0]
     bool zi_lora_keys      = false;     // diffusion_model.layers.N.<x>.lora_A/B.weight
 
+    // Flux2 (klein 9b/4b) signatures.
+    bool flux2_dit_doubleblocks = false;   // double_blocks.0.img_attn.qkv.weight
+    bool flux2_dit_singleblocks = false;   // single_blocks.0.linear1.weight
+    bool flux2_dit_img_in       = false;   // img_in.weight with in_channels=128
+    bool flux2_vae_bn           = false;   // bn.running_mean (128-d, post-shuffle)
+    bool flux2_vae_z32          = false;   // decoder.conv_in.weight with z_channels=32
+    bool flux2_vae_quant_conv   = false;   // quant_conv [64,64,1,1]
+    int  qwen3_hidden           = 0;       // distinguishes 4B (2560) from 8B (4096)
+
     for (auto it = header.begin(); it != header.end(); ++it) {
         const std::string& k = it.key();
         if (k == "__metadata__") continue;
@@ -140,10 +149,42 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
             }
         }
 
-        // Qwen3-4B text encoder: model.embed_tokens.weight + model.layers.*
+        // Qwen3 text encoder. hidden_size distinguishes the variants:
+        //   2560 → Qwen3-4B → Z-Image
+        //   4096 → Qwen3-8B → Flux2
         if (k == "model.embed_tokens.weight") {
             zi_qwen3_embed = true;
             zi_qwen3_vocab = shape_at(it.value(), 0);
+            qwen3_hidden   = shape_at(it.value(), 1);
+        }
+
+        // ---- Flux2 (klein) DiT signatures ----
+        if (k.rfind("double_blocks.", 0) == 0 &&
+            k.find(".img_attn.qkv.weight") != std::string::npos)
+        {
+            flux2_dit_doubleblocks = true;
+        }
+        if (k.rfind("single_blocks.", 0) == 0 &&
+            k.find(".linear1.weight") != std::string::npos)
+        {
+            flux2_dit_singleblocks = true;
+        }
+        if (k == "img_in.weight" && shape_at(it.value(), 1) == 128) {
+            flux2_dit_img_in = true;
+        }
+
+        // ---- Flux2 VAE signatures ----
+        // bn.running_mean is a 128-d (post-pixel-shuffle channel count)
+        // running stat — no Z-Image VAE has this, so it's the strongest
+        // single signal.
+        if (k == "bn.running_mean" && shape_at(it.value(), 0) == 128) {
+            flux2_vae_bn = true;
+        }
+        if (k == "decoder.conv_in.weight" && shape_at(it.value(), 1) == 32) {
+            flux2_vae_z32 = true;
+        }
+        if (k == "quant_conv.weight" && shape_at(it.value(), 0) == 64) {
+            flux2_vae_quant_conv = true;
         }
 
         // Z-Image LoRA: diffusion_model.layers.N.<target>.lora_A/B.weight
@@ -160,6 +201,22 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     if (zi_lora_keys && !has_unet_keys && !has_lora_keys) {
         out.kind = ModelKind::LoRA;
         out.lora_arch = "zimage";
+        return;
+    }
+
+    // ---- Flux2 (klein) classification — must come BEFORE Z-Image since
+    // the Qwen3-8B file shares the same `model.embed_tokens.weight` key
+    // as Z-Image's Qwen3-4B (only the hidden_size differs). ----
+    if (flux2_dit_doubleblocks && flux2_dit_singleblocks && flux2_dit_img_in) {
+        out.kind = ModelKind::Flux2DiT;
+        return;
+    }
+    if (flux2_vae_bn || (flux2_vae_z32 && flux2_vae_quant_conv)) {
+        out.kind = ModelKind::Flux2VAE;
+        return;
+    }
+    if (zi_qwen3_embed && zi_qwen3_vocab == 151936 && qwen3_hidden == 4096) {
+        out.kind = ModelKind::Flux2TextEncoder;
         return;
     }
 
@@ -230,6 +287,7 @@ void ModelRegistry::start() {
     for (const auto& d : cfg_.checkpoint_dirs) scan_directory(d, ModelKind::SDXLCheckpoint);
     for (const auto& d : cfg_.lora_dirs)       scan_directory(d, ModelKind::LoRA);
     for (const auto& d : cfg_.zimage_dirs)     scan_directory(d, ModelKind::Unknown);
+    for (const auto& d : cfg_.flux2_dirs)      scan_directory(d, ModelKind::Unknown);
     auto t1 = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
 
@@ -298,6 +356,9 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     else if (kk->second == "zi_dit") e->kind = ModelKind::ZImageDiT;
                     else if (kk->second == "zi_vae") e->kind = ModelKind::ZImageVAE;
                     else if (kk->second == "zi_te")  e->kind = ModelKind::ZImageTextEncoder;
+                    else if (kk->second == "f2_dit") e->kind = ModelKind::Flux2DiT;
+                    else if (kk->second == "f2_vae") e->kind = ModelKind::Flux2VAE;
+                    else if (kk->second == "f2_te")  e->kind = ModelKind::Flux2TextEncoder;
                 }
                 e->status = HashStatus::Ready;
                 cached_ready = true;
@@ -313,8 +374,9 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                 lora_by_lname_[lname] = e;
             } else if (e->kind == ModelKind::SDXLCheckpoint ||
                        e->kind == ModelKind::SD15Checkpoint ||
-                       e->kind == ModelKind::ZImageDiT) {
-                // Z-Image DiT is the user-visible "checkpoint" for the family;
+                       e->kind == ModelKind::ZImageDiT ||
+                       e->kind == ModelKind::Flux2DiT) {
+                // The DiT is the user-visible "checkpoint" for Z-Image / Flux2;
                 // VAE/text_encoder are auto-discovered separately.
                 ckpt_by_lname_[lname] = e;
             }
@@ -401,6 +463,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         else if (e->kind == ModelKind::ZImageDiT)         r.extras["kind"] = "zi_dit";
         else if (e->kind == ModelKind::ZImageVAE)         r.extras["kind"] = "zi_vae";
         else if (e->kind == ModelKind::ZImageTextEncoder) r.extras["kind"] = "zi_te";
+        else if (e->kind == ModelKind::Flux2DiT)          r.extras["kind"] = "f2_dit";
+        else if (e->kind == ModelKind::Flux2VAE)          r.extras["kind"] = "f2_vae";
+        else if (e->kind == ModelKind::Flux2TextEncoder)  r.extras["kind"] = "f2_te";
         if (e->sdxl_v_pred) r.extras["v_pred"] = "1";
         if (e->sdxl_ztsnr)  r.extras["ztsnr"]  = "1";
         if (!e->lora_arch.empty()) r.extras["lora_arch"] = e->lora_arch;
@@ -417,7 +482,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         const std::string lname = to_lower(e->name);
         if (e->kind == ModelKind::SDXLCheckpoint ||
             e->kind == ModelKind::SD15Checkpoint ||
-            e->kind == ModelKind::ZImageDiT) {
+            e->kind == ModelKind::ZImageDiT ||
+            e->kind == ModelKind::Flux2DiT) {
             ckpt_by_lname_[lname] = e;
         } else if (e->kind == ModelKind::LoRA) {
             lora_by_lname_[lname] = e;
@@ -434,6 +500,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         case ModelKind::ZImageDiT:         kind_str = "zimage/dit"; break;
         case ModelKind::ZImageVAE:         kind_str = "zimage/vae"; break;
         case ModelKind::ZImageTextEncoder: kind_str = "zimage/qwen3"; break;
+        case ModelKind::Flux2DiT:          kind_str = "flux2/dit"; break;
+        case ModelKind::Flux2VAE:          kind_str = "flux2/vae"; break;
+        case ModelKind::Flux2TextEncoder:  kind_str = "flux2/qwen3-8b"; break;
         case ModelKind::LoRA:
             kind_str = e->lora_arch.empty() ? "lora" : "lora/" + e->lora_arch;
             break;
@@ -616,6 +685,44 @@ std::vector<ModelEntry> ModelRegistry::list_zimage_dits() const {
     std::shared_lock lock(mu_);
     for (const auto& [_, e] : ckpt_by_lname_) {
         if (e->kind == ModelKind::ZImageDiT) out.push_back(*e);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
+    return out;
+}
+
+// ---- Flux2 helpers ----
+std::optional<ModelEntry> ModelRegistry::find_flux2_dit(std::string_view name) const {
+    const std::string lname = to_lower(std::string(name));
+    std::shared_lock lock(mu_);
+    auto it = ckpt_by_lname_.find(lname);
+    if (it == ckpt_by_lname_.end()) return std::nullopt;
+    if (it->second->kind != ModelKind::Flux2DiT) return std::nullopt;
+    return *it->second;
+}
+std::optional<ModelEntry> ModelRegistry::first_flux2_vae() const {
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind == ModelKind::Flux2VAE && e->status == HashStatus::Ready) {
+            return *e;
+        }
+    }
+    return std::nullopt;
+}
+std::optional<ModelEntry> ModelRegistry::first_flux2_text_encoder() const {
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind == ModelKind::Flux2TextEncoder && e->status == HashStatus::Ready) {
+            return *e;
+        }
+    }
+    return std::nullopt;
+}
+std::vector<ModelEntry> ModelRegistry::list_flux2_dits() const {
+    std::vector<ModelEntry> out;
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : ckpt_by_lname_) {
+        if (e->kind == ModelKind::Flux2DiT) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });

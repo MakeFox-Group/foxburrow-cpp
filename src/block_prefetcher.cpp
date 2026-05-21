@@ -260,7 +260,8 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
 }
 
 void BlockPrefetcher::prefetch(torch::nn::Module& block,
-                               const std::string& block_prefix)
+                               const std::string& block_prefix,
+                               std::function<void()> post_load_hook)
 {
     if (!file_) return;
 
@@ -279,8 +280,24 @@ void BlockPrefetcher::prefetch(torch::nn::Module& block,
     c10::cuda::CUDAStreamGuard guard(*copy_stream_);
     allocate_storage_(block);
     issue_copies_(block, block_prefix);
+    if (post_load_hook) post_load_hook();
 
     // Record an event so the compute side knows when the load is done.
+    at::cuda::CUDAEvent ev;
+    ev.record(*copy_stream_);
+    events_.push_back(std::move(ev));
+}
+
+void BlockPrefetcher::prefetch_via_loader(std::function<void()> loader) {
+    if (!loader) return;
+    // Lazy stream — same shape as the in-class prefetch().
+    if (!copy_stream_.has_value()) {
+        c10::cuda::CUDAGuard g(device_);
+        copy_stream_ = at::cuda::getStreamFromPool(/*isHighPriority=*/false,
+                                                    device_.index());
+    }
+    c10::cuda::CUDAStreamGuard guard(*copy_stream_);
+    loader();
     at::cuda::CUDAEvent ev;
     ev.record(*copy_stream_);
     events_.push_back(std::move(ev));

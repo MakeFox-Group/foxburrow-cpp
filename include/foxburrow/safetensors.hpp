@@ -59,6 +59,10 @@ public:
     // Number of tensor entries (excludes __metadata__).
     std::size_t tensor_count() const { return index_.size(); }
 
+    // The path the file was opened from. Used by callers that need a stable
+    // identifier (e.g. building per-file TRT plan cache keys).
+    const std::filesystem::path& path() const { return source_path_; }
+
 private:
     SafetensorsFile() = default;
 
@@ -81,6 +85,7 @@ private:
     class PinnedSlotPool* pinned_pool_ = nullptr;
     int pinned_slot_id_ = -1;
     std::string debug_name_;
+    std::filesystem::path source_path_;
 
     const std::byte* data_section_ = nullptr;
     std::unordered_map<std::string, TensorEntry> index_;

@@ -1,0 +1,88 @@
+#pragma once
+
+// foxburrow::Flux2Pipeline — production wrapper around the standalone
+// test_flux2 logic. Mirrors ZImagePipeline's shape (multi-file Bundle,
+// per-component lazy load + VRAMRegistry residency, ensure_vram_for_stage)
+// so the stage scheduler can drive it through the same DAG patterns SDXL
+// and Z-Image use.
+
+#include "foxburrow/pipeline.hpp"
+#include "foxburrow/vram_registry.hpp"
+
+#include <torch/torch.h>
+
+#include <filesystem>
+#include <memory>
+#include <set>
+
+namespace foxburrow {
+
+// Forward declarations.
+struct Qwen3Tokenizer;
+class  Qwen3ModelImpl;     struct Qwen3Model;
+class  Flux2DiTImpl;       struct Flux2DiT;
+class  Flux2VAEImpl;       struct Flux2VAE;
+
+// Flux2 family pipeline. Owns its ComponentManager (Qwen3-8B encoder,
+// Klein-9B DiT, Flux2 VAE) and a Qwen3 tokenizer reference.
+//
+// Bundle layout (same shape as Z-Image; just different files):
+//   primary      → DiT safetensors           (flux-2-klein-9b-kv.safetensors)
+//   vae          → BFL AE safetensors        (flux2-vae.safetensors)
+//   text_encoder → Qwen3-8B safetensors      (qwen_3_8b_fp8mixed.safetensors)
+class Flux2Pipeline : public Pipeline {
+public:
+    Flux2Pipeline(torch::Device device,
+                  c10::ScalarType inference_dtype,
+                  const Qwen3Tokenizer& tokenizer);
+    ~Flux2Pipeline() override;
+
+    ModelFamily family() const override { return ModelFamily::Flux2; }
+    void set_bundle(Bundle bundle) override;
+    void invalidate_loaded() override;
+    GeneratedImage generate(const GenerateRequest& req) override;
+
+    // Per-card BlockPrefetcher depth for DiT block streaming.
+    // 0 = auto-tune from VRAM headroom. Set by the dispatcher at
+    // pipeline creation from the INI's [GPU-...] prefetch_depth
+    // (with [defaults] fallback).
+    void set_dit_prefetch_depth(int n);
+
+    // ────────────────────────────────────────────────────────────────────
+    // Stage-DAG accessors — used by flux2_stages.cpp.
+    // ────────────────────────────────────────────────────────────────────
+
+    torch::Device     device()           const;
+    c10::ScalarType   inference_dtype()  const;
+    const Qwen3Tokenizer& tokenizer()    const;
+    const Bundle&     current_bundle()   const;
+
+    Qwen3Model&         load_qwen();
+    void                unload_qwen();
+    bool                qwen_loaded()  const;
+    VRAMRegistry::Token qwen_token()   const;
+
+    Flux2DiT&           load_dit();
+    void                unload_dit();
+    bool                dit_loaded()   const;
+    VRAMRegistry::Token dit_token()    const;
+
+    Flux2VAE&           load_vae();
+    void                unload_vae();
+    bool                vae_loaded()   const;
+    VRAMRegistry::Token vae_token()    const;
+
+    // Which Flux2 component a stage wants resident for the duration of
+    // its run. Maps 1:1 to VRAMRegistry entries on the pipeline's device
+    // (subkinds qwen3_8b / flux2_dit / flux2_vae).
+    enum class Component { Qwen3, DiT, VAE };
+
+    void ensure_vram_for_stage(std::size_t activation_bytes,
+                               const std::set<Component>& keep);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace foxburrow

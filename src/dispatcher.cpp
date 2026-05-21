@@ -20,6 +20,7 @@
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
+#include "foxburrow/flux2_pipeline.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -80,6 +81,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     rcfg.checkpoint_dirs = config_.checkpoint_dirs;
     rcfg.lora_dirs       = config_.lora_dirs;
     rcfg.zimage_dirs     = config_.zimage_dirs;
+    rcfg.flux2_dirs      = config_.flux2_dirs;
     rcfg.hasher_threads  = config_.hasher_threads;
     registry_ = std::make_unique<ModelRegistry>(std::move(rcfg));
     registry_->start();
@@ -404,6 +406,11 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         w->stage_thread = std::thread([this, p = w.get()]{
             this->stage_runner_loop(p);
         });
+        // Health recovery thread. Sleeps until a worker goes
+        // Quarantined; then attempts teardown+probe. Cheap (just blocks
+        // on a condvar when nothing is wrong).
+        w->health_recovery_thread = std::thread(
+            [this, p = w.get()]{ this->worker_recovery_loop(p); });
     }
 
     // Eager-load pinned + preload models on each worker. A name is routed
@@ -527,6 +534,13 @@ Dispatcher::~Dispatcher() {
             std::lock_guard lock(w->tagger_mu);
             w->tagger_cv.notify_all();
         }
+        // Wake the health-recovery thread so it can observe stopping_
+        // and exit. The recovery loop predicate checks stopping_ when
+        // its cv wakes up.
+        {
+            std::lock_guard lock(w->health_mu);
+            w->health_cv.notify_all();
+        }
     }
     // Wake the tagger dispatch thread too.
     {
@@ -538,10 +552,11 @@ Dispatcher::~Dispatcher() {
     // them so they can exit cleanly.
     if (stage_scheduler_) stage_scheduler_->stop();
     for (auto& w : workers_) {
-        if (w->thread.joinable())        w->thread.join();
-        if (w->async_thread.joinable())  w->async_thread.join();
-        if (w->tagger_thread.joinable()) w->tagger_thread.join();
-        if (w->stage_thread.joinable())  w->stage_thread.join();
+        if (w->thread.joinable())                  w->thread.join();
+        if (w->async_thread.joinable())            w->async_thread.join();
+        if (w->tagger_thread.joinable())           w->tagger_thread.join();
+        if (w->stage_thread.joinable())            w->stage_thread.join();
+        if (w->health_recovery_thread.joinable())  w->health_recovery_thread.join();
     }
     if (tagger_dispatch_thread_.joinable()) tagger_dispatch_thread_.join();
     for (auto& t : warmup_threads_) {
@@ -563,78 +578,10 @@ VRAMRegistry* Dispatcher::vram_registry(int worker_index) {
 }
 
 void Dispatcher::start_trt_warmup() {
-    // For each unique GPU architecture (sm_arch × sm_count), pick exactly
-    // one worker to act as the TRT engine builder for that arch. The plan
-    // files this worker produces are arch-keyed, so any other GPU of the
-    // same arch can deserialize them later for ~30 ms — no rebuild needed.
-    //
-    // The builder is marked `warming_up=true` for the duration so the
-    // request router skips it. Other GPUs of the same arch keep serving
-    // requests with whatever plans already exist on disk (or fall back to
-    // the libtorch RRDBNet).
-    std::unordered_set<std::string> seen_arches;
-    for (auto& w : workers_) {
-        if (!w->device.is_cuda()) continue;
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, w->device.index()) != cudaSuccess) continue;
-        const std::string arch = std::to_string(prop.major * 10 + prop.minor)
-                              + "x" + std::to_string(prop.multiProcessorCount);
-        if (!seen_arches.insert(arch).second) continue;  // already have a builder for this arch
-
-        // Only build TRT engines for upscalers the operator marked as
-        // resident on SOME GPU sharing this arch (pinned ∪ preload). Plans
-        // are arch-keyed, so a single build covers every peer of the same
-        // arch. With empty pinned/preload lists nothing builds at startup —
-        // upscalers compile lazily on their first /jobs/upscale hit.
-        std::set<std::string> wanted;
-        for (auto& peer : workers_) {
-            if (!peer->device.is_cuda()) continue;
-            cudaDeviceProp pprop{};
-            if (cudaGetDeviceProperties(&pprop, peer->device.index()) != cudaSuccess) continue;
-            const std::string peer_arch = std::to_string(pprop.major * 10 + pprop.minor)
-                                        + "x" + std::to_string(pprop.multiProcessorCount);
-            if (peer_arch != arch) continue;
-            for (const auto& m : peer->gpu.pinned_models)  wanted.insert(m);
-            for (const auto& m : peer->gpu.preload_models) wanted.insert(m);
-        }
-        if (wanted.empty()) continue;
-
-        const auto all_upscalers = global_upscaler_cache().available_names();
-        std::vector<std::string> names;
-        for (const auto& n : all_upscalers) {
-            if (wanted.count(n)) names.push_back(n);
-        }
-        if (names.empty()) continue;
-
-        w->warming_up = true;
-        spdlog::info("worker[{}] ({}, arch={}): TRT warmup armed — compiling missing "
-                     "engines for {} model(s) in background",
-                     w->index, w->device.str(), arch, names.size());
-        warmup_threads_.emplace_back([this, w_raw = w.get(), arch, names] {
-            auto t0 = std::chrono::steady_clock::now();
-            for (const auto& mname : names) {
-                if (stopping_.load()) break;
-                try {
-                    spdlog::info("worker[{}] TRT warmup: building '{}'", w_raw->index, mname);
-                    // build-only — plans land on disk, no engines loaded.
-                    // This avoids the per-engine scratch (~0.5–6.4 GiB)
-                    // staying resident and starving subsequent builds.
-                    (void)global_upscaler_cache().warmup_to_disk(mname, w_raw->device);
-                } catch (const std::exception& e) {
-                    spdlog::warn("worker[{}] TRT warmup '{}' failed: {}",
-                                 w_raw->index, mname, e.what());
-                }
-            }
-            auto secs = std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            spdlog::info("worker[{}] (arch={}): TRT warmup complete in {} s — online",
-                         w_raw->index, arch, secs);
-            w_raw->warming_up = false;
-            // Wake any jobs that were queued during warmup.
-            std::lock_guard lock(w_raw->q_mu);
-            w_raw->q_cv.notify_all();
-        });
-    }
+    // TRT support was removed 2026-05-20. Upscalers run libtorch-only
+    // now — no on-disk plan cache, no engine builds, no warmup phase.
+    // Function kept as a no-op so the call site in start() doesn't
+    // need to drop too.
 }
 
 torch::Device Dispatcher::pick_device_for(EndpointKind ep,
@@ -985,6 +932,21 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
         }
         s.jobs_completed = w->jobs_completed.load();
 
+        // Health snapshot — see Worker::Health.
+        const auto h = w->health.load(std::memory_order_relaxed);
+        s.health = (h == Worker::Health::Quarantined) ? "quarantined" : "healthy";
+        if (h == Worker::Health::Quarantined) {
+            std::lock_guard rl(w->health_reason_mu);
+            s.health_reason = w->health_reason;
+            // Steady-clock → wall-clock ms is approximate; close enough
+            // for an operator timestamp.
+            auto wall_now = std::chrono::system_clock::now();
+            auto steady_now = std::chrono::steady_clock::now();
+            auto wall_at = wall_now - (steady_now - w->health_quarantined_at);
+            s.health_quarantined_at_ms = std::chrono::duration_cast<
+                std::chrono::milliseconds>(wall_at.time_since_epoch()).count();
+        }
+
         if (w->device.is_cuda()) {
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, w->device.index()) == cudaSuccess) {
@@ -1095,6 +1057,14 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 zip->set_dit_prefetch_depth(
                     eff_prefetch_depth(w->gpu, w->parent->config().defaults));
                 p = std::move(zip);
+                break;
+            }
+            case ModelFamily::Flux2: {
+                if (!qwen_tok) throw std::runtime_error("Flux2 requested but Qwen3 tokenizer not loaded");
+                auto fp = std::make_unique<Flux2Pipeline>(w->device, c10::kBFloat16, *qwen_tok);
+                fp->set_dit_prefetch_depth(
+                    eff_prefetch_depth(w->gpu, w->parent->config().defaults));
+                p = std::move(fp);
                 break;
             }
             default:
@@ -1215,6 +1185,8 @@ void Dispatcher::worker_loop(Worker* w) {
                         need_cap = wants_hires ? "sdxl_hires" : "sdxl"; break;
                     case ModelFamily::ZImage:
                         need_cap = wants_hires ? "zimage_hires" : "zimage"; break;
+                    case ModelFamily::Flux2:
+                        need_cap = wants_hires ? "flux2_hires" : "flux2"; break;
                     default:
                         need_cap = "sdxl";
                 }
@@ -1259,6 +1231,13 @@ void Dispatcher::worker_loop(Worker* w) {
                 if (!te_e)  throw std::runtime_error("Z-Image: no text encoder in registry");
                 bundle.vae          = ckpt_cache_->get(vae_e->path);
                 bundle.text_encoder = ckpt_cache_->get(te_e->path);
+            } else if (family == ModelFamily::Flux2) {
+                auto vae_e = registry_->first_flux2_vae();
+                auto te_e  = registry_->first_flux2_text_encoder();
+                if (!vae_e) throw std::runtime_error("Flux2: no VAE file in registry");
+                if (!te_e)  throw std::runtime_error("Flux2: no text encoder in registry");
+                bundle.vae          = ckpt_cache_->get(vae_e->path);
+                bundle.text_encoder = ckpt_cache_->get(te_e->path);
             } else if (family == ModelFamily::SDXL) {
                 // Resolve VAE override for SDXL: request > [vae].sdxl default >
                 // none. "embedded" forces no override even if a default exists.
@@ -1293,7 +1272,9 @@ void Dispatcher::worker_loop(Worker* w) {
             // Resolve LoRAs once for the first job; all batch peers share them
             // by can_batch contract.
             const std::string want_arch =
-                (family == ModelFamily::ZImage) ? "zimage" : "sdxl";
+                (family == ModelFamily::ZImage) ? "zimage"
+              : (family == ModelFamily::Flux2)  ? "flux2"
+              : "sdxl";
             for (const auto& lreq : batch[0].req.loras) {
                 auto le = registry_->find_lora(lreq.name);
                 if (!le) {
@@ -1727,6 +1708,23 @@ void Dispatcher::async_loop(Worker* w) {
             continue;
         }
 
+        // Fail-fast for jobs that landed on a worker that's gone
+        // Quarantined since they were enqueued. The bot's next
+        // scheduling tick will route to a healthy peer; meanwhile the
+        // job gets a clean error rather than blocking on hardware
+        // that's currently down. See Worker::Health.
+        if (w->health.load(std::memory_order_acquire)
+            == Worker::Health::Quarantined)
+        {
+            std::string reason;
+            { std::lock_guard rl(w->health_reason_mu); reason = w->health_reason; }
+            const std::string msg = "device quarantined: " + reason;
+            spdlog::warn("worker[{}] async: failing job {} fast — {}",
+                         w->index, job_id, msg);
+            store.set_failed(job_id, msg);
+            continue;
+        }
+
         w->async_busy = true;
         store.set_started(job_id);
         const auto t_start = std::chrono::steady_clock::now();
@@ -1820,7 +1818,6 @@ void Dispatcher::async_loop(Worker* w) {
             const auto t_end = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(
                 t_end - t_start).count();
-            // Record failure latency too — useful for capacity p95.
             stats.on_complete(job_view->kind,
                               [&]{
                                   switch (job_view->kind) {
@@ -1837,12 +1834,120 @@ void Dispatcher::async_loop(Worker* w) {
                                   }
                               }(),
                               w->index, ms);
+
+            // Any thrown error means this GPU may be in an undefined
+            // state — quarantine it. The recovery thread will probe
+            // and clear once the device is responsive again. See
+            // Worker::Health and Dispatcher::quarantine_worker for the
+            // contract: status_broadcaster dirty bit fires so the bot
+            // sees zero capacity on this card within ~debounce ms.
+            quarantine_worker(w, e.what());
         }
 
         w->async_busy = false;
         w->jobs_completed.fetch_add(1);
     }
     spdlog::info("worker[{}] async-loop exiting", w->index);
+}
+
+// Quarantine a worker. Idempotent — repeated calls overwrite the reason
+// but never re-trigger the recovery thread (it watches health_cv
+// state changes). Marks the status broadcaster dirty so the bot sees
+// zero capacity on this card immediately. The recovery thread (started
+// at Worker construction) will attempt a clean teardown + probe to
+// flip Healthy again.
+void Dispatcher::quarantine_worker(Worker* w, const std::string& reason) {
+    auto prev = w->health.exchange(Worker::Health::Quarantined,
+                                    std::memory_order_acq_rel);
+    {
+        std::lock_guard lk(w->health_reason_mu);
+        w->health_reason = reason;
+        w->health_quarantined_at = std::chrono::steady_clock::now();
+    }
+    if (prev != Worker::Health::Quarantined) {
+        spdlog::error("worker[{}] QUARANTINED ({}) — capacity drops to 0 "
+                      "until recovery probe succeeds",
+                      w->index, reason);
+        // Kick the recovery thread out of its sleep.
+        w->health_cv.notify_all();
+    }
+    {
+        std::lock_guard lk(status_dirty_hook_mu_);
+        if (status_dirty_hook_) status_dirty_hook_();
+    }
+}
+
+void Dispatcher::worker_recovery_loop(Worker* w) {
+    spdlog::info("worker[{}] recovery-loop ready", w->index);
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(w->health_mu);
+            w->health_cv.wait_for(lk, std::chrono::seconds(30), [&]{
+                return stopping_.load(std::memory_order_relaxed)
+                    || w->health.load(std::memory_order_relaxed)
+                       == Worker::Health::Quarantined;
+            });
+        }
+        if (stopping_.load(std::memory_order_relaxed)) break;
+        if (w->health.load(std::memory_order_relaxed)
+            != Worker::Health::Quarantined) continue;
+
+        // Step 1: drop every non-pinned non-active model on this device.
+        // No "active" set here — this worker is quarantined so nothing
+        // it touches is in flight; we can free everything.
+        spdlog::info("worker[{}] recovery: hard_teardown + drain", w->index);
+        if (w->vram) {
+            w->vram->hard_teardown({});
+        }
+
+        // Step 2: drain caching allocator one more time to be sure.
+        if (w->device.is_cuda()) {
+            try {
+                c10::cuda::CUDAGuard g(w->device);
+                torch::cuda::synchronize(w->device.index());
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            } catch (const std::exception& e) {
+                spdlog::error("worker[{}] recovery: drain failed: {} — "
+                              "staying quarantined, will retry in 30s",
+                              w->index, e.what());
+                continue;
+            }
+        }
+
+        // Step 3: probe. Allocate a small tensor and run a trivial op.
+        // If this fails the device is genuinely down (driver fault,
+        // ECC error, etc.) — stay quarantined and try again later.
+        try {
+            c10::cuda::CUDAGuard g(w->device);
+            auto probe = torch::ones({64, 64},
+                torch::TensorOptions().dtype(torch::kFloat32).device(w->device));
+            auto check = (probe * 2.0f).sum().cpu();
+            if (check.item<float>() <= 0.0f) {
+                throw std::runtime_error("probe op produced unexpected result");
+            }
+        } catch (const std::exception& e) {
+            spdlog::error("worker[{}] recovery: probe failed: {} — "
+                          "staying quarantined, will retry in 30s",
+                          w->index, e.what());
+            continue;
+        }
+
+        // Step 4: flip back to Healthy and signal the broadcaster.
+        std::string prev_reason;
+        {
+            std::lock_guard lk(w->health_reason_mu);
+            prev_reason = w->health_reason;
+            w->health_reason.clear();
+        }
+        w->health.store(Worker::Health::Healthy, std::memory_order_release);
+        spdlog::info("worker[{}] RECOVERED — back to Healthy (prior reason: {})",
+                     w->index, prev_reason);
+        {
+        std::lock_guard lk(status_dirty_hook_mu_);
+        if (status_dirty_hook_) status_dirty_hook_();
+    }
+    }
+    spdlog::info("worker[{}] recovery-loop exiting", w->index);
 }
 
 // ---------------------------------------------------------------------------
@@ -1893,15 +1998,21 @@ std::size_t Dispatcher::max_concurrent(JobKind k) const {
     for (const auto& w : workers_) {
         if (w->draining.load(std::memory_order_relaxed)) continue;
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        // Quarantined workers must not advertise capacity. They keep
+        // their entries in worker_statuses() (so the operator can see
+        // them flagged DOWN) but contribute 0 to every kind/cap count,
+        // forcing the bot's scheduler to route elsewhere on its next
+        // status_update read. See [foxburrow Worker::Health].
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
         switch (k) {
             case JobKind::Generate:
-                // SDXL and Z-Image generate paths share the same family
-                // discriminator — we don't subdivide further here; the
-                // bot's model-arch check on the resident set already
+                // SDXL / Z-Image / Flux2 generate paths share the same
+                // family discriminator — we don't subdivide further here;
+                // the bot's model-arch check on the resident set already
                 // routes that decision. img2img reuses this lane.
-                if (caps.count("sdxl") || caps.count("zimage")) ++n;
+                if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")) ++n;
                 break;
             case JobKind::Upscale:
                 if (caps.count("upscale")) ++n;
@@ -1934,6 +2045,12 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
     for (const auto& w : workers_) {
         if (w->draining.load(std::memory_order_relaxed)) continue;
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        // Quarantined workers must not advertise capacity. They keep
+        // their entries in worker_statuses() (so the operator can see
+        // them flagged DOWN) but contribute 0 to every kind/cap count,
+        // forcing the bot's scheduler to route elsewhere on its next
+        // status_update read. See [foxburrow Worker::Health].
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
         if (w->gpu.capabilities_derived.count(cap)) ++n;
     }
@@ -1950,9 +2067,15 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
     for (const auto& w : workers_) {
         if (w->draining.load(std::memory_order_relaxed)) continue;
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        // Quarantined workers must not advertise capacity. They keep
+        // their entries in worker_statuses() (so the operator can see
+        // them flagged DOWN) but contribute 0 to every kind/cap count,
+        // forcing the bot's scheduler to route elsewhere on its next
+        // status_update read. See [foxburrow Worker::Health].
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
-        if (caps.count("sdxl") || caps.count("zimage")
+        if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")
          || caps.count("upscale") || caps.count("bgremove")
          || caps.count("vlm")) {
             ++n;
@@ -1964,6 +2087,10 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
 std::set<std::string> Dispatcher::capabilities_union() const {
     std::set<std::string> out;
     for (const auto& w : workers_) {
+        // Quarantined workers must not contribute to the cap union —
+        // see [foxburrow Worker::Health] and parallel exclusion in
+        // max_concurrent_*.
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
         for (const auto& c : w->gpu.capabilities_derived) out.insert(c);
         // Surface tagger availability as `tags` even on the union — a
@@ -2436,11 +2563,18 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
 {
     OpsAdvertisement ad;
 
-    // Union of allow_ops gates across all live workers — an op is in
-    // ops_available iff AT LEAST ONE GPU permits it. For each known op
-    // tag, check whether any worker says yes.
+    // Union of allow_ops gates across LIVE workers — an op is in
+    // ops_available iff AT LEAST ONE non-quarantined GPU permits it.
+    // A worker that just OOM'd unrecoverably has health=Quarantined;
+    // we exclude it so the bot stops believing this burrow can host
+    // the op until a clean recovery happens.
+    auto is_alive = [](const std::unique_ptr<Worker>& w) {
+        return w->health.load(std::memory_order_relaxed)
+               != Worker::Health::Quarantined;
+    };
     for (const auto& op : known_op_tags()) {
         for (const auto& w : workers_) {
+            if (!is_alive(w)) continue;
             if (gpu_allows_op(w->gpu, op)) {
                 ad.ops_available.insert(op);
                 break;
@@ -2448,12 +2582,10 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         }
     }
 
-    // Models — walk what the registry has discovered, then per-model
-    // ask "does any worker permit it?" via gpu_allows_model. Group
-    // labels match the model_groups_for() expansion contract.
     auto add_if_allowed = [&](const std::string& group_name,
                                const std::string& model_id) {
         for (const auto& w : workers_) {
+            if (!is_alive(w)) continue;
             if (gpu_allows_model(w->gpu, model_id)) {
                 ad.models_available[group_name].insert(model_id);
                 return;
@@ -2481,6 +2613,18 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::ZImageTextEncoder)) {
             add_if_allowed("zimage_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::Flux2DiT)) {
+            add_if_allowed("flux2_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::Flux2VAE)) {
+            add_if_allowed("flux2_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::Flux2TextEncoder)) {
+            add_if_allowed("flux2_components", e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LoRA)) {
@@ -2512,7 +2656,8 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     const bool sdxl_or_sd15 =
         !ad.models_available["sdxl_checkpoints"].empty()
         || !ad.models_available["sd15_checkpoints"].empty()
-        || !ad.models_available["zimage_components"].empty();
+        || !ad.models_available["zimage_components"].empty()
+        || !ad.models_available["flux2_components"].empty();
     ad.job_kinds.generate =
         have_op("clip_l_encode")
         && have_op("unet_sample")
@@ -2603,8 +2748,15 @@ bool Dispatcher::submit_generate_via_stages(const std::string& job_id,
     // worker. Subsequent stages route freely.)
     // Pre-resolved seed used by both family ctxs (so SDXL + Z-Image
     // have the same seed-derivation policy).
+    // Only -1 means "pick a random seed" (A1111 convention). Any other
+    // negative value is a valid signed seed — the bot uses GetRandomInt32()
+    // which is signed, so ~50% of bot-supplied seeds are negative. The old
+    // `< 0` check was substituting a timestamp-derived random for every
+    // negative seed, which broke both first-time gens AND the re-roll
+    // path (variation seed had nothing to vary against because the base
+    // seed was a fresh timestamp on each call).
     int64_t resolved_seed = req.seed;
-    if (resolved_seed < 0) {
+    if (resolved_seed == -1) {
         const auto t = std::chrono::system_clock::now().time_since_epoch().count();
         resolved_seed = (static_cast<int64_t>(t) ^ (t >> 32));
         if (resolved_seed < 0) resolved_seed = -resolved_seed;

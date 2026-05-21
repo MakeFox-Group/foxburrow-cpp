@@ -3,10 +3,10 @@
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
-#include "foxburrow/trt_rrdbnet.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
@@ -88,33 +88,14 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     }
     out.tile_size = tile_size;
 
-    TrtRrdbnet* engine = nullptr;
-    if (params.trt) {
-        std::size_t free_b = 0, total_b = 0;
-        if (device.is_cuda()) {
-            c10::cuda::CUDAGuard guard(device);
-            cudaMemGetInfo(&free_b, &total_b);
-        }
-        const std::size_t budget =
-            static_cast<std::size_t>(double(free_b) * 0.85);
-        engine = pick_upscale_engine(slot, out.input_h, out.input_w,
-                                     budget, params.forced_engine);
-    }
-    out.used_trt = engine != nullptr;
-    out.engine_kind = engine ? engine->kind() : "libtorch";
+    out.used_trt = false;
+    out.engine_kind = "libtorch";
 
     RrdbnetTiledOptions opts;
     opts.tile_size     = tile_size;
     opts.tile_pad      = params.tile_pad;
     opts.tile_batch    = eff_tile_batch;
     opts.channels_last = params.channels_last;
-    opts.trt           = engine;
-    // notile/static engines: force the single-shot fast path by making the
-    // tile big enough to swallow the whole input — rrdbnet_tiled_forward
-    // skips the tiling loop when (Hi ≤ tile_size && Wi ≤ tile_size).
-    if (engine && engine->use() != "tile") {
-        opts.tile_size = std::max(out.input_h, out.input_w);
-    }
 
     // ---- Forward ----------------------------------------------------------
     const auto t2 = std::chrono::steady_clock::now();
@@ -151,6 +132,25 @@ UpscaleResult run_upscale(const UpscaleParams& params,
                  out.resolved_upscaler, out.engine_kind,
                  out.input_w, out.input_h, out.output_w, out.output_h,
                  out.decode_ms, out.forward_ms, out.encode_ms);
+
+    // Drop ALL GPU-side intermediates BEFORE draining the caching
+    // allocator. The output `up` tensor at e.g. 5120×6144×3×fp32 is
+    // 377 MiB by itself; the `out_u8 * 255 / .round / .clamp / .to` chain
+    // creates several more transient buffers of similar size. Without
+    // explicit reset() each handle outlives this scope only long enough
+    // to chain into the next op, but their underlying caching-allocator
+    // blocks STAY in the pool indefinitely. Across 4-5 escalating /upscale
+    // calls (which is exactly the pattern the bot hits with /upscale ×N
+    // on the same image) the caching pool grows past 5 GiB of unused
+    // blocks and the next /generate OOMs even though `nvidia-smi` shows
+    // free VRAM. emptyCache() forces the unused blocks back to the driver.
+    up.reset();
+    img01.reset();
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard guard(device);
+        torch::cuda::synchronize(device.index());
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    }
     return out;
 }
 

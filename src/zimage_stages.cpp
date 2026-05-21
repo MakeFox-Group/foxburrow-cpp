@@ -2,6 +2,7 @@
 
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/flow_match_sampler.hpp"
+#include "foxburrow/noise_blend.hpp"
 #include "foxburrow/flux_vae.hpp"
 #include "foxburrow/job_store.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
@@ -184,17 +185,24 @@ torch::Tensor do_zimage_dit_sample(ZImagePipeline* zi,
     const int64_t H_lat = req.height / 8;
     const int64_t W_lat = req.width  / 8;
 
+    // -1 means "pick a random seed". Any other negative is a valid
+    // signed seed (bot's GetRandomInt32 returns signed int32).
     int64_t seed = jctx.seed;
-    if (seed < 0) {
+    if (seed == -1) {
         std::random_device rd;
         seed = (static_cast<int64_t>(rd()) << 32) | rd();
         if (seed < 0) seed = -seed;
     }
-    torch::manual_seed(static_cast<uint64_t>(seed));
-    auto x = torch::randn({1, 16, H_lat, W_lat},
-                          torch::TensorOptions().dtype(torch::kFloat32).device(device));
-    spdlog::info("[{}] zimage init latent: [1,16,{},{}] fp32 seed={}",
-                 device.str(), H_lat, W_lat, seed);
+    auto gen = make_job_generator(device, static_cast<uint64_t>(seed));
+    auto x = build_init_noise_for(gen,
+        req.subseed, req.subseed_strength,
+        {1, 16, H_lat, W_lat}, device);
+    spdlog::info("[{}] zimage init latent: [1,16,{},{}] fp32 seed={}{}",
+                 device.str(), H_lat, W_lat, seed,
+                 (req.subseed >= 0 && req.subseed_strength > 0.0f)
+                     ? std::string(" subseed=") + std::to_string(req.subseed)
+                       + " strength=" + std::to_string(req.subseed_strength)
+                     : "");
 
     auto& dit = zi->load_dit();
 

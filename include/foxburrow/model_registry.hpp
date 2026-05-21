@@ -29,6 +29,10 @@ enum class ModelKind {
     ZImageDiT,         // diffusion transformer (3840-d S3-DiT)
     ZImageVAE,         // Flux AutoencoderKL (16 latent channels)
     ZImageTextEncoder, // Qwen3-4B
+    // FLUX.2 klein split files:
+    Flux2DiT,          // rectified-flow DiT (Klein 9B/4B; in_channels=128)
+    Flux2VAE,          // BFL AutoEncoder (z_channels=32 + BN normalize)
+    Flux2TextEncoder,  // Qwen3-8B (hidden=4096, layers=36)
 };
 
 // Map a ModelKind to its top-level family.
@@ -39,6 +43,9 @@ inline ModelFamily family_of(ModelKind k) {
         case ModelKind::ZImageDiT:
         case ModelKind::ZImageVAE:
         case ModelKind::ZImageTextEncoder: return ModelFamily::ZImage;
+        case ModelKind::Flux2DiT:
+        case ModelKind::Flux2VAE:
+        case ModelKind::Flux2TextEncoder:  return ModelFamily::Flux2;
         case ModelKind::LoRA:
         case ModelKind::Unknown:
         default:                            return ModelFamily::Unknown;
@@ -101,6 +108,10 @@ public:
         // text-encoder safetensors file. All three get classified by header
         // inspection and grouped by directory.
         std::vector<std::filesystem::path> zimage_dirs;
+        // Flux2 bundle directories. Each holds a DiT, BFL AE, and Qwen3-8B
+        // text-encoder safetensors file. All three are auto-classified by
+        // header inspection (see classify_safetensors).
+        std::vector<std::filesystem::path> flux2_dirs;
         // Number of background hasher threads. CPU-bound (~500 MB/s per core).
         int hasher_threads = 4;
     };
@@ -159,6 +170,13 @@ public:
     std::optional<ModelEntry> first_zimage_text_encoder(
         ZImageTEPref pref = ZImageTEPref::Smallest) const;
     std::vector<ModelEntry> list_zimage_dits() const;
+
+    // Flux2 equivalents — Klein 9B/4B uses split files (DiT + BFL AE +
+    // Qwen3-8B TE). v1: one of each in the registry; dispatcher picks first.
+    std::optional<ModelEntry> find_flux2_dit(std::string_view name) const;
+    std::optional<ModelEntry> first_flux2_vae() const;
+    std::optional<ModelEntry> first_flux2_text_encoder() const;
+    std::vector<ModelEntry> list_flux2_dits() const;
 
 private:
     void scan_directory(const std::filesystem::path& dir, ModelKind hint);

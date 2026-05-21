@@ -277,19 +277,13 @@ int main(int argc, char** argv) {
     auto img01_d1 = ((img_d1 + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
     img_d1 = torch::Tensor();   // free
 
-    // (B) ESRGAN on cuda:1 (TRT path).
+    // (B) ESRGAN on cuda:1 (libtorch path).
     auto slot = foxburrow::global_upscaler_cache().get_slot("RealESRGAN_x2plus", d1);
-    std::size_t free_b = 0, tot_b = 0;
-    { c10::cuda::CUDAGuard g(d1); cudaMemGetInfo(&free_b, &tot_b); }
-    auto budget = static_cast<std::size_t>(double(free_b) * 0.85);
-    foxburrow::TrtRrdbnet* engine = foxburrow::pick_upscale_engine(
-        slot, H, W, budget);
     foxburrow::RrdbnetTiledOptions up_opts;
     up_opts.tile_size     = std::max(H, W);
     up_opts.tile_pad      = 10;
     up_opts.tile_batch    = 1;
-    up_opts.channels_last = !engine;
-    up_opts.trt           = engine;
+    up_opts.channels_last = true;
     t = clk::now();
     auto up_d1 = foxburrow::rrdbnet_tiled_forward(slot.net, img01_d1, up_opts)
                      .clamp(0.0f, 1.0f);

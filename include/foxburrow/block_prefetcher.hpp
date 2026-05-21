@@ -33,6 +33,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace foxburrow {
 
@@ -84,7 +85,31 @@ public:
     //
     // After calling this, the host thread can safely move on to compute
     // OTHER blocks; the load proceeds in parallel on the copy stream.
-    void prefetch(torch::nn::Module& block, const std::string& block_prefix);
+    //
+    // `post_load_hook` (optional): runs on the copy stream AFTER the
+    // generic per-param copies and BEFORE the cudaEvent is recorded.
+    // Use it to do format-specific work that must happen alongside the
+    // bf16 dequant load — e.g. install FP8/MXFP8 weights into
+    // LinearImpl's unregistered fp8 members. Crucially, work submitted
+    // by the hook is sequenced into the same copy stream as the bf16
+    // copies, so it overlaps with prior-block compute on the compute
+    // stream instead of stalling it after wait_for_next().
+    void prefetch(torch::nn::Module& block,
+                  const std::string& block_prefix,
+                  std::function<void()> post_load_hook = {});
+
+    // Callback variant — for callers with custom per-tensor load logic
+    // (e.g. Qwen3's FP8/NVFP4 dispatch that needs per-param dtype
+    // conversion or special-cased dequant). The prefetcher sets up the
+    // copy stream + records an event around `loader`; the loader runs
+    // on the copy stream's current CUDA context and is responsible for
+    // its own GPU allocations + cudaMemcpyAsync calls.
+    //
+    // IMPORTANT: `loader` must NOT call cudaStreamSynchronize. The
+    // prefetcher's event records when its host-submitted work
+    // completes; if the loader blocks the host, the whole point of
+    // prefetching is gone.
+    void prefetch_via_loader(std::function<void()> loader);
 
     // Make the current compute stream wait until the OLDEST queued
     // prefetch completes. Pops it from the queue. Call this once per

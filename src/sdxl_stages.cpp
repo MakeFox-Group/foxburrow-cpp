@@ -1,4 +1,5 @@
 #include "foxburrow/sdxl_stages.hpp"
+#include "foxburrow/noise_blend.hpp"
 
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/image_io.hpp"
@@ -33,14 +34,8 @@ namespace {
 // noise tensors (the seed of whichever called manual_seed last wins
 // on every device). A local generator scopes seeding to this one
 // call's randn / sampler usage and is concurrency-safe.
-at::Generator make_job_generator(c10::Device device, uint64_t seed) {
-    auto gen = at::cuda::detail::createCUDAGenerator(device.index());
-    {
-        std::lock_guard<std::mutex> lock(gen.mutex());
-        gen.set_current_seed(seed);
-    }
-    return gen;
-}
+// make_job_generator + slerp_noise + build_init_noise_for live in
+// noise_blend.cpp now (shared with Z-Image / Flux2 paths).
 
 // Append empty-prompt chunk encodings to an EncodedSideL until it
 // reaches `target_chunks`. Idempotent when already at target. Goes
@@ -116,6 +111,409 @@ GeneratedImage tensor_to_image(const torch::Tensor& t) {
 // cuDNN workspace: matches the daemon's reserved workspace (256 MB
 // default, 384 MB on the 4060 Ti per foxburrow.ini).
 constexpr std::size_t kCudnnWorkspaceBytes = 256ULL * 1024 * 1024;
+
+// ===========================================================================
+// Inpainting helpers — Forge-exact behaviour. The full algorithm:
+//   1. Decode mask bytes → single-channel uint8 image
+//   2. Binary-threshold (Forge's create_binary_mask: > 0 → 255)
+//   3. Optional invert
+//   4. Separable Gaussian blur along X then Y. Kernel = 2*int(2.5*r+0.5)+1
+//   5. If inpaint_full_res: bbox the mask, expand by padding, expand to
+//      processing aspect ratio, crop both image AND mask, resize cropped
+//      pieces to (W, H). Save crop region for paste-back.
+//   6. Else: resize the mask to (W, H) using PIL-equivalent bilinear
+//   7. mask_for_overlay = clip(mask*2, 0, 255)  (Forge: sharper transition)
+//   8. Pre-fill the image's masked region per inpaint_fill (0/1/2/3)
+//   9. VAE encode (caller does this), then build latmask at latent dims
+//  10. Latent blend post-sample: samples = samples*nmask + init_latent*mask
+//  11. VAE decode (do_vae_decode_final does this)
+//  12. Paste decoded result back into original via mask_for_overlay
+// ===========================================================================
+
+// Convert raw PNG/JPG bytes → single-channel mask (uint8, [H, W]). The
+// decoder gives us RGB(A); we take the LUMA-ish single channel via
+// (R+G+B)/3 (Forge's create_binary_mask does `convert('L')` which is
+// 0.299R + 0.587G + 0.114B, but for typical binary mask drawings — pure
+// white or pure black — the simple mean is identical). Then binarize
+// against threshold > 0.
+torch::Tensor decode_mask_to_l_u8(const std::vector<std::uint8_t>& bytes,
+                                   bool invert)
+{
+    auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);
+    torch::Tensor l;
+    if (hwc.size(2) == 1) {
+        l = hwc.select(2, 0).contiguous();
+    } else {
+        // PIL "L" uses ITU-R 601-2 luma: 0.299R + 0.587G + 0.114B.
+        auto f = hwc.slice(2, 0, 3).to(at::kFloat);
+        l = (f.select(2, 0) * 0.299f
+           + f.select(2, 1) * 0.587f
+           + f.select(2, 2) * 0.114f)
+                .round().clamp(0.f, 255.f).to(at::kByte).contiguous();
+    }
+    if (invert) {
+        l = (torch::full_like(l, 255) - l).contiguous();
+    }
+    return l;   // [H, W] uint8
+}
+
+// 1-D Gaussian blur along a given axis, in-place style on a fresh tensor.
+// Matches OpenCV's GaussianBlur(kernel_size, sigma) used by Forge in
+// modules/processing.py line 1707: `cv2.GaussianBlur(np_mask, (k, 1), r)`
+// where k = 2*int(2.5*r + 0.5) + 1. Returns float32 in [0, 255].
+torch::Tensor gaussian_blur_1d_u8(const torch::Tensor& mask_u8, int radius,
+                                   int axis /* 0=H, 1=W */)
+{
+    if (radius <= 0) return mask_u8.to(at::kFloat);
+    const int k = 2 * static_cast<int>(2.5 * radius + 0.5) + 1;
+    const float sigma = static_cast<float>(radius);
+    // Build kernel.
+    std::vector<float> kvals(k);
+    float sum = 0.0f;
+    const int half = k / 2;
+    for (int i = 0; i < k; ++i) {
+        const float x = static_cast<float>(i - half);
+        kvals[i] = std::exp(-(x * x) / (2.0f * sigma * sigma));
+        sum += kvals[i];
+    }
+    for (int i = 0; i < k; ++i) kvals[i] /= sum;
+
+    auto m = mask_u8.to(at::kFloat).unsqueeze(0).unsqueeze(0);  // [1,1,H,W]
+    auto kt = torch::from_blob(kvals.data(), {k},
+        torch::TensorOptions().dtype(at::kFloat)).clone();
+    if (axis == 0) {
+        kt = kt.view({1, 1, k, 1});
+        namespace F = torch::nn::functional;
+        m = F::conv2d(m, kt,
+            F::Conv2dFuncOptions().padding(std::vector<int64_t>{half, 0}));
+    } else {
+        kt = kt.view({1, 1, 1, k});
+        namespace F = torch::nn::functional;
+        m = F::conv2d(m, kt,
+            F::Conv2dFuncOptions().padding(std::vector<int64_t>{0, half}));
+    }
+    return m.squeeze(0).squeeze(0).clamp(0.f, 255.f);   // [H, W] float
+}
+
+torch::Tensor gaussian_blur_separable_u8(const torch::Tensor& mask_u8, int radius) {
+    if (radius <= 0) return mask_u8.to(at::kFloat);
+    auto m_f = gaussian_blur_1d_u8(mask_u8, radius, /*axis=*/1);
+    // Re-quantize to uint8-equivalent floats between passes (matches
+    // Forge — they convert to PIL Image between X and Y blurs).
+    m_f = m_f.round().clamp(0.f, 255.f);
+    auto m_u8_mid = m_f.to(at::kByte);
+    return gaussian_blur_1d_u8(m_u8_mid, radius, /*axis=*/0);
+}
+
+// Find tightest bbox of nonzero pixels, expanded by `pad`. Returns
+// (x1, y1, x2, y2). All-zero mask returns std::nullopt.
+struct CropBox { int x1, y1, x2, y2; };
+std::optional<CropBox> mask_bbox(const torch::Tensor& mask_u8, int pad) {
+    const int H = static_cast<int>(mask_u8.size(0));
+    const int W = static_cast<int>(mask_u8.size(1));
+    auto nonzero = (mask_u8 > 0).nonzero();   // [N, 2] (y, x)
+    if (nonzero.size(0) == 0) return std::nullopt;
+    auto y = nonzero.select(1, 0);
+    auto x = nonzero.select(1, 1);
+    int x1 = std::max<int>(0, x.min().item<int64_t>() - pad);
+    int y1 = std::max<int>(0, y.min().item<int64_t>() - pad);
+    int x2 = std::min<int>(W, x.max().item<int64_t>() + 1 + pad);
+    int y2 = std::min<int>(H, y.max().item<int64_t>() + 1 + pad);
+    return CropBox{x1, y1, x2, y2};
+}
+
+// Forge's expand_crop_region: match the crop's aspect ratio to the
+// processing aspect ratio (W / H). Clamps to the original image bounds.
+CropBox expand_crop_to_aspect(CropBox c, int proc_w, int proc_h,
+                               int img_w, int img_h)
+{
+    int x1 = c.x1, y1 = c.y1, x2 = c.x2, y2 = c.y2;
+    const float r_crop = float(x2 - x1) / float(y2 - y1);
+    const float r_proc = float(proc_w) / float(proc_h);
+    if (r_crop > r_proc) {
+        // Need taller crop.
+        int desired_h = int(float(x2 - x1) / r_proc);
+        int diff = desired_h - (y2 - y1);
+        y1 -= diff / 2;
+        y2 += diff - diff / 2;
+        if (y2 >= img_h) { int d = y2 - img_h; y2 -= d; y1 -= d; }
+        if (y1 < 0)      { y2 -= y1; y1 = 0; }
+        if (y2 >= img_h)   y2 = img_h;
+    } else {
+        int desired_w = int(float(y2 - y1) * r_proc);
+        int diff = desired_w - (x2 - x1);
+        x1 -= diff / 2;
+        x2 += diff - diff / 2;
+        if (x2 >= img_w) { int d = x2 - img_w; x2 -= d; x1 -= d; }
+        if (x1 < 0)      { x2 -= x1; x1 = 0; }
+        if (x2 >= img_w)   x2 = img_w;
+    }
+    return CropBox{x1, y1, x2, y2};
+}
+
+// Forge's masking.fill(): multi-radius Gaussian fill of the masked region
+// using the unmasked surroundings. Used by inpaint_fill=0. Operates on
+// float32 [H, W, 3] image in [0, 255], single-channel mask u8 (white = repaint).
+torch::Tensor inpaint_fill_blur(const torch::Tensor& img_hwc_f,
+                                 const torch::Tensor& mask_u8)
+{
+    const int H = static_cast<int>(img_hwc_f.size(0));
+    const int W = static_cast<int>(img_hwc_f.size(1));
+    // Keep image where mask is BLACK (= keep). Multiply by alpha (1 - mask/255).
+    auto keep_alpha = (torch::full({H, W}, 255.f) - mask_u8.to(at::kFloat))
+                          / 255.f;   // 1 where keep, 0 where repaint
+    auto img_keep_3 = img_hwc_f * keep_alpha.unsqueeze(2);   // [H, W, 3]
+    // Repeated multi-radius Gaussian smear, then composite back.
+    namespace F = torch::nn::functional;
+    auto smear = img_keep_3.permute({2, 0, 1}).unsqueeze(0)
+                          .to(at::kFloat).clone();           // [1, 3, H, W]
+    auto smear_alpha = keep_alpha.unsqueeze(0).unsqueeze(0)
+                                 .to(at::kFloat).clone();    // [1, 1, H, W]
+    auto blur = [&](torch::Tensor& t, int radius, int repeats) {
+        if (radius <= 0) return;
+        const int k = 2 * static_cast<int>(2.5 * radius + 0.5) + 1;
+        const int half = k / 2;
+        const float sigma = static_cast<float>(radius);
+        std::vector<float> kvals(k);
+        float sum = 0;
+        for (int i = 0; i < k; ++i) {
+            float x = float(i - half);
+            kvals[i] = std::exp(-(x * x) / (2.f * sigma * sigma));
+            sum += kvals[i];
+        }
+        for (auto& v : kvals) v /= sum;
+        auto kt_x = torch::from_blob(kvals.data(), {k},
+            torch::TensorOptions().dtype(at::kFloat)).clone().view({1, 1, 1, k});
+        auto kt_y = kt_x.view({1, 1, k, 1});
+        const int C = static_cast<int>(t.size(1));
+        auto kt_xC = kt_x.repeat({C, 1, 1, 1}).contiguous();
+        auto kt_yC = kt_y.repeat({C, 1, 1, 1}).contiguous();
+        for (int r = 0; r < repeats; ++r) {
+            t = F::conv2d(t, kt_xC,
+                    F::Conv2dFuncOptions().padding(std::vector<int64_t>{0, half}).groups(C));
+            t = F::conv2d(t, kt_yC,
+                    F::Conv2dFuncOptions().padding(std::vector<int64_t>{half, 0}).groups(C));
+        }
+    };
+    // Mirror Forge's schedule: [(256,1), (64,1), (16,2), (4,4), (2,2), (0,1)].
+    const std::vector<std::pair<int, int>> sched = {
+        {256, 1}, {64, 1}, {16, 2}, {4, 4}, {2, 2}
+    };
+    auto accum = torch::zeros_like(smear);
+    auto accum_a = torch::zeros_like(smear_alpha);
+    for (auto& [r, reps] : sched) {
+        auto s_copy   = smear.clone();
+        auto s_a_copy = smear_alpha.clone();
+        blur(s_copy,   r, reps);
+        blur(s_a_copy, r, reps);
+        // alpha-composite: result = result + (1 - result.alpha) * s
+        for (int rep = 0; rep < 1; ++rep) {
+            auto t = (1.0f - accum_a) * s_a_copy;
+            accum   = accum   + (1.0f - accum_a) * s_copy;
+            accum_a = accum_a + t;
+        }
+    }
+    // The final image: where keep_alpha=1, leave original; where 0, use
+    // the blurred fill normalized by accum_a.
+    auto filled = accum / accum_a.clamp_min(1e-6f);   // [1, 3, H, W]
+    auto filled_hwc = filled.squeeze(0).permute({1, 2, 0});   // [H, W, 3]
+    // Composite: out = original * keep_alpha + filled * (1 - keep_alpha)
+    auto repaint_alpha = 1.0f - keep_alpha;
+    return img_hwc_f * keep_alpha.unsqueeze(2)
+         + filled_hwc * repaint_alpha.unsqueeze(2);
+}
+
+// Weighted-percentile histogram filter from the Forge soft-inpainting
+// extension (weighted_histogram_filter in soft_inpainting.py). For each
+// pixel it gathers a 5×5 Gaussian-weighted neighborhood (stddev=1.5,
+// max_radius=2), sorts the values, then computes the weighted mean of
+// the values whose cumulative weight falls between
+// [percentile_min * Σw, percentile_max * Σw]. Bound is widened to
+// `min_width` when narrower.
+//
+// Used twice in apply_adaptive_masks:
+//   pass 1: percentile_min=0.9, max=1.0  → max-like (dilates high distances)
+//   pass 2: percentile_min=0.25, max=0.75 → median-like (smooths)
+//
+// CPU, sequential. Latent dims are small (≤ 128² typical) so this is
+// fast enough; ~16k pixels × 25 values ≈ negligible.
+torch::Tensor weighted_histogram_filter_cpu(
+    const torch::Tensor& img_f32_in,
+    float percentile_min,
+    float percentile_max,
+    float min_width)
+{
+    auto img_f32 = img_f32_in.contiguous();
+    const int H = static_cast<int>(img_f32.size(0));
+    const int W = static_cast<int>(img_f32.size(1));
+
+    // Build 5×5 Gaussian kernel (stddev=1.5, max_radius=2 → zero_radius=3).
+    constexpr int K  = 5;
+    constexpr int kc = 2;
+    constexpr float stddev = 1.5f;
+    constexpr float zero_radius = 3.0f;
+    const float gauss_zero  = std::exp(-(zero_radius * zero_radius)
+                                        / (stddev * stddev));
+    const float gauss_scale = 1.0f / (1.0f - gauss_zero);
+    float kernel[K * K];
+    for (int dy = 0; dy < K; ++dy) {
+        for (int dx = 0; dx < K; ++dx) {
+            int cy = dy - kc, cx = dx - kc;
+            float sqr = float(cy * cy + cx * cx);
+            float g = std::exp(-sqr / (stddev * stddev));
+            g = (g - gauss_zero) * gauss_scale;
+            kernel[dy * K + dx] = std::max(0.0f, g);
+        }
+    }
+
+    auto out = torch::zeros_like(img_f32);
+    auto img_a = img_f32.accessor<float, 2>();
+    auto out_a = out.accessor<float, 2>();
+
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            // Gather (value, weight) over the 5×5 window with zero pad.
+            std::pair<float, float> vw[K * K];
+            for (int dy = 0; dy < K; ++dy) {
+                int yy = y + dy - kc;
+                for (int dx = 0; dx < K; ++dx) {
+                    int xx = x + dx - kc;
+                    float v = (yy >= 0 && yy < H && xx >= 0 && xx < W)
+                              ? img_a[yy][xx] : 0.0f;
+                    vw[dy * K + dx] = {v, kernel[dy * K + dx]};
+                }
+            }
+            std::sort(std::begin(vw), std::end(vw),
+                      [](auto a, auto b) { return a.first < b.first; });
+
+            // Cumulative weights.
+            float cum[K * K + 1];
+            cum[0] = 0.0f;
+            for (int i = 0; i < K * K; ++i) cum[i + 1] = cum[i] + vw[i].second;
+            const float sum_w = cum[K * K];
+
+            float win_min = sum_w * percentile_min;
+            float win_max = sum_w * percentile_max;
+            float win_width = win_max - win_min;
+            if (win_width < min_width) {
+                float c = 0.5f * (win_min + win_max);
+                win_min = c - 0.5f * min_width;
+                win_max = c + 0.5f * min_width;
+                if (win_max > sum_w) { win_max = sum_w; win_min = sum_w - min_width; }
+                if (win_min < 0.0f) { win_min = 0.0f; win_max = min_width; }
+            }
+
+            float sum_overlap = 0.0f;
+            float sum_vw     = 0.0f;
+            for (int i = 0; i < K * K; ++i) {
+                float s = std::max(win_min, cum[i]);
+                float e = std::min(win_max, cum[i + 1]);
+                float o = std::max(0.0f, e - s);
+                sum_overlap += o;
+                sum_vw     += vw[i].first * o;
+            }
+            out_a[y][x] = (sum_overlap > 0.0f) ? (sum_vw / sum_overlap) : 0.0f;
+        }
+    }
+    return out;
+}
+
+// Build the adaptive paste-back mask for soft inpainting. Port of Forge
+// apply_adaptive_masks (soft_inpainting.py). Returns a [H_orig, W_orig]
+// uint8 mask (255 = use decoded result, 0 = keep original).
+//
+//   mask_scalar  = 1 - clamp(nmask)^(scale/2)
+//   mask_scalar  = 0.5*(1 - mask_influence) + mask_scalar * mask_influence
+//   mask_scalar  = mask_scalar / (1.00001 - mask_scalar)
+//
+//   distance     = ||processed - orig||_2 over channel dim
+//   distance     = weighted_histogram_filter(distance, p=0.9..1.0)
+//   distance     = weighted_histogram_filter(distance, p=0.25..0.75)
+//
+//   m = distance / (diff_threshold * mask_scalar)
+//   m = 1 / (1 + m^diff_contrast)
+//   m = smootherstep(m); m = 1 - m;
+//
+// Then resize to processing res, Gaussian blur radius 4, uncrop to
+// full-original res (when full_res cropping is on).
+torch::Tensor compute_adaptive_paste_mask(
+    const SDXLOpJobCtx& jctx,
+    const torch::Tensor& latent_processed,
+    int proc_H, int proc_W,
+    int H_orig, int W_orig)
+{
+    if (!jctx.soft_inpaint_latent_orig.defined()) return {};
+
+    auto orig = jctx.soft_inpaint_latent_orig.to(at::kFloat).cpu();        // [1,4,Hl,Wl]
+    auto proc = latent_processed.to(at::kFloat).cpu();                      // [1,4,Hl,Wl]
+    auto nmask_u8 = jctx.soft_inpaint_nmask_latent_u8;                      // [Hl, Wl]
+
+    auto latent_mask = nmask_u8.to(at::kFloat).div(255.0f);
+    auto mask_scalar = 1.0f - torch::pow(
+        torch::clamp(latent_mask, 0.0f, 1.0f),
+        jctx.soft_mask_blend_scale / 2.0f);
+    mask_scalar = 0.5f * (1.0f - jctx.soft_composite_mask_influence)
+                + mask_scalar * jctx.soft_composite_mask_influence;
+    mask_scalar = mask_scalar / (1.00001f - mask_scalar);                   // [Hl, Wl]
+
+    auto diff = (proc - orig).squeeze(0);                                   // [4, Hl, Wl]
+    auto distance = diff.norm(2, /*dim=*/0).contiguous();                   // [Hl, Wl]
+
+    distance = weighted_histogram_filter_cpu(distance, 0.9f, 1.0f, 1.0f);
+    distance = weighted_histogram_filter_cpu(distance, 0.25f, 0.75f, 1.0f);
+
+    auto half_w = (jctx.soft_composite_difference_threshold * mask_scalar)
+                      .clamp_min(1e-6f);
+    auto m = distance / half_w;
+    m = 1.0f / (1.0f + torch::pow(m, jctx.soft_composite_difference_contrast));
+    // smootherstep(x) = x^3 * (x*(6x-15)+10)
+    m = m * m * m * (m * (6.0f * m - 15.0f) + 10.0f);
+    m = 1.0f - m;
+    m = m.clamp(0.0f, 1.0f);                                                // [Hl, Wl]
+
+    // Resize from latent res → processing res. Lanczos via RGB-tiled helper.
+    auto m_u8 = (m * 255.0f).round().to(at::kByte).contiguous();
+    auto m_rgb = m_u8.unsqueeze(2).expand({m_u8.size(0), m_u8.size(1), 3})
+                     .contiguous();
+    auto m_proc_rgb = lanczos_resize_u8(m_rgb, proc_H, proc_W);
+    auto m_proc = m_proc_rgb.select(2, 0).contiguous();
+
+    // Gaussian blur radius 4 (Forge ImageFilter.GaussianBlur(radius=4)).
+    auto m_blurred_f = gaussian_blur_separable_u8(m_proc, 4);
+    auto m_blurred = m_blurred_f.round().clamp(0.0f, 255.0f).to(at::kByte);
+
+    // Uncrop to full original resolution.
+    torch::Tensor mask_full;
+    if (jctx.inpaint_did_crop) {
+        const int cx1 = jctx.inpaint_crop_x1;
+        const int cy1 = jctx.inpaint_crop_y1;
+        const int cx2 = jctx.inpaint_crop_x2;
+        const int cy2 = jctx.inpaint_crop_y2;
+        const int cw  = cx2 - cx1;
+        const int ch  = cy2 - cy1;
+        torch::Tensor m_crop;
+        if (m_blurred.size(0) != ch || m_blurred.size(1) != cw) {
+            auto rgb = m_blurred.unsqueeze(2)
+                                .expand({m_blurred.size(0), m_blurred.size(1), 3})
+                                .contiguous();
+            m_crop = lanczos_resize_u8(rgb, ch, cw).select(2, 0).contiguous();
+        } else {
+            m_crop = m_blurred;
+        }
+        mask_full = torch::zeros({H_orig, W_orig}, at::kByte);
+        mask_full.slice(0, cy1, cy2).slice(1, cx1, cx2).copy_(m_crop);
+    } else {
+        if (m_blurred.size(0) != H_orig || m_blurred.size(1) != W_orig) {
+            auto rgb = m_blurred.unsqueeze(2)
+                                .expand({m_blurred.size(0), m_blurred.size(1), 3})
+                                .contiguous();
+            mask_full = lanczos_resize_u8(rgb, H_orig, W_orig).select(2, 0).contiguous();
+        } else {
+            mask_full = m_blurred;
+        }
+    }
+    return mask_full;
+}
 
 // Look up the SDXL checkpoint file (cached safetensors) for a given
 // model name via the dispatcher's ModelRegistry and FileCache.
@@ -260,9 +658,8 @@ std::size_t predict_sdxl_vae_bytes(
 }
 
 // ESRGAN-family upscaler. The .pth file size is the floor; runtime
-// adds ~1.15 GB of TRT scratch when an engine is loaded plus ~500 MB
-// of activations at tile-batch=1. We add those as fixed allowances
-// because they're TRT-internal and not exposed via a clean API.
+// adds ~500 MB of activations at tile-batch=1 plus cuDNN workspace.
+// (TRT support was removed 2026-05-20; libtorch-only path now.)
 std::size_t predict_esrgan_bytes(
     Dispatcher* disp,
     const std::string& upscaler_name)
@@ -276,9 +673,8 @@ std::size_t predict_esrgan_bytes(
             if (!ec && sz > 0) weight_bytes = static_cast<std::size_t>(sz);
         }
     }
-    constexpr std::size_t trt_scratch_bytes = 1150ULL * 1024 * 1024;
-    constexpr std::size_t activation_bytes  = 500ULL * 1024 * 1024;
-    return weight_bytes + trt_scratch_bytes + activation_bytes + kCudnnWorkspaceBytes;
+    constexpr std::size_t activation_bytes = 500ULL * 1024 * 1024;
+    return weight_bytes + activation_bytes + kCudnnWorkspaceBytes;
 }
 
 // Run a typed callable inside the worker_loop on `worker_index`. The
@@ -357,6 +753,14 @@ TextEncodeOut do_text_encode(SDXLPipeline* sdxl, const GenerateRequest& req,
     auto& mgr   = sdxl->manager();
     auto device = mgr.device();
     auto dtype  = mgr.inference_dtype();
+
+    // Log the resolved noise inputs so we can confirm what the caller
+    // (HTTP / bot WS) actually sent. Useful for diagnosing re-roll
+    // behaviour where the user expects a subtle variation.
+    spdlog::info("op.text_encode[{}]: model={} {}x{} seed={} subseed={} subseed_strength={:.4f} cfg={:.2f} steps={}",
+                 jctx.job_id, req.model, req.width, req.height,
+                 jctx.seed, req.subseed, req.subseed_strength,
+                 req.cfg_scale, req.steps);
 
     // Ensure CLIPs resident — small (~1.5 GB combined) but the
     // pipeline owns eviction policy, so route through ensure_*.
@@ -697,7 +1101,7 @@ RegionalAttnState build_regional_attn_state(
 
 torch::Tensor do_unet_sample_base(SDXLPipeline* sdxl,
                                    const GenerateRequest& req,
-                                   const SDXLOpJobCtx& jctx,
+                                   SDXLOpJobCtx& jctx,
                                    torch::Tensor context_batch,
                                    torch::Tensor added_cond_base,
                                    torch::Tensor sigmas)
@@ -715,10 +1119,10 @@ torch::Tensor do_unet_sample_base(SDXLPipeline* sdxl,
     const int64_t H_latent = req.height / 8;
     const int64_t W_latent = req.width  / 8;
 
-    // Per-job CUDA generator, seeded from jctx.seed. Used for both the
-    // initial noise tensor and any per-step ancestral noise inside
-    // op_unet_sample. Scoped to this device so concurrent jobs on
-    // sibling cards cannot race.
+    // Per-job CUDA generator for ANCESTRAL noise inside op_unet_sample.
+    // Initial noise itself goes through build_init_noise_for so it can
+    // honor the variation-seed (subseed) blend. Scoped per-device so
+    // concurrent jobs on sibling cards cannot race.
     auto gen = make_job_generator(device, static_cast<uint64_t>(jctx.seed));
 
     // Initial latent. Two paths:
@@ -733,6 +1137,13 @@ torch::Tensor do_unet_sample_base(SDXLPipeline* sdxl,
     // encode's ensure_vram_for_stage(keep={VAE}) is free to evict UNet,
     // which would leave a dangling ModuleHolder if we grabbed UNet first.
     torch::Tensor x;
+    // Latent-space mask (1 = repaint), populated during inpaint pre-pass.
+    // Tensors live on the worker's device for the post-sample blend.
+    torch::Tensor inpaint_init_latent;   // [1, 4, H_lat, W_lat] dtype
+    torch::Tensor inpaint_latmask_keep;  // [1, 4, H_lat, W_lat] dtype (mask, 1=keep)
+    torch::Tensor inpaint_latmask_paint; // [1, 4, H_lat, W_lat] dtype (1=repaint)
+    bool has_inpaint = !req.init_image.empty() && !req.init_mask.empty();
+
     if (!req.init_image.empty()) {
         // Decode bytes → [H, W, 3 or 4] uint8 on CPU.
         auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
@@ -741,9 +1152,105 @@ torch::Tensor do_unet_sample_base(SDXLPipeline* sdxl,
         } else if (img_hwc.size(2) == 1) {
             img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
         }
+
+        // ===== INPAINT PREPROCESSING (before image resize) =====
+        // Forge does mask preprocessing on the source-image-resolution mask
+        // first, then full-res crop, THEN resize image+mask to processing
+        // resolution. We follow the same order for byte-exact parity.
+        torch::Tensor mask_full_u8;        // [H_orig, W_orig] uint8, white=repaint
+        torch::Tensor mask_for_overlay_u8; // same dims, clip(mask*2, 0, 255)
+        torch::Tensor original_img_u8;     // [H_orig, W_orig, 3] uint8 for paste-back
+        bool did_crop = false;
+        CropBox crop{0, 0, 0, 0};
+
+        if (has_inpaint) {
+            jctx.inpaint_active = true;
+            original_img_u8 = img_hwc.clone();   // save for paste-back
+
+            // 1. Decode mask + optional invert.
+            mask_full_u8 = decode_mask_to_l_u8(req.init_mask, req.mask_invert);
+            if (mask_full_u8.size(0) != img_hwc.size(0)
+             || mask_full_u8.size(1) != img_hwc.size(1))
+            {
+                // Mask shape mismatch — resize the mask to match the image
+                // (matches A1111 when caller passes a different-sized mask).
+                auto mh = mask_full_u8.unsqueeze(2).expand({mask_full_u8.size(0),
+                    mask_full_u8.size(1), 3}).contiguous();
+                mh = lanczos_resize_u8(mh, img_hwc.size(0), img_hwc.size(1));
+                mask_full_u8 = mh.select(2, 0).contiguous();
+            }
+            // 2. Binarize (Forge create_binary_mask: > 0 → 255). For
+            // already-binary masks this is a no-op; for grayscale strokes it
+            // produces the canonical white-repaint convention.
+            mask_full_u8 = (mask_full_u8 > 0).to(at::kByte).mul_(255);
+            // 3. Gaussian blur (separable). Forge applies it AFTER binarize.
+            if (req.mask_blur > 0) {
+                auto blurred_f = gaussian_blur_separable_u8(mask_full_u8, req.mask_blur);
+                mask_full_u8 = blurred_f.round().clamp(0.f, 255.f).to(at::kByte);
+            }
+            // 4. Inpaint-full-res crop. Forge crops on the BLURRED mask.
+            if (req.inpaint_full_res) {
+                auto bbox = mask_bbox(mask_full_u8, req.inpaint_full_res_padding);
+                if (bbox.has_value()) {
+                    crop = expand_crop_to_aspect(*bbox, req.width, req.height,
+                        img_hwc.size(1), img_hwc.size(0));
+                    did_crop = true;
+                }
+            }
+            // 5. mask_for_overlay = clip(mask*2, 0, 255). Computed on the
+            // already-blurred mask (before crop+resize) so it sits in the
+            // original image's coordinate space for paste-back.
+            mask_for_overlay_u8 = (mask_full_u8.to(at::kFloat) * 2.0f)
+                                       .clamp(0.f, 255.f).to(at::kByte).contiguous();
+        }
+
+        // Crop image + mask to bbox (if requested).
+        torch::Tensor crop_mask_u8;  // mask in processing space, ready to resize
+        if (did_crop) {
+            img_hwc = img_hwc.slice(0, crop.y1, crop.y2)
+                              .slice(1, crop.x1, crop.x2).contiguous();
+            crop_mask_u8 = mask_full_u8.slice(0, crop.y1, crop.y2)
+                                        .slice(1, crop.x1, crop.x2).contiguous();
+        } else if (has_inpaint) {
+            crop_mask_u8 = mask_full_u8;
+        }
+
         if (img_hwc.size(0) != req.height || img_hwc.size(1) != req.width) {
             img_hwc = lanczos_resize_u8(img_hwc, req.height, req.width);
         }
+        if (has_inpaint
+            && (crop_mask_u8.size(0) != req.height
+              || crop_mask_u8.size(1) != req.width))
+        {
+            auto mh = crop_mask_u8.unsqueeze(2).expand({crop_mask_u8.size(0),
+                crop_mask_u8.size(1), 3}).contiguous();
+            mh = lanczos_resize_u8(mh, req.height, req.width);
+            crop_mask_u8 = mh.select(2, 0).contiguous();
+        }
+
+        // 6. Pre-fill the masked region of the image per inpaint_fill mode.
+        //    0 (fill)        : multi-radius blur from surroundings.
+        //    1 (original)    : no-op (keep original pixels).
+        //    2 (latent noise): no-op here; handled by mutating the latent
+        //                      AFTER VAE encode.
+        //    3 (latent nothing): same — latent mutation after encode.
+        if (has_inpaint && req.inpaint_fill == 0) {
+            auto img_f = img_hwc.to(at::kFloat);
+            img_f = inpaint_fill_blur(img_f, crop_mask_u8);
+            img_hwc = img_f.round().clamp(0.f, 255.f).to(at::kByte).contiguous();
+        }
+
+        // Record inpaint context for the paste-back stage.
+        if (has_inpaint) {
+            jctx.inpaint_original_hwc_u8 = std::move(original_img_u8);
+            jctx.inpaint_mask_for_overlay_u8 = std::move(mask_for_overlay_u8);
+            jctx.inpaint_did_crop = did_crop;
+            jctx.inpaint_crop_x1 = crop.x1;
+            jctx.inpaint_crop_y1 = crop.y1;
+            jctx.inpaint_crop_x2 = crop.x2;
+            jctx.inpaint_crop_y2 = crop.y2;
+        }
+
         // → [1, 3, H, W] in [-1, 1] on device, inference dtype.
         auto img_pm1 = img_hwc.to(at::kFloat).div_(127.5f).sub_(1.0f);
         img_pm1 = img_pm1.permute({2, 0, 1}).contiguous()
@@ -768,6 +1275,72 @@ torch::Tensor do_unet_sample_base(SDXLPipeline* sdxl,
             /*tile_batch=*/enc_tile_batch);
         auto init_latent = (z_mean * kSDXLScalingFactor).to(dtype);
 
+        // ===== INPAINT: build latent mask + apply fill modes 2/3 =====
+        // Forge converts the IMAGE-space mask to latent dims via PIL's
+        // bilinear resize then rounds to {0, 1} (mask_round=True). The
+        // latmask is white-where-repaint; we'll store its complement as
+        // `mask_keep` for the post-sample blend.
+        if (has_inpaint) {
+            // crop_mask_u8 is in processing space (H × W). Resize to latent.
+            auto m_rgb = crop_mask_u8.unsqueeze(2).expand({crop_mask_u8.size(0),
+                crop_mask_u8.size(1), 3}).contiguous();
+            auto m_lat_rgb = lanczos_resize_u8(m_rgb,
+                static_cast<int>(H_latent), static_cast<int>(W_latent));
+            auto m_lat = m_lat_rgb.select(2, 0).to(at::kFloat) / 255.0f;
+            // Forge rounds the resized mask to {0, 1} (mask_round=True),
+            // EXCEPT when soft inpainting is on — soft inpainting's
+            // process() method sets `p.mask_round = False` so the
+            // fractional gradient at the mask edge survives into the
+            // per-step latent_blend.
+            if (!req.soft_inpainting) {
+                m_lat = m_lat.round();
+            }
+            // Tile to [4, H_lat, W_lat] (one mask per latent channel).
+            auto latmask = m_lat.unsqueeze(0).repeat({4, 1, 1})
+                                .unsqueeze(0).to(device, dtype);   // [1, 4, ...]
+            inpaint_latmask_paint = latmask.contiguous();
+            inpaint_latmask_keep  = (1.0f - latmask).to(dtype).contiguous();
+
+            // Mode 2 (latent noise): replace masked latent with random noise
+            // matching the variance of pure-noise sigma_max latents.
+            if (req.inpaint_fill == 2) {
+                auto noise_lat = build_init_noise_for(gen,
+                    req.subseed, req.subseed_strength,
+                    {1, 4, H_latent, W_latent}, device).to(dtype);
+                init_latent = init_latent * inpaint_latmask_keep
+                            + noise_lat   * inpaint_latmask_paint;
+            }
+            // Mode 3 (latent nothing): zero out the masked latent.
+            if (req.inpaint_fill == 3) {
+                init_latent = init_latent * inpaint_latmask_keep;
+            }
+            inpaint_init_latent = init_latent.clone();   // for post-sample blend
+
+            // Soft inpaint: stash the latents on CPU for the adaptive
+            // paste-back mask in do_vae_decode_final. Latent_orig =
+            // the init_latent (after any fill mode). The nmask used
+            // for sampling (fractional when soft) becomes the
+            // mask_scalar input. latent_processed = x_final, which
+            // will be passed to do_vae_decode_final as `x_final` so
+            // we don't need to stash it here.
+            if (req.soft_inpainting) {
+                jctx.soft_inpaint_enabled = true;
+                jctx.soft_inpaint_latent_orig =
+                    inpaint_init_latent.to(torch::kFloat32).cpu().contiguous();
+                jctx.soft_inpaint_nmask_latent_u8 =
+                    (inpaint_latmask_paint.select(1, 0).select(0, 0)
+                                          .to(at::kFloat).clamp(0.0f, 1.0f)
+                     * 255.0f).round().to(at::kByte).cpu().contiguous();
+                jctx.soft_mask_blend_scale = req.soft_mask_blend_scale;
+                jctx.soft_composite_mask_influence =
+                    req.soft_composite_mask_influence;
+                jctx.soft_composite_difference_threshold =
+                    req.soft_composite_difference_threshold;
+                jctx.soft_composite_difference_contrast =
+                    req.soft_composite_difference_contrast;
+            }
+        }
+
         // Truncate sigmas at denoising_strength.
         const float strength = std::clamp(req.denoising_strength, 0.0f, 1.0f);
         const int total = static_cast<int>(sigmas.size(0));
@@ -777,8 +1350,9 @@ torch::Tensor do_unet_sample_base(SDXLPipeline* sdxl,
         sigmas = sigmas.slice(0, start_idx, total).contiguous();
 
         const double sigma_start = sigmas[0].item<double>();
-        auto noise = torch::randn({1, 4, H_latent, W_latent}, gen,
-            torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        auto noise = build_init_noise_for(gen,
+            req.subseed, req.subseed_strength,
+            {1, 4, H_latent, W_latent}, device);
         x = init_latent.to(torch::kFloat32) + noise * sigma_start;
         x = x.to(dtype);
 
@@ -787,9 +1361,10 @@ torch::Tensor do_unet_sample_base(SDXLPipeline* sdxl,
                      jctx.job_id, strength, sigma_start,
                      static_cast<int>(sigmas.size(0)) - 1, total - 1);
     } else {
-        // txt2img: pure noise at sigma_max.
-        x = torch::randn({1, 4, H_latent, W_latent}, gen,
-            torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        // txt2img: pure noise (subseed-blended if requested) at sigma_max.
+        x = build_init_noise_for(gen,
+            req.subseed, req.subseed_strength,
+            {1, 4, H_latent, W_latent}, device);
         x = (x * sigmas[0].item<double>()).to(dtype);
     }
 
@@ -853,7 +1428,25 @@ torch::Tensor do_unet_sample_base(SDXLPipeline* sdxl,
 
     report_active_stage(device, PipelineStage::Generating);
 
-    return op_unet_sample(
+    // Inpaint per-step mask-blend hook. Mirrors Forge's CFG denoiser
+    // (sd_samplers_cfg_denoiser.py:204-213). For standard inpaint this
+    // does the binary blend; with `soft_inpainting` the soft latent
+    // interpolation runs instead, modulated by sigma.
+    MaskBlendCtx mblend;
+    MaskBlendCtx* mblend_ptr = nullptr;
+    if (inpaint_init_latent.defined()
+     && inpaint_latmask_paint.defined())
+    {
+        mblend.init_latent         = inpaint_init_latent;
+        mblend.nmask               = inpaint_latmask_paint;
+        mblend.soft                = req.soft_inpainting;
+        mblend.power               = req.soft_mask_blend_power;
+        mblend.scale               = req.soft_mask_blend_scale;
+        mblend.detail_preservation = req.soft_inpaint_detail_preservation;
+        mblend_ptr                 = &mblend;
+    }
+
+    auto samples = op_unet_sample(
         unet,
         mgr.registry(),
         mgr.token_unet(),
@@ -868,8 +1461,26 @@ torch::Tensor do_unet_sample_base(SDXLPipeline* sdxl,
         &deepcache,
         rl_ptr,
         rattn_ptr,
+        /*mask_blend=*/mblend_ptr,
         /*progress_cb=*/{},
         /*generator=*/&gen);
+
+    // ===== INPAINT: final latent-space blend =====
+    // Mirrors Forge processing.py:1872. For standard inpaint we apply
+    // the same binary blend the denoiser already did per-step (it's
+    // idempotent on samples taken to sigma_min where the denoiser sees
+    // the model output as identical to the sample). For soft inpaint
+    // the script's on_mask_blend at is_final_blend=True returns
+    // current_latent unchanged — so we skip the hard blend.
+    if (!req.soft_inpainting
+     && inpaint_init_latent.defined()
+     && inpaint_latmask_keep.defined()
+     && inpaint_latmask_paint.defined())
+    {
+        samples = samples * inpaint_latmask_paint
+                + inpaint_init_latent * inpaint_latmask_keep;
+    }
+    return samples;
 }
 
 // ===========================================================================
@@ -938,18 +1549,21 @@ torch::Tensor do_unet_sample_base_batched(
     const int64_t H_latent = req.height / 8;
     const int64_t W_latent = req.width  / 8;
 
-    // Build initial noise per-peer using each peer's seed; stack.
-    // Using one generator-per-peer keeps single-job and batched-N
-    // outputs identical for the noise generation step (deterministic
-    // samplers will produce identical results to a single-job run).
+    // Build initial noise per-peer using each peer's seed + subseed; stack.
+    // Each peer carries its own GenerateRequest so subseed/strength varies
+    // independently across the batch. Per-peer gen is discarded after the
+    // draw (batched ancestral noise comes from a separately-seeded gen
+    // below — same convention as the old code).
     const double sigma_init = sigmas[0].item<double>();
     std::vector<torch::Tensor> x_pieces;
     x_pieces.reserve(N);
     for (std::size_t i = 0; i < N; ++i) {
         auto gen_i = make_job_generator(device,
             static_cast<uint64_t>(jctxs[i]->seed));
-        auto noise = torch::randn({1, 4, H_latent, W_latent}, gen_i,
-            torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        auto noise = build_init_noise_for(gen_i,
+            jctxs[i]->req.subseed,
+            jctxs[i]->req.subseed_strength,
+            {1, 4, H_latent, W_latent}, device);
         x_pieces.push_back((noise * sigma_init).to(dtype));
     }
     auto x = torch::cat(x_pieces, /*dim=*/0);   // [N, 4, H_lat, W_lat]
@@ -1008,6 +1622,7 @@ torch::Tensor do_unet_sample_base_batched(
         &deepcache,
         /*regional_latent=*/nullptr,
         /*attn_state=*/nullptr,
+        /*mask_blend=*/nullptr,
         /*progress_cb=*/{},
         /*generator=*/&sample_gen);
 }
@@ -1186,12 +1801,26 @@ torch::Tensor do_unet_sample_hires(SDXLPipeline* sdxl,
 
     // Noise + scale. Per-job generator; offset jctx.seed so the hires
     // re-noise stream is decorrelated from the base sample's noise.
+    // The subseed (if any) gets the SAME offset so the variation blend
+    // propagates into the hires pass identically.
     const int64_t H_lat_hr = hr_height / 8;
     const int64_t W_lat_hr = hr_width  / 8;
-    auto gen = make_job_generator(device,
-        static_cast<uint64_t>(jctx.seed) + 0x9E3779B97F4A7C15ULL);
-    auto noise = torch::randn({1, 4, H_lat_hr, W_lat_hr}, gen,
-        torch::TensorOptions().dtype(torch::kFloat32).device(device));
+    constexpr uint64_t kHiresSeedOffset = 0x9E3779B97F4A7C15ULL;
+    const int64_t hires_seed = static_cast<int64_t>(
+        static_cast<uint64_t>(jctx.seed) + kHiresSeedOffset);
+    const int64_t hires_subseed = (req.subseed >= 0)
+        ? static_cast<int64_t>(
+              static_cast<uint64_t>(req.subseed) + kHiresSeedOffset)
+        : -1;
+    // Ancestral generator for op_unet_sample (per-step noise). Use the
+    // hires-offset seed so this stream is decorrelated from the base pass.
+    // gen IS ADVANCED by the init-noise draw inside build_init_noise_for so
+    // the subsequent ancestral stream sees the same Philox offset as the
+    // old code (which did torch::randn(shape, gen, opts) inline).
+    auto gen = make_job_generator(device, static_cast<uint64_t>(hires_seed));
+    auto noise = build_init_noise_for(gen,
+        hires_subseed, req.subseed_strength,
+        {1, 4, H_lat_hr, W_lat_hr}, device);
     auto x_noised = x_hr.to(torch::kFloat32) + noise * sigma_start;
     x_noised = x_noised.to(dtype);
 
@@ -1264,6 +1893,7 @@ torch::Tensor do_unet_sample_hires(SDXLPipeline* sdxl,
         &deepcache,
         rl_ptr,
         rattn_ptr,
+        /*mask_blend=*/nullptr,
         /*progress_cb=*/{},
         /*generator=*/&gen);
 }
@@ -1279,6 +1909,7 @@ torch::Tensor do_unet_sample_hires(SDXLPipeline* sdxl,
 
 torch::Tensor do_vae_decode_final(SDXLPipeline* sdxl,
                                    const GenerateRequest& req,
+                                   const SDXLOpJobCtx& jctx,
                                    torch::Tensor x_final)
 {
     auto& mgr   = sdxl->manager();
@@ -1293,7 +1924,77 @@ torch::Tensor do_vae_decode_final(SDXLPipeline* sdxl,
 
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
     auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();
-    return img_u8.squeeze(0).permute({1, 2, 0}).contiguous();
+    auto out_hwc = img_u8.squeeze(0).permute({1, 2, 0}).contiguous();
+
+    // ===== INPAINT paste-back =====
+    // Forge's final compositing for inpaint: the decoded image is placed
+    // into the (possibly cropped) region of the original full-res image,
+    // alpha-blended via the mask_for_overlay. Unmasked regions of the
+    // original image stay byte-identical (modulo the soft transition at
+    // mask edges via the Gaussian-blurred mask).
+    if (jctx.inpaint_active && jctx.inpaint_original_hwc_u8.defined()) {
+        auto orig = jctx.inpaint_original_hwc_u8;     // [H_orig, W_orig, 3] u8
+        const int H_orig = static_cast<int>(orig.size(0));
+        const int W_orig = static_cast<int>(orig.size(1));
+
+        // Soft inpaint replaces the pre-computed mask_for_overlay with
+        // an ADAPTIVE mask derived from the per-pixel latent distance
+        // between init_latent and the post-sample latent. Pixels that
+        // barely changed get blended in from the original; pixels that
+        // changed a lot keep the model's output. This is Forge's
+        // apply_adaptive_masks path.
+        torch::Tensor overlay;
+        if (jctx.soft_inpaint_enabled
+         && jctx.soft_inpaint_latent_orig.defined())
+        {
+            overlay = compute_adaptive_paste_mask(
+                jctx, x_final, req.height, req.width, H_orig, W_orig);
+        }
+        if (!overlay.defined()) {
+            overlay = jctx.inpaint_mask_for_overlay_u8;  // [H_orig, W_orig] u8
+        }
+
+        // out_hwc is at req.height × req.width (the processing resolution).
+        // For full_res, we need to resize it back to the crop's size before
+        // pasting. For non-full-res, out_hwc is at the full processing
+        // resolution and we paste into the whole image after resizing.
+        torch::Tensor decoded_at_orig;   // [H_orig, W_orig, 3] u8
+        if (jctx.inpaint_did_crop) {
+            const int cx1 = jctx.inpaint_crop_x1;
+            const int cy1 = jctx.inpaint_crop_y1;
+            const int cx2 = jctx.inpaint_crop_x2;
+            const int cy2 = jctx.inpaint_crop_y2;
+            const int cw  = cx2 - cx1;
+            const int ch  = cy2 - cy1;
+            // Resize the decoded crop back to the crop's pixel size.
+            auto crop_back = (out_hwc.size(0) != ch || out_hwc.size(1) != cw)
+                ? lanczos_resize_u8(out_hwc, ch, cw)
+                : out_hwc;
+            // Paste into a full-resolution canvas (start from the original).
+            decoded_at_orig = orig.clone();
+            decoded_at_orig.slice(0, cy1, cy2).slice(1, cx1, cx2)
+                .copy_(crop_back);
+        } else {
+            // Non-full-res: out_hwc is at processing resolution. Resize to
+            // the original image's dims (which the caller declared via
+            // req.width/req.height; for safety we just resize).
+            decoded_at_orig = (out_hwc.size(0) != H_orig
+                            || out_hwc.size(1) != W_orig)
+                ? lanczos_resize_u8(out_hwc, H_orig, W_orig)
+                : out_hwc;
+        }
+
+        // Alpha blend per mask_for_overlay: out = orig*(1-α) + decoded*α
+        // where α = overlay/255. mask_for_overlay is clip(mask*2,0,255)
+        // per Forge, so the transition is sharper than a raw blurred mask.
+        auto alpha = overlay.to(at::kFloat).div_(255.f).unsqueeze(2);   // [H,W,1]
+        auto o_f  = orig.to(at::kFloat);
+        auto d_f  = decoded_at_orig.to(at::kFloat);
+        auto blended = o_f * (1.0f - alpha) + d_f * alpha;
+        out_hwc = blended.round().clamp(0.f, 255.f).to(at::kByte).contiguous();
+    }
+
+    return out_hwc;
 }
 
 }  // namespace
@@ -1655,8 +2356,9 @@ StageGraph build_sdxl_op_stage_graph(std::shared_ptr<SDXLOpJobCtx> jctx)
         auto x = sc.input(sc.stage->inputs[0]);
         auto img = run_op_on_worker<torch::Tensor>(
             jctx->dispatcher, sc.worker_index, jctx->job_id, jctx->req,
-            [x = std::move(x)](SDXLPipeline* sdxl, const GenerateRequest& r) mutable {
-                return do_vae_decode_final(sdxl, r, std::move(x));
+            [x = std::move(x), jctx](SDXLPipeline* sdxl,
+                                       const GenerateRequest& r) mutable {
+                return do_vae_decode_final(sdxl, r, *jctx, std::move(x));
             });
         sc.output(std::move(img));
         spdlog::info("op.vae_decode_final[{}]: done on worker[{}]",

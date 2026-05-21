@@ -74,6 +74,16 @@ model_groups_for(const ModelRegistry& registry) {
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::ZImageTextEncoder)) {
         out["zimage_components"].insert(e.name);
     }
+    // Flux2 components (klein-9b-kv: DiT + BFL AE + Qwen3-8B).
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2DiT)) {
+        out["flux2_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2VAE)) {
+        out["flux2_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2TextEncoder)) {
+        out["flux2_components"].insert(e.name);
+    }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LoRA)) {
         out["loras"].insert(e.name);
     }
@@ -143,9 +153,14 @@ void compute_derived_caps(GpuConfig& g) {
     if (allows({"clip_l_encode", "clip_g_encode", "unet_sample", "vae_decode"})) {
         g.capabilities_derived.insert("sdxl");
         g.capabilities_derived.insert("zimage");
+        // Flux2 shares the same op-set as Z-Image (text_encode, dit_sample,
+        // vae_decode). A worker that runs Z-Image runs Flux2 by default —
+        // operators can still deny it explicitly per-GPU.
+        g.capabilities_derived.insert("flux2");
         if (allows({"vae_encode", "esrgan", "bicubic"})) {
             g.capabilities_derived.insert("sdxl_hires");
             g.capabilities_derived.insert("zimage_hires");
+            g.capabilities_derived.insert("flux2_hires");
         }
     }
     if (allows({"clip_l_encode", "unet_sample", "vae_decode"})) {
@@ -159,6 +174,13 @@ void compute_derived_caps(GpuConfig& g) {
     if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tags"); // legacy plural
     if (gpu_allows_op(g, "bgremove"))    g.capabilities_derived.insert("bgremove");
     if (gpu_allows_op(g, "vlm_caption")) g.capabilities_derived.insert("vlm");
+
+    // Hard-deny pass: subtract anything explicitly blacklisted. Used to
+    // keep a card off a specific family (e.g. block flux2 on the smaller
+    // card while still letting it run sdxl, which shares the same ops).
+    for (const auto& cap : g.deny_capabilities) {
+        g.capabilities_derived.erase(cap);
+    }
 }
 
 bool gpu_has_capability(const GpuConfig& g, const std::string& cap) {
@@ -170,6 +192,7 @@ const std::set<std::string>& known_capabilities() {
         "sdxl", "sdxl_hires",
         "sd15", "sd15_hires",
         "zimage", "zimage_hires",
+        "flux2", "flux2_hires",
         "upscale", "tag", "tags", "bgremove", "vlm",
     };
     return caps;
@@ -376,6 +399,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("checkpoints"); it != s->end()) c.dirs.checkpoints = it->second;
         if (auto it = s->find("loras");       it != s->end()) c.dirs.loras       = it->second;
         if (auto it = s->find("zimage");      it != s->end()) c.dirs.zimage      = it->second;
+        if (auto it = s->find("flux2");       it != s->end()) c.dirs.flux2       = it->second;
         if (auto it = s->find("upscalers");   it != s->end()) c.dirs.upscalers   = it->second;
         if (auto it = s->find("taggers");     it != s->end()) c.dirs.taggers     = it->second;
         if (auto it = s->find("bgremovers");  it != s->end()) c.dirs.bgremovers  = it->second;
@@ -407,6 +431,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.upscale_tile_batch    = get_or<int>(*s, "upscale_tile_batch",    c.defaults.upscale_tile_batch);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
         c.defaults.prefetch_depth        = get_or<int>(*s, "prefetch_depth",        c.defaults.prefetch_depth);
+        c.defaults.sdxl_unet_fp8         = get_or<bool>(*s, "sdxl_unet_fp8",         c.defaults.sdxl_unet_fp8);
         c.defaults.max_input_edge        = get_or<int>(*s, "max_input_edge",        c.defaults.max_input_edge);
         c.defaults.max_output_edge       = get_or<int>(*s, "max_output_edge",       c.defaults.max_output_edge);
         c.defaults.cache_interval        = get_or<int>(*s, "cache_interval",        c.defaults.cache_interval);
@@ -456,6 +481,19 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         }
         for (const auto& t : split_csv(get_or<std::string>(s, "deny_ops", ""))) {
             g.deny_ops.insert(t);
+        }
+        // deny_capabilities — hard subtraction applied after compute_derived_caps
+        // builds the cap set. Validated against the canonical capability list so
+        // typos hard-error instead of silently allowing the cap through.
+        for (const auto& cap : split_csv(get_or<std::string>(s, "deny_capabilities", ""))) {
+            if (!known_capabilities().count(cap)) {
+                throw std::runtime_error(
+                    "[" + name + "]: deny_capabilities contains unknown capability '"
+                    + cap + "'. Known: sdxl, sdxl_hires, sd15, sd15_hires, "
+                    "zimage, zimage_hires, flux2, flux2_hires, upscale, tag, "
+                    "bgremove, vlm");
+            }
+            g.deny_capabilities.insert(cap);
         }
         expand_op_gates(g);
         compute_derived_caps(g);

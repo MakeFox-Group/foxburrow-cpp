@@ -1,11 +1,14 @@
 #include "foxburrow/scheduler.hpp"
 
 #include "foxburrow/config.hpp"
+#include "foxburrow/dispatcher.hpp"
+#include "foxburrow/model_registry.hpp"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <vector>
 
 namespace foxburrow {
@@ -13,15 +16,37 @@ namespace foxburrow {
 namespace {
 
 // Capability gate per kind — mirrors what the legacy sync endpoints check.
+// Non-Generate kinds have one cap per kind. Generate dispatches on the
+// model's family because SDXL / Z-Image / Flux2 share the same JobKind
+// but a card may run only some of them (e.g. `deny_capabilities = flux2`).
 const char* required_capability(JobKind k) {
     switch (k) {
-        case JobKind::Generate:  return "sdxl";        // hires variant handled elsewhere
+        case JobKind::Generate:  return "sdxl";        // family-aware override resolved below
         case JobKind::Upscale:   return "upscale";
         case JobKind::Tag:       return "tags";
         case JobKind::Bgremove:  return "bgremove";
         case JobKind::Caption:   return "vlm";
     }
     return "";
+}
+
+// For Generate jobs, resolve the family-specific base cap from the requested
+// model name. Falls back to "sdxl" when the model isn't found — keeps the
+// behavior identical to the old code path for that edge case so a bad model
+// name still hits the same downstream "unknown checkpoint" error message
+// instead of getting silently mis-gated on caps.
+const char* generate_capability_for_model(const ModelRegistry& reg,
+                                          const std::string& model_name)
+{
+    auto entry = reg.find_checkpoint(model_name);
+    if (!entry) return "sdxl";
+    switch (family_of(entry->kind)) {
+        case ModelFamily::SDXL:   return "sdxl";
+        case ModelFamily::SD15:   return "sd15";
+        case ModelFamily::ZImage: return "zimage";
+        case ModelFamily::Flux2:  return "flux2";
+        default:                  return "sdxl";
+    }
 }
 
 std::string model_name_for(const Job& j) {
@@ -168,8 +193,11 @@ int tier_rank(JobKind kind, GpuRole role) {
 }  // namespace
 
 int Scheduler::route(const Job& job, std::string& reason) {
-    const char*       needed_cap = required_capability(job.kind);
     const std::string model      = model_name_for(job);
+    const char*       needed_cap =
+        (job.kind == JobKind::Generate)
+            ? generate_capability_for_model(dispatcher_.registry(), model)
+            : required_capability(job.kind);
 
     // Stage-DAG note: hires Generate jobs go through a 2-stage graph
     // (base + hires_tail). The BASE stage needs only `sdxl` capability;
@@ -191,12 +219,18 @@ int Scheduler::route(const Job& job, std::string& reason) {
         const auto& g = std::get<GenerateRequest>(job.params);
         if (g.hires_upscale > 1.001f) {
             is_hires = true;
-            // For SDXL: needed_cap stays `sdxl` (base-stage routing).
-            // For Z-Image (no stage builder yet): bump to `zimage_hires`.
+            // For SDXL: needed_cap stays `sdxl` (base-stage routing — the
+            // stage builder will route hires_tail to an `sdxl_hires` card).
+            // For families without a stage builder yet (Z-Image, Flux2),
+            // we have to demand the _hires-promoted cap up front so the
+            // legacy worker_loop's per-batch capability check doesn't
+            // reject the job after assignment.
             const bool sdxl_stage_path =
                 dispatcher_.has_sdxl_stage_path_for(g.model);
             if (!sdxl_stage_path) {
-                needed_cap = "zimage_hires";
+                if (strcmp(needed_cap, "flux2") == 0)       needed_cap = "flux2_hires";
+                else if (strcmp(needed_cap, "zimage") == 0) needed_cap = "zimage_hires";
+                else                                        needed_cap = "zimage_hires"; // legacy default
             }
         }
     }

@@ -31,6 +31,7 @@ namespace {
 std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path) {
     auto self = std::shared_ptr<SafetensorsFile>(new SafetensorsFile());
     self->debug_name_ = path.filename().string();
+    self->source_path_ = path;
     const auto t_start = std::chrono::steady_clock::now();
 
     self->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);

@@ -54,6 +54,7 @@ public:
         std::vector<std::filesystem::path> checkpoint_dirs;
         std::vector<std::filesystem::path> lora_dirs;
         std::vector<std::filesystem::path> zimage_dirs;
+        std::vector<std::filesystem::path> flux2_dirs;
         // RealESRGAN-style .pth (or .safetensors) upscalers. Looked up by file
         // stem in the hires-fix path (e.g. `?hires_upscaler=RealESRGAN_x2plus`).
         std::vector<std::filesystem::path> upscaler_dirs;
@@ -164,6 +165,12 @@ public:
         bool busy = false;
         bool warming_up = false;
         bool draining = false;
+        // Worker::Health stringified ("healthy" or "quarantined").
+        // Surfaced in status_update so the bot can mark a card down
+        // immediately + the operator can see WHY it's down.
+        std::string health = "healthy";
+        std::string health_reason;          // empty when healthy
+        std::int64_t health_quarantined_at_ms = 0;  // unix-ms or 0
         std::size_t queue_depth = 0;
         std::uint64_t jobs_completed = 0;
         // All resident models on this card — SDXL components, upscalers,
@@ -375,6 +382,36 @@ private:
         std::deque<std::string> async_queue;
         std::atomic<bool> async_busy{false};
 
+        // ---- Worker health ----
+        // Healthy  : default; accepts work
+        // Quarantined: an unrecoverable error fired on the last job (OOM
+        //              that even hard_teardown couldn't fix, a CUDA driver
+        //              error, etc.). Stops accepting new work; every
+        //              dequeued job fails immediately with "device down".
+        //              Capability advertisement to the bot drops to zero so
+        //              the bot stops routing here within one push interval.
+        //              ONLY cleared by recover_from_quarantine() after a
+        //              successful health-probe forward.
+        enum class Health : int { Healthy = 0, Quarantined = 1 };
+        std::atomic<Health> health{Health::Healthy};
+        // Reason string captured when health flipped to Quarantined.
+        // Read-only after the transition; reset on recovery. Guarded by
+        // health_reason_mu so concurrent readers (status broadcast)
+        // see a consistent string.
+        mutable std::mutex health_reason_mu;
+        std::string health_reason;
+        // When the worker entered Quarantined state — for the bot to
+        // surface to operators and for the recovery thread to throttle
+        // retries.
+        std::chrono::steady_clock::time_point health_quarantined_at{};
+        // Recovery thread + its wake condvar. Sleeps until health flips
+        // to Quarantined (or 30 s elapse as a fallback); then runs
+        // hard_teardown → emptyCache → small-tensor probe. On success,
+        // flips Health back to Healthy and pings the status broadcaster.
+        std::thread health_recovery_thread;
+        mutable std::mutex health_mu;
+        std::condition_variable health_cv;
+
         // ---- Tagger fast-path (moderation pipeline) ----
         // A separate lane just for tag jobs. Runs on its own thread + CUDA
         // stream so it can execute concurrently with the main lane (SDXL /
@@ -424,6 +461,31 @@ private:
     void async_loop(Worker* w);
     void tagger_worker_loop(Worker* w);
     void tagger_dispatch_loop();
+
+    // Worker-health management. quarantine_worker() flips a worker into
+    // a state where it advertises zero capacity (so the bot stops
+    // routing here) and immediately fails any further dequeued jobs.
+    // worker_recovery_loop() runs on a dedicated thread per worker and
+    // is the ONLY path back to Healthy: it tears down all non-pinned
+    // resident models, drains the caching allocator, and runs a small
+    // probe op; success → Healthy + broadcaster dirty. See Worker::Health.
+    void quarantine_worker(Worker* w, const std::string& reason);
+    void worker_recovery_loop(Worker* w);
+
+public:
+    // Install a callback fired whenever something happens that
+    // would warrant a status_update push (worker quarantined,
+    // worker recovered, etc.). HTTPServer wires this to
+    // StatusBroadcaster::notify_dirty at construction. Stays as a
+    // hook (not a hard dep) so dispatcher.cpp doesn't pull in the
+    // WS layer.
+    void set_status_dirty_hook(std::function<void()> hook) {
+        std::lock_guard lk(status_dirty_hook_mu_);
+        status_dirty_hook_ = std::move(hook);
+    }
+private:
+    mutable std::mutex status_dirty_hook_mu_;
+    std::function<void()> status_dirty_hook_;
 
 public:
     // ---- Tagger fast-path public API ----

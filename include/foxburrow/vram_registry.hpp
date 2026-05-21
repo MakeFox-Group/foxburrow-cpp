@@ -170,6 +170,18 @@ public:
     // True if any non-active non-pinned entries remain.
     bool has_evictable(const std::unordered_set<Token>& active) const;
 
+    // Hard tear-down: unload EVERY non-pinned entry not in `active`,
+    // call empty_cache, return total bytes freed. The most aggressive
+    // recovery step — used by `with_oom_recovery` when both
+    // emptyCache and the per-entry recovery loop have failed. The
+    // device is left with only the caller's currently-needed handles
+    // resident; everything else will be reloaded on next use.
+    //
+    // NOTE: any entry whose unload hook releases TRT scratch / persistent
+    // allocators will also have that scratch released — this is what
+    // breaks /upscale TRT-engine accumulation.
+    std::size_t hard_teardown(const std::unordered_set<Token>& active);
+
     // Current resident-byte total (sum of all entries on this device).
     std::size_t bytes_resident() const;
 

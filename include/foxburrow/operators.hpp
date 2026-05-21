@@ -121,6 +121,29 @@ struct RegionalLatentParams {
     float         base_ratio = 0.0f;   // [0, 1]; 0 = base disabled even if defined()
 };
 
+// Inpaint mask-blend hook applied AFTER each step's x_0 prediction (the
+// CFG denoiser output), matching Forge's `sd_samplers_cfg_denoiser.py`
+// per-step blend. With this set, the denoiser returns a blended
+// prediction so the next sampler step moves toward `init_latent` in the
+// unmasked region.
+//
+// Both `init_latent` and `nmask` MUST be on the same device/dtype as the
+// sampler's x and broadcastable to [N, 4, H, W]. nmask = 1 means
+// "repaint" (use the model's prediction), 0 means "keep" (use init).
+// When `soft` is true, the binary blend is replaced by the
+// magnitude-preserving latent_blend formula from the Forge
+// soft-inpainting extension; the per-step modified mask is
+//   pow(nmask, sigma^power * scale).
+struct MaskBlendCtx {
+    torch::Tensor init_latent;            // [1, 4, H, W] in sampler dtype/device
+    torch::Tensor nmask;                  // [1, 4, H, W] — same dtype/device; mask=1-nmask
+    // Soft inpainting
+    bool          soft                  = false;
+    float         power                 = 1.0f;   // mask_blend_power
+    float         scale                 = 0.5f;   // mask_blend_scale
+    float         detail_preservation   = 4.0f;   // inpaint_detail_preservation
+};
+
 torch::Tensor op_unet_sample(
     SDXLUNet& unet,
     VRAMRegistry& registry,
@@ -137,6 +160,8 @@ torch::Tensor op_unet_sample(
     // Regional (optional)
     RegionalLatentParams* regional_latent = nullptr,
     RegionalAttnState*    attn_state      = nullptr,
+    // Inpaint per-step mask blend (optional)
+    const MaskBlendCtx*   mask_blend      = nullptr,
     // Progress
     std::function<void(int step, int total)> progress_cb = {},
     // Per-job CUDA generator for stochastic samplers (euler_a, dpmpp_*_sde,

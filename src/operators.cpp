@@ -133,6 +133,7 @@ torch::Tensor op_unet_sample(
     UNetCache* deepcache,
     RegionalLatentParams* regional_latent,
     RegionalAttnState*    attn_state,
+    const MaskBlendCtx*   mask_blend,
     std::function<void(int, int)> progress_cb,
     at::Generator* generator)
 {
@@ -148,6 +149,73 @@ torch::Tensor op_unet_sample(
     // Lazy latent-mode mask cache. Materialized on first denoise call
     // once we know the latent dims (they come from x_in passed in).
     torch::Tensor latent_masks;
+
+    // Soft-inpaint per-step latent blend. Forge's latent_blend with a
+    // magnitude-preserving interpolation. Returns the blended x_0.
+    auto soft_latent_blend =
+        [&](const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& t,
+            float detail_preservation) -> torch::Tensor
+    {
+        // t is per-channel mask broadcastable to a/b ([1,4,H,W] or [1,1,H,W]).
+        // For per-channel norm we reduce only the slot-0 channel of t when
+        // multi-channel (matches Forge's t3 = t[0].unsqueeze(0).unsqueeze(0)).
+        auto t2 = t;
+        torch::Tensor t3;
+        if (t.dim() == 4) {
+            t3 = t.slice(/*dim=*/1, /*start=*/0, /*end=*/1);  // [N, 1, H, W]
+        } else {
+            t3 = t;
+        }
+        auto one_minus_t2 = 1.0 - t2;
+        auto one_minus_t3 = 1.0 - t3;
+
+        // Linear interp in sampler dtype.
+        auto image_interp = a * one_minus_t2 + b * t2;
+
+        // Magnitudes are computed in fp64 to safely raise to high powers.
+        auto a_f64 = a.to(torch::kFloat64);
+        auto b_f64 = b.to(torch::kFloat64);
+        auto t3_64 = t3.to(torch::kFloat64);
+        auto one_minus_t3_64 = 1.0 - t3_64;
+
+        auto eps_t = torch::tensor(1.0e-5, a_f64.options());
+        auto current_mag = image_interp.to(torch::kFloat64)
+                              .norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+                              .add(eps_t);
+        auto a_mag = a_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+                          .pow(detail_preservation) * one_minus_t3_64;
+        auto b_mag = b_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+                          .pow(detail_preservation) * t3_64;
+        auto desired_mag = (a_mag + b_mag).pow(1.0 / detail_preservation);
+
+        auto scale_tensor = (desired_mag / current_mag).to(image_interp.dtype());
+        return image_interp * scale_tensor;
+    };
+
+    // Materialize once per call: the modified-mask cache keyed by sigma
+    // is not worth it (sigmas differ each step). Just compute inline.
+    auto apply_mask_blend =
+        [&](const torch::Tensor& denoised, double sigma) -> torch::Tensor
+    {
+        if (!mask_blend) return denoised;
+        // Move/cast init_latent + nmask to denoised's dtype/device lazily.
+        // We don't cache here because the sampler may run on a different
+        // device than where they were prepared.
+        auto init_l = mask_blend->init_latent.to(denoised.device(), denoised.dtype());
+        auto nmask  = mask_blend->nmask.to(denoised.device(), denoised.dtype());
+
+        if (!mask_blend->soft) {
+            // Standard binary blend (also Forge default path).
+            auto mask = 1.0 - nmask;
+            return denoised * nmask + init_l * mask;
+        }
+        // Soft path. modified_nmask = pow(nmask, sigma^power * scale).
+        const double exponent =
+            std::pow(std::max(sigma, 0.0), mask_blend->power) * mask_blend->scale;
+        auto modified_nmask = nmask.pow(exponent);
+        return soft_latent_blend(init_l, denoised, modified_nmask,
+                                  mask_blend->detail_preservation);
+    };
 
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
         if (progress_cb) progress_cb(progress_step, progress_total);
@@ -227,7 +295,7 @@ torch::Tensor op_unet_sample(
                 const float br = regional_latent->base_ratio;
                 composite = composite * (1.0f - br) + x_den_base * br;
             }
-            return composite;
+            return apply_mask_blend(composite, sigma);
         }
 
         // Default / attention-mode: one batched UNet pass for CFG.
@@ -244,7 +312,7 @@ torch::Tensor op_unet_sample(
         auto out_cond   = chunks[1];
         auto out_cfg    = out_uncond + cfg_scale * (out_cond - out_uncond);
         auto out        = out_cfg.to(x_in.dtype());
-        return calc_denoised(out);
+        return apply_mask_blend(calc_denoised(out), sigma);
     };
 
     RegionalScope rscope(attn_state);
@@ -292,19 +360,15 @@ torch::Tensor op_esrgan(
     const int img_h = static_cast<int>(img01.size(2));
     const int img_w = static_cast<int>(img01.size(3));
     auto& net = slot.net;
-    TrtRrdbnet* engine = pick_upscale_engine(slot, img_h, img_w, budget_bytes);
     const int up_tile_batch = std::max(1, tile_batch);
     const int auto_tile = pick_rrdbnet_tile_size(
         net->scale_, img_h, img_w, up_tile_batch,
         budget_bytes, /*tile_pad=*/10);
     RrdbnetTiledOptions opts;
-    opts.tile_size     = (engine && engine->use() != "tile")
-                         ? std::max(img_h, img_w)
-                         : auto_tile;
+    opts.tile_size     = auto_tile;
     opts.tile_pad      = 10;
     opts.tile_batch    = up_tile_batch;
     opts.channels_last = true;
-    opts.trt           = engine;
     std::lock_guard<std::mutex> lk(*slot.mu);
     return rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
 }

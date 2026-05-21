@@ -1,6 +1,7 @@
 #include "foxburrow/zimage_pipeline.hpp"
 
 #include "foxburrow/flow_match_sampler.hpp"
+#include "foxburrow/noise_blend.hpp"
 #include "foxburrow/flux_vae.hpp"
 #include "foxburrow/job_store.hpp"        // for report_step()
 #include "foxburrow/qwen3_encoder.hpp"
@@ -236,6 +237,20 @@ struct ZImagePipeline::Impl {
     // runs. 0 = auto-tune. See ZImagePipeline::set_dit_prefetch_depth.
     int dit_prefetch_depth = 0;
 
+    // Cached "expected footprint" bytes for each component — what the
+    // component would occupy on the GPU when loaded, accounting for the
+    // streaming windows. Populated by recompute_expected_bytes() on
+    // bundle change; consumed by ensure_vram_for_stage when a component
+    // is in `keep` but currently unloaded (so we can predict its load
+    // cost). Using these instead of the safetensors file_size() — which
+    // is the on-disk byte count, NOT the GPU footprint — is the
+    // difference between "next stage needs 8 GiB" (file_size of fp8 DiT
+    // file) and "next stage needs 1 GiB" (real streaming peak). The
+    // former drove the 4070S into an eviction loop on every gen.
+    std::size_t expected_qwen_bytes = 0;
+    std::size_t expected_dit_bytes  = 0;
+    std::size_t expected_vae_bytes  = 0;
+
     Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& tok)
         : device(d), inference_dtype(dt), tokenizer(tok) {}
 
@@ -299,15 +314,149 @@ struct ZImagePipeline::Impl {
                                         const Module& m,
                                         std::function<void()> unload_hook)
     {
+        return register_zimage_bytes(subkind, label, module_bytes(m),
+                                     std::move(unload_hook));
+    }
+
+    // Explicit-bytes variant — used by Qwen3 and S3-DiT which stream their
+    // bulk parameters per-layer / per-block. For those components,
+    // `module_bytes(m)` reports the FULL bf16 footprint of every declared
+    // param (since the empty layer params have a defined shape) — which
+    // over-counts the actual GPU residency by ~10× and triggers spurious
+    // evictions even on cards where the component clearly fits.
+    // Callers compute resident_part_bytes + a streaming-peak budget
+    // (≈ (prefetch_depth + 1) × max_layer_bytes) and pass that here.
+    VRAMRegistry::Token register_zimage_bytes(const char* subkind,
+                                              const std::string& label,
+                                              std::size_t bytes,
+                                              std::function<void()> unload_hook)
+    {
         auto* reg = vram_registry_for(device);
         if (!reg) return VRAMRegistry::kInvalidToken;
         VRAMRegistry::Entry e;
         e.family  = "zimage";
         e.subkind = subkind;
         e.label   = label;
-        e.bytes   = module_bytes(m);
+        e.bytes   = bytes;
         e.unload  = std::move(unload_hook);
         return reg->register_entry(std::move(e));
+    }
+
+    // Sum the file-entry bytes for every key that starts with `prefix`.
+    // Used to compute the actual streaming-layer footprint of Qwen3 /
+    // S3-DiT components from the on-disk safetensors representation —
+    // works for fp8, bf16, or any mixed-quant file because we read the
+    // ACTUAL serialized bytes per tensor, not the declared module shape.
+    static std::size_t sum_file_bytes_with_prefix(
+        const SafetensorsFile& f, const std::string& prefix)
+    {
+        std::size_t total = 0;
+        for (const auto& k : f.keys()) {
+            if (k.compare(0, prefix.size(), prefix) == 0) {
+                if (auto e = f.get(k)) total += e->bytes;
+            }
+        }
+        return total;
+    }
+
+    // Same as sum_file_bytes_with_prefix but for every key NOT matching
+    // any of the given streaming prefixes — used to estimate the
+    // resident portion of a streaming model (everything that ISN'T a
+    // streamed layer/block). bf16-inflate the result if the file is
+    // fp8 since the resident parts get loaded at inference dtype.
+    static std::size_t sum_file_bytes_excluding_prefixes(
+        const SafetensorsFile& f,
+        const std::vector<std::string>& streaming_prefixes,
+        double inflate)
+    {
+        std::size_t total = 0;
+        for (const auto& k : f.keys()) {
+            bool streamed = false;
+            for (const auto& p : streaming_prefixes) {
+                if (k.compare(0, p.size(), p) == 0) { streamed = true; break; }
+            }
+            if (streamed) continue;
+            if (auto e = f.get(k)) total += e->bytes;
+        }
+        return static_cast<std::size_t>(total * inflate);
+    }
+
+    // Compute and cache `expected_*_bytes` for all three components.
+    // Called by set_bundle once per bundle change; the values then drive
+    // ensure_vram_for_stage's "what would this load cost?" pre-check.
+    //
+    // Per-component formula (matches register_zimage_bytes at load time):
+    //   resident_bytes + (prefetch_depth + 1) × largest_layer_bytes
+    void recompute_expected_bytes() {
+        const int conc = (dit_prefetch_depth > 0 ? dit_prefetch_depth : 2) + 1;
+
+        // ---- Qwen3 ----
+        if (bundle.text_encoder) {
+            // fp8 storage gets inflated to bf16 on the GPU for resident
+            // params (embeddings stay at their declared dtype, so this
+            // overestimates a bit — but on the safe side for a budget).
+            const bool fp8_mixed = bundle.text_encoder->get(
+                "model.layers.0.mlp.gate_proj.weight_scale").has_value();
+            const double resident_inflate = fp8_mixed ? 2.0 : 1.0;
+            std::size_t resident = sum_file_bytes_excluding_prefixes(
+                *bundle.text_encoder, {"model.layers."}, resident_inflate);
+            std::size_t layer = sum_file_bytes_with_prefix(
+                *bundle.text_encoder, "model.layers.0.");
+            // fp8 layers are bf16 once on GPU (we GPU-dequant); double them.
+            if (fp8_mixed) layer *= 2;
+            expected_qwen_bytes = resident + conc * layer;
+        }
+
+        // ---- S3-DiT ----
+        if (bundle.primary) {
+            // Detect prefix variant (ComfyUI checkpoint vs bare-key file).
+            const std::string file_prefix =
+                bundle.primary->get("model.diffusion_model.x_embedder.weight").has_value()
+                ? "model.diffusion_model." : "";
+            // fp8 inflate logic: file_dtype was BF16/F8_E4M3 in the entry.
+            // Check a sample entry.
+            const bool fp8 = [&] {
+                if (auto e = bundle.primary->get(file_prefix + "layers.0.adaln.weight"))
+                    return e->dtype == "F8_E4M3";
+                return false;
+            }();
+            const double resident_inflate = fp8 ? 2.0 : 1.0;
+            std::size_t resident = sum_file_bytes_excluding_prefixes(
+                *bundle.primary,
+                { file_prefix + "layers.",
+                  file_prefix + "context_refiner.",
+                  file_prefix + "noise_refiner." },
+                resident_inflate);
+            std::size_t block = std::max({
+                sum_file_bytes_with_prefix(*bundle.primary,
+                                           file_prefix + "layers.0."),
+                sum_file_bytes_with_prefix(*bundle.primary,
+                                           file_prefix + "context_refiner.0."),
+                sum_file_bytes_with_prefix(*bundle.primary,
+                                           file_prefix + "noise_refiner.0."),
+            });
+            if (fp8) block *= 2;
+            expected_dit_bytes = resident + conc * block;
+        }
+
+        // ---- Flux VAE ----
+        // VAE isn't streamed; its full file IS the GPU footprint at fp32.
+        // The on-disk dtype determines inflate factor.
+        if (bundle.vae) {
+            // Sample first entry to see the dtype.
+            std::size_t total_bytes = 0;
+            std::string sample_dtype;
+            for (const auto& k : bundle.vae->keys()) {
+                if (auto e = bundle.vae->get(k)) {
+                    total_bytes += e->bytes;
+                    if (sample_dtype.empty()) sample_dtype = e->dtype;
+                }
+            }
+            double inflate = 1.0;
+            if (sample_dtype == "BF16" || sample_dtype == "F16") inflate = 2.0;
+            else if (sample_dtype == "F8_E4M3") inflate = 4.0;
+            expected_vae_bytes = static_cast<std::size_t>(total_bytes * inflate);
+        }
     }
     void unload_all() {
         unload_qwen();
@@ -374,13 +523,34 @@ struct ZImagePipeline::Impl {
 
         Qwen3StreamingSource src;
         src.file = bundle.text_encoder.get();
+        src.prefetch_depth = dit_prefetch_depth;
         src.is_fp8_mixed = is_fp8_mixed;
         src.device = device;
         src.dtype = inference_dtype;
         qwen->set_streaming_source(std::move(src));
 
         qwen_loaded = true;
-        tok_qwen = register_zimage("qwen3", "zimage", qwen,
+        // VRAMRegistry footprint = ACTUAL resident bytes + a streaming-peak
+        // budget for the layers in flight. Without this the registry sees
+        // Qwen3 as its full 14 GiB declared-bf16 footprint and evicts it
+        // after every text_encode — forcing a ~6 s cold reload on every
+        // gen even on a 16 GiB card with plenty of room. With the real
+        // footprint (~1 GiB on fp8, ~1.4 GiB on bf16), Qwen3 stays
+        // resident across gens and warm encodes drop back to ~0.5 s.
+        std::size_t layer0_bytes = sum_file_bytes_with_prefix(
+            *bundle.text_encoder, "model.layers.0.");
+        // (prefetch_depth + 1) layers concurrent under the worst pipelining;
+        // dit_prefetch_depth==0 means "auto, ≤ 6". Be defensive and assume 3.
+        int conc = (dit_prefetch_depth > 0 ? dit_prefetch_depth : 2) + 1;
+        std::size_t stream_peak = static_cast<std::size_t>(conc) * layer0_bytes;
+        std::size_t total_bytes = resident_bytes + stream_peak;
+        spdlog::info("  [Qwen3] registry footprint: resident={:.1f} MiB + stream_peak={:.1f} MiB ({} layers @ {:.1f} MiB) = {:.1f} MiB",
+                     resident_bytes / (1024.0 * 1024.0),
+                     stream_peak / (1024.0 * 1024.0),
+                     conc,
+                     layer0_bytes / (1024.0 * 1024.0),
+                     total_bytes / (1024.0 * 1024.0));
+        tok_qwen = register_zimage_bytes("qwen3", "zimage", total_bytes,
             [this]{ unload_qwen(); });
         return qwen;
     }
@@ -399,8 +569,17 @@ struct ZImagePipeline::Impl {
         // Sample first param to learn the file's dtype (bf16 vs fp8).
         auto sample_entry = bundle.primary->get(file_prefix + "x_embedder.weight");
         const std::string file_dtype = sample_entry ? sample_entry->dtype : "BF16";
-        spdlog::info("[{}] loading S3-DiT (file={} prefix='{}', streaming layers)",
-                     device.str(), file_dtype, file_prefix);
+        // MXFP8 detection: presence of a U8 [N, K/32] weight_scale entry
+        // for a streamed-layer weight is the signature. (Per-tensor fp8
+        // files don't have block scales; the bf16 file has no scales at
+        // all.) Check a deep representative key — layers.0 attention.qkv.
+        bool file_is_mxfp8 = false;
+        if (auto se = bundle.primary->get(file_prefix + "layers.0.attention.qkv.weight_scale")) {
+            file_is_mxfp8 = (se->dtype == "U8" && se->shape.size() == 2);
+        }
+        spdlog::info("[{}] loading S3-DiT (file={} prefix='{}'{}, streaming layers)",
+                     device.str(), file_dtype, file_prefix,
+                     file_is_mxfp8 ? ", MXFP8" : "");
         dit = S3DiT();
         auto base_mapper = make_dit_key_mapper();
         auto mapper = [file_prefix, base_mapper](const std::string& name) -> std::optional<std::string> {
@@ -447,10 +626,35 @@ struct ZImagePipeline::Impl {
         src.device = device;
         src.dtype = inference_dtype;
         src.prefetch_depth = dit_prefetch_depth;  // 0 = auto
+        src.is_mxfp8 = file_is_mxfp8;
         dit->set_streaming_source(std::move(src));
 
         dit_loaded = true;
-        tok_dit = register_zimage("s3_dit", "zimage", dit,
+        // Same problem as Qwen3 (see load_qwen): module_bytes(dit) reports
+        // the full ~11.5 GiB bf16 footprint even though only the resident
+        // part (~50 MiB) plus a couple streamed blocks live on the GPU at
+        // any moment. Use the file's actual per-block bytes. The DiT has
+        // three block groups (layers / context_refiner / noise_refiner);
+        // pick the LARGEST per-block group so we never under-budget.
+        const std::string dit_layer_key = file_prefix + "layers.0.";
+        const std::string dit_ctx_key   = file_prefix + "context_refiner.0.";
+        const std::string dit_noise_key = file_prefix + "noise_refiner.0.";
+        std::size_t block_bytes = std::max({
+            sum_file_bytes_with_prefix(*bundle.primary, dit_layer_key),
+            sum_file_bytes_with_prefix(*bundle.primary, dit_ctx_key),
+            sum_file_bytes_with_prefix(*bundle.primary, dit_noise_key),
+        });
+        int dit_conc = (dit_prefetch_depth > 0 ? dit_prefetch_depth : 2) + 1;
+        std::size_t dit_stream_peak = static_cast<std::size_t>(dit_conc) * block_bytes;
+        std::size_t dit_total_bytes =
+            static_cast<std::size_t>(stats.bytes_copied) + dit_stream_peak;
+        spdlog::info("  [S3-DiT] registry footprint: resident={:.1f} MiB + stream_peak={:.1f} MiB ({} blocks @ {:.1f} MiB max) = {:.1f} MiB",
+                     stats.bytes_copied / (1024.0 * 1024.0),
+                     dit_stream_peak / (1024.0 * 1024.0),
+                     dit_conc,
+                     block_bytes / (1024.0 * 1024.0),
+                     dit_total_bytes / (1024.0 * 1024.0));
+        tok_dit = register_zimage_bytes("s3_dit", "zimage", dit_total_bytes,
             [this]{ unload_dit(); });
         return dit;
     }
@@ -480,13 +684,35 @@ ZImagePipeline::ZImagePipeline(torch::Device device,
 ZImagePipeline::~ZImagePipeline() = default;
 
 void ZImagePipeline::set_bundle(Bundle bundle) {
+    // Fast path: identical files (shared_ptr identity) → bundle unchanged,
+    // keep loaded components warm. The dispatcher's worker_loop calls
+    // set_bundle on EVERY job submission, even back-to-back gens against
+    // the same checkpoint; without this check, every gen wipes Qwen3 /
+    // DiT / VAE via unload_all() and pays a ~6 s cold-reload tax.
+    // Stage-DAG workflows re-submit each stage as a fresh worker_loop
+    // job, so the check fires once per stage too.
+    const bool same =
+        bundle.primary      == impl_->bundle.primary &&
+        bundle.vae          == impl_->bundle.vae &&
+        bundle.text_encoder == impl_->bundle.text_encoder;
+    if (same && impl_->bundle.primary) {
+        return;
+    }
     impl_->unload_all();
     impl_->bundle = std::move(bundle);
-    spdlog::info("[{}] Z-Image bundle set (dit={}, vae={}, te={})",
+    // Pre-compute per-component expected GPU footprint so
+    // ensure_vram_for_stage's deficit math uses real numbers instead
+    // of the on-disk file size (which can be 5–10× higher for
+    // streaming components and triggers spurious eviction loops).
+    impl_->recompute_expected_bytes();
+    spdlog::info("[{}] Z-Image bundle set (dit={}, vae={}, te={}); expected bytes qwen={:.0f} MiB dit={:.0f} MiB vae={:.0f} MiB",
                  impl_->device.str(),
                  impl_->bundle.primary ? "ok" : "missing",
                  impl_->bundle.vae ? "ok" : "missing",
-                 impl_->bundle.text_encoder ? "ok" : "missing");
+                 impl_->bundle.text_encoder ? "ok" : "missing",
+                 impl_->expected_qwen_bytes / (1024.0 * 1024.0),
+                 impl_->expected_dit_bytes  / (1024.0 * 1024.0),
+                 impl_->expected_vae_bytes  / (1024.0 * 1024.0));
 }
 
 void ZImagePipeline::set_dit_prefetch_depth(int n) {
@@ -538,31 +764,34 @@ void ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
     if (!d->device.is_cuda()) return;
     c10::cuda::CUDAGuard guard(d->device);
 
+    // CRITICAL: drop libtorch's caching-allocator reserves before
+    // reading free VRAM. Without this, blocks that the allocator is
+    // holding (released-but-cached activations from the previous
+    // stage) count as "used" in cudaMemGetInfo, even though no live
+    // tensor references them. The 4070S would otherwise report only
+    // ~3 GiB free right after dit_sample (out of 12 GiB physical),
+    // triggering a spurious eviction → cold reload → next-gen tax.
+    c10::cuda::CUDACachingAllocator::emptyCache();
     std::size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
 
     // For each Z-Image component in `keep` that's NOT currently loaded,
     // account for its bytes too — we'll need that headroom for the load
-    // that's about to happen. We don't have per-component byte
-    // predictions on the pipeline (those live in zimage_stages.cpp), so
-    // use the file_size of the bundle entry as a coarse upper bound at
-    // bf16. That over-counts vs streaming, which is the SAFE direction
-    // for an ensure_room check.
+    // that's about to happen. Use the cached `expected_*_bytes` (resident
+    // + streaming-peak), NOT the raw safetensors file_size: a fp8 DiT
+    // file is ~6 GiB on disk but its real GPU footprint at inference is
+    // ~1 GiB. Using file_size made ensure_vram think every cold load
+    // would need 6+ GiB free → spurious evictions on every gen → next
+    // gen had to cold-reload from scratch → infinite churn.
     std::size_t unloaded_keep_bytes = 0;
-    auto bytes_if_unloaded = [&](Component c, bool is_loaded, std::size_t file_bytes) {
+    auto bytes_if_unloaded = [&](Component c, bool is_loaded, std::size_t expected_bytes) {
         if (!keep.count(c)) return;
         if (is_loaded) return;
-        unloaded_keep_bytes += file_bytes;
+        unloaded_keep_bytes += expected_bytes;
     };
-    const std::size_t qwen_file_bytes = d->bundle.text_encoder
-        ? d->bundle.text_encoder->file_size() : 0;
-    const std::size_t dit_file_bytes  = d->bundle.primary
-        ? d->bundle.primary->file_size() : 0;
-    const std::size_t vae_file_bytes  = d->bundle.vae
-        ? d->bundle.vae->file_size() : 0;
-    bytes_if_unloaded(Component::Qwen3, d->qwen_loaded, qwen_file_bytes);
-    bytes_if_unloaded(Component::DiT,   d->dit_loaded,  dit_file_bytes);
-    bytes_if_unloaded(Component::VAE,   d->vae_loaded,  vae_file_bytes);
+    bytes_if_unloaded(Component::Qwen3, d->qwen_loaded, d->expected_qwen_bytes);
+    bytes_if_unloaded(Component::DiT,   d->dit_loaded,  d->expected_dit_bytes);
+    bytes_if_unloaded(Component::VAE,   d->vae_loaded,  d->expected_vae_bytes);
 
     // 256 MiB cuDNN workspace allowance — matches the SDXL path's
     // constant and the default in foxburrow.ini's [defaults] section.
@@ -663,20 +892,31 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
     const int64_t H_lat = req.height / 8;
     const int64_t W_lat = req.width  / 8;
 
+    // -1 means "pick a random seed". Any other negative is a valid
+    // signed seed (bot's GetRandomInt32 returns signed int32).
     int64_t seed = req.seed;
-    if (seed < 0) {
+    if (seed == -1) {
         std::random_device rd;
         seed = (static_cast<int64_t>(rd()) << 32) | rd();
         if (seed < 0) seed = -seed;
     }
-    torch::manual_seed(static_cast<uint64_t>(seed));
+    // Initial noise — variation-seed-aware. Build a per-device generator
+    // (concurrency-safe; the old torch::manual_seed was global and racy).
+    // Z-Image's sampler is deterministic flow-match so it doesn't reuse
+    // this gen for ancestral noise, but we still pass it in so the same
+    // helper covers both diffusion and flow-match families uniformly.
     // Latents stay in fp32 throughout sampling per the Tongyi-MAI reference;
-    // only cast to bf16 for the model input. Avoids bf16 accumulation error
-    // across the 8 Euler steps.
-    auto x = torch::randn({1, 16, H_lat, W_lat},
-                          torch::TensorOptions().dtype(torch::kFloat32).device(device));
-    spdlog::info("[{}] init latent: [1,16,{},{}] fp32 seed={}",
-                 device.str(), H_lat, W_lat, seed);
+    // only cast to bf16 for the model input.
+    auto gen = make_job_generator(device, static_cast<uint64_t>(seed));
+    auto x = build_init_noise_for(gen,
+        req.subseed, req.subseed_strength,
+        {1, 16, H_lat, W_lat}, device);
+    spdlog::info("[{}] init latent: [1,16,{},{}] fp32 seed={}{}",
+                 device.str(), H_lat, W_lat, seed,
+                 (req.subseed >= 0 && req.subseed_strength > 0.0f)
+                     ? std::string(" subseed=") + std::to_string(req.subseed)
+                       + " strength=" + std::to_string(req.subseed_strength)
+                     : "");
 
     // The encoded prompt is tiny ([1,T,2560] bf16, ~70 KiB) — keep it on the
     // GPU but free the 7.6 GiB Qwen3 weights before loading the 11.7 GiB DiT.

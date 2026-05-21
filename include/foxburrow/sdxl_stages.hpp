@@ -115,6 +115,52 @@ struct SDXLOpJobCtx {
     // gate. Empty means no ADDBASE → skip the extra UNet pass.
     torch::Tensor base_seq;       // [1, 77*chunks, 2048] in dtype
     torch::Tensor base_pooled;    // [1, 1280] in dtype (CLIP-G last-chunk)
+
+    // ──────────────────────────────────────────────────────────────
+    // Inpainting state — populated by unet_sample_base when req has
+    // a non-empty init_mask, consumed by vae_decode_final for the
+    // paste-back step. All in fp32 on CPU for the paste-back side
+    // (small images, simple ops); the device tensors live only inside
+    // unet_sample_base.
+    // ──────────────────────────────────────────────────────────────
+    bool inpaint_active = false;
+    // Original full-resolution image (HWC uint8 RGB on CPU) — preserved
+    // before any inpaint crop. Used to composite the decoded crop back
+    // into. Empty when !inpaint_active.
+    torch::Tensor inpaint_original_hwc_u8;
+    // Crop region in original-image coordinates, when inpaint_full_res
+    // is active and the mask is non-empty. (x1, y1, x2, y2). When
+    // inpaint_full_res is off (or the mask was empty), this stays
+    // (0, 0, 0, 0) and we don't crop.
+    int inpaint_crop_x1 = 0, inpaint_crop_y1 = 0;
+    int inpaint_crop_x2 = 0, inpaint_crop_y2 = 0;
+    bool inpaint_did_crop = false;
+    // Mask-for-overlay at the ORIGINAL image's resolution, single
+    // channel uint8. White = repaint (where we'll paste the decoded
+    // result), black = keep original. Forge uses clip(mask*2, 0, 255)
+    // for this so the transition is slightly sharper than the latent
+    // mask. Empty when !inpaint_active.
+    torch::Tensor inpaint_mask_for_overlay_u8;
+
+    // ──────────────────────────────────────────────────────────────
+    // Soft inpainting state — populated when req.soft_inpainting is
+    // true. The ADAPTIVE paste-back mask (Forge apply_adaptive_masks)
+    // needs latent_orig, latent_processed, and the latent-resolution
+    // nmask. latent_processed = the post-sample latent (= x_final
+    // already passed to do_vae_decode_final). The other two we stash
+    // here from do_unet_sample_base.
+    //
+    // Cached float settings duplicate the request's so the decode
+    // stage doesn't need to re-resolve them (req is also captured but
+    // this keeps the access path local).
+    // ──────────────────────────────────────────────────────────────
+    bool          soft_inpaint_enabled                = false;
+    torch::Tensor soft_inpaint_latent_orig;           // [1, 4, H_lat, W_lat] fp32 CPU
+    torch::Tensor soft_inpaint_nmask_latent_u8;       // [H_lat, W_lat] uint8 CPU (255 = repaint)
+    float         soft_mask_blend_scale               = 0.5f;
+    float         soft_composite_mask_influence       = 0.0f;
+    float         soft_composite_difference_threshold = 0.5f;
+    float         soft_composite_difference_contrast  = 2.0f;
 };
 
 // Build the per-op DAG for an SDXL Generate request. The ctx is heap-

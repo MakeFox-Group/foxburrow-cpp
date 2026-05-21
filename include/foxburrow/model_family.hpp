@@ -14,6 +14,7 @@ enum class ModelFamily {
     SDXL,
     SD15,
     ZImage,
+    Flux2,        // FLUX.2-klein (9B and 4B), rectified-flow DiT + BFL AE + Qwen3
 };
 
 inline std::string_view family_to_string(ModelFamily f) {
@@ -21,6 +22,7 @@ inline std::string_view family_to_string(ModelFamily f) {
         case ModelFamily::SDXL:   return "sdxl";
         case ModelFamily::SD15:   return "sd15";
         case ModelFamily::ZImage: return "zimage";
+        case ModelFamily::Flux2:  return "flux2";
         case ModelFamily::Unknown:
         default:                  return "unknown";
     }
@@ -30,6 +32,7 @@ inline ModelFamily family_from_string(std::string_view s) {
     if (s == "sdxl")   return ModelFamily::SDXL;
     if (s == "sd15")   return ModelFamily::SD15;
     if (s == "zimage") return ModelFamily::ZImage;
+    if (s == "flux2")  return ModelFamily::Flux2;
     return ModelFamily::Unknown;
 }
 

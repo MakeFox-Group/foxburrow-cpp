@@ -1,6 +1,7 @@
 #include "foxburrow/s3_dit.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/fp8_native.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 
 #include <cuda_runtime.h>
@@ -60,6 +61,14 @@ torch::Tensor lora_get_f32(SafetensorsFile& f, const std::string& key) {
 
 // Apply one LoRA to one block. Skips silently if the LoRA doesn't target
 // this prefix (e.g. refiner blocks for a layers-only LoRA).
+//
+// Two modes:
+//   • bf16 path (no fp8 install for this Linear): bake delta = scale*B@A
+//     into the existing bf16 `weight` Parameter (historical behavior).
+//   • fp8/MXFP8 path (weight_fp8 populated): store A, B, scale, slice
+//     on LinearImpl::loras so forward() adds the delta at OUTPUT —
+//     mathematically equivalent to weight-baking but works through
+//     the fp8 GEMM which doesn't read the bf16 Parameter.
 void apply_one_zimage_lora_to_block(torch::nn::Module& block,
                                     const std::string& lora_block_prefix,
                                     SafetensorsFile& lora_file,
@@ -74,6 +83,15 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
     for (auto& kv : block.named_parameters(/*recurse=*/true)) {
         if (kv.value().defined() && kv.value().numel() > 0) {
             block_params.emplace(kv.key(), &kv.value());
+        }
+    }
+    // ALSO build a module-path → LinearImpl* map so the fp8 at-output
+    // path can find the right submodule. The param key
+    // "attention.qkv.weight" maps to module path "attention.qkv".
+    std::unordered_map<std::string, foxburrow::nn::LinearImpl*> linears;
+    for (auto& mk : block.named_modules()) {
+        if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
+            linears.emplace(mk.key(), lin);
         }
     }
 
@@ -99,10 +117,26 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
         torch::Tensor& dst = *it->second;
         if (dst.device() != device) continue;  // block not on GPU yet?
 
-        // Compute delta = scale * B @ A on GPU in fp32, cast to dst dtype, add in.
-        auto A_gpu = A.to(device);
-        auto B_gpu = B.to(device);
-        auto delta = torch::matmul(B_gpu, A_gpu).mul_(scale).to(dst.scalar_type());
+        // Look up the parent LinearImpl. block_param is e.g.
+        // "attention.qkv.weight" → strip ".weight" → "attention.qkv".
+        foxburrow::nn::LinearImpl* lin = nullptr;
+        {
+            std::string parent = tgt.block_param;
+            constexpr const char* kSuf = ".weight";
+            const size_t suf_len = std::char_traits<char>::length(kSuf);
+            if (parent.size() > suf_len
+                && parent.compare(parent.size() - suf_len, suf_len, kSuf) == 0)
+            {
+                parent.resize(parent.size() - suf_len);
+            }
+            auto lit = linears.find(parent);
+            if (lit != linears.end()) lin = lit->second;
+        }
+        // Use the at-output LoRA path ONLY when this Linear actually
+        // runs through the fp8 GEMM (weight_fp8 populated). Otherwise
+        // the bf16 weight is the live path and weight-baking is correct.
+        const bool fp8_active = (lin != nullptr)
+            && lin->weight_fp8.defined() && lin->weight_fp8.numel() > 0;
 
         auto fmt_sizes = [](c10::IntArrayRef s) {
             std::string r = "[";
@@ -112,8 +146,48 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
             }
             return r + "]";
         };
+
+        if (fp8_active) {
+            // AT-OUTPUT MODE. Cast A and B to the Linear's run dtype
+            // (bf16 for Z-Image — the `weight` Parameter's dtype is the
+            // canonical activation dtype here). Storing low-rank
+            // factors in bf16 instead of fp32 halves their VRAM
+            // footprint AND keeps the tiny matmul on tensor cores.
+            // forward() will fold them into the GEMM output.
+            const auto run_dtype = lin->weight.scalar_type();
+            foxburrow::nn::LinearImpl::LoraRec rec;
+            rec.A = A.to(device).to(run_dtype);  // (r, in)
+            rec.B = B.to(device).to(run_dtype);  // (out_full or row_size, r)
+            rec.scale = scale;
+            rec.row_offset = tgt.row_offset;
+            rec.row_size   = tgt.row_size;
+            // Shape sanity: forward expects A.size(1) == in_features
+            // and B.size(0) == row_size (when sliced) or == out (full).
+            const int64_t expected_in  = lin->in_features_;
+            const int64_t expected_out = tgt.row_size > 0
+                ? tgt.row_size : lin->out_features_;
+            if (rec.A.size(1) != expected_in
+                || rec.B.size(0) != expected_out)
+            {
+                spdlog::warn("zimage LoRA '{}' {}: at-output shape mismatch "
+                             "A={} B={} (Linear in={} expected out={})",
+                             lora_name, base_key,
+                             fmt_sizes(rec.A.sizes()), fmt_sizes(rec.B.sizes()),
+                             expected_in, expected_out);
+                continue;
+            }
+            lin->loras.push_back(std::move(rec));
+            ++applied;
+            continue;
+        }
+
+        // BF16 BAKED MODE (no fp8 path active on this Linear).
+        // Compute delta = scale * B @ A on GPU in fp32, cast to dst dtype, add in.
+        auto A_gpu = A.to(device);
+        auto B_gpu = B.to(device);
+        auto delta = torch::matmul(B_gpu, A_gpu).mul_(scale).to(dst.scalar_type());
+
         if (tgt.row_size > 0) {
-            // Sliced add into rows [row_offset, row_offset + row_size).
             if (delta.size(0) != tgt.row_size || delta.size(1) != dst.size(1)) {
                 spdlog::warn("zimage LoRA '{}' {}: delta {} doesn't fit slice [{}:{}, :] of {} {}",
                              lora_name, base_key, fmt_sizes(delta.sizes()),
@@ -149,6 +223,77 @@ void apply_block_loras(torch::nn::Module& block,
                        const DiTStreamingSource& src,
                        const std::string& block_prefix);
 
+// FP8 / MXFP8 install hook. Walks a block's LinearImpl submodules and
+// for each one whose file entry is F8_E4M3, installs the raw fp8
+// bytes on LinearImpl::weight_fp8 + the matching scale on
+// weight_scale (per-tensor 1.0) or weight_scale_block (per-block
+// E8M0 from the file when the device supports MXFP8 tensor cores).
+//
+// Called from run_block_group AFTER BlockPrefetcher::wait_for_next so
+// the file's pinned-memory bytes can be re-read into proper fp8 GPU
+// tensors — the prefetcher's generic copy path dequants to bf16, but
+// MXFP8 files need the per-block scale step OR an actual fp8 GEMM.
+void install_block_fp8_weights(torch::nn::Module& block,
+                               const DiTStreamingSource& src,
+                               const std::string& block_prefix)
+{
+    torch::NoGradGuard ng;
+    const bool fp8_native_ok = foxburrow::fp8::has_fp8_tensorcores(src.device);
+    if (!fp8_native_ok) return;
+    const bool use_mxfp8 = src.is_mxfp8
+        && foxburrow::fp8::has_mxfp8_tensorcores(src.device);
+
+    // Plain fp8 (non-MXFP8) is intentionally skipped here:
+    //   • The BlockPrefetcher's generic per-tensor copy already dequants
+    //     fp8 → bf16 on the copy stream, so the Parameter slot is
+    //     usable for at::linear without any additional work.
+    //   • Per [[foxburrow-fp8-native]] the dynamic activation quant in
+    //     fp8_scaled_linear at B=1 cancels (and on some cards exceeds)
+    //     the fp8 tensor-core gain. Routing plain-fp8 through
+    //     fp8_scaled_linear measurably *slows down* the 4070 Super
+    //     (bench: 6.93s → 9.93s with install on compute stream;
+    //     7.78s with install moved to copy stream; 6.93s with this
+    //     skip). MXFP8 is the path that's actually a win on Blackwell.
+    //   • Avoids holding both bf16 and fp8 storage on GPU at the same
+    //     time, which also reduces eviction pressure.
+    // We keep the MXFP8 branch live because its per-block E8M0 scales
+    // can't be applied via the generic dequant — install IS correctness
+    // there, not just perf.
+    if (!use_mxfp8) return;
+
+    for (auto& mk : block.named_modules()) {
+        auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>();
+        if (!lin) continue;
+        if (lin->weight.dim() != 2) continue;
+        const std::string weight_key = mk.key() + ".weight";
+        auto file_key = src.mapper(block_prefix + weight_key);
+        if (!file_key) continue;
+        auto entry = src.file->get(*file_key);
+        if (!entry || entry->dtype != "F8_E4M3") continue;
+
+        auto fp8_cpu = src.file->materialize(*file_key);
+        if (fp8_cpu.sizes() != lin->weight.sizes()) continue;
+        auto fp8_gpu = at::empty(lin->weight.sizes(),
+            at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
+        fp8_gpu.copy_(fp8_cpu, /*non_blocking=*/true);
+        lin->weight_fp8 = std::move(fp8_gpu);
+
+        // MXFP8: per-32 E8M0 block scales from the file's <key>_scale
+        // U8 tensor, reinterpreted as Float8_E8M0FNU.
+        auto scale_file_key = *file_key + "_scale";
+        auto scale_entry = src.file->get(scale_file_key);
+        if (scale_entry && scale_entry->dtype == "U8"
+            && scale_entry->shape.size() == 2)
+        {
+            auto sc_cpu = src.file->materialize(scale_file_key);
+            auto sc_gpu_u8 = at::empty(sc_cpu.sizes(),
+                at::TensorOptions().device(src.device).dtype(torch::kByte));
+            sc_gpu_u8.copy_(sc_cpu, /*non_blocking=*/true);
+            lin->weight_scale_block = sc_gpu_u8.view(c10::kFloat8_e8m0fnu);
+        }
+    }
+}
+
 // Allocate fresh GPU storage on each param of `block` (using its current shape,
 // which we preserve across the unload/load cycle), then load the actual weights
 // from the safetensors source via load_state_dict.
@@ -157,6 +302,19 @@ void stream_load_block(torch::nn::Module& block,
                        const DiTStreamingSource& src)
 {
     torch::NoGradGuard ng;
+    // Phase 0: index LinearImpl submodules for the fp8-native fast path
+    // (need to poke unregistered members from outside the Module API
+    // because Variable::set_data rejects fp8 dtype transitions on a
+    // Parameter — see the matching machinery in qwen3_encoder.cpp).
+    std::unordered_map<std::string, foxburrow::nn::LinearImpl*> linears;
+    const bool fp8_native_ok = foxburrow::fp8::has_fp8_tensorcores(src.device);
+    if (fp8_native_ok) {
+        for (auto& mk : block.named_modules()) {
+            if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
+                linears.emplace(mk.key(), lin);
+            }
+        }
+    }
     // Phase 1: GPU storage for every defined param.
     for (auto& kv : block.named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
@@ -170,6 +328,78 @@ void stream_load_block(torch::nn::Module& block,
         return src.mapper(block_prefix + name);
     };
     auto stats = load_state_dict(block, *src.file, block_mapper, src.device, src.dtype);
+
+    // Phase 3 — fp8-native promotion: walk Linear submodules whose file
+    // entry is F8_E4M3, alloc fp8 storage, copy the raw bytes, install
+    // on LinearImpl::weight_fp8. The bf16 Parameter slot above ate one
+    // dequant pass during Phase 2; that's "wasted" work but it's done
+    // on-stream and the streaming model rotates layers quickly enough
+    // that the cost is amortised. The Z-Image DiT fp8 file stores raw
+    // e4m3 with NO per-tensor scale → use scalar 1.0 (no rescaling).
+    //
+    // 2D-only: bias and 1D LayerNorm/RMSNorm weights stay bf16 (the
+    // _scaled_mm path is matmul-only). We gate strictly on the
+    // ".weight" suffix + 2D shape so 1D weights (norms) aren't touched.
+    // Pick the most accurate / fast path supported by the device:
+    //   MXFP8 (BlockWise1x32) on Blackwell sm_100+/sm_120 — requires
+    //   the file to actually have per-block U8 weight_scale entries.
+    //   Otherwise plain fp8 + scalar-1.0 scale on Ada+.
+    const bool use_mxfp8 = fp8_native_ok && src.is_mxfp8
+        && foxburrow::fp8::has_mxfp8_tensorcores(src.device);
+    // Same rationale as install_block_fp8_weights above: plain fp8
+    // native loses to the bf16 GEMM path at B=1 due to per-call
+    // dynamic activation quant. Only MXFP8 is worth promoting here.
+    if (fp8_native_ok && use_mxfp8) {
+        for (auto& [mod_name, lin] : linears) {
+            if (lin->weight.dim() != 2) continue;
+            const std::string weight_key = mod_name + ".weight";
+            auto file_key = src.mapper(block_prefix + weight_key);
+            if (!file_key) continue;
+            auto entry = src.file->get(*file_key);
+            if (!entry || entry->dtype != "F8_E4M3") continue;
+            // Allocate fp8 GPU storage matching the model's shape and
+            // copy the raw fp8 file bytes straight in.
+            auto fp8_gpu = at::empty(lin->weight.sizes(),
+                at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
+            auto fp8_cpu = src.file->materialize(*file_key);
+            if (fp8_cpu.sizes() != lin->weight.sizes()) {
+                spdlog::warn("stream_load_block({}): fp8 shape mismatch on {}, skipping native path",
+                             block_prefix, *file_key);
+                continue;
+            }
+            fp8_gpu.copy_(fp8_cpu, /*non_blocking=*/true);
+            lin->weight_fp8 = std::move(fp8_gpu);
+
+            // MXFP8 PATH: load per-32-element E8M0 block scales from the
+            // file's `<key>.weight_scale` U8 tensor and reinterpret as
+            // Float8_E8M0FNU (same bit layout). LinearImpl::forward
+            // dispatches to mxfp8_scaled_linear when weight_scale_block
+            // is populated; per-tensor weight_scale stays empty.
+            if (use_mxfp8) {
+                auto scale_file_key = *file_key + "_scale";
+                auto scale_entry = src.file->get(scale_file_key);
+                if (scale_entry && scale_entry->dtype == "U8"
+                    && scale_entry->shape.size() == 2)
+                {
+                    auto sc_cpu_u8 = src.file->materialize(scale_file_key);
+                    auto sc_gpu_u8 = at::empty(sc_cpu_u8.sizes(),
+                        at::TensorOptions().device(src.device).dtype(torch::kUInt8));
+                    sc_gpu_u8.copy_(sc_cpu_u8, /*non_blocking=*/true);
+                    // Reinterpret bytes as Float8_E8M0FNU — same raw
+                    // bit layout, just changes how cuBLAS reads them.
+                    lin->weight_scale_block = sc_gpu_u8.view(c10::kFloat8_e8m0fnu);
+                    continue;
+                }
+                // Missing or mis-shaped scale → fall through to scalar-1.0
+                // fp8 path so we still get SOME native fp8 speedup.
+            }
+            // FP8-NATIVE PATH (no block scales): scalar 1.0.
+            auto sc_gpu = at::ones({1}, at::TensorOptions()
+                                              .device(src.device)
+                                              .dtype(torch::kFloat32));
+            lin->weight_scale = std::move(sc_gpu);
+        }
+    }
     // Diagnostic: if any param is missing, the streamed weights are partial
     // garbage — exactly the kind of bug that produces NaN cascades. Log loudly.
     if (!stats.missing.empty() || !stats.shape_mismatches.empty()) {
@@ -226,6 +456,16 @@ void stream_unload_block(torch::nn::Module& block) {
         // is released as soon as no other tensor references it.
         t.set_data(at::empty(t.sizes(),
                              at::TensorOptions().device(torch::kCPU).dtype(t.scalar_type())));
+    }
+    // Drop fp8-native scratch tensors held outside the Module machinery
+    // (LinearImpl::weight_fp8 / weight_scale — see stream_load_block).
+    for (auto& mk : block.named_modules()) {
+        if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
+            lin->weight_fp8         = torch::Tensor{};
+            lin->weight_scale       = torch::Tensor{};
+            lin->weight_scale_block = torch::Tensor{};
+            lin->loras.clear();
+        }
     }
 }
 
@@ -725,20 +965,44 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
         prefetcher_->reset();
         const int D = std::min(prefetcher_->lookahead(), N);
 
+        // FP8 install hook: runs on the COPY stream alongside the
+        // generic bf16 dequant load, NOT on the compute stream after
+        // wait_for_next. Putting ~130 MB of fp8 H→D work per block on
+        // the compute stream stalls forward by ~22 ms per block on
+        // PCIe Gen3 (×33 blocks × per-step adds seconds). The hook
+        // captures block + prefix by reference (the lambda only fires
+        // before its enclosing prefetch() call returns, so refs stay
+        // valid).
+        auto make_install_hook = [this, &prefix_kind](
+                                     torch::nn::Module& blk, int idx)
+        {
+            return [&blk, idx, this, &prefix_kind]() {
+                install_block_fp8_weights(blk, streamer_,
+                    prefix_kind + std::to_string(idx) + ".");
+            };
+        };
+
         // Pre-prime the pipeline: kick off the first D loads. They
         // start streaming H→D on the copy CUDA stream immediately.
         for (int j = 0; j < D; ++j) {
             prefetcher_->prefetch(*group[j],
-                prefix_kind + std::to_string(j) + ".");
+                prefix_kind + std::to_string(j) + ".",
+                make_install_hook(*group[j], j));
         }
 
         for (int i = 0; i < N; ++i) {
             // Compute stream waits for block i's load event. Front-of-
             // queue is always the oldest outstanding prefetch (= block i).
+            // The event was recorded AFTER the fp8 install hook ran on
+            // the copy stream, so by the time compute proceeds the fp8
+            // members are already populated and forward() routes
+            // through fp8_scaled_linear / mxfp8_scaled_linear with no
+            // additional sync.
             prefetcher_->wait_for_next();
 
             // LoRAs need just-loaded weights present; apply on compute
-            // stream after the event has been waited on.
+            // stream after the event has been waited on. On the fp8
+            // path this is just vector pushes (no GPU work).
             apply_block_loras(*group[i], streamer_,
                 prefix_kind + std::to_string(i) + ".");
 
@@ -749,7 +1013,8 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
             const int next = i + D;
             if (next < N) {
                 prefetcher_->prefetch(*group[next],
-                    prefix_kind + std::to_string(next) + ".");
+                    prefix_kind + std::to_string(next) + ".",
+                    make_install_hook(*group[next], next));
             }
 
             // Release block i's GPU storage. libtorch's caching

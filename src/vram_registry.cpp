@@ -426,6 +426,46 @@ std::size_t VRAMRegistry::recover_one_oom(const std::unordered_set<Token>& activ
     return freed;
 }
 
+std::size_t VRAMRegistry::hard_teardown(const std::unordered_set<Token>& active) {
+    // Collect all evictable tokens first; unload outside the shared_lock so
+    // the per-token unload hook (which may take the registry write lock
+    // during forget) doesn't deadlock.
+    std::vector<Token> victims;
+    {
+        std::shared_lock lk(mu_);
+        victims.reserve(entries_.size());
+        for (const auto& [tok, ie] : entries_) {
+            if (ie.e.pinned) continue;
+            if (active.count(tok)) continue;
+            victims.push_back(tok);
+        }
+    }
+    if (victims.empty()) {
+        spdlog::warn("[{}] vram-registry: hard_teardown — nothing to free",
+                     device_.str());
+        return 0;
+    }
+    std::size_t freed = 0;
+    spdlog::warn("[{}] vram-registry: HARD TEARDOWN — unloading {} entries "
+                 "(everything non-pinned not currently active)",
+                 device_.str(), victims.size());
+    for (auto tok : victims) {
+        freed += unload(tok);
+    }
+    // Drain PyTorch's caching allocator AFTER all unloads so freed blocks
+    // collapse back to the driver in one shot. This is also where any
+    // fragmentation that accumulated in the caching pool (e.g. from a
+    // prior /upscale's intermediates) actually releases.
+    {
+        c10::cuda::CUDAGuard g(device_);
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    }
+    spdlog::warn("[{}] vram-registry: hard_teardown freed {:.1f} MiB across "
+                 "{} entries; caching allocator emptied",
+                 device_.str(), freed / (1024.0 * 1024.0), victims.size());
+    return freed;
+}
+
 bool VRAMRegistry::has_evictable(const std::unordered_set<Token>& active) const {
     std::shared_lock lk(mu_);
     for (const auto& [tok, ie] : entries_) {

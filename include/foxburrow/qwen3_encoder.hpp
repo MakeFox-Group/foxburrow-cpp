@@ -6,6 +6,7 @@
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace foxburrow {
@@ -89,6 +90,10 @@ struct Qwen3StreamingSource {
     bool is_fp8_mixed = false;        // true for ComfyUI's fp8_mixed Qwen3
     torch::Device device{torch::kCPU};
     c10::ScalarType dtype = c10::kBFloat16;
+    // BlockPrefetcher lookahead depth (0 = auto-tune from VRAM headroom).
+    // Resolved by the dispatcher from the per-GPU INI `prefetch_depth`
+    // and passed through ZImagePipeline at load_qwen() time.
+    int prefetch_depth = 0;
     bool enabled() const { return file != nullptr; }
 };
 
@@ -98,6 +103,11 @@ struct Qwen3StreamingSource {
 // the second-to-last layer's residual update — matches HF's
 // hidden_states[-2]). Shape: [B, T, 2560]. No final RMSNorm applied.
 struct Qwen3ModelImpl : torch::nn::Module {
+    // Out-of-line dtor so unique_ptr<BlockPrefetcher> (forward-declared
+    // below) doesn't require the complete type in every consumer TU.
+    // Same trick as S3DiTImpl.
+    ~Qwen3ModelImpl();
+
     Qwen3ModelImpl(int vocab_size = 151936,
                    int hidden_size = 2560,
                    int num_layers = 36,
@@ -110,6 +120,20 @@ struct Qwen3ModelImpl : torch::nn::Module {
 
     // input_ids: [B, T] int64. Returns penultimate hidden state [B, T, hidden].
     torch::Tensor encode_penultimate(const torch::Tensor& input_ids);
+
+    // Capture hidden states AFTER specific decoder layers (0-indexed) and
+    // concatenate along the feature dim. Used by FLUX.2-klein-9B which
+    // expects ctx = concat(hidden_states[9, 18, 27]) → 3×hidden_size feats.
+    // HF's hidden_states[k] = output of layer (k-1), so the caller passes
+    // 0-indexed layer indices already adjusted (e.g. [8, 17, 26] for the
+    // HF convention 1-indexed [9, 18, 27]).
+    //
+    // Returns [B, T, hidden_size * layer_idxs.size()]. Streamed forward
+    // honors layer_idxs: the captured tensors are .clone()'d so they
+    // survive past the moment the layer is unloaded.
+    torch::Tensor encode_concat_layers(
+        const torch::Tensor& input_ids,
+        const std::vector<int>& layer_idxs);
 
     foxburrow::nn::Embedding embed_tokens{nullptr};
     torch::nn::ModuleList layers{nullptr};
@@ -129,6 +153,9 @@ struct Qwen3ModelImpl : torch::nn::Module {
     // demand (one layer resident at a time, ~200 MiB instead of 7.3 GiB).
     void set_streaming_source(Qwen3StreamingSource src) { streamer_ = std::move(src); }
     Qwen3StreamingSource streamer_;
+    // Forward declared so the header doesn't drag in cuda_runtime; lives in
+    // qwen3_encoder.cpp with the rest of the streaming machinery.
+    std::unique_ptr<class BlockPrefetcher> prefetcher_;
 };
 TORCH_MODULE(Qwen3Model);
 

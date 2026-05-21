@@ -1,13 +1,30 @@
 #pragma once
 
-// with_oom_recovery — wraps a GPU forward in an automatic eviction-and-retry
-// loop. When `body()` throws c10::OutOfMemoryError, asks the registry to
-// release the lowest-scored non-active non-pinned entry, calls empty_cache,
-// and retries. Loops until body() succeeds or the registry has nothing left
-// to evict.
+// with_oom_recovery — wraps a GPU forward in an escalating recovery loop
+// that MUST either succeed or throw a clean error; never hangs.
 //
-// `active` is the set of tokens the caller currently NEEDS resident (e.g.
-// the UNet during a denoise step). The recovery loop will never unload
+// Escalation order on CUDA OOM (each step retries `body()` after):
+//   0. (no recovery; first attempt)
+//   1. emptyCache  — drain PyTorch's caching allocator. Fixes the
+//                    fragmentation pattern where freed blocks aren't
+//                    released to the driver (e.g. /upscale residue).
+//   2. recover_one_oom + emptyCache, looped — evict registry entries
+//                    one at a time (LRU non-active non-pinned) until
+//                    nothing remains evictable.
+//   3. hard_teardown — drop EVERY non-pinned non-active entry on this
+//                    device, then emptyCache. Used as a last-resort
+//                    defrag: forces any cache that's been hoarding
+//                    scratch (TRT engines, persistent allocators) to
+//                    release. Next request reloads from pinned host
+//                    memory in ~450 ms per model — cheap insurance.
+//   4. Final retry fails → re-throw so the worker marks the job FAILED.
+//
+// At every step the retry count is bounded; the function returns or
+// throws within a fixed number of body() invocations. There is no
+// infinite-loop path.
+//
+// `active` is the set of tokens the caller currently NEEDS resident
+// (e.g. the UNet during a denoise step). Recovery will never unload
 // these. Pass an empty set if all resident entries are evictable.
 //
 // Usage:
@@ -41,64 +58,109 @@ inline bool is_cuda_oom(const std::exception& e) {
            what.find("CUDACachingAllocator") != std::string::npos;
 }
 
+namespace detail {
+
+// Single-step empty_cache. Cheap and idempotent.
+inline void drain_cache(torch::Device device) {
+    if (!device.is_cuda()) return;
+    c10::cuda::CUDAGuard g(device);
+    c10::cuda::CUDACachingAllocator::emptyCache();
+}
+
+}  // namespace detail
+
 template <typename F>
 auto with_oom_recovery(torch::Device device,
                        VRAMRegistry& registry,
                        const std::unordered_set<VRAMRegistry::Token>& active,
                        F&& body) -> decltype(body())
 {
-    constexpr int kMaxRetries = 16;  // upper bound, broken by has_evictable
+    // Bound on individual recovery loops. The OUTER loop walks through
+    // the escalation phases; the INNER loop bounds the per-entry
+    // recover_one_oom phase to entries_count + slack so we can't spin.
+    constexpr int kPerEntryEvictionCap = 64;
 
-    for (int attempt = 0; attempt < kMaxRetries; ++attempt) {
+    // Phase tracker for log clarity and progression. The phases are:
+    //   0 → first attempt, no recovery yet
+    //   1 → drained cache once
+    //   2 → in per-entry eviction loop
+    //   3 → did hard_teardown
+    //   4 → exhausted; propagate
+    int phase = 0;
+    int per_entry_attempts = 0;
+    bool drained_once = false;
+    bool teardown_once = false;
+
+    auto on_oom = [&](const std::exception& e, int attempt) -> void {
+        // Decide the next escalation step. Logged at warn so a single
+        // grep gives the full recovery trace.
+        if (!drained_once) {
+            drained_once = true;
+            phase = 1;
+            spdlog::warn("[{}] OOM caught (attempt {}, phase 1: empty_cache) — {}",
+                         device.str(), attempt, e.what());
+            detail::drain_cache(device);
+            return;
+        }
+        if (registry.has_evictable(active)
+            && per_entry_attempts < kPerEntryEvictionCap)
+        {
+            ++per_entry_attempts;
+            phase = 2;
+            const auto freed = registry.recover_one_oom(active);
+            if (freed == 0) {
+                spdlog::warn("[{}] OOM phase-2: recover_one_oom freed 0 — "
+                             "escalating to hard_teardown",
+                             device.str());
+            } else {
+                spdlog::warn("[{}] OOM phase-2 (attempt {}, evict #{}) freed "
+                             "{:.1f} MiB; retrying",
+                             device.str(), attempt, per_entry_attempts,
+                             freed / (1024.0 * 1024.0));
+                detail::drain_cache(device);
+                return;
+            }
+        }
+        if (!teardown_once) {
+            teardown_once = true;
+            phase = 3;
+            spdlog::error("[{}] OOM phase-3: HARD TEARDOWN — dropping all "
+                          "non-active non-pinned components and draining "
+                          "caching allocator",
+                          device.str());
+            registry.hard_teardown(active);
+            return;
+        }
+        // Phases exhausted — rethrow.
+        phase = 4;
+        spdlog::error("[{}] OOM unrecoverable (drained={}, evicts={}, "
+                      "teardown=done) — propagating",
+                      device.str(), drained_once, per_entry_attempts);
+        throw;  // re-throws the currently-handled exception
+    };
+
+    // Outer attempt loop. Hard cap on total attempts so even pathological
+    // inputs (e.g. activation budget > total VRAM) can't loop forever.
+    constexpr int kMaxAttempts = kPerEntryEvictionCap + 8;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         try {
             return body();
         } catch (const c10::OutOfMemoryError& e) {
-            if (!registry.has_evictable(active)) {
-                spdlog::error("[{}] OOM with nothing left to evict — propagating",
-                              device.str());
-                throw;
-            }
-            const auto freed = registry.recover_one_oom(active);
-            if (freed == 0) {
-                spdlog::error("[{}] OOM recovery failed to free anything — propagating",
-                              device.str());
-                throw;
-            }
-            spdlog::warn("[{}] OOM caught (attempt {}); freed {:.1f} MiB, retrying",
-                         device.str(), attempt + 1, freed / (1024.0 * 1024.0));
-            // empty_cache is also called inside recover_one_oom; one more
-            // here for the caching allocator that just released a chunk.
-            c10::cuda::CUDAGuard g(device);
-            c10::cuda::CUDACachingAllocator::emptyCache();
-            continue;
+            on_oom(e, attempt + 1);
         } catch (const c10::Error& e) {
-            if (is_cuda_oom(e)) {
-                if (!registry.has_evictable(active)) throw;
-                const auto freed = registry.recover_one_oom(active);
-                if (freed == 0) throw;
-                spdlog::warn("[{}] OOM (c10::Error) caught (attempt {}); freed {:.1f} MiB, retrying",
-                             device.str(), attempt + 1, freed / (1024.0 * 1024.0));
-                c10::cuda::CUDAGuard g(device);
-                c10::cuda::CUDACachingAllocator::emptyCache();
-                continue;
-            }
-            throw;
+            if (!is_cuda_oom(e)) throw;
+            on_oom(e, attempt + 1);
         } catch (const std::runtime_error& e) {
-            if (is_cuda_oom(e)) {
-                if (!registry.has_evictable(active)) throw;
-                const auto freed = registry.recover_one_oom(active);
-                if (freed == 0) throw;
-                spdlog::warn("[{}] OOM (std::runtime_error) caught (attempt {}); freed {:.1f} MiB, retrying",
-                             device.str(), attempt + 1, freed / (1024.0 * 1024.0));
-                c10::cuda::CUDAGuard g(device);
-                c10::cuda::CUDACachingAllocator::emptyCache();
-                continue;
-            }
-            throw;
+            if (!is_cuda_oom(e)) throw;
+            on_oom(e, attempt + 1);
         }
     }
-    // Loop exhausted — try once more without catching so the exception
-    // propagates and the worker reports it as Failed via JobStore.
+    // Bounded escape: surface the OOM cleanly to the caller. The next
+    // body() call will OOM one more time and propagate. NEVER reached
+    // unless something is genuinely unfittable.
+    spdlog::error("[{}] OOM recovery: max attempts ({}) hit; final body() "
+                  "call will throw",
+                  device.str(), kMaxAttempts);
     return body();
 }
 

@@ -52,6 +52,22 @@ struct GenerateRequest {
     float cfg_scale = 3.5f;     // SDXL default; Z-Image-Turbo uses 0.0
     int64_t seed = -1;
 
+    // ---- Variation seed (A1111 "subseed" / Forge "variation_seed") ----
+    // Spherically interpolate (slerp) the initial noise between two
+    // independent random samples seeded by `seed` and `subseed`. Lets the
+    // caller scan a neighborhood in noise space without losing the
+    // original composition. Matches forge/modules/rng.py ImageRNG behavior.
+    //
+    // subseed_strength = 0.0  → no blend; behave exactly like seed alone
+    // subseed_strength = 1.0  → noise is entirely from subseed
+    // 0.05-0.35 is the useful range for "similar but different" outputs.
+    //
+    // Honored on the BASE noise build for SDXL / Z-Image / Flux2, and on
+    // the hires re-noise step too (same blend so the variation propagates
+    // into hires).
+    int64_t subseed          = -1;
+    float   subseed_strength = 0.0f;
+
     // ---- Regional prompting (SDXL only) ----
     // Mode for ADDCOL / ADDROW / ADDBASE / ADDCOMM prompts:
     //   "attn"   — DEFAULT. One UNet pass per step; cross-attention layers
@@ -105,6 +121,66 @@ struct GenerateRequest {
     // Typical values 0.3–0.75. Default mirrors A1111.
     std::vector<std::uint8_t> init_image;
     float                     denoising_strength = 0.75f;
+
+    // ---- Inpainting (SDXL only, requires init_image too) ----
+    // Forge-exact behavior. When init_mask is non-empty, the gen becomes
+    // an inpaint: decode the mask (single-channel L; bytes are RGB/RGBA
+    // OK too — we collapse), preprocess per Forge (binary threshold,
+    // optional invert, Gaussian blur), optional full-res crop, pre-fill
+    // the masked region of the source image per `inpaint_fill`, VAE
+    // encode → init_latent, sample with the standard img2img path, then
+    // blend in latent space: `samples = samples*nmask + init_latent*mask`
+    // (mask=1 where we KEEP original, nmask=1 where we REPAINT). With
+    // inpaint_full_res, paste the result back into the original image
+    // at the saved crop region.
+    //
+    // Convention: WHITE pixels in the mask = REPAINT (matches A1111).
+    //   `mask_invert=true` flips this.
+    std::vector<std::uint8_t> init_mask;
+    // 0=fill (multi-radius blur of surroundings into the masked area),
+    // 1=original (keep image pixels as-is in the masked region),
+    // 2=latent noise (set masked latent to random noise),
+    // 3=latent nothing (zero out masked latent).
+    int   inpaint_fill                = 0;
+    // Gaussian blur radius applied to the mask (pixels). Default 10
+    // matches the bot's FoxInpaint default and is gentler than Forge's
+    // own default of 4. Forge applies the blur separably along X and Y.
+    int   mask_blur                   = 10;
+    bool  inpaint_full_res            = true;
+    int   inpaint_full_res_padding    = 32;
+    bool  mask_invert                 = false;
+
+    // ---- Soft inpainting (Forge soft-inpainting extension) ----
+    // When enabled, replaces the final binary latent blend with a
+    // per-step soft blend driven by sigma; magnitude-preserving latent
+    // interpolation prevents detail loss at partial-mask pixels.
+    //
+    // Math (per step):
+    //   t = pow(nmask, sigma^power * scale)                          # modified mask
+    //   image_interp = init_latent*(1-t) + samples*t                 # linear blend
+    //   mag_init    = ||init_latent||_C ^ detail_preservation * (1-t)
+    //   mag_samples = ||samples||_C    ^ detail_preservation * t
+    //   desired_mag = (mag_init + mag_samples) ^ (1/detail_preservation)
+    //   result = image_interp * (desired_mag / ||image_interp||_C)
+    //
+    // Norms are L2 over the channel dim with keepdim. Result is
+    // re-injected as the next-step input. The post-sample hard blend is
+    // skipped when soft_inpainting is on (per-step blend already
+    // covers it). Latent nmask is kept FRACTIONAL (not rounded) when
+    // soft_inpainting is on so the gradient at the edge survives.
+    //
+    // Defaults match Forge's `default = SoftInpaintingSettings(...)`.
+    bool  soft_inpainting                   = false;
+    float soft_mask_blend_power             = 1.0f;   // "schedule bias"
+    float soft_mask_blend_scale             = 0.5f;   // "preservation strength"
+    float soft_inpaint_detail_preservation  = 4.0f;   // "transition contrast"
+    // Composite (adaptive paste-back) settings — used in pixel-space
+    // paste-back. Bot only sends the three above; we fall back to Forge
+    // defaults for these.
+    float soft_composite_mask_influence         = 0.0f;
+    float soft_composite_difference_threshold   = 0.5f;
+    float soft_composite_difference_contrast    = 2.0f;
+
     int vae_tile_size = 0;      // 0 = no tiling (full image)
     int vae_tile_overlap = 8;
     // How many tiles to run per VAE forward. 1 = serial, >1 = batched along

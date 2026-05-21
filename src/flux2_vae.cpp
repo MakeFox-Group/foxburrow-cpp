@@ -1,0 +1,349 @@
+// Flux2VAE — Black Forest Labs FLUX.2 autoencoder, diffusers-format weights.
+//
+// The file we load (Comfy-Org/flux2-klein-9b/split_files/vae/flux2-vae.safetensors)
+// uses the diffusers key convention:
+//   encoder.{conv_in, conv_norm_out, conv_out}
+//   encoder.down_blocks.{0..3}.resnets.{0..1}.{norm1,conv1,norm2,conv2,conv_shortcut}
+//   encoder.down_blocks.{0..2}.downsamplers.0.conv
+//   encoder.mid_block.{resnets.{0,1}, attentions.0}
+//   decoder.{conv_in, conv_norm_out, conv_out}
+//   decoder.up_blocks.{0..3}.resnets.{0..2}.{...}
+//   decoder.up_blocks.{0..2}.upsamplers.0.conv
+//   decoder.mid_block.{resnets.{0,1}, attentions.0}
+//   {quant_conv, post_quant_conv}
+//   bn.{running_mean, running_var, num_batches_tracked}
+//
+// Channel topology (ch=128, ch_mult=[1,2,4,4], num_res_blocks=2):
+//   • encoder downsample levels:
+//       L0: 128→128 (2 resnets), then downsample
+//       L1: 128→256 (resnet0 shorts 128→256), 256→256; downsample
+//       L2: 256→512 (resnet0 shorts 256→512), 512→512; downsample
+//       L3: 512→512 (no shortcut, no downsample)
+//   • decoder upsample levels (storage order = reversed encoder):
+//       L0: 512→512 (3 resnets), upsample
+//       L1: 512→512, upsample
+//       L2: 512→256 (resnet0 shorts), 256→256, 256→256, upsample
+//       L3: 256→128 (resnet0 shorts), 128→128, 128→128, NO upsample
+
+#include "foxburrow/flux2_vae.hpp"
+
+#include <spdlog/spdlog.h>
+
+namespace foxburrow {
+
+namespace {
+
+// SiLU (swish) activation used by the resnet/attention pre-norms.
+inline torch::Tensor swish(const torch::Tensor& x) { return torch::silu(x); }
+
+// 3×3 conv with padding=1, stride=s. bias=true (diffusers default).
+foxburrow::nn::Conv2d conv3x3(int in_ch, int out_ch, int stride = 1) {
+    return foxburrow::nn::Conv2d(in_ch, out_ch, /*kernel_size=*/3,
+                                 /*stride=*/stride, /*padding=*/1,
+                                 /*dilation=*/1, /*groups=*/1,
+                                 /*bias=*/true);
+}
+foxburrow::nn::Conv2d conv1x1(int in_ch, int out_ch) {
+    return foxburrow::nn::Conv2d(in_ch, out_ch, /*kernel_size=*/1);
+}
+
+// diffusers VAE uses 32 groups everywhere, eps=1e-6.
+foxburrow::nn::GroupNorm gn32(int channels) {
+    return foxburrow::nn::GroupNorm(/*num_groups=*/32, channels,
+                                    /*eps=*/1e-6, /*affine=*/true);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// ResnetBlock2D
+// ---------------------------------------------------------------------------
+void Flux2VAEResnetImpl::reset() {
+    norm1 = register_module("norm1", gn32(in_ch_));
+    conv1 = register_module("conv1", conv3x3(in_ch_, out_ch_));
+    norm2 = register_module("norm2", gn32(out_ch_));
+    conv2 = register_module("conv2", conv3x3(out_ch_, out_ch_));
+    if (in_ch_ != out_ch_) {
+        conv_shortcut = register_module("conv_shortcut", conv1x1(in_ch_, out_ch_));
+    }
+}
+torch::Tensor Flux2VAEResnetImpl::forward(const torch::Tensor& x) {
+    auto h = conv1->forward(swish(norm1->forward(x)));
+    h = conv2->forward(swish(norm2->forward(h)));
+    auto residual = (in_ch_ != out_ch_) ? conv_shortcut->forward(x) : x;
+    return h + residual;
+}
+
+// ---------------------------------------------------------------------------
+// AttentionBlock (Linear-based, diffusers convention)
+// Single-head full attention across spatial positions: q, k, v are
+// [B, C, H, W] → flattened to [B, H*W, C] → linear → SDPA → linear out.
+// ---------------------------------------------------------------------------
+void Flux2VAEAttentionImpl::reset() {
+    group_norm = register_module("group_norm", gn32(channels_));
+    to_q       = register_module("to_q",
+        foxburrow::nn::Linear(channels_, channels_, /*bias=*/true));
+    to_k       = register_module("to_k",
+        foxburrow::nn::Linear(channels_, channels_, /*bias=*/true));
+    to_v       = register_module("to_v",
+        foxburrow::nn::Linear(channels_, channels_, /*bias=*/true));
+    // to_out is a Sequential(Linear, Dropout) in diffusers. The Linear lives
+    // at index 0; we expose it via a ModuleList so the key becomes
+    // `to_out.0.weight` to match the safetensors file.
+    to_out = register_module("to_out", torch::nn::ModuleList());
+    to_out->push_back(foxburrow::nn::Linear(channels_, channels_, /*bias=*/true));
+}
+torch::Tensor Flux2VAEAttentionImpl::forward(const torch::Tensor& x) {
+    // x: [B, C, H, W]
+    const int64_t B = x.size(0);
+    const int64_t C = x.size(1);
+    const int64_t H = x.size(2);
+    const int64_t W = x.size(3);
+    auto h = group_norm->forward(x);
+    // [B, C, H, W] → [B, H*W, C]
+    auto flat = h.reshape({B, C, H * W}).transpose(1, 2).contiguous();
+    auto q = to_q->forward(flat);
+    auto k = to_k->forward(flat);
+    auto v = to_v->forward(flat);
+    // Reshape to [B, 1, H*W, C] so SDPA treats this as single-head.
+    auto qh = q.unsqueeze(1);
+    auto kh = k.unsqueeze(1);
+    auto vh = v.unsqueeze(1);
+    auto attn = at::scaled_dot_product_attention(
+        qh, kh, vh, /*attn_mask=*/std::nullopt,
+        /*dropout_p=*/0.0, /*is_causal=*/false);
+    // [B, 1, H*W, C] → [B, H*W, C]
+    auto out = attn.squeeze(1);
+    auto* to_out_lin = to_out[0]->as<foxburrow::nn::LinearImpl>();
+    out = to_out_lin->forward(out);
+    // back to [B, C, H, W] and add the input residual.
+    out = out.transpose(1, 2).contiguous().reshape({B, C, H, W});
+    return x + out;
+}
+
+// ---------------------------------------------------------------------------
+// MidBlock — diffusers groups resnets and attentions into ModuleLists.
+// File keys: resnets.{0,1}.{...}, attentions.0.{...}.
+// ---------------------------------------------------------------------------
+void Flux2VAEMidBlockImpl::reset() {
+    resnets    = register_module("resnets",    torch::nn::ModuleList());
+    resnets->push_back(Flux2VAEResnet(channels_, channels_));
+    resnets->push_back(Flux2VAEResnet(channels_, channels_));
+    attentions = register_module("attentions", torch::nn::ModuleList());
+    attentions->push_back(Flux2VAEAttention(channels_));
+}
+torch::Tensor Flux2VAEMidBlockImpl::forward(const torch::Tensor& x) {
+    auto* r0 = resnets[0]->as<Flux2VAEResnetImpl>();
+    auto* a0 = attentions[0]->as<Flux2VAEAttentionImpl>();
+    auto* r1 = resnets[1]->as<Flux2VAEResnetImpl>();
+    auto h = r0->forward(x);
+    h = a0->forward(h);
+    h = r1->forward(h);
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// DownBlock2D + UpBlock2D — diffusers' downsamplers/upsamplers are
+// ModuleLists with a single element, each containing a `conv`. Torch
+// disallows dots in register_module() names so we have to mirror that
+// nesting exactly: ModuleList → Conv-wrapper → conv.
+// ---------------------------------------------------------------------------
+namespace {
+struct ConvWrapImpl : torch::nn::Cloneable<ConvWrapImpl> {
+    ConvWrapImpl(int in_ch, int out_ch, int stride = 1)
+        : in_ch_(in_ch), out_ch_(out_ch), stride_(stride)
+    { ConvWrapImpl::reset(); }
+    void reset() override {
+        conv = register_module("conv",
+            foxburrow::nn::Conv2d(in_ch_, out_ch_,
+                                  /*kernel_size=*/3,
+                                  /*stride=*/stride_,
+                                  /*padding=*/1));
+    }
+    torch::Tensor forward(const torch::Tensor& x) { return conv->forward(x); }
+    foxburrow::nn::Conv2d conv{nullptr};
+    int in_ch_, out_ch_, stride_;
+};
+TORCH_MODULE(ConvWrap);
+}  // namespace
+
+void Flux2VAEDownBlockImpl::reset() {
+    resnets = register_module("resnets", torch::nn::ModuleList());
+    int ch = in_ch_;
+    for (int i = 0; i < num_resnets_; ++i) {
+        resnets->push_back(Flux2VAEResnet(ch, out_ch_));
+        ch = out_ch_;
+    }
+    if (with_downsample_) {
+        downsamplers = register_module("downsamplers", torch::nn::ModuleList());
+        downsamplers->push_back(ConvWrap(out_ch_, out_ch_, /*stride=*/2));
+    }
+}
+torch::Tensor Flux2VAEDownBlockImpl::forward(const torch::Tensor& x) {
+    auto h = x;
+    for (size_t i = 0; i < resnets->size(); ++i) {
+        auto* r = resnets[i]->as<Flux2VAEResnetImpl>();
+        h = r->forward(h);
+    }
+    if (with_downsample_) {
+        auto* d = downsamplers[0]->as<ConvWrapImpl>();
+        h = d->forward(h);
+    }
+    return h;
+}
+
+void Flux2VAEUpBlockImpl::reset() {
+    resnets = register_module("resnets", torch::nn::ModuleList());
+    int ch = in_ch_;
+    for (int i = 0; i < num_resnets_; ++i) {
+        resnets->push_back(Flux2VAEResnet(ch, out_ch_));
+        ch = out_ch_;
+    }
+    if (with_upsample_) {
+        upsamplers = register_module("upsamplers", torch::nn::ModuleList());
+        upsamplers->push_back(ConvWrap(out_ch_, out_ch_));
+    }
+}
+torch::Tensor Flux2VAEUpBlockImpl::forward(const torch::Tensor& x) {
+    auto h = x;
+    for (size_t i = 0; i < resnets->size(); ++i) {
+        auto* r = resnets[i]->as<Flux2VAEResnetImpl>();
+        h = r->forward(h);
+    }
+    if (with_upsample_) {
+        h = at::upsample_nearest2d(h, /*output_size=*/c10::nullopt,
+                                   /*scale_factors=*/std::vector<double>{2.0, 2.0});
+        auto* u = upsamplers[0]->as<ConvWrapImpl>();
+        h = u->forward(h);
+    }
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// Flux2VAE — top-level
+// ---------------------------------------------------------------------------
+void Flux2VAEEncoderImpl::reset() {
+    const int n_levels = static_cast<int>(ch_mult_.size());
+    conv_in = register_module("conv_in", conv3x3(3, ch_ * ch_mult_[0]));
+    down_blocks = register_module("down_blocks", torch::nn::ModuleList());
+    {
+        int in_ch = ch_ * ch_mult_[0];
+        for (int i = 0; i < n_levels; ++i) {
+            const int out_ch = ch_ * ch_mult_[i];
+            const bool with_ds = (i != n_levels - 1);
+            down_blocks->push_back(
+                Flux2VAEDownBlock(in_ch, out_ch, num_res_blocks_, with_ds));
+            in_ch = out_ch;
+        }
+    }
+    mid_block     = register_module("mid_block",
+        Flux2VAEMidBlock(ch_ * ch_mult_.back()));
+    conv_norm_out = register_module("conv_norm_out",
+        gn32(ch_ * ch_mult_.back()));
+    conv_out = register_module("conv_out",
+        conv3x3(ch_ * ch_mult_.back(), 2 * z_channels_));
+}
+torch::Tensor Flux2VAEEncoderImpl::forward(const torch::Tensor& x) {
+    auto h = conv_in->forward(x);
+    for (size_t i = 0; i < down_blocks->size(); ++i) {
+        auto* blk = down_blocks[i]->as<Flux2VAEDownBlockImpl>();
+        h = blk->forward(h);
+    }
+    h = mid_block->forward(h);
+    h = conv_norm_out->forward(h);
+    h = swish(h);
+    return conv_out->forward(h);
+}
+
+void Flux2VAEDecoderImpl::reset() {
+    const int n_levels = static_cast<int>(ch_mult_.size());
+    conv_in   = register_module("conv_in",
+        conv3x3(z_channels_, ch_ * ch_mult_.back()));
+    mid_block = register_module("mid_block",
+        Flux2VAEMidBlock(ch_ * ch_mult_.back()));
+    up_blocks = register_module("up_blocks", torch::nn::ModuleList());
+    {
+        // up_blocks.0 is the deepest level (mirrors reversed encoder).
+        int in_ch = ch_ * ch_mult_.back();
+        for (int i = 0; i < n_levels; ++i) {
+            const int rev = n_levels - 1 - i;
+            const int out_ch = ch_ * ch_mult_[rev];
+            const bool with_us = (i != n_levels - 1);
+            up_blocks->push_back(
+                Flux2VAEUpBlock(in_ch, out_ch, num_res_blocks_, with_us));
+            in_ch = out_ch;
+        }
+    }
+    conv_norm_out = register_module("conv_norm_out", gn32(ch_ * ch_mult_[0]));
+    conv_out      = register_module("conv_out", conv3x3(ch_ * ch_mult_[0], 3));
+}
+torch::Tensor Flux2VAEDecoderImpl::forward(const torch::Tensor& z) {
+    auto h = conv_in->forward(z);
+    h = mid_block->forward(h);
+    for (size_t i = 0; i < up_blocks->size(); ++i) {
+        auto* blk = up_blocks[i]->as<Flux2VAEUpBlockImpl>();
+        h = blk->forward(h);
+    }
+    h = conv_norm_out->forward(h);
+    h = swish(h);
+    return conv_out->forward(h);
+}
+
+void Flux2VAEImpl::reset() {
+    constexpr int kCh         = 128;
+    constexpr int kZChannels  = 32;
+    constexpr int kNumResEnc  = 2;     // encoder
+    constexpr int kNumResDec  = 3;     // decoder (= num_res_blocks + 1)
+    const std::vector<int> ch_mult = {1, 2, 4, 4};
+
+    bn              = register_module("bn",              Flux2VAEBn(128));
+    quant_conv      = register_module("quant_conv",      foxburrow::nn::Conv2d(64, 64, 1));
+    post_quant_conv = register_module("post_quant_conv", foxburrow::nn::Conv2d(kZChannels, kZChannels, 1));
+    encoder         = register_module("encoder",
+        Flux2VAEEncoder(kCh, ch_mult, kNumResEnc, kZChannels));
+    decoder         = register_module("decoder",
+        Flux2VAEDecoder(kCh, ch_mult, kNumResDec, kZChannels));
+}
+
+torch::Tensor Flux2VAEImpl::encode(const torch::Tensor& x_in) {
+    auto h = encoder->forward(x_in);             // [B, 64, H/8, W/8]
+    h = quant_conv->forward(h);                  // 64 → 64 (1×1)
+    // Take mean only (drop logvar half).
+    auto mean = h.chunk(2, /*dim=*/1)[0];        // [B, 32, H/8, W/8]
+    // Pixel-shuffle 2×2: [B, 32, H/8, W/8] → [B, 128, H/16, W/16].
+    // einops: "... c (i pi) (j pj) -> ... (c pi pj) i j"  with pi=pj=2.
+    const int64_t B = mean.size(0), C = mean.size(1);
+    const int64_t Hf = mean.size(2), Wf = mean.size(3);
+    TORCH_CHECK(Hf % 2 == 0 && Wf % 2 == 0,
+        "Flux2VAE::encode: encoder output spatial dims must be even (got ",
+        Hf, "x", Wf, ")");
+    auto z = mean.reshape({B, C, Hf / 2, 2, Wf / 2, 2})
+                 .permute({0, 1, 3, 5, 2, 4})       // B, C, 2, 2, h, w
+                 .reshape({B, C * 4, Hf / 2, Wf / 2});
+    // BN normalize: (x - mean) / sqrt(var + eps). affine=false → no scale/bias.
+    auto m = bn->running_mean.reshape({1, -1, 1, 1});
+    auto s = torch::sqrt(bn->running_var.reshape({1, -1, 1, 1}) + bn_eps);
+    return (z - m) / s;
+}
+
+torch::Tensor Flux2VAEImpl::decode(const torch::Tensor& z_in) {
+    // BN inv_normalize: x = z * sqrt(var + eps) + mean.
+    auto s = torch::sqrt(bn->running_var.reshape({1, -1, 1, 1}) + bn_eps);
+    auto m = bn->running_mean.reshape({1, -1, 1, 1});
+    auto z = z_in * s + m;
+    // Pixel-unshuffle 2×2: [B, 128, h, w] → [B, 32, h*2, w*2].
+    // Inverse of: B, C', h, w  with C' = C * 4 → reshape (B, C, 2, 2, h, w)
+    // then permute back to (B, C, h, 2, w, 2) → (B, C, h*2, w*2).
+    const int64_t B = z.size(0), C4 = z.size(1);
+    const int64_t hf = z.size(2), wf = z.size(3);
+    TORCH_CHECK(C4 % 4 == 0,
+        "Flux2VAE::decode: z must have C divisible by 4 (got ", C4, ")");
+    const int64_t C = C4 / 4;
+    z = z.reshape({B, C, 2, 2, hf, wf})
+         .permute({0, 1, 4, 2, 5, 3})        // B, C, h, 2, w, 2
+         .reshape({B, C, hf * 2, wf * 2});
+    auto h = post_quant_conv->forward(z);
+    return decoder->forward(h);
+}
+
+}  // namespace foxburrow

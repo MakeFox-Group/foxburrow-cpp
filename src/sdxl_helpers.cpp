@@ -5,7 +5,6 @@
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/stage_peak_meter.hpp"
 #include "foxburrow/tiled_vae.hpp"
-#include "foxburrow/trt_rrdbnet.hpp"
 #include "foxburrow/upscale_op.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/vae.hpp"
@@ -378,22 +377,17 @@ EsrganResult sdxl_esrgan_upscale(
     }
     const int img_h = static_cast<int>(img01_for_esrgan.size(2));
     const int img_w = static_cast<int>(img01_for_esrgan.size(3));
-    TrtRrdbnet* engine = pick_upscale_engine(slot, img_h, img_w, esrgan_budget);
     const int up_tile_batch = std::max(1, tile_batch);
     const int auto_tile = pick_rrdbnet_tile_size(
         net->scale_, img_h, img_w, up_tile_batch,
         esrgan_budget, /*tile_pad=*/10);
     RrdbnetTiledOptions up_opts;
-    up_opts.tile_size     = (engine && engine->use() != "tile")
-                            ? std::max(img_h, img_w)
-                            : auto_tile;
+    up_opts.tile_size     = auto_tile;
     up_opts.tile_pad      = 10;
     up_opts.tile_batch    = up_tile_batch;
     up_opts.channels_last = true;
-    up_opts.trt           = engine;
-    spdlog::info("hires-fix ESRGAN: dev={} engine={} tile_size={} (scale={} budget={:.1f} MiB)",
+    spdlog::info("hires-fix ESRGAN: dev={} engine=libtorch tile_size={} (scale={} budget={:.1f} MiB)",
                  esrgan_dev.str(),
-                 engine ? engine->kind() : "libtorch",
                  up_opts.tile_size, net->scale_,
                  esrgan_budget / (1024.0 * 1024.0));
     torch::Tensor up;

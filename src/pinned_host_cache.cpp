@@ -1,10 +1,12 @@
 #include "foxburrow/pinned_host_cache.hpp"
 
 #include "foxburrow/demand_tracker.hpp"
+#include "foxburrow/numa.hpp"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 namespace foxburrow {
@@ -40,11 +42,28 @@ void PinnedHostCache::attach(EventBus& bus, DemandTracker* tracker) {
     detach();
     bus_     = &bus;
     tracker_ = tracker;
+    // Demand-driven mirror trigger: each DemandUpdated may push a
+    // label above mirror_demand_threshold. Re-check every registered
+    // primary's mirror eligibility on the dispatcher thread. The
+    // tracker has already absorbed `e` by the time we run (its own
+    // subscriber fires earlier in the snapshot order — both
+    // subscribers see the same DemandUpdated, but DemandTracker's
+    // record_request is what changes demand(label)). To make the
+    // ordering robust we re-fetch demand inside should_mirror via
+    // the tracker pointer, so the value is whatever's current at
+    // dispatch time.
+    sub_demand_ = bus.subscribe<DemandUpdated>(
+        [this](const DemandUpdated&) {
+            std::lock_guard lk(mu_);
+            for (auto& [_, p] : primaries_) {
+                if (p.mirror.ptr) continue;     // already mirrored
+                maybe_install_mirror_locked(p);
+            }
+        });
     sub_added_ = bus.subscribe<PinnedMirrorAdded>(
         [this](const PinnedMirrorAdded& e) {
             std::lock_guard lk(mu_);
-            // bytes unknown from event — track residency only.
-            on_mirror_added_locked(e.model_label, e.numa_node, 0);
+            on_mirror_added_locked(e.model_label, e.numa_node, e.bytes);
         });
     sub_evicted_ = bus.subscribe<PinnedMirrorEvicted>(
         [this](const PinnedMirrorEvicted& e) {
@@ -72,8 +91,9 @@ void PinnedHostCache::detach() {
         if (sub_added_)    bus_->unsubscribe(sub_added_);
         if (sub_evicted_)  bus_->unsubscribe(sub_evicted_);
         if (sub_pressure_) bus_->unsubscribe(sub_pressure_);
+        if (sub_demand_)   bus_->unsubscribe(sub_demand_);
     }
-    sub_added_ = sub_evicted_ = sub_pressure_ = 0;
+    sub_added_ = sub_evicted_ = sub_pressure_ = sub_demand_ = 0;
     bus_     = nullptr;
     tracker_ = nullptr;
 }
@@ -161,6 +181,185 @@ std::size_t PinnedHostCache::bytes_on(int node) const {
     std::lock_guard lk(mu_);
     auto it = bytes_per_node_.find(node);
     return it == bytes_per_node_.end() ? 0 : it->second;
+}
+
+PinnedSlotPool::Slot
+PinnedHostCache::try_mirror(const std::string& label,
+                            const void*        primary_ptr,
+                            std::size_t        bytes,
+                            int                current_node,
+                            PinnedSlotPool*    pool)
+{
+    PinnedSlotPool::Slot empty{};
+    if (!pool || !primary_ptr || bytes == 0 || label.empty()) return empty;
+    // Pick a target node: any active node that is NOT current.
+    int other_node = -1;
+    for (int n : numa::active_nodes()) {
+        if (n != current_node) { other_node = n; break; }
+    }
+    if (other_node < 0) return empty;   // single-NUMA box
+
+    if (!should_mirror(label, current_node, other_node, bytes)) return empty;
+
+    auto slot = pool->acquire(bytes, other_node);
+    if (!slot.ptr) return empty;
+    // Confirm the pool gave us the requested node (it may fall back).
+    if (slot.numa_node != other_node) {
+        // Pool fell back to a node we didn't want — release and bail.
+        pool->release(slot);
+        return empty;
+    }
+    std::memcpy(slot.ptr, primary_ptr, bytes);
+
+    // Record + publish.
+    {
+        std::lock_guard lk(mu_);
+        on_mirror_added_locked(label, other_node, bytes);
+    }
+    if (bus_) {
+        bus_->publish(PinnedMirrorAdded{label, other_node, bytes});
+    }
+    spdlog::info("PinnedHostCache: mirrored '{}' ({:.1f} MiB) node {} → node {}",
+                 label, bytes / (1024.0 * 1024.0), current_node, other_node);
+    return slot;
+}
+
+void PinnedHostCache::release_mirror(const std::string& label,
+                                     PinnedSlotPool::Slot slot)
+{
+    if (!slot.ptr) return;
+    const int   node  = slot.numa_node;
+    const std::size_t b = slot.bytes;
+    // Find the pool that owns this slot. The Slot carries no pool back-
+    // pointer, but try_mirror returned a Slot from `pool` parameter and
+    // caller must use the same pool. We require callers to release via
+    // the same pool; here we just bookkeep + publish.
+    {
+        std::lock_guard lk(mu_);
+        on_mirror_evicted_locked(label, node);
+    }
+    if (bus_) {
+        bus_->publish(PinnedMirrorEvicted{label, node, b});
+    }
+    spdlog::info("PinnedHostCache: dropped mirror '{}' ({:.1f} MiB) node {}",
+                 label, b / (1024.0 * 1024.0), node);
+}
+
+bool PinnedHostCache::maybe_install_mirror_locked(Primary& p) {
+    // mu_ already held. Returns true if a mirror was installed.
+    if (!p.pool || !p.primary_ptr || p.bytes == 0 || p.label.empty()) {
+        return false;
+    }
+    if (p.mirror.ptr) return false;
+
+    int other_node = -1;
+    for (int n : numa::active_nodes()) {
+        if (n != p.current_node) { other_node = n; break; }
+    }
+    if (other_node < 0) return false;
+
+    // Demand threshold check — release mu_ briefly because
+    // should_mirror takes mu_ itself. Use a local copy of the relevant
+    // fields and reacquire.
+    const std::string label_copy = p.label;
+    const int   current_copy = p.current_node;
+    const std::size_t bytes_copy = p.bytes;
+    mu_.unlock();
+    bool ok;
+    try {
+        ok = should_mirror(label_copy, current_copy, other_node, bytes_copy);
+    } catch (...) { mu_.lock(); throw; }
+    mu_.lock();
+    if (!ok) return false;
+
+    // p reference may have been invalidated under the released lock if
+    // another thread erased it — re-find by primary_ptr (the source_id
+    // map key isn't visible here; iterate over primaries_ to re-match).
+    auto fresh = primaries_.end();
+    for (auto it = primaries_.begin(); it != primaries_.end(); ++it) {
+        if (it->second.primary_ptr == p.primary_ptr
+         && it->second.label       == p.label) {
+            fresh = it; break;
+        }
+    }
+    if (fresh == primaries_.end()) return false;
+    if (fresh->second.mirror.ptr) return false;   // raced
+
+    auto slot = fresh->second.pool->acquire(fresh->second.bytes, other_node);
+    if (!slot.ptr || slot.numa_node != other_node) {
+        if (slot.ptr) fresh->second.pool->release(slot);
+        return false;
+    }
+    std::memcpy(slot.ptr, fresh->second.primary_ptr, fresh->second.bytes);
+    fresh->second.mirror = slot;
+
+    on_mirror_added_locked(fresh->second.label, other_node, fresh->second.bytes);
+    if (bus_) {
+        bus_->publish(PinnedMirrorAdded{
+            fresh->second.label, other_node, fresh->second.bytes});
+    }
+    spdlog::info("PinnedHostCache: demand-driven mirror '{}' ({:.1f} MiB) "
+                 "node {} → node {}",
+                 fresh->second.label,
+                 fresh->second.bytes / (1024.0 * 1024.0),
+                 fresh->second.current_node, other_node);
+    return true;
+}
+
+void PinnedHostCache::register_primary(const std::string& label,
+                                       const void*        primary_ptr,
+                                       std::size_t        bytes,
+                                       int                current_node,
+                                       PinnedSlotPool*    pool,
+                                       const void*        source_id)
+{
+    if (!source_id || !primary_ptr) return;
+    std::lock_guard lk(mu_);
+    Primary p;
+    p.label        = label;
+    p.primary_ptr  = primary_ptr;
+    p.bytes        = bytes;
+    p.current_node = current_node;
+    p.pool         = pool;   // may be nullptr → mirror install will skip
+    primaries_[source_id] = p;
+    // Immediate-mirror path: if demand is already high AND pool present,
+    // install now. maybe_install_mirror_locked guards on pool itself.
+    maybe_install_mirror_locked(primaries_[source_id]);
+}
+
+void PinnedHostCache::unregister_primary(const std::string& label,
+                                         const void* source_id)
+{
+    PinnedSlotPool*       pool     = nullptr;
+    PinnedSlotPool::Slot  mirror{};
+    int                   node     = -1;
+    {
+        std::lock_guard lk(mu_);
+        auto it = primaries_.find(source_id);
+        if (it == primaries_.end()) return;
+        if (it->second.mirror.ptr) {
+            pool   = it->second.pool;
+            mirror = it->second.mirror;
+            node   = mirror.numa_node;
+            on_mirror_evicted_locked(it->second.label, node);
+        }
+        primaries_.erase(it);
+    }
+    // Release outside mu_ to avoid blocking other subscribers.
+    if (mirror.ptr && pool) {
+        pool->release(mirror);
+        if (bus_) {
+            bus_->publish(PinnedMirrorEvicted{label, node, mirror.bytes});
+        }
+        spdlog::info("PinnedHostCache: released demand-driven mirror '{}' "
+                     "({:.1f} MiB) node {}",
+                     label, mirror.bytes / (1024.0 * 1024.0), node);
+    }
+}
+
+std::size_t PinnedHostCache::registered_primary_count() const {
+    std::lock_guard lk(mu_);
+    return primaries_.size();
 }
 
 }  // namespace foxburrow

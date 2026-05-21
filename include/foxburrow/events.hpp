@@ -47,10 +47,12 @@ struct GpuThrottle {
 
 // --- Pinned host cache (per-NUMA-node) -------------------------------------
 // Fires when the cache adds a second copy of a model to its non-primary
-// NUMA node (bilateral pinning, per ARCHITECTURE.md §2.6).
+// NUMA node (bilateral pinning, per ARCHITECTURE.md §2.6). `bytes` is the
+// size of the mirror copy so the controller can track per-node footprint.
 struct PinnedMirrorAdded {
     std::string model_label;
     int         numa_node;
+    std::size_t bytes;
 };
 
 // Fires when a mirror copy is dropped from a node (pressure-driven). The
@@ -58,6 +60,7 @@ struct PinnedMirrorAdded {
 struct PinnedMirrorEvicted {
     std::string model_label;
     int         numa_node;
+    std::size_t bytes;
 };
 
 // Fires when a per-node cache crosses its high-water mark. The cache

@@ -35,13 +35,25 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
     if (!job) return;
     JobId id;
     JobKind kind;
+    ModelRef primary;
     {
         std::lock_guard lk(mu_);
-        id   = job->id();
-        kind = job->kind();
+        id      = job->id();
+        kind    = job->kind();
+        primary = job->primary_model();
         jobs_[id] = std::move(job);
     }
-    if (bus_) bus_->publish(JobSubmitted{id, static_cast<int>(kind)});
+    if (bus_) {
+        bus_->publish(JobSubmitted{id, static_cast<int>(kind)});
+        // Demand signal — every submission counts as 1.0 request for
+        // the job's primary model. DemandTracker subscribes to
+        // DemandUpdated and rolls it into its decay-weighted window;
+        // PinnedHostCache consults that window to decide bilateral
+        // mirroring (EXPECTATIONS.md §4 + §5(5)).
+        if (!primary.label.empty()) {
+            bus_->publish(DemandUpdated{primary, 1.0});
+        }
+    }
 }
 
 void WorkQueue::cancel(const JobId& id) {

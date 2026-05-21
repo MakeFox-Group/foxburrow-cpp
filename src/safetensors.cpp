@@ -1,6 +1,7 @@
 #include "foxburrow/safetensors.hpp"
 
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/pinned_host_cache.hpp"
 #include "foxburrow/pinned_slot_pool.hpp"
 
 #include <fcntl.h>
@@ -102,10 +103,11 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
         auto slot = pool->acquire(data_section_bytes);
         if (slot.ptr && slot.id >= 0) {
             // Pool slot — bookkeep so destructor returns it.
-            self->pinned_buffer_   = slot.ptr;
-            self->pinned_size_     = slot.bytes;
-            self->pinned_pool_     = pool;
-            self->pinned_slot_id_  = slot.id;
+            self->pinned_buffer_     = slot.ptr;
+            self->pinned_size_       = slot.bytes;
+            self->pinned_pool_       = pool;
+            self->pinned_slot_id_    = slot.id;
+            self->pinned_numa_node_  = slot.numa_node;
             pool_hit = true;
         } else if (slot.ptr) {
             // Ad-hoc fallback from inside the pool (request exceeded slot size,
@@ -160,6 +162,24 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
         // The pinned buffer is now the source of truth, the mmap is just for
         // tensor-pointer offsets and never read again after this point.
         ::posix_fadvise(self->fd_, 0, self->map_size_, POSIX_FADV_DONTNEED);
+
+        // Bilateral pinning (EXPECTATIONS.md §5(5)): register this
+        // primary with the host cache so that — either immediately
+        // (high demand at load time) or reactively (demand crosses
+        // threshold later via DemandUpdated) — a mirror copy is
+        // installed on the other NUMA node. The cache owns the
+        // mirror slot lifetime; the destructor below tells the cache
+        // to release it.
+        if (pool_hit && self->pinned_pool_ && self->pinned_numa_node_ >= 0) {
+            self->mirror_label_ = path.stem().string();
+            PinnedHostCache::instance().register_primary(
+                self->mirror_label_,
+                self->pinned_buffer_,
+                data_section_bytes,
+                self->pinned_numa_node_,
+                self->pinned_pool_,
+                /*source_id=*/self.get());
+        }
     }
 
     self->index_.reserve(header.size());
@@ -222,13 +242,17 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
 }
 
 SafetensorsFile::~SafetensorsFile() {
+    if (!mirror_label_.empty()) {
+        PinnedHostCache::instance().unregister_primary(mirror_label_, this);
+    }
     if (pinned_buffer_) {
         if (pinned_pool_) {
             spdlog::debug("safetensors[{}]: releasing slot {} ({:.2f} GiB) back to pool",
                           debug_name_, pinned_slot_id_,
                           pinned_size_ / (1024.0 * 1024.0 * 1024.0));
             pinned_pool_->release(PinnedSlotPool::Slot{
-                pinned_buffer_, pinned_size_, pinned_slot_id_});
+                pinned_buffer_, pinned_size_, pinned_slot_id_,
+                pinned_numa_node_});
         } else {
             cudaFreeHost(pinned_buffer_);
         }

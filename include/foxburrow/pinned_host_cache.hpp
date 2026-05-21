@@ -23,6 +23,7 @@
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/model.hpp"
+#include "foxburrow/pinned_slot_pool.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -77,6 +78,43 @@ public:
     // Returns empty string if nothing droppable.
     std::string pick_mirror_to_drop(int node) const;
 
+    // Register a freshly-pinned primary copy so that the cache can
+    // install a mirror later if demand crosses threshold. The cache
+    // takes ownership of the mirror slot when one is created and
+    // releases it on unregister_primary().
+    //
+    // If demand is ALREADY above threshold at registration time, the
+    // cache attempts the mirror immediately and publishes
+    // PinnedMirrorAdded synchronously.
+    //
+    // `source_id` must uniquely identify this registration (typically
+    // the SafetensorsFile's `this` pointer). Two simultaneous registrations
+    // for the same label (e.g. mid-reload) are dedup'd by source_id.
+    void register_primary(const std::string& label,
+                          const void*        primary_ptr,
+                          std::size_t        bytes,
+                          int                current_node,
+                          PinnedSlotPool*    pool,
+                          const void*        source_id);
+
+    // Inverse — release any installed mirror slot back to the pool and
+    // publish PinnedMirrorEvicted. Safe to call even if no mirror was
+    // ever installed.
+    void unregister_primary(const std::string& label, const void* source_id);
+
+    // Test/debug introspection — how many primary registrations are
+    // tracked.
+    std::size_t registered_primary_count() const;
+
+    // Test introspection — primary acquire path used by try_mirror.
+    // Caller must release the slot via the same pool.
+    PinnedSlotPool::Slot try_mirror(const std::string& label,
+                                    const void*        primary_ptr,
+                                    std::size_t        bytes,
+                                    int                current_node,
+                                    PinnedSlotPool*    pool);
+    void release_mirror(const std::string& label, PinnedSlotPool::Slot slot);
+
     // Test introspection.
     enum class Pin : std::uint8_t { None, N0, N1, Both };
     Pin         pin_state(const std::string& label) const;
@@ -106,6 +144,25 @@ private:
     SubscriberId    sub_added_   = 0;
     SubscriberId    sub_evicted_ = 0;
     SubscriberId    sub_pressure_= 0;
+    SubscriberId    sub_demand_  = 0;
+
+    // Demand-driven mirror installation: keyed by primary source_id
+    // (typically the owning SafetensorsFile's `this` pointer). Mirror
+    // slot, if any, is owned by the cache itself and released on
+    // unregister_primary().
+    struct Primary {
+        std::string         label;
+        const void*         primary_ptr  = nullptr;
+        std::size_t         bytes        = 0;
+        int                 current_node = -1;
+        PinnedSlotPool*     pool         = nullptr;
+        PinnedSlotPool::Slot mirror{};   // .ptr==nullptr ⟹ no mirror yet
+    };
+    std::unordered_map<const void*, Primary> primaries_;
+
+    // Internal: call should_mirror + acquire + copy + publish under mu_
+    // already held. Returns true if a mirror was installed.
+    bool maybe_install_mirror_locked(Primary& p);
 };
 
 }  // namespace foxburrow

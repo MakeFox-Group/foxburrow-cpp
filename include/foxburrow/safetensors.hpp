@@ -84,6 +84,12 @@ private:
     // fallback (we own the buffer and must cudaFreeHost it ourselves).
     class PinnedSlotPool* pinned_pool_ = nullptr;
     int pinned_slot_id_ = -1;
+    int pinned_numa_node_ = -1;
+    // When non-empty, this file's primary is registered with
+    // PinnedHostCache under this label. Destructor calls
+    // PinnedHostCache::unregister_primary(label, this) to release
+    // any cache-owned mirror copy on the other NUMA node.
+    std::string mirror_label_;
     std::string debug_name_;
     std::filesystem::path source_path_;
 

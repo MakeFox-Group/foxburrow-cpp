@@ -3055,6 +3055,27 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         WSManager::get().broadcast({"gpus", "status"}, f.dump());
     });
 
+    // Bilateral-pinning observability — the soak harness and ops dashboards
+    // subscribe to these to gate the §4 Step 1 cross-NUMA mirror
+    // acceptance test. Cache controller already records state; this
+    // forwarder makes the event observable on the wire.
+    bus.subscribe<PinnedMirrorAdded>([](const PinnedMirrorAdded& ev) {
+        nlohmann::json f;
+        f["type"]        = "pinned_mirror_added";
+        f["model_label"] = ev.model_label;
+        f["numa_node"]   = ev.numa_node;
+        f["bytes"]       = ev.bytes;
+        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+    });
+    bus.subscribe<PinnedMirrorEvicted>([](const PinnedMirrorEvicted& ev) {
+        nlohmann::json f;
+        f["type"]        = "pinned_mirror_evicted";
+        f["model_label"] = ev.model_label;
+        f["numa_node"]   = ev.numa_node;
+        f["bytes"]       = ev.bytes;
+        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+    });
+
     // 1 Hz heartbeat. The bot detects a dead daemon by missing 3
     // consecutive ticks (≥5 s) and re-queues every in-flight job
     // assigned to this burrow. The frame body is tiny — just type +

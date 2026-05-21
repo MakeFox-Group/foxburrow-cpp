@@ -1,7 +1,9 @@
 #include "foxburrow/v2/job.hpp"
 
+#include "foxburrow/config.hpp"     // DefaultsConfig / GpuConfig
 #include "foxburrow/image_ops.hpp"
-#include "foxburrow/job.hpp"  // legacy TagParams etc.
+#include "foxburrow/job.hpp"         // legacy TagParams etc.
+#include "foxburrow/upscale_op.hpp"  // legacy UpscaleParams + run_upscale
 #include "foxburrow/v2/pipeline.hpp"
 #include "foxburrow/v2/stage.hpp"
 
@@ -148,8 +150,22 @@ std::size_t CaptionJob::expected_vram_cost(const Gpu& /*g*/) const {
     return 9ull * 1024 * 1024 * 1024;
 }
 
-void CaptionJob::run(Gpu&) {
-    throw std::logic_error("CaptionJob::run not yet wired (Step 1.C migration)");
+void CaptionJob::run(Gpu& g) {
+    foxburrow::CaptionParams params;
+    params.input          = image_;
+    params.system_prompt  = system_prompt_;
+    params.user_prompt    = user_prompt_;
+    params.max_new_tokens = max_new_tokens_;
+    params.temperature    = static_cast<float>(temperature_);
+    params.top_p          = static_cast<float>(top_p_);
+    params.seed           = static_cast<int64_t>(seed_);
+    auto json = foxburrow::run_caption(params, g.device());
+    auto body = json.dump();
+    JobResult r;
+    r.content_type = "application/json";
+    r.bytes.assign(body.begin(), body.end());
+    set_result(std::move(r));
+    set_state(JobState::Done);
 }
 
 BgremoveJob::BgremoveJob(JobId id, ModelRef bgrem,
@@ -164,8 +180,17 @@ std::size_t BgremoveJob::expected_vram_cost(const Gpu& /*g*/) const {
     return 2ull * 1024 * 1024 * 1024;
 }
 
-void BgremoveJob::run(Gpu&) {
-    throw std::logic_error("BgremoveJob::run not yet wired (Step 1.C migration)");
+void BgremoveJob::run(Gpu& g) {
+    foxburrow::BgremoveParams params;
+    params.bgremover_name = bgrem_.label;
+    params.input          = image_;
+    params.output_format  = output_format_;
+    auto png = foxburrow::run_bgremove(params, g.device());
+    JobResult r;
+    r.content_type = "image/png";
+    r.bytes = std::move(png);
+    set_result(std::move(r));
+    set_state(JobState::Done);
 }
 
 UpscaleJob::UpscaleJob(JobId id, ModelRef upscaler,
@@ -183,8 +208,25 @@ std::size_t UpscaleJob::expected_vram_cost(const Gpu& /*g*/) const {
     return 1500ull * 1024 * 1024;  // RealESRGAN + tiled forward activations
 }
 
-void UpscaleJob::run(Gpu&) {
-    throw std::logic_error("UpscaleJob::run not yet wired (Step 1.C migration)");
+void UpscaleJob::run(Gpu& g) {
+    foxburrow::UpscaleParams params;
+    params.upscaler_name        = upscaler_.label;
+    params.input                = image_;
+    params.tile_size_override   = tile_size_override_;
+    params.tile_pad             = tile_pad_;
+    params.tile_batch_override  = tile_batch_override_;
+    // GpuConfig + DefaultsConfig come from the dispatcher today; for
+    // v2 first-pass use defaults. Per-card tile_batch optimisation
+    // wires when v2 owns Gpu-level config (follow-up — small effect,
+    // legacy defaults work fine).
+    foxburrow::GpuConfig      gpu_cfg;
+    foxburrow::DefaultsConfig defaults;
+    auto result = foxburrow::run_upscale(params, g.device(), gpu_cfg, defaults);
+    JobResult r;
+    r.content_type = "image/png";
+    r.bytes        = std::move(result.png);
+    set_result(std::move(r));
+    set_state(JobState::Done);
 }
 
 // ============================================================================

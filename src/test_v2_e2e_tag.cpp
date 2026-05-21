@@ -31,6 +31,9 @@
 #include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/tagger_cache.hpp"
+#include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/models/upscaler_model.hpp"
+#include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/v2/job.hpp"
 #include "foxburrow/v2/scheduler_driver.hpp"
 #include "foxburrow/v2/work_queue.hpp"
@@ -40,17 +43,23 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <memory>
 #include <thread>
 #include <vector>
 
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-            "usage: %s <image_path> [tagger_name=JTP-3]\n", argv[0]);
+            "usage: %s <image_path> [kind=tag|upscale|bgremove] [model_name]\n",
+            argv[0]);
         return 2;
     }
-    const std::string image_path  = argv[1];
-    const std::string tagger_name = argc >= 3 ? argv[2] : "JTP-3";
+    const std::string image_path = argv[1];
+    const std::string kind_arg   = argc >= 3 ? argv[2] : "tag";
+    const std::string model_name = argc >= 4 ? argv[3]
+        : (kind_arg == "upscale"  ? "RealESRGAN_x4plus"
+          : kind_arg == "bgremove" ? "RMBG-2.0"
+          :                          "JTP-3");
 
     // Load image bytes
     std::ifstream f(image_path, std::ios::binary);
@@ -72,15 +81,21 @@ int main(int argc, char** argv) {
         /*large_slot*/  8ull * 1024 * 1024 * 1024, /*large_num*/ 1,
         /*medium_slot*/ 2ull * 1024 * 1024 * 1024, /*medium_num*/ 2);
 
-    // Tagger dirs.
+    // Aux model dirs.
     foxburrow::global_tagger_cache().set_dirs({
         "/home/makefoxbot/dev/foxburrow-cpp/models/taggers"});
+    foxburrow::global_upscaler_cache().set_dirs({
+        "/home/makefoxbot/dev/foxburrow-cpp/models/upscalers"});
+    foxburrow::global_bgremover_cache().set_dirs({
+        "/home/makefoxbot/dev/foxburrow-cpp/models/bgremovers"});
 
     // EventBus, Gpus, Models.
     foxburrow::EventBus bus;
     foxburrow::Gpus::init(bus);
     foxburrow::Models::init();
     foxburrow::TaggerModel::register_factory();
+    foxburrow::BgremoverModel::register_factory();
+    foxburrow::UpscalerModel::register_factory();
 
     // DemandTracker + PinnedHostCache.
     foxburrow::DemandTracker::instance().attach(bus);
@@ -93,22 +108,43 @@ int main(int argc, char** argv) {
     foxburrow::v2::SchedulerDriver driver(bus, stage_bus);
     driver.start();
 
-    // Submit job.
-    foxburrow::ModelRef tagger_ref{
-        foxburrow::ModelFamily::Unknown,
-        foxburrow::ModelSubkind::Tagger,
-        tagger_name};
-    auto job = std::make_shared<foxburrow::v2::TagJob>(
-        "e2e-tag-1", tagger_ref, img, /*threshold*/ 0.2, /*top_k*/ 50);
+    // Construct the right Job kind.
+    std::shared_ptr<foxburrow::v2::Job> job;
+    if (kind_arg == "tag") {
+        job = std::make_shared<foxburrow::v2::TagJob>(
+            "e2e-" + kind_arg + "-1",
+            foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                                foxburrow::ModelSubkind::Tagger,
+                                model_name},
+            img, 0.2, 50);
+    } else if (kind_arg == "upscale") {
+        job = std::make_shared<foxburrow::v2::UpscaleJob>(
+            "e2e-" + kind_arg + "-1",
+            foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                                foxburrow::ModelSubkind::Upscaler,
+                                model_name},
+            img);
+    } else if (kind_arg == "bgremove") {
+        job = std::make_shared<foxburrow::v2::BgremoveJob>(
+            "e2e-" + kind_arg + "-1",
+            foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                                foxburrow::ModelSubkind::Bgremover,
+                                model_name},
+            img, "rgba");
+    } else {
+        std::fprintf(stderr, "unknown kind '%s' (use tag|upscale|bgremove)\n",
+                     kind_arg.c_str());
+        return 2;
+    }
 
     foxburrow::v2::WorkQueue::instance().submit(job);
     bus.flush();
-    spdlog::info("e2e: submitted job {} (kind=tag)", job->id());
+    spdlog::info("e2e: submitted job {} (kind={})", job->id(), kind_arg);
 
     // Poll for completion. Tagger load can take 1-2 s on cold cache;
     // forward is sub-second.
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (std::chrono::steady_clock::now() < deadline) {
         const auto st = job->state();
         if (st == foxburrow::v2::JobState::Done ||
@@ -120,11 +156,21 @@ int main(int argc, char** argv) {
     const auto st = job->state();
     if (st == foxburrow::v2::JobState::Done) {
         const auto& r = job->result();
-        std::printf("\n=== v2 TagJob DONE ===\n");
+        std::printf("\n=== v2 %sJob DONE ===\n", kind_arg.c_str());
         std::printf("content_type: %s\n", r.content_type.c_str());
-        std::printf("body (%zu bytes):\n%s\n",
-                    r.bytes.size(),
-                    std::string(r.bytes.begin(), r.bytes.end()).c_str());
+        std::printf("body: %zu bytes\n", r.bytes.size());
+        if (r.content_type == "application/json") {
+            std::printf("%s\n",
+                std::string(r.bytes.begin(), r.bytes.end()).c_str());
+        } else {
+            // Image — write to disk for visual inspection.
+            const std::string out =
+                "/tmp/v2_e2e_" + kind_arg + "_out.png";
+            std::ofstream f(out, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(r.bytes.data()),
+                    static_cast<std::streamsize>(r.bytes.size()));
+            std::printf("wrote %s\n", out.c_str());
+        }
         driver.stop();
         foxburrow::PinnedHostCache::instance().detach();
         foxburrow::DemandTracker::instance().detach();

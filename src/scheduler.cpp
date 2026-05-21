@@ -2,6 +2,7 @@
 
 #include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/vram_registry.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -54,14 +55,58 @@ double weight_load_ms(const Gpu&, const ModelRef&,
     return 25.0 + gb * 1000.0 / kPcieGbps;
 }
 
-double residency_bonus(const Gpu&, const ModelRef&) {
-    // Step 2 scaffold: residency lookup wires when Models::resolve
-    // is consulted from the scheduler (consumer-migration commit).
-    return 0.0;
+// EXPECTATIONS.md §5 (2): "Maximise model residency. Models stay
+// loaded until something else needs the space." When the requested
+// model is already resident on this GPU, the placement scorer gets a
+// large negative bonus equal to the would-be reload-over-PCIe cost,
+// scaled to ms. This is what makes the scheduler prefer warm cards.
+double residency_bonus(const Gpu& g, const ModelRef& m) {
+    if (m.label.empty()) return 0.0;
+    auto* reg = vram_registry_for(g.device());
+    if (!reg) return 0.0;
+    // Walk the resident snapshot looking for (family, subkind, label)
+    // matches. We approximate by label-only for now — the cache key
+    // shape across families is consistent (label = checkpoint or
+    // upscaler / tagger name).
+    auto snap = reg->snapshot();
+    std::size_t resident_bytes = 0;
+    for (const auto& e : snap) {
+        if (e.label == m.label) resident_bytes += e.bytes;
+    }
+    if (resident_bytes == 0) return 0.0;
+    // Reload cost we'd otherwise pay over PCIe at gen3 x8.
+    const double gb = resident_bytes / (1024.0 * 1024.0 * 1024.0);
+    return 25.0 + gb * 1000.0 / kPcieGbps;
 }
 
-double shared_component_bonus(const Gpu&, const ModelRef&) {
-    // Step 2 scaffold: same.
+// EXPECTATIONS.md §5 (4): "Cluster shared components. SDXL family
+// shares one VAE — encourage the least-busy card to become the VAE
+// card rather than thrashing it." Bonus when the GPU has ANY model
+// in the same family as the requested model (e.g. another SDXL
+// checkpoint's CLIP/VAE that we'd save reload time on).
+double shared_component_bonus(const Gpu& g, const ModelRef& m) {
+    if (m.family == ModelFamily::Unknown) return 0.0;
+    auto* reg = vram_registry_for(g.device());
+    if (!reg) return 0.0;
+    const std::string fam_str = [&]() -> std::string {
+        switch (m.family) {
+            case ModelFamily::SDXL:   return "sdxl";
+            case ModelFamily::SD15:   return "sd15";
+            case ModelFamily::ZImage: return "zimage";
+            case ModelFamily::Flux2:  return "flux2";
+            default:                  return "";
+        }
+    }();
+    if (fam_str.empty()) return 0.0;
+    auto snap = reg->snapshot();
+    for (const auto& e : snap) {
+        if (e.family == fam_str) {
+            // Small flat bonus — calibrated so it tips ties toward
+            // the family-resident card without dominating the
+            // model-already-resident bonus.
+            return 50.0;
+        }
+    }
     return 0.0;
 }
 

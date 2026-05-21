@@ -87,10 +87,36 @@ public:
         int width  = 0;
         int height = 0;
     };
-    PreDecodeResult generate_base_no_decode(const GenerateRequest& req);
+
+    // Encoded-prompt handoff for cross-GPU TextEncode → DenoiseBase.
+    // CPU tensors so the consumer can `.to(device, dtype)` onto its
+    // own card. Empty .pos_sequence means "fall back to in-stage
+    // encoding" — set by encode_prompts_only when regional prompts
+    // are detected (regional needs per-region encodes the fast path
+    // doesn't carry).
+    struct EncodedPrompts {
+        torch::Tensor pos_sequence;   // CPU
+        torch::Tensor pos_pooled;
+        int           pos_chunks = 0;
+        torch::Tensor neg_sequence;
+        torch::Tensor neg_pooled;
+        int           neg_chunks = 0;
+    };
+
+    PreDecodeResult generate_base_no_decode(const GenerateRequest& req,
+                                            const EncodedPrompts* pre = nullptr);
     GeneratedImage  vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                        int width, int height,
                                        const GenerateRequest& req);
+
+    // Run JUST CLIP-L/CLIP-G encoding on THIS pipeline's GPU and
+    // return CPU-side tensors. After encoding, drops the CLIPs and
+    // calls emptyCache so a DenoiseBase stage landing on the same
+    // GPU isn't blocked from getting UNet headroom by lingering
+    // CLIP residency (the b0155cd bug). CLIPs reload from the
+    // pinned safetensors on the next encode — a few hundred ms but
+    // worth it for the cross-GPU steering benefit on tight cards.
+    EncodedPrompts encode_prompts_only(const GenerateRequest& req);
 
     // Stage 2 — hires-fix tail. Takes the base-resolution image from stage 1
     // and runs ESRGAN upscale + VAE encode + hires UNet sample + final VAE

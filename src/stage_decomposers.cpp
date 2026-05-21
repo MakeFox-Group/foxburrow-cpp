@@ -237,16 +237,21 @@ std::size_t activation_bytes_for(int width, int height, double bpp) {
 // ---------------------------------------------------------------------------
 
 struct SdxlBaseContext {
-    // TextEncode + InitLatent + DenoiseBase are bundled inside
-    // SdxlTextEncodeStage's generate_base_no_decode call. The VAE
-    // decode is genuinely separable — DenoiseBase publishes x_final
-    // on CPU and VaeDecodeFinalStage runs the tiled VAE on its own
-    // scheduled GPU. Now that scheduler is EvictionPlanner-aware
-    // (commit 307050e), per-stage VRAM scatter is correctly costed.
-    torch::Tensor x_final;     // CPU [1, 4, H/8, W/8]
-    int           width  = 0;
-    int           height = 0;
-    bool          produced = false;
+    // Per-phase state across the SDXL 5-stage DAG:
+    //   TextEncodeStage    → encoded (CLIPs run on its GPU; CPU tensors)
+    //   InitLatentStage    → pass-through (init noise is built in
+    //                        DenoiseBase, where the latent shape +
+    //                        sigmas are known together with x)
+    //   DenoiseBaseStage   → x_final (UNet runs on its GPU)
+    //   VaeDecodeFinalStage→ image bytes (VAE runs on its GPU)
+    //   FinalizeStage      → PNG encode
+    // encoded may be empty (regional / CLIP-LoRA path); DenoiseBase
+    // re-encodes locally as fallback.
+    SDXLPipeline::EncodedPrompts encoded;
+    torch::Tensor                x_final;     // CPU [1, 4, H/8, W/8]
+    int                          width  = 0;
+    int                          height = 0;
+    bool                         produced = false;
 };
 
 class SdxlBaseContextRegistry {
@@ -300,18 +305,14 @@ public:
         auto gj = generate_job_for(*this);
         auto req = legacy_request_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
-        // Run encode + init + denoise here; STOP before VAE decode.
-        // VaeDecodeFinalStage runs the VAE on its own scheduled GPU
-        // — eviction-aware placement (commit 307050e) means a tight
-        // GPU's evictable UNet is properly costed so the VAE-stage
-        // doesn't scatter into a card it'd OOM on.
+        // Run JUST CLIP encoding on THIS GPU. Result moves to CPU
+        // so SdxlDenoiseBaseStage on a possibly-different GPU can
+        // .to(its_device). encode_prompts_only unloads CLIPs +
+        // emptyCache before returning so the next-stage UNet load
+        // on the same GPU isn't blocked.
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
-        auto pre = pipe->generate_base_no_decode(req);
-        ctx->x_final  = pre.x_final;
-        ctx->width    = pre.width;
-        ctx->height   = pre.height;
-        ctx->produced = true;
+        ctx->encoded = pipe->encode_prompts_only(req);
         bus.publish(id(), kSlotSdxlPrompts,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
                     g.device());
@@ -371,6 +372,22 @@ public:
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         (void)bus.take(inputs()[0].producer_stage_id,
                        inputs()[0].slot, torch::kCPU);
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        // Pick up the encoded prompts from TextEncode (CPU tensors)
+        // if populated; the .to(device) inside sdxl_generate_impl
+        // moves them onto this denoise GPU. Empty encoded → regional
+        // or CLIP-LoRA path; DenoiseBase re-encodes locally.
+        auto ctx = SdxlBaseContextRegistry::instance()
+                       .get_or_create(job_id());
+        const SDXLPipeline::EncodedPrompts* pre =
+            ctx->encoded.pos_sequence.defined() ? &ctx->encoded : nullptr;
+        auto pd = pipe->generate_base_no_decode(req, pre);
+        ctx->x_final  = pd.x_final;
+        ctx->width    = pd.width;
+        ctx->height   = pd.height;
+        ctx->produced = true;
         bus.publish(id(), kSlotSdxlXFinal,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
                     g.device());

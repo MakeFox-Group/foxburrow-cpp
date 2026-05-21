@@ -183,6 +183,20 @@ struct SdxlSplitDecodeOut {
     int                 height = 0;
 };
 
+// Pre-encoded prompts passed in by SdxlTextEncodeStage when it ran
+// CLIPs on its own GPU. sdxl_generate_impl skips its own encode block
+// and hydrates the device-side tensors from these CPU tensors via
+// .to(device, dtype). Regional + CLIP-LoRA jobs force pre=nullptr.
+struct SdxlPreEncodedIn {
+    torch::Tensor pos_sequence;   // CPU
+    torch::Tensor pos_pooled;
+    int           pos_chunks = 0;
+    torch::Tensor neg_sequence;   // CPU
+    torch::Tensor neg_pooled;
+    int           neg_chunks = 0;
+    bool valid() const { return pos_sequence.defined() && neg_sequence.defined(); }
+};
+
 static GeneratedImage sdxl_generate_impl(ComponentManager& mgr,
                                          const ClipBPE& bpe,
                                          const AuxDeviceFinder& aux_finder,
@@ -191,7 +205,8 @@ static GeneratedImage sdxl_generate_impl(ComponentManager& mgr,
                                          const GenerateRequest& req_in,
                                          const GeneratedImage* resume_base_image = nullptr,
                                          bool resume_image_pre_upscaled = false,
-                                         SdxlSplitDecodeOut* split_out = nullptr);
+                                         SdxlSplitDecodeOut* split_out = nullptr,
+                                         const SdxlPreEncodedIn* pre = nullptr);
 
 }  // anonymous namespace
 
@@ -203,7 +218,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                   const GenerateRequest& req_in,
                                   const GeneratedImage* resume_base_image,
                                   bool resume_image_pre_upscaled,
-                                  SdxlSplitDecodeOut* split_out) {
+                                  SdxlSplitDecodeOut* split_out,
+                                  const SdxlPreEncodedIn* pre) {
     auto aux_finder_ = aux_finder;
     auto vae_aux_finder_ = vae_aux_finder;
     auto upscaler_aux_finder_ = upscaler_aux_finder;
@@ -247,22 +263,37 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     torch::NoGradGuard no_grad;
 
     // ---------- Stage 1: text encoding (positive + negative) ----------
-    // CLIP encode activations are tiny (~100 MB even for many chunks). Predictor
-    // only triggers eviction if there literally isn't room for CLIPs + activations.
-    mgr.ensure_vram_for_stage(/*activation_bytes=*/128ULL * 1024 * 1024,
-                              {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
-    auto& clip_l = mgr.get_clip_l();
-    auto& clip_g = mgr.get_clip_g();
-
-    // Apply CLIP-L LoRAs (lora_te1_* keys). My CLIP-L module mirrors the HF
-    // naming so the standard kohya/A1111 LoRA convention applies directly.
-    // CLIP-G LoRAs (lora_te2_*) are HF-style but my CLIP-G is OpenCLIP-style
-    // with fused q/k/v — skip them for now (most SDXL LoRAs are UNet-only).
-    for (const auto& [lfile, lscale] : req.resolved_loras) {
-        if (!lfile) continue;
-        int n = apply_lora(*clip_l, *lfile, "lora_te1_", lscale);
-        if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
+    //
+    // Cross-GPU fast path: when SdxlTextEncodeStage ran CLIPs on its
+    // own GPU and passed `pre`, AND this isn't a regional prompt AND
+    // there are no CLIP-LoRAs to apply, skip the local encode block
+    // entirely. Hydrate pos/neg EncodedSides from the CPU tensors via
+    // .to(device, dtype). Saves 0.5-1s of CLIP work on the denoise
+    // card AND keeps CLIPs off the denoise card's VRAM.
+    const bool can_use_pre = pre && pre->valid()
+        && !detect_regional_keywords(req.positive_prompt)
+        && req.resolved_loras.empty();
+    CLIPLEncoder* clip_l_ptr = nullptr;
+    CLIPGEncoder* clip_g_ptr = nullptr;
+    if (!can_use_pre) {
+        mgr.ensure_vram_for_stage(/*activation_bytes=*/128ULL * 1024 * 1024,
+                                  {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
+        clip_l_ptr = &mgr.get_clip_l();
+        clip_g_ptr = &mgr.get_clip_g();
+        for (const auto& [lfile, lscale] : req.resolved_loras) {
+            if (!lfile) continue;
+            // *(ptr) is the holder, ** is the impl (apply_lora needs Module&).
+            int n = apply_lora(*(*clip_l_ptr), *lfile, "lora_te1_", lscale);
+            if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
+        }
+    } else {
+        spdlog::info("sdxl: using upstream-encoded prompts (pos_chunks={}, neg_chunks={})",
+                     pre->pos_chunks, pre->neg_chunks);
     }
+    // Convenience refs for the regional path (forbidden when can_use_pre
+    // is true, so dereferencing the null ptrs is unreachable there).
+    CLIPLEncoder& clip_l = *clip_l_ptr;
+    CLIPGEncoder& clip_g = *clip_g_ptr;
 
     // Regional prompting (sd-webui-regional-prompter syntax: ADDCOMM /
     // ADDCOL / ADDROW / ADDBASE). If the positive prompt contains any of
@@ -302,9 +333,20 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     }
     const bool regional_active = regional_attn || regional_latent;
 
-    auto pos = encode_prompt(clip_l, clip_g, bpe, req.positive_prompt, device);
-    auto neg = encode_prompt(clip_l, clip_g, bpe, req.negative_prompt, device);
-    align_chunk_counts(pos, neg, clip_l, clip_g, bpe, device);
+    EncodedSide pos;
+    EncodedSide neg;
+    if (can_use_pre) {
+        pos.sequence   = pre->pos_sequence.to(device, dtype);
+        pos.pooled     = pre->pos_pooled.to(device, dtype);
+        pos.num_chunks = pre->pos_chunks;
+        neg.sequence   = pre->neg_sequence.to(device, dtype);
+        neg.pooled     = pre->neg_pooled.to(device, dtype);
+        neg.num_chunks = pre->neg_chunks;
+    } else {
+        pos = encode_prompt(clip_l, clip_g, bpe, req.positive_prompt, device);
+        neg = encode_prompt(clip_l, clip_g, bpe, req.negative_prompt, device);
+        align_chunk_counts(pos, neg, clip_l, clip_g, bpe, device);
+    }
     // Don't unload here — keep CLIPs warm for the next request. ensure_vram_for
     // in the next stage will evict if (and only if) VRAM is tight.
 
@@ -1534,20 +1576,80 @@ GeneratedImage SDXLPipeline::generate_base_only(const GenerateRequest& req) {
 // SdxlVaeDecodeFinalStage on a possibly-different GPU finishes the
 // pipeline via vae_decode_x_final().
 SDXLPipeline::PreDecodeResult
-SDXLPipeline::generate_base_no_decode(const GenerateRequest& req) {
+SDXLPipeline::generate_base_no_decode(const GenerateRequest& req,
+                                      const EncodedPrompts* pre) {
     GenerateRequest patched = req;
     patched.hires_upscale = 1.0f;
     SdxlSplitDecodeOut split;
     split.skip_decode = true;
+    SdxlPreEncodedIn pin{};
+    if (pre && pre->pos_sequence.defined() && pre->neg_sequence.defined()) {
+        pin.pos_sequence = pre->pos_sequence;
+        pin.pos_pooled   = pre->pos_pooled;
+        pin.pos_chunks   = pre->pos_chunks;
+        pin.neg_sequence = pre->neg_sequence;
+        pin.neg_pooled   = pre->neg_pooled;
+        pin.neg_chunks   = pre->neg_chunks;
+    }
     (void)sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
                              upscaler_aux_finder_, patched,
                              /*resume_base_image=*/nullptr,
                              /*resume_image_pre_upscaled=*/false,
-                             &split);
+                             &split,
+                             pin.valid() ? &pin : nullptr);
     PreDecodeResult out;
     out.x_final = split.x_final;
     out.width   = split.width;
     out.height  = split.height;
+    return out;
+}
+
+// Standalone CLIP-L/CLIP-G encoder. Runs on THIS pipeline's GPU,
+// returns CPU-side EncodedSides. Critical hygiene: AFTER encoding
+// finishes, unload both CLIPs and emptyCache so a same-GPU
+// DenoiseBase stage sees a clean slate. CLIPs reload on the next
+// encode (fast — pinned safetensors).
+//
+// Regional path falls back: returns empty .pos_sequence so the
+// consumer (DenoiseBase via generate_base_no_decode) re-encodes
+// locally on its own GPU with the regional logic intact.
+SDXLPipeline::EncodedPrompts
+SDXLPipeline::encode_prompts_only(const GenerateRequest& req) {
+    EncodedPrompts out;
+    if (detect_regional_keywords(req.positive_prompt)) {
+        return out;   // fall back
+    }
+    mgr_.ensure_vram_for_stage(/*activation_bytes=*/128ULL * 1024 * 1024,
+                               {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
+    auto& clip_l = mgr_.get_clip_l();
+    auto& clip_g = mgr_.get_clip_g();
+    for (const auto& [lfile, lscale] : req.resolved_loras) {
+        if (!lfile) continue;
+        int n = apply_lora(*clip_l, *lfile, "lora_te1_", lscale);
+        if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
+    }
+    torch::NoGradGuard no_grad;
+    auto pos = encode_prompt(clip_l, clip_g, bpe_, req.positive_prompt,
+                             mgr_.device());
+    auto neg = encode_prompt(clip_l, clip_g, bpe_, req.negative_prompt,
+                             mgr_.device());
+    align_chunk_counts(pos, neg, clip_l, clip_g, bpe_, mgr_.device());
+    out.pos_sequence = pos.sequence.detach().cpu();
+    out.pos_pooled   = pos.pooled.detach().cpu();
+    out.pos_chunks   = pos.num_chunks;
+    out.neg_sequence = neg.sequence.detach().cpu();
+    out.neg_pooled   = neg.pooled.detach().cpu();
+    out.neg_chunks   = neg.num_chunks;
+    // Drop CLIPs + emptyCache so a same-GPU DenoiseBase isn't
+    // blocked from getting UNet headroom by lingering CLIP residency
+    // (the b0155cd OOM bug). CLIPs reload from pinned safetensors
+    // on the next encode — a few hundred ms but worth the headroom.
+    mgr_.unload_clip_l();
+    mgr_.unload_clip_g();
+    if (mgr_.device().is_cuda()) {
+        c10::cuda::CUDAGuard guard(mgr_.device());
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    }
     return out;
 }
 

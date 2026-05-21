@@ -240,4 +240,11 @@ void install_vram_registry(VRAMRegistry* reg);
 // Internal: Dispatcher calls this on shutdown.
 void uninstall_vram_registry(VRAMRegistry* reg);
 
+// Optional: wire the global EventBus so every VRAMRegistry publishes
+// ModelLoaded / ModelEvicted on residency transitions. Called once
+// from main.cpp after the bus is constructed. nullptr = events
+// dropped silently (default).
+class EventBus;
+void set_vram_event_bus(EventBus* bus);
+
 }  // namespace foxburrow

@@ -373,6 +373,9 @@ int main(int argc, char** argv) {
     foxburrow::PinnedHostCache::instance().attach(
         v2_bus, &foxburrow::DemandTracker::instance());
     foxburrow::WorkQueue::instance().attach(v2_bus);
+    // Wire every VRAMRegistry to publish ModelLoaded / ModelEvicted on
+    // residency transitions (ARCHITECTURE.md §1.9).
+    foxburrow::set_vram_event_bus(&v2_bus);
     foxburrow::set_dispatcher_for_generate(&dispatcher);
     // Shared StageBus for v2 stage handoffs (uses the existing
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).
@@ -408,6 +411,7 @@ int main(int argc, char** argv) {
     v2_driver.stop();
     foxburrow::PinnedHostCache::instance().detach();
     foxburrow::DemandTracker::instance().detach();
+    foxburrow::set_vram_event_bus(nullptr);
     foxburrow::WorkQueue::instance().detach_stage_bus();
     foxburrow::WorkQueue::instance().detach();
     return 0;

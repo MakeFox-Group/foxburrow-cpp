@@ -45,20 +45,33 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
 }
 
 void WorkQueue::cancel(const JobId& id) {
-    std::lock_guard lk(mu_);
-    auto it = jobs_.find(id);
-    if (it == jobs_.end()) return;
-    it->second->set_state(JobState::Cancelled);
-    // Cascade to in-flight stages.
-    auto sit = stages_by_job_.find(id);
-    if (sit != stages_by_job_.end()) {
-        for (const auto& sid : sit->second) {
-            auto s = stages_.find(sid);
-            if (s == stages_.end()) continue;
-            auto st = s->second.stage->state();
-            if (st != StageState::Done && st != StageState::Failed) {
-                s->second.stage->set_state(StageState::Cancelled);
+    EventBus* bus = nullptr;
+    std::vector<StageId> cascaded;
+    bool job_was_present = false;
+    {
+        std::lock_guard lk(mu_);
+        auto it = jobs_.find(id);
+        if (it == jobs_.end()) return;
+        job_was_present = true;
+        it->second->set_state(JobState::Cancelled);
+        auto sit = stages_by_job_.find(id);
+        if (sit != stages_by_job_.end()) {
+            for (const auto& sid : sit->second) {
+                auto s = stages_.find(sid);
+                if (s == stages_.end()) continue;
+                auto st = s->second.stage->state();
+                if (st != StageState::Done && st != StageState::Failed) {
+                    s->second.stage->set_state(StageState::Cancelled);
+                    cascaded.push_back(sid);
+                }
             }
+        }
+        bus = bus_;
+    }
+    if (bus && job_was_present) {
+        bus->publish(JobCancelled{id});
+        for (const auto& sid : cascaded) {
+            bus->publish(StageCancelled{sid, id});
         }
     }
 }
@@ -184,11 +197,13 @@ bool WorkQueue::inputs_satisfied_locked(const Stage& s) const {
 
 void WorkQueue::on_stage_complete(const StageId& id) {
     std::vector<std::pair<StageId, JobId>> newly_ready;
+    JobId done_job_id;
     {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
         if (it == stages_.end()) return;
         it->second.stage->set_state(StageState::Done);
+        done_job_id = it->second.stage->job_id();
         for (const auto& decl : it->second.stage->outputs()) {
             it->second.published[decl.slot]++;
         }
@@ -201,6 +216,10 @@ void WorkQueue::on_stage_complete(const StageId& id) {
         }
     }
     if (bus_) {
+        // StageDone for the just-finished stage (PLAN.md §1.9 — event
+        // catalog completion; consumed by the scheduler for
+        // wake-on-finish and by per-op observability).
+        bus_->publish(StageDone{id, done_job_id, /*duration_ms=*/0.0});
         for (const auto& [sid, jid] : newly_ready) {
             bus_->publish(StageReady{sid, jid});
         }
@@ -208,32 +227,50 @@ void WorkQueue::on_stage_complete(const StageId& id) {
 }
 
 void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
-    std::lock_guard lk(mu_);
-    auto it = stages_.find(id);
-    if (it == stages_.end()) return;
-    it->second.stage->set_error(error);
-    it->second.stage->set_state(StageState::Failed);
-    // Cascade-fail every un-Done stage of the same job.
-    const auto& job_id = it->second.stage->job_id();
-    auto by_job = stages_by_job_.find(job_id);
-    if (by_job != stages_by_job_.end()) {
-        for (const auto& sid : by_job->second) {
-            if (sid == id) continue;
-            auto s = stages_.find(sid);
-            if (s == stages_.end()) continue;
-            auto st = s->second.stage->state();
-            if (st != StageState::Done && st != StageState::Failed
-                && st != StageState::Cancelled) {
-                s->second.stage->set_error("cascade from " + id);
-                s->second.stage->set_state(StageState::Failed);
+    EventBus* bus = nullptr;
+    JobId job_id;
+    std::vector<std::pair<StageId, JobId>> cascaded_failed;
+    bool job_now_failed = false;
+    std::string err_copy;
+    {
+        std::lock_guard lk(mu_);
+        auto it = stages_.find(id);
+        if (it == stages_.end()) return;
+        it->second.stage->set_error(error);
+        it->second.stage->set_state(StageState::Failed);
+        job_id = it->second.stage->job_id();
+        auto by_job = stages_by_job_.find(job_id);
+        if (by_job != stages_by_job_.end()) {
+            for (const auto& sid : by_job->second) {
+                if (sid == id) continue;
+                auto s = stages_.find(sid);
+                if (s == stages_.end()) continue;
+                auto st = s->second.stage->state();
+                if (st != StageState::Done && st != StageState::Failed
+                    && st != StageState::Cancelled) {
+                    s->second.stage->set_error("cascade from " + id);
+                    s->second.stage->set_state(StageState::Failed);
+                    cascaded_failed.emplace_back(sid, job_id);
+                }
             }
         }
+        auto j = jobs_.find(job_id);
+        if (j != jobs_.end()) {
+            j->second->set_error("stage " + id + " failed: " + error);
+            j->second->set_state(JobState::Failed);
+            err_copy = j->second->error_message();
+            job_now_failed = true;
+        }
+        bus = bus_;
     }
-    // Fail the parent job.
-    auto j = jobs_.find(job_id);
-    if (j != jobs_.end()) {
-        j->second->set_error("stage " + id + " failed: " + error);
-        j->second->set_state(JobState::Failed);
+    if (bus) {
+        bus->publish(StageFailed{id, job_id, std::move(error)});
+        for (const auto& [sid, jid] : cascaded_failed) {
+            bus->publish(StageFailed{sid, jid, "cascade from " + id});
+        }
+        if (job_now_failed) {
+            bus->publish(JobFailed{job_id, std::move(err_copy)});
+        }
     }
 }
 

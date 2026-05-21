@@ -3007,6 +3007,19 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         StatusBroadcaster::get().notify_dirty();
     });
+    bus.subscribe<JobCancelled>([frame_for](const JobCancelled& ev) {
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        const std::string kind =
+            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, kind, "cancelled"));
+        if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
+            if (auto sp = info->session.lock()) {
+                ws_push_result_ready(*sp, *info, ev.job_id);
+            }
+        }
+        StatusBroadcaster::get().notify_dirty();
+    });
 
     // GPU lifecycle events → wire frames the bot subscribes to. The
     // `in_flight` job list is enriched at emit time by walking

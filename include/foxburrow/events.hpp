@@ -102,6 +102,11 @@ struct JobFailed {
     std::string error;
 };
 
+// User-initiated cancel between submission and the first Stage placing.
+struct JobCancelled {
+    std::string job_id;
+};
+
 // Bot acknowledged receipt of a Job's result bytes (or the REST DELETE
 // /jobs/<id>/result was hit). Daemon dropped the result body; the job
 // metadata stays for the configured ttl.
@@ -114,9 +119,22 @@ struct StageReady {
     std::string job_id;
 };
 
+struct StageAssigned {
+    std::string stage_id;
+    std::string job_id;
+    int         gpu_index;
+};
+
+struct StageStarted {
+    std::string stage_id;
+    std::string job_id;
+    int         gpu_index;
+};
+
 struct StageDone {
     std::string stage_id;
     std::string job_id;
+    double      duration_ms;
 };
 
 struct StageFailed {
@@ -125,5 +143,28 @@ struct StageFailed {
     std::string error;
 };
 
+struct StageCancelled {
+    std::string stage_id;
+    std::string job_id;
+};
+
+// VRAMRegistry residency lifecycle. Emitted when a model arrives in
+// or leaves a GPU's resident set. Drives the placement scorer's
+// residency-bonus calculation and the bot's models_available view.
+struct ModelLoaded {
+    int         gpu_index;
+    std::string family;     // e.g. "sdxl"
+    std::string subkind;    // e.g. "unet"
+    std::string label;      // checkpoint name
+    std::size_t bytes;
+    bool        pinned;
+};
+struct ModelEvicted {
+    int         gpu_index;
+    std::string family;
+    std::string subkind;
+    std::string label;
+    std::size_t bytes;
+};
 
 }  // namespace foxburrow

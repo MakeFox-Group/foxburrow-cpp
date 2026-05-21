@@ -1,5 +1,8 @@
 #include "foxburrow/vram_registry.hpp"
 
+#include "foxburrow/event_bus.hpp"
+#include "foxburrow/events.hpp"
+
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <cuda_runtime.h>
@@ -7,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <unordered_map>
 
 namespace foxburrow {
@@ -77,6 +81,16 @@ double score_entry(const VRAMRegistry::Entry& e,
 VRAMRegistry::VRAMRegistry(torch::Device device)
     : device_(device), peaks_(device) {}
 
+namespace {
+EventBus*  g_vram_event_bus = nullptr;
+std::mutex g_vram_event_bus_mu;
+}  // namespace
+
+void set_vram_event_bus(EventBus* bus) {
+    std::lock_guard lk(g_vram_event_bus_mu);
+    g_vram_event_bus = bus;
+}
+
 VRAMRegistry::Token VRAMRegistry::register_entry(Entry e) {
     const auto now = std::chrono::steady_clock::now();
     if (e.loaded_at.time_since_epoch().count() == 0) e.loaded_at = now;
@@ -101,6 +115,21 @@ VRAMRegistry::Token VRAMRegistry::register_entry(Entry e) {
                  entries_.at(tok).e.label,
                  entries_.at(tok).e.bytes / (1024.0 * 1024.0),
                  resident_bytes_ / (1024.0 * 1024.0));
+    // ARCHITECTURE.md §1.9: ModelLoaded → scheduler residency bonus +
+    // bot's models_available view. Snapshot the bus pointer under its
+    // mu and publish OUTSIDE the registry's lock to avoid subscriber
+    // call-backs while we still hold mu_.
+    EventBus* bus = nullptr;
+    {
+        std::lock_guard lk2(g_vram_event_bus_mu);
+        bus = g_vram_event_bus;
+    }
+    if (bus) {
+        const auto& ee = entries_.at(tok).e;
+        bus->publish(ModelLoaded{
+            device_.is_cuda() ? device_.index() : -1,
+            ee.family, ee.subkind, ee.label, ee.bytes, ee.pinned});
+    }
     return tok;
 }
 
@@ -130,18 +159,34 @@ void VRAMRegistry::forget(Token t) {
 std::size_t VRAMRegistry::unload(Token t) {
     std::function<void()> hook;
     std::size_t freed = 0;
+    std::string fam, sub, lab;
     {
         std::unique_lock lk(mu_);
         auto it = entries_.find(t);
         if (it == entries_.end()) return 0;
         freed = it->second.e.bytes;
         hook  = std::move(it->second.e.unload);
+        fam   = it->second.e.family;
+        sub   = it->second.e.subkind;
+        lab   = it->second.e.label;
         resident_bytes_ -= std::min(resident_bytes_, freed);
         spdlog::info("[{}] vram-registry: - {}:{} '{}' ({:.1f} MiB) — resident now {:.1f} MiB",
                      device_.str(), it->second.e.family, it->second.e.subkind,
                      it->second.e.label, freed / (1024.0 * 1024.0),
                      resident_bytes_ / (1024.0 * 1024.0));
         entries_.erase(it);
+    }
+    // ARCHITECTURE.md §1.9: ModelEvicted → scheduler reload-cost
+    // bookkeeping + bot's residency view.
+    EventBus* bus = nullptr;
+    {
+        std::lock_guard lk2(g_vram_event_bus_mu);
+        bus = g_vram_event_bus;
+    }
+    if (bus) {
+        bus->publish(ModelEvicted{
+            device_.is_cuda() ? device_.index() : -1,
+            std::move(fam), std::move(sub), std::move(lab), freed});
     }
     // Hook runs OUTSIDE the lock so it can do heavy work (CUDA frees,
     // empty_cache) without blocking other registrations.

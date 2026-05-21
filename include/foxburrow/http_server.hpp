@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/event_bus.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -17,7 +18,8 @@ namespace foxburrow {
 // Empty token disables auth (dev mode, with a startup warning).
 class HttpServer {
 public:
-    HttpServer(Dispatcher& dispatcher, uint16_t port, int io_threads = 4,
+    HttpServer(Dispatcher& dispatcher, EventBus& bus,
+               uint16_t port, int io_threads = 4,
                std::string api_token = "");
     ~HttpServer();
 

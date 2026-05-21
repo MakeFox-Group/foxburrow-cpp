@@ -357,14 +357,7 @@ int main(int argc, char** argv) {
 
     foxburrow::Dispatcher dispatcher(std::move(cfg));
 
-    // Async scheduler: drains the JobStore, routes Queued jobs to workers.
-    // Globals (job_store, traffic_stats) are lazily constructed on first use.
-    foxburrow::Scheduler scheduler(foxburrow::global_job_store(),
-                                   foxburrow::global_traffic_stats(),
-                                   dispatcher);
-    scheduler.start();
-
-    // -------- v2 architecture wiring (additive — coexists with legacy) --
+    // -------- foxburrow scheduler + work queue --------------------------
     foxburrow::EventBus v2_bus;
     foxburrow::Gpus::init(v2_bus);
     foxburrow::Models::init();
@@ -397,7 +390,8 @@ int main(int argc, char** argv) {
     v2_driver.start();
     spdlog::info("v2: WorkQueue + SchedulerDriver wired alongside legacy");
 
-    foxburrow::HttpServer server(dispatcher, static_cast<uint16_t>(port), io_threads,
+    foxburrow::HttpServer server(dispatcher, v2_bus,
+                                  static_cast<uint16_t>(port), io_threads,
                                   ini.server.api_token);
     if (ini.server.api_token.empty()) {
         spdlog::warn("foxburrow is running UNAUTHENTICATED — set [server] api_token = "
@@ -416,6 +410,5 @@ int main(int argc, char** argv) {
     foxburrow::PinnedHostCache::instance().detach();
     foxburrow::DemandTracker::instance().detach();
     foxburrow::v2::WorkQueue::instance().detach();
-    scheduler.stop();
     return 0;
 }

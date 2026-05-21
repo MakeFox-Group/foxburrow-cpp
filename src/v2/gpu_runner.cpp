@@ -55,13 +55,12 @@ void GpuRunner::loop() {
                 auto& job = **jp;
                 job.set_state(JobState::Running);
                 job.run(gpu_);
-                // run() must populate JobResult itself. The Job's
-                // current state may already be Done (if run() set it)
-                // or still Running (we promote it here).
-                if (job.state() == JobState::Running) {
-                    WorkQueue::instance().on_job_complete(
-                        job.id(), job.result());
-                }
+                // run() populates JobResult and (typically) sets state
+                // to Done. Always route through WorkQueue::on_job_complete
+                // so the JobDone event is published exactly once,
+                // regardless of whether run() pre-marked Done.
+                WorkQueue::instance().on_job_complete(
+                    job.id(), JobResult{job.result()});
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 auto& stage = **sp;
                 stage.set_state(StageState::Running);

@@ -90,6 +90,21 @@ std::shared_ptr<Stage> WorkQueue::get_stage(const StageId& id) const {
     return it == stages_.end() ? nullptr : it->second.stage;
 }
 
+std::vector<std::shared_ptr<Job>> WorkQueue::list_jobs(
+    std::optional<JobState> state_filter,
+    std::optional<JobKind>  kind_filter) const
+{
+    std::vector<std::shared_ptr<Job>> out;
+    std::lock_guard lk(mu_);
+    out.reserve(jobs_.size());
+    for (const auto& [id, j] : jobs_) {
+        if (state_filter && j->state() != *state_filter) continue;
+        if (kind_filter  && j->kind()  != *kind_filter)  continue;
+        out.push_back(j);
+    }
+    return out;
+}
+
 std::vector<std::shared_ptr<Job>> WorkQueue::jobs_needing_placement() const {
     std::vector<std::shared_ptr<Job>> out;
     std::lock_guard lk(mu_);
@@ -191,19 +206,39 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
 }
 
 void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
-    std::lock_guard lk(mu_);
-    auto it = jobs_.find(id);
-    if (it == jobs_.end()) return;
-    it->second->set_result(std::move(result));
-    it->second->set_state(JobState::Done);
+    std::size_t result_bytes = 0;
+    EventBus* bus = nullptr;
+    {
+        std::lock_guard lk(mu_);
+        auto it = jobs_.find(id);
+        if (it == jobs_.end()) return;
+        // run() may have already populated result + state; treat
+        // this as idempotent confirmation, not overwrite.
+        if (it->second->state() != JobState::Done) {
+            it->second->set_result(std::move(result));
+            it->second->set_state(JobState::Done);
+        }
+        result_bytes = it->second->result().bytes.size();
+        bus = bus_;
+    }
+    if (bus) bus->publish(JobDone{id, result_bytes});
 }
 
 void WorkQueue::on_job_failed(const JobId& id, std::string error) {
-    std::lock_guard lk(mu_);
-    auto it = jobs_.find(id);
-    if (it == jobs_.end()) return;
-    it->second->set_error(std::move(error));
-    it->second->set_state(JobState::Failed);
+    std::string err_copy;
+    EventBus* bus = nullptr;
+    {
+        std::lock_guard lk(mu_);
+        auto it = jobs_.find(id);
+        if (it == jobs_.end()) return;
+        if (it->second->state() != JobState::Failed) {
+            it->second->set_error(error);
+            it->second->set_state(JobState::Failed);
+        }
+        err_copy = it->second->error_message();
+        bus = bus_;
+    }
+    if (bus) bus->publish(JobFailed{id, std::move(err_copy)});
 }
 
 std::size_t WorkQueue::job_count() const {

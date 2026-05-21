@@ -13,6 +13,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -51,6 +52,12 @@ public:
     // ------- Lookups -------
     std::shared_ptr<Job>   get_job(const JobId& id) const;
     std::shared_ptr<Stage> get_stage(const StageId& id) const;
+
+    // All known jobs (admin / status endpoints). Optional filters: any
+    // unset filter matches everything.
+    std::vector<std::shared_ptr<Job>> list_jobs(
+        std::optional<JobState> state_filter = std::nullopt,
+        std::optional<JobKind>  kind_filter  = std::nullopt) const;
 
     // Scheduler-facing iteration.
     std::vector<std::shared_ptr<Job>>   jobs_needing_placement() const;

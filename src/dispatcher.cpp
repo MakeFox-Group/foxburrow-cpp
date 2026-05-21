@@ -398,19 +398,13 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             this->on_stage_job_failed(jid, err);
         });
 
-    for (auto& w : workers_) {
-        w->thread = std::thread(&Dispatcher::worker_loop, this, w.get());
-        w->async_thread = std::thread([this, p = w.get()]{ this->async_loop(p); });
-        w->tagger_thread = std::thread([this, p = w.get()]{ this->tagger_worker_loop(p); });
-        w->stage_thread = std::thread([this, p = w.get()]{
-            this->stage_runner_loop(p);
-        });
-        // Health recovery thread. Sleeps until a worker goes
-        // Quarantined; then attempts teardown+probe. Cheap (just blocks
-        // on a condvar when nothing is wrong).
-        w->health_recovery_thread = std::thread(
-            [this, p = w.get()]{ this->worker_recovery_loop(p); });
-    }
+    // Legacy worker_loop / async_loop / tagger_worker_loop /
+    // stage_runner_loop / worker_recovery_loop threads are no longer
+    // started. The single foxburrow architecture (v2::WorkQueue +
+    // SchedulerDriver + GpuRunner) is the only consumer; atomic jobs
+    // call run_tag/run_upscale/run_bgremove/run_caption synchronously
+    // on the runner thread, and Generate calls Dispatcher::generate_direct
+    // which runs the pipeline on the caller (runner) thread.
 
     // Eager-load pinned + preload models on each worker. A name is routed
     // to whichever cache claims it (upscaler / tagger / bgremover) — the
@@ -508,9 +502,8 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         }
     }
 
-    // Spin up the central tagger dispatch thread after workers + eager
-    // loads are settled.
-    tagger_dispatch_thread_ = std::thread([this]{ this->tagger_dispatch_loop(); });
+    // Legacy central tagger dispatch thread retired — v2::TagJob::run
+    // calls foxburrow::run_tag directly on the GpuRunner thread.
 
     // Kick off the TRT warmup builder threads BEFORE returning so any /upscale
     // request that arrives shortly after startup sees the `warming_up` flag

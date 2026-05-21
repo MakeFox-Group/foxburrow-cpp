@@ -429,21 +429,6 @@ private:
     std::chrono::steady_clock::time_point last_push_{};
 };
 
-// Translate a JobEvent into a JSON frame.
-std::string ws_format_job_event(const JobStore::JobEvent& ev) {
-    nlohmann::json j;
-    j["type"]         = "job_event";
-    j["job_id"]       = ev.id;
-    j["kind"]         = job_kind_str(ev.kind);
-    j["old_state"]    = job_state_str(ev.old_state);
-    j["new_state"]    = job_state_str(ev.new_state);
-    j["progress_pct"] = ev.progress_pct;
-    if (ev.worker_index) j["worker_index"] = *ev.worker_index;
-    if (!ev.error.empty()) j["error"] = ev.error;
-    if (!ev.stage.empty()) j["stage"] = ev.stage;
-    return j.dump();
-}
-
 // Forward declarations for helpers defined later in this TU but used by
 // the WebSocket submit / inventory / status paths below. The actual
 // definitions live alongside their HTTP-path siblings (parse_generate_query
@@ -627,64 +612,55 @@ void ws_push_result_ready(WSSession& session,
                           const WSManager::SubmitterInfo& info,
                           const std::string& job_id)
 {
-    auto jv = global_job_store().get(job_id);
-    if (!jv) {
+    auto j = foxburrow::v2::WorkQueue::instance().get_job(job_id);
+    if (!j) {
         // Job evicted between completion and result delivery — extremely
-        // unlikely (jobs are retained for 1 hour by default), but harmless.
+        // unlikely, but harmless.
         return;
     }
     nlohmann::json meta;
     meta["type"]   = "result_ready";
     meta["req_id"] = info.req_id;
     meta["job_id"] = job_id;
-    meta["kind"]   = job_kind_str(jv->kind);
-    const auto state = jv->state.load();
-    if (state == JobState::Failed) {
+    meta["kind"]   = std::string(foxburrow::v2::to_string(j->kind()));
+    const auto state = j->state();
+    if (state == foxburrow::v2::JobState::Failed) {
         meta["ok"]    = false;
-        meta["error"] = jv->error;
+        meta["error"] = j->error_message();
         session.push_json(meta);
         return;
     }
-    if (state == JobState::Cancelled) {
+    if (state == foxburrow::v2::JobState::Cancelled) {
         meta["ok"]      = false;
         meta["reason"]  = "cancelled";
         session.push_json(meta);
         return;
     }
-    if (state != JobState::Done) {
-        // Caller fired this on a non-terminal event by mistake — defer.
-        return;
-    }
-    if (jv->result_evicted.load()) {
-        meta["ok"]     = false;
-        meta["reason"] = "result_evicted";
-        session.push_json(meta);
-        return;
+    if (state != foxburrow::v2::JobState::Done) {
+        return;   // not terminal yet
     }
     meta["ok"] = true;
 
-    // Image kinds carry std::vector<std::uint8_t>; tag / caption carry
-    // nlohmann::json. Visit the variant to pick the right framing.
-    std::visit([&](auto&& r) {
-        using T = std::decay_t<decltype(r)>;
-        if constexpr (std::is_same_v<T, std::vector<std::uint8_t>>) {
-            // Binary result — PNG (or RGBA cutout for bgremove). Push
-            // metadata + binary as an ATOMIC pair so concurrent
-            // completion broadcasts can't interleave between them.
-            const char* ct = "image/png";
-            meta["content_type"] = ct;
-            meta["bytes"]        = r.size();
-            session.push_text_then_binary(meta.dump(),
-                                          std::string(r.begin(), r.end()));
-        } else if constexpr (std::is_same_v<T, nlohmann::json>) {
-            meta["content_type"] = "application/json";
-            meta["result"]       = r;
-            session.push_json(meta);
-        } else {
-            // std::monostate or future variants — emit metadata only.
-            session.push_json(meta);
+    const auto& rr = j->result();
+    if (rr.content_type == "application/json") {
+        meta["content_type"] = "application/json";
+        try {
+            meta["result"] = nlohmann::json::parse(
+                std::string(rr.bytes.begin(), rr.bytes.end()));
+        } catch (...) {
+            meta["result"] = nullptr;
         }
-    }, jv->result);
+        session.push_json(meta);
+    } else if (!rr.bytes.empty()) {
+        meta["content_type"] = rr.content_type.empty() ? "image/png"
+                                                       : rr.content_type;
+        meta["bytes"]        = rr.bytes.size();
+        session.push_text_then_binary(
+            meta.dump(),
+            std::string(rr.bytes.begin(), rr.bytes.end()));
+    } else {
+        session.push_json(meta);
+    }
 }
 
 // Centralised submit path. Builds a Job from (kind, params, image_bytes),
@@ -699,9 +675,6 @@ void ws_handle_submit(WSSession& session,
                       const nlohmann::json& params,
                       std::vector<std::uint8_t>&& image_bytes)
 {
-    auto& store = global_job_store();
-    auto& stats = global_traffic_stats();
-
     auto err = [&](const std::string& code, const std::string& msg) {
         nlohmann::json e;
         e["type"]    = "submit_error";
@@ -711,163 +684,143 @@ void ws_handle_submit(WSSession& session,
         session.push_json(e);
     };
 
-    Job job;
-    bool kind_ok = false;
+    const auto q = json_object_to_query_map(params);
+    const std::string id_stem =
+        "ws-" + std::to_string(::getpid()) + "-" +
+        std::to_string(std::chrono::steady_clock::now()
+                       .time_since_epoch().count());
+
+    std::shared_ptr<foxburrow::v2::Job> job;
     try {
-        const auto q = json_object_to_query_map(params);
-        if (kind_str == "generate") {
-            job.kind   = JobKind::Generate;
-            job.params = parse_generate_query(q);
-            kind_ok    = true;
-        } else if (kind_str == "img2img") {
-            auto g = parse_generate_query(q);
-            g.denoising_strength = get_or<float>(q, "denoising_strength", 0.75f);
-            if (image_bytes.empty()) {
-                return err("missing_payload",
-                           "img2img: expected binary attachment with init image");
-            }
-            g.init_image = std::move(image_bytes);
-            job.kind = JobKind::Generate;
-            job.params = std::move(g);
-            kind_ok = true;
-        } else if (kind_str == "upscale") {
-            UpscaleParams p;
-            p.upscaler_name       = get_or<std::string>(q, "upscaler", "");
-            p.forced_engine       = get_or<std::string>(q, "engine", "");
-            p.tile_size_override  = std::max(0, get_or<int>(q, "tile_size", 0));
-            p.tile_pad            = std::max(0, get_or<int>(q, "tile_pad", 10));
-            p.tile_batch_override = std::max(0, get_or<int>(q, "tile_batch", 0));
-            p.channels_last       = get_or<int>(q, "channels_last", 1) != 0;
-            p.trt                 = get_or<int>(q, "trt", 1) != 0;
-            if (image_bytes.empty()) {
-                return err("missing_payload", "upscale: expected binary attachment");
-            }
-            p.input = std::move(image_bytes);
-            job.kind = JobKind::Upscale;
-            job.params = std::move(p);
-            kind_ok = true;
-        } else if (kind_str == "tag") {
-            TagParams p;
-            p.tagger_name = get_or<std::string>(q, "model", "");
-            p.threshold   = get_or<float>(q, "threshold", 0.2f);
-            p.top_k       = std::max(1, get_or<int>(q, "top_k", 250));
-            if (image_bytes.empty()) {
+        if (kind_str == "tag") {
+            if (image_bytes.empty())
                 return err("missing_payload", "tag: expected binary attachment");
-            }
-            p.input = std::move(image_bytes);
-            job.kind = JobKind::Tag;
-            job.params = std::move(p);
-            kind_ok = true;
+            if (!dispatcher.tagging_available())
+                return err("tagging_unavailable",
+                    "no GPU has a tagger model pinned in foxburrow.ini");
+            const std::string requested =
+                get_or<std::string>(q, "model", "");
+            const std::string resolved =
+                dispatcher.resolve_pinned_tagger(requested);
+            if (!dispatcher.tagger_model_available(resolved))
+                return err("tagger_unavailable",
+                    "requested tagger '" + resolved + "' is not pinned on any GPU");
+            job = std::make_shared<foxburrow::v2::TagJob>(
+                id_stem + "-tag",
+                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                    foxburrow::ModelSubkind::Tagger, resolved},
+                std::move(image_bytes),
+                get_or<float>(q, "threshold", 0.2f),
+                std::max(1, get_or<int>(q, "top_k", 250)));
+        } else if (kind_str == "upscale") {
+            if (image_bytes.empty())
+                return err("missing_payload", "upscale: expected binary attachment");
+            job = std::make_shared<foxburrow::v2::UpscaleJob>(
+                id_stem + "-upscale",
+                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                    foxburrow::ModelSubkind::Upscaler,
+                    get_or<std::string>(q, "upscaler", "RealESRGAN_x4plus")},
+                std::move(image_bytes),
+                std::max(0, get_or<int>(q, "tile_size", 0)),
+                std::max(0, get_or<int>(q, "tile_pad", 10)),
+                std::max(0, get_or<int>(q, "tile_batch", 0)));
         } else if (kind_str == "bgremove") {
-            BgremoveParams p;
-            p.bgremover_name = get_or<std::string>(q, "model", "");
-            p.output_format  = get_or<std::string>(q, "format", "rgba");
-            if (image_bytes.empty()) {
+            if (image_bytes.empty())
                 return err("missing_payload", "bgremove: expected binary attachment");
-            }
-            p.input = std::move(image_bytes);
-            job.kind = JobKind::Bgremove;
-            job.params = std::move(p);
-            kind_ok = true;
+            job = std::make_shared<foxburrow::v2::BgremoveJob>(
+                id_stem + "-bgremove",
+                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                    foxburrow::ModelSubkind::Bgremover,
+                    get_or<std::string>(q, "model", "RMBG-2.0")},
+                std::move(image_bytes),
+                get_or<std::string>(q, "format", "rgba"));
         } else if (kind_str == "caption") {
-            CaptionParams p;
-            if (auto it = q.find("system_prompt"); it != q.end()) p.system_prompt = it->second;
-            if (auto it = q.find("user_prompt");   it != q.end()) p.user_prompt   = it->second;
-            p.max_new_tokens = std::max(1, get_or<int>(q, "max_new_tokens", 256));
-            p.temperature    = get_or<double>(q, "temperature", 0.6);
-            p.top_p          = get_or<double>(q, "top_p", 0.9);
-            p.seed           = get_or<std::int64_t>(q, "seed", -1);
-            if (image_bytes.empty()) {
+            if (image_bytes.empty())
                 return err("missing_payload", "caption: expected binary attachment");
+            std::string sys_p, usr_p;
+            if (auto it = q.find("system_prompt"); it != q.end()) sys_p = it->second;
+            if (auto it = q.find("user_prompt");   it != q.end()) usr_p = it->second;
+            job = std::make_shared<foxburrow::v2::CaptionJob>(
+                id_stem + "-caption",
+                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                    foxburrow::ModelSubkind::JoyCapLlama3,
+                    get_or<std::string>(q, "model", "JoyCaption")},
+                std::move(image_bytes),
+                std::move(sys_p), std::move(usr_p),
+                std::max(1, get_or<int>(q, "max_new_tokens", 256)),
+                get_or<double>(q, "temperature", 0.6),
+                get_or<double>(q, "top_p", 0.9),
+                static_cast<std::uint64_t>(
+                    get_or<std::int64_t>(q, "seed", -1)));
+        } else if (kind_str == "generate" || kind_str == "img2img") {
+            auto legacy_req = parse_generate_query(q);
+            if (kind_str == "img2img") {
+                if (image_bytes.empty())
+                    return err("missing_payload",
+                               "img2img: expected binary attachment with init image");
+                legacy_req.init_image = std::move(image_bytes);
+                legacy_req.denoising_strength =
+                    get_or<float>(q, "denoising_strength", 0.75f);
             }
-            p.input = std::move(image_bytes);
-            job.kind = JobKind::Caption;
-            job.params = std::move(p);
-            kind_ok = true;
+            foxburrow::v2::GenerateParams p;
+            p.positive_prompt = legacy_req.positive_prompt;
+            p.negative_prompt = legacy_req.negative_prompt;
+            p.model_label     = legacy_req.model;
+            p.width           = legacy_req.width;
+            p.height          = legacy_req.height;
+            p.steps           = legacy_req.steps;
+            p.cfg             = legacy_req.cfg_scale;
+            p.seed            = legacy_req.seed;
+            p.subseed         = legacy_req.subseed;
+            p.subseed_strength= legacy_req.subseed_strength;
+            p.init_image      = legacy_req.init_image;
+            p.init_mask       = legacy_req.init_mask;
+            p.denoising_strength = legacy_req.denoising_strength;
+            p.hires_upscale   = legacy_req.hires_upscale;
+            p.hires_steps     = legacy_req.hires_steps;
+            p.hires_denoise   = legacy_req.hires_denoise;
+            p.hires_upscaler  = legacy_req.hires_upscaler;
+            p.soft_inpainting = legacy_req.soft_inpainting;
+            p.soft_mask_blend_power =
+                legacy_req.soft_mask_blend_power;
+            p.soft_mask_blend_scale =
+                legacy_req.soft_mask_blend_scale;
+            p.soft_inpaint_detail_preservation =
+                legacy_req.soft_inpaint_detail_preservation;
+            p.vae_override    = legacy_req.vae_override;
+            foxburrow::ModelFamily family =
+                foxburrow::ModelFamily::SDXL;
+            if (auto entry = dispatcher.registry()
+                .find_checkpoint(p.model_label)) {
+                family = family_of(entry->kind);
+            }
+            job = std::make_shared<foxburrow::v2::GenerateJob>(
+                id_stem + "-gen",
+                family, std::move(p));
         }
     } catch (const std::exception& e) {
         return err("bad_params", e.what());
     }
-    if (!kind_ok) {
+    if (!job) {
         return err("unknown_kind", "unrecognized submit kind: " + kind_str);
     }
 
-    // Tag fast-path: validate provisioning BEFORE inserting so a 503
-    // analog comes back immediately, not as a fail-state job.
-    if (job.kind == JobKind::Tag) {
-        const auto& tp = std::get<TagParams>(job.params);
-        if (!dispatcher.tagging_available()) {
-            return err("tagging_unavailable",
-                "no GPU has a tagger model pinned in foxburrow.ini");
-        }
-        const std::string resolved = dispatcher.resolve_pinned_tagger(tp.tagger_name);
-        if (!dispatcher.tagger_model_available(resolved)) {
-            return err("tagger_unavailable",
-                "requested tagger '" + resolved + "' is not pinned on any GPU");
-        }
-        std::get<TagParams>(job.params).tagger_name = resolved;
-    }
-
-    // Admission backstop: reject submissions that would push us past the
-    // ceiling. The bot already tracks max_concurrent and is supposed to
-    // throttle itself, but a buggy/old client can leak through — so the
-    // daemon enforces too. We allow a small queue (ceiling itself, i.e.
-    // ~1× pipeline depth) so steady-state pipelining isn't penalized.
-    // A client hitting this should retry on its next scheduling tick.
-    //
-    // Tag uses its own per-kind counter (tagger_thread is independent).
-    // All other kinds share each worker's async_thread, so we gate
-    // them on the cross-kind main-lane aggregate — otherwise a
-    // /upscale + /generate + /hires burst could each pass per-kind
-    // checks and still overflow the burrow's parallel capacity.
-    if (job.kind == JobKind::Tag) {
-        const std::size_t ceiling = dispatcher.max_concurrent(JobKind::Tag);
-        if (ceiling > 0) {
-            const std::size_t active = store.count_active_for_kind(JobKind::Tag);
-            if (active >= ceiling * 2) {
-                return err("queue_full",
-                    "burrow at capacity for tag: " + std::to_string(active) +
-                    " active vs ceiling " + std::to_string(ceiling) +
-                    " — retry shortly");
-            }
-        }
-    } else {
-        const std::size_t ceiling = dispatcher.max_concurrent_main_lane();
-        if (ceiling > 0) {
-            const std::size_t active = store.count_active_main_lane();
-            if (active >= ceiling * 2) {
-                return err("queue_full",
-                    "burrow main lane at capacity (kind '" + kind_str +
-                    "'): " + std::to_string(active) + " active vs ceiling " +
-                    std::to_string(ceiling) + " — retry shortly");
-            }
-        }
-    }
-
-    stats.on_submit(job.kind);
-    const std::string id = store.insert(std::move(job));
-
+    const std::string id = job->id();
     // Register THIS session as the submitter so result_ready routes
-    // back point-to-point — even if the session is also subscribed to
-    // the `jobs` topic broadcast.
+    // back point-to-point.
     WSManager::get().register_submitter(
         id,
         std::const_pointer_cast<WSSession>(session.shared_from_this()),
         req_id);
 
-    if (kind_str == "tag") {
-        dispatcher.enqueue_tag(id);
-    }
+    foxburrow::v2::WorkQueue::instance().submit(job);
 
     nlohmann::json ok;
     ok["type"]          = "submitted";
     ok["req_id"]        = req_id;
     ok["job_id"]        = id;
     ok["kind"]          = kind_str;
-    ok["submitted_at"]  = [&]{
-        auto jv = store.get(id);
-        return jv ? job_to_json(*jv)["submitted_at"] : nlohmann::json(nullptr);
-    }();
+    ok["submitted_at"]  = nlohmann::json(nullptr);
     session.push_json(ok);
 }
 
@@ -1237,104 +1190,6 @@ http::response<http::string_body> make_error_response(
     res.body() = body.dump();
     res.prepare_payload();
     return res;
-}
-
-// Poll the JobStore for a job's completion up to `timeout_ms`. Returns
-// the final state on completion/failure/cancellation; returns Queued if
-// it timed out (the job is still alive in the store; caller can poll).
-JobState wait_for_job_completion(JobStore& store, const std::string& id, int timeout_ms) {
-    const auto deadline = std::chrono::steady_clock::now()
-                        + std::chrono::milliseconds(timeout_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
-        auto jv = store.get(id);
-        if (!jv) return JobState::Cancelled;
-        const auto s = jv->state.load();
-        if (s == JobState::Done || s == JobState::Failed || s == JobState::Cancelled) {
-            return s;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    }
-    return JobState::Queued;   // timed out
-}
-
-// Helpers used by handlers to compute the default for ?wait.
-bool wait_default_for(JobKind k) {
-    switch (k) {
-        case JobKind::Tag:
-        case JobKind::Bgremove:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool parse_wait(const std::unordered_map<std::string, std::string>& q, bool fallback) {
-    auto it = q.find("wait");
-    if (it == q.end()) return fallback;
-    return !(it->second == "false" || it->second == "0" || it->second == "no");
-}
-
-int parse_wait_timeout(const std::unordered_map<std::string, std::string>& q) {
-    auto it = q.find("wait_timeout");
-    if (it == q.end()) return 30000;
-    try {
-        return std::max(1, std::stoi(it->second));
-    } catch (...) {
-        return 30000;
-    }
-}
-
-// Inline the result of a finished job onto the HTTP response. Handles
-// either binary (PNG) or JSON results. Returns true iff a response was
-// actually written — caller falls back to the standard 202+job_id when
-// false (i.e. the job is still in flight, or in a state we can't serve).
-bool serve_completed_inline(
-    const Job& j, const std::string& job_id,
-    unsigned version, bool keep_alive,
-    tcp::socket& socket, beast::error_code& ec)
-{
-    const auto state = j.state.load();
-    if (state == JobState::Done) {
-        if (std::holds_alternative<std::vector<std::uint8_t>>(j.result)) {
-            const auto& bytes = std::get<std::vector<std::uint8_t>>(j.result);
-            http::response<http::string_body> r{http::status::ok, version};
-            r.set(http::field::server, "foxburrow-cpp/0.1");
-            r.set(http::field::content_type, "image/png");
-            r.set("X-Job-Id", job_id);
-            r.keep_alive(keep_alive);
-            r.body().assign(reinterpret_cast<const char*>(bytes.data()),
-                            bytes.size());
-            r.prepare_payload();
-            http::write(socket, r, ec);
-            return true;
-        }
-        if (std::holds_alternative<nlohmann::json>(j.result)) {
-            const auto& jb = std::get<nlohmann::json>(j.result);
-            auto res = make_json_response<http::string_body>(version, keep_alive, jb);
-            res.set("X-Job-Id", job_id);
-            http::write(socket, res, ec);
-            return true;
-        }
-        // monostate (no result bytes) → fall through to 202.
-        return false;
-    }
-    if (state == JobState::Failed) {
-        auto res = make_error_response(version, keep_alive,
-            http::status::internal_server_error,
-            j.error.empty() ? "job failed" : j.error,
-            "job_failed");
-        res.set("X-Job-Id", job_id);
-        http::write(socket, res, ec);
-        return true;
-    }
-    if (state == JobState::Cancelled) {
-        auto res = make_error_response(version, keep_alive,
-            http::status::gone, "job cancelled", "job_cancelled");
-        res.set("X-Job-Id", job_id);
-        http::write(socket, res, ec);
-        return true;
-    }
-    return false;   // still queued/running — caller falls back to 202
 }
 
 // Parse A1111-style <lora:name[:weight]> tags out of a prompt. Returns the
@@ -1758,13 +1613,31 @@ void handle_one_request(
                                 session->push_json(a);
                             } else if (type == "cancel") {
                                 const std::string jid = j.value("job_id", "");
-                                const bool ok = !jid.empty() && global_job_store().cancel(jid);
+                                bool ok = false;
+                                std::string reason;
+                                if (jid.empty()) {
+                                    reason = "missing job_id";
+                                } else if (auto jp =
+                                    foxburrow::v2::WorkQueue::instance().get_job(jid))
+                                {
+                                    const auto s = jp->state();
+                                    if (s == foxburrow::v2::JobState::Queued
+                                        || s == foxburrow::v2::JobState::Assigned)
+                                    {
+                                        foxburrow::v2::WorkQueue::instance().cancel(jid);
+                                        ok = true;
+                                    } else {
+                                        reason = "already past Queued";
+                                    }
+                                } else {
+                                    reason = "no such job";
+                                }
                                 nlohmann::json a;
                                 a["type"]   = "ack";
                                 a["of"]     = "cancel";
                                 a["job_id"] = jid;
                                 a["ok"]     = ok;
-                                if (!ok) a["reason"] = "missing or already past Queued";
+                                if (!ok) a["reason"] = reason;
                                 session->push_json(a);
                             } else if (type == "fetch_inventory") {
                                 ws_push_inventory(*session, dispatcher);
@@ -2286,17 +2159,15 @@ go.addEventListener('click', async () => {
                                        (path_only.rfind("/jobs/", 0) == 0);
             if (is_jobs_post) {
                 const std::string kind_str = path_only.substr(6);
-                auto& store = global_job_store();
-                auto& stats = global_traffic_stats();
 
-                // -------- v2 routing (?v2=1) ----------------------------
-                // When v2=1 is set, build a v2::Job, submit to the v2
-                // WorkQueue, and block on the result. This is the
-                // operator-visible bridge proving the v2 architecture
-                // executes real work. The legacy path below is unchanged.
+                // All POST /jobs go through the foxburrow-cpp architecture
+                // (WorkQueue + SchedulerDriver + per-Gpu GpuRunner). Each
+                // kind builds a typed Job subclass and submits to the
+                // central queue; the response blocks on completion (or
+                // wait_timeout) and streams the result bytes inline.
                 {
                     auto q = parse_query(target);
-                    if (get_or<int>(q, "v2", 0) != 0) {
+                    {
                         const auto write_v2_result = [&](
                             std::shared_ptr<foxburrow::v2::Job> j)
                         {
@@ -2446,108 +2317,13 @@ go.addEventListener('click', async () => {
                             if (ec || !req.keep_alive()) break;
                             continue;
                         }
-                        // Unhandled v2 kind → fall through to legacy.
                     }
                 }
-                // -------- end v2 routing --------------------------------
 
-                Job job;
-                bool kind_ok = false;
-                try {
-                    if (kind_str == "generate") {
-                        job.kind = JobKind::Generate;
-                        job.params = parse_generate_query(parse_query(target));
-                        kind_ok = true;
-                    } else if (kind_str == "img2img") {
-                        // Same shape as /jobs/generate, but the request body
-                        // is the init image (PNG/JPEG/WebP bytes) and the
-                        // query adds ?denoising_strength=0.0-1.0.
-                        auto q = parse_query(target);
-                        auto g = parse_generate_query(q);
-                        g.denoising_strength = get_or<float>(q, "denoising_strength", 0.75f);
-                        g.init_image.assign(
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()),
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()) + req.body().size());
-                        if (g.init_image.empty()) {
-                            throw std::runtime_error(
-                                "img2img: empty body (expected init image bytes)");
-                        }
-                        job.kind = JobKind::Generate;
-                        job.params = std::move(g);
-                        kind_ok = true;
-                    } else if (kind_str == "upscale") {
-                        auto q = parse_query(target);
-                        UpscaleParams p;
-                        p.upscaler_name        = get_or<std::string>(q, "upscaler", "");
-                        p.forced_engine        = get_or<std::string>(q, "engine", "");
-                        p.tile_size_override   = std::max(0, get_or<int>(q, "tile_size", 0));
-                        p.tile_pad             = std::max(0, get_or<int>(q, "tile_pad", 10));
-                        p.tile_batch_override  = std::max(0, get_or<int>(q, "tile_batch", 0));
-                        p.channels_last        = get_or<int>(q, "channels_last", 1) != 0;
-                        p.trt                  = get_or<int>(q, "trt", 1) != 0;
-                        p.input.assign(
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()),
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()) + req.body().size());
-                        job.kind = JobKind::Upscale;
-                        job.params = std::move(p);
-                        kind_ok = true;
-                    } else if (kind_str == "tag") {
-                        auto q = parse_query(target);
-                        TagParams p;
-                        p.tagger_name = get_or<std::string>(q, "model", "");
-                        p.threshold   = get_or<float>(q, "threshold", 0.2f);
-                        p.top_k       = std::max(1, get_or<int>(q, "top_k", 250));
-                        p.input.assign(
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()),
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()) + req.body().size());
-                        job.kind = JobKind::Tag;
-                        job.params = std::move(p);
-                        kind_ok = true;
-                    } else if (kind_str == "bgremove") {
-                        auto q = parse_query(target);
-                        BgremoveParams p;
-                        p.bgremover_name = get_or<std::string>(q, "model", "");
-                        p.output_format  = get_or<std::string>(q, "format", "rgba");
-                        p.input.assign(
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()),
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()) + req.body().size());
-                        job.kind = JobKind::Bgremove;
-                        job.params = std::move(p);
-                        kind_ok = true;
-                    } else if (kind_str == "caption") {
-                        auto q = parse_query(target);
-                        CaptionParams p;
-                        // Caption prompts come via query params; this keeps
-                        // the body a single image (no multipart). For
-                        // multi-line prompts, callers URL-encode newlines.
-                        if (auto it = q.find("system_prompt"); it != q.end()) {
-                            p.system_prompt = it->second;
-                        }
-                        if (auto it = q.find("user_prompt"); it != q.end()) {
-                            p.user_prompt = it->second;
-                        }
-                        p.max_new_tokens = std::max(1, get_or<int>(q, "max_new_tokens", 256));
-                        p.temperature    = get_or<double>(q, "temperature", 0.6);
-                        p.top_p          = get_or<double>(q, "top_p", 0.9);
-                        p.seed           = get_or<std::int64_t>(q, "seed", -1);
-                        p.input.assign(
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()),
-                            reinterpret_cast<const std::uint8_t*>(req.body().data()) + req.body().size());
-                        job.kind = JobKind::Caption;
-                        job.params = std::move(p);
-                        kind_ok = true;
-                    }
-                } catch (const std::exception& e) {
-                    http::response<http::string_body> r{http::status::bad_request, req.version()};
-                    r.set(http::field::content_type, "text/plain");
-                    r.body() = std::string("bad request: ") + e.what() + "\n";
-                    r.prepare_payload();
-                    http::write(socket, r, ec);
-                    if (ec || !req.keep_alive()) break;
-                    continue;
-                }
-                if (!kind_ok) {
-                    http::response<http::string_body> r{http::status::not_found, req.version()};
+                // Unknown POST /jobs/<kind>.
+                {
+                    http::response<http::string_body> r{
+                        http::status::not_found, req.version()};
                     r.set(http::field::content_type, "text/plain");
                     r.body() = "unknown job kind: " + kind_str + "\n";
                     r.prepare_payload();
@@ -2555,211 +2331,63 @@ go.addEventListener('click', async () => {
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
-
-                // Optional `?worker=N` override — forces placement to a
-                // specific worker, bypassing the scheduler's scoring.
-                // Mostly for benchmarking + ops. Negative or missing =
-                // let the scheduler decide.
-                {
-                    auto q = parse_query(target);
-                    const int w_override = get_or<int>(q, "worker", -1);
-                    if (w_override >= 0) {
-                        job.pinned_worker = w_override;
-                    }
-                }
-
-                // ---- Tag fast-path: 503 gate + central tagger queue + ----
-                // ---- default-blocking response                          ----
-                //
-                // Tagging is part of the moderation pipeline. We gate on
-                // explicit per-GPU provisioning (a tagger must appear in
-                // some GPU's `pinned_models` in foxburrow.ini); if no GPU
-                // is configured for tagging, return 503 immediately so
-                // callers don't queue forever.
-                //
-                // The submit path bypasses the main scheduler — tag jobs
-                // go straight into Dispatcher's central tagger queue,
-                // which routes to the worker's separate tagger lane (own
-                // thread + CUDA stream, runs concurrently with the main
-                // SDXL/upscale lane).
-                //
-                // Default `?wait=true` blocks the HTTP response until the
-                // job completes (or `wait_timeout` ms elapse, default
-                // 30 s — then we fall through to the standard 202
-                // response). `?wait=false` always returns 202 immediately.
-                if (job.kind == JobKind::Tag) {
-                    const auto& tp = std::get<TagParams>(job.params);
-                    if (!dispatcher.tagging_available()) {
-                        http::response<http::string_body> r{
-                            http::status::service_unavailable, req.version()};
-                        r.set(http::field::content_type, "application/json");
-                        r.body() = R"({"error":"tagging not available on this server: no GPU has a tagger model pinned in foxburrow.ini"})";
-                        r.prepare_payload();
-                        http::write(socket, r, ec);
-                        if (ec || !req.keep_alive()) break;
-                        continue;
-                    }
-                    const std::string resolved =
-                        dispatcher.resolve_pinned_tagger(tp.tagger_name);
-                    if (!dispatcher.tagger_model_available(resolved)) {
-                        http::response<http::string_body> r{
-                            http::status::service_unavailable, req.version()};
-                        r.set(http::field::content_type, "application/json");
-                        r.body() = std::string("{\"error\":\"requested tagger '") +
-                                   resolved + "' is not pinned on any GPU\"}";
-                        r.prepare_payload();
-                        http::write(socket, r, ec);
-                        if (ec || !req.keep_alive()) break;
-                        continue;
-                    }
-
-                    auto q = parse_query(target);
-                    const bool wait_flag =
-                        (get_or<std::string>(q, "wait", "true") != "false");
-                    const int wait_timeout_ms =
-                        std::max(1, get_or<int>(q, "wait_timeout", 30000));
-
-                    // Rewrite the tagger_name in the params to the resolved
-                    // pinned name BEFORE the job hits the store. Otherwise
-                    // run_tag's legacy resolve_tagger("") fallback would
-                    // pick its own alphabetical default (which may be
-                    // pinned somewhere else — or not pinned anywhere) and
-                    // we'd silently lazy-load a tagger the operator didn't
-                    // intend to provision.
-                    std::get<TagParams>(job.params).tagger_name = resolved;
-
-                    stats.on_submit(JobKind::Tag);
-                    const std::string id = store.insert(std::move(job));
-                    dispatcher.enqueue_tag(id);
-
-                    bool tag_replied = false;
-                    if (wait_flag) {
-                        // Poll every 25 ms up to wait_timeout_ms.
-                        const auto deadline = std::chrono::steady_clock::now()
-                                            + std::chrono::milliseconds(wait_timeout_ms);
-                        while (std::chrono::steady_clock::now() < deadline) {
-                            auto jv = store.get(id);
-                            if (!jv) break;
-                            const auto s = jv->state.load();
-                            if (s == JobState::Done) {
-                                nlohmann::json out;
-                                try {
-                                    const auto& r = std::get<nlohmann::json>(jv->result);
-                                    out = r;
-                                } catch (...) {
-                                    out = nlohmann::json::object();
-                                }
-                                write_json(out);
-                                tag_replied = true;
-                                break;
-                            }
-                            if (s == JobState::Failed) {
-                                http::response<http::string_body> r{
-                                    http::status::internal_server_error, req.version()};
-                                r.set(http::field::content_type, "application/json");
-                                r.body() = std::string("{\"error\":") +
-                                           nlohmann::json(jv->error).dump() +
-                                           ",\"job_id\":\"" + id + "\"}";
-                                r.prepare_payload();
-                                http::write(socket, r, ec);
-                                tag_replied = true;
-                                break;
-                            }
-                            if (s == JobState::Cancelled) break;
-                            std::this_thread::sleep_for(std::chrono::milliseconds(25));
-                        }
-                    }
-                    if (!tag_replied) {
-                        // wait=false, or wait timed out → standard 202+id.
-                        nlohmann::json out;
-                        out["job_id"]       = id;
-                        out["status"]       = "queued";
-                        auto jv = store.get(id);
-                        if (jv) out["submitted_at"] = job_to_json(*jv)["submitted_at"];
-                        auto res = make_json_response<http::string_body>(
-                            req.version(), req.keep_alive(), out);
-                        res.result(http::status::accepted);
-                        http::write(socket, res, ec);
-                    }
-                    if (ec || !req.keep_alive()) break;
-                    continue;
-                }
-
-                // queue_position: snapshot before insert so the response
-                // includes a rough sense of "how many ahead of me".
-                const std::size_t qpos =
-                    stats.queued(job.kind) + stats.in_flight(job.kind);
-                const auto job_kind = job.kind;   // captured before move
-                stats.on_submit(job.kind);
-                const std::string id = store.insert(std::move(job));
-
-                // === Universal wait semantics for /jobs/* ===
-                //
-                // Every job kind shares the same opt-in: `?wait=true|false`
-                // and `?wait_timeout=<ms>`. Defaults are per-kind (fast ops
-                // default to wait=true; long ops default to wait=false). On
-                // timely completion the caller gets the result inline; on
-                // failure 500 + JSON; on cancel 410; on timeout we fall
-                // through to the standard 202+job_id.
-                {
-                    auto q = parse_query(target);
-                    const bool wait_flag = parse_wait(q, wait_default_for(job_kind));
-                    const int wait_to = parse_wait_timeout(q);
-                    if (wait_flag) {
-                        wait_for_job_completion(store, id, wait_to);
-                        auto jv = store.get(id);
-                        if (jv && serve_completed_inline(*jv, id, req.version(),
-                                                         req.keep_alive(), socket, ec))
-                        {
-                            if (ec || !req.keep_alive()) break;
-                            continue;
-                        }
-                    }
-                }
-
-                nlohmann::json out;
-                out["job_id"]         = id;
-                out["kind"]           = job_kind_str(job_kind);
-                out["state"]          = "queued";
-                out["submitted_at"]   = job_to_json(*store.get(id))["submitted_at"];
-                out["queue_position"] = qpos;
-                auto res = make_json_response<http::string_body>(req.version(),
-                                                                 req.keep_alive(), out);
-                res.result(http::status::accepted);
-                http::write(socket, res, ec);
-                if (ec || !req.keep_alive()) break;
-                continue;
             }
+            // Helper: foxburrow::v2::Job → JSON shape used by /jobs endpoints.
+            auto v2_job_to_json = [](const foxburrow::v2::Job& j) {
+                nlohmann::json out;
+                out["job_id"] = j.id();
+                out["kind"]   = std::string(foxburrow::v2::to_string(j.kind()));
+                switch (j.state()) {
+                    case foxburrow::v2::JobState::Queued:    out["state"] = "queued"; break;
+                    case foxburrow::v2::JobState::Assigned:  out["state"] = "assigned"; break;
+                    case foxburrow::v2::JobState::Running:   out["state"] = "running"; break;
+                    case foxburrow::v2::JobState::Done:      out["state"] = "done"; break;
+                    case foxburrow::v2::JobState::Failed:    out["state"] = "failed"; break;
+                    case foxburrow::v2::JobState::Cancelled: out["state"] = "cancelled"; break;
+                }
+                out["progress"] = j.progress_pct();
+                if (auto p = j.pinned_gpu()) out["pinned_gpu"] = *p;
+                const auto& err = j.error_message();
+                if (!err.empty()) out["error"] = err;
+                const auto& rr = j.result();
+                if (j.state() == foxburrow::v2::JobState::Done
+                    && !rr.content_type.empty()) {
+                    out["content_type"] = rr.content_type;
+                    out["content_length"] = rr.bytes.size();
+                }
+                return out;
+            };
             if (is_jobs_get && path_only == "/jobs") {
-                auto& store = global_job_store();
                 auto q = parse_query(target);
-                std::optional<JobState> sf;
-                std::optional<JobKind>  kf;
+                std::optional<foxburrow::v2::JobState> sf;
+                std::optional<foxburrow::v2::JobKind>  kf;
                 if (auto it = q.find("state"); it != q.end()) {
                     const auto& s = it->second;
-                    if      (s == "queued")    sf = JobState::Queued;
-                    else if (s == "assigned")  sf = JobState::Assigned;
-                    else if (s == "running")   sf = JobState::Running;
-                    else if (s == "done")      sf = JobState::Done;
-                    else if (s == "failed")    sf = JobState::Failed;
-                    else if (s == "cancelled") sf = JobState::Cancelled;
+                    if      (s == "queued")    sf = foxburrow::v2::JobState::Queued;
+                    else if (s == "assigned")  sf = foxburrow::v2::JobState::Assigned;
+                    else if (s == "running")   sf = foxburrow::v2::JobState::Running;
+                    else if (s == "done")      sf = foxburrow::v2::JobState::Done;
+                    else if (s == "failed")    sf = foxburrow::v2::JobState::Failed;
+                    else if (s == "cancelled") sf = foxburrow::v2::JobState::Cancelled;
                 }
                 if (auto it = q.find("kind"); it != q.end()) {
                     const auto& s = it->second;
-                    if      (s == "generate") kf = JobKind::Generate;
-                    else if (s == "upscale")  kf = JobKind::Upscale;
-                    else if (s == "tag")      kf = JobKind::Tag;
-                    else if (s == "bgremove") kf = JobKind::Bgremove;
-                    else if (s == "caption")  kf = JobKind::Caption;
+                    if      (s == "generate") kf = foxburrow::v2::JobKind::Generate;
+                    else if (s == "upscale")  kf = foxburrow::v2::JobKind::Upscale;
+                    else if (s == "tag")      kf = foxburrow::v2::JobKind::Tag;
+                    else if (s == "bgremove") kf = foxburrow::v2::JobKind::Bgremove;
+                    else if (s == "caption")  kf = foxburrow::v2::JobKind::Caption;
                 }
                 nlohmann::json arr = nlohmann::json::array();
-                for (const auto& j : store.list(sf, kf)) arr.push_back(job_to_json(*j));
+                for (const auto& j :
+                     foxburrow::v2::WorkQueue::instance().list_jobs(sf, kf)) {
+                    arr.push_back(v2_job_to_json(*j));
+                }
                 if (!write_json(arr)) break;
                 if (!req.keep_alive()) break;
                 continue;
             }
             if ((is_jobs_get || is_jobs_del) && path_only.rfind("/jobs/", 0) == 0) {
-                auto& store = global_job_store();
                 const std::string rest = path_only.substr(6);
 
                 // /jobs/<id>/result vs /jobs/<id> vs DELETE /jobs/<id>
@@ -2773,9 +2401,7 @@ go.addEventListener('click', async () => {
                 }
 
                 // /jobs/<kind> with the wrong method (e.g. GET in a browser).
-                // Catch this BEFORE the 8-char check — "generate" and "bgremove"
-                // both happen to be 8 chars, which would otherwise fall through
-                // to store.get(<kind-name>) and return a confusing "no such job".
+                // Catch this BEFORE the id-shape check.
                 static const std::array<const char*, 6> kKinds =
                     {"generate", "img2img", "upscale", "tag", "bgremove", "caption"};
                 bool is_kind = false;
@@ -2786,7 +2412,7 @@ go.addEventListener('click', async () => {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::method_not_allowed,
                         "method not allowed: /jobs/" + id +
-                        " accepts POST; use GET /jobs/<8-char-id> to query an existing job",
+                        " accepts POST; use GET /jobs/<id> to query an existing job",
                         "method_not_allowed");
                     r.set("Allow", "POST");
                     http::write(socket, r, ec);
@@ -2794,51 +2420,7 @@ go.addEventListener('click', async () => {
                     continue;
                 }
 
-                if (id.size() != 8) {
-                    auto r = make_error_response(req.version(), req.keep_alive(),
-                        http::status::not_found,
-                        "bad job id (expected 8 chars)",
-                        "bad_job_id");
-                    http::write(socket, r, ec);
-                    if (ec || !req.keep_alive()) break;
-                    continue;
-                }
-
-                if (is_jobs_del) {
-                    auto jp_pre = store.get(id);
-                    if (!jp_pre) {
-                        auto r = make_error_response(req.version(), req.keep_alive(),
-                            http::status::not_found, "no such job", "no_such_job");
-                        http::write(socket, r, ec);
-                        if (ec || !req.keep_alive()) break;
-                        continue;
-                    }
-                    const bool ok = store.cancel(id);
-                    if (!ok) {
-                        auto r = make_error_response(req.version(), req.keep_alive(),
-                            http::status::conflict,
-                            "cannot cancel (already past Queued)",
-                            "cancel_too_late");
-                        http::write(socket, r, ec);
-                        if (ec || !req.keep_alive()) break;
-                        continue;
-                    }
-                    // Compensate the counters — Scheduler::on_cancelled is
-                    // for path where state was already Queued; here we are
-                    // the source of truth.
-                    if (auto j = store.get(id)) {
-                        global_traffic_stats().on_cancelled(j->kind);
-                    }
-                    http::response<http::string_body> r{http::status::ok, req.version()};
-                    r.set(http::field::content_type, "application/json");
-                    r.body() = nlohmann::json{{"job_id", id}, {"status", "cancelled"}}.dump();
-                    r.prepare_payload();
-                    http::write(socket, r, ec);
-                    if (ec || !req.keep_alive()) break;
-                    continue;
-                }
-
-                auto jp = store.get(id);
+                auto jp = foxburrow::v2::WorkQueue::instance().get_job(id);
                 if (!jp) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::not_found, "no such job", "no_such_job");
@@ -2847,68 +2429,74 @@ go.addEventListener('click', async () => {
                     continue;
                 }
 
-                if (!want_result) {
-                    if (!write_json(job_to_json(*jp))) break;
-                    if (!req.keep_alive()) break;
-                    continue;
-                }
-
-                // /result — depends on state + result variant
-                const auto state = jp->state.load();
-                if (state == JobState::Failed) {
-                    auto r = make_error_response(req.version(), req.keep_alive(),
-                        http::status::internal_server_error,
-                        "job failed: " + jp->error, "job_failed");
+                if (is_jobs_del) {
+                    const auto s = jp->state();
+                    if (s != foxburrow::v2::JobState::Queued
+                        && s != foxburrow::v2::JobState::Assigned)
+                    {
+                        auto r = make_error_response(req.version(), req.keep_alive(),
+                            http::status::conflict,
+                            "cannot cancel (already past Queued)",
+                            "cancel_too_late");
+                        http::write(socket, r, ec);
+                        if (ec || !req.keep_alive()) break;
+                        continue;
+                    }
+                    foxburrow::v2::WorkQueue::instance().cancel(id);
+                    http::response<http::string_body> r{
+                        http::status::ok, req.version()};
+                    r.set(http::field::content_type, "application/json");
+                    r.body() = nlohmann::json{
+                        {"job_id", id}, {"status", "cancelled"}}.dump();
+                    r.prepare_payload();
                     http::write(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
-                if (state != JobState::Done) {
-                    // Not ready yet — surface the current state so the client
-                    // can poll. Standard "still processing" is 202.
-                    auto j = job_to_json(*jp);
-                    auto res = make_json_response<http::string_body>(req.version(),
-                                                                     req.keep_alive(), j);
+
+                if (!want_result) {
+                    if (!write_json(v2_job_to_json(*jp))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+
+                // /result — depends on state + result bytes.
+                const auto state = jp->state();
+                if (state == foxburrow::v2::JobState::Failed) {
+                    auto r = make_error_response(req.version(), req.keep_alive(),
+                        http::status::internal_server_error,
+                        "job failed: " + jp->error_message(), "job_failed");
+                    http::write(socket, r, ec);
+                    if (ec || !req.keep_alive()) break;
+                    continue;
+                }
+                if (state != foxburrow::v2::JobState::Done) {
+                    auto j = v2_job_to_json(*jp);
+                    auto res = make_json_response<http::string_body>(
+                        req.version(), req.keep_alive(), j);
                     res.result(http::status::accepted);
                     http::write(socket, res, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
-                if (jp->result_evicted.load()) {
+                const auto& rr = jp->result();
+                if (rr.bytes.empty()) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
-                        http::status::gone,
-                        "result evicted from in-memory cache",
-                        "result_evicted");
-                    r.set("X-Result-Evicted", "1");
+                        http::status::internal_server_error,
+                        "result bytes empty despite state=done",
+                        "result_empty");
                     http::write(socket, r, ec);
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
-                // Dispatch on variant
-                bool wrote = false;
-                std::visit([&](auto& body) {
-                    using T = std::decay_t<decltype(body)>;
-                    if constexpr (std::is_same_v<T, std::vector<std::uint8_t>>) {
-                        http::response<http::vector_body<std::uint8_t>> r{http::status::ok, req.version()};
-                        r.set(http::field::content_type, "image/png");
-                        r.body() = body;  // copy — result stays in store for re-poll
-                        r.prepare_payload();
-                        http::write(socket, r, ec);
-                        wrote = true;
-                    } else if constexpr (std::is_same_v<T, nlohmann::json>) {
-                        auto res = make_json_response<http::string_body>(req.version(),
-                                                                          req.keep_alive(), body);
-                        http::write(socket, res, ec);
-                        wrote = true;
-                    }
-                }, const_cast<JobResult&>(jp->result));
-                if (!wrote) {
-                    http::response<http::string_body> r{http::status::internal_server_error, req.version()};
-                    r.set(http::field::content_type, "text/plain");
-                    r.body() = "result variant empty despite state=done\n";
-                    r.prepare_payload();
-                    http::write(socket, r, ec);
-                }
+                http::response<http::vector_body<std::uint8_t>> r{
+                    http::status::ok, req.version()};
+                r.set(http::field::content_type,
+                      rr.content_type.empty() ? "application/octet-stream"
+                                              : rr.content_type);
+                r.body() = rr.bytes;   // copy — job stays in queue
+                r.prepare_payload();
+                http::write(socket, r, ec);
                 if (ec || !req.keep_alive()) break;
                 continue;
             }
@@ -3272,7 +2860,8 @@ struct HttpServer::Impl {
     }
 };
 
-HttpServer::HttpServer(Dispatcher& dispatcher, uint16_t port, int io_threads,
+HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
+                       uint16_t port, int io_threads,
                        std::string api_token)
     : dispatcher_(dispatcher), port_(port), io_threads_(io_threads),
       api_token_(std::move(api_token)),
@@ -3282,47 +2871,69 @@ HttpServer::HttpServer(Dispatcher& dispatcher, uint16_t port, int io_threads,
     // WS to all sessions subscribed to the `status` topic. Sleeping
     // 5s heartbeat + immediate wake on every job state transition.
     StatusBroadcaster::get().install(&dispatcher_);
-    // Let the dispatcher tickle the broadcaster directly when a worker
-    // quarantines/recovers. Without this hook the next periodic push
-    // (up to 5 s heartbeat) is the bot's only signal — too slow when
-    // we want the bot to stop routing the very next dispatch tick.
     dispatcher_.set_status_dirty_hook([]{
         StatusBroadcaster::get().notify_dirty();
     });
 
-    // Wire JobStore → WebSocket. Three things happen on every event:
-    //   1. Broadcast a `job_event` frame to the catch-all `jobs` topic
-    //      and the per-id `job:<id>` topic, so any subscriber sees the
-    //      lifecycle progression in real time.
-    //   2. On TERMINAL transitions (Done / Failed / Cancelled), look up
-    //      the submitting WS session (if any) and deliver `result_ready`
-    //      point-to-point — text frame + optional binary attachment for
-    //      image results, inline JSON for tag/caption.
-    //   3. Wake the StatusBroadcaster so the bot's slot mirror
-    //      reconverges within the debounce window. In_flight changes
-    //      whenever a job transitions Assigned/Done/Failed/Cancelled.
-    global_job_store().register_event_callback(
-        [](const JobStore::JobEvent& ev) {
-            const std::string frame = ws_format_job_event(ev);
-            WSManager::get().broadcast({"jobs", "job:" + ev.id}, frame);
-
-            if (ev.new_state == JobState::Done ||
-                ev.new_state == JobState::Failed ||
-                ev.new_state == JobState::Cancelled)
-            {
-                if (auto info = WSManager::get().pop_submitter(ev.id)) {
-                    if (auto sp = info->session.lock()) {
-                        ws_push_result_ready(*sp, *info, ev.id);
-                    }
-                }
+    // Wire foxburrow EventBus → WebSocket. Every Job lifecycle event
+    // (submitted / assigned / done / failed) is mirrored as a
+    // `job_event` frame on the catch-all `jobs` topic and the per-id
+    // `job:<id>` topic; terminal transitions also push `result_ready`
+    // point-to-point to the submitting session.
+    auto frame_for = [](const std::string& id, const std::string& kind,
+                        const std::string& state,
+                        const std::string& extra = "") {
+        nlohmann::json f;
+        f["type"]   = "job_event";
+        f["job_id"] = id;
+        f["kind"]   = kind;
+        f["state"]  = state;
+        if (!extra.empty()) f["extra"] = extra;
+        return f.dump();
+    };
+    bus.subscribe<JobSubmitted>([frame_for](const JobSubmitted& ev) {
+        auto j = foxburrow::v2::WorkQueue::instance().get_job(ev.job_id);
+        const std::string kind =
+            j ? std::string(foxburrow::v2::to_string(j->kind())) : "?";
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, kind, "queued"));
+        StatusBroadcaster::get().notify_dirty();
+    });
+    bus.subscribe<JobAssigned>([frame_for](const JobAssigned& ev) {
+        auto j = foxburrow::v2::WorkQueue::instance().get_job(ev.job_id);
+        const std::string kind =
+            j ? std::string(foxburrow::v2::to_string(j->kind())) : "?";
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, kind, "assigned",
+                      std::to_string(ev.gpu_index)));
+        StatusBroadcaster::get().notify_dirty();
+    });
+    bus.subscribe<JobDone>([frame_for](const JobDone& ev) {
+        auto j = foxburrow::v2::WorkQueue::instance().get_job(ev.job_id);
+        const std::string kind =
+            j ? std::string(foxburrow::v2::to_string(j->kind())) : "?";
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, kind, "done"));
+        if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
+            if (auto sp = info->session.lock()) {
+                ws_push_result_ready(*sp, *info, ev.job_id);
             }
-
-            // Anything that touches in_flight counters is interesting to
-            // the capacity broadcaster: assignment, completion, failure,
-            // cancel. The Queued→Queued sentinel that fires on insert is
-            // also useful because queue_depth bumps.
-            StatusBroadcaster::get().notify_dirty();
-        });
+        }
+        StatusBroadcaster::get().notify_dirty();
+    });
+    bus.subscribe<JobFailed>([frame_for](const JobFailed& ev) {
+        auto j = foxburrow::v2::WorkQueue::instance().get_job(ev.job_id);
+        const std::string kind =
+            j ? std::string(foxburrow::v2::to_string(j->kind())) : "?";
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, kind, "failed", ev.error));
+        if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
+            if (auto sp = info->session.lock()) {
+                ws_push_result_ready(*sp, *info, ev.job_id);
+            }
+        }
+        StatusBroadcaster::get().notify_dirty();
+    });
 }
 
 HttpServer::~HttpServer() { stop(); }

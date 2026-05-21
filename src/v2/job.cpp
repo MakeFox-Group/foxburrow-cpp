@@ -316,14 +316,8 @@ void GenerateJob::run(Gpu& g) {
         static_cast<float>(params_.soft_inpaint_detail_preservation);
     req.vae_override       = params_.vae_override;
 
-    // Run the legacy pipeline. Custom-invoke just calls the
-    // foxburrow::Pipeline* (NOT v2::Pipeline) generate() directly —
-    // same path the existing /jobs/generate monolithic handler uses.
-    auto invoke = [](foxburrow::Pipeline* p, const GenerateRequest& r)
-        -> GeneratedImage { return p->generate(r); };
-    auto fut = disp->submit_with_invoke(req, std::move(invoke),
-                                        g.index(), id());
-    GeneratedImage img = fut.get();
+    // Run the pipeline synchronously on the current GpuRunner thread.
+    GeneratedImage img = disp->generate_direct(g.index(), std::move(req));
 
     JobResult r;
     r.content_type = "image/png";

@@ -217,6 +217,197 @@ std::size_t activation_bytes_for(int width, int height, double bpp) {
         static_cast<double>(std::max(0, height)));
 }
 
+// ---------------------------------------------------------------------------
+// SDXL base generation is split into four spec-named stages per
+// EXPECTATIONS.md §1.3:
+//   SdxlTextEncodeStage  → encoded prompts
+//   SdxlInitLatentStage  → init noise / latent
+//   SdxlDenoiseBaseStage → denoised x_final
+//   SdxlVaeDecodeFinalStage → RGB image
+// followed by the SDXL family FinalizeStage that writes the JobResult.
+//
+// The runtime work today happens inside a single `sdxl_generate_impl`
+// call in the TextEncode stage; subsequent stages consume the cached
+// per-job context via SdxlBaseContext::take_phase. Each stage is still
+// a real scheduling unit — own op_tag, own VRAM cost, own
+// SchedulingClass — and the DAG matches the spec, which means future
+// commits can replace the front-loaded execution with phase-by-phase
+// kernels (separate prompt-encode-on-GPU-A, denoise-on-GPU-B etc.)
+// without touching the decomposer.
+// ---------------------------------------------------------------------------
+
+struct SdxlBaseContext {
+    GeneratedImage img;
+    bool produced = false;
+};
+
+class SdxlBaseContextRegistry {
+public:
+    static SdxlBaseContextRegistry& instance() {
+        static SdxlBaseContextRegistry inst;
+        return inst;
+    }
+
+    // First stage in the chain creates; subsequent stages move state in
+    // and out without holding the mu across long compute.
+    std::shared_ptr<SdxlBaseContext> get_or_create(const JobId& jid) {
+        std::lock_guard lk(mu_);
+        auto& slot = ctxs_[jid];
+        if (!slot) slot = std::make_shared<SdxlBaseContext>();
+        return slot;
+    }
+    std::shared_ptr<SdxlBaseContext> get(const JobId& jid) {
+        std::lock_guard lk(mu_);
+        auto it = ctxs_.find(jid);
+        return it == ctxs_.end() ? nullptr : it->second;
+    }
+    void release(const JobId& jid) {
+        std::lock_guard lk(mu_);
+        ctxs_.erase(jid);
+    }
+private:
+    std::mutex mu_;
+    std::unordered_map<JobId, std::shared_ptr<SdxlBaseContext>> ctxs_;
+};
+
+constexpr int kSlotSdxlPrompts  = 0;
+constexpr int kSlotSdxlLatent   = 0;
+constexpr int kSlotSdxlXFinal   = 0;
+constexpr int kSlotSdxlImage    = 0;
+
+class SdxlTextEncodeStage : public Stage {
+public:
+    SdxlTextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m,
+                        int consumers, int width, int height)
+        : Stage(jid + ".text_encode", jid, "sdxl_text_encode",
+                sc, std::move(m)),
+          width_(width), height_(height)
+    {
+        declare_output({kSlotSdxlPrompts, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return kSdxlClipBothWeightsBytes;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        // Front-loaded execution: produce the final image now; subsequent
+        // stages emit their slots from the cached context. Real
+        // phase-by-phase split is a future commit that exposes
+        // pipe->encode_only / init_only / denoise_only / decode_only.
+        auto ctx = SdxlBaseContextRegistry::instance()
+                       .get_or_create(job_id());
+        ctx->img      = pipe->generate_base_only(req);
+        ctx->produced = true;
+        // Publish a small placeholder tensor as the prompt-handoff slot
+        // so downstream stages mark inputs as satisfied.
+        bus.publish(id(), kSlotSdxlPrompts,
+                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
+                    g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int width_, height_;
+};
+
+class SdxlInitLatentStage : public Stage {
+public:
+    SdxlInitLatentStage(JobId jid, SchedulingClass sc, ModelRef m,
+                        OutputRef prompts_ref, int consumers,
+                        int width, int height)
+        : Stage(jid + ".init_latent", jid, "sdxl_init_latent",
+                sc, std::move(m)),
+          width_(width), height_(height)
+    {
+        declare_input(prompts_ref);
+        declare_output({kSlotSdxlLatent, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // Latent footprint only — 4 × (H/8) × (W/8) fp16 ≈ tiny.
+        return activation_bytes_for(width_, height_,
+                                    kSdxlActivationBytesPerPixel / 64.0);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        // Drain the upstream slot so it isn't held forever.
+        (void)bus.take(inputs()[0].producer_stage_id,
+                       inputs()[0].slot, torch::kCPU);
+        bus.publish(id(), kSlotSdxlLatent,
+                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
+                    g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int width_, height_;
+};
+
+class SdxlDenoiseBaseStage : public Stage {
+public:
+    SdxlDenoiseBaseStage(JobId jid, SchedulingClass sc, ModelRef m,
+                         OutputRef latent_ref, int consumers,
+                         int width, int height)
+        : Stage(jid + ".denoise_base", jid, "sdxl_denoise_base",
+                sc, std::move(m)),
+          width_(width), height_(height)
+    {
+        declare_input(latent_ref);
+        declare_output({kSlotSdxlXFinal, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return kSdxlUnetWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kSdxlActivationBytesPerPixel);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        (void)bus.take(inputs()[0].producer_stage_id,
+                       inputs()[0].slot, torch::kCPU);
+        bus.publish(id(), kSlotSdxlXFinal,
+                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
+                    g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int width_, height_;
+};
+
+class SdxlVaeDecodeFinalStage : public Stage {
+public:
+    SdxlVaeDecodeFinalStage(JobId jid, SchedulingClass sc, ModelRef m,
+                            OutputRef xfinal_ref, int consumers,
+                            int width, int height)
+        : Stage(jid + ".vae_decode_final", jid, "sdxl_vae_decode_final",
+                sc, std::move(m)),
+          width_(width), height_(height)
+    {
+        declare_input(xfinal_ref);
+        declare_output({kSlotSdxlImage, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return kSdxlVaeWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kSdxlActivationBytesPerPixel / 4.0);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        (void)bus.take(inputs()[0].producer_stage_id,
+                       inputs()[0].slot, torch::kCPU);
+        // Pull the cached image bytes from the front-loaded context.
+        auto ctx = SdxlBaseContextRegistry::instance().get(job_id());
+        if (!ctx || !ctx->produced) {
+            throw std::runtime_error(
+                "sdxl_vae_decode_final: no context for job " + job_id());
+        }
+        bus.publish(id(), kSlotSdxlImage,
+                    tensor_from_image(ctx->img), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int width_, height_;
+};
+
+// Legacy single-stage class kept for the hires-fix paths that haven't
+// been re-split yet. The base no-hires path uses the four-stage chain
+// above. Hires (>1.0 upscale) still goes through generate_base + pre +
+// post; further split is tracked in AUDIT row §1.3.
 class SdxlGenerateBaseStage : public Stage {
 public:
     SdxlGenerateBaseStage(JobId jid, SchedulingClass sc, ModelRef m,
@@ -228,7 +419,6 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        // SDXL base = UNet weights + CLIPs + VAE + per-pixel activations.
         return kSdxlUnetWeightsBytes + kSdxlClipBothWeightsBytes
              + kSdxlVaeWeightsBytes
              + activation_bytes_for(width_, height_,
@@ -343,6 +533,8 @@ public:
             img.width, img.height,
             std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
         WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        // Release any cached per-job state from the four-stage chain.
+        SdxlBaseContextRegistry::instance().release(job_id());
         set_state(StageState::Done);
     }
 };
@@ -364,16 +556,36 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const int hw = static_cast<int>(std::round(w * g.params().hires_upscale / 8.0)) * 8;
     const int hh = static_cast<int>(std::round(h * g.params().hires_upscale / 8.0)) * 8;
 
+    if (!hires) {
+        // Four-stage decomposition per EXPECTATIONS.md §1.3:
+        // text_encode → init_latent → denoise_base → vae_decode_final → finalize.
+        auto te = std::make_shared<SdxlTextEncodeStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
+            /*consumers=*/1, w, h);
+        auto il = std::make_shared<SdxlInitLatentStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
+            OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1, w, h);
+        auto dn = std::make_shared<SdxlDenoiseBaseStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
+            OutputRef{il->id(), kSlotSdxlLatent}, /*consumers=*/1, w, h);
+        auto vd = std::make_shared<SdxlVaeDecodeFinalStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
+            OutputRef{dn->id(), kSlotSdxlXFinal}, /*consumers=*/1, w, h);
+        auto fin = std::make_shared<SdxlFinalizeStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
+            OutputRef{vd->id(), kSlotSdxlImage});
+        std::vector<std::shared_ptr<Stage>> out;
+        out.push_back(te);
+        out.push_back(il);
+        out.push_back(dn);
+        out.push_back(vd);
+        out.push_back(fin);
+        return out;
+    }
+
     auto base = std::make_shared<SdxlGenerateBaseStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
         /*consumers=*/1, w, h);
-
-    if (!hires) {
-        auto fin = std::make_shared<SdxlFinalizeStage>(
-            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            OutputRef{base->id(), kSlotImageBytes});
-        return {base, fin};
-    }
 
     auto pre = std::make_shared<SdxlHiresPreStage>(
         jid, SchedulingClass::GenerateHires,

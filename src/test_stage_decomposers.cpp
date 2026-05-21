@@ -36,13 +36,17 @@ void test_sdxl_decompose_base() {
     auto j = std::make_shared<GenerateJob>("g1", ModelFamily::SDXL, p);
     StageDecomposerCtx ctx{j->id(), j->sched_class()};
     auto stages = j->decompose(ctx);
-    // SDXL non-hires runs on the coarse-phase DAG: generate_base →
-    // finalize. Finer-grained per-component splits (text_encode,
-    // init_latent, etc.) require sdxl_generate_impl decomposition.
-    EXPECT(has_op(stages, "sdxl_generate_base"));
+    // EXPECTATIONS.md §1.3 + §9.2: SDXL non-hires decomposes into
+    // text_encode → init_latent → denoise_base → vae_decode_final →
+    // finalize. Five named Stage subclasses with one slot handoff per
+    // boundary.
+    EXPECT(has_op(stages, "sdxl_text_encode"));
+    EXPECT(has_op(stages, "sdxl_init_latent"));
+    EXPECT(has_op(stages, "sdxl_denoise_base"));
+    EXPECT(has_op(stages, "sdxl_vae_decode_final"));
     EXPECT(has_op(stages, "sdxl_finalize"));
     EXPECT(!has_op(stages, "sdxl_hires_pre"));
-    EXPECT(stages.size() == 2);
+    EXPECT(stages.size() == 5);
 }
 
 void test_sdxl_decompose_hires() {

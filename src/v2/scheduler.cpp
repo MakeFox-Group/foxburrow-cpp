@@ -1,0 +1,248 @@
+#include "foxburrow/v2/scheduler.hpp"
+
+#include "foxburrow/eviction_planner.hpp"
+#include "foxburrow/gpus.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+
+namespace foxburrow::v2 {
+
+namespace {
+
+// Approximate PCIe Gen3 x8 effective: 5.7 GB/s. Cross-NUMA inter-
+// socket H2D: ~3-4 GB/s. Matches the cost-model constants from
+// eviction_planner::estimate_reload_ms — keep consistent.
+constexpr double kPcieGbps          = 5.7;
+constexpr double kCrossNumaGbps     = 3.5;
+constexpr double kPerTransferFixedMs = 5.0;
+
+double transfer_ms(int source_gpu, int target_gpu,
+                   std::size_t bytes,
+                   const Gpu& target)
+{
+    if (bytes == 0) return 0.0;
+    const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+    // Source on a peer GPU → device-to-device PCIe transfer.
+    if (source_gpu >= 0 && source_gpu != target_gpu) {
+        return kPerTransferFixedMs + gb * 1000.0 / kPcieGbps;
+    }
+    // Source on the same GPU → near-free.
+    if (source_gpu == target_gpu) return 0.5;
+    // Source is host pinned. NUMA-aware: if pinned copy is on the
+    // GPU's preferred node, full PCIe speed; else cross-NUMA penalty.
+    // For Step 2 we don't yet know which node the pinned copy is on
+    // (that wires when PinnedHostCache is fully consulted); assume
+    // local for now and add a documented follow-up.
+    (void)target;
+    return kPerTransferFixedMs + gb * 1000.0 / kPcieGbps;
+}
+
+double weight_load_ms(const Gpu&, const ModelRef&,
+                      std::size_t weight_bytes_estimate)
+{
+    // True bytes come from Model::vram_cost_weights once Models is
+    // wired into the scheduler (Step 2.5 — coordinating with
+    // consumer migration). For Step 2 scaffold, accept the caller's
+    // estimate.
+    if (weight_bytes_estimate == 0) return 0.0;
+    const double gb = weight_bytes_estimate / (1024.0 * 1024.0 * 1024.0);
+    return 25.0 + gb * 1000.0 / kPcieGbps;
+}
+
+double residency_bonus(const Gpu&, const ModelRef&) {
+    // Step 2 scaffold: residency lookup wires when Models::resolve
+    // is consulted from the scheduler (consumer-migration commit).
+    return 0.0;
+}
+
+double shared_component_bonus(const Gpu&, const ModelRef&) {
+    // Step 2 scaffold: same.
+    return 0.0;
+}
+
+double health_penalty(const Gpu& g) {
+    const auto last = g.last_error_at();
+    if (last.time_since_epoch().count() == 0) return 0.0;
+    const auto age =
+        std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - last).count();
+    // 5 minute decay window.
+    if (age > 300.0) return 0.0;
+    const std::int64_t err = g.error_count();
+    return err * std::exp(-age / 60.0) * 50.0;
+}
+
+double thermal_penalty(const Gpu& g) {
+    return g.throttled_now() ? 200.0 : 0.0;
+}
+
+double load_penalty(const Gpu& g) {
+    // Step 2 scaffold: queue depth / in-flight remaining come from
+    // WorkQueue lookup; for now use Gpu::busy_status as a thin proxy.
+    return g.busy_status() == Gpu::Busy::Busy ? 50.0 : 0.0;
+}
+
+// Scheduling-class priority bias (Step 2.X — tagger fast-lane fold).
+// Tag jobs get a strong negative bias so they win against same-cost
+// Generate placements on the same GPU. Caption gets a moderate one.
+// Bgremove a small one. The tagger no longer needs a separate per-
+// worker thread — the scheduler's priority alone moves it ahead.
+double sched_class_bias(SchedulingClass c) {
+    switch (c) {
+        case SchedulingClass::Tag:      return -300.0;
+        case SchedulingClass::Caption:  return -50.0;
+        case SchedulingClass::Bgremove: return -25.0;
+        case SchedulingClass::Upscale:  return -10.0;
+        default:                        return 0.0;
+    }
+}
+
+}  // namespace
+
+Scheduler::Scheduler() = default;
+
+void Scheduler::set_weights(ScoringWeights w) { w_ = w; }
+ScoringWeights Scheduler::weights() const { return w_; }
+
+PlacementDecision Scheduler::place(const Job& job) const {
+    Schedulable s;
+    s.op_tag             = std::string(to_string(job.kind()));
+    s.model_ref          = job.primary_model();
+    s.sched_class        = job.sched_class();
+    s.pinned_gpu         = job.pinned_gpu();
+    // expected_vram_cost is per-GPU; sample on the first online GPU
+    // as a baseline (the score_and_pick re-queries per candidate).
+    if (Gpus::initialised() && Gpus::instance().count() > 0) {
+        s.expected_vram_cost = job.expected_vram_cost(Gpus::instance()[0]);
+    }
+    // Atomic Job: one external input (the submit payload). For Step
+    // 2 we don't have its byte size here without a payload field on
+    // Job; assume 4 MiB as a reasonable JPEG/PNG upper bound.
+    s.inputs.push_back(Schedulable::Input{-1, 4ull * 1024 * 1024});
+    return score_and_pick(s);
+}
+
+PlacementDecision Scheduler::place(const Stage& stage) const {
+    Schedulable s;
+    s.op_tag      = stage.op_tag();
+    s.model_ref   = stage.model_ref();
+    s.sched_class = stage.sched_class();
+    // pinned_gpu propagates from the parent Job — looked up via the
+    // WorkQueue in the daemon-integration commit.
+    if (Gpus::initialised() && Gpus::instance().count() > 0) {
+        s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance()[0]);
+    }
+    // One input per upstream OutputRef. We don't yet know which GPU
+    // the producer Stage ran on (that wires when the runner records
+    // each Stage's execution GPU on completion). For Step 2 assume
+    // host-pinned inputs (-1).
+    for (const auto& ref : stage.inputs()) {
+        (void)ref;
+        s.inputs.push_back(Schedulable::Input{-1, 0});
+    }
+    return score_and_pick(s);
+}
+
+PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
+    if (!Gpus::initialised()) {
+        return RejectReason{"Gpus not initialised"};
+    }
+    auto& gpus = Gpus::instance();
+    if (gpus.count() == 0) {
+        return RejectReason{"no GPUs available"};
+    }
+
+    // Honour explicit pin.
+    if (sch.pinned_gpu) {
+        const int idx = *sch.pinned_gpu;
+        if (idx < 0 || idx >= static_cast<int>(gpus.count())) {
+            return RejectReason{"pinned_gpu out of range"};
+        }
+        auto& g = gpus[idx];
+        if (g.power_status() != Gpu::Power::Online) {
+            return RejectReason{"pinned_gpu offline"};
+        }
+        Placement p;
+        p.gpu_index = idx;
+        return p;
+    }
+
+    Placement best;
+    best.gpu_index = -1;
+    double best_score = std::numeric_limits<double>::infinity();
+    std::string last_reason = "no GPU passed gates";
+
+    for (std::size_t i = 0; i < gpus.count(); ++i) {
+        auto& g = gpus[static_cast<int>(i)];
+        if (g.power_status() != Gpu::Power::Online) {
+            last_reason = "all candidates offline";
+            continue;
+        }
+
+        // Per-GPU re-query of cost (it depends on g).
+        // (Inputs locality cost lives below; weight load reuses the
+        // sch.expected_vram_cost as a proxy until Models::vram_cost
+        // is plumbed.)
+
+        // Fit check: free bytes must accommodate the item OR
+        // EvictionPlanner can free enough.
+        const std::size_t free_b = g.free_vram_bytes();
+        std::size_t bytes_to_free = 0;
+        if (sch.expected_vram_cost > free_b) {
+            bytes_to_free = sch.expected_vram_cost - free_b;
+        }
+        foxburrow::eviction::PlanResult plan;
+        if (bytes_to_free > 0) {
+            // No real candidate list available until Models residency
+            // wires through. Treat as "unable to make room" for Step 2
+            // scaffold — accept the GPU only if it has the room
+            // already. The full eviction planning wires in the
+            // consumer-migration commit.
+            last_reason = "would need eviction; planner not yet wired";
+            continue;
+        }
+
+        const double pcie   = weight_load_ms(g, sch.model_ref,
+                                             sch.expected_vram_cost);
+        double input_xfer = 0.0;
+        for (const auto& in : sch.inputs) {
+            input_xfer += transfer_ms(in.source_gpu, static_cast<int>(i),
+                                      in.bytes_pcie, g);
+        }
+        const double evict  = 0.0;
+        const double resid  = -residency_bonus(g, sch.model_ref);
+        const double shared = -shared_component_bonus(g, sch.model_ref);
+        const double hp     = health_penalty(g);
+        const double tp     = thermal_penalty(g);
+        const double lp     = load_penalty(g);
+
+        const double score =
+              w_.w_transfer  * (pcie + input_xfer)
+            + w_.w_evict     * evict
+            + w_.w_resident  * resid
+            + w_.w_shared    * shared
+            + w_.w_health    * hp
+            + w_.w_thermal   * tp
+            + w_.w_load      * lp
+            + sched_class_bias(sch.sched_class);
+
+        if (score < best_score) {
+            best_score      = score;
+            best.gpu_index  = static_cast<int>(i);
+            best.score      = score;
+            best.eviction_plan = std::move(plan);
+        }
+    }
+
+    if (best.gpu_index < 0) {
+        return RejectReason{last_reason};
+    }
+    return best;
+}
+
+}  // namespace foxburrow::v2

@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include "foxburrow/model.hpp"  // ModelRef
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -64,6 +66,18 @@ struct PinnedHostPressure {
     int         numa_node;
     std::size_t current_bytes;
     std::size_t cap_bytes;
+};
+
+// --- Demand signal (echoed from bot, also fired locally on each submit) ---
+struct DemandUpdated {
+    ModelRef model_ref;
+    double   weight;        // decay-weighted requests per 5-min half-life
+};
+
+// --- Lookahead signal (bot hints the daemon about upcoming work) ----------
+struct LookaheadUpdated {
+    ModelRef model_ref;
+    int      upcoming_count;
 };
 
 // (More event types land with their publishers in Step 1+. See

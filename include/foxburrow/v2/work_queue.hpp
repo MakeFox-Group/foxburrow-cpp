@@ -1,0 +1,89 @@
+// v2::WorkQueue — single queue with two ports (Jobs + Stages).
+//
+// Per ARCHITECTURE.md §1.7. Replaces foxburrow::JobStore (job_store.hpp)
+// + foxburrow::StageScheduler (stage_scheduler.hpp) when consumers
+// finish migrating. For now coexists in foxburrow::v2.
+
+#pragma once
+
+#include "foxburrow/event_bus.hpp"
+#include "foxburrow/v2/job.hpp"
+#include "foxburrow/v2/stage.hpp"
+
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace foxburrow::v2 {
+
+// Result of a Stage's output publication, looked up by downstream
+// stages via OutputRef. The bus stores actual tensors; this is the
+// per-stage state the WorkQueue tracks (which outputs have been
+// published).
+struct StageBookkeeping {
+    std::shared_ptr<Stage> stage;
+    // Counts of outputs (slot → published count). When a downstream
+    // input's referenced slot has count > 0, the input is satisfied.
+    std::unordered_map<int, int> published;
+};
+
+class WorkQueue {
+public:
+    static WorkQueue& instance();
+    static void       reset_for_tests();
+
+    // ------- Job submission (HTTP / WS / REST handlers) -------
+    void submit(std::shared_ptr<Job> job);
+    void cancel(const JobId& id);
+
+    // ------- Stage admission (called by Pipeline::decompose) -------
+    void admit_stage_dag(const JobId& job_id,
+                         std::vector<std::shared_ptr<Stage>> stages);
+
+    // ------- Lookups -------
+    std::shared_ptr<Job>   get_job(const JobId& id) const;
+    std::shared_ptr<Stage> get_stage(const StageId& id) const;
+
+    // Scheduler-facing iteration.
+    std::vector<std::shared_ptr<Job>>   jobs_needing_placement() const;
+    std::vector<std::shared_ptr<Stage>> ready_stages() const;
+    std::vector<std::shared_ptr<Stage>> stages_of(const JobId& job_id) const;
+
+    // Called by the runner after Stage::run completes successfully.
+    // Marks the stage Done, increments published counts for its
+    // declared outputs, promotes downstream stages to Ready when all
+    // their inputs have been published, and emits StageDone /
+    // StageReady events.
+    void on_stage_complete(const StageId& id);
+
+    // Called by the runner on Stage::run failure. Cascades — every
+    // remaining un-Done stage of the same job becomes Failed.
+    void on_stage_failed(const StageId& id, std::string error);
+
+    // Called by the runner after Job::run completes (atomic jobs) or
+    // by the FinalizeStage's promotion path (composite jobs). Sets
+    // result + state and emits JobDone.
+    void on_job_complete(const JobId& id, JobResult result);
+    void on_job_failed(const JobId& id, std::string error);
+
+    // Stats (for /api/v1/status).
+    std::size_t job_count() const;
+    std::size_t stage_count() const;
+
+private:
+    WorkQueue() = default;
+
+    mutable std::mutex mu_;
+    std::unordered_map<JobId, std::shared_ptr<Job>> jobs_;
+    std::unordered_map<StageId, StageBookkeeping>   stages_;
+    // job_id → stage_ids in that job (for cascade-fail + cleanup)
+    std::unordered_map<JobId, std::vector<StageId>> stages_by_job_;
+
+    // Internal: check if a stage's inputs are all satisfied (publisher
+    // exists + has published the referenced slot).
+    bool inputs_satisfied_locked(const Stage& s) const;
+};
+
+}  // namespace foxburrow::v2

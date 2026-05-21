@@ -1,0 +1,241 @@
+// test_v2_workqueue — Job + Stage + WorkQueue + Pipeline contract.
+// Pure logic; no CUDA, no model files.
+
+#include "foxburrow/v2/job.hpp"
+#include "foxburrow/v2/pipeline.hpp"
+#include "foxburrow/v2/stage.hpp"
+#include "foxburrow/v2/work_queue.hpp"
+
+#include <cstdio>
+
+namespace {
+
+int failures = 0;
+
+#define EXPECT(cond)                                                        \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            ++failures;                                                     \
+            std::fprintf(stderr, "FAIL %s:%d  %s\n",                        \
+                         __FILE__, __LINE__, #cond);                        \
+        }                                                                   \
+    } while (0)
+
+using namespace foxburrow;
+using namespace foxburrow::v2;
+
+class FakeStage : public Stage {
+public:
+    FakeStage(StageId id, JobId job, OpTag op,
+              std::vector<OutputRef> ins = {},
+              std::vector<OutputDecl> outs = {})
+        : Stage(std::move(id), std::move(job), std::move(op),
+                SchedulingClass::Generate,
+                ModelRef{ModelFamily::SDXL,
+                         ModelSubkind::SdxlUnet, "fake"}) {
+        for (auto& i : ins) declare_input(std::move(i));
+        for (auto& o : outs) declare_output(std::move(o));
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 1024 * 1024; }
+    void run(Gpu&, foxburrow::StageBus&) override {
+        // No-op for tests; the WorkQueue advances state via
+        // on_stage_complete in our test harness.
+    }
+};
+
+class FakePipeline : public Pipeline {
+public:
+    ModelFamily family() const override { return ModelFamily::SDXL; }
+    std::vector<std::shared_ptr<Stage>>
+        decompose(const Job& job, const PipelineCtx&) override {
+        std::vector<std::shared_ptr<Stage>> out;
+        out.push_back(std::make_shared<FakeStage>(
+            job.id() + ".a", job.id(), "a",
+            std::vector<OutputRef>{},
+            std::vector<OutputDecl>{{0, 1}}));
+        out.push_back(std::make_shared<FakeStage>(
+            job.id() + ".b", job.id(), "b",
+            std::vector<OutputRef>{{job.id() + ".a", 0}},
+            std::vector<OutputDecl>{{0, 0}}));
+        return out;
+    }
+};
+
+void test_job_state_transitions() {
+    WorkQueue::reset_for_tests();
+    auto j = std::make_shared<UpscaleJob>(
+        "u1",
+        ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, "fake"},
+        std::vector<std::uint8_t>{1, 2, 3});
+    EXPECT(j->state() == JobState::Queued);
+    j->set_state(JobState::Running);
+    EXPECT(j->state() == JobState::Running);
+    EXPECT(j->kind() == JobKind::Upscale);
+    EXPECT(j->sched_class() == SchedulingClass::Upscale);
+    EXPECT(j->primary_model().label == "fake");
+    EXPECT(j->expected_vram_cost(*reinterpret_cast<Gpu*>(0x1)) > 0);
+}
+
+void test_submit_and_retrieve() {
+    WorkQueue::reset_for_tests();
+    auto j = std::make_shared<TagJob>(
+        "t1",
+        ModelRef{ModelFamily::Unknown, ModelSubkind::Tagger, "JTP-3"},
+        std::vector<std::uint8_t>{});
+    auto& q = WorkQueue::instance();
+    q.submit(j);
+    EXPECT(q.job_count() == 1);
+    auto fetched = q.get_job("t1");
+    EXPECT(fetched.get() == j.get());
+}
+
+void test_admit_stage_dag_promotes_input_less() {
+    WorkQueue::reset_for_tests();
+    auto& q = WorkQueue::instance();
+
+    auto sA = std::make_shared<FakeStage>(
+        "j1.a", "j1", "a",
+        std::vector<OutputRef>{},
+        std::vector<OutputDecl>{{0, 1}});
+    auto sB = std::make_shared<FakeStage>(
+        "j1.b", "j1", "b",
+        std::vector<OutputRef>{{"j1.a", 0}},
+        std::vector<OutputDecl>{});
+
+    q.admit_stage_dag("j1", {sA, sB});
+
+    EXPECT(sA->state() == StageState::Ready);
+    EXPECT(sB->state() == StageState::Pending);
+
+    auto ready = q.ready_stages();
+    EXPECT(ready.size() == 1);
+    EXPECT(ready[0]->id() == "j1.a");
+}
+
+void test_on_stage_complete_promotes_downstream() {
+    WorkQueue::reset_for_tests();
+    auto& q = WorkQueue::instance();
+
+    auto sA = std::make_shared<FakeStage>(
+        "j2.a", "j2", "a",
+        std::vector<OutputRef>{}, std::vector<OutputDecl>{{0, 1}});
+    auto sB = std::make_shared<FakeStage>(
+        "j2.b", "j2", "b",
+        std::vector<OutputRef>{{"j2.a", 0}}, std::vector<OutputDecl>{});
+    q.admit_stage_dag("j2", {sA, sB});
+
+    q.on_stage_complete("j2.a");
+    EXPECT(sA->state() == StageState::Done);
+    EXPECT(sB->state() == StageState::Ready);
+}
+
+void test_on_stage_failed_cascades() {
+    WorkQueue::reset_for_tests();
+    auto& q = WorkQueue::instance();
+    auto j = std::make_shared<GenerateJob>(
+        "g1", ModelFamily::SDXL, GenerateParams{});
+    q.submit(j);
+
+    auto sA = std::make_shared<FakeStage>(
+        "g1.a", "g1", "a", std::vector<OutputRef>{},
+        std::vector<OutputDecl>{{0, 1}});
+    auto sB = std::make_shared<FakeStage>(
+        "g1.b", "g1", "b",
+        std::vector<OutputRef>{{"g1.a", 0}}, std::vector<OutputDecl>{});
+    q.admit_stage_dag("g1", {sA, sB});
+
+    q.on_stage_failed("g1.a", "boom");
+    EXPECT(sA->state() == StageState::Failed);
+    EXPECT(sB->state() == StageState::Failed);
+    EXPECT(j->state() == JobState::Failed);
+    EXPECT(j->error_message().find("boom") != std::string::npos);
+}
+
+void test_pipeline_registry_dispatch() {
+    PipelineRegistry::reset_for_tests();
+    WorkQueue::reset_for_tests();
+    auto& reg = PipelineRegistry::instance();
+    reg.register_pipeline(std::make_shared<FakePipeline>());
+
+    auto g = std::make_shared<GenerateJob>(
+        "g2", ModelFamily::SDXL, GenerateParams{});
+    PipelineCtx ctx{g->id(), g->sched_class()};
+    auto stages = g->decompose(ctx);
+    EXPECT(stages.size() == 2);
+    EXPECT(stages[0]->id() == "g2.a");
+    EXPECT(stages[1]->id() == "g2.b");
+}
+
+void test_generate_job_throws_without_pipeline() {
+    PipelineRegistry::reset_for_tests();
+    auto g = std::make_shared<GenerateJob>(
+        "g3", ModelFamily::SDXL, GenerateParams{});
+    PipelineCtx ctx{g->id(), g->sched_class()};
+    bool threw = false;
+    try { g->decompose(ctx); }
+    catch (const std::runtime_error&) { threw = true; }
+    EXPECT(threw);
+}
+
+void test_cancel_marks_job_and_stages() {
+    WorkQueue::reset_for_tests();
+    auto& q = WorkQueue::instance();
+    auto j = std::make_shared<GenerateJob>(
+        "g4", ModelFamily::SDXL, GenerateParams{});
+    q.submit(j);
+
+    auto sA = std::make_shared<FakeStage>(
+        "g4.a", "g4", "a", std::vector<OutputRef>{},
+        std::vector<OutputDecl>{{0, 1}});
+    q.admit_stage_dag("g4", {sA});
+    q.cancel("g4");
+
+    EXPECT(j->state() == JobState::Cancelled);
+    EXPECT(sA->state() == StageState::Cancelled);
+}
+
+void test_atomic_job_decompose_throws() {
+    auto t = std::make_shared<TagJob>(
+        "t9",
+        ModelRef{ModelFamily::Unknown, ModelSubkind::Tagger, "JTP-3"},
+        std::vector<std::uint8_t>{});
+    PipelineCtx ctx{t->id(), t->sched_class()};
+    bool threw = false;
+    try { t->decompose(ctx); }
+    catch (const std::logic_error&) { threw = true; }
+    EXPECT(threw);
+}
+
+void test_composite_run_throws() {
+    auto g = std::make_shared<GenerateJob>(
+        "g9", ModelFamily::SDXL, GenerateParams{});
+    bool threw = false;
+    try { g->run(*reinterpret_cast<Gpu*>(0x1)); }
+    catch (const std::logic_error&) { threw = true; }
+    EXPECT(threw);
+}
+
+}  // namespace
+
+int main() {
+    test_job_state_transitions();
+    test_submit_and_retrieve();
+    test_admit_stage_dag_promotes_input_less();
+    test_on_stage_complete_promotes_downstream();
+    test_on_stage_failed_cascades();
+    test_pipeline_registry_dispatch();
+    test_generate_job_throws_without_pipeline();
+    test_cancel_marks_job_and_stages();
+    test_atomic_job_decompose_throws();
+    test_composite_run_throws();
+
+    foxburrow::v2::WorkQueue::reset_for_tests();
+    foxburrow::v2::PipelineRegistry::reset_for_tests();
+
+    if (failures == 0) {
+        std::printf("test_v2_workqueue: ALL PASS\n");
+        return 0;
+    }
+    std::fprintf(stderr, "test_v2_workqueue: %d failure(s)\n", failures);
+    return 1;
+}

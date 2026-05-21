@@ -100,16 +100,25 @@ add_library(foxburrow_core STATIC
     src/clip_l.cpp
     src/component_manager.cpp
     src/cost_model.cpp
+    src/demand_tracker.cpp
     src/dispatcher.cpp
     src/dtype.cpp
     src/event_bus.cpp
     src/eviction_planner.cpp
+    src/pinned_host_cache.cpp
     src/gpu.cpp
     src/gpus.cpp
     src/model.cpp
     src/models.cpp
+    src/models/aux_models.cpp
     src/models/upscaler_model.cpp
     src/numa.cpp
+    src/v2/job.cpp
+    src/v2/pipeline.cpp
+    src/v2/pipelines.cpp
+    src/v2/scheduler.cpp
+    src/v2/stage.cpp
+    src/v2/work_queue.cpp
     src/file_cache.cpp
     src/fp_cache.cpp
     src/http_server.cpp
@@ -394,6 +403,46 @@ target_link_libraries(test_models PRIVATE
     Threads::Threads
 )
 target_compile_options(test_models PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_v2_workqueue src/test_v2_workqueue.cpp)
+target_link_libraries(test_v2_workqueue PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_v2_workqueue PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_demand_and_mirror src/test_demand_and_mirror.cpp)
+target_link_libraries(test_demand_and_mirror PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_demand_and_mirror PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_v2_scheduler src/test_v2_scheduler.cpp)
+target_link_libraries(test_v2_scheduler PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_v2_scheduler PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_v2_pipelines src/test_v2_pipelines.cpp)
+target_link_libraries(test_v2_pipelines PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_v2_pipelines PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 

@@ -131,6 +131,7 @@ std::array<TrafficStats::EndpointStats, 5> TrafficStats::snapshot() const {
         const auto& ks = kind_series_[i];
         e.p50_ms = percentile(ks, 0.5);
         e.p95_ms = percentile(ks, 0.95);
+        e.p99_ms = percentile(ks, 0.99);
 
         // completions_ is mutated only in on_complete (write lock), so under
         // shared_lock here we walk it without popping. Count entries newer
@@ -138,6 +139,37 @@ std::array<TrafficStats::EndpointStats, 5> TrafficStats::snapshot() const {
         const auto& cs = completions_[i];
         auto it = std::lower_bound(cs.begin(), cs.end(), cutoff);
         e.completed_last_hour = static_cast<std::size_t>(cs.end() - it);
+    }
+    return out;
+}
+
+void TrafficStats::on_stage_complete(const std::string& op_tag, double runtime_ms) {
+    if (op_tag.empty() || runtime_ms < 0.0) return;
+    std::unique_lock lk(mu_);
+    auto& s = op_series_[op_tag];
+    s.push_back(runtime_ms);
+    if (s.size() > samples_per_series_) s.pop_front();
+}
+
+double TrafficStats::predicted_op_runtime_ms(const std::string& op_tag) const {
+    std::shared_lock lk(mu_);
+    auto it = op_series_.find(op_tag);
+    if (it == op_series_.end() || it->second.size() < 5) return 0.0;
+    return percentile(it->second, 0.5);
+}
+
+std::vector<TrafficStats::OpStats> TrafficStats::op_snapshot() const {
+    std::vector<OpStats> out;
+    std::shared_lock lk(mu_);
+    out.reserve(op_series_.size());
+    for (const auto& [op, s] : op_series_) {
+        OpStats st;
+        st.op_tag  = op;
+        st.samples = s.size();
+        st.p50_ms  = percentile(s, 0.5);
+        st.p95_ms  = percentile(s, 0.95);
+        st.p99_ms  = percentile(s, 0.99);
+        out.push_back(std::move(st));
     }
     return out;
 }

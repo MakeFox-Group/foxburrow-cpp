@@ -1,0 +1,202 @@
+#include "foxburrow/v2/work_queue.hpp"
+
+#include <spdlog/spdlog.h>
+
+namespace foxburrow::v2 {
+
+namespace {
+std::unique_ptr<WorkQueue>& holder() {
+    static std::unique_ptr<WorkQueue> p;
+    return p;
+}
+}  // namespace
+
+WorkQueue& WorkQueue::instance() {
+    auto& h = holder();
+    if (!h) h.reset(new WorkQueue());
+    return *h;
+}
+
+void WorkQueue::reset_for_tests() {
+    holder().reset();
+}
+
+void WorkQueue::submit(std::shared_ptr<Job> job) {
+    if (!job) return;
+    std::lock_guard lk(mu_);
+    jobs_[job->id()] = std::move(job);
+    // (Event publication wired in the daemon-integration commit.)
+}
+
+void WorkQueue::cancel(const JobId& id) {
+    std::lock_guard lk(mu_);
+    auto it = jobs_.find(id);
+    if (it == jobs_.end()) return;
+    it->second->set_state(JobState::Cancelled);
+    // Cascade to in-flight stages.
+    auto sit = stages_by_job_.find(id);
+    if (sit != stages_by_job_.end()) {
+        for (const auto& sid : sit->second) {
+            auto s = stages_.find(sid);
+            if (s == stages_.end()) continue;
+            auto st = s->second.stage->state();
+            if (st != StageState::Done && st != StageState::Failed) {
+                s->second.stage->set_state(StageState::Cancelled);
+            }
+        }
+    }
+}
+
+void WorkQueue::admit_stage_dag(const JobId& job_id,
+                                std::vector<std::shared_ptr<Stage>> stages)
+{
+    std::lock_guard lk(mu_);
+    auto& by_job = stages_by_job_[job_id];
+    by_job.reserve(by_job.size() + stages.size());
+    for (auto& s : stages) {
+        const auto& sid = s->id();
+        StageBookkeeping bk;
+        bk.stage = s;
+        stages_[sid] = std::move(bk);
+        by_job.push_back(sid);
+    }
+    // Mark inputs-less stages Ready.
+    for (auto& s : stages) {
+        if (s->inputs().empty()) {
+            s->set_state(StageState::Ready);
+        }
+    }
+}
+
+std::shared_ptr<Job> WorkQueue::get_job(const JobId& id) const {
+    std::lock_guard lk(mu_);
+    auto it = jobs_.find(id);
+    return it == jobs_.end() ? nullptr : it->second;
+}
+
+std::shared_ptr<Stage> WorkQueue::get_stage(const StageId& id) const {
+    std::lock_guard lk(mu_);
+    auto it = stages_.find(id);
+    return it == stages_.end() ? nullptr : it->second.stage;
+}
+
+std::vector<std::shared_ptr<Job>> WorkQueue::jobs_needing_placement() const {
+    std::vector<std::shared_ptr<Job>> out;
+    std::lock_guard lk(mu_);
+    for (const auto& [id, j] : jobs_) {
+        if (j->state() == JobState::Queued && !j->decomposes()) {
+            out.push_back(j);
+        }
+    }
+    return out;
+}
+
+std::vector<std::shared_ptr<Stage>> WorkQueue::ready_stages() const {
+    std::vector<std::shared_ptr<Stage>> out;
+    std::lock_guard lk(mu_);
+    for (const auto& [id, bk] : stages_) {
+        if (bk.stage->state() == StageState::Ready) {
+            out.push_back(bk.stage);
+        }
+    }
+    return out;
+}
+
+std::vector<std::shared_ptr<Stage>> WorkQueue::stages_of(const JobId& job_id) const {
+    std::vector<std::shared_ptr<Stage>> out;
+    std::lock_guard lk(mu_);
+    auto it = stages_by_job_.find(job_id);
+    if (it == stages_by_job_.end()) return out;
+    out.reserve(it->second.size());
+    for (const auto& sid : it->second) {
+        auto s = stages_.find(sid);
+        if (s != stages_.end()) out.push_back(s->second.stage);
+    }
+    return out;
+}
+
+bool WorkQueue::inputs_satisfied_locked(const Stage& s) const {
+    for (const auto& ref : s.inputs()) {
+        auto pit = stages_.find(ref.producer_stage_id);
+        if (pit == stages_.end()) return false;
+        auto cit = pit->second.published.find(ref.slot);
+        if (cit == pit->second.published.end() || cit->second <= 0) return false;
+    }
+    return true;
+}
+
+void WorkQueue::on_stage_complete(const StageId& id) {
+    std::lock_guard lk(mu_);
+    auto it = stages_.find(id);
+    if (it == stages_.end()) return;
+    it->second.stage->set_state(StageState::Done);
+    // Increment published counts for declared outputs.
+    for (const auto& decl : it->second.stage->outputs()) {
+        it->second.published[decl.slot]++;
+    }
+    // Promote downstream stages.
+    for (auto& [sid, bk] : stages_) {
+        if (bk.stage->state() != StageState::Pending) continue;
+        if (inputs_satisfied_locked(*bk.stage)) {
+            bk.stage->set_state(StageState::Ready);
+        }
+    }
+}
+
+void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
+    std::lock_guard lk(mu_);
+    auto it = stages_.find(id);
+    if (it == stages_.end()) return;
+    it->second.stage->set_error(error);
+    it->second.stage->set_state(StageState::Failed);
+    // Cascade-fail every un-Done stage of the same job.
+    const auto& job_id = it->second.stage->job_id();
+    auto by_job = stages_by_job_.find(job_id);
+    if (by_job != stages_by_job_.end()) {
+        for (const auto& sid : by_job->second) {
+            if (sid == id) continue;
+            auto s = stages_.find(sid);
+            if (s == stages_.end()) continue;
+            auto st = s->second.stage->state();
+            if (st != StageState::Done && st != StageState::Failed
+                && st != StageState::Cancelled) {
+                s->second.stage->set_error("cascade from " + id);
+                s->second.stage->set_state(StageState::Failed);
+            }
+        }
+    }
+    // Fail the parent job.
+    auto j = jobs_.find(job_id);
+    if (j != jobs_.end()) {
+        j->second->set_error("stage " + id + " failed: " + error);
+        j->second->set_state(JobState::Failed);
+    }
+}
+
+void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
+    std::lock_guard lk(mu_);
+    auto it = jobs_.find(id);
+    if (it == jobs_.end()) return;
+    it->second->set_result(std::move(result));
+    it->second->set_state(JobState::Done);
+}
+
+void WorkQueue::on_job_failed(const JobId& id, std::string error) {
+    std::lock_guard lk(mu_);
+    auto it = jobs_.find(id);
+    if (it == jobs_.end()) return;
+    it->second->set_error(std::move(error));
+    it->second->set_state(JobState::Failed);
+}
+
+std::size_t WorkQueue::job_count() const {
+    std::lock_guard lk(mu_);
+    return jobs_.size();
+}
+
+std::size_t WorkQueue::stage_count() const {
+    std::lock_guard lk(mu_);
+    return stages_.size();
+}
+
+}  // namespace foxburrow::v2

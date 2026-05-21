@@ -129,6 +129,21 @@ cudnn_workspace_mib = 256
 # Per-card override available in [GPU-...] sections.
 prefetch_depth = 2
 
+# Scheduler scoring weights (Step 2.D / Step 5.K). Lower scores win the
+# placement decision. The defaults below match v2::ScoringWeights and the
+# ranked-decades intent in ARCHITECTURE.md §4 — w_transfer dominates,
+# w_evict trails it, and so on down through health / thermal / load.
+# Bump w_evict if you observe eviction storms; bump w_health up if you
+# want quicker recovery away from a flaky GPU.
+[scheduler]
+# w_transfer = 100.0
+# w_evict    =  80.0
+# w_resident =  60.0
+# w_shared   =  40.0
+# w_health   =  15.0
+# w_thermal  =  10.0
+# w_load     =   8.0
+
 # Maximum image edge (in pixels) the daemon will accept / produce.
 max_input_edge  = 4096
 max_output_edge = 4096

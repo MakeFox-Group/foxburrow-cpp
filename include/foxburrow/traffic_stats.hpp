@@ -83,10 +83,27 @@ public:
         std::size_t queued              = 0;
         double      p50_ms              = 0.0;
         double      p95_ms              = 0.0;
+        double      p99_ms              = 0.0;   // Step 2.L
         std::size_t completed_last_hour = 0;
         std::size_t completed_lifetime  = 0;
     };
     std::array<EndpointStats, 5> snapshot() const;
+
+    // Per-stage (op-level) percentiles. Each Stage subclass's op_tag
+    // becomes a series key independent of the per-kind aggregate. The
+    // scheduler reads predicted_op_runtime_ms for cost scoring; the
+    // /api/v1/status surface folds it into a per-op breakdown.
+    void on_stage_complete(const std::string& op_tag, double runtime_ms);
+    double predicted_op_runtime_ms(const std::string& op_tag) const;
+
+    struct OpStats {
+        std::string op_tag;
+        std::size_t samples = 0;
+        double      p50_ms = 0.0;
+        double      p95_ms = 0.0;
+        double      p99_ms = 0.0;
+    };
+    std::vector<OpStats> op_snapshot() const;
 
     // Cheap individual accessors (used by the Router).
     std::size_t in_flight(JobKind k) const;
@@ -109,6 +126,8 @@ private:
     std::unordered_map<std::string, std::deque<double>> series_;
     std::array<std::deque<double>,                                          kKindCount> kind_series_;
     std::array<std::deque<std::chrono::steady_clock::time_point>,           kKindCount> completions_;
+    // Per-op (Step 2.L)
+    std::unordered_map<std::string, std::deque<double>> op_series_;
 
     const std::size_t samples_per_series_;
     const std::size_t samples_per_kind_;

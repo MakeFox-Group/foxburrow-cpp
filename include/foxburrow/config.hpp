@@ -157,6 +157,20 @@ struct DefaultsConfig {
     //  kernel never worked properly. Per docs/redesign/PLAN.md §8 Q10.)
 };
 
+// Scheduler weights — INI knobs surfacing the v2::Scheduler scoring
+// formula's coefficients (per ARCHITECTURE.md §4 + COMPONENTS.md §K).
+// Defaults match v2::ScoringWeights; per-deployment tuning lives in
+// `[scheduler]` section of foxburrow.ini.
+struct SchedulerConfig {
+    double w_transfer = 100.0;
+    double w_evict    =  80.0;
+    double w_resident =  60.0;
+    double w_shared   =  40.0;
+    double w_health   =  15.0;
+    double w_thermal  =  10.0;
+    double w_load     =   8.0;
+};
+
 // What this card primarily serves. Drives the endpoint-aware router.
 //   primary — full SDXL/Z-Image worker. Runs /generate. May still serve
 //             /upscale etc. as a fallback when no aux is available.
@@ -237,6 +251,7 @@ struct Config {
     DirsConfig       dirs;
     TokenizersConfig tokenizers;
     CachesConfig     caches;
+    SchedulerConfig  scheduler;
     DefaultsConfig   defaults;
     VAEConfig        vae;
     std::vector<GpuConfig> gpus;            // one per [GPU-...] section

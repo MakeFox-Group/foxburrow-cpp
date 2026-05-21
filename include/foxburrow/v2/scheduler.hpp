@@ -1,0 +1,96 @@
+// v2::Scheduler — single event-driven scheduler with two place()
+// paths sharing one scoring core.
+//
+// Per ARCHITECTURE.md §1.8 + COMPONENTS.md §D. Replaces the legacy
+// foxburrow::Scheduler (job-level greedy) + StageScheduler::pull_next
+// (stage-level pull) when consumer migration completes. For now
+// coexists in foxburrow::v2.
+//
+// place(Job&) handles atomic Jobs that don't decompose. place(Stage&)
+// handles stages from composite Jobs. Both construct a lightweight
+// Schedulable view (struct of references — NOT a base class) and
+// hand it to score_and_pick, which is the only place the placement
+// math lives.
+
+#pragma once
+
+#include "foxburrow/eviction_planner.hpp"
+#include "foxburrow/gpu.hpp"
+#include "foxburrow/model.hpp"
+#include "foxburrow/v2/job.hpp"
+#include "foxburrow/v2/stage.hpp"
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace foxburrow::v2 {
+
+// Lightweight non-owning view used by the scoring core. Built by
+// place(Job&) and place(Stage&); their construction is the only
+// difference between the two paths.
+struct Schedulable {
+    OpTag           op_tag;
+    ModelRef        model_ref;
+    SchedulingClass sched_class = SchedulingClass::Generate;
+    std::size_t     expected_vram_cost = 0;
+    std::optional<int> pinned_gpu;
+    // Inputs: one entry per upstream source. For atomic Jobs, this
+    // is the external submit (source_gpu = -1, bytes_pcie = image
+    // size). For Stages, one per OutputRef (source_gpu = the GPU the
+    // producer stage ran on).
+    struct Input {
+        int         source_gpu = -1;   // -1 = host pinned
+        std::size_t bytes_pcie = 0;
+    };
+    std::vector<Input> inputs;
+};
+
+// Scoring weights — INI-tunable per Step 5.K (defaults shown).
+struct ScoringWeights {
+    double w_transfer = 100.0;   // PCIe + cross-NUMA H2D ms
+    double w_evict    =  80.0;   // reload_cost_ms of victims
+    double w_resident =  60.0;   // bonus for already-resident model
+    double w_shared   =  40.0;   // shared-component bias (e.g. SDXL VAE)
+    double w_health   =  15.0;   // recent-error penalty
+    double w_thermal  =  10.0;   // throttle penalty
+    double w_load     =   8.0;   // queue depth + in-flight remaining ms
+};
+
+struct Placement {
+    int                     gpu_index = -1;
+    foxburrow::eviction::PlanResult eviction_plan;
+    double                  score = 0.0;
+};
+
+struct RejectReason {
+    std::string text;
+};
+
+using PlacementDecision = std::variant<Placement, RejectReason>;
+
+class Scheduler {
+public:
+    Scheduler();
+
+    void set_weights(ScoringWeights w);
+    ScoringWeights weights() const;
+
+    // Two placement paths. Both construct a Schedulable internally
+    // and delegate to score_and_pick (the shared scoring core).
+    // Returns RejectReason if no GPU is eligible (all gates failed
+    // OR no GPU can fit even after eviction).
+    PlacementDecision place(const Job& job) const;
+    PlacementDecision place(const Stage& stage) const;
+
+    // The shared scoring core. Public for tests; in production
+    // called only by the two place() methods.
+    PlacementDecision score_and_pick(const Schedulable& s) const;
+
+private:
+    ScoringWeights w_{};
+};
+
+}  // namespace foxburrow::v2

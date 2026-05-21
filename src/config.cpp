@@ -449,6 +449,16 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.hires_cache_interval  = get_or<int>(*s, "hires_cache_interval",  c.defaults.hires_cache_interval);
     }
 
+    if (auto* s = find_section(ini, "scheduler")) {
+        c.scheduler.w_transfer = get_or<double>(*s, "w_transfer", c.scheduler.w_transfer);
+        c.scheduler.w_evict    = get_or<double>(*s, "w_evict",    c.scheduler.w_evict);
+        c.scheduler.w_resident = get_or<double>(*s, "w_resident", c.scheduler.w_resident);
+        c.scheduler.w_shared   = get_or<double>(*s, "w_shared",   c.scheduler.w_shared);
+        c.scheduler.w_health   = get_or<double>(*s, "w_health",   c.scheduler.w_health);
+        c.scheduler.w_thermal  = get_or<double>(*s, "w_thermal",  c.scheduler.w_thermal);
+        c.scheduler.w_load     = get_or<double>(*s, "w_load",     c.scheduler.w_load);
+    }
+
     for (auto [name, sptr] : find_sections_with_prefix(ini, "GPU-")) {
         const Section& s = *sptr;
         GpuConfig g;

@@ -21,7 +21,6 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/http_server.hpp"
 #include "foxburrow/job_store.hpp"
-#include "foxburrow/layout_planner.hpp"
 #include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/scheduler.hpp"
 #include "foxburrow/traffic_stats.hpp"
@@ -362,15 +361,6 @@ int main(int argc, char** argv) {
                                    dispatcher);
     scheduler.start();
 
-    // Adaptive layout planner — observes traffic mix every 60s and (when
-    // auto-apply is enabled) migrates pinned models / role assignments to
-    // match. Off by default; the operator opts in via foxburrow.ini if they
-    // want the system to self-rebalance.
-    foxburrow::LayoutPlanner planner(dispatcher,
-                                     foxburrow::global_traffic_stats(),
-                                     /*auto_apply=*/false);
-    planner.start();
-
     foxburrow::HttpServer server(dispatcher, static_cast<uint16_t>(port), io_threads,
                                   ini.server.api_token);
     if (ini.server.api_token.empty()) {
@@ -386,7 +376,6 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, [](int){ if (g_server) g_server->stop(); });
 
     server.run();
-    planner.stop();
     scheduler.stop();
     return 0;
 }

@@ -164,7 +164,6 @@ public:
         std::size_t free_vram_bytes  = 0;
         bool busy = false;
         bool warming_up = false;
-        bool draining = false;
         // Worker::Health stringified ("healthy" or "quarantined").
         // Surfaced in status_update so the bot can mark a card down
         // immediately + the operator can see WHY it's down.
@@ -184,10 +183,6 @@ public:
     // Direct access to a worker's per-GPU config (capabilities + tunables).
     // Throws std::out_of_range on bad index. Used by capability gates outside
     // the dispatcher worker loop (e.g. the /tag and /bgremove endpoints).
-    //
-    // Returns by value (copy under per-worker shared_lock) so concurrent
-    // LayoutTransitioner writes don't race partial-read corruption on
-    // role/pinned_models containers.
     GpuConfig gpu_config(int worker_index) const;
     torch::Device worker_device(int worker_index) const;
     // Read-only view of the [defaults] section. Used by per-call routes
@@ -273,23 +268,6 @@ public:
     // serializes them at the CUDA driver layer.
 
     void enqueue_async(int worker_index, std::string job_id);
-
-    // True while a layout transition is draining this worker. Scheduler
-    // skips draining workers when routing new jobs.
-    bool worker_draining(int worker_index) const;
-
-    // Apply a LayoutTemplate at runtime — drains affected workers, updates
-    // their role + pinned models, evicts caches for non-pinned models, then
-    // brings them back online. Returns the number of workers whose role
-    // changed. Logs each transition step.
-    //
-    // Drain timeout per worker: 60 s. If a worker can't drain in time, it
-    // skips the role change for that one (the planner will retry on the
-    // next tick if traffic patterns warrant).
-    int apply_layout(const std::string& template_name,
-                     double primary_ratio,
-                     double aux_ratio,
-                     const std::set<std::string>& aux_pinned_models);
 
     // Per-worker async-queue depth (for /capacity).
     std::size_t async_queue_depth(int worker_index) const;
@@ -445,13 +423,10 @@ private:
         // request router skips warming-up workers; queued jobs targeted at
         // them block until the build completes.
         std::atomic<bool> warming_up{false};
-        // True while a layout transition is draining this worker — the
-        // scheduler skips us for new placements until the flag clears.
-        std::atomic<bool> draining{false};
         std::atomic<std::uint64_t> jobs_completed{0};
 
-        // Protects gpu (role + pinned_models) so LayoutTransitioner can
-        // update them at runtime without races against config readers.
+        // Protects gpu (role + pinned_models) against concurrent config
+        // readers (admin endpoints).
         mutable std::shared_mutex gpu_mu;
 
         Dispatcher* parent;
@@ -525,8 +500,8 @@ public:
     // counts cards with at least one pinned tagger; upscale/bgremove/
     // caption count cards advertising the corresponding capability;
     // generate/img2img count cards able to host an SDXL or Z-Image
-    // pipeline (sdxl or zimage capability). Workers currently `draining`
-    // or `!enabled` are excluded.
+    // pipeline (sdxl or zimage capability). Workers currently `!enabled`
+    // are excluded.
     std::size_t max_concurrent(JobKind k) const;
 
     // Total main-lane parallelism for this burrow. A worker's main async
@@ -536,11 +511,11 @@ public:
     // workers with at least one main-lane capability, *not* the sum of
     // per-kind ceilings. The bot uses this single number to gate all
     // non-tag dispatch into the burrow; tag stays on its own counter.
-    // Excludes warming-up / draining workers.
+    // Excludes warming-up workers.
     std::size_t max_concurrent_main_lane() const;
 
     // Count of workers that declare a specific capability and are
-    // ready to take work (excludes warming-up / draining). Lets the
+    // ready to take work (excludes warming-up). Lets the
     // bot enforce sub-capability ceilings — e.g. on a 2-GPU burrow
     // where one card lacks sdxl_hires, dispatching 2 hires jobs in
     // parallel still serializes on the one capable card. With this

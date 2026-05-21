@@ -243,8 +243,8 @@ int Scheduler::route(const Job& job, std::string& reason) {
         (job.kind == JobKind::Generate) && !is_hires;
 
     // Submitter-pinned worker (`?worker=N` on the POST). Bypasses scoring;
-    // honored only if the worker has the capability and isn't draining.
-    // Warming-up is fine — the worker will just queue the job until ready.
+    // honored only if the worker has the capability. Warming-up is fine —
+    // the worker will just queue the job until ready.
     if (job.pinned_worker) {
         const int wi = *job.pinned_worker;
         if (wi < 0 || wi >= static_cast<int>(dispatcher_.worker_count())) {
@@ -254,10 +254,6 @@ int Scheduler::route(const Job& job, std::string& reason) {
         if (!gpu_has_capability(dispatcher_.gpu_config(wi), needed_cap)) {
             reason = "pinned_worker " + std::to_string(wi) +
                      " lacks capability '" + needed_cap + "'";
-            return -1;
-        }
-        if (dispatcher_.worker_draining(wi)) {
-            reason = "pinned_worker " + std::to_string(wi) + " is draining";
             return -1;
         }
         return wi;
@@ -307,10 +303,6 @@ int Scheduler::route(const Job& job, std::string& reason) {
         const auto statuses = dispatcher_.worker_statuses();
         if (wi < static_cast<int>(statuses.size()) && statuses[wi].warming_up) {
             ++warming;
-            continue;
-        }
-        if (dispatcher_.worker_draining(wi)) {
-            ++warming;  // count toward "all warming/draining" reason
             continue;
         }
 

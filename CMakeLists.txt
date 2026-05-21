@@ -131,7 +131,6 @@ add_library(foxburrow_core STATIC
     src/flux2_dit.cpp
     src/flux2_vae.cpp
     src/flux2_pipeline.cpp
-    src/layout_planner.cpp
     src/scheduler.cpp
     src/sdxl_helpers.cpp
     src/sdxl_stages.cpp

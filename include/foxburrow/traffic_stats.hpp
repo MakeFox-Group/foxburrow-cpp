@@ -7,7 +7,7 @@
 //   - RequestRouter           → predicted_runtime_ms() to forecast a worker's
 //                               free-by time for a candidate job.
 //   - CapacityAdvertiser      → snapshot() folded into /capacity JSON.
-//   - LayoutPlanner (phase 3) → weighted throughput scoring per template.
+//   - (reserved for scheduler-side reads)
 //
 // Written by:
 //   - JobStore submit path    → on_submit()        (Queued)

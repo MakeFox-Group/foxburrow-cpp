@@ -193,7 +193,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         // Fit resolver: can a stage's predicted footprint fit on this
         // worker? Combines live free VRAM with evictable non-pinned
         // cached state (worst case we'd reclaim it on demand). A
-        // worker that's warming/draining is excluded.
+        // worker that's warming is excluded.
         //
         // Note: we do NOT gate on busy here. A busy worker still
         // qualifies as a future home for a stage; the stage_thread's
@@ -210,7 +210,6 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                 return false;
             auto* w = workers_[worker_index].get();
             if (w->warming_up.load()) return false;
-            if (w->draining.load())   return false;
             if (!w->vram) {
                 // Non-CUDA worker — we don't track VRAM. Always say yes.
                 return true;
@@ -240,7 +239,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             if (wi < 0 || wi >= static_cast<int>(workers_.size()))
                 return std::nullopt;
             auto* w = workers_[wi].get();
-            if (w->warming_up.load() || w->draining.load()) return std::nullopt;
+            if (w->warming_up.load()) return std::nullopt;
 
             // Gates already checked in pick_for_worker_locked; this
             // resolver assumes the worker is a legal candidate and
@@ -700,7 +699,6 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         const auto& w = workers_[i];
         if (!w->device.is_cuda()) continue;
         if (w->warming_up.load()) continue;
-        if (w->draining.load()) continue;
         if (!required_capability.empty() &&
             !gpu_has_capability(w->gpu, required_capability)) continue;
 
@@ -981,7 +979,6 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
             s.free_vram_bytes  = w->vram->free_vram();
             s.total_vram_bytes = w->vram->total_vram();
         }
-        s.draining = w->draining.load();
         out.push_back(std::move(s));
     }
     return out;
@@ -1483,149 +1480,6 @@ GpuConfig Dispatcher::gpu_config(int worker_index) const {
     return w->gpu;
 }
 
-bool Dispatcher::worker_draining(int worker_index) const {
-    if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
-        return false;
-    }
-    return workers_[worker_index]->draining.load();
-}
-
-int Dispatcher::apply_layout(const std::string& template_name,
-                             double primary_ratio,
-                             double aux_ratio,
-                             const std::set<std::string>& aux_pinned_models)
-{
-    const std::size_t fleet = workers_.size();
-    if (fleet == 0) return 0;
-
-    // Compute desired counts; mixed picks up the remainder.
-    auto round_int = [](double d){ return static_cast<int>(std::round(d)); };
-    int prim = round_int(primary_ratio * fleet);
-    int aux  = round_int(aux_ratio     * fleet);
-    if (primary_ratio > 0 && prim == 0) prim = 1;
-    if (aux_ratio     > 0 && aux  == 0) aux  = 1;
-    if (prim + aux > static_cast<int>(fleet)) aux = static_cast<int>(fleet) - prim;
-
-    spdlog::info("apply_layout '{}': fleet={} → primary={} aux={} mixed={} pinned={{{}}}",
-                 template_name, fleet, prim, aux,
-                 static_cast<int>(fleet) - prim - aux,
-                 [&]{ std::string s; for (const auto& m : aux_pinned_models) {
-                          if (!s.empty()) s += ",";
-                          s += m;
-                      } return s; }());
-
-    // Plan per-worker target role.
-    std::vector<GpuRole> targets(fleet, GpuRole::Mixed);
-    for (std::size_t i = 0; i < fleet; ++i) {
-        if (static_cast<int>(i) < prim)             targets[i] = GpuRole::Primary;
-        else if (static_cast<int>(i) < prim + aux)  targets[i] = GpuRole::Aux;
-        else                                        targets[i] = GpuRole::Mixed;
-    }
-
-    int changed = 0;
-    for (std::size_t i = 0; i < fleet; ++i) {
-        auto* w = workers_[i].get();
-        const GpuRole new_role = targets[i];
-        std::set<std::string> new_pinned =
-            (new_role == GpuRole::Aux || new_role == GpuRole::Mixed)
-                ? aux_pinned_models
-                : std::set<std::string>{};
-
-        // Check if anything changed.
-        GpuRole cur_role;
-        std::set<std::string> cur_pinned;
-        {
-            std::shared_lock lk(w->gpu_mu);
-            cur_role   = w->gpu.role;
-            cur_pinned = w->gpu.pinned_models;
-        }
-        if (cur_role == new_role && cur_pinned == new_pinned) continue;
-
-        spdlog::info("apply_layout: worker[{}] {} → {} pinned={{{}}}",
-                     i, static_cast<int>(cur_role), static_cast<int>(new_role),
-                     [&]{ std::string s; for (const auto& m : new_pinned) {
-                              if (!s.empty()) s += ",";
-                              s += m;
-                          } return s; }());
-
-        // Drain.
-        w->draining.store(true);
-        const auto drain_start = std::chrono::steady_clock::now();
-        const auto drain_deadline = drain_start + std::chrono::seconds(60);
-        bool drained = false;
-        while (std::chrono::steady_clock::now() < drain_deadline) {
-            const std::size_t async_depth = async_queue_depth(static_cast<int>(i));
-            bool legacy_idle = false;
-            {
-                std::lock_guard lock(w->q_mu);
-                legacy_idle = w->queue.empty();
-            }
-            if (async_depth == 0 &&
-                legacy_idle &&
-                !w->async_busy.load() &&
-                !w->busy.load()) {
-                drained = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-        if (!drained) {
-            spdlog::warn("apply_layout: worker[{}] drain timed out — skipping role change", i);
-            w->draining.store(false);
-            continue;
-        }
-
-        // Apply.
-        {
-            std::unique_lock lk(w->gpu_mu);
-            w->gpu.role = new_role;
-            w->gpu.pinned_models = std::move(new_pinned);
-        }
-
-        // Repin the new model set across all three aux caches. The cache's
-        // pinned_ set is the authority for evict_from's "leave-alone" list,
-        // so we have to refresh it before evicting (otherwise the LRU pass
-        // would happily drop something we're about to re-warm).
-        // We can't easily "unpin everything not in new set" without exposing
-        // an API on each cache; instead we add the new pins. Stale pins
-        // from a prior layout linger but are harmless — they just prevent
-        // a no-longer-used model from being evicted, which is the failure
-        // mode that's safest under churn.
-        for (const auto& m : new_pinned) {
-            global_upscaler_cache().pin_model(m, w->device);
-            global_tagger_cache().pin_model(m, w->device);
-            global_bgremover_cache().pin_model(m, w->device);
-        }
-
-        // Evict caches that hold models no longer needed. On a transition
-        // INTO Primary we drop everything aux on that device — generate
-        // is the dominant workload and these caches are easy to reload.
-        // Pinned models survive because the cache's evict_from honors the
-        // pinned set we just refreshed above.
-        if (new_role == GpuRole::Primary) {
-            try {
-                std::size_t fu = global_upscaler_cache().evict_from(w->device);
-                std::size_t ft = global_tagger_cache().evict_from(w->device);
-                std::size_t fb = global_bgremover_cache().evict_from(w->device);
-                spdlog::info("apply_layout: worker[{}] freed upscaler={:.1f}MiB "
-                             "tagger={:.1f}MiB bgremover={:.1f}MiB",
-                             i,
-                             fu / (1024.0 * 1024.0),
-                             ft / (1024.0 * 1024.0),
-                             fb / (1024.0 * 1024.0));
-            } catch (const std::exception& e) {
-                spdlog::warn("apply_layout: worker[{}] evict failed: {}", i, e.what());
-            }
-        }
-
-        w->draining.store(false);
-        ++changed;
-    }
-
-    spdlog::info("apply_layout '{}': complete, {} worker(s) changed", template_name, changed);
-    return changed;
-}
-
 torch::Device Dispatcher::worker_device(int worker_index) const {
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
         throw std::out_of_range("Dispatcher::worker_device: index out of range");
@@ -1992,11 +1846,10 @@ bool Dispatcher::tagging_available() const {
 
 std::size_t Dispatcher::max_concurrent(JobKind k) const {
     // Walk the worker pool once; a worker contributes 1 slot per kind it
-    // can host given its current state. Draining and warming-up workers
-    // are excluded — they can't take new work at this instant.
+    // can host given its current state. Warming-up workers are excluded —
+    // they can't take new work at this instant.
     std::size_t n = 0;
     for (const auto& w : workers_) {
-        if (w->draining.load(std::memory_order_relaxed)) continue;
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         // Quarantined workers must not advertise capacity. They keep
         // their entries in worker_statuses() (so the operator can see
@@ -2043,7 +1896,6 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
     if (cap.empty()) return 0;
     std::size_t n = 0;
     for (const auto& w : workers_) {
-        if (w->draining.load(std::memory_order_relaxed)) continue;
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         // Quarantined workers must not advertise capacity. They keep
         // their entries in worker_statuses() (so the operator can see
@@ -2060,12 +1912,11 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
 std::size_t Dispatcher::max_concurrent_main_lane() const {
     // Each worker contributes ONE main-lane slot regardless of how many
     // main-lane caps it advertises — its async_thread serializes them
-    // (only Tag runs on the separate tagger_thread). Workers
-    // warming-up / draining can't accept work this instant, so they
-    // don't count toward the burrow's advertised parallelism.
+    // (only Tag runs on the separate tagger_thread). Workers warming-up
+    // can't accept work this instant, so they don't count toward the
+    // burrow's advertised parallelism.
     std::size_t n = 0;
     for (const auto& w : workers_) {
-        if (w->draining.load(std::memory_order_relaxed)) continue;
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         // Quarantined workers must not advertise capacity. They keep
         // their entries in worker_statuses() (so the operator can see
@@ -2532,7 +2383,7 @@ Dispatcher::PixelLimits Dispatcher::pixel_limits() const
         std::size_t best = 0;
         for (const auto& w : workers_) {
             if (!w->vram) continue;
-            if (w->draining.load() || w->warming_up.load()) continue;
+            if (w->warming_up.load()) continue;
             std::shared_lock lk(w->gpu_mu);
             if (!gpu_allows_op(w->gpu, op_tag)) continue;
             const std::size_t total_vram = w->vram->total_vram();

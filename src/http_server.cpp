@@ -961,7 +961,6 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         g["name"]       = wst.device_name;
         g["index"]      = wst.index;
         g["busy"]       = wst.busy;
-        g["draining"]   = wst.draining;
         g["queue"]      = wst.queue_depth;
         g["jobs_done"]  = wst.jobs_completed;
         g["total_mib"]  = wst.total_vram_bytes / (1024 * 1024);
@@ -2749,48 +2748,6 @@ go.addEventListener('click', async () => {
                 continue;
             }
 
-            // POST /admin/apply_layout?name=<tpl>&primary=<ratio>&aux=<ratio>&pinned=<csv>
-            //   Manual trigger for the LayoutTransitioner. Useful for ops
-            //   (force a known good layout) and for testing the migration
-            //   path without waiting for the 60s planner tick.
-            if (req.method() == http::verb::post && path_only == "/admin/apply_layout") {
-                auto q = parse_query(target);
-                const std::string name    = get_or<std::string>(q, "name", "manual");
-                const float pratio        = get_or<float>(q, "primary", 0.5f);
-                const float aratio        = get_or<float>(q, "aux",     0.5f);
-                const std::string pinned  = get_or<std::string>(q, "pinned", "");
-
-                std::set<std::string> pinned_set;
-                std::size_t pos = 0;
-                while (pos < pinned.size()) {
-                    auto next = pinned.find(',', pos);
-                    auto tok = (next == std::string::npos)
-                                  ? pinned.substr(pos)
-                                  : pinned.substr(pos, next - pos);
-                    if (!tok.empty()) pinned_set.insert(tok);
-                    if (next == std::string::npos) break;
-                    pos = next + 1;
-                }
-                int changed = 0;
-                try {
-                    changed = dispatcher.apply_layout(name, pratio, aratio, pinned_set);
-                } catch (const std::exception& e) {
-                    http::response<http::string_body> r{http::status::internal_server_error, req.version()};
-                    r.set(http::field::content_type, "text/plain");
-                    r.body() = std::string("apply_layout failed: ") + e.what() + "\n";
-                    r.prepare_payload();
-                    http::write(socket, r, ec);
-                    if (ec || !req.keep_alive()) break;
-                    continue;
-                }
-                nlohmann::json out;
-                out["template"] = name;
-                out["changed"]  = changed;
-                if (!write_json(out)) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-
             // /capacity → load-balancer-facing snapshot of per-endpoint
             // concurrency, queue depth, and latency percentiles. The LB in
             // front of multiple Foxburrow instances reads this to decide
@@ -2861,7 +2818,6 @@ go.addEventListener('click', async () => {
                     j["free_vram_bytes"]  = s.free_vram_bytes;
                     j["busy"]             = s.busy;
                     j["warming_up"]       = s.warming_up;
-                    j["draining"]         = s.draining;
                     j["queue_depth"]      = s.queue_depth;
                     j["jobs_completed"]   = s.jobs_completed;
                     nlohmann::json loaded = nlohmann::json::array();

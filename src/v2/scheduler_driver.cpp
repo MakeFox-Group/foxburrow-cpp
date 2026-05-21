@@ -78,9 +78,7 @@ void SchedulerDriver::loop() {
                         "no runner for gpu " + std::to_string(p->gpu_index));
                 }
             } else if (auto* r = std::get_if<RejectReason>(&decision)) {
-                // Stay Queued; next event re-evaluates. Log once on
-                // first reject so the operator can see the reason.
-                spdlog::debug("v2 driver: job {} rejected: {}",
+                spdlog::warn("scheduler: job {} rejected: {}",
                               j->id(), r->text);
             }
         }

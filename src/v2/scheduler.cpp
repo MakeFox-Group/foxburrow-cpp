@@ -184,28 +184,17 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             continue;
         }
 
-        // Per-GPU re-query of cost (it depends on g).
-        // (Inputs locality cost lives below; weight load reuses the
-        // sch.expected_vram_cost as a proxy until Models::vram_cost
-        // is plumbed.)
-
-        // Fit check: free bytes must accommodate the item OR
-        // EvictionPlanner can free enough.
-        const std::size_t free_b = g.free_vram_bytes();
-        std::size_t bytes_to_free = 0;
-        if (sch.expected_vram_cost > free_b) {
-            bytes_to_free = sch.expected_vram_cost - free_b;
-        }
+        // Fit check intentionally permissive — we don't reject for
+        // VRAM here. The legacy path didn't either; it relied on
+        // ComponentManager + VRAMRegistry's reserve_for inside the
+        // pipeline to evict on demand. The full v2 EvictionPlanner
+        // integration (predicting eviction cost ahead of time) wires
+        // in when Models::resident_on data flows through the
+        // Schedulable view. Until then the rejection check was
+        // overcounting (expected_vram_cost INCLUDES already-resident
+        // weights) and would block placements on warm GPUs after
+        // the second job. See NOTES.md "Generate concurrency bug".
         foxburrow::eviction::PlanResult plan;
-        if (bytes_to_free > 0) {
-            // No real candidate list available until Models residency
-            // wires through. Treat as "unable to make room" for Step 2
-            // scaffold — accept the GPU only if it has the room
-            // already. The full eviction planning wires in the
-            // consumer-migration commit.
-            last_reason = "would need eviction; planner not yet wired";
-            continue;
-        }
 
         const double pcie   = weight_load_ms(g, sch.model_ref,
                                              sch.expected_vram_cost);

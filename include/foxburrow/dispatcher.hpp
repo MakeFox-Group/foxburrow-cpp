@@ -142,6 +142,21 @@ public:
         int worker_index,
         std::string job_id = "");
 
+    // SYNCHRONOUS generate — runs on the CALLER thread, bypasses the
+    // legacy worker_loop's queue+future dance. The caller MUST be the
+    // unique writer to this GPU (the only invariant the legacy
+    // worker_loop maintains by being the only thread that dequeues
+    // jobs). The redesign's per-Gpu runner is such a unique writer;
+    // it calls this directly instead of going through submit_with_invoke
+    // (which was unstable under repeated v2 calls — second call
+    // produced unrelated output, third hung).
+    //
+    // Does the same setup the legacy worker_loop does: model resolve,
+    // pipeline ensure, bundle resolve, LoRA resolve, per-card defaults
+    // applied, then invokes pipe->generate(req). No batching, no
+    // progress hooks, no JobStore touches.
+    GeneratedImage generate_direct(int worker_index, GenerateRequest req);
+
     // Sum of queue depths across all workers.
     std::size_t queue_size() const;
 

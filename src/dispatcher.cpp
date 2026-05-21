@@ -1083,6 +1083,154 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
 }  // namespace
 
+GeneratedImage Dispatcher::generate_direct(int worker_index, GenerateRequest req)
+{
+    if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
+        throw std::out_of_range("generate_direct: worker_index out of range");
+    }
+    auto* w = workers_[worker_index].get();
+
+    // Model resolve.
+    std::string model_name = req.model;
+    if (model_name.empty()) {
+        auto names = registry_->checkpoint_names();
+        if (names.empty()) throw std::runtime_error("no checkpoints in registry");
+        model_name = names.front();
+    }
+    auto entry = registry_->find_checkpoint(model_name);
+    if (!entry) throw std::runtime_error("unknown checkpoint: " + model_name);
+    if (entry->status == HashStatus::Pending ||
+        entry->status == HashStatus::Hashing) {
+        registry_->prioritize(entry->path);
+        auto e2 = registry_->await_ready(entry->path, std::chrono::minutes(5));
+        if (e2) entry = std::move(e2);
+        if (entry->status == HashStatus::Pending ||
+            entry->status == HashStatus::Hashing) {
+            throw std::runtime_error(
+                "timed out waiting for checkpoint '" + entry->name + "' (5 min)");
+        }
+    }
+    if (entry->status == HashStatus::Failed) {
+        throw std::runtime_error("checkpoint failed: " + entry->name);
+    }
+    const ModelFamily family = family_of(entry->kind);
+
+    // Pipeline + bundle.
+    const std::size_t cudnn_ws_bytes = static_cast<std::size_t>(
+        w->gpu.cudnn_workspace_mib.value_or(config_.defaults.cudnn_workspace_mib))
+        * 1024ULL * 1024ULL;
+    AuxDeviceFinder aux = [this](const std::string& m) {
+        return this->find_aux_for_model(m);
+    };
+    Pipeline* pipe = ensure_pipeline(w, family, entry->name,
+                                     config_.inference_dtype,
+                                     bpe_.get(), qwen_tok_.get(),
+                                     cudnn_ws_bytes, std::move(aux));
+
+    Pipeline::Bundle bundle;
+    bundle.primary = ckpt_cache_->get(entry->path);
+    if (family == ModelFamily::ZImage) {
+        auto vae_e = registry_->first_zimage_vae();
+        auto te_pref = ModelRegistry::ZImageTEPref::Smallest;
+        {
+            std::string lname = entry->name;
+            std::transform(lname.begin(), lname.end(), lname.begin(),
+                           [](unsigned char c){ return std::tolower(c); });
+            if (lname.find("bf16") != std::string::npos ||
+                lname.find("fp16") != std::string::npos) {
+                te_pref = ModelRegistry::ZImageTEPref::Largest;
+            }
+        }
+        auto te_e = registry_->first_zimage_text_encoder(te_pref);
+        if (!vae_e) throw std::runtime_error("Z-Image: no VAE file in registry");
+        if (!te_e)  throw std::runtime_error("Z-Image: no text encoder in registry");
+        bundle.vae          = ckpt_cache_->get(vae_e->path);
+        bundle.text_encoder = ckpt_cache_->get(te_e->path);
+    } else if (family == ModelFamily::Flux2) {
+        auto vae_e = registry_->first_flux2_vae();
+        auto te_e  = registry_->first_flux2_text_encoder();
+        if (!vae_e) throw std::runtime_error("Flux2: no VAE file in registry");
+        if (!te_e)  throw std::runtime_error("Flux2: no text encoder in registry");
+        bundle.vae          = ckpt_cache_->get(vae_e->path);
+        bundle.text_encoder = ckpt_cache_->get(te_e->path);
+    } else if (family == ModelFamily::SDXL) {
+        const std::string& req_vae = req.vae_override;
+        std::string chosen;
+        if (req_vae == "embedded") chosen.clear();
+        else if (!req_vae.empty()) chosen = req_vae;
+        else                       chosen = config_.vae_sdxl_default;
+        if (!chosen.empty()) {
+            auto path = resolve_vae_path(chosen, config_.vaes_dir);
+            if (!path.empty() && std::filesystem::exists(path)) {
+                bundle.vae = vae_cache_->get(path);
+            }
+        }
+    }
+    pipe->set_bundle(std::move(bundle));
+
+    // LoRA resolve.
+    const std::string want_arch =
+        (family == ModelFamily::ZImage) ? "zimage"
+      : (family == ModelFamily::Flux2)  ? "flux2"
+      : "sdxl";
+    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> loras_resolved;
+    std::vector<LoraRequest> loras_kept;
+    for (const auto& lreq : req.loras) {
+        auto le = registry_->find_lora(lreq.name);
+        if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
+        if (le->status == HashStatus::Pending ||
+            le->status == HashStatus::Hashing) {
+            registry_->prioritize(le->path);
+            auto le2 = registry_->await_ready(le->path, std::chrono::minutes(2));
+            if (le2) le = std::move(le2);
+            if (le->status == HashStatus::Pending ||
+                le->status == HashStatus::Hashing) {
+                throw std::runtime_error(
+                    "timed out waiting for lora '" + lreq.name + "' (2 min)");
+            }
+        }
+        if (le->status == HashStatus::Failed) {
+            throw std::runtime_error("lora failed: " + lreq.name);
+        }
+        if (!le->lora_arch.empty() && le->lora_arch != want_arch) {
+            throw std::runtime_error("lora '" + lreq.name +
+                "' arch=" + le->lora_arch + " doesn't match " + want_arch);
+        }
+        auto lsft = lora_cache_->get(le->path);
+        loras_resolved.emplace_back(std::move(lsft), lreq.scale);
+        loras_kept.push_back(lreq);
+    }
+    req.loras          = std::move(loras_kept);
+    req.resolved_loras = std::move(loras_resolved);
+
+    // Per-card defaults.
+    const int eff_tile_batch = w->gpu.vae_tile_batch.value_or(
+        config_.defaults.vae_tile_batch);
+    const int eff_upscale_batch = w->gpu.upscale_tile_batch.value_or(
+        config_.defaults.upscale_tile_batch);
+    if (req.vae_tile_batch <= 1)     req.vae_tile_batch     = eff_tile_batch;
+    if (req.upscale_tile_batch <= 0) req.upscale_tile_batch = eff_upscale_batch;
+    if (req.cache_interval <= 0) {
+        req.cache_interval  = config_.defaults.cache_interval;
+        req.cache_branch_id = config_.defaults.cache_branch_id;
+    }
+    if (req.hires_cache_interval <= 0) {
+        req.hires_cache_interval = config_.defaults.hires_cache_interval;
+    }
+
+    w->busy = true;
+    GeneratedImage img;
+    try {
+        img = pipe->generate(req);
+    } catch (...) {
+        w->busy = false;
+        throw;
+    }
+    w->busy = false;
+    w->jobs_completed.fetch_add(1);
+    return img;
+}
+
 void Dispatcher::worker_loop(Worker* w) {
     spdlog::info("worker[{}] ({}) ready", w->index, w->device.str());
     for (;;) {

@@ -29,7 +29,6 @@
 #include "foxburrow/models/upscaler_model.hpp"
 #include "foxburrow/pinned_host_cache.hpp"
 #include "foxburrow/pinned_slot_pool.hpp"
-#include "foxburrow/scheduler.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/v2/pipelines.hpp"

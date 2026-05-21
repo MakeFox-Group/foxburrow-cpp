@@ -146,7 +146,6 @@ add_library(foxburrow_core STATIC
     src/flux2_dit.cpp
     src/flux2_vae.cpp
     src/flux2_pipeline.cpp
-    src/scheduler.cpp
     src/sdxl_helpers.cpp
     src/sdxl_stages.cpp
     src/zimage_stages.cpp
@@ -255,12 +254,7 @@ target_link_libraries(test_tagger PRIVATE
     Threads::Threads
 )
 
-add_executable(test_stage_scheduler src/test_stage_scheduler.cpp)
-target_link_libraries(test_stage_scheduler PRIVATE
-    foxburrow_core
-    spdlog::spdlog_header_only
-    Threads::Threads
-)
+## test_stage_scheduler — retired with the legacy StageScheduler.
 
 add_executable(test_jtp3 src/test_jtp3.cpp)
 target_link_libraries(test_jtp3 PRIVATE

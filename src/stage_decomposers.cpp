@@ -237,20 +237,16 @@ std::size_t activation_bytes_for(int width, int height, double bpp) {
 // ---------------------------------------------------------------------------
 
 struct SdxlBaseContext {
-    // The 5-stage SDXL DAG (text_encode → init_latent → denoise_base →
-    // vae_decode_final → finalize) currently runs the FULL pipeline
-    // (including VAE decode) inside TextEncode's generate_base_only
-    // call. Subsequent stages emit their slots from this cached image.
-    //
-    // Real per-stage execution (encode on GPU A, denoise on GPU B,
-    // VAE on GPU C) was attempted twice and reverted both times — the
-    // scheduler's placement scorer hardcodes evict cost = 0, so a
-    // "tight" GPU's evictable UNet isn't accounted for and the
-    // VAE-decode stage scatters in ways the per-stage VRAM accounting
-    // can't keep up with under churn. Full per-stage execution
-    // depends on EvictionPlanner-aware placement (Step 2.X follow-up).
-    foxburrow::GeneratedImage img;
-    bool                      produced = false;
+    // TextEncode + InitLatent + DenoiseBase are bundled inside
+    // SdxlTextEncodeStage's generate_base_no_decode call. The VAE
+    // decode is genuinely separable — DenoiseBase publishes x_final
+    // on CPU and VaeDecodeFinalStage runs the tiled VAE on its own
+    // scheduled GPU. Now that scheduler is EvictionPlanner-aware
+    // (commit 307050e), per-stage VRAM scatter is correctly costed.
+    torch::Tensor x_final;     // CPU [1, 4, H/8, W/8]
+    int           width  = 0;
+    int           height = 0;
+    bool          produced = false;
 };
 
 class SdxlBaseContextRegistry {
@@ -304,17 +300,17 @@ public:
         auto gj = generate_job_for(*this);
         auto req = legacy_request_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
-        // Run the FULL pipeline (including VAE decode) here. The
-        // VAE-on-different-GPU split was reverted because the
-        // scheduler's placement scorer hardcodes evict cost = 0,
-        // which means it can't see that a "tight" GPU could actually
-        // free UNet to fit the VAE — placement was scattering
-        // across cards and OOMing on the 12 GB 4070S under churn.
-        // Re-enabling the per-stage VAE split needs first wiring
-        // EvictionPlanner-aware placement (Step 2.X follow-up).
+        // Run encode + init + denoise here; STOP before VAE decode.
+        // VaeDecodeFinalStage runs the VAE on its own scheduled GPU
+        // — eviction-aware placement (commit 307050e) means a tight
+        // GPU's evictable UNet is properly costed so the VAE-stage
+        // doesn't scatter into a card it'd OOM on.
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
-        ctx->img      = pipe->generate_base_only(req);
+        auto pre = pipe->generate_base_no_decode(req);
+        ctx->x_final  = pre.x_final;
+        ctx->width    = pre.width;
+        ctx->height   = pre.height;
         ctx->produced = true;
         bus.publish(id(), kSlotSdxlPrompts,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
@@ -409,13 +405,19 @@ public:
             throw std::runtime_error(
                 "sdxl_vae_decode_final: no context for job " + job_id());
         }
-        // VAE decode already ran inside TextEncode's generate_base_only.
-        // This stage just emits the cached image so the finalize stage
-        // can pick it up. The cross-GPU VAE-on-different-card split
-        // depends on EvictionPlanner-aware placement which the
-        // scheduler hasn't gained yet.
+        // Run the VAE decode on THIS GPU — possibly different from
+        // where TextEncode/Denoise ran. ensure_sdxl_pipeline_for
+        // builds a pipeline rooted on this Gpu's device; VAE weights
+        // load here lazily. Eviction-aware placement steered the
+        // scheduler here precisely because either (a) free room is
+        // ample, or (b) evictable headroom makes it the best option.
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto img = pipe->vae_decode_x_final(
+            ctx->x_final, ctx->width, ctx->height, req);
         bus.publish(id(), kSlotSdxlImage,
-                    tensor_from_image(ctx->img), g.device());
+                    tensor_from_image(img), g.device());
         set_state(StageState::Done);
     }
 private:

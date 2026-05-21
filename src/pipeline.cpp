@@ -1561,6 +1561,22 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                  int width, int height,
                                  const GenerateRequest& req)
 {
+    // Same-GPU case (DenoiseBase ran here too): UNet + CLIPs may
+    // still be resident from the prior stage. Pre-emptively drop
+    // everything except VAE — they're not needed for the decode, and
+    // on a tight 12 GiB card the accumulated state from multiple
+    // renders leaves the caching allocator with no contiguous room
+    // for the VAE pass's larger allocs. Each component will re-load
+    // fast from the pinned safetensors when next needed.
+    // Cross-GPU case (DenoiseBase ran elsewhere): these are all
+    // no-ops on this mgr.
+    mgr_.unload_unet();
+    mgr_.unload_clip_l();
+    mgr_.unload_clip_g();
+    if (mgr_.device().is_cuda()) {
+        c10::cuda::CUDAGuard guard(mgr_.device());
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    }
     auto x_final = x_final_cpu.to(mgr_.device(), mgr_.inference_dtype());
     auto img = sdxl_vae_decode_to_image(
         mgr_, x_final,

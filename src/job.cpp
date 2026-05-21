@@ -10,6 +10,8 @@
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/stage.hpp"
 
+#include <algorithm>
+
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
@@ -255,21 +257,35 @@ ModelRef GenerateJob::primary_model() const {
 }
 
 std::size_t GenerateJob::expected_vram_cost(const Gpu& g) const {
-    // Sum: weights of primary model + per-stage activations from the
-    // DAG. For Step 1.C scaffold, return a family-keyed empirical
-    // peak (matches the audit numbers from the 2026-05-19 session):
-    //   SDXL  1024² fp16 ~7 GiB (CLIPs + UNet + VAE + activations)
-    //   Z-Image           ~6 GiB
-    //   Flux2             ~14 GiB
-    //   SD15              ~3 GiB
-    (void)g;
-    switch (family_) {
-        case ModelFamily::SDXL:   return 7ull  * 1024 * 1024 * 1024;
-        case ModelFamily::SD15:   return 3ull  * 1024 * 1024 * 1024;
-        case ModelFamily::ZImage: return 6ull  * 1024 * 1024 * 1024;
-        case ModelFamily::Flux2:  return 14ull * 1024 * 1024 * 1024;
-        default:                  return 4ull  * 1024 * 1024 * 1024;
+    // Derived from the Stage DAG: the worst single-stage footprint
+    // dominates because stages on the same job run sequentially. We
+    // ask the family's StageDecomposer for the DAG once, then take the
+    // max of per-stage expected_vram_cost. Per EXPECTATIONS.md §2 the
+    // numbers are formula-derived inside each Stage subclass — see
+    // stage_decomposers.cpp for the activation-bytes calculations.
+    auto pipe = StageDecomposerRegistry::instance().for_family(family_);
+    if (!pipe) {
+        // No decomposer registered — fall back to a conservative
+        // family-keyed estimate so the scheduler at least gets a
+        // plausible upper bound. The plan's §2 contract is that any
+        // estimate is replaced once the model is resident (real
+        // measurement supersedes prediction).
+        switch (family_) {
+            case ModelFamily::SDXL:   return 7ull  * 1024 * 1024 * 1024;
+            case ModelFamily::SD15:   return 3ull  * 1024 * 1024 * 1024;
+            case ModelFamily::ZImage: return 6ull  * 1024 * 1024 * 1024;
+            case ModelFamily::Flux2:  return 14ull * 1024 * 1024 * 1024;
+            default:                  return 4ull  * 1024 * 1024 * 1024;
+        }
     }
+    StageDecomposerCtx ctx{id(), sched_class()};
+    // decompose() is purely combinatorial — no I/O, no kernel.
+    auto stages = pipe->decompose(*this, ctx);
+    std::size_t peak = 0;
+    for (const auto& s : stages) {
+        peak = std::max(peak, s->expected_vram_cost(g));
+    }
+    return peak;
 }
 
 std::vector<std::shared_ptr<Stage>>

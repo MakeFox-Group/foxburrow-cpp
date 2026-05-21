@@ -13,6 +13,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <cmath>
 #include <span>
 #include <stdexcept>
 
@@ -179,17 +181,58 @@ class ScaffoldStage;
 
 constexpr int kSlotImageBytes = 0;  // shared slot id for image tensors
 
+// ---- VRAM cost formulas (EXPECTATIONS.md §2.2) -----------------------------
+//
+// `expected_vram_cost` returns a TRUE value derived from the activation
+// memory model rather than a constant of convenience. The figures
+// below combine: (model weights resident on the card) + (per-pixel
+// activation footprint × image area × peak_multiplier).
+//
+// bytes/pixel calibrations come from prior empirical measurements (see
+// memory: project_foxburrow_session_2026_05_19). Once the model is
+// resident the VRAMRegistry's measured `bytes` supersedes our estimate
+// (per §2 "real residency must be measured via cudaMemGetInfo delta").
+
+constexpr double kSdxlActivationBytesPerPixel  = 1280.0;
+constexpr double kEsrganActivationBytesPerPixel = 4500.0;
+constexpr double kZImageActivationBytesPerPixel = 600.0;
+constexpr double kFlux2ActivationBytesPerPixel  = 1100.0;
+constexpr double kPeakMultiplier = 2.0;  // intentionally pessimistic
+
+constexpr std::size_t kSdxlUnetWeightsBytes   = 5156ull * kMiB;   // 5.04 GiB
+constexpr std::size_t kSdxlClipBothWeightsBytes = 1695ull * kMiB; // CLIP-L 235 + CLIP-G 1460
+constexpr std::size_t kSdxlVaeWeightsBytes    = 356ull  * kMiB;
+constexpr std::size_t kEsrganWeightsBytes     = 67ull   * kMiB;   // x4-UltraSharp
+constexpr std::size_t kZImageQwen3WeightsBytes = 1319ull * kMiB;
+constexpr std::size_t kZImageDitWeightsBytes  = 1057ull * kMiB;
+constexpr std::size_t kZImageVaeWeightsBytes  = 189ull  * kMiB;
+constexpr std::size_t kFlux2Qwen3WeightsBytes = 27684ull * kMiB;  // 8B fp8 mixed
+constexpr std::size_t kFlux2DitWeightsBytes   = 33956ull * kMiB;
+constexpr std::size_t kFlux2VaeWeightsBytes   = 330ull  * kMiB;
+
+std::size_t activation_bytes_for(int width, int height, double bpp) {
+    return static_cast<std::size_t>(
+        kPeakMultiplier * bpp *
+        static_cast<double>(std::max(0, width)) *
+        static_cast<double>(std::max(0, height)));
+}
+
 class SdxlGenerateBaseStage : public Stage {
 public:
     SdxlGenerateBaseStage(JobId jid, SchedulingClass sc, ModelRef m,
-                          int consumers)
+                          int consumers, int width, int height)
         : Stage(jid + ".generate_base", jid, "sdxl_generate_base",
-                sc, std::move(m))
+                sc, std::move(m)),
+          width_(width), height_(height)
     {
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 7ull * 1024 * kMiB;
+        // SDXL base = UNet weights + CLIPs + VAE + per-pixel activations.
+        return kSdxlUnetWeightsBytes + kSdxlClipBothWeightsBytes
+             + kSdxlVaeWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kSdxlActivationBytesPerPixel);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
@@ -200,20 +243,29 @@ public:
                     tensor_from_image(img), g.device());
         set_state(StageState::Done);
     }
+private:
+    int width_, height_;
 };
 
 class SdxlHiresPreStage : public Stage {
 public:
     SdxlHiresPreStage(JobId jid, SchedulingClass sc, ModelRef m,
-                      OutputRef base_ref, int consumers)
+                      OutputRef base_ref, int consumers,
+                      int width, int height)
         : Stage(jid + ".hires_pre", jid, "sdxl_hires_pre",
-                sc, std::move(m))
+                sc, std::move(m)),
+          width_(width), height_(height)
     {
         declare_input(base_ref);
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 2ull * 1024 * kMiB;
+        // ESRGAN x4 weights + tile-batched activations at base
+        // resolution. Tiling caps the peak even on large images, but
+        // pessimistic budget should accommodate the worst case.
+        return kEsrganWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kEsrganActivationBytesPerPixel);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
@@ -227,20 +279,28 @@ public:
                     tensor_from_image(up), torch::kCPU);
         set_state(StageState::Done);
     }
+private:
+    int width_, height_;
 };
 
 class SdxlHiresPostStage : public Stage {
 public:
     SdxlHiresPostStage(JobId jid, SchedulingClass sc, ModelRef m,
-                       OutputRef up_ref, int consumers)
+                       OutputRef up_ref, int consumers,
+                       int hires_width, int hires_height)
         : Stage(jid + ".hires_post", jid, "sdxl_hires_post",
-                sc, std::move(m))
+                sc, std::move(m)),
+          width_(hires_width), height_(hires_height)
     {
         declare_input(up_ref);
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 7ull * 1024 * kMiB;
+        // Same shape as generate_base but at the hires resolution.
+        return kSdxlUnetWeightsBytes + kSdxlClipBothWeightsBytes
+             + kSdxlVaeWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kSdxlActivationBytesPerPixel);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
@@ -254,6 +314,8 @@ public:
                     tensor_from_image(out), torch::kCPU);
         set_state(StageState::Done);
     }
+private:
+    int width_, height_;
 };
 
 class SdxlFinalizeStage : public Stage {
@@ -297,9 +359,14 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     };
     const bool hires = g.params().hires_upscale > 1.001;
 
+    const int w = g.params().width;
+    const int h = g.params().height;
+    const int hw = static_cast<int>(std::round(w * g.params().hires_upscale / 8.0)) * 8;
+    const int hh = static_cast<int>(std::round(h * g.params().hires_upscale / 8.0)) * 8;
+
     auto base = std::make_shared<SdxlGenerateBaseStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-        /*consumers=*/1);
+        /*consumers=*/1, w, h);
 
     if (!hires) {
         auto fin = std::make_shared<SdxlFinalizeStage>(
@@ -313,11 +380,11 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
                  g.params().hires_upscaler},
         OutputRef{base->id(), kSlotImageBytes},
-        /*consumers=*/1);
+        /*consumers=*/1, w, h);
     auto post = std::make_shared<SdxlHiresPostStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{pre->id(), kSlotImageBytes},
-        /*consumers=*/1);
+        /*consumers=*/1, hw, hh);
     auto fin = std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{post->id(), kSlotImageBytes});
@@ -345,7 +412,10 @@ public:
         declare_output({kSlotTextHidden, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 1500ull * kMiB;
+        // Qwen3-4B streamed weights + ~200 MiB activations (length-bounded;
+        // no per-pixel scaling because text encode is sequence-length
+        // bounded, not image-area bounded).
+        return kZImageQwen3WeightsBytes + 200ull * kMiB;
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
@@ -361,13 +431,20 @@ public:
 class ZImageInitLatentStage : public Stage {
 public:
     ZImageInitLatentStage(JobId jid, OpTag op, SchedulingClass sc,
-                          ModelRef m, int consumers)
-        : Stage(jid + ".init_latent", jid, std::move(op), sc, std::move(m))
+                          ModelRef m, int consumers, int width, int height)
+        : Stage(jid + ".init_latent", jid, std::move(op), sc, std::move(m)),
+          width_(width), height_(height)
     {
         declare_output({kSlotInitLatent, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 64ull * kMiB;
+        // 16 channels × (H/8) × (W/8) × fp32 = ~3 MiB per megapixel.
+        // Tiny — bounded to a floor for the allocator overhead.
+        const std::size_t latent_bytes =
+            static_cast<std::size_t>(16) *
+            static_cast<std::size_t>(std::max(1, width_) / 8) *
+            static_cast<std::size_t>(std::max(1, height_) / 8) * 4;
+        return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
@@ -377,6 +454,8 @@ public:
         bus.publish(id(), kSlotInitLatent, std::move(x), g.device());
         set_state(StageState::Done);
     }
+private:
+    int width_, height_;
 };
 
 class ZImageDitSampleStage : public Stage {
@@ -385,16 +464,23 @@ public:
                          ModelRef m,
                          OutputRef text_hidden_ref,
                          OutputRef init_latent_ref,
-                         int consumers)
-        : Stage(jid + ".dit_sample", jid, std::move(op), sc, std::move(m))
+                         int consumers, int width, int height)
+        : Stage(jid + ".dit_sample", jid, std::move(op), sc, std::move(m)),
+          width_(width), height_(height)
     {
         declare_input(text_hidden_ref);
         declare_input(init_latent_ref);
         declare_output({kSlotXFinal, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 2000ull * kMiB;
+        // S3-DiT streamed weights + block-streaming activations
+        // (per-pixel coefficient calibrated empirically).
+        return kZImageDitWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kZImageActivationBytesPerPixel);
     }
+private:
+    int width_, height_;
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
         auto req = legacy_request_for(*gj);
@@ -412,15 +498,23 @@ public:
 class ZImageVaeDecodeStage : public Stage {
 public:
     ZImageVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc,
-                         ModelRef m, OutputRef x_final_ref, int consumers)
-        : Stage(jid + ".vae_decode", jid, std::move(op), sc, std::move(m))
+                         ModelRef m, OutputRef x_final_ref, int consumers,
+                         int width, int height)
+        : Stage(jid + ".vae_decode", jid, std::move(op), sc, std::move(m)),
+          width_(width), height_(height)
     {
         declare_input(x_final_ref);
         declare_output({kSlotImageFp32, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 800ull * kMiB;
+        // Flux VAE weights + decode activation (~4500 bytes/pixel for
+        // the fp32 decode path; tiled when budget tight).
+        return kZImageVaeWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kEsrganActivationBytesPerPixel);
     }
+private:
+    int width_, height_;
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
         auto req = legacy_request_for(*gj);
@@ -476,23 +570,25 @@ ZImageStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) 
         return ModelRef{ModelFamily::ZImage, sk, label};
     };
 
+    const int w = g.params().width;
+    const int h = g.params().height;
     auto te  = std::make_shared<ZImageTextEncodeStage>(
         jid, "zimage_text_encode", g.sched_class(),
         mk(ModelSubkind::ZImageQwen3), /*consumers=*/1);
     auto il  = std::make_shared<ZImageInitLatentStage>(
         jid, "zimage_init_latent", g.sched_class(),
-        mk(ModelSubkind::ZImageS3Dit), /*consumers=*/1);
+        mk(ModelSubkind::ZImageS3Dit), /*consumers=*/1, w, h);
     auto dit = std::make_shared<ZImageDitSampleStage>(
         jid, "zimage_dit_sample", g.sched_class(),
         mk(ModelSubkind::ZImageS3Dit),
         OutputRef{te->id(), kSlotTextHidden},
         OutputRef{il->id(), kSlotInitLatent},
-        /*consumers=*/1);
+        /*consumers=*/1, w, h);
     auto vae = std::make_shared<ZImageVaeDecodeStage>(
         jid, "zimage_vae_decode", g.sched_class(),
         mk(ModelSubkind::ZImageVae),
         OutputRef{dit->id(), kSlotXFinal},
-        /*consumers=*/1);
+        /*consumers=*/1, w, h);
     auto fin = std::make_shared<ZImageFinalizeStage>(
         jid, "zimage_finalize", g.sched_class(),
         mk(ModelSubkind::ZImageS3Dit),
@@ -523,7 +619,8 @@ public:
         declare_output({kSlotF2TextHidden, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 2500ull * kMiB;
+        // Qwen3-8B fp8-mixed weights + ~400 MiB activations.
+        return kFlux2Qwen3WeightsBytes + 400ull * kMiB;
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
@@ -537,14 +634,21 @@ public:
 
 class Flux2InitLatentStage : public Stage {
 public:
-    Flux2InitLatentStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
+    Flux2InitLatentStage(JobId jid, SchedulingClass sc, ModelRef m,
+                         int consumers, int width, int height)
         : Stage(jid + ".init_latent", jid, "flux2_init_latent",
-                sc, std::move(m))
+                sc, std::move(m)),
+          width_(width), height_(height)
     {
         declare_output({kSlotF2InitNoise, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 64ull * kMiB;
+        // Flux2 latent: B × (H/16 × W/16) × 128 channels × fp16.
+        const std::size_t lat_bytes =
+            128ull *
+            static_cast<std::size_t>(std::max(1, width_) / 16) *
+            static_cast<std::size_t>(std::max(1, height_) / 16) * 2;
+        return std::max<std::size_t>(lat_bytes * 2, 16ull * kMiB);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
@@ -554,23 +658,31 @@ public:
         bus.publish(id(), kSlotF2InitNoise, std::move(noise), g.device());
         set_state(StageState::Done);
     }
+private:
+    int width_, height_;
 };
 
 class Flux2DitSampleStage : public Stage {
 public:
     Flux2DitSampleStage(JobId jid, SchedulingClass sc, ModelRef m,
                         OutputRef text_ref, OutputRef noise_ref,
-                        int consumers)
+                        int consumers, int width, int height)
         : Stage(jid + ".dit_sample", jid, "flux2_dit_sample",
-                sc, std::move(m))
+                sc, std::move(m)),
+          width_(width), height_(height)
     {
         declare_input(text_ref);
         declare_input(noise_ref);
         declare_output({kSlotF2ImgLat, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 9000ull * kMiB;
+        // Klein-9B DiT (NVFP4-quantized) streamed weights + activations.
+        return kFlux2DitWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kFlux2ActivationBytesPerPixel);
     }
+private:
+    int width_, height_;
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
         auto req = legacy_request_for(*gj);
@@ -588,16 +700,23 @@ public:
 class Flux2VaeDecodeStage : public Stage {
 public:
     Flux2VaeDecodeStage(JobId jid, SchedulingClass sc, ModelRef m,
-                        OutputRef lat_ref, int consumers)
+                        OutputRef lat_ref, int consumers,
+                        int width, int height)
         : Stage(jid + ".vae_decode", jid, "flux2_vae_decode",
-                sc, std::move(m))
+                sc, std::move(m)),
+          width_(width), height_(height)
     {
         declare_input(lat_ref);
         declare_output({kSlotF2ImageFp32, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return 1200ull * kMiB;
+        // Flux2 VAE weights + per-pixel decode activations.
+        return kFlux2VaeWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kEsrganActivationBytesPerPixel);
     }
+private:
+    int width_, height_;
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
         auto req = legacy_request_for(*gj);
@@ -651,17 +770,19 @@ Flux2StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         return ModelRef{ModelFamily::Flux2, sk, label};
     };
 
+    const int w = g.params().width;
+    const int h = g.params().height;
     auto te  = std::make_shared<Flux2TextEncodeStage>(
         jid, g.sched_class(), mk(ModelSubkind::Flux2Qwen3), 1);
     auto il  = std::make_shared<Flux2InitLatentStage>(
-        jid, g.sched_class(), mk(ModelSubkind::Flux2Dit), 1);
+        jid, g.sched_class(), mk(ModelSubkind::Flux2Dit), 1, w, h);
     auto dit = std::make_shared<Flux2DitSampleStage>(
         jid, g.sched_class(), mk(ModelSubkind::Flux2Dit),
         OutputRef{te->id(), kSlotF2TextHidden},
-        OutputRef{il->id(), kSlotF2InitNoise}, 1);
+        OutputRef{il->id(), kSlotF2InitNoise}, 1, w, h);
     auto vae = std::make_shared<Flux2VaeDecodeStage>(
         jid, g.sched_class(), mk(ModelSubkind::Flux2Vae),
-        OutputRef{dit->id(), kSlotF2ImgLat}, 1);
+        OutputRef{dit->id(), kSlotF2ImgLat}, 1, w, h);
     auto fin = std::make_shared<Flux2FinalizeStage>(
         jid, g.sched_class(), mk(ModelSubkind::Flux2Dit),
         OutputRef{vae->id(), kSlotF2ImageFp32});

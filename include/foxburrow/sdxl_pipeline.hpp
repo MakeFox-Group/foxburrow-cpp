@@ -87,32 +87,7 @@ public:
         int width  = 0;
         int height = 0;
     };
-
-    // Encoded-prompt handoff for cross-GPU text-encode stage. CPU-side
-    // tensors so the consumer (DenoiseBase stage) can `.to(device)`
-    // onto its own card. Empty .pos.sequence ⟹ fall back to in-stage
-    // encoding (regional path / LoRA / first-time encode).
-    struct EncodedPrompts {
-        torch::Tensor pos_sequence;   // [1, 77*chunks, 2048] CPU
-        torch::Tensor pos_pooled;     // [1, 1280] CPU
-        int           pos_chunks = 0;
-        torch::Tensor neg_sequence;
-        torch::Tensor neg_pooled;
-        int           neg_chunks = 0;
-    };
-
-    // Run JUST text encoding. Caller owns the result and feeds it into
-    // generate_base_no_decode. Returns empty .pos_sequence on the
-    // fall-back path (regional prompts or LoRAs present — the caller
-    // detects this and skips the cross-GPU optimization).
-    EncodedPrompts encode_prompts_only(const GenerateRequest& req);
-
-    // Runs prompt-encode + init-latent + denoise. If `pre` non-null AND
-    // populated, skips the local encode and uses `pre`'s tensors
-    // (moved onto this pipeline's device internally). Cross-GPU
-    // encoding path per EXPECTATIONS §1.3.
-    PreDecodeResult generate_base_no_decode(const GenerateRequest& req,
-                                            const EncodedPrompts* pre = nullptr);
+    PreDecodeResult generate_base_no_decode(const GenerateRequest& req);
     GeneratedImage  vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                        int width, int height,
                                        const GenerateRequest& req);

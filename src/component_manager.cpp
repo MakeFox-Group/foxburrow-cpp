@@ -326,23 +326,6 @@ SDXLUNet& ComponentManager::get_unet() {
                 load_into(unet_, *weights_,
                           "model.diffusion_model.",
                           device_, inference_dtype_, "UNet");
-                // Optional: promote 2-D Linear weights to fp8 + per-tensor
-                // scale. Halves UNet weight VRAM and dispatches forward
-                // through src/fp8_weight_gemm.cu. Currently ~2× slower than
-                // cuBLAS bf16 on our 4070S/5080 — gated by the INI knob
-                // `sdxl_unet_fp8` (default off). Set true only if you're
-                // VRAM-bound on a given card. See
-                // [[foxburrow-sdxl-fp8-kernel]] for bench numbers.
-                if (foxburrow::fp8::sdxl_unet_fp8_enabled()
-                    && foxburrow::fp8::has_fp8_tensorcores(device_))
-                {
-                    const auto q0 = std::chrono::steady_clock::now();
-                    const int n_promoted = foxburrow::fp8::promote_linears_to_fp8(*unet_);
-                    const auto qms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - q0).count();
-                    spdlog::info("[{}] UNet fp8-promote: {} Linears in {} ms",
-                                 device_.str(), n_promoted, qms);
-                }
             },
             [this]{
                 if (unet_loaded_) {

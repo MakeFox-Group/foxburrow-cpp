@@ -135,14 +135,8 @@ struct DefaultsConfig {
     // debugging — not for production tuning.
     int prefetch_depth        = 2;
 
-    // SDXL UNet: promote 2-D Linear weights to fp8_e4m3 + per-tensor scale
-    // at load time, dispatch the matmul through the custom WMMA kernel in
-    // src/fp8_weight_gemm.cu. Halves UNet weight VRAM (~2.4 GB per
-    // resident UNet) and preserves image quality, BUT is ~2× slower than
-    // cuBLAS bf16 on our 4070S/5080 — only enable if you're VRAM-bound,
-    // not wall-time-bound. See [[foxburrow-sdxl-fp8-kernel]] for the
-    // bench numbers. Default off.
-    bool sdxl_unet_fp8        = false;
+    // (sdxl_unet_fp8 was removed in Step 1.J — the custom fp8 weight-only
+    //  kernel never worked properly. Per docs/redesign/PLAN.md §8 Q10.)
 };
 
 // What this card primarily serves. Drives the endpoint-aware router.

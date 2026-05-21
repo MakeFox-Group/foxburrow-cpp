@@ -117,30 +117,10 @@ at::Tensor mxfp8_scaled_linear(const at::Tensor& x_bf16,
                                const at::Tensor& bias);
 
 // Convert a bf16 weight tensor (N, K) to fp8_e4m3 + per-tensor scale.
-// Returns {fp8_weight, fp32_scale_scalar}. Scale is chosen so that the
-// fp8 representation covers the full dynamic range of the weight:
-//   scale = max(abs(w)) / 448.0  (448 = fp8_e4m3 max finite value)
-// w_fp8 = round_to_fp8(w / scale)
-// Reconstruct: w_bf16 ≈ w_fp8.to(bf16) * scale  (matches kernel math).
-struct WeightQuantResult {
-    at::Tensor w_fp8;   // (N, K) Float8_E4M3FN, on the SAME device as input
-    at::Tensor scale;   // (1,) float32, on the SAME device
-};
-WeightQuantResult quantize_weight_to_fp8(const at::Tensor& w_bf16);
-
-// Walk a Module and convert every 2-D LinearImpl weight (matmul-only) to
-// fp8 + per-tensor scale. Stored on lin->weight_fp8 / lin->weight_scale;
-// the bf16 lin->weight is replaced with a 1-element placeholder so the
-// big bf16 buffer is freed (the Parameter still exists for Module
-// machinery, but holds only 2 bytes of storage).
-// Returns the number of Linear modules promoted.
-int promote_linears_to_fp8(torch::nn::Module& root);
-
-// Process-wide toggle for "promote SDXL UNet Linears to fp8 at load".
-// Set from FoxburrowConfig::defaults::sdxl_unet_fp8 by main() once at
-// startup. Defaults to false (SDXL stays bf16). The kernel is in tree
-// but only fires when this is on AND the device supports fp8 (sm_89+).
-void set_sdxl_unet_fp8_enabled(bool enabled);
-bool sdxl_unet_fp8_enabled();
+// quantize_weight_to_fp8 + promote_linears_to_fp8 +
+// set_sdxl_unet_fp8_enabled / sdxl_unet_fp8_enabled were removed with
+// the broken fp8 weight-only kernel (Step 1.J, per docs/redesign/PLAN.md
+// §8 Q10). The MXFP8 / NVFP4 paths above are the fp8 surface that
+// remains.
 
 }  // namespace foxburrow::fp8

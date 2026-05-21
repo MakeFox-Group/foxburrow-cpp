@@ -115,15 +115,6 @@ cudnn_workspace_mib = 256
 # Per-card override available in [GPU-...] sections.
 prefetch_depth = 2
 
-# SDXL UNet fp8 weight promotion. When true, 2-D Linear weights in the
-# UNet are quantized to fp8_e4m3 + per-tensor scale at load time and
-# routed through the custom WMMA kernel in src/fp8_weight_gemm.cu.
-# Halves UNet weight VRAM (~2.4 GB freed per resident UNet) and
-# preserves image quality, BUT is ~2× slower than cuBLAS bf16 on
-# 4070S/5080. Only flip this on if you're VRAM-bound, not wall-time-
-# bound. Default off.
-# sdxl_unet_fp8 = false
-
 # Maximum image edge (in pixels) the daemon will accept / produce.
 max_input_edge  = 4096
 max_output_edge = 4096

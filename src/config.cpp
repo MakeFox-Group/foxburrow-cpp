@@ -431,7 +431,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.upscale_tile_batch    = get_or<int>(*s, "upscale_tile_batch",    c.defaults.upscale_tile_batch);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
         c.defaults.prefetch_depth        = get_or<int>(*s, "prefetch_depth",        c.defaults.prefetch_depth);
-        c.defaults.sdxl_unet_fp8         = get_or<bool>(*s, "sdxl_unet_fp8",         c.defaults.sdxl_unet_fp8);
         c.defaults.max_input_edge        = get_or<int>(*s, "max_input_edge",        c.defaults.max_input_edge);
         c.defaults.max_output_edge       = get_or<int>(*s, "max_output_edge",       c.defaults.max_output_edge);
         c.defaults.cache_interval        = get_or<int>(*s, "cache_interval",        c.defaults.cache_interval);

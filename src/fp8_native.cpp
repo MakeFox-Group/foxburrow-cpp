@@ -290,82 +290,10 @@ at::Tensor mxfp8_scaled_linear(const at::Tensor& x_bf16,
     return out.reshape(out_sizes);
 }
 
-// ---------------------------------------------------------------------------
-// Weight-only fp8 promotion (SDXL UNet + similar).
-// ---------------------------------------------------------------------------
-
-WeightQuantResult quantize_weight_to_fp8(const at::Tensor& w_bf16) {
-    TORCH_CHECK(w_bf16.is_cuda(), "quantize_weight_to_fp8: weight must be CUDA");
-    TORCH_CHECK(w_bf16.dim() == 2, "quantize_weight_to_fp8: weight must be 2-D");
-
-    // Scale = max(abs(w)) / 448. Use fp32 amax for stability; bf16 amax
-    // can underflow to zero on rows that happen to all be sub-normal.
-    auto w_fp32 = w_bf16.to(torch::kFloat32);
-    const auto amax = w_fp32.abs().amax().clamp_min(1e-12);
-    auto scale = (amax / kE4M3Max).reshape({1}).to(torch::kFloat32);
-
-    // Quantize: clamp(w / scale, [-448, 448]) → fp8_e4m3.
-    auto normed = (w_fp32 / scale).clamp(-kE4M3Max, kE4M3Max);
-    auto w_fp8 = normed.to(c10::kFloat8_e4m3fn).contiguous();
-
-    WeightQuantResult r;
-    r.w_fp8 = std::move(w_fp8);
-    r.scale = std::move(scale);
-    return r;
-}
-
-// Process-wide enable flag for SDXL UNet fp8 promote.
-// Plain std::atomic — set once by main() at startup, read by
-// ComponentManager::get_unet at every UNet load. No locking needed.
-namespace {
-    std::atomic<bool> g_sdxl_unet_fp8{false};
-}
-void set_sdxl_unet_fp8_enabled(bool enabled) {
-    g_sdxl_unet_fp8.store(enabled, std::memory_order_relaxed);
-}
-bool sdxl_unet_fp8_enabled() {
-    return g_sdxl_unet_fp8.load(std::memory_order_relaxed);
-}
-
-int promote_linears_to_fp8(torch::nn::Module& root) {
-    torch::NoGradGuard ng;
-    int promoted = 0;
-    for (auto& mk : root.named_modules()) {
-        auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>();
-        if (!lin) continue;
-        if (!lin->weight.defined() || lin->weight.numel() == 0) continue;
-        if (lin->weight.dim() != 2) continue;  // matmul-only
-        if (!lin->weight.is_cuda()) continue;
-        if (lin->weight.scalar_type() != torch::kBFloat16
-            && lin->weight.scalar_type() != torch::kHalf
-            && lin->weight.scalar_type() != torch::kFloat32) {
-            continue;  // already fp8 or unsupported
-        }
-        // Quantize.
-        auto src = lin->weight.scalar_type() == torch::kBFloat16
-            ? lin->weight
-            : lin->weight.to(torch::kBFloat16);
-        auto qr = quantize_weight_to_fp8(src);
-        lin->weight_fp8 = std::move(qr.w_fp8);
-        // Host-side cache of the per-tensor scale BEFORE we move qr.scale
-        // onto the LinearImpl (one D→H sync at promote, never again).
-        lin->weight_scale_host = qr.scale.item<float>();
-        lin->weight_scale = std::move(qr.scale);
-        // Free the bf16 weight buffer. We keep the Parameter so the
-        // Module structure is intact, but shrink its storage to 1
-        // element (≤ 4 bytes) so VRAM is actually freed. The forward
-        // dispatch picks the fp8 path when weight_fp8 is populated;
-        // the bf16 weight is never read again.
-        //
-        // NOTE: set_data with a different shape is legal on a leaf
-        // Variable as long as no autograd graph references it — we're
-        // under NoGradGuard, so it's safe.
-        const auto orig_dtype = lin->weight.scalar_type();
-        lin->weight.set_data(at::empty(
-            {1}, at::TensorOptions().device(lin->weight.device()).dtype(orig_dtype)));
-        ++promoted;
-    }
-    return promoted;
-}
+// Weight-only fp8 promotion (quantize_weight_to_fp8 +
+// promote_linears_to_fp8 + set_sdxl_unet_fp8_enabled) was removed with
+// the broken fp8 weight-only kernel (Step 1.J, per docs/redesign/PLAN.md
+// §8 Q10). The MXFP8 / NVFP4 paths via at::_scaled_mm (above) stay;
+// those are the fp8 surface other models actually use.
 
 }  // namespace foxburrow::fp8

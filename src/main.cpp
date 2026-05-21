@@ -307,14 +307,6 @@ int main(int argc, char** argv) {
     cfg.batch_max = batch_max;
     cfg.per_gpu = std::move(per_gpu);
     cfg.defaults = ini.defaults;
-    // Plumb the SDXL fp8 toggle into the process-wide flag that
-    // ComponentManager::get_unet reads (see [[foxburrow-sdxl-fp8-kernel]]).
-    foxburrow::fp8::set_sdxl_unet_fp8_enabled(cfg.defaults.sdxl_unet_fp8);
-    if (cfg.defaults.sdxl_unet_fp8) {
-        spdlog::info("config: sdxl_unet_fp8 = true — UNet Linears will "
-                     "promote to fp8 at load (custom kernel, ~2× slower "
-                     "than bf16 cuBLAS, halves UNet VRAM)");
-    }
     if (batch_window_ms > 0 && batch_max > 1) {
         spdlog::info("batching: window={}ms, max={}", batch_window_ms, batch_max);
     }

@@ -132,7 +132,6 @@ add_library(foxburrow_core STATIC
     src/joycaption.cpp
     src/nf4.cpp
     src/nf4_kernel.cu
-    src/fp8_weight_gemm.cu
     src/flux2_dit.cpp
     src/flux2_vae.cpp
     src/flux2_pipeline.cpp

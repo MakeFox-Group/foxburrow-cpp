@@ -23,7 +23,6 @@
 // GPU via set_data(), then the safetensors loader writes real weights there.
 
 #include "foxburrow/fp8_native.hpp"
-#include "foxburrow/fp8_weight_gemm.hpp"
 
 #include <torch/torch.h>
 
@@ -100,32 +99,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 // MXFP8 path (Blackwell block-scaled tensor cores).
                 out = foxburrow::fp8::mxfp8_scaled_linear(
                     input, weight_fp8, weight_scale_block, bias);
-            } else if (weight_scale.defined() && weight_scale.numel() > 0) {
-                // Plain fp8 (no per-block scale) → custom weight-only kernel.
-                // Halves HBM weight bandwidth vs bf16 linear; cast happens in
-                // smem just before tensor-core MMA. Kernel handles bf16 OR
-                // fp16 activations natively (one template instantiation per
-                // dtype, dispatched at the .cu wrapper).
-                // weight_scale_host is the cached fp32 scale (host) — no
-                // tensor.item() needed on the hot path.
-                const float scale_val = weight_scale_host;
-                auto input_c = input.contiguous();
-                const auto run_dtype = input_c.scalar_type();
-                // Bias is whatever dtype it was loaded as (typically matches
-                // weight dtype before promotion). Match input dtype for the
-                // kernel call — cheap O(N) cast.
-                auto bias_run = (bias.defined() && bias.scalar_type() != run_dtype)
-                    ? bias.to(run_dtype) : bias;
-                auto in_flat = input_c.reshape({-1, in_features_});
-                auto out_flat = at::empty(
-                    {in_flat.size(0), out_features_},
-                    in_flat.options());
-                foxburrow::fp8_weight_gemm(in_flat, weight_fp8, bias_run,
-                                           out_flat, scale_val);
-                auto out_shape = input.sizes().vec();
-                out_shape.back() = out_features_;
-                out = out_flat.reshape(out_shape);
             } else {
+                // Plain bf16/fp16 path. (The pre-Step-1.J custom fp8
+                // weight-only kernel — gated by sdxl_unet_fp8 — was
+                // removed because it never worked properly and the
+                // MXFP8/NVFP4 paths above handle the cases we actually
+                // care about. Per docs/redesign/PLAN.md §8 Q10.)
                 out = at::linear(input, weight, bias);
             }
         } else {

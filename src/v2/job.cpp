@@ -1,8 +1,11 @@
 #include "foxburrow/v2/job.hpp"
 
 #include "foxburrow/config.hpp"     // DefaultsConfig / GpuConfig
+#include "foxburrow/dispatcher.hpp"
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/job.hpp"         // legacy TagParams etc.
+#include "foxburrow/pipeline.hpp"    // legacy GenerateRequest + GeneratedImage
+#include "foxburrow/png_writer.hpp"
 #include "foxburrow/upscale_op.hpp"  // legacy UpscaleParams + run_upscale
 #include "foxburrow/v2/pipeline.hpp"
 #include "foxburrow/v2/stage.hpp"
@@ -279,5 +282,61 @@ GenerateJob::decompose(const PipelineCtx& ctx) {
     }
     return pipe->decompose(*this, ctx);
 }
+
+void GenerateJob::run(Gpu& g) {
+    auto* disp = dispatcher_for_generate();
+    if (!disp) {
+        throw std::runtime_error(
+            "GenerateJob::run: no Dispatcher set "
+            "(set_dispatcher_for_generate not called from main)");
+    }
+    // Build a legacy GenerateRequest from our v2 GenerateParams.
+    foxburrow::GenerateRequest req;
+    req.positive_prompt    = params_.positive_prompt;
+    req.negative_prompt    = params_.negative_prompt;
+    req.model              = params_.model_label;
+    req.width              = params_.width;
+    req.height             = params_.height;
+    req.steps              = params_.steps;
+    req.cfg_scale          = static_cast<float>(params_.cfg);
+    req.seed               = params_.seed;
+    req.subseed            = params_.subseed;
+    req.subseed_strength   = static_cast<float>(params_.subseed_strength);
+    req.init_image         = params_.init_image;
+    req.init_mask          = params_.init_mask;
+    req.denoising_strength = static_cast<float>(params_.denoising_strength);
+    req.hires_upscale      = static_cast<float>(params_.hires_upscale);
+    req.hires_steps        = params_.hires_steps;
+    req.hires_denoise      = static_cast<float>(params_.hires_denoise);
+    req.hires_upscaler     = params_.hires_upscaler;
+    req.soft_inpainting    = params_.soft_inpainting;
+    req.soft_mask_blend_power = static_cast<float>(params_.soft_mask_blend_power);
+    req.soft_mask_blend_scale = static_cast<float>(params_.soft_mask_blend_scale);
+    req.soft_inpaint_detail_preservation =
+        static_cast<float>(params_.soft_inpaint_detail_preservation);
+    req.vae_override       = params_.vae_override;
+
+    // Run the legacy pipeline. Custom-invoke just calls the
+    // foxburrow::Pipeline* (NOT v2::Pipeline) generate() directly —
+    // same path the existing /jobs/generate monolithic handler uses.
+    auto invoke = [](foxburrow::Pipeline* p, const GenerateRequest& r)
+        -> GeneratedImage { return p->generate(r); };
+    auto fut = disp->submit_with_invoke(req, std::move(invoke),
+                                        g.index(), id());
+    GeneratedImage img = fut.get();
+
+    JobResult r;
+    r.content_type = "image/png";
+    r.bytes = foxburrow::encode_png_rgb(img.width, img.height,
+        std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
+    set_result(std::move(r));
+    set_state(JobState::Done);
+}
+
+namespace {
+foxburrow::Dispatcher* g_disp_for_gen = nullptr;
+}
+void set_dispatcher_for_generate(foxburrow::Dispatcher* d) { g_disp_for_gen = d; }
+foxburrow::Dispatcher* dispatcher_for_generate()           { return g_disp_for_gen; }
 
 }  // namespace foxburrow::v2

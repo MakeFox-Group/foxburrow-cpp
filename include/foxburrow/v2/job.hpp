@@ -26,10 +26,20 @@
 #include <string>
 #include <vector>
 
+namespace foxburrow {
+class Dispatcher;
+}
+
 namespace foxburrow::v2 {
 
 class Stage;
 struct PipelineCtx;
+
+// Set the global Dispatcher pointer that GenerateJob::run dispatches
+// into. Called once from main.cpp after Dispatcher init. Nullable —
+// when unset, GenerateJob::run throws.
+void set_dispatcher_for_generate(foxburrow::Dispatcher* d);
+foxburrow::Dispatcher* dispatcher_for_generate();
 
 using JobId = std::string;
 
@@ -267,7 +277,18 @@ public:
     ModelRef primary_model() const override;
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    bool decomposes() const override { return true; }
+    // Step 1.C scaffold reported decomposes()==true so the
+    // PipelineRegistry path could be exercised. The v2 consumer
+    // migration runs Generate ATOMICALLY through Dispatcher::submit_with_invoke
+    // — the legacy pipeline owns the actual decomposition into
+    // text_encode / dit / vae steps. True Stage-level v2 decomposition
+    // lands when each Pipeline grows standalone phase entry points.
+    bool decomposes() const override { return false; }
+    void run(Gpu& g) override;
+
+    // The scaffold DAG remains available for tests + future scheduler
+    // planning that wants to model the per-op cost shape without
+    // actually running them through v2.
     std::vector<std::shared_ptr<Stage>>
         decompose(const PipelineCtx& ctx) override;
 

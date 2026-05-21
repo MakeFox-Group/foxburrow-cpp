@@ -206,12 +206,25 @@ void test_atomic_job_decompose_throws() {
     EXPECT(threw);
 }
 
-void test_composite_run_throws() {
+void test_generate_job_decompose_returns_false_now() {
+    // Step 1.C originally had GenerateJob decompose into a Stage DAG.
+    // The v2 consumer migration runs Generate atomically through
+    // Dispatcher::submit_with_invoke — so decomposes() is now false.
+    // The decompose() method still exists for tests + future use.
     auto g = std::make_shared<GenerateJob>(
         "g9", ModelFamily::SDXL, GenerateParams{});
+    EXPECT(!g->decomposes());
+}
+
+void test_generate_run_throws_without_dispatcher() {
+    // Without set_dispatcher_for_generate(...) being called,
+    // GenerateJob::run reports "no Dispatcher set".
+    set_dispatcher_for_generate(nullptr);
+    auto g = std::make_shared<GenerateJob>(
+        "g_run9", ModelFamily::SDXL, GenerateParams{});
     bool threw = false;
     try { g->run(*reinterpret_cast<Gpu*>(0x1)); }
-    catch (const std::logic_error&) { threw = true; }
+    catch (const std::runtime_error&) { threw = true; }
     EXPECT(threw);
 }
 
@@ -227,7 +240,8 @@ int main() {
     test_generate_job_throws_without_pipeline();
     test_cancel_marks_job_and_stages();
     test_atomic_job_decompose_throws();
-    test_composite_run_throws();
+    test_generate_job_decompose_returns_false_now();
+    test_generate_run_throws_without_dispatcher();
 
     foxburrow::v2::WorkQueue::reset_for_tests();
     foxburrow::v2::PipelineRegistry::reset_for_tests();

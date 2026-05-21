@@ -1548,6 +1548,21 @@ void handle_one_request(
                             mc[cap] = dispatcher.max_concurrent_for_capability(cap);
                         }
                         welcome["max_concurrent"] = std::move(mc);
+                        // Error-class catalog advertisement per PLAN.md
+                        // §8 Q3 — bot asserts its hand-maintained
+                        // ErrorClass.cs matches this list at startup;
+                        // mismatch logs a loud warning.
+                        nlohmann::json ec_list = nlohmann::json::array();
+                        for (auto ec : {foxburrow::ErrorClass::Unknown,
+                                        foxburrow::ErrorClass::Retryable,
+                                        foxburrow::ErrorClass::ParamInvalid,
+                                        foxburrow::ErrorClass::ModelNotFound,
+                                        foxburrow::ErrorClass::OutOfMemoryHard,
+                                        foxburrow::ErrorClass::GpuFault,
+                                        foxburrow::ErrorClass::Cancelled}) {
+                            ec_list.push_back(foxburrow::to_string(ec));
+                        }
+                        welcome["error_classes"] = std::move(ec_list);
                         session->push_json(welcome);
                     }
 

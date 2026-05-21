@@ -4,11 +4,13 @@
 // Standalone binary (no test framework). Exits non-zero on first failure.
 
 #include "foxburrow/event_bus.hpp"
+#include "foxburrow/events.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -180,6 +182,30 @@ void test_pending_count_and_subscriber_count() {
               static_cast<std::size_t>(2));
 }
 
+// PLAN.md §8 Q3: every value in the foxburrow::ErrorClass enum must
+// produce a non-empty, distinct string via to_string(), AND those
+// strings are the contract the C# side mirrors in ErrorClass.cs.
+// If you add a value here, add it on the bot side too.
+void test_error_class_strings_distinct_and_non_empty() {
+    using foxburrow::ErrorClass;
+    constexpr ErrorClass kAll[] = {
+        ErrorClass::Unknown,
+        ErrorClass::Retryable,
+        ErrorClass::ParamInvalid,
+        ErrorClass::ModelNotFound,
+        ErrorClass::OutOfMemoryHard,
+        ErrorClass::GpuFault,
+        ErrorClass::Cancelled,
+    };
+    std::set<std::string> seen;
+    for (auto ec : kAll) {
+        std::string s = foxburrow::to_string(ec);
+        EXPECT(!s.empty());
+        EXPECT(seen.insert(s).second);   // distinct
+    }
+    EXPECT(seen.size() == sizeof(kAll) / sizeof(kAll[0]));
+}
+
 }  // namespace
 
 int main() {
@@ -194,6 +220,7 @@ int main() {
     test_subscriber_throwing_does_not_break_bus();
     test_flush_blocks_until_drained();
     test_pending_count_and_subscriber_count();
+    test_error_class_strings_distinct_and_non_empty();
 
     if (failures == 0) {
         std::printf("test_event_bus: ALL PASS\n");

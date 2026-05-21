@@ -517,6 +517,62 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                      sigmas[0].item<double>());
     }
 
+    // ---------- Inpaint mask (Forge-exact semantics; soft_inpainting opt-in) ----------
+    //
+    // EXPECTATIONS.md §9 + PLAN.md Q11. When req.init_mask is non-empty:
+    //   - decode mask bytes → [H, W] uint8 (255 = keep original, 0 = inpaint)
+    //   - resize to latent dims (H/8 × W/8)
+    //   - in the denoise lambda, blend x_denoised toward init_latent per
+    //     pixel via the mask. Binary blend by default; soft blend when
+    //     req.soft_inpainting is true (per-step latent_blend with
+    //     magnitude preservation, matching Forge's soft_inpainting.py).
+    torch::Tensor inpaint_nmask;        // [1, 1, Hlat, Wlat], 1.0 = keep original
+    bool          inpaint_active = false;
+    bool          inpaint_soft   = false;
+    double        soft_power     = 1.0;
+    double        soft_scale     = 0.5;
+    double        soft_detail    = 4.0;
+    if (!resume_mode && init_latent.defined() && !req.init_mask.empty()) {
+        // Decode mask. Bot sends grayscale PNG; 255 means "keep this
+        // pixel from init_image"; 0 means "rewrite via diffusion".
+        auto mask_hwc = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
+        if (mask_hwc.size(2) >= 3) {
+            // Take channel 0 (assume mask is greyscale-replicated).
+            mask_hwc = mask_hwc.slice(2, 0, 1).contiguous();
+        }
+        if (mask_hwc.size(0) != req.height || mask_hwc.size(1) != req.width) {
+            mask_hwc = lanczos_resize_u8(
+                mask_hwc.expand({mask_hwc.size(0), mask_hwc.size(1), 3}).contiguous(),
+                req.height, req.width);
+            mask_hwc = mask_hwc.slice(2, 0, 1).contiguous();
+        }
+        // [H, W, 1] uint8 → [1, 1, H, W] float in [0, 1].
+        auto m = mask_hwc.to(at::kFloat).div_(255.0f);
+        m = m.permute({2, 0, 1}).contiguous().unsqueeze(0).to(device, dtype);
+        // Downsample to latent grid with area-average pooling so partial
+        // mask coverage at the edges blends smoothly. Latent grid is
+        // exactly 1/8 the image grid.
+        //
+        // Convention: Forge / A1111 mask is white=rewrite, black=keep.
+        // Our blend works in terms of nmask where 1.0 = keep init, 0.0
+        // = use denoised. Invert here once so the per-step blend math
+        // stays simple.
+        auto m_lat = at::adaptive_avg_pool2d(m, {H_latent, W_latent})
+                       .to(device, dtype);
+        inpaint_nmask = (1.0 - m_lat).to(device, dtype).contiguous();
+        inpaint_active = true;
+        inpaint_soft   = req.soft_inpainting;
+        soft_power     = std::max(0.01, static_cast<double>(req.soft_mask_blend_power));
+        soft_scale     = std::max(0.01, static_cast<double>(req.soft_mask_blend_scale));
+        soft_detail    = std::max(0.01,
+            static_cast<double>(req.soft_inpaint_detail_preservation));
+        spdlog::info("inpaint: mask={}×{} → latent {}×{}, mode={} "
+                     "(soft.power={:.2f} scale={:.2f} detail={:.2f})",
+                     req.height, req.width, H_latent, W_latent,
+                     inpaint_soft ? "soft" : "binary",
+                     soft_power, soft_scale, soft_detail);
+    }
+
     // Seed RNG (process-global). For the single-threaded prototype this is fine;
     // multi-GPU dispatcher will move to per-call generators.
     // -1 means "pick a random seed". Any other negative is a valid signed
@@ -599,6 +655,50 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // polling.
     int progress_step = 0;
     const int progress_total = static_cast<int>(sigmas.size(0)) - 1;
+    // Inpaint blend applied to x_denoised at every step. Binary blend
+    // (Forge default) when soft_inpainting=false; soft path uses the
+    // magnitude-preserving latent_blend from operators.cpp.
+    auto apply_inpaint_blend =
+        [&](const torch::Tensor& denoised, double sigma) -> torch::Tensor
+    {
+        if (!inpaint_active || !init_latent.defined()) return denoised;
+        auto init_l = init_latent.to(denoised.device(), denoised.dtype());
+        auto nmask  = inpaint_nmask.to(denoised.device(), denoised.dtype());
+        if (!inpaint_soft) {
+            // Binary blend: where nmask is 1, keep init_latent; where
+            // 0, take the new denoised. Continuous mask values blend
+            // proportionally.
+            return denoised * (1.0 - nmask) + init_l * nmask;
+        }
+        // Soft blend (Forge's soft_inpainting.py per-step latent_blend
+        // with magnitude preservation):
+        //   modified_nmask = nmask ^ (sigma^power * scale)
+        //   image_interp   = init * mn + denoised * (1 - mn)
+        //   then magnitude-preserving rescale to keep detail.
+        const double exponent =
+            std::pow(std::max(sigma, 0.0), soft_power) * soft_scale;
+        auto modified_nmask = nmask.pow(exponent);
+        auto one_minus_mn = 1.0 - modified_nmask;
+        auto image_interp = init_l * modified_nmask
+                          + denoised * one_minus_mn;
+        // Per-pixel magnitude rescale across channels.
+        auto a_f64 = init_l.to(torch::kFloat64);
+        auto b_f64 = denoised.to(torch::kFloat64);
+        auto mn_64 = modified_nmask.to(torch::kFloat64);
+        auto one_mn_64 = 1.0 - mn_64;
+        auto eps_t = torch::tensor(1.0e-5, a_f64.options());
+        auto current_mag = image_interp.to(torch::kFloat64)
+                              .norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+                              .add(eps_t);
+        auto a_mag = a_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+                          .pow(soft_detail) * mn_64;
+        auto b_mag = b_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+                          .pow(soft_detail) * one_mn_64;
+        auto desired_mag = (a_mag + b_mag).pow(1.0 / soft_detail);
+        auto scale_t = (desired_mag / current_mag).to(image_interp.dtype());
+        return image_interp * scale_t;
+    };
+
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
         report_step(progress_step, progress_total);
         ++progress_step;
@@ -660,7 +760,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                 auto mask_i = latent_masks.slice(0, i, i + 1);
                 composite = composite + xden_i * mask_i;
             }
-            return composite;
+            return apply_inpaint_blend(composite, sigma);
         }
 
         // ---- Default / attention-mode path: single batched UNet pass ----
@@ -675,7 +775,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         auto out_cond   = chunks[1];
         auto out_cfg = out_uncond + req.cfg_scale * (out_cond - out_uncond);
         auto out = out_cfg.to(x_in.dtype());
-        return calc_denoised(out);
+        return apply_inpaint_blend(calc_denoised(out), sigma);
     };
 
     // Diagnostics: initial noise + context stats. Skipped in resume mode

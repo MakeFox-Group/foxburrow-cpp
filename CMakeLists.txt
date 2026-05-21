@@ -193,6 +193,11 @@ target_link_libraries(foxburrow_core PUBLIC
     OpenSSL::Crypto
     PNG::PNG
     spdlog::spdlog_header_only
+    # NVML — thermal/power throttle probe. Linked dynamically because
+    # libnvidia-ml.so ships with the driver, not CUDA. Optional via
+    # dlopen-fallback inside Gpu::start_nvml_probe, but the simplest
+    # path is just to link.
+    nvidia-ml
 )
 # RPATH the nvshmem dir into anything linking foxburrow_core so the daemon
 # binary resolves libnvshmem_host.so.3 without LD_LIBRARY_PATH at runtime.

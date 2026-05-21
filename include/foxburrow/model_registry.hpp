@@ -219,6 +219,17 @@ private:
     std::atomic<bool> stopping_{false};
 
     EventBus* bus_ = nullptr;
+
+    // inotify-backed filesystem watch for live ModelDiscovered /
+    // ModelRemoved events. Started by start() after the initial
+    // scan; joined by destructor.
+    int                                       inotify_fd_ = -1;
+    std::thread                               watch_thread_;
+    std::unordered_map<int, std::string>      wd_to_dir_;
+    std::mutex                                wd_mu_;
+    void                                      watch_loop();
+    bool                                      add_watch_locked(
+                                                const std::filesystem::path& dir);
 };
 
 }  // namespace foxburrow

@@ -237,8 +237,14 @@ std::size_t activation_bytes_for(int width, int height, double bpp) {
 // ---------------------------------------------------------------------------
 
 struct SdxlBaseContext {
-    GeneratedImage img;
-    bool produced = false;
+    // Phase-split state: TextEncode (front-loaded encode+init+denoise)
+    // populates `x_final` + dims. VaeDecodeFinal pulls from it and
+    // runs the VAE pass ON ITS OWN GPU. This unlocks the "VAE card"
+    // routing of EXPECTATIONS §5(4).
+    torch::Tensor x_final;     // CPU tensor [1, 4, H/8, W/8]
+    int           width  = 0;
+    int           height = 0;
+    bool          produced = false;
 };
 
 class SdxlBaseContextRegistry {
@@ -292,16 +298,18 @@ public:
         auto gj = generate_job_for(*this);
         auto req = legacy_request_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
-        // Front-loaded execution: produce the final image now; subsequent
-        // stages emit their slots from the cached context. Real
-        // phase-by-phase split is a future commit that exposes
-        // pipe->encode_only / init_only / denoise_only / decode_only.
+        // Encode + init-latent + denoise run here (real per-spec
+        // phasing requires four pipeline entry points; landing the
+        // VAE-decode split first because it's the most impactful
+        // routing decision per EXPECTATIONS §5(4) "VAE card"). The
+        // remaining intra-encode phasing is a follow-up.
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
-        ctx->img      = pipe->generate_base_only(req);
+        auto pre = pipe->generate_base_no_decode(req);
+        ctx->x_final  = pre.x_final;
+        ctx->width    = pre.width;
+        ctx->height   = pre.height;
         ctx->produced = true;
-        // Publish a small placeholder tensor as the prompt-handoff slot
-        // so downstream stages mark inputs as satisfied.
         bus.publish(id(), kSlotSdxlPrompts,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
                     g.device());
@@ -390,14 +398,22 @@ public:
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         (void)bus.take(inputs()[0].producer_stage_id,
                        inputs()[0].slot, torch::kCPU);
-        // Pull the cached image bytes from the front-loaded context.
         auto ctx = SdxlBaseContextRegistry::instance().get(job_id());
         if (!ctx || !ctx->produced) {
             throw std::runtime_error(
                 "sdxl_vae_decode_final: no context for job " + job_id());
         }
+        // Run the VAE decode on THIS GPU — possibly a different one
+        // from where TextEncode/Denoise ran. ensure_sdxl_pipeline_for
+        // builds a pipeline rooted on this Gpu's device; the VAE
+        // weights load here lazily.
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto img = pipe->vae_decode_x_final(
+            ctx->x_final, ctx->width, ctx->height, req);
         bus.publish(id(), kSlotSdxlImage,
-                    tensor_from_image(ctx->img), g.device());
+                    tensor_from_image(img), g.device());
         set_state(StageState::Done);
     }
 private:

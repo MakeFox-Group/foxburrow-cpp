@@ -71,6 +71,27 @@ public:
     // on_stage_job_done detects which case occurred from the request itself.
     GeneratedImage generate_base_only(const GenerateRequest& req);
 
+    // ---- Phase-split base path (EXPECTATIONS §1.3 + §5(4) "VAE card") ----
+    //
+    // generate_base_no_decode runs prompt-encode + init-latent + denoise
+    // and returns the post-denoise x_final latent in CPU memory plus
+    // output dimensions. The VAE decode is skipped.
+    //
+    // vae_decode_x_final picks up where generate_base_no_decode left off:
+    // takes the CPU-side latent + dims, runs the tiled VAE decode on
+    // THIS pipeline's GPU. Together they replace generate_base_only
+    // when the stage-DAG wants the VAE decode on a different card from
+    // the UNet (the "VAE card" optimization).
+    struct PreDecodeResult {
+        torch::Tensor x_final;     // CPU, shape [1, 4, H/8, W/8]
+        int width  = 0;
+        int height = 0;
+    };
+    PreDecodeResult generate_base_no_decode(const GenerateRequest& req);
+    GeneratedImage  vae_decode_x_final(const torch::Tensor& x_final_cpu,
+                                       int width, int height,
+                                       const GenerateRequest& req);
+
     // Stage 2 — hires-fix tail. Takes the base-resolution image from stage 1
     // and runs ESRGAN upscale + VAE encode + hires UNet sample + final VAE
     // decode. Only invoked for hires requests (hires_upscale > 1.001). The

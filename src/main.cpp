@@ -361,6 +361,12 @@ int main(int argc, char** argv) {
     dispatcher.registry().attach(v2_bus);
 
     foxburrow::Gpus::init(v2_bus);
+    // Start NVML thermal/power probe per GPU. Drives the GpuThrottle
+    // event (EXPECTATIONS.md §4 line 181). Silently no-ops on hosts
+    // where NVML init fails.
+    for (std::size_t i = 0; i < foxburrow::Gpus::instance().count(); ++i) {
+        foxburrow::Gpus::instance()[static_cast<int>(i)].start_nvml_probe();
+    }
     foxburrow::Models::init();
     foxburrow::UpscalerModel::register_factory();
     foxburrow::register_all_aux_model_factories();

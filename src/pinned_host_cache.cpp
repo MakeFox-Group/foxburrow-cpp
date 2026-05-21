@@ -73,15 +73,39 @@ void PinnedHostCache::attach(EventBus& bus, DemandTracker* tracker) {
     sub_pressure_ = bus.subscribe<PinnedHostPressure>(
         [this](const PinnedHostPressure& e) {
             const std::string victim = pick_mirror_to_drop(e.numa_node);
-            if (!victim.empty()) {
-                spdlog::info("PinnedHostCache: pressure on node {} ({:.1f}GiB / "
-                             "{:.1f}GiB) → dropping mirror '{}'",
-                             e.numa_node,
-                             e.current_bytes / (1024.0 * 1024.0 * 1024.0),
-                             e.cap_bytes     / (1024.0 * 1024.0 * 1024.0),
-                             victim);
-                // Caller publishes PinnedMirrorEvicted after the actual
-                // slot drop. The controller just identified the victim.
+            if (victim.empty()) return;
+            spdlog::info("PinnedHostCache: pressure on node {} ({:.1f}GiB / "
+                         "{:.1f}GiB) → dropping mirror '{}'",
+                         e.numa_node,
+                         e.current_bytes / (1024.0 * 1024.0 * 1024.0),
+                         e.cap_bytes     / (1024.0 * 1024.0 * 1024.0),
+                         victim);
+            // Find the registered primary whose label matches AND whose
+            // mirror lives on `e.numa_node`. Release the mirror slot
+            // back to its pool and publish PinnedMirrorEvicted. The
+            // primary remains registered so demand spikes can re-mirror
+            // later.
+            PinnedSlotPool*       pool   = nullptr;
+            PinnedSlotPool::Slot  slot{};
+            {
+                std::lock_guard lk(mu_);
+                for (auto& [_id, p] : primaries_) {
+                    if (p.label != victim) continue;
+                    if (!p.mirror.ptr) continue;
+                    if (p.mirror.numa_node != e.numa_node) continue;
+                    pool = p.pool;
+                    slot = p.mirror;
+                    p.mirror = PinnedSlotPool::Slot{};
+                    on_mirror_evicted_locked(p.label, e.numa_node);
+                    break;
+                }
+            }
+            if (slot.ptr && pool) {
+                pool->release(slot);
+                if (bus_) {
+                    bus_->publish(PinnedMirrorEvicted{
+                        victim, e.numa_node, slot.bytes});
+                }
             }
         });
 }
@@ -106,6 +130,19 @@ void PinnedHostCache::on_mirror_added_locked(const std::string& label,
     if (inserted && bytes > 0) {
         e.bytes = bytes;
         bytes_per_node_[node] += bytes;
+        // Pressure check — if the per-node footprint crossed its cap,
+        // publish PinnedHostPressure so the controller's subscriber
+        // picks a victim mirror to drop. Skip when cap is 0 (auto /
+        // unconfigured) — no policy to enforce.
+        const std::size_t cap =
+            (node == 0) ? cfg_.cap_n0_bytes : cfg_.cap_n1_bytes;
+        if (cap > 0 && bytes_per_node_[node] > cap && bus_) {
+            const std::size_t current = bytes_per_node_[node];
+            // Publish outside the locked section to avoid subscriber
+            // call-backs while the cache mu_ is held. Snapshot first,
+            // then defer-publish via the bus's own dispatcher.
+            bus_->publish(PinnedHostPressure{node, current, cap});
+        }
     }
 }
 

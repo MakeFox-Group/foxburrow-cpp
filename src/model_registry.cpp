@@ -5,6 +5,8 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <sys/inotify.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -277,6 +279,8 @@ ModelRegistry::~ModelRegistry() {
     stopping_ = true;
     q_cv_.notify_all();
     for (auto& t : hashers_) if (t.joinable()) t.join();
+    if (watch_thread_.joinable()) watch_thread_.join();
+    if (inotify_fd_ >= 0) ::close(inotify_fd_);
 }
 
 void ModelRegistry::attach(EventBus& bus) {
@@ -331,6 +335,155 @@ void ModelRegistry::start() {
     // Start hasher threads.
     for (int i = 0; i < std::max(1, cfg_.hasher_threads); ++i) {
         hashers_.emplace_back(&ModelRegistry::hasher_loop, this);
+    }
+
+    // Filesystem-watch on configured dirs. Live ModelDiscovered /
+    // ModelRemoved per EXPECTATIONS.md §4. We watch the directories
+    // non-recursively from inotify's perspective; the registry's
+    // initial scan already enumerated all subdirs, and the watcher
+    // adds them on first IN_CREATE | IN_ISDIR for new subtrees.
+    inotify_fd_ = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (inotify_fd_ >= 0) {
+        // Seed watches: each configured dir and every dir under it that
+        // the initial scan walked.
+        std::lock_guard wlk(wd_mu_);
+        auto seed = [&](const std::vector<std::filesystem::path>& roots) {
+            for (const auto& d : roots) {
+                std::error_code ec;
+                if (!std::filesystem::is_directory(d, ec)) continue;
+                add_watch_locked(d);
+                for (auto& sub : std::filesystem::recursive_directory_iterator(
+                                     d, ec)) {
+                    if (ec) break;
+                    if (sub.is_directory(ec)) add_watch_locked(sub.path());
+                }
+            }
+        };
+        seed(cfg_.checkpoint_dirs);
+        seed(cfg_.lora_dirs);
+        seed(cfg_.zimage_dirs);
+        seed(cfg_.flux2_dirs);
+        watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
+    } else {
+        spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
+    }
+}
+
+bool ModelRegistry::add_watch_locked(const std::filesystem::path& dir) {
+    // Caller holds wd_mu_.
+    const int wd = ::inotify_add_watch(inotify_fd_, dir.c_str(),
+        IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM |
+        IN_CLOSE_WRITE | IN_ONLYDIR | IN_DONT_FOLLOW);
+    if (wd < 0) {
+        spdlog::debug("registry: inotify_add_watch({}) failed: errno {}",
+                      dir.string(), errno);
+        return false;
+    }
+    wd_to_dir_[wd] = dir.string();
+    return true;
+}
+
+void ModelRegistry::watch_loop() {
+    // 4 KB buffer per the inotify man page recommendation (each event
+    // up to PATH_MAX + sizeof(inotify_event)).
+    constexpr std::size_t kBufBytes = 8192;
+    alignas(struct inotify_event) char buf[kBufBytes];
+    while (!stopping_.load(std::memory_order_acquire)) {
+        // Poll with a 200 ms timeout so destructor can join us promptly.
+        struct timespec ts{0, 200 * 1000 * 1000};
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(inotify_fd_, &rfds);
+        int r = ::pselect(inotify_fd_ + 1, &rfds, nullptr, nullptr,
+                          &ts, nullptr);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) continue;
+        ssize_t n = ::read(inotify_fd_, buf, sizeof(buf));
+        if (n <= 0) continue;
+        char* p = buf;
+        while (p < buf + n) {
+            auto* ev = reinterpret_cast<struct inotify_event*>(p);
+            p += sizeof(struct inotify_event) + ev->len;
+            if (ev->len == 0) continue;
+            std::string parent;
+            {
+                std::lock_guard wlk(wd_mu_);
+                auto it = wd_to_dir_.find(ev->wd);
+                if (it == wd_to_dir_.end()) continue;
+                parent = it->second;
+            }
+            std::filesystem::path full = std::filesystem::path(parent) / ev->name;
+            const bool is_dir = (ev->mask & IN_ISDIR) != 0;
+            const bool is_create = (ev->mask & (IN_CREATE | IN_MOVED_TO
+                                                | IN_CLOSE_WRITE)) != 0;
+            const bool is_delete = (ev->mask & (IN_DELETE | IN_MOVED_FROM)) != 0;
+
+            if (is_dir && is_create) {
+                std::lock_guard wlk(wd_mu_);
+                add_watch_locked(full);
+                continue;
+            }
+            if (!is_dir && full.extension() != ".safetensors") continue;
+
+            if (is_create && !is_dir) {
+                // IN_CLOSE_WRITE is the safe trigger: file fully written
+                // and closed. IN_CREATE alone may fire mid-write.
+                if ((ev->mask & IN_CLOSE_WRITE) == 0
+                 && (ev->mask & IN_MOVED_TO) == 0) continue;
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(full, ec)) continue;
+                auto e = std::make_shared<ModelEntry>();
+                e->path = full;
+                e->name = full.stem().string();
+                e->size_bytes = static_cast<std::uint64_t>(
+                    std::filesystem::file_size(full, ec));
+                e->mtime_ns   = file_mtime_ns(full);
+                e->status     = HashStatus::Pending;
+                e->kind       = ModelKind::Unknown;
+                {
+                    std::unique_lock lk(mu_);
+                    if (by_path_.contains(full.string())) continue;
+                    by_path_[full.string()] = e;
+                }
+                if (bus_) {
+                    bus_->publish(ModelDiscovered{
+                        /*family=*/std::string{}, /*subkind=*/std::string{},
+                        /*label=*/e->name, /*path=*/full.string()});
+                }
+                spdlog::info("registry: live discovery '{}' ({})",
+                             e->name, full.string());
+                {
+                    std::lock_guard qlk(q_mu_);
+                    queue_.push_back(e);
+                }
+                q_cv_.notify_one();
+            }
+            if (is_delete && !is_dir) {
+                std::shared_ptr<ModelEntry> e;
+                {
+                    std::unique_lock lk(mu_);
+                    auto it = by_path_.find(full.string());
+                    if (it == by_path_.end()) continue;
+                    e = it->second;
+                    by_path_.erase(it);
+                    if (e->kind == ModelKind::LoRA) {
+                        lora_by_lname_.erase(to_lower(e->name));
+                    } else {
+                        ckpt_by_lname_.erase(to_lower(e->name));
+                    }
+                }
+                if (bus_) {
+                    bus_->publish(ModelRemoved{
+                        /*family=*/std::string{}, /*subkind=*/std::string{},
+                        /*label=*/e->name});
+                }
+                spdlog::info("registry: live removal '{}' ({})",
+                             e->name, full.string());
+            }
+        }
     }
 }
 

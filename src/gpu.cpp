@@ -4,12 +4,14 @@
 #include "foxburrow/events.hpp"
 
 #include <cuda_runtime.h>
+#include <nvml.h>
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -114,7 +116,10 @@ Gpu& Gpu::operator=(Gpu&& other) noexcept {
     return *this;
 }
 
-Gpu::~Gpu() = default;
+Gpu::~Gpu() {
+    nvml_stop_.store(true, std::memory_order_release);
+    if (nvml_probe_thread_.joinable()) nvml_probe_thread_.join();
+}
 
 std::string Gpu::offline_reason() const {
     std::lock_guard<std::mutex> lk(state_mu_);
@@ -195,6 +200,62 @@ void Gpu::set_throttling(bool throttling, int temperature_c) {
     if (prev != throttling && bus_) {
         bus_->publish(GpuThrottle{index_, temperature_c, throttling});
     }
+}
+
+namespace {
+
+// One-shot lazy NVML init. Driver-loaded library, ref-counted by NVML
+// itself, so calling nvmlInit_v2 + nvmlShutdown per Gpu is safe; we
+// just init once at first use for simplicity.
+std::once_flag g_nvml_init_flag;
+std::atomic<bool> g_nvml_ok{false};
+
+void ensure_nvml_init() {
+    std::call_once(g_nvml_init_flag, []{
+        if (nvmlInit_v2() == NVML_SUCCESS) {
+            g_nvml_ok.store(true, std::memory_order_release);
+        } else {
+            spdlog::warn("nvml: init failed; GpuThrottle producer disabled");
+        }
+    });
+}
+
+}  // namespace
+
+void Gpu::start_nvml_probe() {
+    if (nvml_probe_thread_.joinable()) return;
+    ensure_nvml_init();
+    if (!g_nvml_ok.load(std::memory_order_acquire)) return;
+    nvml_probe_thread_ = std::thread([this]{
+        nvmlDevice_t dev{};
+        if (nvmlDeviceGetHandleByIndex_v2(static_cast<unsigned>(index_), &dev)
+                != NVML_SUCCESS) {
+            spdlog::warn("nvml: GetHandleByIndex({}) failed", index_);
+            return;
+        }
+        while (!nvml_stop_.load(std::memory_order_acquire)) {
+            unsigned int temp = 0;
+            unsigned long long throttle_reasons = 0;
+            unsigned int power_mw = 0;
+            nvmlDeviceGetTemperature(dev, NVML_TEMPERATURE_GPU, &temp);
+            nvmlDeviceGetCurrentClocksThrottleReasons(dev, &throttle_reasons);
+            nvmlDeviceGetPowerUsage(dev, &power_mw);
+            // The "non-throttling" mask: GpuIdle + Applications Clocks
+            // Setting. Anything else is a real throttle reason.
+            constexpr unsigned long long kNonThrottle =
+                nvmlClocksThrottleReasonGpuIdle
+              | nvmlClocksThrottleReasonApplicationsClocksSetting
+              | nvmlClocksThrottleReasonNone;
+            const bool throttling =
+                (throttle_reasons & ~kNonThrottle) != 0;
+            set_throttling(throttling, static_cast<int>(temp));
+            power_draw_w_.store(static_cast<int>(power_mw / 1000),
+                                std::memory_order_release);
+            for (int i = 0; i < 50 && !nvml_stop_.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    });
 }
 
 }  // namespace foxburrow

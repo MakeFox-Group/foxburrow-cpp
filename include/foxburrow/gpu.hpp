@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include <cuda_runtime.h>
 #include <torch/torch.h>
@@ -100,6 +101,12 @@ public:
     // future probe drive the catalog event.
     void                set_throttling(bool throttling, int temperature_c);
 
+    // Start a 5-second NVML poll thread that calls set_throttling with
+    // the real driver-reported state. Joined by destructor. Safe to call
+    // once per Gpu instance. No-op if NVML init fails (driver mismatch,
+    // missing dev node, etc.) so non-Linux/non-NVIDIA builds work.
+    void                start_nvml_probe();
+
     // ------- Lifecycle (publishes events) -------
     void                go_offline(std::string reason);
     void                go_online();
@@ -126,6 +133,8 @@ private:
     std::atomic<bool>   throttled_{false};
     std::atomic<int>    temperature_c_{0};
     std::atomic<int>    power_draw_w_{0};
+    std::atomic<bool>   nvml_stop_{false};
+    std::thread         nvml_probe_thread_;
 
     mutable std::mutex  state_mu_;
     std::string         offline_reason_;

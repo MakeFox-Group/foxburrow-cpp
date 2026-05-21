@@ -170,6 +170,19 @@ void align_chunk_counts(EncodedSide& a, EncodedSide& b,
 //                     hires_post) where hires_pre already did the
 //                     pixel-space upscale on a (possibly different)
 //                     worker.
+// Out-parameter pack so callers that want only x_final (the four-stage
+// SDXL DAG's vae_decode_final boundary) can pull the latent + dims out
+// of sdxl_generate_impl WITHOUT running the VAE decode locally. Set
+// out_skip_decode to true; when populated, `out_x_final` carries the
+// post-denoise latent in CPU memory and the returned GeneratedImage's
+// rgb buffer is empty (only width/height are populated).
+struct SdxlSplitDecodeOut {
+    bool                skip_decode = false;
+    torch::Tensor       x_final;
+    int                 width  = 0;
+    int                 height = 0;
+};
+
 static GeneratedImage sdxl_generate_impl(ComponentManager& mgr,
                                          const ClipBPE& bpe,
                                          const AuxDeviceFinder& aux_finder,
@@ -177,7 +190,8 @@ static GeneratedImage sdxl_generate_impl(ComponentManager& mgr,
                                          const UpscalerAuxFinder& upscaler_aux_finder,
                                          const GenerateRequest& req_in,
                                          const GeneratedImage* resume_base_image = nullptr,
-                                         bool resume_image_pre_upscaled = false);
+                                         bool resume_image_pre_upscaled = false,
+                                         SdxlSplitDecodeOut* split_out = nullptr);
 
 }  // anonymous namespace
 
@@ -188,7 +202,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                   const UpscalerAuxFinder& upscaler_aux_finder,
                                   const GenerateRequest& req_in,
                                   const GeneratedImage* resume_base_image,
-                                  bool resume_image_pre_upscaled) {
+                                  bool resume_image_pre_upscaled,
+                                  SdxlSplitDecodeOut* split_out) {
     auto aux_finder_ = aux_finder;
     auto vae_aux_finder_ = vae_aux_finder;
     auto upscaler_aux_finder_ = upscaler_aux_finder;
@@ -1158,6 +1173,21 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // of the pipeline. Behavior is byte-identical to the prior inline
     // version: aux finder, OOM recovery, peak metering, cross-GPU
     // image transfer back to mgr.device().
+
+    // Phase-split exit: when the caller wants to ship x_final cross-GPU
+    // and run the VAE decode on a different card (SdxlVaeDecodeFinalStage),
+    // bail out HERE with the post-denoise latent + dims. Caller invokes
+    // sdxl_vae_decode_to_image itself on its own ComponentManager.
+    if (split_out && split_out->skip_decode) {
+        split_out->x_final = x_final.detach().cpu();
+        split_out->width   = out_width;
+        split_out->height  = out_height;
+        GeneratedImage stub;
+        stub.width  = out_width;
+        stub.height = out_height;
+        return stub;
+    }
+
     auto img = sdxl_vae_decode_to_image(
         mgr, x_final,
         req.vae_tile_size,
@@ -1496,6 +1526,59 @@ GeneratedImage SDXLPipeline::generate_base_only(const GenerateRequest& req) {
     patched.hires_upscale = 1.0f;
     return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
                               upscaler_aux_finder_, patched);
+}
+
+// Phase-split half: run the SDXL base pipeline through prompt-encode +
+// init-latent + denoise but STOP before the VAE decode. Returns the
+// post-denoise latent in CPU memory plus output dimensions. The
+// SdxlVaeDecodeFinalStage on a possibly-different GPU finishes the
+// pipeline via vae_decode_x_final().
+SDXLPipeline::PreDecodeResult
+SDXLPipeline::generate_base_no_decode(const GenerateRequest& req) {
+    GenerateRequest patched = req;
+    patched.hires_upscale = 1.0f;
+    SdxlSplitDecodeOut split;
+    split.skip_decode = true;
+    (void)sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+                             upscaler_aux_finder_, patched,
+                             /*resume_base_image=*/nullptr,
+                             /*resume_image_pre_upscaled=*/false,
+                             &split);
+    PreDecodeResult out;
+    out.x_final = split.x_final;
+    out.width   = split.width;
+    out.height  = split.height;
+    return out;
+}
+
+// Phase-split other half: take the CPU-side latent + dims from the
+// upstream stage, run the VAE decode on THIS pipeline's GPU. The
+// `mgr_` here may be a different ComponentManager on a different
+// device than the one that ran the denoise — the spec's "VAE card"
+// (EXPECTATIONS §5(4)).
+GeneratedImage
+SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
+                                 int width, int height,
+                                 const GenerateRequest& req)
+{
+    auto x_final = x_final_cpu.to(mgr_.device(), mgr_.inference_dtype());
+    auto img = sdxl_vae_decode_to_image(
+        mgr_, x_final,
+        req.vae_tile_size,
+        req.vae_tile_overlap,
+        req.vae_tile_batch,
+        vae_aux_finder_);
+    // Identical post-VAE conversion to sdxl_generate_impl: [-1,1] → uint8 HWC.
+    auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
+    auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();
+    auto img_chw = img_u8.squeeze(0).contiguous();
+    auto img_hwc = img_chw.permute({1, 2, 0}).contiguous();
+    GeneratedImage out;
+    out.width  = width;
+    out.height = height;
+    out.rgb.assign(img_hwc.data_ptr<uint8_t>(),
+                   img_hwc.data_ptr<uint8_t>() + (width * height * 3));
+    return out;
 }
 
 GeneratedImage SDXLPipeline::generate_hires_from_image(const GeneratedImage& base,

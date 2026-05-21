@@ -13,6 +13,8 @@
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/v2/job.hpp"
+#include "foxburrow/v2/work_queue.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
@@ -2286,6 +2288,110 @@ go.addEventListener('click', async () => {
                 const std::string kind_str = path_only.substr(6);
                 auto& store = global_job_store();
                 auto& stats = global_traffic_stats();
+
+                // -------- v2 routing (?v2=1) ----------------------------
+                // When v2=1 is set, build a v2::Job, submit to the v2
+                // WorkQueue, and block on the result. This is the
+                // operator-visible bridge proving the v2 architecture
+                // executes real work. The legacy path below is unchanged.
+                {
+                    auto q = parse_query(target);
+                    if (get_or<int>(q, "v2", 0) != 0) {
+                        const auto write_v2_result = [&](
+                            std::shared_ptr<foxburrow::v2::Job> j)
+                        {
+                            const auto deadline =
+                                std::chrono::steady_clock::now()
+                                + std::chrono::milliseconds(
+                                    std::max(1, get_or<int>(q, "wait_timeout", 60000)));
+                            foxburrow::v2::WorkQueue::instance().submit(j);
+                            while (std::chrono::steady_clock::now() < deadline) {
+                                const auto s = j->state();
+                                if (s == foxburrow::v2::JobState::Done
+                                    || s == foxburrow::v2::JobState::Failed
+                                    || s == foxburrow::v2::JobState::Cancelled) break;
+                                std::this_thread::sleep_for(
+                                    std::chrono::milliseconds(20));
+                            }
+                            const auto s = j->state();
+                            if (s != foxburrow::v2::JobState::Done) {
+                                http::response<http::string_body> r{
+                                    s == foxburrow::v2::JobState::Failed
+                                        ? http::status::internal_server_error
+                                        : http::status::gateway_timeout,
+                                    req.version()};
+                                r.set(http::field::content_type, "application/json");
+                                r.set(http::field::server, "foxburrow-cpp/v2");
+                                nlohmann::json e;
+                                e["v2"]     = true;
+                                e["status"] = (s == foxburrow::v2::JobState::Failed
+                                               ? "failed" : "timeout");
+                                e["error"]  = j->error_message();
+                                r.body() = e.dump();
+                                r.prepare_payload();
+                                http::write(socket, r, ec);
+                                return;
+                            }
+                            const auto& rr = j->result();
+                            http::response<http::string_body> r{
+                                http::status::ok, req.version()};
+                            r.set(http::field::server, "foxburrow-cpp/v2");
+                            r.set(http::field::content_type,
+                                  rr.content_type.empty() ? "application/octet-stream"
+                                                          : rr.content_type);
+                            r.body().assign(rr.bytes.begin(), rr.bytes.end());
+                            r.prepare_payload();
+                            http::write(socket, r, ec);
+                        };
+
+                        std::vector<std::uint8_t> body_bytes(
+                            reinterpret_cast<const std::uint8_t*>(req.body().data()),
+                            reinterpret_cast<const std::uint8_t*>(req.body().data())
+                              + req.body().size());
+                        std::shared_ptr<foxburrow::v2::Job> v2_job;
+                        if (kind_str == "tag") {
+                            v2_job = std::make_shared<foxburrow::v2::TagJob>(
+                                "v2-rest-tag-" + std::to_string(::getpid()) + "-"
+                                + std::to_string(std::chrono::steady_clock::now()
+                                    .time_since_epoch().count()),
+                                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                                    foxburrow::ModelSubkind::Tagger,
+                                    get_or<std::string>(q, "model", "JTP-3")},
+                                std::move(body_bytes),
+                                get_or<float>(q, "threshold", 0.2f),
+                                std::max(1, get_or<int>(q, "top_k", 250)));
+                        } else if (kind_str == "upscale") {
+                            v2_job = std::make_shared<foxburrow::v2::UpscaleJob>(
+                                "v2-rest-upscale-" + std::to_string(::getpid()) + "-"
+                                + std::to_string(std::chrono::steady_clock::now()
+                                    .time_since_epoch().count()),
+                                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                                    foxburrow::ModelSubkind::Upscaler,
+                                    get_or<std::string>(q, "upscaler", "RealESRGAN_x4plus")},
+                                std::move(body_bytes),
+                                std::max(0, get_or<int>(q, "tile_size", 0)),
+                                std::max(0, get_or<int>(q, "tile_pad", 10)),
+                                std::max(0, get_or<int>(q, "tile_batch", 0)));
+                        } else if (kind_str == "bgremove") {
+                            v2_job = std::make_shared<foxburrow::v2::BgremoveJob>(
+                                "v2-rest-bgremove-" + std::to_string(::getpid()) + "-"
+                                + std::to_string(std::chrono::steady_clock::now()
+                                    .time_since_epoch().count()),
+                                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                                    foxburrow::ModelSubkind::Bgremover,
+                                    get_or<std::string>(q, "model", "RMBG-2.0")},
+                                std::move(body_bytes),
+                                get_or<std::string>(q, "format", "rgba"));
+                        }
+                        if (v2_job) {
+                            write_v2_result(v2_job);
+                            if (ec || !req.keep_alive()) break;
+                            continue;
+                        }
+                        // Unhandled v2 kind → fall through to legacy.
+                    }
+                }
+                // -------- end v2 routing --------------------------------
 
                 Job job;
                 bool kind_ok = false;

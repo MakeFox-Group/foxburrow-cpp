@@ -103,6 +103,7 @@ void SchedulerDriver::loop() {
             auto decision = scheduler_.place(*j);
             if (auto* p = std::get_if<Placement>(&decision)) {
                 j->set_state(JobState::Assigned);
+                events_.publish(JobAssigned{j->id(), p->gpu_index});
                 if (p->gpu_index >= 0
                     && p->gpu_index < static_cast<int>(runners_.size())) {
                     runners_[p->gpu_index]->push(j);
@@ -121,6 +122,8 @@ void SchedulerDriver::loop() {
             auto decision = scheduler_.place(*s);
             if (auto* p = std::get_if<Placement>(&decision)) {
                 s->set_state(StageState::Assigned);
+                events_.publish(StageAssigned{
+                    s->id(), s->job_id(), p->gpu_index});
                 if (p->gpu_index >= 0
                     && p->gpu_index < static_cast<int>(runners_.size())) {
                     runners_[p->gpu_index]->push(s);

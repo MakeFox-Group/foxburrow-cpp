@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/event_bus.hpp"
+#include "foxburrow/events.hpp"
 #include "foxburrow/fp_cache.hpp"
 #include "foxburrow/model_family.hpp"
 
@@ -122,6 +124,10 @@ public:
     ModelRegistry(const ModelRegistry&) = delete;
     ModelRegistry& operator=(const ModelRegistry&) = delete;
 
+    // Attach to the daemon-wide EventBus so the scanner can publish
+    // ModelDiscovered / ModelRemoved as files appear or disappear.
+    void attach(EventBus& bus);
+
     // Start scanning + background hashing. Non-blocking. Safe to call once.
     void start();
 
@@ -211,6 +217,8 @@ private:
     std::vector<std::thread> hashers_;
     std::atomic<bool> started_{false};
     std::atomic<bool> stopping_{false};
+
+    EventBus* bus_ = nullptr;
 };
 
 }  // namespace foxburrow

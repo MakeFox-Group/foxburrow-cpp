@@ -57,6 +57,7 @@ void GpuRunner::loop() {
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 auto& job = **jp;
                 job.set_state(JobState::Running);
+                WorkQueue::instance().on_job_started(job.id(), gpu_.index());
                 job.run(gpu_);
                 // run() populates JobResult and (typically) sets state
                 // to Done. Always route through WorkQueue::on_job_complete
@@ -67,6 +68,7 @@ void GpuRunner::loop() {
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 auto& stage = **sp;
                 stage.set_state(StageState::Running);
+                WorkQueue::instance().on_stage_started(stage.id(), gpu_.index());
                 const auto t0 = std::chrono::steady_clock::now();
                 stage.run(gpu_, bus_);
                 const auto t1 = std::chrono::steady_clock::now();

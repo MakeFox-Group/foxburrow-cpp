@@ -2,6 +2,7 @@
 
 #include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/pinned_host_cache.hpp"
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/work_queue.hpp"
 
@@ -25,7 +26,8 @@ constexpr double kPerTransferFixedMs = 5.0;
 
 double transfer_ms(int source_gpu, int target_gpu,
                    std::size_t bytes,
-                   const Gpu& target)
+                   const Gpu& target,
+                   const std::string& source_label = {})
 {
     if (bytes == 0) return 0.0;
     const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
@@ -35,12 +37,23 @@ double transfer_ms(int source_gpu, int target_gpu,
     }
     // Source on the same GPU → near-free.
     if (source_gpu == target_gpu) return 0.5;
-    // Source is host pinned. NUMA-aware: if pinned copy is on the
-    // GPU's preferred node, full PCIe speed; else cross-NUMA penalty.
-    // For Step 2 we don't yet know which node the pinned copy is on
-    // (that wires when PinnedHostCache is fully consulted); assume
-    // local for now and add a documented follow-up.
-    (void)target;
+    // Source is host pinned. NUMA-aware: ask PinnedHostCache which
+    // nodes hold a copy of `source_label`. If the target GPU's CPU-
+    // NUMA node has a local pinned copy → full PCIe speed. Else the
+    // H→D must cross the inter-socket link → cross-NUMA penalty.
+    if (!source_label.empty()) {
+        const auto pin = PinnedHostCache::instance().pin_state(source_label);
+        using Pin = PinnedHostCache::Pin;
+        if (pin != Pin::None) {
+            const int target_node = target.cpu_numa_node();
+            const bool local = (pin == Pin::Both)
+                            || (pin == Pin::N0 && target_node == 0)
+                            || (pin == Pin::N1 && target_node == 1);
+            const double bw = local ? kPcieGbps : kCrossNumaGbps;
+            return kPerTransferFixedMs + gb * 1000.0 / bw;
+        }
+    }
+    // No pin info → conservatively assume local PCIe.
     return kPerTransferFixedMs + gb * 1000.0 / kPcieGbps;
 }
 
@@ -252,7 +265,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         double input_xfer = 0.0;
         for (const auto& in : sch.inputs) {
             input_xfer += transfer_ms(in.source_gpu, static_cast<int>(i),
-                                      in.bytes_pcie, g);
+                                      in.bytes_pcie, g,
+                                      sch.model_ref.label);
         }
         const double evict  = 0.0;
         const double resid  = -residency_bonus(g, sch.model_ref);

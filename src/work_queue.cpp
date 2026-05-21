@@ -207,6 +207,25 @@ bool WorkQueue::inputs_satisfied_locked(const Stage& s) const {
     return true;
 }
 
+void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
+    JobId job_id;
+    {
+        std::lock_guard lk(mu_);
+        auto it = stages_.find(id);
+        if (it == stages_.end()) return;
+        job_id = it->second.stage->job_id();
+    }
+    if (bus_) bus_->publish(StageStarted{id, job_id, gpu_index});
+}
+
+void WorkQueue::on_job_started(const JobId& id, int gpu_index) {
+    {
+        std::lock_guard lk(mu_);
+        if (jobs_.find(id) == jobs_.end()) return;
+    }
+    if (bus_) bus_->publish(JobAssigned{id, gpu_index});
+}
+
 void WorkQueue::on_stage_complete(const StageId& id) {
     std::vector<std::pair<StageId, JobId>> newly_ready;
     JobId done_job_id;
@@ -281,7 +300,8 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
             bus->publish(StageFailed{sid, jid, "cascade from " + id});
         }
         if (job_now_failed) {
-            bus->publish(JobFailed{job_id, std::move(err_copy)});
+            const ErrorClass ec = classify_error(err_copy);
+            bus->publish(JobFailed{job_id, std::move(err_copy), ec});
         }
     }
 }
@@ -319,7 +339,10 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
         err_copy = it->second->error_message();
         bus = bus_;
     }
-    if (bus) bus->publish(JobFailed{id, std::move(err_copy)});
+    if (bus) {
+        const ErrorClass ec = classify_error(err_copy);
+        bus->publish(JobFailed{id, std::move(err_copy), ec});
+    }
 }
 
 bool WorkQueue::release_result(const JobId& id) {

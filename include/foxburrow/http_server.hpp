@@ -34,6 +34,7 @@ private:
     void io_loop();
 
     Dispatcher& dispatcher_;
+    EventBus&   events_;
     uint16_t port_;
     int io_threads_;
     std::string api_token_;

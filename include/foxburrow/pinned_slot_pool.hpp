@@ -27,6 +27,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -72,6 +73,13 @@ public:
 
     void release(Slot s);
 
+    // Producer hook for PinnedSlotReturned + PinnedHostPressure catalog
+    // events. The pool calls this on every release(); main.cpp wires
+    // a publisher that consults stats() and emits the appropriate event.
+    using ReleaseHook = std::function<void(int numa_node,
+                                           std::size_t slot_bytes)>;
+    void set_release_hook(ReleaseHook hook);
+
     struct Stats {
         std::size_t num_slots          = 0;
         std::size_t slot_bytes         = 0;
@@ -106,6 +114,7 @@ private:
     std::thread             warm_thread_;
     const char*             name_ = "pool";
     std::vector<int>        nodes_;  // active NUMA nodes the pool spans
+    ReleaseHook             release_hook_;
 
     // How long acquire() waits for a free slot before falling back.
     static constexpr int kWaitMs = 5000;

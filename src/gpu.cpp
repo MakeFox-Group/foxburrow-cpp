@@ -189,4 +189,12 @@ void Gpu::record_error() {
     last_error_at_ = std::chrono::steady_clock::now();
 }
 
+void Gpu::set_throttling(bool throttling, int temperature_c) {
+    temperature_c_.store(temperature_c, std::memory_order_release);
+    const bool prev = throttled_.exchange(throttling, std::memory_order_acq_rel);
+    if (prev != throttling && bus_) {
+        bus_->publish(GpuThrottle{index_, temperature_c, throttling});
+    }
+}
+
 }  // namespace foxburrow

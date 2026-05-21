@@ -353,10 +353,13 @@ int main(int argc, char** argv) {
                                             medium_slot, medium_n);
     }
 
-    foxburrow::Dispatcher dispatcher(std::move(cfg));
-
-    // -------- foxburrow scheduler + work queue --------------------------
+    // -------- foxburrow event bus must outlive Dispatcher so that its
+    // ModelRegistry can attach before scanning. ----------------------
     foxburrow::EventBus v2_bus;
+
+    foxburrow::Dispatcher dispatcher(std::move(cfg));
+    dispatcher.registry().attach(v2_bus);
+
     foxburrow::Gpus::init(v2_bus);
     foxburrow::Models::init();
     foxburrow::UpscalerModel::register_factory();
@@ -372,6 +375,20 @@ int main(int argc, char** argv) {
     foxburrow::PinnedHostCache::instance().configure(phcc);
     foxburrow::PinnedHostCache::instance().attach(
         v2_bus, &foxburrow::DemandTracker::instance());
+
+    // PinnedSlotReturned producer (§4 line 170): each pool release fires
+    // the catalog event so loaders parked on the pool can be woken.
+    auto& release_bus = v2_bus;
+    if (auto* p = foxburrow::global_large_pinned_pool()) {
+        p->set_release_hook([&release_bus](int node, std::size_t bytes) {
+            release_bus.publish(foxburrow::PinnedSlotReturned{node, bytes});
+        });
+    }
+    if (auto* p = foxburrow::global_medium_pinned_pool()) {
+        p->set_release_hook([&release_bus](int node, std::size_t bytes) {
+            release_bus.publish(foxburrow::PinnedSlotReturned{node, bytes});
+        });
+    }
     foxburrow::WorkQueue::instance().attach(v2_bus);
     // Wire every VRAMRegistry to publish ModelLoaded / ModelEvicted on
     // residency transitions (ARCHITECTURE.md §1.9).

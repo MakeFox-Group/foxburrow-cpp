@@ -90,9 +90,15 @@ public:
     int                 cpu_numa_node()          const { return numa_node_; }
 
     // ------- Thermal / power (Step 2: NVML; for now: stubs) -------
-    int                 temperature_c()          const { return 0; }
-    int                 power_draw_watts()       const { return 0; }
-    bool                throttled_now()          const { return false; }
+    int                 temperature_c()          const { return temperature_c_.load(std::memory_order_acquire); }
+    int                 power_draw_watts()       const { return power_draw_w_.load(std::memory_order_acquire); }
+    bool                throttled_now()          const { return throttled_.load(std::memory_order_acquire); }
+
+    // Producer for GpuThrottle event. Idempotent on same value — only
+    // publishes on a real transition. Watchdog (NVML probe / fallback
+    // log scan) wires later; explicit setter today lets tests and any
+    // future probe drive the catalog event.
+    void                set_throttling(bool throttling, int temperature_c);
 
     // ------- Lifecycle (publishes events) -------
     void                go_offline(std::string reason);
@@ -117,6 +123,9 @@ private:
     std::atomic<Power>  power_{Power::Online};
     std::atomic<Busy>   busy_{Busy::Ready};
     std::atomic<std::int64_t> error_count_{0};
+    std::atomic<bool>   throttled_{false};
+    std::atomic<int>    temperature_c_{0};
+    std::atomic<int>    power_draw_w_{0};
 
     mutable std::mutex  state_mu_;
     std::string         offline_reason_;

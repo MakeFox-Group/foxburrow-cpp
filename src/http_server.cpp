@@ -1383,6 +1383,7 @@ GenerateRequest parse_generate_query(
 // because the io_context has many threads (--io-threads).
 void handle_one_request(
     Dispatcher& dispatcher,
+    EventBus&   events,
     tcp::socket socket,
     const std::string& api_token)
 {
@@ -1655,6 +1656,36 @@ void handle_one_request(
                                 session->push_json(a);
                             } else if (type == "fetch_inventory") {
                                 ws_push_inventory(*session, dispatcher);
+                            } else if (type == "lookahead") {
+                                // EXPECTATIONS.md §4 + §6 + §7: bot-side
+                                // demand forecast lands here as a wire
+                                // frame; we republish on the local
+                                // EventBus as LookaheadUpdated for the
+                                // residency planner + PinnedHostCache.
+                                const std::string label =
+                                    j.value("model_label", "");
+                                const int upcoming =
+                                    j.value("upcoming_count", 0);
+                                if (!label.empty()) {
+                                    foxburrow::ModelRef mr;
+                                    mr.label = label;
+                                    events.publish(
+                                        foxburrow::LookaheadUpdated{
+                                            mr, upcoming});
+                                    // Also drive the DemandTracker so
+                                    // PinnedHostCache's mirror-eligibility
+                                    // check sees the forecast as immediate
+                                    // demand (decay-weighted).
+                                    events.publish(
+                                        foxburrow::DemandUpdated{
+                                            mr, static_cast<double>(upcoming)});
+                                }
+                                nlohmann::json a;
+                                a["type"]            = "ack";
+                                a["of"]              = "lookahead";
+                                a["model_label"]     = label;
+                                a["upcoming_count"]  = upcoming;
+                                session->push_json(a);
                             } else if (type == "result_ack") {
                                 // Bot confirms it received the binary
                                 // result intact. Daemon frees the bytes
@@ -2880,9 +2911,12 @@ go.addEventListener('click', async () => {
             // we can safely mutate at runtime. v1: api_token only (refused
             // changes log a warning).
             if (req.method() == http::verb::post && path_only == "/admin/reload_config") {
-                // For v1 we acknowledge but don't apply — runtime-mutable
-                // surface is small (api_token, log level). Document the
-                // ack so callers know the gesture was accepted.
+                // v1 reload is a stub for actual mutation (runtime-mutable
+                // surface is small: api_token, log level). The event,
+                // however, is real — subscribers (gate evaluators in the
+                // scheduler driver, status broadcaster) react by re-
+                // routing queued work that became ineligible / eligible.
+                events.publish(ConfigReloaded{"foxburrow.ini"});
                 nlohmann::json out;
                 out["status"]  = "ack";
                 out["applied"] = nlohmann::json::array();
@@ -2936,8 +2970,8 @@ struct HttpServer::Impl {
 HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                        uint16_t port, int io_threads,
                        std::string api_token)
-    : dispatcher_(dispatcher), port_(port), io_threads_(io_threads),
-      api_token_(std::move(api_token)),
+    : dispatcher_(dispatcher), events_(bus), port_(port),
+      io_threads_(io_threads), api_token_(std::move(api_token)),
       impl_(std::make_unique<Impl>(port))
 {
     // Start the live-status broadcaster — pushes per-kind capacity over
@@ -2994,12 +3028,22 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         StatusBroadcaster::get().notify_dirty();
     });
-    bus.subscribe<JobFailed>([frame_for](const JobFailed& ev) {
+    bus.subscribe<JobFailed>([](const JobFailed& ev) {
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
-        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
-            frame_for(ev.job_id, kind, "failed", ev.error));
+        // EXPECTATIONS.md §8 line 332: bot decides re-queue vs terminal
+        // fail-fast based on `error_class`. We always send both the
+        // legacy `extra` text (back-compat) and the structured
+        // `error_class` string so bot dispatch can switch on it.
+        nlohmann::json f;
+        f["type"]        = "job_event";
+        f["job_id"]      = ev.job_id;
+        f["kind"]        = kind;
+        f["state"]       = "failed";
+        f["extra"]       = ev.error;
+        f["error_class"] = foxburrow::to_string(ev.error_class);
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f.dump());
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
                 ws_push_result_ready(*sp, *info, ev.job_id);
@@ -3075,6 +3119,63 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["bytes"]       = ev.bytes;
         WSManager::get().broadcast({"gpus", "status"}, f.dump());
     });
+    bus.subscribe<GpuThrottle>([](const GpuThrottle& ev) {
+        nlohmann::json f;
+        f["type"]          = "gpu_throttle";
+        f["gpu_index"]     = ev.index;
+        f["temperature_c"] = ev.temperature_c;
+        f["throttling"]    = ev.throttling;
+        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+    });
+    bus.subscribe<ConfigReloaded>([](const ConfigReloaded& ev) {
+        nlohmann::json f;
+        f["type"] = "config_reloaded";
+        f["path"] = ev.path;
+        WSManager::get().broadcast({"status"}, f.dump());
+    });
+    bus.subscribe<ModelDiscovered>([](const ModelDiscovered& ev) {
+        nlohmann::json f;
+        f["type"]    = "model_discovered";
+        f["family"]  = ev.family;
+        f["subkind"] = ev.subkind;
+        f["label"]   = ev.label;
+        f["path"]    = ev.path;
+        WSManager::get().broadcast({"status"}, f.dump());
+    });
+    bus.subscribe<ModelRemoved>([](const ModelRemoved& ev) {
+        nlohmann::json f;
+        f["type"]    = "model_removed";
+        f["family"]  = ev.family;
+        f["subkind"] = ev.subkind;
+        f["label"]   = ev.label;
+        WSManager::get().broadcast({"status"}, f.dump());
+    });
+    bus.subscribe<TransferDone>([](const TransferDone& ev) {
+        nlohmann::json f;
+        f["type"]            = "transfer_done";
+        f["stage_id"]        = ev.stage_id;
+        f["source_stage_id"] = ev.source_stage_id;
+        f["source_gpu"]      = ev.source_gpu;
+        f["dest_gpu"]        = ev.dest_gpu;
+        f["bytes"]           = ev.bytes;
+        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+    });
+    bus.subscribe<TrtBuildDone>([](const TrtBuildDone& ev) {
+        nlohmann::json f;
+        f["type"]        = "trt_build_done";
+        f["model_label"] = ev.model_label;
+        f["gpu_index"]   = ev.gpu_index;
+        f["success"]     = ev.success;
+        f["error"]       = ev.error;
+        WSManager::get().broadcast({"status"}, f.dump());
+    });
+    bus.subscribe<AllocatorFragmented>([](const AllocatorFragmented& ev) {
+        nlohmann::json f;
+        f["type"]                = "allocator_fragmented";
+        f["gpu_index"]           = ev.gpu_index;
+        f["fragmentation_ratio"] = ev.fragmentation_ratio;
+        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+    });
 
     // 1 Hz heartbeat. The bot detects a dead daemon by missing 3
     // consecutive ticks (≥5 s) and re-queues every in-flight job
@@ -3129,7 +3230,7 @@ void HttpServer::run() {
             // Run the connection synchronously on this io thread. Wrap in
             // catch-all so an unexpected throw can't kill the io thread.
             try {
-                handle_one_request(dispatcher_, std::move(socket), api_token_);
+                handle_one_request(dispatcher_, events_, std::move(socket), api_token_);
             } catch (const std::exception& e) {
                 spdlog::error("http handler escaped: {}", e.what());
             } catch (...) {

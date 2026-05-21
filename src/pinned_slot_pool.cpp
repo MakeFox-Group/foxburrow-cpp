@@ -230,6 +230,11 @@ PinnedSlotPool::Slot PinnedSlotPool::acquire(std::size_t bytes, int preferred_no
 
 void PinnedSlotPool::release(Slot s) {
     if (!s.ptr) return;
+    ReleaseHook hook;
+    {
+        std::lock_guard lg(mu_);
+        hook = release_hook_;
+    }
     if (s.id < 0) {
         cudaFreeHost(s.ptr);
         std::lock_guard lg(mu_);
@@ -243,6 +248,12 @@ void PinnedSlotPool::release(Slot s) {
         }
     }
     cv_.notify_one();
+    if (hook) hook(s.numa_node, s.bytes);
+}
+
+void PinnedSlotPool::set_release_hook(ReleaseHook hook) {
+    std::lock_guard lg(mu_);
+    release_hook_ = std::move(hook);
 }
 
 PinnedSlotPool::Stats PinnedSlotPool::stats() const {

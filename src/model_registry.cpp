@@ -279,6 +279,19 @@ ModelRegistry::~ModelRegistry() {
     for (auto& t : hashers_) if (t.joinable()) t.join();
 }
 
+void ModelRegistry::attach(EventBus& bus) {
+    bus_ = &bus;
+    // Replay-on-attach: if start() already discovered files, publish them
+    // now so the late-attached subscriber catches up. Hot-reload code
+    // paths will publish in real time once added.
+    std::shared_lock lock(mu_);
+    for (const auto& [path, e] : by_path_) {
+        bus.publish(ModelDiscovered{
+            /*family=*/std::string{}, /*subkind=*/std::string{},
+            /*label=*/e->path.stem().string(), /*path=*/path});
+    }
+}
+
 void ModelRegistry::start() {
     if (started_.exchange(true)) return;
 
@@ -299,6 +312,21 @@ void ModelRegistry::start() {
     }
     spdlog::info("registry: discovered {} files in {} ms ({} cached, {} to hash)",
                  total, ms, ready, total - ready);
+
+    // Publish one ModelDiscovered per entry so consumers (WS forwarder,
+    // bot status pipeline) hydrate the inventory view. EXPECTATIONS.md
+    // §4 "new model discovered → inventory update, models_available
+    // broadcast, wake any job that was waiting on it" — startup-time
+    // discovery is the same code path filesystem-watch hot-reload will
+    // ultimately use.
+    if (bus_) {
+        std::shared_lock lock(mu_);
+        for (const auto& [path, e] : by_path_) {
+            bus_->publish(ModelDiscovered{
+                /*family=*/std::string{}, /*subkind=*/std::string{},
+                /*label=*/e->path.stem().string(), /*path=*/path});
+        }
+    }
 
     // Start hasher threads.
     for (int i = 0; i < std::max(1, cfg_.hasher_threads); ++i) {

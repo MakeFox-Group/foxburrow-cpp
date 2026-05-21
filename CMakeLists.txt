@@ -103,6 +103,7 @@ add_library(foxburrow_core STATIC
     src/dispatcher.cpp
     src/dtype.cpp
     src/event_bus.cpp
+    src/eviction_planner.cpp
     src/gpu.cpp
     src/gpus.cpp
     src/numa.cpp
@@ -371,6 +372,16 @@ target_link_libraries(test_pinned_pool_numa PRIVATE
     Threads::Threads
 )
 target_compile_options(test_pinned_pool_numa PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_eviction_planner src/test_eviction_planner.cpp)
+target_link_libraries(test_eviction_planner PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_eviction_planner PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 

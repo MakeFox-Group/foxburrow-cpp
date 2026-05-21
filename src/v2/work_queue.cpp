@@ -21,11 +21,20 @@ void WorkQueue::reset_for_tests() {
     holder().reset();
 }
 
+void WorkQueue::attach(EventBus& bus) { bus_ = &bus; }
+void WorkQueue::detach()              { bus_ = nullptr; }
+
 void WorkQueue::submit(std::shared_ptr<Job> job) {
     if (!job) return;
-    std::lock_guard lk(mu_);
-    jobs_[job->id()] = std::move(job);
-    // (Event publication wired in the daemon-integration commit.)
+    JobId id;
+    JobKind kind;
+    {
+        std::lock_guard lk(mu_);
+        id   = job->id();
+        kind = job->kind();
+        jobs_[id] = std::move(job);
+    }
+    if (bus_) bus_->publish(JobSubmitted{id, static_cast<int>(kind)});
 }
 
 void WorkQueue::cancel(const JobId& id) {
@@ -64,6 +73,7 @@ void WorkQueue::admit_stage_dag(const JobId& job_id,
     for (auto& s : stages) {
         if (s->inputs().empty()) {
             s->set_state(StageState::Ready);
+            if (bus_) bus_->publish(StageReady{s->id(), s->job_id()});
         }
     }
 }
@@ -126,19 +136,26 @@ bool WorkQueue::inputs_satisfied_locked(const Stage& s) const {
 }
 
 void WorkQueue::on_stage_complete(const StageId& id) {
-    std::lock_guard lk(mu_);
-    auto it = stages_.find(id);
-    if (it == stages_.end()) return;
-    it->second.stage->set_state(StageState::Done);
-    // Increment published counts for declared outputs.
-    for (const auto& decl : it->second.stage->outputs()) {
-        it->second.published[decl.slot]++;
+    std::vector<std::pair<StageId, JobId>> newly_ready;
+    {
+        std::lock_guard lk(mu_);
+        auto it = stages_.find(id);
+        if (it == stages_.end()) return;
+        it->second.stage->set_state(StageState::Done);
+        for (const auto& decl : it->second.stage->outputs()) {
+            it->second.published[decl.slot]++;
+        }
+        for (auto& [sid, bk] : stages_) {
+            if (bk.stage->state() != StageState::Pending) continue;
+            if (inputs_satisfied_locked(*bk.stage)) {
+                bk.stage->set_state(StageState::Ready);
+                newly_ready.emplace_back(sid, bk.stage->job_id());
+            }
+        }
     }
-    // Promote downstream stages.
-    for (auto& [sid, bk] : stages_) {
-        if (bk.stage->state() != StageState::Pending) continue;
-        if (inputs_satisfied_locked(*bk.stage)) {
-            bk.stage->set_state(StageState::Ready);
+    if (bus_) {
+        for (const auto& [sid, jid] : newly_ready) {
+            bus_->publish(StageReady{sid, jid});
         }
     }
 }

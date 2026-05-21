@@ -7,6 +7,7 @@
 #pragma once
 
 #include "foxburrow/event_bus.hpp"
+#include "foxburrow/events.hpp"
 #include "foxburrow/v2/job.hpp"
 #include "foxburrow/v2/stage.hpp"
 
@@ -33,6 +34,11 @@ class WorkQueue {
 public:
     static WorkQueue& instance();
     static void       reset_for_tests();
+
+    // Wire to the shared EventBus so JobSubmitted / StageReady / etc.
+    // are published as state changes happen. Idempotent.
+    void attach(EventBus& bus);
+    void detach();
 
     // ------- Job submission (HTTP / WS / REST handlers) -------
     void submit(std::shared_ptr<Job> job);
@@ -80,6 +86,8 @@ private:
     std::unordered_map<StageId, StageBookkeeping>   stages_;
     // job_id → stage_ids in that job (for cascade-fail + cleanup)
     std::unordered_map<JobId, std::vector<StageId>> stages_by_job_;
+
+    EventBus* bus_ = nullptr;
 
     // Internal: check if a stage's inputs are all satisfied (publisher
     // exists + has published the referenced slot).

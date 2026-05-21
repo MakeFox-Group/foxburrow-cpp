@@ -1,0 +1,109 @@
+#include "foxburrow/v2/scheduler_driver.hpp"
+
+#include "foxburrow/events.hpp"
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/v2/work_queue.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <variant>
+
+namespace foxburrow::v2 {
+
+SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus)
+    : events_(events), bus_(bus)
+{
+    if (Gpus::initialised()) {
+        for (std::size_t i = 0; i < Gpus::instance().count(); ++i) {
+            runners_.push_back(std::make_unique<GpuRunner>(
+                Gpus::instance()[static_cast<int>(i)], bus_));
+        }
+    }
+}
+
+SchedulerDriver::~SchedulerDriver() {
+    stop();
+}
+
+void SchedulerDriver::start() {
+    auto wake_now = [this](const auto&) { wake(); };
+    sub_job_submitted_ = events_.subscribe<JobSubmitted>(wake_now);
+    sub_stage_ready_   = events_.subscribe<StageReady>(wake_now);
+    sub_gpu_ready_     = events_.subscribe<GpuReady>(wake_now);
+    sub_gpu_online_    = events_.subscribe<GpuOnline>(wake_now);
+    thread_ = std::thread([this] { loop(); });
+    spdlog::info("v2 scheduler driver: started ({} runners)", runners_.size());
+}
+
+void SchedulerDriver::stop() {
+    stop_.store(true, std::memory_order_release);
+    wake();
+    if (thread_.joinable()) thread_.join();
+    if (sub_job_submitted_) events_.unsubscribe(sub_job_submitted_);
+    if (sub_stage_ready_)   events_.unsubscribe(sub_stage_ready_);
+    if (sub_gpu_ready_)     events_.unsubscribe(sub_gpu_ready_);
+    if (sub_gpu_online_)    events_.unsubscribe(sub_gpu_online_);
+    sub_job_submitted_ = sub_stage_ready_ = sub_gpu_ready_ = sub_gpu_online_ = 0;
+    runners_.clear();   // joins each runner thread
+}
+
+void SchedulerDriver::wake() {
+    wake_pending_.store(true, std::memory_order_release);
+    cv_.notify_one();
+}
+
+void SchedulerDriver::loop() {
+    while (!stop_.load(std::memory_order_acquire)) {
+        {
+            std::unique_lock lk(mu_);
+            cv_.wait(lk, [this] {
+                return wake_pending_.exchange(false, std::memory_order_acq_rel)
+                    || stop_.load(std::memory_order_acquire);
+            });
+            if (stop_.load(std::memory_order_acquire)) break;
+        }
+
+        auto& wq = WorkQueue::instance();
+
+        // Atomic Jobs that need placement.
+        for (auto& j : wq.jobs_needing_placement()) {
+            auto decision = scheduler_.place(*j);
+            if (auto* p = std::get_if<Placement>(&decision)) {
+                j->set_state(JobState::Assigned);
+                if (p->gpu_index >= 0
+                    && p->gpu_index < static_cast<int>(runners_.size())) {
+                    runners_[p->gpu_index]->push(j);
+                } else {
+                    wq.on_job_failed(j->id(),
+                        "no runner for gpu " + std::to_string(p->gpu_index));
+                }
+            } else if (auto* r = std::get_if<RejectReason>(&decision)) {
+                // Stay Queued; next event re-evaluates. Log once on
+                // first reject so the operator can see the reason.
+                spdlog::debug("v2 driver: job {} rejected: {}",
+                              j->id(), r->text);
+            }
+        }
+
+        // Stages whose inputs are satisfied.
+        for (auto& s : wq.ready_stages()) {
+            auto decision = scheduler_.place(*s);
+            if (auto* p = std::get_if<Placement>(&decision)) {
+                s->set_state(StageState::Assigned);
+                if (p->gpu_index >= 0
+                    && p->gpu_index < static_cast<int>(runners_.size())) {
+                    runners_[p->gpu_index]->push(s);
+                } else {
+                    wq.on_stage_failed(s->id(),
+                        "no runner for gpu " + std::to_string(p->gpu_index));
+                }
+            } else if (auto* r = std::get_if<RejectReason>(&decision)) {
+                spdlog::debug("v2 driver: stage {} rejected: {}",
+                              s->id(), r->text);
+            }
+        }
+    }
+    spdlog::info("v2 scheduler driver: stopped");
+}
+
+}  // namespace foxburrow::v2

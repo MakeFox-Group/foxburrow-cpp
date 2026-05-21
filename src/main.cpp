@@ -20,10 +20,21 @@
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/http_server.hpp"
+#include "foxburrow/demand_tracker.hpp"
+#include "foxburrow/event_bus.hpp"
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/job_store.hpp"
+#include "foxburrow/models.hpp"
+#include "foxburrow/models/aux_models.hpp"
+#include "foxburrow/models/upscaler_model.hpp"
+#include "foxburrow/pinned_host_cache.hpp"
 #include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/scheduler.hpp"
+#include "foxburrow/stage.hpp"
 #include "foxburrow/traffic_stats.hpp"
+#include "foxburrow/v2/pipelines.hpp"
+#include "foxburrow/v2/scheduler_driver.hpp"
+#include "foxburrow/v2/work_queue.hpp"
 
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
@@ -353,6 +364,38 @@ int main(int argc, char** argv) {
                                    dispatcher);
     scheduler.start();
 
+    // -------- v2 architecture wiring (additive — coexists with legacy) --
+    foxburrow::EventBus v2_bus;
+    foxburrow::Gpus::init(v2_bus);
+    foxburrow::Models::init();
+    foxburrow::UpscalerModel::register_factory();
+    foxburrow::register_all_aux_model_factories();
+    foxburrow::v2::register_all_v2_pipelines();
+    foxburrow::DemandTracker::instance().attach(v2_bus);
+    foxburrow::PinnedHostCacheConfig phcc;
+    phcc.cap_n0_bytes = static_cast<std::size_t>(ini.caches.pinned_n0_gib)
+                        * 1024ull * 1024 * 1024;
+    phcc.cap_n1_bytes = static_cast<std::size_t>(ini.caches.pinned_n1_gib)
+                        * 1024ull * 1024 * 1024;
+    phcc.mirror_demand_threshold = ini.caches.mirror_demand_threshold;
+    foxburrow::PinnedHostCache::instance().configure(phcc);
+    foxburrow::PinnedHostCache::instance().attach(
+        v2_bus, &foxburrow::DemandTracker::instance());
+    foxburrow::v2::WorkQueue::instance().attach(v2_bus);
+    // Shared StageBus for v2 stage handoffs (uses the existing
+    // foxburrow::StageBus type from include/foxburrow/stage.hpp).
+    foxburrow::StageBus v2_stage_bus;
+    foxburrow::v2::SchedulerDriver v2_driver(v2_bus, v2_stage_bus);
+    auto sw = ini.scheduler;
+    foxburrow::v2::ScoringWeights wts;
+    wts.w_transfer = sw.w_transfer; wts.w_evict    = sw.w_evict;
+    wts.w_resident = sw.w_resident; wts.w_shared   = sw.w_shared;
+    wts.w_health   = sw.w_health;   wts.w_thermal  = sw.w_thermal;
+    wts.w_load     = sw.w_load;
+    v2_driver.scheduler().set_weights(wts);
+    v2_driver.start();
+    spdlog::info("v2: WorkQueue + SchedulerDriver wired alongside legacy");
+
     foxburrow::HttpServer server(dispatcher, static_cast<uint16_t>(port), io_threads,
                                   ini.server.api_token);
     if (ini.server.api_token.empty()) {
@@ -368,6 +411,10 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, [](int){ if (g_server) g_server->stop(); });
 
     server.run();
+    v2_driver.stop();
+    foxburrow::PinnedHostCache::instance().detach();
+    foxburrow::DemandTracker::instance().detach();
+    foxburrow::v2::WorkQueue::instance().detach();
     scheduler.stop();
     return 0;
 }

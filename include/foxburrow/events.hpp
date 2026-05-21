@@ -80,6 +80,43 @@ struct LookaheadUpdated {
     int      upcoming_count;
 };
 
+// --- v2 Job + Stage lifecycle (published by v2::WorkQueue) -----------------
+struct JobSubmitted {
+    std::string job_id;
+    int         kind;          // v2::JobKind
+};
+
+struct JobAssigned {
+    std::string job_id;
+    int         gpu_index;
+};
+
+struct JobDone {
+    std::string job_id;
+    std::size_t result_bytes;
+};
+
+struct JobFailed {
+    std::string job_id;
+    std::string error;
+};
+
+struct StageReady {
+    std::string stage_id;
+    std::string job_id;
+};
+
+struct StageDone {
+    std::string stage_id;
+    std::string job_id;
+};
+
+struct StageFailed {
+    std::string stage_id;
+    std::string job_id;
+    std::string error;
+};
+
 // (More event types land with their publishers in Step 1+. See
 // ARCHITECTURE.md §1.9 for the full catalogue.)
 

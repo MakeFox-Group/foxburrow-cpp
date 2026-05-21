@@ -1,7 +1,12 @@
 #include "foxburrow/v2/job.hpp"
 
+#include "foxburrow/image_ops.hpp"
+#include "foxburrow/job.hpp"  // legacy TagParams etc.
 #include "foxburrow/v2/pipeline.hpp"
 #include "foxburrow/v2/stage.hpp"
+
+#include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include <mutex>
 #include <stdexcept>
@@ -105,8 +110,24 @@ std::size_t TagJob::expected_vram_cost(const Gpu& /*g*/) const {
     return 256ull * 1024 * 1024;
 }
 
-void TagJob::run(Gpu&) {
-    throw std::logic_error("TagJob::run not yet wired (Step 1.C migration)");
+void TagJob::run(Gpu& g) {
+    // Delegate to the existing legacy entry point — same load path,
+    // same tagger cache. v2 owns the scheduling decision; legacy
+    // owns the execution code. As more atomic kinds get migrated
+    // they all follow this delegation pattern; native v2 execution
+    // (no legacy dependency) lands stage-by-stage.
+    foxburrow::TagParams params;
+    params.tagger_name = tagger_.label;
+    params.input       = image_;
+    params.threshold   = static_cast<float>(threshold_);
+    params.top_k       = top_k_;
+    auto json = foxburrow::run_tag(params, g.device());
+    auto body = json.dump();
+    JobResult r;
+    r.content_type = "application/json";
+    r.bytes.assign(body.begin(), body.end());
+    set_result(std::move(r));
+    set_state(JobState::Done);
 }
 
 CaptionJob::CaptionJob(JobId id, ModelRef vlm,

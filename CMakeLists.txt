@@ -113,10 +113,12 @@ add_library(foxburrow_core STATIC
     src/models/aux_models.cpp
     src/models/upscaler_model.cpp
     src/numa.cpp
+    src/v2/gpu_runner.cpp
     src/v2/job.cpp
     src/v2/pipeline.cpp
     src/v2/pipelines.cpp
     src/v2/scheduler.cpp
+    src/v2/scheduler_driver.cpp
     src/v2/stage.cpp
     src/v2/work_queue.cpp
     src/file_cache.cpp
@@ -443,6 +445,16 @@ target_link_libraries(test_v2_pipelines PRIVATE
     Threads::Threads
 )
 target_compile_options(test_v2_pipelines PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_v2_e2e_tag src/test_v2_e2e_tag.cpp)
+target_link_libraries(test_v2_e2e_tag PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_v2_e2e_tag PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 

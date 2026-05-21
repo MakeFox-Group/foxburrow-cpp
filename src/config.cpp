@@ -373,6 +373,13 @@ bool get_or<bool>(const Section& s, const std::string& key, bool fallback) {
     auto it = s.find(key);
     return (it == s.end()) ? fallback : parse_bool(it->second);
 }
+template <>
+double get_or<double>(const Section& s, const std::string& key, double fallback) {
+    auto it = s.find(key);
+    if (it == s.end()) return fallback;
+    try { return std::stod(it->second); }
+    catch (...) { return fallback; }
+}
 
 std::optional<int> get_opt_int(const Section& s, const std::string& key) {
     auto it = s.find(key);
@@ -422,6 +429,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.checkpoint_gib = get_or<int>(*s, "checkpoint_gib", c.caches.checkpoint_gib);
         c.caches.lora_gib       = get_or<int>(*s, "lora_gib",       c.caches.lora_gib);
         c.caches.vae_gib        = get_or<int>(*s, "vae_gib",        c.caches.vae_gib);
+        c.caches.pinned_n0_gib  = get_or<int>(*s, "pinned_n0_gib",  c.caches.pinned_n0_gib);
+        c.caches.pinned_n1_gib  = get_or<int>(*s, "pinned_n1_gib",  c.caches.pinned_n1_gib);
+        c.caches.mirror_demand_threshold =
+            get_or<double>(*s, "mirror_demand_threshold", c.caches.mirror_demand_threshold);
     }
 
     if (auto* s = find_section(ini, "defaults")) {

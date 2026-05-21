@@ -65,6 +65,20 @@ checkpoint_gib = 20
 lora_gib       =  4
 vae_gib        =  4
 
+# Per-NUMA-node pinned cache caps. Bilateral pinning (see ARCHITECTURE.md
+# §2.6) holds hot models on BOTH NUMA nodes so the scheduler can pick the
+# best GPU without paying cross-NUMA H2D. 0 = auto (half the legacy
+# checkpoint+lora+vae budget on each node). The PinnedSlotPool already
+# distributes slots across nodes; the mirror-policy controller wires these
+# knobs when bilateral pinning lands (Step 1.G.b).
+# pinned_n0_gib = 0
+# pinned_n1_gib = 0
+
+# Demand threshold (decay-weighted requests per 5-min half-life from
+# DemandTracker) above which a model is mirrored to the second NUMA node.
+# Hysteresis: drop the mirror when demand drops below threshold/2.
+# mirror_demand_threshold = 3.0
+
 # -----------------------------------------------------------------------------
 # Per-card defaults. Each [GPU-...] section may override any key listed below.
 # -----------------------------------------------------------------------------

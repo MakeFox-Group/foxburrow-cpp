@@ -91,6 +91,24 @@ struct CachesConfig {
     int checkpoint_gib = 20;
     int lora_gib       =  4;
     int vae_gib        =  4;
+
+    // Per-NUMA-node pinned host cache cap. Bilateral pinning lets
+    // hot models sit on BOTH nodes so the scheduler doesn't have to
+    // choose between cross-NUMA H2D and a worse GPU; the per-node cap
+    // bounds the host-RAM cost. Defaults to 0 = "auto-derive at
+    // startup as half the legacy checkpoint+lora+vae budget on each
+    // node". Step 1.G surfaced the slot pool's NUMA awareness; the
+    // mirror-policy controller (PinnedHostCache) wires these knobs in
+    // the deferred 1.G.b commit.
+    int pinned_n0_gib  = 0;
+    int pinned_n1_gib  = 0;
+
+    // Mirror trigger threshold from DemandTracker (decay-weighted
+    // requests per 5-min half-life). When a model's demand crosses
+    // this, the PinnedHostCache adds a copy on the other NUMA node.
+    // Hysteresis: drop the mirror when demand drops below
+    // threshold / 2. Step 1.G.b will read this.
+    double mirror_demand_threshold = 3.0;
 };
 
 // Per-card knobs that may live in [defaults] (apply to all GPUs unless

@@ -3,6 +3,7 @@
 #include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/vram_registry.hpp"
+#include "foxburrow/work_queue.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -177,8 +178,13 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
     s.op_tag      = stage.op_tag();
     s.model_ref   = stage.model_ref();
     s.sched_class = stage.sched_class();
-    // pinned_gpu propagates from the parent Job — looked up via the
-    // WorkQueue in the daemon-integration commit.
+    // pinned_gpu propagates from the parent Job. The user-facing
+    // ?gpu=N query param sets pinned_gpu on the GenerateJob; for
+    // composite Jobs, every Stage of that Job inherits the pin so
+    // the whole DAG lands on a single GPU.
+    if (auto job = WorkQueue::instance().get_job(stage.job_id())) {
+        s.pinned_gpu = job->pinned_gpu();
+    }
     if (Gpus::initialised() && Gpus::instance().count() > 0) {
         s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance()[0]);
     }

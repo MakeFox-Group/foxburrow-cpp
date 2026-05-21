@@ -106,6 +106,9 @@ add_library(foxburrow_core STATIC
     src/eviction_planner.cpp
     src/gpu.cpp
     src/gpus.cpp
+    src/model.cpp
+    src/models.cpp
+    src/models/upscaler_model.cpp
     src/numa.cpp
     src/file_cache.cpp
     src/fp_cache.cpp
@@ -382,6 +385,16 @@ target_link_libraries(test_eviction_planner PRIVATE
     Threads::Threads
 )
 target_compile_options(test_eviction_planner PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_models src/test_models.cpp)
+target_link_libraries(test_models PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_models PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 

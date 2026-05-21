@@ -2372,6 +2372,64 @@ go.addEventListener('click', async () => {
                                 std::max(0, get_or<int>(q, "tile_size", 0)),
                                 std::max(0, get_or<int>(q, "tile_pad", 10)),
                                 std::max(0, get_or<int>(q, "tile_batch", 0)));
+                        } else if (kind_str == "generate" || kind_str == "img2img") {
+                            // Reuse the legacy parser, copy fields → v2.
+                            auto legacy_req = parse_generate_query(q);
+                            if (kind_str == "img2img") {
+                                if (body_bytes.empty()) {
+                                    http::response<http::string_body> r{
+                                        http::status::bad_request, req.version()};
+                                    r.set(http::field::content_type, "application/json");
+                                    r.body() = R"({"error":"img2img requires binary attachment"})";
+                                    r.prepare_payload();
+                                    http::write(socket, r, ec);
+                                    if (ec || !req.keep_alive()) break;
+                                    continue;
+                                }
+                                legacy_req.init_image = body_bytes;
+                                legacy_req.denoising_strength =
+                                    get_or<float>(q, "denoising_strength", 0.75f);
+                            }
+                            foxburrow::v2::GenerateParams p;
+                            p.positive_prompt = legacy_req.positive_prompt;
+                            p.negative_prompt = legacy_req.negative_prompt;
+                            p.model_label     = legacy_req.model;
+                            p.width           = legacy_req.width;
+                            p.height          = legacy_req.height;
+                            p.steps           = legacy_req.steps;
+                            p.cfg             = legacy_req.cfg_scale;
+                            p.seed            = legacy_req.seed;
+                            p.subseed         = legacy_req.subseed;
+                            p.subseed_strength= legacy_req.subseed_strength;
+                            p.init_image      = legacy_req.init_image;
+                            p.init_mask       = legacy_req.init_mask;
+                            p.denoising_strength = legacy_req.denoising_strength;
+                            p.hires_upscale   = legacy_req.hires_upscale;
+                            p.hires_steps     = legacy_req.hires_steps;
+                            p.hires_denoise   = legacy_req.hires_denoise;
+                            p.hires_upscaler  = legacy_req.hires_upscaler;
+                            p.soft_inpainting = legacy_req.soft_inpainting;
+                            p.soft_mask_blend_power =
+                                legacy_req.soft_mask_blend_power;
+                            p.soft_mask_blend_scale =
+                                legacy_req.soft_mask_blend_scale;
+                            p.soft_inpaint_detail_preservation =
+                                legacy_req.soft_inpaint_detail_preservation;
+                            p.vae_override    = legacy_req.vae_override;
+                            // Family from model registry. Default SDXL if
+                            // unknown — the legacy dispatcher does the
+                            // same fallback.
+                            foxburrow::ModelFamily family =
+                                foxburrow::ModelFamily::SDXL;
+                            if (auto entry = dispatcher.registry()
+                                .find_checkpoint(p.model_label)) {
+                                family = family_of(entry->kind);
+                            }
+                            v2_job = std::make_shared<foxburrow::v2::GenerateJob>(
+                                "v2-rest-gen-" + std::to_string(::getpid()) + "-"
+                                + std::to_string(std::chrono::steady_clock::now()
+                                    .time_since_epoch().count()),
+                                family, std::move(p));
                         } else if (kind_str == "bgremove") {
                             v2_job = std::make_shared<foxburrow::v2::BgremoveJob>(
                                 "v2-rest-bgremove-" + std::to_string(::getpid()) + "-"

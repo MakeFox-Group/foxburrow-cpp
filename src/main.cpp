@@ -382,6 +382,7 @@ int main(int argc, char** argv) {
     foxburrow::PinnedHostCache::instance().attach(
         v2_bus, &foxburrow::DemandTracker::instance());
     foxburrow::v2::WorkQueue::instance().attach(v2_bus);
+    foxburrow::v2::set_dispatcher_for_generate(&dispatcher);
     // Shared StageBus for v2 stage handoffs (uses the existing
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).
     foxburrow::StageBus v2_stage_bus;

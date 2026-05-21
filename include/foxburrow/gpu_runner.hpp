@@ -12,8 +12,8 @@
 #pragma once
 
 #include "foxburrow/gpu.hpp"
-#include "foxburrow/v2/job.hpp"
-#include "foxburrow/v2/stage.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/stage.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -27,7 +27,7 @@ namespace foxburrow {
 class StageBus;
 }
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 class GpuRunner {
 public:
@@ -59,4 +59,4 @@ private:
     std::atomic<bool>       stop_{false};
 };
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

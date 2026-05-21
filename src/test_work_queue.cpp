@@ -1,10 +1,10 @@
 // test_v2_workqueue — Job + Stage + WorkQueue + Pipeline contract.
 // Pure logic; no CUDA, no model files.
 
-#include "foxburrow/v2/job.hpp"
-#include "foxburrow/v2/pipeline.hpp"
-#include "foxburrow/v2/stage.hpp"
-#include "foxburrow/v2/work_queue.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/stage_decomposer.hpp"
+#include "foxburrow/stage.hpp"
+#include "foxburrow/work_queue.hpp"
 
 #include <cstdio>
 
@@ -22,7 +22,7 @@ int failures = 0;
     } while (0)
 
 using namespace foxburrow;
-using namespace foxburrow::v2;
+using namespace foxburrow;
 
 class FakeStage : public Stage {
 public:
@@ -43,11 +43,11 @@ public:
     }
 };
 
-class FakePipeline : public Pipeline {
+class FakePipeline : public StageDecomposer {
 public:
     ModelFamily family() const override { return ModelFamily::SDXL; }
     std::vector<std::shared_ptr<Stage>>
-        decompose(const Job& job, const PipelineCtx&) override {
+        decompose(const Job& job, const StageDecomposerCtx&) override {
         std::vector<std::shared_ptr<Stage>> out;
         out.push_back(std::make_shared<FakeStage>(
             job.id() + ".a", job.id(), "a",
@@ -152,14 +152,14 @@ void test_on_stage_failed_cascades() {
 }
 
 void test_pipeline_registry_dispatch() {
-    PipelineRegistry::reset_for_tests();
+    StageDecomposerRegistry::reset_for_tests();
     WorkQueue::reset_for_tests();
-    auto& reg = PipelineRegistry::instance();
+    auto& reg = StageDecomposerRegistry::instance();
     reg.register_pipeline(std::make_shared<FakePipeline>());
 
     auto g = std::make_shared<GenerateJob>(
         "g2", ModelFamily::SDXL, GenerateParams{});
-    PipelineCtx ctx{g->id(), g->sched_class()};
+    StageDecomposerCtx ctx{g->id(), g->sched_class()};
     auto stages = g->decompose(ctx);
     EXPECT(stages.size() == 2);
     EXPECT(stages[0]->id() == "g2.a");
@@ -167,10 +167,10 @@ void test_pipeline_registry_dispatch() {
 }
 
 void test_generate_job_throws_without_pipeline() {
-    PipelineRegistry::reset_for_tests();
+    StageDecomposerRegistry::reset_for_tests();
     auto g = std::make_shared<GenerateJob>(
         "g3", ModelFamily::SDXL, GenerateParams{});
-    PipelineCtx ctx{g->id(), g->sched_class()};
+    StageDecomposerCtx ctx{g->id(), g->sched_class()};
     bool threw = false;
     try { g->decompose(ctx); }
     catch (const std::runtime_error&) { threw = true; }
@@ -199,21 +199,26 @@ void test_atomic_job_decompose_throws() {
         "t9",
         ModelRef{ModelFamily::Unknown, ModelSubkind::Tagger, "JTP-3"},
         std::vector<std::uint8_t>{});
-    PipelineCtx ctx{t->id(), t->sched_class()};
+    StageDecomposerCtx ctx{t->id(), t->sched_class()};
     bool threw = false;
     try { t->decompose(ctx); }
     catch (const std::logic_error&) { threw = true; }
     EXPECT(threw);
 }
 
-void test_generate_job_decompose_returns_false_now() {
-    // Step 1.C originally had GenerateJob decompose into a Stage DAG.
-    // The v2 consumer migration runs Generate atomically through
-    // Dispatcher::submit_with_invoke — so decomposes() is now false.
-    // The decompose() method still exists for tests + future use.
-    auto g = std::make_shared<GenerateJob>(
-        "g9", ModelFamily::SDXL, GenerateParams{});
-    EXPECT(!g->decomposes());
+void test_generate_job_decomposes() {
+    // GenerateJob is composite — every shipping family (SDXL, ZImage,
+    // Flux2) decomposes into a real Stage DAG. SD15 falls through to
+    // atomic run() because no SD15Pipeline ships today.
+    auto sdxl = std::make_shared<GenerateJob>(
+        "g_sdxl", ModelFamily::SDXL, GenerateParams{});
+    auto zi   = std::make_shared<GenerateJob>(
+        "g_zi", ModelFamily::ZImage, GenerateParams{});
+    auto f2   = std::make_shared<GenerateJob>(
+        "g_f2", ModelFamily::Flux2, GenerateParams{});
+    EXPECT(sdxl->decomposes());
+    EXPECT(zi->decomposes());
+    EXPECT(f2->decomposes());
 }
 
 void test_generate_run_throws_without_dispatcher() {
@@ -240,11 +245,11 @@ int main() {
     test_generate_job_throws_without_pipeline();
     test_cancel_marks_job_and_stages();
     test_atomic_job_decompose_throws();
-    test_generate_job_decompose_returns_false_now();
+    test_generate_job_decomposes();
     test_generate_run_throws_without_dispatcher();
 
-    foxburrow::v2::WorkQueue::reset_for_tests();
-    foxburrow::v2::PipelineRegistry::reset_for_tests();
+    foxburrow::WorkQueue::reset_for_tests();
+    foxburrow::StageDecomposerRegistry::reset_for_tests();
 
     if (failures == 0) {
         std::printf("test_v2_workqueue: ALL PASS\n");

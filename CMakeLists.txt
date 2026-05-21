@@ -113,14 +113,14 @@ add_library(foxburrow_core STATIC
     src/models/aux_models.cpp
     src/models/upscaler_model.cpp
     src/numa.cpp
-    src/v2/gpu_runner.cpp
-    src/v2/job.cpp
-    src/v2/pipeline.cpp
-    src/v2/pipelines.cpp
-    src/v2/scheduler.cpp
-    src/v2/scheduler_driver.cpp
-    src/v2/stage.cpp
-    src/v2/work_queue.cpp
+    src/gpu_runner.cpp
+    src/job.cpp
+    src/stage_decomposer.cpp
+    src/stage_decomposers.cpp
+    src/scheduler.cpp
+    src/scheduler_driver.cpp
+    src/stage_dag.cpp
+    src/work_queue.cpp
     src/file_cache.cpp
     src/fp_cache.cpp
     src/http_server.cpp
@@ -147,7 +147,7 @@ add_library(foxburrow_core STATIC
     src/flux2_pipeline.cpp
     src/progress.cpp
     src/sdxl_helpers.cpp
-    src/stage.cpp
+    src/stage.cpp                       # StageBus (legacy filename → stage_bus.hpp pair)
     src/stage_peak_meter.cpp
     src/traffic_stats.cpp
     src/upscale_op.cpp
@@ -399,13 +399,13 @@ target_compile_options(test_models PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 
-add_executable(test_v2_workqueue src/test_v2_workqueue.cpp)
-target_link_libraries(test_v2_workqueue PRIVATE
+add_executable(test_work_queue src/test_work_queue.cpp)
+target_link_libraries(test_work_queue PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads
 )
-target_compile_options(test_v2_workqueue PRIVATE
+target_compile_options(test_work_queue PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 
@@ -419,33 +419,33 @@ target_compile_options(test_demand_and_mirror PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 
-add_executable(test_v2_scheduler src/test_v2_scheduler.cpp)
-target_link_libraries(test_v2_scheduler PRIVATE
+add_executable(test_scheduler src/test_scheduler.cpp)
+target_link_libraries(test_scheduler PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads
 )
-target_compile_options(test_v2_scheduler PRIVATE
+target_compile_options(test_scheduler PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 
-add_executable(test_v2_pipelines src/test_v2_pipelines.cpp)
-target_link_libraries(test_v2_pipelines PRIVATE
+add_executable(test_stage_decomposers src/test_stage_decomposers.cpp)
+target_link_libraries(test_stage_decomposers PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads
 )
-target_compile_options(test_v2_pipelines PRIVATE
+target_compile_options(test_stage_decomposers PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 
-add_executable(test_v2_e2e_tag src/test_v2_e2e_tag.cpp)
-target_link_libraries(test_v2_e2e_tag PRIVATE
+add_executable(test_stage_e2e_tag src/test_stage_e2e_tag.cpp)
+target_link_libraries(test_stage_e2e_tag PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads
 )
-target_compile_options(test_v2_e2e_tag PRIVATE
+target_compile_options(test_stage_e2e_tag PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 

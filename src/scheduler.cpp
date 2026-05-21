@@ -1,4 +1,4 @@
-#include "foxburrow/v2/scheduler.hpp"
+#include "foxburrow/scheduler.hpp"
 
 #include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpus.hpp"
@@ -10,7 +10,7 @@
 #include <cmath>
 #include <limits>
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 namespace {
 
@@ -234,4 +234,4 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     return best;
 }
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

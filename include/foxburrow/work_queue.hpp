@@ -1,15 +1,15 @@
-// v2::WorkQueue — single queue with two ports (Jobs + Stages).
+// WorkQueue — single queue with two ports (Jobs + Stages).
 //
 // Per ARCHITECTURE.md §1.7. Replaces foxburrow::JobStore (job_store.hpp)
 // + foxburrow::StageScheduler (stage_scheduler.hpp) when consumers
-// finish migrating. For now coexists in foxburrow::v2.
+// finish migrating. For now now THE only abstraction.
 
 #pragma once
 
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
-#include "foxburrow/v2/job.hpp"
-#include "foxburrow/v2/stage.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/stage.hpp"
 
 #include <memory>
 #include <mutex>
@@ -22,7 +22,7 @@ namespace foxburrow {
 class StageBus;
 }
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 // Result of a Stage's output publication, looked up by downstream
 // stages via OutputRef. The bus stores actual tensors; this is the
@@ -57,7 +57,7 @@ public:
     void submit(std::shared_ptr<Job> job);
     void cancel(const JobId& id);
 
-    // ------- Stage admission (called by Pipeline::decompose) -------
+    // ------- Stage admission (called by StageDecomposer::decompose) -------
     void admit_stage_dag(const JobId& job_id,
                          std::vector<std::shared_ptr<Stage>> stages);
 
@@ -74,7 +74,7 @@ public:
     // Scheduler-facing iteration.
     std::vector<std::shared_ptr<Job>>   jobs_needing_placement() const;
     // Composite Jobs (decomposes()==true) waiting for the scheduler to
-    // call Pipeline::decompose + admit_stage_dag.
+    // call StageDecomposer::decompose + admit_stage_dag.
     std::vector<std::shared_ptr<Job>>   jobs_needing_decomposition() const;
     std::vector<std::shared_ptr<Stage>> ready_stages() const;
     std::vector<std::shared_ptr<Stage>> stages_of(const JobId& job_id) const;
@@ -117,4 +117,4 @@ private:
     bool inputs_satisfied_locked(const Stage& s) const;
 };
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

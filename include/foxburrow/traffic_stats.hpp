@@ -41,9 +41,10 @@
 
 namespace foxburrow {
 
-// Local kind tag for the counter array indices. Defined here (rather
-// than pulled from foxburrow::v2) so traffic_stats has no dependency
-// on the job hierarchy header.
+// Local kind tag for the counter array indices. Distinct from
+// foxburrow::TrafficKind (job.hpp) which has wider semantic values; this
+// is purely the column index into the per-kind atomic counters
+// snapshot returned by `TrafficStats::snapshot()`.
 enum class TrafficKind : int {
     Generate = 0,
     Upscale  = 1,
@@ -51,7 +52,6 @@ enum class TrafficKind : int {
     Bgremove = 3,
     Caption  = 4,
 };
-using JobKind = TrafficKind;   // back-compat alias for the remaining callers
 
 class TrafficStats {
 public:
@@ -61,22 +61,22 @@ public:
     // ---- Lifecycle hooks ------------------------------------------------
 
     // Increment queued count. Called from JobStore::insert path.
-    void on_submit(JobKind k);
+    void on_submit(TrafficKind k);
 
     // Move job from queued to in-flight. Called by Scheduler immediately
     // before pushing to a worker queue. (We treat "assigned" as the start
     // of in-flight wall-clock from the dispatcher's POV — the brief gap
     // until the worker actually wakes is negligible vs runtime.)
-    void on_assigned(JobKind k);
+    void on_assigned(TrafficKind k);
 
     // Record a completed (Done or Failed) job. runtime_ms is the
     // worker-measured run time (started→completed). Failed jobs are also
     // recorded so the histogram includes failure-mode latency.
-    void on_complete(JobKind k, const std::string& model,
+    void on_complete(TrafficKind k, const std::string& model,
                      int worker_index, double runtime_ms);
 
     // Decrement queued count without promotion (cancelled while Queued).
-    void on_cancelled(JobKind k);
+    void on_cancelled(TrafficKind k);
 
     // ---- Reads ----------------------------------------------------------
 
@@ -85,7 +85,7 @@ public:
     //   1. p50 of the specific (kind, model, gpu) series, if ≥ 5 samples.
     //   2. p50 of the per-kind catch-all series, if ≥ 5 samples.
     //   3. Hard-coded conservative default for the kind.
-    double predicted_runtime_ms(JobKind k, const std::string& model,
+    double predicted_runtime_ms(TrafficKind k, const std::string& model,
                                 int worker_index) const;
 
     // Snapshot of per-kind aggregate state for /capacity.
@@ -117,14 +117,14 @@ public:
     std::vector<OpStats> op_snapshot() const;
 
     // Cheap individual accessors (used by the Router).
-    std::size_t in_flight(JobKind k) const;
-    std::size_t queued(JobKind k) const;
+    std::size_t in_flight(TrafficKind k) const;
+    std::size_t queued(TrafficKind k) const;
 
 private:
     static constexpr std::size_t kKindCount = 5;
-    static std::size_t kind_index(JobKind k) { return static_cast<std::size_t>(k); }
+    static std::size_t kind_index(TrafficKind k) { return static_cast<std::size_t>(k); }
 
-    static std::string make_key(JobKind k, const std::string& model, int gpu);
+    static std::string make_key(TrafficKind k, const std::string& model, int gpu);
 
     // Compute percentile of a sample buffer. Returns 0.0 for empty.
     static double percentile(const std::deque<double>& samples, double p);

@@ -1,11 +1,11 @@
-// v2::pipelines — concrete Pipeline subclasses per family.
+// v2::pipelines — concrete StageDecomposer subclasses per family.
 //
-// Per ARCHITECTURE.md §1.5 + COMPONENTS.md §C/§J. Each Pipeline knows
+// Per ARCHITECTURE.md §1.5 + COMPONENTS.md §C/§J. Each StageDecomposer knows
 // how to decompose a GenerateJob into a Stage DAG. The Stage subclasses
 // here are SCAFFOLD: they declare the right op_tag + dependencies so
 // the WorkQueue + Scheduler exercise the right shape, but their run()
 // bodies delegate to the legacy execution path (the existing
-// foxburrow::SDXLPipeline / ZImagePipeline / Flux2Pipeline that the
+// foxburrow::SDXLPipeline / ZImageStageDecomposer / Flux2StageDecomposer that the
 // dispatcher already owns per-worker).
 //
 // Each family's DAG matches the audit-documented topology:
@@ -14,36 +14,36 @@
 //   ZImage:  text_encode → dit_sample → vae_decode → finalize
 //   Flux2:   text_encode → dit_sample → vae_decode → finalize
 //
-// register_all_v2_pipelines() registers all three with PipelineRegistry.
+// register_all_stage_decomposers() registers all three with StageDecomposerRegistry.
 // Call once at startup (idempotent).
 
 #pragma once
 
-#include "foxburrow/v2/pipeline.hpp"
+#include "foxburrow/stage_decomposer.hpp"
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
-class SdxlPipeline : public Pipeline {
+class SdxlStageDecomposer : public StageDecomposer {
 public:
     ModelFamily family() const override { return ModelFamily::SDXL; }
     std::vector<std::shared_ptr<Stage>>
-        decompose(const Job& job, const PipelineCtx& ctx) override;
+        decompose(const Job& job, const StageDecomposerCtx& ctx) override;
 };
 
-class ZImagePipeline : public Pipeline {
+class ZImageStageDecomposer : public StageDecomposer {
 public:
     ModelFamily family() const override { return ModelFamily::ZImage; }
     std::vector<std::shared_ptr<Stage>>
-        decompose(const Job& job, const PipelineCtx& ctx) override;
+        decompose(const Job& job, const StageDecomposerCtx& ctx) override;
 };
 
-class Flux2Pipeline : public Pipeline {
+class Flux2StageDecomposer : public StageDecomposer {
 public:
     ModelFamily family() const override { return ModelFamily::Flux2; }
     std::vector<std::shared_ptr<Stage>>
-        decompose(const Job& job, const PipelineCtx& ctx) override;
+        decompose(const Job& job, const StageDecomposerCtx& ctx) override;
 };
 
-void register_all_v2_pipelines();
+void register_all_stage_decomposers();
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

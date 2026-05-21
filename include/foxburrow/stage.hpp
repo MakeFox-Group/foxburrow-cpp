@@ -1,68 +1,125 @@
+// Stage — the new typed Stage hierarchy.
+//
+// Lives in foxburrow to coexist with the legacy stage_bus.hpp's
+// StageBus (which is reused — see note below).
+//
+// Per ARCHITECTURE.md §1.6 + COMPONENTS.md §C. Stages are
+// daemon-internal sub-units of composite Jobs (Generate). Atomic
+// Jobs do NOT have Stages — they run via Job::run(Gpu&).
+//
+// Stages publish outputs to a StageBus and pull inputs from it. The
+// existing foxburrow::StageBus (include/foxburrow/stage.hpp) is reused
+// — its tensor-shuttle semantics are the same in the new design. We
+// only add new Stage subclasses that publish to it.
+
 #pragma once
 
-// Per-Job tensor bus used by the foxburrow stage scheduler.
-//
-// Stages publish outputs at (stage_id, slot); downstream stages take
-// them, possibly migrating across CUDA devices. Refcount-based: the
-// declared `consumer_count` from `declare()` is decremented per take()
-// and the underlying tensor is dropped when the count hits zero, so a
-// big intermediate (e.g. a hires latent) doesn't pin VRAM after its
-// last consumer finishes.
+#include "foxburrow/stage_bus.hpp"     // legacy StageBus reused
 
-#include <torch/torch.h>
+#include "foxburrow/gpu.hpp"
+#include "foxburrow/model.hpp"
+#include "foxburrow/job.hpp"     // SchedulingClass + JobId
 
-#include <condition_variable>
-#include <shared_mutex>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
-#include <unordered_map>
+#include <vector>
+
+namespace foxburrow {
+class StageBus;   // forward (defined in stage.hpp)
+}
 
 namespace foxburrow {
 
-class StageBus {
+using StageId = std::string;
+using OpTag   = std::string;
+
+enum class StageState : std::uint8_t {
+    Pending   = 0,   // waiting on inputs
+    Ready     = 1,   // inputs satisfied; eligible for placement
+    Assigned  = 2,   // scheduler picked a GPU
+    Running   = 3,
+    Done      = 4,
+    Failed    = 5,
+    Cancelled = 6,
+};
+
+// Reference to an upstream stage's output slot. Mirrors the legacy
+// OutputRef in stage.hpp but lives..
+struct OutputRef {
+    StageId producer_stage_id;
+    int     slot = 0;
+};
+
+// Declaration of an output slot the stage publishes. The consumer
+// count is needed by the bus for refcounted free.
+struct OutputDecl {
+    int slot           = 0;
+    int consumer_count = 1;
+};
+
+class Stage {
 public:
-    StageBus() = default;
+    Stage(StageId id, JobId job_id, OpTag op_tag,
+          SchedulingClass sc, ModelRef model);
+    virtual ~Stage();
 
-    // Producer side: declare a slot before consumers go looking. The
-    // declared refcount is the number of downstream stages that will
-    // read this slot. Once each consumer takes it, the bus drops it.
-    void declare(const std::string& stage_id, int slot, int consumer_count);
+    Stage(const Stage&) = delete;
+    Stage& operator=(const Stage&) = delete;
 
-    // Producer side: publish the actual tensor for a previously-declared
-    // slot. Wakes any consumers waiting via take().
-    void publish(const std::string& stage_id, int slot,
-                 torch::Tensor tensor, torch::Device device);
+    // Identity
+    const StageId&  id()           const { return id_; }
+    const JobId&    job_id()       const { return job_id_; }
+    const OpTag&    op_tag()       const { return op_tag_; }
+    SchedulingClass sched_class()  const { return sched_class_; }
+    const ModelRef& model_ref()    const { return model_; }
 
-    // Consumer side: take (and decrement refcount) the tensor for a
-    // slot. If the tensor isn't on `want_device`, it's transferred
-    // (cross-GPU copy). Blocks until the producer publishes.
-    torch::Tensor take(const std::string& stage_id, int slot,
-                       torch::Device want_device);
+    // Bus handshake — subclass populates these in its constructor.
+    const std::vector<OutputRef>&  inputs()  const { return inputs_; }
+    const std::vector<OutputDecl>& outputs() const { return outputs_; }
 
-    // Producer-side observation: did we already publish this slot?
-    bool published(const std::string& stage_id, int slot) const;
+    // Cost (true value; subclass computes from runtime params).
+    virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;
+    std::size_t         current_vram_cost() const { return current_bytes_.load(); }
 
-    // Releases all storage. Called when a Job completes so partial
-    // intermediates don't leak.
-    void clear();
+    // State
+    StageState  state()         const { return state_.load(std::memory_order_acquire); }
+    void        set_state(StageState s);
+    double      progress_pct()  const { return progress_.load(std::memory_order_acquire); }
+    void        set_progress(double pct);
+    std::string error_message() const;
+    void        set_error(std::string msg);
+
+    // Execute. Implementations read inputs from `bus`, run the op on
+    // `g`, publish outputs to `bus`. On success, must call set_state
+    // (Done); on failure, set_error + set_state(Failed). The scheduler
+    // does NOT catch exceptions thrown from run — subclasses must
+    // wrap.
+    virtual void run(Gpu& g, foxburrow::StageBus& bus) = 0;
+
+protected:
+    void declare_input(OutputRef ref);
+    void declare_output(OutputDecl decl);
+    void record_running_bytes(std::size_t b) { current_bytes_.store(b); }
 
 private:
-    struct Slot {
-        torch::Tensor tensor;
-        torch::Device device = torch::Device(torch::kCPU);
-        int           refcount = 0;
-        bool          published = false;
-    };
-    using Key = std::pair<std::string, int>;
-    struct KeyHash {
-        std::size_t operator()(const Key& k) const noexcept {
-            return std::hash<std::string>{}(k.first)
-                 ^ (std::hash<int>{}(k.second) << 1);
-        }
-    };
+    StageId         id_;
+    JobId           job_id_;
+    OpTag           op_tag_;
+    SchedulingClass sched_class_;
+    ModelRef        model_;
 
-    mutable std::shared_mutex mu_;
-    std::condition_variable_any cv_;
-    std::unordered_map<Key, Slot, KeyHash> slots_;
+    std::vector<OutputRef>  inputs_;
+    std::vector<OutputDecl> outputs_;
+
+    std::atomic<StageState> state_{StageState::Pending};
+    std::atomic<double>     progress_{0.0};
+    std::atomic<std::size_t> current_bytes_{0};
+
+    mutable std::mutex mu_;   // protects error_
+    std::string        error_;
 };
 
 }  // namespace foxburrow

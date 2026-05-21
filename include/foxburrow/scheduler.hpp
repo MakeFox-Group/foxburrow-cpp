@@ -1,10 +1,10 @@
-// v2::Scheduler — single event-driven scheduler with two place()
+// Scheduler — single event-driven scheduler with two place()
 // paths sharing one scoring core.
 //
 // Per ARCHITECTURE.md §1.8 + COMPONENTS.md §D. Replaces the legacy
 // foxburrow::Scheduler (job-level greedy) + StageScheduler::pull_next
 // (stage-level pull) when consumer migration completes. For now
-// coexists in foxburrow::v2.
+// now THE only abstraction.
 //
 // place(Job&) handles atomic Jobs that don't decompose. place(Stage&)
 // handles stages from composite Jobs. Both construct a lightweight
@@ -17,8 +17,8 @@
 #include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/model.hpp"
-#include "foxburrow/v2/job.hpp"
-#include "foxburrow/v2/stage.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/stage.hpp"
 
 #include <cstddef>
 #include <optional>
@@ -26,7 +26,7 @@
 #include <variant>
 #include <vector>
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 // Lightweight non-owning view used by the scoring core. Built by
 // place(Job&) and place(Stage&); their construction is the only
@@ -93,4 +93,4 @@ private:
     ScoringWeights w_{};
 };
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

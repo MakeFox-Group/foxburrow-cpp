@@ -1,10 +1,10 @@
-#include "foxburrow/v2/gpu_runner.hpp"
+#include "foxburrow/gpu_runner.hpp"
 
-#include "foxburrow/v2/work_queue.hpp"
+#include "foxburrow/work_queue.hpp"
 
 #include <spdlog/spdlog.h>
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 GpuRunner::GpuRunner(Gpu& gpu, foxburrow::StageBus& bus)
     : gpu_(gpu), bus_(bus), thread_([this] { loop(); }) {}
@@ -92,4 +92,4 @@ void GpuRunner::loop() {
     }
 }
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

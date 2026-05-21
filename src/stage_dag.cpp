@@ -1,6 +1,6 @@
-#include "foxburrow/v2/stage.hpp"
+#include "foxburrow/stage.hpp"
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 Stage::Stage(StageId id, JobId job_id, OpTag op_tag,
              SchedulingClass sc, ModelRef model)
@@ -40,4 +40,4 @@ void Stage::declare_output(OutputDecl decl) {
     outputs_.push_back(std::move(decl));
 }
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

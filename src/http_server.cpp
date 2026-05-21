@@ -12,8 +12,8 @@
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/upscaler_cache.hpp"
-#include "foxburrow/v2/job.hpp"
-#include "foxburrow/v2/work_queue.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/work_queue.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
@@ -610,7 +610,7 @@ void ws_push_result_ready(WSSession& session,
                           const WSManager::SubmitterInfo& info,
                           const std::string& job_id)
 {
-    auto j = foxburrow::v2::WorkQueue::instance().get_job(job_id);
+    auto j = foxburrow::WorkQueue::instance().get_job(job_id);
     if (!j) {
         // Job evicted between completion and result delivery — extremely
         // unlikely, but harmless.
@@ -620,21 +620,21 @@ void ws_push_result_ready(WSSession& session,
     meta["type"]   = "result_ready";
     meta["req_id"] = info.req_id;
     meta["job_id"] = job_id;
-    meta["kind"]   = std::string(foxburrow::v2::to_string(j->kind()));
+    meta["kind"]   = std::string(foxburrow::to_string(j->kind()));
     const auto state = j->state();
-    if (state == foxburrow::v2::JobState::Failed) {
+    if (state == foxburrow::JobState::Failed) {
         meta["ok"]    = false;
         meta["error"] = j->error_message();
         session.push_json(meta);
         return;
     }
-    if (state == foxburrow::v2::JobState::Cancelled) {
+    if (state == foxburrow::JobState::Cancelled) {
         meta["ok"]      = false;
         meta["reason"]  = "cancelled";
         session.push_json(meta);
         return;
     }
-    if (state != foxburrow::v2::JobState::Done) {
+    if (state != foxburrow::JobState::Done) {
         return;   // not terminal yet
     }
     meta["ok"] = true;
@@ -688,7 +688,7 @@ void ws_handle_submit(WSSession& session,
         std::to_string(std::chrono::steady_clock::now()
                        .time_since_epoch().count());
 
-    std::shared_ptr<foxburrow::v2::Job> job;
+    std::shared_ptr<foxburrow::Job> job;
     try {
         if (kind_str == "tag") {
             if (image_bytes.empty())
@@ -703,7 +703,7 @@ void ws_handle_submit(WSSession& session,
             if (!dispatcher.tagger_model_available(resolved))
                 return err("tagger_unavailable",
                     "requested tagger '" + resolved + "' is not pinned on any GPU");
-            job = std::make_shared<foxburrow::v2::TagJob>(
+            job = std::make_shared<foxburrow::TagJob>(
                 id_stem + "-tag",
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                     foxburrow::ModelSubkind::Tagger, resolved},
@@ -713,7 +713,7 @@ void ws_handle_submit(WSSession& session,
         } else if (kind_str == "upscale") {
             if (image_bytes.empty())
                 return err("missing_payload", "upscale: expected binary attachment");
-            job = std::make_shared<foxburrow::v2::UpscaleJob>(
+            job = std::make_shared<foxburrow::UpscaleJob>(
                 id_stem + "-upscale",
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                     foxburrow::ModelSubkind::Upscaler,
@@ -725,7 +725,7 @@ void ws_handle_submit(WSSession& session,
         } else if (kind_str == "bgremove") {
             if (image_bytes.empty())
                 return err("missing_payload", "bgremove: expected binary attachment");
-            job = std::make_shared<foxburrow::v2::BgremoveJob>(
+            job = std::make_shared<foxburrow::BgremoveJob>(
                 id_stem + "-bgremove",
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                     foxburrow::ModelSubkind::Bgremover,
@@ -738,7 +738,7 @@ void ws_handle_submit(WSSession& session,
             std::string sys_p, usr_p;
             if (auto it = q.find("system_prompt"); it != q.end()) sys_p = it->second;
             if (auto it = q.find("user_prompt");   it != q.end()) usr_p = it->second;
-            job = std::make_shared<foxburrow::v2::CaptionJob>(
+            job = std::make_shared<foxburrow::CaptionJob>(
                 id_stem + "-caption",
                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                     foxburrow::ModelSubkind::JoyCapLlama3,
@@ -760,7 +760,7 @@ void ws_handle_submit(WSSession& session,
                 legacy_req.denoising_strength =
                     get_or<float>(q, "denoising_strength", 0.75f);
             }
-            foxburrow::v2::GenerateParams p;
+            foxburrow::GenerateParams p;
             p.positive_prompt = legacy_req.positive_prompt;
             p.negative_prompt = legacy_req.negative_prompt;
             p.model_label     = legacy_req.model;
@@ -792,7 +792,7 @@ void ws_handle_submit(WSSession& session,
                 .find_checkpoint(p.model_label)) {
                 family = family_of(entry->kind);
             }
-            job = std::make_shared<foxburrow::v2::GenerateJob>(
+            job = std::make_shared<foxburrow::GenerateJob>(
                 id_stem + "-gen",
                 family, std::move(p));
         }
@@ -811,7 +811,7 @@ void ws_handle_submit(WSSession& session,
         std::const_pointer_cast<WSSession>(session.shared_from_this()),
         req_id);
 
-    foxburrow::v2::WorkQueue::instance().submit(job);
+    foxburrow::WorkQueue::instance().submit(job);
 
     nlohmann::json ok;
     ok["type"]          = "submitted";
@@ -1614,13 +1614,13 @@ void handle_one_request(
                                 if (jid.empty()) {
                                     reason = "missing job_id";
                                 } else if (auto jp =
-                                    foxburrow::v2::WorkQueue::instance().get_job(jid))
+                                    foxburrow::WorkQueue::instance().get_job(jid))
                                 {
                                     const auto s = jp->state();
-                                    if (s == foxburrow::v2::JobState::Queued
-                                        || s == foxburrow::v2::JobState::Assigned)
+                                    if (s == foxburrow::JobState::Queued
+                                        || s == foxburrow::JobState::Assigned)
                                     {
-                                        foxburrow::v2::WorkQueue::instance().cancel(jid);
+                                        foxburrow::WorkQueue::instance().cancel(jid);
                                         ok = true;
                                     } else {
                                         reason = "already past Queued";
@@ -2016,7 +2016,7 @@ go.addEventListener('click', async () => {
                 res.set(http::field::server, "foxburrow-cpp/0.1");
                 res.set(http::field::content_type, "text/plain");
                 std::string body = "ok\nqueue=" +
-                    std::to_string(foxburrow::v2::WorkQueue::instance().job_count());
+                    std::to_string(foxburrow::WorkQueue::instance().job_count());
                 body += "\ncheckpoints=" + std::to_string(stats.ready_checkpoints) +
                         "/" + std::to_string(stats.total_checkpoints);
                 body += "\nloras=" + std::to_string(stats.ready_loras) +
@@ -2166,25 +2166,25 @@ go.addEventListener('click', async () => {
                     auto q = parse_query(target);
                     {
                         const auto write_v2_result = [&](
-                            std::shared_ptr<foxburrow::v2::Job> j)
+                            std::shared_ptr<foxburrow::Job> j)
                         {
                             const auto deadline =
                                 std::chrono::steady_clock::now()
                                 + std::chrono::milliseconds(
                                     std::max(1, get_or<int>(q, "wait_timeout", 60000)));
-                            foxburrow::v2::WorkQueue::instance().submit(j);
+                            foxburrow::WorkQueue::instance().submit(j);
                             while (std::chrono::steady_clock::now() < deadline) {
                                 const auto s = j->state();
-                                if (s == foxburrow::v2::JobState::Done
-                                    || s == foxburrow::v2::JobState::Failed
-                                    || s == foxburrow::v2::JobState::Cancelled) break;
+                                if (s == foxburrow::JobState::Done
+                                    || s == foxburrow::JobState::Failed
+                                    || s == foxburrow::JobState::Cancelled) break;
                                 std::this_thread::sleep_for(
                                     std::chrono::milliseconds(20));
                             }
                             const auto s = j->state();
-                            if (s != foxburrow::v2::JobState::Done) {
+                            if (s != foxburrow::JobState::Done) {
                                 http::response<http::string_body> r{
-                                    s == foxburrow::v2::JobState::Failed
+                                    s == foxburrow::JobState::Failed
                                         ? http::status::internal_server_error
                                         : http::status::gateway_timeout,
                                     req.version()};
@@ -2192,7 +2192,7 @@ go.addEventListener('click', async () => {
                                 r.set(http::field::server, "foxburrow-cpp/v2");
                                 nlohmann::json e;
                                 e["v2"]     = true;
-                                e["status"] = (s == foxburrow::v2::JobState::Failed
+                                e["status"] = (s == foxburrow::JobState::Failed
                                                ? "failed" : "timeout");
                                 e["error"]  = j->error_message();
                                 r.body() = e.dump();
@@ -2216,9 +2216,9 @@ go.addEventListener('click', async () => {
                             reinterpret_cast<const std::uint8_t*>(req.body().data()),
                             reinterpret_cast<const std::uint8_t*>(req.body().data())
                               + req.body().size());
-                        std::shared_ptr<foxburrow::v2::Job> v2_job;
+                        std::shared_ptr<foxburrow::Job> v2_job;
                         if (kind_str == "tag") {
-                            v2_job = std::make_shared<foxburrow::v2::TagJob>(
+                            v2_job = std::make_shared<foxburrow::TagJob>(
                                 "v2-rest-tag-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()
                                     .time_since_epoch().count()),
@@ -2229,7 +2229,7 @@ go.addEventListener('click', async () => {
                                 get_or<float>(q, "threshold", 0.2f),
                                 std::max(1, get_or<int>(q, "top_k", 250)));
                         } else if (kind_str == "upscale") {
-                            v2_job = std::make_shared<foxburrow::v2::UpscaleJob>(
+                            v2_job = std::make_shared<foxburrow::UpscaleJob>(
                                 "v2-rest-upscale-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()
                                     .time_since_epoch().count()),
@@ -2258,7 +2258,7 @@ go.addEventListener('click', async () => {
                                 legacy_req.denoising_strength =
                                     get_or<float>(q, "denoising_strength", 0.75f);
                             }
-                            foxburrow::v2::GenerateParams p;
+                            foxburrow::GenerateParams p;
                             p.positive_prompt = legacy_req.positive_prompt;
                             p.negative_prompt = legacy_req.negative_prompt;
                             p.model_label     = legacy_req.model;
@@ -2293,13 +2293,13 @@ go.addEventListener('click', async () => {
                                 .find_checkpoint(p.model_label)) {
                                 family = family_of(entry->kind);
                             }
-                            v2_job = std::make_shared<foxburrow::v2::GenerateJob>(
+                            v2_job = std::make_shared<foxburrow::GenerateJob>(
                                 "v2-rest-gen-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()
                                     .time_since_epoch().count()),
                                 family, std::move(p));
                         } else if (kind_str == "bgremove") {
-                            v2_job = std::make_shared<foxburrow::v2::BgremoveJob>(
+                            v2_job = std::make_shared<foxburrow::BgremoveJob>(
                                 "v2-rest-bgremove-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()
                                     .time_since_epoch().count()),
@@ -2329,25 +2329,25 @@ go.addEventListener('click', async () => {
                     continue;
                 }
             }
-            // Helper: foxburrow::v2::Job → JSON shape used by /jobs endpoints.
-            auto v2_job_to_json = [](const foxburrow::v2::Job& j) {
+            // Helper: foxburrow::Job → JSON shape used by /jobs endpoints.
+            auto v2_job_to_json = [](const foxburrow::Job& j) {
                 nlohmann::json out;
                 out["job_id"] = j.id();
-                out["kind"]   = std::string(foxburrow::v2::to_string(j.kind()));
+                out["kind"]   = std::string(foxburrow::to_string(j.kind()));
                 switch (j.state()) {
-                    case foxburrow::v2::JobState::Queued:    out["state"] = "queued"; break;
-                    case foxburrow::v2::JobState::Assigned:  out["state"] = "assigned"; break;
-                    case foxburrow::v2::JobState::Running:   out["state"] = "running"; break;
-                    case foxburrow::v2::JobState::Done:      out["state"] = "done"; break;
-                    case foxburrow::v2::JobState::Failed:    out["state"] = "failed"; break;
-                    case foxburrow::v2::JobState::Cancelled: out["state"] = "cancelled"; break;
+                    case foxburrow::JobState::Queued:    out["state"] = "queued"; break;
+                    case foxburrow::JobState::Assigned:  out["state"] = "assigned"; break;
+                    case foxburrow::JobState::Running:   out["state"] = "running"; break;
+                    case foxburrow::JobState::Done:      out["state"] = "done"; break;
+                    case foxburrow::JobState::Failed:    out["state"] = "failed"; break;
+                    case foxburrow::JobState::Cancelled: out["state"] = "cancelled"; break;
                 }
                 out["progress"] = j.progress_pct();
                 if (auto p = j.pinned_gpu()) out["pinned_gpu"] = *p;
                 const auto& err = j.error_message();
                 if (!err.empty()) out["error"] = err;
                 const auto& rr = j.result();
-                if (j.state() == foxburrow::v2::JobState::Done
+                if (j.state() == foxburrow::JobState::Done
                     && !rr.content_type.empty()) {
                     out["content_type"] = rr.content_type;
                     out["content_length"] = rr.bytes.size();
@@ -2356,28 +2356,28 @@ go.addEventListener('click', async () => {
             };
             if (is_jobs_get && path_only == "/jobs") {
                 auto q = parse_query(target);
-                std::optional<foxburrow::v2::JobState> sf;
-                std::optional<foxburrow::v2::JobKind>  kf;
+                std::optional<foxburrow::JobState> sf;
+                std::optional<foxburrow::JobKind>  kf;
                 if (auto it = q.find("state"); it != q.end()) {
                     const auto& s = it->second;
-                    if      (s == "queued")    sf = foxburrow::v2::JobState::Queued;
-                    else if (s == "assigned")  sf = foxburrow::v2::JobState::Assigned;
-                    else if (s == "running")   sf = foxburrow::v2::JobState::Running;
-                    else if (s == "done")      sf = foxburrow::v2::JobState::Done;
-                    else if (s == "failed")    sf = foxburrow::v2::JobState::Failed;
-                    else if (s == "cancelled") sf = foxburrow::v2::JobState::Cancelled;
+                    if      (s == "queued")    sf = foxburrow::JobState::Queued;
+                    else if (s == "assigned")  sf = foxburrow::JobState::Assigned;
+                    else if (s == "running")   sf = foxburrow::JobState::Running;
+                    else if (s == "done")      sf = foxburrow::JobState::Done;
+                    else if (s == "failed")    sf = foxburrow::JobState::Failed;
+                    else if (s == "cancelled") sf = foxburrow::JobState::Cancelled;
                 }
                 if (auto it = q.find("kind"); it != q.end()) {
                     const auto& s = it->second;
-                    if      (s == "generate") kf = foxburrow::v2::JobKind::Generate;
-                    else if (s == "upscale")  kf = foxburrow::v2::JobKind::Upscale;
-                    else if (s == "tag")      kf = foxburrow::v2::JobKind::Tag;
-                    else if (s == "bgremove") kf = foxburrow::v2::JobKind::Bgremove;
-                    else if (s == "caption")  kf = foxburrow::v2::JobKind::Caption;
+                    if      (s == "generate") kf = foxburrow::JobKind::Generate;
+                    else if (s == "upscale")  kf = foxburrow::JobKind::Upscale;
+                    else if (s == "tag")      kf = foxburrow::JobKind::Tag;
+                    else if (s == "bgremove") kf = foxburrow::JobKind::Bgremove;
+                    else if (s == "caption")  kf = foxburrow::JobKind::Caption;
                 }
                 nlohmann::json arr = nlohmann::json::array();
                 for (const auto& j :
-                     foxburrow::v2::WorkQueue::instance().list_jobs(sf, kf)) {
+                     foxburrow::WorkQueue::instance().list_jobs(sf, kf)) {
                     arr.push_back(v2_job_to_json(*j));
                 }
                 if (!write_json(arr)) break;
@@ -2417,7 +2417,7 @@ go.addEventListener('click', async () => {
                     continue;
                 }
 
-                auto jp = foxburrow::v2::WorkQueue::instance().get_job(id);
+                auto jp = foxburrow::WorkQueue::instance().get_job(id);
                 if (!jp) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::not_found, "no such job", "no_such_job");
@@ -2428,8 +2428,8 @@ go.addEventListener('click', async () => {
 
                 if (is_jobs_del) {
                     const auto s = jp->state();
-                    if (s != foxburrow::v2::JobState::Queued
-                        && s != foxburrow::v2::JobState::Assigned)
+                    if (s != foxburrow::JobState::Queued
+                        && s != foxburrow::JobState::Assigned)
                     {
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::conflict,
@@ -2439,7 +2439,7 @@ go.addEventListener('click', async () => {
                         if (ec || !req.keep_alive()) break;
                         continue;
                     }
-                    foxburrow::v2::WorkQueue::instance().cancel(id);
+                    foxburrow::WorkQueue::instance().cancel(id);
                     http::response<http::string_body> r{
                         http::status::ok, req.version()};
                     r.set(http::field::content_type, "application/json");
@@ -2459,7 +2459,7 @@ go.addEventListener('click', async () => {
 
                 // /result — depends on state + result bytes.
                 const auto state = jp->state();
-                if (state == foxburrow::v2::JobState::Failed) {
+                if (state == foxburrow::JobState::Failed) {
                     auto r = make_error_response(req.version(), req.keep_alive(),
                         http::status::internal_server_error,
                         "job failed: " + jp->error_message(), "job_failed");
@@ -2467,7 +2467,7 @@ go.addEventListener('click', async () => {
                     if (ec || !req.keep_alive()) break;
                     continue;
                 }
-                if (state != foxburrow::v2::JobState::Done) {
+                if (state != foxburrow::JobState::Done) {
                     auto j = v2_job_to_json(*jp);
                     auto res = make_json_response<http::string_body>(
                         req.version(), req.keep_alive(), j);
@@ -2886,26 +2886,26 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         return f.dump();
     };
     bus.subscribe<JobSubmitted>([frame_for](const JobSubmitted& ev) {
-        auto j = foxburrow::v2::WorkQueue::instance().get_job(ev.job_id);
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
-            j ? std::string(foxburrow::v2::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "queued"));
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobAssigned>([frame_for](const JobAssigned& ev) {
-        auto j = foxburrow::v2::WorkQueue::instance().get_job(ev.job_id);
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
-            j ? std::string(foxburrow::v2::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "assigned",
                       std::to_string(ev.gpu_index)));
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobDone>([frame_for](const JobDone& ev) {
-        auto j = foxburrow::v2::WorkQueue::instance().get_job(ev.job_id);
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
-            j ? std::string(foxburrow::v2::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "done"));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
@@ -2916,9 +2916,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobFailed>([frame_for](const JobFailed& ev) {
-        auto j = foxburrow::v2::WorkQueue::instance().get_job(ev.job_id);
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
-            j ? std::string(foxburrow::v2::to_string(j->kind())) : "?";
+            j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "failed", ev.error));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {

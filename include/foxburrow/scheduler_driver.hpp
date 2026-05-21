@@ -13,8 +13,8 @@
 #pragma once
 
 #include "foxburrow/event_bus.hpp"
-#include "foxburrow/v2/gpu_runner.hpp"
-#include "foxburrow/v2/scheduler.hpp"
+#include "foxburrow/gpu_runner.hpp"
+#include "foxburrow/scheduler.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -24,7 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 class SchedulerDriver {
 public:
@@ -63,4 +63,4 @@ private:
     SubscriberId sub_gpu_online_    = 0;
 };
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

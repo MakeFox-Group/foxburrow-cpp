@@ -3,8 +3,8 @@
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/gpus.hpp"
-#include "foxburrow/v2/job.hpp"
-#include "foxburrow/v2/scheduler.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/scheduler.hpp"
 
 #include <cuda_runtime.h>
 
@@ -29,7 +29,7 @@ bool has_cuda() {
 }
 
 using namespace foxburrow;
-using namespace foxburrow::v2;
+using namespace foxburrow;
 
 void test_place_atomic_job_picks_a_gpu() {
     EventBus bus;

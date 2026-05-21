@@ -34,9 +34,9 @@
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/models/upscaler_model.hpp"
 #include "foxburrow/upscaler_cache.hpp"
-#include "foxburrow/v2/job.hpp"
-#include "foxburrow/v2/scheduler_driver.hpp"
-#include "foxburrow/v2/work_queue.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/scheduler_driver.hpp"
+#include "foxburrow/work_queue.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -103,29 +103,29 @@ int main(int argc, char** argv) {
         bus, &foxburrow::DemandTracker::instance());
 
     // WorkQueue + driver.
-    foxburrow::v2::WorkQueue::instance().attach(bus);
+    foxburrow::WorkQueue::instance().attach(bus);
     foxburrow::StageBus stage_bus;
-    foxburrow::v2::SchedulerDriver driver(bus, stage_bus);
+    foxburrow::SchedulerDriver driver(bus, stage_bus);
     driver.start();
 
     // Construct the right Job kind.
-    std::shared_ptr<foxburrow::v2::Job> job;
+    std::shared_ptr<foxburrow::Job> job;
     if (kind_arg == "tag") {
-        job = std::make_shared<foxburrow::v2::TagJob>(
+        job = std::make_shared<foxburrow::TagJob>(
             "e2e-" + kind_arg + "-1",
             foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                                 foxburrow::ModelSubkind::Tagger,
                                 model_name},
             img, 0.2, 50);
     } else if (kind_arg == "upscale") {
-        job = std::make_shared<foxburrow::v2::UpscaleJob>(
+        job = std::make_shared<foxburrow::UpscaleJob>(
             "e2e-" + kind_arg + "-1",
             foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                                 foxburrow::ModelSubkind::Upscaler,
                                 model_name},
             img);
     } else if (kind_arg == "bgremove") {
-        job = std::make_shared<foxburrow::v2::BgremoveJob>(
+        job = std::make_shared<foxburrow::BgremoveJob>(
             "e2e-" + kind_arg + "-1",
             foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                                 foxburrow::ModelSubkind::Bgremover,
@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    foxburrow::v2::WorkQueue::instance().submit(job);
+    foxburrow::WorkQueue::instance().submit(job);
     bus.flush();
     spdlog::info("e2e: submitted job {} (kind={})", job->id(), kind_arg);
 
@@ -147,14 +147,14 @@ int main(int argc, char** argv) {
         std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (std::chrono::steady_clock::now() < deadline) {
         const auto st = job->state();
-        if (st == foxburrow::v2::JobState::Done ||
-            st == foxburrow::v2::JobState::Failed ||
-            st == foxburrow::v2::JobState::Cancelled) break;
+        if (st == foxburrow::JobState::Done ||
+            st == foxburrow::JobState::Failed ||
+            st == foxburrow::JobState::Cancelled) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
     const auto st = job->state();
-    if (st == foxburrow::v2::JobState::Done) {
+    if (st == foxburrow::JobState::Done) {
         const auto& r = job->result();
         std::printf("\n=== v2 %sJob DONE ===\n", kind_arg.c_str());
         std::printf("content_type: %s\n", r.content_type.c_str());
@@ -174,10 +174,10 @@ int main(int argc, char** argv) {
         driver.stop();
         foxburrow::PinnedHostCache::instance().detach();
         foxburrow::DemandTracker::instance().detach();
-        foxburrow::v2::WorkQueue::instance().detach();
+        foxburrow::WorkQueue::instance().detach();
         return 0;
     }
-    if (st == foxburrow::v2::JobState::Failed) {
+    if (st == foxburrow::JobState::Failed) {
         std::fprintf(stderr, "v2 TagJob FAILED: %s\n",
                      job->error_message().c_str());
         driver.stop();

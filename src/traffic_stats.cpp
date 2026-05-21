@@ -9,13 +9,13 @@
 namespace foxburrow {
 
 // Local replacement for the old job.hpp helper.
-inline const char* job_kind_str(JobKind k) {
+inline const char* job_kind_str(TrafficKind k) {
     switch (k) {
-        case JobKind::Generate: return "generate";
-        case JobKind::Upscale:  return "upscale";
-        case JobKind::Tag:      return "tag";
-        case JobKind::Bgremove: return "bgremove";
-        case JobKind::Caption:  return "caption";
+        case TrafficKind::Generate: return "generate";
+        case TrafficKind::Upscale:  return "upscale";
+        case TrafficKind::Tag:      return "tag";
+        case TrafficKind::Bgremove: return "bgremove";
+        case TrafficKind::Caption:  return "caption";
     }
     return "?";
 }
@@ -40,7 +40,7 @@ TrafficStats::TrafficStats(std::size_t samples_per_series,
     : samples_per_series_(samples_per_series),
       samples_per_kind_(samples_per_kind) {}
 
-std::string TrafficStats::make_key(JobKind k, const std::string& model, int gpu) {
+std::string TrafficStats::make_key(TrafficKind k, const std::string& model, int gpu) {
     std::string out;
     out.reserve(model.size() + 16);
     out.append(job_kind_str(k));
@@ -67,20 +67,20 @@ double TrafficStats::percentile(const std::deque<double>& samples, double p) {
 // Lifecycle.
 // ---------------------------------------------------------------------------
 
-void TrafficStats::on_submit(JobKind k) {
+void TrafficStats::on_submit(TrafficKind k) {
     queued_[kind_index(k)].fetch_add(1, std::memory_order_relaxed);
 }
 
-void TrafficStats::on_assigned(JobKind k) {
+void TrafficStats::on_assigned(TrafficKind k) {
     queued_[kind_index(k)].fetch_sub(1, std::memory_order_relaxed);
     in_flight_[kind_index(k)].fetch_add(1, std::memory_order_relaxed);
 }
 
-void TrafficStats::on_cancelled(JobKind k) {
+void TrafficStats::on_cancelled(TrafficKind k) {
     queued_[kind_index(k)].fetch_sub(1, std::memory_order_relaxed);
 }
 
-void TrafficStats::on_complete(JobKind k, const std::string& model,
+void TrafficStats::on_complete(TrafficKind k, const std::string& model,
                                int worker_index, double runtime_ms) {
     in_flight_[kind_index(k)].fetch_sub(1, std::memory_order_relaxed);
     completed_lifetime_[kind_index(k)].fetch_add(1, std::memory_order_relaxed);
@@ -111,7 +111,7 @@ void TrafficStats::on_complete(JobKind k, const std::string& model,
 // Reads.
 // ---------------------------------------------------------------------------
 
-double TrafficStats::predicted_runtime_ms(JobKind k, const std::string& model,
+double TrafficStats::predicted_runtime_ms(TrafficKind k, const std::string& model,
                                           int worker_index) const {
     constexpr std::size_t kMinSamples = 5;
     const std::string key = make_key(k, model, worker_index);
@@ -188,11 +188,11 @@ std::vector<TrafficStats::OpStats> TrafficStats::op_snapshot() const {
     return out;
 }
 
-std::size_t TrafficStats::in_flight(JobKind k) const {
+std::size_t TrafficStats::in_flight(TrafficKind k) const {
     return in_flight_[kind_index(k)].load(std::memory_order_relaxed);
 }
 
-std::size_t TrafficStats::queued(JobKind k) const {
+std::size_t TrafficStats::queued(TrafficKind k) const {
     return queued_[kind_index(k)].load(std::memory_order_relaxed);
 }
 

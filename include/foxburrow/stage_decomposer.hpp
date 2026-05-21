@@ -1,8 +1,8 @@
-// v2::Pipeline — the decompose() interface for composite Jobs.
+// v2::StageDecomposer — the decompose() interface for composite Jobs.
 //
-// Per ARCHITECTURE.md §1.5 + COMPONENTS.md §C. One concrete Pipeline
+// Per ARCHITECTURE.md §1.5 + COMPONENTS.md §C. One concrete StageDecomposer
 // per ModelFamily (SDXL, ZImage, Flux2). GenerateJob::decompose looks
-// up the matching pipeline via PipelineRegistry::for_family and
+// up the matching pipeline via StageDecomposerRegistry::for_family and
 // delegates.
 //
 // Step 1.C status: interface + registry. Concrete pipeline subclasses
@@ -11,31 +11,31 @@
 #pragma once
 
 #include "foxburrow/model_family.hpp"
-#include "foxburrow/v2/job.hpp"
-#include "foxburrow/v2/stage.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/stage.hpp"
 
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
-class Pipeline;
+class StageDecomposer;
 
-// Per-job context passed to Pipeline::decompose. Today carries the
+// Per-job context passed to StageDecomposer::decompose. Today carries the
 // job's ID + sched_class + the params; future expansion (per-burrow
 // hints, etc.) lands here.
-struct PipelineCtx {
+struct StageDecomposerCtx {
     JobId           job_id;
     SchedulingClass sched_class = SchedulingClass::Generate;
     // GenerateJob's full params; pipelines cast to GenerateJob &
     // access via job.params() when needed.
 };
 
-class Pipeline {
+class StageDecomposer {
 public:
-    virtual ~Pipeline() = default;
+    virtual ~StageDecomposer() = default;
 
     virtual ModelFamily family() const = 0;
 
@@ -43,21 +43,21 @@ public:
     // the stages in dependency order (topological). The WorkQueue
     // admits them via admit_stage_dag.
     virtual std::vector<std::shared_ptr<Stage>>
-        decompose(const Job& job, const PipelineCtx& ctx) = 0;
+        decompose(const Job& job, const StageDecomposerCtx& ctx) = 0;
 };
 
-class PipelineRegistry {
+class StageDecomposerRegistry {
 public:
-    static PipelineRegistry& instance();
+    static StageDecomposerRegistry& instance();
     static void              reset_for_tests();
 
-    void register_pipeline(std::shared_ptr<Pipeline> p);
-    std::shared_ptr<Pipeline> for_family(ModelFamily f) const;
+    void register_pipeline(std::shared_ptr<StageDecomposer> p);
+    std::shared_ptr<StageDecomposer> for_family(ModelFamily f) const;
 
 private:
-    PipelineRegistry() = default;
+    StageDecomposerRegistry() = default;
     mutable std::mutex mu_;
-    std::unordered_map<ModelFamily, std::shared_ptr<Pipeline>> by_family_;
+    std::unordered_map<ModelFamily, std::shared_ptr<StageDecomposer>> by_family_;
 };
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

@@ -30,9 +30,9 @@
 #include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/traffic_stats.hpp"
-#include "foxburrow/v2/pipelines.hpp"
-#include "foxburrow/v2/scheduler_driver.hpp"
-#include "foxburrow/v2/work_queue.hpp"
+#include "foxburrow/stage_decomposers.hpp"
+#include "foxburrow/scheduler_driver.hpp"
+#include "foxburrow/work_queue.hpp"
 
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
     foxburrow::Models::init();
     foxburrow::UpscalerModel::register_factory();
     foxburrow::register_all_aux_model_factories();
-    foxburrow::v2::register_all_v2_pipelines();
+    foxburrow::register_all_stage_decomposers();
     foxburrow::DemandTracker::instance().attach(v2_bus);
     foxburrow::PinnedHostCacheConfig phcc;
     phcc.cap_n0_bytes = static_cast<std::size_t>(ini.caches.pinned_n0_gib)
@@ -372,15 +372,15 @@ int main(int argc, char** argv) {
     foxburrow::PinnedHostCache::instance().configure(phcc);
     foxburrow::PinnedHostCache::instance().attach(
         v2_bus, &foxburrow::DemandTracker::instance());
-    foxburrow::v2::WorkQueue::instance().attach(v2_bus);
-    foxburrow::v2::set_dispatcher_for_generate(&dispatcher);
+    foxburrow::WorkQueue::instance().attach(v2_bus);
+    foxburrow::set_dispatcher_for_generate(&dispatcher);
     // Shared StageBus for v2 stage handoffs (uses the existing
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).
     foxburrow::StageBus v2_stage_bus;
-    foxburrow::v2::WorkQueue::instance().attach_stage_bus(v2_stage_bus);
-    foxburrow::v2::SchedulerDriver v2_driver(v2_bus, v2_stage_bus);
+    foxburrow::WorkQueue::instance().attach_stage_bus(v2_stage_bus);
+    foxburrow::SchedulerDriver v2_driver(v2_bus, v2_stage_bus);
     auto sw = ini.scheduler;
-    foxburrow::v2::ScoringWeights wts;
+    foxburrow::ScoringWeights wts;
     wts.w_transfer = sw.w_transfer; wts.w_evict    = sw.w_evict;
     wts.w_resident = sw.w_resident; wts.w_shared   = sw.w_shared;
     wts.w_health   = sw.w_health;   wts.w_thermal  = sw.w_thermal;
@@ -408,7 +408,7 @@ int main(int argc, char** argv) {
     v2_driver.stop();
     foxburrow::PinnedHostCache::instance().detach();
     foxburrow::DemandTracker::instance().detach();
-    foxburrow::v2::WorkQueue::instance().detach_stage_bus();
-    foxburrow::v2::WorkQueue::instance().detach();
+    foxburrow::WorkQueue::instance().detach_stage_bus();
+    foxburrow::WorkQueue::instance().detach();
     return 0;
 }

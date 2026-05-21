@@ -1,14 +1,14 @@
-#include "foxburrow/v2/job.hpp"
+#include "foxburrow/job.hpp"
 
 #include "foxburrow/config.hpp"     // DefaultsConfig / GpuConfig
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/job.hpp"         // legacy TagParams etc.
-#include "foxburrow/pipeline.hpp"    // legacy GenerateRequest + GeneratedImage
+#include "foxburrow/stage_decomposer.hpp"    // legacy GenerateRequest + GeneratedImage
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/upscale_op.hpp"  // legacy UpscaleParams + run_upscale
-#include "foxburrow/v2/pipeline.hpp"
-#include "foxburrow/v2/stage.hpp"
+#include "foxburrow/stage_decomposer.hpp"
+#include "foxburrow/stage.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -16,7 +16,7 @@
 #include <mutex>
 #include <stdexcept>
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 std::string_view to_string(JobKind k) {
     switch (k) {
@@ -80,7 +80,7 @@ void Job::set_result(JobResult r) {
 }
 
 std::vector<std::shared_ptr<Stage>>
-Job::decompose(const PipelineCtx&) {
+Job::decompose(const StageDecomposerCtx&) {
     throw std::logic_error(
         "Job::decompose called on non-composite Job (id=" + id_ + ")");
 }
@@ -273,11 +273,11 @@ std::size_t GenerateJob::expected_vram_cost(const Gpu& g) const {
 }
 
 std::vector<std::shared_ptr<Stage>>
-GenerateJob::decompose(const PipelineCtx& ctx) {
-    auto pipe = PipelineRegistry::instance().for_family(family_);
+GenerateJob::decompose(const StageDecomposerCtx& ctx) {
+    auto pipe = StageDecomposerRegistry::instance().for_family(family_);
     if (!pipe) {
         throw std::runtime_error(
-            std::string("GenerateJob::decompose: no Pipeline registered for family ")
+            std::string("GenerateJob::decompose: no StageDecomposer registered for family ")
             + std::string(family_to_string(family_)));
     }
     return pipe->decompose(*this, ctx);
@@ -347,4 +347,4 @@ foxburrow::Dispatcher* g_disp_for_gen = nullptr;
 void set_dispatcher_for_generate(foxburrow::Dispatcher* d) { g_disp_for_gen = d; }
 foxburrow::Dispatcher* dispatcher_for_generate()           { return g_disp_for_gen; }
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

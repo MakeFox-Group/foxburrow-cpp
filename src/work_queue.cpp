@@ -1,10 +1,10 @@
-#include "foxburrow/v2/work_queue.hpp"
+#include "foxburrow/work_queue.hpp"
 
 #include "foxburrow/stage.hpp"
 
 #include <spdlog/spdlog.h>
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 namespace {
 std::unique_ptr<WorkQueue>& holder() {
@@ -283,4 +283,4 @@ std::size_t WorkQueue::stage_count() const {
     return stages_.size();
 }
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

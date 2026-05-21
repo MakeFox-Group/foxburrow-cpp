@@ -1,14 +1,14 @@
-#include "foxburrow/v2/pipelines.hpp"
+#include "foxburrow/stage_decomposers.hpp"
 
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/flux2_pipeline.hpp"
-#include "foxburrow/pipeline.hpp"
+#include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/stage.hpp"
-#include "foxburrow/v2/job.hpp"
-#include "foxburrow/v2/stage.hpp"
-#include "foxburrow/v2/work_queue.hpp"
+#include "foxburrow/job.hpp"
+#include "foxburrow/stage.hpp"
+#include "foxburrow/work_queue.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 
 #include <spdlog/spdlog.h>
@@ -16,21 +16,21 @@
 #include <span>
 #include <stdexcept>
 
-namespace foxburrow::v2 {
+namespace foxburrow {
 
 namespace {
 
 const GenerateJob& as_generate(const Job& job) {
     auto* g = dynamic_cast<const GenerateJob*>(&job);
     if (!g) {
-        throw std::logic_error("Pipeline::decompose: job is not a GenerateJob");
+        throw std::logic_error("StageDecomposer::decompose: job is not a GenerateJob");
     }
     return *g;
 }
 
 // Build a legacy foxburrow::GenerateRequest from the v2 GenerateParams,
 // matching what HttpServer + GenerateJob::run already did. Used by each
-// Stage to call into the per-phase entry points on the legacy Pipeline.
+// Stage to call into the per-phase entry points on the legacy StageDecomposer.
 foxburrow::GenerateRequest legacy_request_for(const GenerateJob& g)
 {
     foxburrow::GenerateRequest req;
@@ -97,7 +97,7 @@ ensure_zimage_pipeline_for(Gpu& g, foxburrow::GenerateRequest& req)
     auto* zi = dynamic_cast<foxburrow::ZImagePipeline*>(p);
     if (!zi) {
         throw std::runtime_error(
-            "v2 Z-Image stage: prepared pipeline is not a ZImagePipeline");
+            "v2 Z-Image stage: prepared pipeline is not a ZImageStageDecomposer");
     }
     return zi;
 }
@@ -133,7 +133,7 @@ ensure_flux2_pipeline_for(Gpu& g, foxburrow::GenerateRequest& req)
     auto* f2 = dynamic_cast<foxburrow::Flux2Pipeline*>(p);
     if (!f2) {
         throw std::runtime_error(
-            "v2 Flux2 stage: prepared pipeline is not a Flux2Pipeline");
+            "v2 Flux2 stage: prepared pipeline is not a Flux2StageDecomposer");
     }
     return f2;
 }
@@ -288,7 +288,7 @@ public:
 }  // namespace
 
 std::vector<std::shared_ptr<Stage>>
-SdxlPipeline::decompose(const Job& job, const PipelineCtx& ctx) {
+SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const auto& g  = as_generate(job);
     const auto& jid = ctx.job_id;
     const auto& label = g.params().model_label;
@@ -468,7 +468,7 @@ public:
 }  // namespace
 
 std::vector<std::shared_ptr<Stage>>
-ZImagePipeline::decompose(const Job& job, const PipelineCtx& ctx) {
+ZImageStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const auto& g  = as_generate(job);
     const auto& jid = ctx.job_id;
     const auto& label = g.params().model_label;
@@ -504,7 +504,7 @@ ZImagePipeline::decompose(const Job& job, const PipelineCtx& ctx) {
 // ============================================================================
 // Flux2 — real Stage subclasses (mirror Z-Image: text_encode →
 // init_latent → dit_sample → vae_decode → finalize, each dispatching
-// to the matching Flux2Pipeline::stage_* method).
+// to the matching Flux2StageDecomposer::stage_* method).
 // ============================================================================
 
 namespace {
@@ -643,7 +643,7 @@ public:
 }  // namespace
 
 std::vector<std::shared_ptr<Stage>>
-Flux2Pipeline::decompose(const Job& job, const PipelineCtx& ctx) {
+Flux2StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const auto& g  = as_generate(job);
     const auto& jid = ctx.job_id;
     const auto& label = g.params().model_label;
@@ -672,11 +672,11 @@ Flux2Pipeline::decompose(const Job& job, const PipelineCtx& ctx) {
 // Registration
 // ============================================================================
 
-void register_all_v2_pipelines() {
-    auto& reg = PipelineRegistry::instance();
-    reg.register_pipeline(std::make_shared<SdxlPipeline>());
-    reg.register_pipeline(std::make_shared<ZImagePipeline>());
-    reg.register_pipeline(std::make_shared<Flux2Pipeline>());
+void register_all_stage_decomposers() {
+    auto& reg = StageDecomposerRegistry::instance();
+    reg.register_pipeline(std::make_shared<SdxlStageDecomposer>());
+    reg.register_pipeline(std::make_shared<ZImageStageDecomposer>());
+    reg.register_pipeline(std::make_shared<Flux2StageDecomposer>());
 }
 
-}  // namespace foxburrow::v2
+}  // namespace foxburrow

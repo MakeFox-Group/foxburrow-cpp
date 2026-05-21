@@ -248,17 +248,57 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             continue;
         }
 
-        // Fit check intentionally permissive — we don't reject for
-        // VRAM here. The legacy path didn't either; it relied on
-        // ComponentManager + VRAMRegistry's reserve_for inside the
-        // pipeline to evict on demand. The full v2 EvictionPlanner
-        // integration (predicting eviction cost ahead of time) wires
-        // in when Models::resident_on data flows through the
-        // Schedulable view. Until then the rejection check was
-        // overcounting (expected_vram_cost INCLUDES already-resident
-        // weights) and would block placements on warm GPUs after
-        // the second job. See NOTES.md "Generate concurrency bug".
+        // Eviction-aware placement: consult EvictionPlanner to compute
+        // the actual cost of evicting THIS GPU's resident components
+        // (other than the requested model's) to make room for the
+        // expected_vram_cost. The scorer then weights `evict` so a
+        // "tight free, big evictable" GPU competes fairly with a
+        // "roomy free, no eviction needed" GPU. Without this the
+        // scorer hardcoded evict=0 and would happily route to a
+        // 1300-MiB-free card when a 6-GiB-free card was right next
+        // to it, then OOM mid-stage.
         foxburrow::eviction::PlanResult plan;
+        double evict_ms = 0.0;
+        const std::size_t free_b = g.free_vram_bytes();
+        if (sch.expected_vram_cost > free_b) {
+            const std::size_t deficit = sch.expected_vram_cost - free_b;
+            auto* reg = vram_registry_for(g.device());
+            if (reg) {
+                std::vector<foxburrow::eviction::Candidate> cands;
+                auto snap = reg->snapshot();
+                cands.reserve(snap.size());
+                for (const auto& e : snap) {
+                    foxburrow::eviction::Candidate c;
+                    c.id          = e.token;
+                    c.bytes       = e.bytes;
+                    c.score       = e.score;
+                    c.pinned      = e.pinned;
+                    c.label       = e.label;
+                    // Treat the requested model's components as
+                    // hard_active (don't evict what we're about to use).
+                    c.hard_active = (!sch.model_ref.label.empty()
+                                  && e.label == sch.model_ref.label);
+                    c.reload_cost_ms =
+                        foxburrow::eviction::estimate_reload_ms(e.bytes);
+                    cands.push_back(std::move(c));
+                }
+                plan = foxburrow::eviction::plan(deficit, cands);
+                // Never reject — the runtime's ensure_vram_for_stage +
+                // OOM recovery is the safety net. Just record the cost
+                // (if insufficient, evict_ms reflects "best we could
+                // free" so the scorer still prefers a GPU that wouldn't
+                // need any eviction). Add a 1× scaling on the deficit
+                // remainder as a "pay even more if this might OOM"
+                // signal so insufficient-plan GPUs lose to sufficient
+                // ones.
+                evict_ms = plan.total_reload_ms();
+                if (!plan.sufficient(deficit)) {
+                    const std::size_t shortfall =
+                        deficit - plan.total_freeable_bytes();
+                    evict_ms += foxburrow::eviction::estimate_reload_ms(shortfall) * 2.0;
+                }
+            }
+        }
 
         const double pcie   = weight_load_ms(g, sch.model_ref,
                                              sch.expected_vram_cost);
@@ -268,7 +308,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                                       in.bytes_pcie, g,
                                       sch.model_ref.label);
         }
-        const double evict  = 0.0;
+        const double evict  = evict_ms;
         const double resid  = -residency_bonus(g, sch.model_ref);
         const double shared = -shared_component_bonus(g, sch.model_ref);
         const double hp     = health_penalty(g);

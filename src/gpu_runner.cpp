@@ -1,6 +1,9 @@
 #include "foxburrow/gpu_runner.hpp"
 
+#include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/work_queue.hpp"
+
+#include <chrono>
 
 #include <spdlog/spdlog.h>
 
@@ -64,7 +67,17 @@ void GpuRunner::loop() {
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 auto& stage = **sp;
                 stage.set_state(StageState::Running);
+                const auto t0 = std::chrono::steady_clock::now();
                 stage.run(gpu_, bus_);
+                const auto t1 = std::chrono::steady_clock::now();
+                const double dur_ms =
+                    std::chrono::duration<double, std::milli>(t1 - t0).count();
+                // Per-stage timing histogram (TrafficStats op_tag series)
+                // — drives /api/v1/status's per-op p50/p95/p99 breakdown
+                // (PLAN.md Step 2.L).
+                spdlog::info("[gpu-{}] stage {} done in {:.0f}ms",
+                             gpu_.index(), stage.op_tag(), dur_ms);
+                global_traffic_stats().on_stage_complete(stage.op_tag(), dur_ms);
                 WorkQueue::instance().on_stage_complete(stage.id());
             }
         } catch (const std::exception& e) {

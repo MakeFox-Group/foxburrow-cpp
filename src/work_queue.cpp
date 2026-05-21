@@ -273,6 +273,25 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
     if (bus) bus->publish(JobFailed{id, std::move(err_copy)});
 }
 
+bool WorkQueue::release_result(const JobId& id) {
+    EventBus* bus = nullptr;
+    bool existed = false;
+    {
+        std::lock_guard lk(mu_);
+        auto it = jobs_.find(id);
+        if (it == jobs_.end()) return false;
+        existed = true;
+        JobResult empty;
+        // Preserve content_type so a later /result poll sees something
+        // semantically correct (or 410 Gone via empty bytes check).
+        empty.content_type = it->second->result().content_type;
+        it->second->set_result(std::move(empty));
+        bus = bus_;
+    }
+    if (bus && existed) bus->publish(ResultReleased{id});
+    return existed;
+}
+
 std::size_t WorkQueue::job_count() const {
     std::lock_guard lk(mu_);
     return jobs_.size();

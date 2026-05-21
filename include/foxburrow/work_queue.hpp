@@ -96,6 +96,12 @@ public:
     void on_job_complete(const JobId& id, JobResult result);
     void on_job_failed(const JobId& id, std::string error);
 
+    // Bot/REST acknowledges receipt of the result body. The daemon
+    // frees `result.bytes` immediately (metadata stays for metadata_ttl
+    // so polling /jobs/<id> still works). Idempotent. Returns true iff
+    // the job existed.
+    bool release_result(const JobId& id);
+
     // Stats (for /api/v1/status).
     std::size_t job_count() const;
     std::size_t stage_count() const;

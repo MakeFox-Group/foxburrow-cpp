@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace foxburrow {
 
@@ -101,6 +102,13 @@ struct JobFailed {
     std::string error;
 };
 
+// Bot acknowledged receipt of a Job's result bytes (or the REST DELETE
+// /jobs/<id>/result was hit). Daemon dropped the result body; the job
+// metadata stays for the configured ttl.
+struct ResultReleased {
+    std::string job_id;
+};
+
 struct StageReady {
     std::string stage_id;
     std::string job_id;
@@ -117,7 +125,5 @@ struct StageFailed {
     std::string error;
 };
 
-// (More event types land with their publishers in Step 1+. See
-// ARCHITECTURE.md §1.9 for the full catalogue.)
 
 }  // namespace foxburrow

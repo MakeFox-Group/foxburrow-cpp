@@ -39,6 +39,8 @@ private:
     std::string api_token_;
     std::atomic<bool> stop_{false};
     std::vector<std::thread> threads_;
+    // 1 Hz heartbeat broadcaster (PLAN.md §3 / EXPECTATIONS §15).
+    std::thread              heartbeat_thread_;
     // Underlying io_context and acceptor live in the .cpp (PIMPL-light).
     struct Impl;
     std::unique_ptr<Impl> impl_;

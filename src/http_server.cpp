@@ -867,6 +867,24 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
     out["capabilities"] = std::move(caps);
 
+    // Per-stage timing histograms (PLAN.md Step 2.L) — every Stage op
+    // logs its wall-clock duration via TrafficStats::on_stage_complete.
+    // Exposed here so operators can answer "where is SDXL spending its
+    // time?" without running an external profiler.
+    {
+        nlohmann::json per_op = nlohmann::json::array();
+        for (const auto& s : global_traffic_stats().op_snapshot()) {
+            nlohmann::json e;
+            e["op_tag"]  = s.op_tag;
+            e["samples"] = s.samples;
+            e["p50_ms"]  = s.p50_ms;
+            e["p95_ms"]  = s.p95_ms;
+            e["p99_ms"]  = s.p99_ms;
+            per_op.push_back(std::move(e));
+        }
+        out["per_op_stats"] = std::move(per_op);
+    }
+
     // Operator-level capability advertisement (the new system —
     // the bot's PickBurrowFor logic reads job_kinds + models_available
     // to decide which burrow can handle each request type). The old
@@ -1637,6 +1655,22 @@ void handle_one_request(
                                 session->push_json(a);
                             } else if (type == "fetch_inventory") {
                                 ws_push_inventory(*session, dispatcher);
+                            } else if (type == "result_ack") {
+                                // Bot confirms it received the binary
+                                // result intact. Daemon frees the bytes
+                                // immediately; job metadata stays for
+                                // metadata_ttl so polling still works.
+                                const std::string jid =
+                                    j.value("job_id", "");
+                                const bool ok = !jid.empty() &&
+                                    foxburrow::WorkQueue::instance()
+                                        .release_result(jid);
+                                nlohmann::json a;
+                                a["type"]   = "ack";
+                                a["of"]     = "result_ack";
+                                a["job_id"] = jid;
+                                a["ok"]     = ok;
+                                session->push_json(a);
                             } else if (type.rfind("submit_", 0) == 0) {
                                 // submit_generate / submit_img2img /
                                 // submit_upscale / submit_tag / submit_bgremove
@@ -2310,6 +2344,18 @@ go.addEventListener('click', async () => {
                                 get_or<std::string>(q, "format", "rgba"));
                         }
                         if (v2_job) {
+                            // ?gpu=N hard-pins the job to a specific GPU
+                            // index inside this daemon. Bypasses scoring;
+                            // used for benchmarking and forced placement.
+                            // The legacy ?worker=N alias is accepted as
+                            // deprecated until external callers migrate.
+                            int gpu_pin = -1;
+                            if (auto it = q.find("gpu"); it != q.end()) {
+                                try { gpu_pin = std::stoi(it->second); } catch (...) {}
+                            } else if (auto it2 = q.find("worker"); it2 != q.end()) {
+                                try { gpu_pin = std::stoi(it2->second); } catch (...) {}
+                            }
+                            if (gpu_pin >= 0) v2_job->set_pinned_gpu(gpu_pin);
                             write_v2_result(v2_job);
                             if (ec || !req.keep_alive()) break;
                             continue;
@@ -2427,6 +2473,19 @@ go.addEventListener('click', async () => {
                 }
 
                 if (is_jobs_del) {
+                    // DELETE /jobs/<id>/result → release the result
+                    // body (idempotent), keep metadata. 204 No Content.
+                    if (want_result) {
+                        foxburrow::WorkQueue::instance().release_result(id);
+                        http::response<http::string_body> r{
+                            http::status::no_content, req.version()};
+                        r.prepare_payload();
+                        http::write(socket, r, ec);
+                        if (ec || !req.keep_alive()) break;
+                        continue;
+                    }
+
+                    // DELETE /jobs/<id> → cancel a queued/assigned job.
                     const auto s = jp->state();
                     if (s != foxburrow::JobState::Queued
                         && s != foxburrow::JobState::Assigned)
@@ -2792,6 +2851,26 @@ go.addEventListener('click', async () => {
                     out["pixel_limits"]  = std::move(pl);
                 }
 
+                // Per-stage timing histograms (PLAN.md Step 2.L). Every
+                // Stage op logs its wall-clock duration via
+                // TrafficStats::on_stage_complete in GpuRunner::loop;
+                // op_snapshot exposes them with p50/p95/p99.
+                {
+                    nlohmann::json per_op = nlohmann::json::array();
+                    for (const auto& s :
+                         global_traffic_stats().op_snapshot())
+                    {
+                        nlohmann::json e;
+                        e["op_tag"]  = s.op_tag;
+                        e["samples"] = s.samples;
+                        e["p50_ms"]  = s.p50_ms;
+                        e["p95_ms"]  = s.p95_ms;
+                        e["p99_ms"]  = s.p99_ms;
+                        per_op.push_back(std::move(e));
+                    }
+                    out["per_op_stats"] = std::move(per_op);
+                }
+
                 if (!write_json(out)) break;
                 if (!req.keep_alive()) break;
                 continue;
@@ -2928,6 +3007,59 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         StatusBroadcaster::get().notify_dirty();
     });
+
+    // GPU lifecycle events → wire frames the bot subscribes to. The
+    // `in_flight` job list is enriched at emit time by walking
+    // WorkQueue for jobs whose pinned_gpu matches the failed GPU —
+    // covers both atomic Jobs (set_pinned_gpu via ?gpu=N) and the
+    // composite Job whose Stages were assigned there. The bot's
+    // recovery path then re-queues each via the preserveQueuePosition
+    // flow (EXPECTATIONS.md §8 + §5.1).
+    bus.subscribe<GpuOffline>([](const GpuOffline& ev) {
+        std::vector<std::string> affected;
+        for (const auto& j :
+             foxburrow::WorkQueue::instance().list_jobs())
+        {
+            if (auto p = j->pinned_gpu(); p && *p == ev.index) {
+                if (j->state() == foxburrow::JobState::Assigned
+                 || j->state() == foxburrow::JobState::Running)
+                {
+                    affected.push_back(j->id());
+                }
+            }
+        }
+        nlohmann::json f;
+        f["type"]      = "gpu_offline";
+        f["gpu_index"] = ev.index;
+        f["reason"]    = ev.reason;
+        f["in_flight"] = affected;
+        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+    });
+    bus.subscribe<GpuOnline>([](const GpuOnline& ev) {
+        nlohmann::json f;
+        f["type"]      = "gpu_online";
+        f["gpu_index"] = ev.index;
+        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+    });
+
+    // 1 Hz heartbeat. The bot detects a dead daemon by missing 3
+    // consecutive ticks (≥5 s) and re-queues every in-flight job
+    // assigned to this burrow. The frame body is tiny — just type +
+    // server-side wall-clock timestamp in ms for log correlation.
+    heartbeat_thread_ = std::thread([this]{
+        using namespace std::chrono;
+        while (!stop_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(seconds(1));
+            if (stop_.load(std::memory_order_acquire)) break;
+            const auto now_ms = duration_cast<milliseconds>(
+                system_clock::now().time_since_epoch()).count();
+            nlohmann::json hb;
+            hb["type"] = "heartbeat";
+            hb["ts_ms"] = static_cast<std::int64_t>(now_ms);
+            // Broadcast on a reserved topic so subscribing is opt-in.
+            WSManager::get().broadcast({"heartbeat"}, hb.dump());
+        }
+    });
 }
 
 HttpServer::~HttpServer() { stop(); }
@@ -2937,6 +3069,7 @@ void HttpServer::stop() {
     impl_->ioc.stop();
     for (auto& t : threads_) if (t.joinable()) t.join();
     threads_.clear();
+    if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
 }
 
 void HttpServer::run() {

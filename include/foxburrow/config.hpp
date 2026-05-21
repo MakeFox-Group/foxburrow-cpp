@@ -23,6 +23,7 @@
 // `true` for the daemon to start at all (safety switch).
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -260,6 +261,18 @@ struct Config {
 // Parse an INI file. Throws std::runtime_error on parse error.
 // Returns the populated Config. Missing keys take their struct-default values.
 Config load_config_from_ini(const std::filesystem::path& path);
+
+// Runtime hot-reload registry. main.cpp registers a handler that knows
+// the INI path and the live PinnedHostCache + Scheduler instances; the
+// /admin/reload_config HTTP handler invokes it. The handler returns the
+// list of applied key names so the HTTP response can echo them.
+//
+// Thread-safety: register_reload_handler / trigger_reload acquire an
+// internal mutex; the registered handler is called under that mutex so
+// it must not block on long I/O (the INI parse is fine — milliseconds).
+using ReloadHandler = std::function<std::vector<std::string>()>;
+void register_reload_handler(ReloadHandler h);
+std::vector<std::string> trigger_reload();
 
 // Check whether this card is permitted to run the named operator.
 // `op_tag` must be a canonical op tag from known_op_tags() (groups are

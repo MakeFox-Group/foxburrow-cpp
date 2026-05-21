@@ -158,6 +158,39 @@ void test_state_transitions_publish_events() {
     EXPECT(g.error_count() >= 1);  // go_offline bumps error_count
 }
 
+void test_throttle_producer_emits_on_transition() {
+    foxburrow::EventBus bus;
+    foxburrow::Gpus::reset_for_tests();
+    foxburrow::Gpus::init(bus);
+    auto& g = foxburrow::Gpus::instance()[0];
+
+    std::atomic<int> throttle_starts{0};
+    std::atomic<int> throttle_ends{0};
+    std::atomic<int> last_temp{-1};
+    bus.subscribe<foxburrow::GpuThrottle>([&](const auto& e) {
+        if (e.index != 0) return;
+        last_temp.store(e.temperature_c);
+        if (e.throttling) throttle_starts.fetch_add(1);
+        else              throttle_ends.fetch_add(1);
+    });
+
+    g.set_throttling(false, 35);   // initial false — idempotent (already false)
+    g.set_throttling(true,  88);   // transition → 1 start
+    g.set_throttling(true,  90);   // idempotent on value, temp updates
+    g.set_throttling(false, 70);   // transition → 1 end
+    g.set_throttling(false, 65);   // idempotent
+    bus.flush();
+
+    EXPECT_EQ_INT(throttle_starts.load(), 1);
+    EXPECT_EQ_INT(throttle_ends.load(),   1);
+    // last_temp came from the transition event (set_throttling(false,70));
+    // the subsequent (false,65) is idempotent on value so doesn't emit but
+    // still updates the underlying atomic.
+    EXPECT_EQ_INT(last_temp.load(),       70);
+    EXPECT(!g.throttled_now());
+    EXPECT_EQ_INT(g.temperature_c(),      65);
+}
+
 void test_record_error_bumps_counter() {
     foxburrow::EventBus bus;
     foxburrow::Gpus::reset_for_tests();
@@ -191,6 +224,7 @@ int main() {
     test_by_uuid_roundtrip();
     test_filter();
     test_state_transitions_publish_events();
+    test_throttle_producer_emits_on_transition();
     test_record_error_bumps_counter();
 
     foxburrow::Gpus::reset_for_tests();

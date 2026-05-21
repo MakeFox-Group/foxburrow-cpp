@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -588,6 +589,26 @@ std::filesystem::path resolve_vae_path(const std::string& name_or_path,
     }
     if (vaes_dir.empty()) return {};
     return vaes_dir / (name_or_path + ".safetensors");
+}
+
+namespace {
+std::mutex             g_reload_mu;
+ReloadHandler          g_reload_handler;
+}  // namespace
+
+void register_reload_handler(ReloadHandler h) {
+    std::lock_guard lk(g_reload_mu);
+    g_reload_handler = std::move(h);
+}
+
+std::vector<std::string> trigger_reload() {
+    ReloadHandler h;
+    {
+        std::lock_guard lk(g_reload_mu);
+        h = g_reload_handler;
+    }
+    if (!h) return {};
+    return h();
 }
 
 }  // namespace foxburrow

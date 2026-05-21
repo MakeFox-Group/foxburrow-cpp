@@ -1,6 +1,7 @@
 #include "foxburrow/http_server.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/job.hpp"
@@ -883,6 +884,32 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
             per_op.push_back(std::move(e));
         }
         out["per_op_stats"] = std::move(per_op);
+    }
+
+    // Pinned-slot pool stats — feeds the soak harness's leak gate
+    // (EXPECTATIONS §17 line 169 + PLAN §4 Step 5 acceptance gate).
+    {
+        nlohmann::json pools = nlohmann::json::array();
+        auto append_pool = [&](const char* name, foxburrow::PinnedSlotPool* p) {
+            if (!p) return;
+            auto st = p->stats();
+            nlohmann::json e;
+            e["name"]              = name;
+            e["num_slots"]         = st.num_slots;
+            e["slot_bytes"]        = st.slot_bytes;
+            e["in_use"]            = st.in_use;
+            e["allocated"]         = st.allocated;
+            e["ad_hoc_outstanding"]= st.ad_hoc_outstanding;
+            nlohmann::json by_node = nlohmann::json::object();
+            for (const auto& [n, b] : st.in_use_by_node) {
+                by_node[std::to_string(n)] = b;
+            }
+            e["in_use_by_node"] = std::move(by_node);
+            pools.push_back(std::move(e));
+        };
+        append_pool("large",  foxburrow::global_large_pinned_pool());
+        append_pool("medium", foxburrow::global_medium_pinned_pool());
+        out["pinned_pool_stats"] = std::move(pools);
     }
 
     // Operator-level capability advertisement (the new system —
@@ -2902,6 +2929,32 @@ go.addEventListener('click', async () => {
                     out["per_op_stats"] = std::move(per_op);
                 }
 
+                // Pinned-slot pool stats — soak leak gate.
+                {
+                    nlohmann::json pools = nlohmann::json::array();
+                    auto append_pool = [&](const char* name,
+                                           foxburrow::PinnedSlotPool* p) {
+                        if (!p) return;
+                        auto st = p->stats();
+                        nlohmann::json e;
+                        e["name"]              = name;
+                        e["num_slots"]         = st.num_slots;
+                        e["slot_bytes"]        = st.slot_bytes;
+                        e["in_use"]            = st.in_use;
+                        e["allocated"]         = st.allocated;
+                        e["ad_hoc_outstanding"]= st.ad_hoc_outstanding;
+                        nlohmann::json by_node = nlohmann::json::object();
+                        for (const auto& [n, b] : st.in_use_by_node) {
+                            by_node[std::to_string(n)] = b;
+                        }
+                        e["in_use_by_node"] = std::move(by_node);
+                        pools.push_back(std::move(e));
+                    };
+                    append_pool("large",  foxburrow::global_large_pinned_pool());
+                    append_pool("medium", foxburrow::global_medium_pinned_pool());
+                    out["pinned_pool_stats"] = std::move(pools);
+                }
+
                 if (!write_json(out)) break;
                 if (!req.keep_alive()) break;
                 continue;
@@ -2911,16 +2964,14 @@ go.addEventListener('click', async () => {
             // we can safely mutate at runtime. v1: api_token only (refused
             // changes log a warning).
             if (req.method() == http::verb::post && path_only == "/admin/reload_config") {
-                // v1 reload is a stub for actual mutation (runtime-mutable
-                // surface is small: api_token, log level). The event,
-                // however, is real — subscribers (gate evaluators in the
-                // scheduler driver, status broadcaster) react by re-
-                // routing queued work that became ineligible / eligible.
+                // Re-read INI + apply runtime-safe knobs. main.cpp
+                // registers the actual handler via register_reload_handler;
+                // we invoke it and echo the applied keys.
+                auto applied = foxburrow::trigger_reload();
                 events.publish(ConfigReloaded{"foxburrow.ini"});
                 nlohmann::json out;
-                out["status"]  = "ack";
-                out["applied"] = nlohmann::json::array();
-                out["note"]    = "v1 reload is a stub; restart daemon to pick up INI changes";
+                out["status"]  = "ok";
+                out["applied"] = applied;
                 if (!write_json(out)) break;
                 if (!req.keep_alive()) break;
                 continue;

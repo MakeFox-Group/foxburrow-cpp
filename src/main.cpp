@@ -415,6 +415,58 @@ int main(int argc, char** argv) {
     v2_driver.start();
     spdlog::info("v2: WorkQueue + SchedulerDriver wired alongside legacy");
 
+    // Real hot-reload handler — POST /admin/reload_config invokes this.
+    // Re-reads the INI from the original path and applies runtime-safe
+    // knobs: PinnedHostCache caps + mirror threshold, scheduler scoring
+    // weights. Returns the list of applied keys so the HTTP response
+    // can echo them; publishes ConfigReloaded with the same list.
+    {
+        const std::string ini_path = config_path;
+        foxburrow::register_reload_handler([ini_path, &v2_driver]() {
+            std::vector<std::string> applied;
+            try {
+                auto new_ini = foxburrow::load_config_from_ini(ini_path);
+                // PinnedHostCache caps + mirror threshold (always
+                // applied; cheap to set).
+                foxburrow::PinnedHostCacheConfig phcc;
+                phcc.cap_n0_bytes = static_cast<std::size_t>(
+                    new_ini.caches.pinned_n0_gib) * 1024ull * 1024 * 1024;
+                phcc.cap_n1_bytes = static_cast<std::size_t>(
+                    new_ini.caches.pinned_n1_gib) * 1024ull * 1024 * 1024;
+                phcc.mirror_demand_threshold =
+                    new_ini.caches.mirror_demand_threshold;
+                foxburrow::PinnedHostCache::instance().configure(phcc);
+                applied.push_back("caches.pinned_n0_gib");
+                applied.push_back("caches.pinned_n1_gib");
+                applied.push_back("caches.mirror_demand_threshold");
+                spdlog::info("config reload: mirror_demand_threshold = {:.2f}",
+                             new_ini.caches.mirror_demand_threshold);
+                // Scheduler weights.
+                foxburrow::ScoringWeights wts;
+                wts.w_transfer = new_ini.scheduler.w_transfer;
+                wts.w_evict    = new_ini.scheduler.w_evict;
+                wts.w_resident = new_ini.scheduler.w_resident;
+                wts.w_shared   = new_ini.scheduler.w_shared;
+                wts.w_health   = new_ini.scheduler.w_health;
+                wts.w_thermal  = new_ini.scheduler.w_thermal;
+                wts.w_load     = new_ini.scheduler.w_load;
+                v2_driver.scheduler().set_weights(wts);
+                applied.push_back("scheduler.w_transfer");
+                applied.push_back("scheduler.w_evict");
+                applied.push_back("scheduler.w_resident");
+                applied.push_back("scheduler.w_shared");
+                applied.push_back("scheduler.w_health");
+                applied.push_back("scheduler.w_thermal");
+                applied.push_back("scheduler.w_load");
+                spdlog::info("config reload from '{}': {} key(s) applied",
+                             ini_path, applied.size());
+            } catch (const std::exception& e) {
+                spdlog::warn("config reload failed: {}", e.what());
+            }
+            return applied;
+        });
+    }
+
     foxburrow::HttpServer server(dispatcher, v2_bus,
                                   static_cast<uint16_t>(port), io_threads,
                                   ini.server.api_token);

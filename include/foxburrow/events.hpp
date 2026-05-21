@@ -42,6 +42,30 @@ struct GpuThrottle {
     bool throttling;
 };
 
+// --- Pinned host cache (per-NUMA-node) -------------------------------------
+// Fires when the cache adds a second copy of a model to its non-primary
+// NUMA node (bilateral pinning, per ARCHITECTURE.md §2.6).
+struct PinnedMirrorAdded {
+    std::string model_label;
+    int         numa_node;
+};
+
+// Fires when a mirror copy is dropped from a node (pressure-driven). The
+// last remaining copy is never dropped this way.
+struct PinnedMirrorEvicted {
+    std::string model_label;
+    int         numa_node;
+};
+
+// Fires when a per-node cache crosses its high-water mark. The cache
+// controller reacts by dropping the least-demanded mirror copy on that
+// node. Threshold is a runtime INI knob.
+struct PinnedHostPressure {
+    int         numa_node;
+    std::size_t current_bytes;
+    std::size_t cap_bytes;
+};
+
 // (More event types land with their publishers in Step 1+. See
 // ARCHITECTURE.md §1.9 for the full catalogue.)
 

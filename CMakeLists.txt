@@ -105,6 +105,7 @@ add_library(foxburrow_core STATIC
     src/event_bus.cpp
     src/gpu.cpp
     src/gpus.cpp
+    src/numa.cpp
     src/file_cache.cpp
     src/fp_cache.cpp
     src/http_server.cpp
@@ -350,6 +351,26 @@ target_link_libraries(test_cost_model PRIVATE
     Threads::Threads
 )
 target_compile_options(test_cost_model PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_numa src/test_numa.cpp)
+target_link_libraries(test_numa PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_numa PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_pinned_pool_numa src/test_pinned_pool_numa.cpp)
+target_link_libraries(test_pinned_pool_numa PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_pinned_pool_numa PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 

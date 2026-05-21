@@ -1,12 +1,21 @@
 #pragma once
 
-// PinnedSlotPool — process-wide pool of pre-pinned host memory slots.
+// PinnedSlotPool — process-wide pool of pre-pinned host memory slots,
+// distributed across NUMA nodes.
 //
 // cudaHostAlloc on a multi-GiB region is slow (~500 ms/GiB on this box)
 // because the kernel must page-lock every page for DMA. When that cost
 // lands on the hot path of a cold model load it adds 3+ seconds per
 // SDXL checkpoint. The pool front-loads the cost into daemon startup
 // (in a background thread) and recycles slots after FileCache eviction.
+//
+// NUMA awareness (per ARCHITECTURE.md §2.6): each slot is pinned on a
+// specific NUMA node so the H→D copy can be sourced from local memory.
+// Linux first-touch policy means binding the warm thread to a node
+// before cudaHostAlloc lands the pages on that node (no libnuma needed —
+// sched_setaffinity is sufficient). Slots split evenly across active
+// nodes by default; acquire() takes a preferred_node hint and falls
+// back to any node if the preferred one is full.
 //
 // Sizing strategy: two size classes (large for SDXL/Z-Image checkpoints,
 // medium for taggers/VAEs/big LoRAs). Files outside either class get an
@@ -20,6 +29,7 @@
 #include <cstddef>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace foxburrow {
@@ -33,14 +43,17 @@ public:
     PinnedSlotPool& operator=(const PinnedSlotPool&) = delete;
 
     struct Slot {
-        void*       ptr   = nullptr;
-        std::size_t bytes = 0;     // capacity, not requested-bytes
-        int         id    = -1;    // pool index; -1 == ad-hoc (cudaHostAlloc fallback)
+        void*       ptr        = nullptr;
+        std::size_t bytes      = 0;     // capacity, not requested-bytes
+        int         id         = -1;    // pool index; -1 == ad-hoc (cudaHostAlloc fallback)
+        int         numa_node  = -1;    // which node this slot's pages live on
     };
 
     // Start pre-allocating slots in a background thread. Idempotent.
     // Allocation is serial: cudaHostAlloc serializes on the kernel
-    // mm_struct lock anyway, so parallel calls don't help.
+    // mm_struct lock anyway, so parallel calls don't help. The warm
+    // thread rebinds its CPU affinity to each NUMA node in turn before
+    // allocating that node's slots.
     void start_warm();
 
     // True once every pool slot has been backed by real memory (or warming
@@ -49,10 +62,13 @@ public:
 
     // Acquire a slot whose capacity is ≥ bytes.
     //   • If bytes > slot_bytes_, returns an ad-hoc cudaHostAlloc (slot.id = -1).
+    //   • If preferred_node >= 0, prefers a free slot on that node.
+    //     Falls back to any free slot if none are available on the preferred
+    //     node (with a debug log).
     //   • If no pool slot is free, waits up to wait_ms_ for one — if still
     //     none, falls back to ad-hoc alloc rather than block the load.
     //   • If a slot is allocated AND free, returns it (slot.id ≥ 0).
-    Slot acquire(std::size_t bytes);
+    Slot acquire(std::size_t bytes, int preferred_node = -1);
 
     void release(Slot s);
 
@@ -62,6 +78,10 @@ public:
         std::size_t in_use             = 0;
         std::size_t allocated          = 0;  // pool slots backed by real memory
         std::size_t ad_hoc_outstanding = 0;
+        // Per-NUMA-node breakdown. Key = node index. Map omits nodes
+        // with zero slots so single-node systems stay clean.
+        std::unordered_map<int, std::size_t> in_use_by_node;
+        std::unordered_map<int, std::size_t> allocated_by_node;
     };
     Stats stats() const;
     const char* name() const { return name_; }
@@ -73,6 +93,7 @@ private:
         void* ptr       = nullptr;
         bool  in_use    = false;
         bool  allocated = false;
+        int   numa_node = -1;
     };
 
     mutable std::mutex      mu_;
@@ -84,6 +105,7 @@ private:
     std::atomic<bool>       warm_complete_{false};
     std::thread             warm_thread_;
     const char*             name_ = "pool";
+    std::vector<int>        nodes_;  // active NUMA nodes the pool spans
 
     // How long acquire() waits for a free slot before falling back.
     static constexpr int kWaitMs = 5000;

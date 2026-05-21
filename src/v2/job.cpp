@@ -284,11 +284,15 @@ GenerateJob::decompose(const PipelineCtx& ctx) {
 }
 
 bool GenerateJob::decomposes() const {
-    // Families with real Stage subclasses: scheduled via the Stage DAG.
-    // Families still on ScaffoldStages: keep run()-based execution
-    // (Dispatcher::generate_direct) until their real stages land.
+    // Every Generate family decomposes into a real Stage DAG now —
+    // SDXL (coarse-phase: generate_base / hires_pre / hires_post /
+    // finalize), Z-Image (5 fine-phase stages), Flux2 (5 fine-phase
+    // stages). SD15 falls through to atomic run() because no
+    // SD15Pipeline ships today.
     switch (family_) {
-        case ModelFamily::ZImage: return true;
+        case ModelFamily::SDXL:
+        case ModelFamily::ZImage:
+        case ModelFamily::Flux2:  return true;
         default:                  return false;
     }
 }

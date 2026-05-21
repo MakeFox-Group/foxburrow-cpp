@@ -80,6 +80,18 @@ public:
     void ensure_vram_for_stage(std::size_t activation_bytes,
                                const std::set<Component>& keep);
 
+    // Per-stage execution slices, mirroring Z-Image's stage_* layout.
+    // Each Stage subclass dispatches into exactly one of these.
+    torch::Tensor   stage_text_encode (const GenerateRequest& req);
+    torch::Tensor   stage_init_latent (const GenerateRequest& req);
+    torch::Tensor   stage_dit_sample  (const GenerateRequest& req,
+                                       const torch::Tensor& text_ctx,
+                                       const torch::Tensor& init_noise);
+    torch::Tensor   stage_vae_decode  (const GenerateRequest& req,
+                                       const torch::Tensor& img_lat);
+    GeneratedImage  stage_pack_image  (const GenerateRequest& req,
+                                       const torch::Tensor& img_out);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -516,6 +516,120 @@ GeneratedImage Flux2Pipeline::generate(const GenerateRequest& req) {
     return impl_->generate(req);
 }
 
+// ---- Stage entry points (mirror Z-Image's stage_* layout) ----
+//
+// Each Stage subclass in src/v2/pipelines.cpp dispatches into exactly
+// one of these. Calling them in sequence on the same GPU reproduces
+// what impl_->generate() does — byte-identical output is the contract.
+
+torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateRequest& req)
+{
+    c10::cuda::CUDAGuard g(impl_->device);
+    torch::NoGradGuard ng;
+    const auto device = impl_->device;
+    auto chat = impl_->tokenizer.apply_chat_template(req.positive_prompt,
+                                                     /*enable_thinking=*/false);
+    auto ids = impl_->tokenizer.encode(chat);
+    if (static_cast<int>(ids.size()) > kMaxLength) ids.resize(kMaxLength);
+    while (static_cast<int>(ids.size()) < kMaxLength) ids.push_back(kPadId);
+    auto input_ids = torch::tensor(ids,
+        torch::TensorOptions().dtype(torch::kInt64))
+        .reshape({1, kMaxLength}).to(device);
+    impl_->load_qwen();
+    return impl_->qwen->encode_concat_layers(input_ids,
+        {kQwenLayer1, kQwenLayer2, kQwenLayer3});
+}
+
+torch::Tensor Flux2Pipeline::stage_init_latent(const GenerateRequest& req)
+{
+    c10::cuda::CUDAGuard g(impl_->device);
+    torch::NoGradGuard ng;
+    const auto device = impl_->device;
+    int64_t effective_seed = req.seed;
+    if (effective_seed == -1) {
+        std::random_device rd;
+        effective_seed = (static_cast<int64_t>(rd()) << 32) | rd();
+        if (effective_seed < 0) effective_seed = -effective_seed;
+    }
+    torch::manual_seed(static_cast<uint64_t>(effective_seed));
+    if (device.is_cuda()) torch::cuda::manual_seed(
+        static_cast<uint64_t>(effective_seed));
+    const int Hlat = req.height / kVaeStride;
+    const int Wlat = req.width  / kVaeStride;
+    const int L_img = Hlat * Wlat;
+    auto gen = foxburrow::make_job_generator(device,
+        static_cast<uint64_t>(effective_seed));
+    return foxburrow::build_init_noise_for(gen,
+        req.subseed, req.subseed_strength,
+        {1, L_img, kInChannels}, device).to(impl_->inference_dtype);
+}
+
+torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateRequest& req,
+                                              const torch::Tensor& text_ctx,
+                                              const torch::Tensor& init_noise)
+{
+    c10::cuda::CUDAGuard g(impl_->device);
+    torch::NoGradGuard ng;
+    const auto device = impl_->device;
+    // Qwen3 weights are large; the original generate() drops them
+    // before loading the DiT. Same here.
+    impl_->unload_qwen_inner();
+    impl_->load_dit();
+    const int Hlat = req.height / kVaeStride;
+    const int Wlat = req.width  / kVaeStride;
+    const int L_img = Hlat * Wlat;
+    auto img_ids = make_img_ids(/*B=*/1, Hlat, Wlat, device);
+    auto txt_ids = make_txt_ids(/*B=*/1, kMaxLength, device);
+    const int steps = std::max(1, req.steps > 0 ? req.steps : 4);
+    auto schedule = get_schedule(steps, L_img);
+    Klein9BParams params;
+    auto img_lat = init_noise;
+    auto guidance = torch::Tensor{};
+    for (int step = 0; step < steps; ++step) {
+        const double t_curr = schedule[step];
+        const double t_prev = schedule[step + 1];
+        auto t_vec = torch::full({1}, t_curr,
+            torch::TensorOptions().dtype(impl_->inference_dtype).device(device));
+        auto pred = impl_->dit_forward_streamed(
+            img_lat, img_ids, t_vec, text_ctx, txt_ids, guidance, params);
+        img_lat = img_lat + (t_prev - t_curr) * pred;
+    }
+    return img_lat;
+}
+
+torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateRequest& req,
+                                              const torch::Tensor& img_lat)
+{
+    c10::cuda::CUDAGuard g(impl_->device);
+    torch::NoGradGuard ng;
+    const auto device = impl_->device;
+    (void)device;
+    impl_->load_vae();
+    const int Hlat = req.height / kVaeStride;
+    const int Wlat = req.width  / kVaeStride;
+    auto z = img_lat.transpose(1, 2).contiguous()
+             .reshape({1, kInChannels, Hlat, Wlat})
+             .to(torch::kFloat32);
+    return impl_->vae->decode(z);
+}
+
+GeneratedImage Flux2Pipeline::stage_pack_image(const GenerateRequest& /*req*/,
+                                               const torch::Tensor& img_out_in)
+{
+    auto img_out = (img_out_in.clamp(-1.0, 1.0) + 1.0) * 127.5;
+    img_out = img_out.clamp(0.0, 255.0).to(torch::kByte).cpu();
+    img_out = img_out.squeeze(0).permute({1, 2, 0}).contiguous();
+    const int H = img_out.size(0);
+    const int W = img_out.size(1);
+    GeneratedImage out;
+    out.width  = W;
+    out.height = H;
+    const size_t nbytes = static_cast<size_t>(H) * W * 3;
+    out.rgb.resize(nbytes);
+    std::memcpy(out.rgb.data(), img_out.data_ptr<uint8_t>(), nbytes);
+    return out;
+}
+
 void Flux2Pipeline::set_dit_prefetch_depth(int n) {
     impl_->dit_prefetch_depth = n;
 }

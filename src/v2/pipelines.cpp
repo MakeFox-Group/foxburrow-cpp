@@ -1,8 +1,10 @@
 #include "foxburrow/v2/pipelines.hpp"
 
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/png_writer.hpp"
+#include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/v2/job.hpp"
 #include "foxburrow/v2/stage.hpp"
@@ -100,39 +102,187 @@ ensure_zimage_pipeline_for(Gpu& g, foxburrow::GenerateRequest& req)
     return zi;
 }
 
+foxburrow::SDXLPipeline*
+ensure_sdxl_pipeline_for(Gpu& g, foxburrow::GenerateRequest& req)
+{
+    auto* disp = dispatcher_for_generate();
+    if (!disp) {
+        throw std::runtime_error(
+            "v2 SDXL stage: no Dispatcher set "
+            "(set_dispatcher_for_generate not called from main)");
+    }
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    auto* sx = dynamic_cast<foxburrow::SDXLPipeline*>(p);
+    if (!sx) {
+        throw std::runtime_error(
+            "v2 SDXL stage: prepared pipeline is not a SDXLPipeline");
+    }
+    return sx;
+}
+
+foxburrow::Flux2Pipeline*
+ensure_flux2_pipeline_for(Gpu& g, foxburrow::GenerateRequest& req)
+{
+    auto* disp = dispatcher_for_generate();
+    if (!disp) {
+        throw std::runtime_error(
+            "v2 Flux2 stage: no Dispatcher set "
+            "(set_dispatcher_for_generate not called from main)");
+    }
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    auto* f2 = dynamic_cast<foxburrow::Flux2Pipeline*>(p);
+    if (!f2) {
+        throw std::runtime_error(
+            "v2 Flux2 stage: prepared pipeline is not a Flux2Pipeline");
+    }
+    return f2;
+}
+
+// Pack a GeneratedImage (H*W*3 packed uint8 RGB) into a CPU uint8
+// tensor [H, W, 3] for transit through the StageBus.
+torch::Tensor tensor_from_image(const foxburrow::GeneratedImage& img) {
+    auto t = torch::from_blob(
+        const_cast<std::uint8_t*>(img.rgb.data()),
+        {img.height, img.width, 3},
+        torch::TensorOptions().dtype(torch::kUInt8)).clone();
+    return t;
+}
+
+// Inverse: unpack a [H, W, 3] uint8 CPU tensor back into a GeneratedImage.
+foxburrow::GeneratedImage image_from_tensor(const torch::Tensor& t) {
+    auto cpu = t.to(torch::kCPU, torch::kUInt8).contiguous();
+    foxburrow::GeneratedImage img;
+    img.height = static_cast<int>(cpu.size(0));
+    img.width  = static_cast<int>(cpu.size(1));
+    img.rgb.assign(cpu.data_ptr<std::uint8_t>(),
+                   cpu.data_ptr<std::uint8_t>() + (img.height * img.width * 3));
+    return img;
+}
+
 constexpr std::size_t kMiB = 1024ull * 1024ull;
 
 }  // namespace
 
 // ============================================================================
-// SDXL  (still scaffold; will be filled in alongside the SDXL stage commit)
+// SDXL — real Stage subclasses (coarse-phase variant: each Stage maps
+// onto one of SDXLPipeline's existing per-phase entry points —
+// generate_base_only / generate_hires_pre / generate_hires_post.
+// Finer-grained stage splits (separate text_encode / denoise / VAE
+// subclasses per ARCHITECTURE.md §1.6) are a follow-up that requires
+// carving sdxl_generate_impl into reusable phase functions.)
 // ============================================================================
 
 namespace {
 
-// Temporary placeholder. SDXL stages land in the next commit, which
-// also exposes per-phase entry points on foxburrow::SDXLPipeline.
-class ScaffoldStage : public Stage {
+// Forward decl for the placeholder used by Flux2 below.
+class ScaffoldStage;
+
+constexpr int kSlotImageBytes = 0;  // shared slot id for image tensors
+
+class SdxlGenerateBaseStage : public Stage {
 public:
-    ScaffoldStage(StageId id, JobId job_id, OpTag op_tag,
-                  SchedulingClass sc, ModelRef model,
-                  std::size_t activation_bytes)
-        : Stage(std::move(id), std::move(job_id), std::move(op_tag),
-                sc, std::move(model)),
-          activation_bytes_(activation_bytes) {}
-
+    SdxlGenerateBaseStage(JobId jid, SchedulingClass sc, ModelRef m,
+                          int consumers)
+        : Stage(jid + ".generate_base", jid, "sdxl_generate_base",
+                sc, std::move(m))
+    {
+        declare_output({kSlotImageBytes, consumers});
+    }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return activation_bytes_;
+        return 7ull * 1024 * kMiB;
     }
-
-    void run(Gpu&, foxburrow::StageBus&) override {
-        throw std::logic_error(
-            "ScaffoldStage::run not yet wired (this family's real "
-            "Stage subclasses land in a follow-up commit)");
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto img = pipe->generate_base_only(req);
+        bus.publish(id(), kSlotImageBytes,
+                    tensor_from_image(img), g.device());
+        set_state(StageState::Done);
     }
+};
 
-private:
-    std::size_t activation_bytes_;
+class SdxlHiresPreStage : public Stage {
+public:
+    SdxlHiresPreStage(JobId jid, SchedulingClass sc, ModelRef m,
+                      OutputRef base_ref, int consumers)
+        : Stage(jid + ".hires_pre", jid, "sdxl_hires_pre",
+                sc, std::move(m))
+    {
+        declare_input(base_ref);
+        declare_output({kSlotImageBytes, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 2ull * 1024 * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto base_t = bus.take(inputs()[0].producer_stage_id,
+                               inputs()[0].slot, torch::kCPU);
+        auto base   = image_from_tensor(base_t);
+        auto up     = pipe->generate_hires_pre(base, req);
+        bus.publish(id(), kSlotImageBytes,
+                    tensor_from_image(up), torch::kCPU);
+        set_state(StageState::Done);
+    }
+};
+
+class SdxlHiresPostStage : public Stage {
+public:
+    SdxlHiresPostStage(JobId jid, SchedulingClass sc, ModelRef m,
+                       OutputRef up_ref, int consumers)
+        : Stage(jid + ".hires_post", jid, "sdxl_hires_post",
+                sc, std::move(m))
+    {
+        declare_input(up_ref);
+        declare_output({kSlotImageBytes, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 7ull * 1024 * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto up_t = bus.take(inputs()[0].producer_stage_id,
+                             inputs()[0].slot, torch::kCPU);
+        auto up   = image_from_tensor(up_t);
+        auto out  = pipe->generate_hires_post(up, req);
+        bus.publish(id(), kSlotImageBytes,
+                    tensor_from_image(out), torch::kCPU);
+        set_state(StageState::Done);
+    }
+};
+
+class SdxlFinalizeStage : public Stage {
+public:
+    SdxlFinalizeStage(JobId jid, SchedulingClass sc, ModelRef m,
+                      OutputRef img_ref)
+        : Stage(jid + ".finalize", jid, "sdxl_finalize",
+                sc, std::move(m))
+    {
+        declare_input(img_ref);
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 16ull * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto img_t = bus.take(inputs()[0].producer_stage_id,
+                              inputs()[0].slot, torch::kCPU);
+        (void)g;
+        auto img = image_from_tensor(img_t);
+
+        JobResult r;
+        r.content_type = "image/png";
+        r.bytes = foxburrow::encode_png_rgb(
+            img.width, img.height,
+            std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
+        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        set_state(StageState::Done);
+    }
 };
 
 }  // namespace
@@ -145,28 +295,35 @@ SdxlPipeline::decompose(const Job& job, const PipelineCtx& ctx) {
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::SDXL, sk, label};
     };
-    std::vector<std::shared_ptr<Stage>> out;
+    const bool hires = g.params().hires_upscale > 1.001;
 
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".text_encode_pos", jid, "sdxl_text_encode_pos",
-        g.sched_class(), mk(ModelSubkind::SdxlClipL), 256 * kMiB));
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".text_encode_neg", jid, "sdxl_text_encode_neg",
-        g.sched_class(), mk(ModelSubkind::SdxlClipG), 256 * kMiB));
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".init_latent", jid, "sdxl_init_latent",
-        g.sched_class(), mk(ModelSubkind::SdxlVae), 64 * kMiB));
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".denoise_base", jid, "sdxl_denoise_base",
-        g.sched_class(), mk(ModelSubkind::SdxlUnet), 2500 * kMiB));
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".vae_decode_final", jid, "sdxl_vae_decode_final",
-        g.sched_class(), mk(ModelSubkind::SdxlVae), 700 * kMiB));
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".finalize", jid, "sdxl_finalize",
-        g.sched_class(), mk(ModelSubkind::SdxlUnet), 16 * kMiB));
-    return out;
+    auto base = std::make_shared<SdxlGenerateBaseStage>(
+        jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
+        /*consumers=*/1);
+
+    if (!hires) {
+        auto fin = std::make_shared<SdxlFinalizeStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
+            OutputRef{base->id(), kSlotImageBytes});
+        return {base, fin};
+    }
+
+    auto pre = std::make_shared<SdxlHiresPreStage>(
+        jid, SchedulingClass::GenerateHires,
+        ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
+                 g.params().hires_upscaler},
+        OutputRef{base->id(), kSlotImageBytes},
+        /*consumers=*/1);
+    auto post = std::make_shared<SdxlHiresPostStage>(
+        jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+        OutputRef{pre->id(), kSlotImageBytes},
+        /*consumers=*/1);
+    auto fin = std::make_shared<SdxlFinalizeStage>(
+        jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+        OutputRef{post->id(), kSlotImageBytes});
+    return {base, pre, post, fin};
 }
+
 
 // ============================================================================
 // Z-Image — real Stage subclasses
@@ -345,8 +502,145 @@ ZImagePipeline::decompose(const Job& job, const PipelineCtx& ctx) {
 }
 
 // ============================================================================
-// Flux2  (still scaffold; will be filled in alongside the Flux2 stage commit)
+// Flux2 — real Stage subclasses (mirror Z-Image: text_encode →
+// init_latent → dit_sample → vae_decode → finalize, each dispatching
+// to the matching Flux2Pipeline::stage_* method).
 // ============================================================================
+
+namespace {
+
+constexpr int kSlotF2TextHidden = 0;
+constexpr int kSlotF2InitNoise  = 0;
+constexpr int kSlotF2ImgLat     = 0;
+constexpr int kSlotF2ImageFp32  = 0;
+
+class Flux2TextEncodeStage : public Stage {
+public:
+    Flux2TextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid + ".text_encode", jid, "flux2_text_encode",
+                sc, std::move(m))
+    {
+        declare_output({kSlotF2TextHidden, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 2500ull * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto ctx = pipe->stage_text_encode(req);
+        bus.publish(id(), kSlotF2TextHidden, std::move(ctx), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+class Flux2InitLatentStage : public Stage {
+public:
+    Flux2InitLatentStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid + ".init_latent", jid, "flux2_init_latent",
+                sc, std::move(m))
+    {
+        declare_output({kSlotF2InitNoise, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 64ull * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto noise = pipe->stage_init_latent(req);
+        bus.publish(id(), kSlotF2InitNoise, std::move(noise), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+class Flux2DitSampleStage : public Stage {
+public:
+    Flux2DitSampleStage(JobId jid, SchedulingClass sc, ModelRef m,
+                        OutputRef text_ref, OutputRef noise_ref,
+                        int consumers)
+        : Stage(jid + ".dit_sample", jid, "flux2_dit_sample",
+                sc, std::move(m))
+    {
+        declare_input(text_ref);
+        declare_input(noise_ref);
+        declare_output({kSlotF2ImgLat, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 9000ull * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto text_ctx = bus.take(inputs()[0].producer_stage_id,
+                                 inputs()[0].slot, g.device());
+        auto noise    = bus.take(inputs()[1].producer_stage_id,
+                                 inputs()[1].slot, g.device());
+        auto img_lat = pipe->stage_dit_sample(req, text_ctx, noise);
+        bus.publish(id(), kSlotF2ImgLat, std::move(img_lat), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+class Flux2VaeDecodeStage : public Stage {
+public:
+    Flux2VaeDecodeStage(JobId jid, SchedulingClass sc, ModelRef m,
+                        OutputRef lat_ref, int consumers)
+        : Stage(jid + ".vae_decode", jid, "flux2_vae_decode",
+                sc, std::move(m))
+    {
+        declare_input(lat_ref);
+        declare_output({kSlotF2ImageFp32, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 1200ull * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto img_lat = bus.take(inputs()[0].producer_stage_id,
+                                inputs()[0].slot, g.device());
+        auto img_out = pipe->stage_vae_decode(req, img_lat);
+        bus.publish(id(), kSlotF2ImageFp32, std::move(img_out), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+class Flux2FinalizeStage : public Stage {
+public:
+    Flux2FinalizeStage(JobId jid, SchedulingClass sc, ModelRef m,
+                       OutputRef img_ref)
+        : Stage(jid + ".finalize", jid, "flux2_finalize",
+                sc, std::move(m))
+    {
+        declare_input(img_ref);
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 16ull * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto img_t = bus.take(inputs()[0].producer_stage_id,
+                              inputs()[0].slot, g.device());
+        auto img = pipe->stage_pack_image(req, img_t);
+
+        JobResult r;
+        r.content_type = "image/png";
+        r.bytes = foxburrow::encode_png_rgb(
+            img.width, img.height,
+            std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
+        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        set_state(StageState::Done);
+    }
+};
+
+}  // namespace
 
 std::vector<std::shared_ptr<Stage>>
 Flux2Pipeline::decompose(const Job& job, const PipelineCtx& ctx) {
@@ -356,21 +650,22 @@ Flux2Pipeline::decompose(const Job& job, const PipelineCtx& ctx) {
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::Flux2, sk, label};
     };
-    std::vector<std::shared_ptr<Stage>> out;
 
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".text_encode", jid, "flux2_text_encode",
-        g.sched_class(), mk(ModelSubkind::Flux2Qwen3), 2500 * kMiB));
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".dit_sample", jid, "flux2_dit_sample",
-        g.sched_class(), mk(ModelSubkind::Flux2Dit), 9000 * kMiB));
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".vae_decode", jid, "flux2_vae_decode",
-        g.sched_class(), mk(ModelSubkind::Flux2Vae), 1200 * kMiB));
-    out.push_back(std::make_shared<ScaffoldStage>(
-        jid + ".finalize", jid, "flux2_finalize",
-        g.sched_class(), mk(ModelSubkind::Flux2Dit), 16 * kMiB));
-    return out;
+    auto te  = std::make_shared<Flux2TextEncodeStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Flux2Qwen3), 1);
+    auto il  = std::make_shared<Flux2InitLatentStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Flux2Dit), 1);
+    auto dit = std::make_shared<Flux2DitSampleStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Flux2Dit),
+        OutputRef{te->id(), kSlotF2TextHidden},
+        OutputRef{il->id(), kSlotF2InitNoise}, 1);
+    auto vae = std::make_shared<Flux2VaeDecodeStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Flux2Vae),
+        OutputRef{dit->id(), kSlotF2ImgLat}, 1);
+    auto fin = std::make_shared<Flux2FinalizeStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Flux2Dit),
+        OutputRef{vae->id(), kSlotF2ImageFp32});
+    return {te, il, dit, vae, fin};
 }
 
 // ============================================================================

@@ -283,6 +283,16 @@ GenerateJob::decompose(const PipelineCtx& ctx) {
     return pipe->decompose(*this, ctx);
 }
 
+bool GenerateJob::decomposes() const {
+    // Families with real Stage subclasses: scheduled via the Stage DAG.
+    // Families still on ScaffoldStages: keep run()-based execution
+    // (Dispatcher::generate_direct) until their real stages land.
+    switch (family_) {
+        case ModelFamily::ZImage: return true;
+        default:                  return false;
+    }
+}
+
 void GenerateJob::run(Gpu& g) {
     auto* disp = dispatcher_for_generate();
     if (!disp) {

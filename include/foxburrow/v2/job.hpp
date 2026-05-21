@@ -277,18 +277,14 @@ public:
     ModelRef primary_model() const override;
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    // Step 1.C scaffold reported decomposes()==true so the
-    // PipelineRegistry path could be exercised. The v2 consumer
-    // migration runs Generate ATOMICALLY through Dispatcher::submit_with_invoke
-    // — the legacy pipeline owns the actual decomposition into
-    // text_encode / dit / vae steps. True Stage-level v2 decomposition
-    // lands when each Pipeline grows standalone phase entry points.
-    bool decomposes() const override { return false; }
+    // Composite Job: families whose v2 Pipeline emits REAL Stages
+    // (not ScaffoldStage) decompose into a Stage DAG; families still
+    // on the scaffold stages keep run()-based execution until their
+    // real stages land. The plan's end state is decomposes() == true
+    // for every family.
+    bool decomposes() const override;
     void run(Gpu& g) override;
 
-    // The scaffold DAG remains available for tests + future scheduler
-    // planning that wants to model the per-op cost shape without
-    // actually running them through v2.
     std::vector<std::shared_ptr<Stage>>
         decompose(const PipelineCtx& ctx) override;
 

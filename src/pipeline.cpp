@@ -4,7 +4,7 @@
 
 #include "foxburrow/component_manager.hpp"
 #include "foxburrow/image_io.hpp"
-#include "foxburrow/job_store.hpp"        // for report_step()
+#include "foxburrow/progress.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/realesrgan.hpp"

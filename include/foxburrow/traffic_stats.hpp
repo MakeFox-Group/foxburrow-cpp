@@ -29,8 +29,6 @@
 //   mode; snapshot/predict take it in shared mode. With ~few-hundred-Hz peak
 //   request rate, contention is irrelevant.
 
-#include "foxburrow/job.hpp"
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -39,8 +37,21 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace foxburrow {
+
+// Local kind tag for the counter array indices. Defined here (rather
+// than pulled from foxburrow::v2) so traffic_stats has no dependency
+// on the job hierarchy header.
+enum class TrafficKind : int {
+    Generate = 0,
+    Upscale  = 1,
+    Tag      = 2,
+    Bgremove = 3,
+    Caption  = 4,
+};
+using JobKind = TrafficKind;   // back-compat alias for the remaining callers
 
 class TrafficStats {
 public:

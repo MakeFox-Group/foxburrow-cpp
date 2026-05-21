@@ -4,7 +4,6 @@
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/job.hpp"
-#include "foxburrow/job_store.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/png_writer.hpp"

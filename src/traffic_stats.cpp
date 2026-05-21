@@ -2,9 +2,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 namespace foxburrow {
+
+// Local replacement for the old job.hpp helper.
+inline const char* job_kind_str(JobKind k) {
+    switch (k) {
+        case JobKind::Generate: return "generate";
+        case JobKind::Upscale:  return "upscale";
+        case JobKind::Tag:      return "tag";
+        case JobKind::Bgremove: return "bgremove";
+        case JobKind::Caption:  return "caption";
+    }
+    return "?";
+}
 
 namespace {
 

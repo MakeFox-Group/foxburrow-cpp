@@ -3,7 +3,6 @@
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/image_ops.hpp"
-#include "foxburrow/job_store.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -937,10 +936,11 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
 }  // namespace
 
-GeneratedImage Dispatcher::generate_direct(int worker_index, GenerateRequest req)
+Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
+                                                    GenerateRequest& req)
 {
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
-        throw std::out_of_range("generate_direct: worker_index out of range");
+        throw std::out_of_range("prepare_pipeline_for_generate: worker_index out of range");
     }
     auto* w = workers_[worker_index].get();
 
@@ -1071,6 +1071,17 @@ GeneratedImage Dispatcher::generate_direct(int worker_index, GenerateRequest req
     if (req.hires_cache_interval <= 0) {
         req.hires_cache_interval = config_.defaults.hires_cache_interval;
     }
+
+    return pipe;
+}
+
+GeneratedImage Dispatcher::generate_direct(int worker_index, GenerateRequest req)
+{
+    if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
+        throw std::out_of_range("generate_direct: worker_index out of range");
+    }
+    auto* w = workers_[worker_index].get();
+    Pipeline* pipe = prepare_pipeline_for_generate(worker_index, req);
 
     w->busy = true;
     GeneratedImage img;

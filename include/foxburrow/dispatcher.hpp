@@ -122,6 +122,16 @@ public:
     // per-card defaults applied, then invokes pipe->generate(req).
     GeneratedImage generate_direct(int worker_index, GenerateRequest req);
 
+    // Setup half of generate_direct, exposed for the v2 Stage hierarchy.
+    // Resolves the checkpoint, ensures the per-GPU pipeline exists with
+    // its model bundle + LoRAs in place, fills per-card defaults onto
+    // req, and returns the Pipeline* the Stage will dispatch into.
+    // Idempotent: a second call on the same (worker, checkpoint) is a
+    // cheap pointer lookup. Mutates req.resolved_loras + req.*_tile_*
+    // defaults + req.cache_interval.
+    Pipeline* prepare_pipeline_for_generate(int worker_index,
+                                            GenerateRequest& req);
+
     // Per-GPU status snapshot for the /gpus endpoint.
     struct WorkerStatus {
         // One resident model entry — synthesised from the VRAMRegistry.

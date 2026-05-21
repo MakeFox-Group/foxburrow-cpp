@@ -1,7 +1,7 @@
 #include "foxburrow/sdxl_helpers.hpp"
 
-#include "foxburrow/job_store.hpp"
 #include "foxburrow/oom_recovery.hpp"
+#include "foxburrow/progress.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/stage_peak_meter.hpp"
 #include "foxburrow/tiled_vae.hpp"

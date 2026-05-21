@@ -23,7 +23,6 @@
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/gpus.hpp"
-#include "foxburrow/job_store.hpp"
 #include "foxburrow/models.hpp"
 #include "foxburrow/models/aux_models.hpp"
 #include "foxburrow/models/upscaler_model.hpp"
@@ -378,6 +377,7 @@ int main(int argc, char** argv) {
     // Shared StageBus for v2 stage handoffs (uses the existing
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).
     foxburrow::StageBus v2_stage_bus;
+    foxburrow::v2::WorkQueue::instance().attach_stage_bus(v2_stage_bus);
     foxburrow::v2::SchedulerDriver v2_driver(v2_bus, v2_stage_bus);
     auto sw = ini.scheduler;
     foxburrow::v2::ScoringWeights wts;
@@ -408,6 +408,7 @@ int main(int argc, char** argv) {
     v2_driver.stop();
     foxburrow::PinnedHostCache::instance().detach();
     foxburrow::DemandTracker::instance().detach();
+    foxburrow::v2::WorkQueue::instance().detach_stage_bus();
     foxburrow::v2::WorkQueue::instance().detach();
     return 0;
 }

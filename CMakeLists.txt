@@ -139,13 +139,13 @@ add_library(foxburrow_core STATIC
     src/birefnet_swin.cpp
     src/bgremover_cache.cpp
     src/image_ops.cpp
-    src/job_store.cpp
     src/joycaption.cpp
     src/nf4.cpp
     src/nf4_kernel.cu
     src/flux2_dit.cpp
     src/flux2_vae.cpp
     src/flux2_pipeline.cpp
+    src/progress.cpp
     src/sdxl_helpers.cpp
     src/stage.cpp
     src/stage_peak_meter.cpp

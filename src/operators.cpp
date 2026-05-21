@@ -2,7 +2,6 @@
 
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/clip_l.hpp"
-#include "foxburrow/job_store.hpp"
 #include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/regional.hpp"
 #include "foxburrow/tiled_vae.hpp"

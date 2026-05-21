@@ -3,7 +3,7 @@
 #include "foxburrow/flow_match_sampler.hpp"
 #include "foxburrow/noise_blend.hpp"
 #include "foxburrow/flux_vae.hpp"
-#include "foxburrow/job_store.hpp"        // for report_step()
+#include "foxburrow/progress.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
@@ -843,6 +843,17 @@ void ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
 }
 
 GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
+    // The monolithic path: run every stage on this pipeline's GPU,
+    // in sequence. The v2 Stage scheduler can call the per-phase
+    // slices below to spread the same work across multiple GPUs.
+    auto text_hidden = stage_text_encode(req);
+    auto x_init      = stage_init_latent(req);
+    auto x_final     = stage_dit_sample(req, text_hidden, x_init);
+    auto img         = stage_vae_decode(req, x_final);
+    return stage_pack_image(req, img);
+}
+
+torch::Tensor ZImagePipeline::stage_text_encode(const GenerateRequest& req) {
     c10::cuda::CUDAGuard guard(impl_->device);
     torch::NoGradGuard no_grad;
 
@@ -851,7 +862,6 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
     }
 
     const auto device = impl_->device;
-    const auto dtype  = impl_->inference_dtype;
 
     // ---- 1) Tokenize + encode text ----
     spdlog::info("[{}] Z-Image: tokenizing prompt ({} chars)",
@@ -887,6 +897,18 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
                      h32.mean().item<float>(), h32.std().item<float>(),
                      h32.min().item<float>(), h32.max().item<float>());
     }
+    return text_hidden;
+}
+
+torch::Tensor ZImagePipeline::stage_init_latent(const GenerateRequest& req) {
+    c10::cuda::CUDAGuard guard(impl_->device);
+    torch::NoGradGuard no_grad;
+
+    if (req.width % 16 != 0 || req.height % 16 != 0) {
+        throw std::invalid_argument("Z-Image: width/height must be multiples of 16");
+    }
+
+    const auto device = impl_->device;
 
     // ---- 2) Build initial latent noise ----
     const int64_t H_lat = req.height / 8;
@@ -917,10 +939,26 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
                      ? std::string(" subseed=") + std::to_string(req.subseed)
                        + " strength=" + std::to_string(req.subseed_strength)
                      : "");
+    return x;
+}
+
+torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateRequest& req,
+                                               const torch::Tensor& text_hidden,
+                                               const torch::Tensor& x_init)
+{
+    c10::cuda::CUDAGuard guard(impl_->device);
+    torch::NoGradGuard no_grad;
+
+    const auto device = impl_->device;
+    const auto dtype  = impl_->inference_dtype;
+    const int64_t H_lat = req.height / 8;
+    const int64_t W_lat = req.width  / 8;
 
     // The encoded prompt is tiny ([1,T,2560] bf16, ~70 KiB) — keep it on the
     // GPU but free the 7.6 GiB Qwen3 weights before loading the 11.7 GiB DiT.
     impl_->unload_qwen();
+
+    auto x = x_init;
 
     // ---- 3) Flow-match Euler sampling ----
     auto& dit = impl_->load_dit();
@@ -994,6 +1032,16 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
 
     // Before VAE decode, free the 11.7 GiB DiT — the latent is small.
     impl_->unload_dit();
+    return x_final;
+}
+
+torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateRequest& req,
+                                               const torch::Tensor& x_final)
+{
+    c10::cuda::CUDAGuard guard(impl_->device);
+    torch::NoGradGuard no_grad;
+
+    const auto device = impl_->device;
 
     // ---- 4) VAE decode (auto-tile based on available VRAM) ----
     auto& vae = impl_->load_vae();
@@ -1068,7 +1116,12 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
     }
+    return img;
+}
 
+GeneratedImage ZImagePipeline::stage_pack_image(const GenerateRequest& req,
+                                                const torch::Tensor& img)
+{
     // ---- 5) Pack to uint8 RGB ----
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
     auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();

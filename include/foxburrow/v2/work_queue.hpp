@@ -18,6 +18,10 @@
 #include <unordered_set>
 #include <vector>
 
+namespace foxburrow {
+class StageBus;
+}
+
 namespace foxburrow::v2 {
 
 // Result of a Stage's output publication, looked up by downstream
@@ -41,6 +45,14 @@ public:
     void attach(EventBus& bus);
     void detach();
 
+    // Wire to the shared StageBus so admit_stage_dag can pre-declare
+    // every Stage's output slots (consumer counts come from
+    // OutputDecl). Without this, publish() finds refcount=0 and drops
+    // the tensor — which then surfaces as "Expected a proper Tensor
+    // but got None" in the downstream stage's take().
+    void attach_stage_bus(foxburrow::StageBus& bus);
+    void detach_stage_bus();
+
     // ------- Job submission (HTTP / WS / REST handlers) -------
     void submit(std::shared_ptr<Job> job);
     void cancel(const JobId& id);
@@ -61,6 +73,9 @@ public:
 
     // Scheduler-facing iteration.
     std::vector<std::shared_ptr<Job>>   jobs_needing_placement() const;
+    // Composite Jobs (decomposes()==true) waiting for the scheduler to
+    // call Pipeline::decompose + admit_stage_dag.
+    std::vector<std::shared_ptr<Job>>   jobs_needing_decomposition() const;
     std::vector<std::shared_ptr<Stage>> ready_stages() const;
     std::vector<std::shared_ptr<Stage>> stages_of(const JobId& job_id) const;
 
@@ -94,7 +109,8 @@ private:
     // job_id → stage_ids in that job (for cascade-fail + cleanup)
     std::unordered_map<JobId, std::vector<StageId>> stages_by_job_;
 
-    EventBus* bus_ = nullptr;
+    EventBus*               bus_       = nullptr;
+    foxburrow::StageBus*    stage_bus_ = nullptr;
 
     // Internal: check if a stage's inputs are all satisfied (publisher
     // exists + has published the referenced slot).

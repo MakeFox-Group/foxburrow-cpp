@@ -2,6 +2,8 @@
 
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/v2/job.hpp"
+#include "foxburrow/v2/pipeline.hpp"
 #include "foxburrow/v2/work_queue.hpp"
 
 #include <spdlog/spdlog.h>
@@ -64,6 +66,37 @@ void SchedulerDriver::loop() {
         }
 
         auto& wq = WorkQueue::instance();
+
+        // Composite Jobs that need decomposition into a Stage DAG.
+        // Per ARCHITECTURE.md §1.7 + §1.8: when a Generate (composite)
+        // Job is submitted, the scheduler calls the family's
+        // Pipeline::decompose() and admits the resulting DAG to the
+        // queue, then individual Stages become Ready and place() as
+        // their inputs satisfy.
+        for (auto& j : wq.jobs_needing_decomposition()) {
+            std::shared_ptr<Pipeline> pipe;
+            auto* gj = dynamic_cast<GenerateJob*>(j.get());
+            if (gj) {
+                pipe = PipelineRegistry::instance().for_family(gj->family());
+            }
+            if (!pipe) {
+                wq.on_job_failed(j->id(),
+                    "no Pipeline registered for the job's family");
+                continue;
+            }
+            try {
+                PipelineCtx ctx{j->id(), j->sched_class()};
+                auto stages = pipe->decompose(*j, ctx);
+                wq.admit_stage_dag(j->id(), std::move(stages));
+                // Job moves from Queued to Running once stages are
+                // admitted; the JobDone event fires when the final
+                // stage marks the Job done.
+                j->set_state(JobState::Running);
+            } catch (const std::exception& e) {
+                wq.on_job_failed(j->id(),
+                    std::string("decompose failed: ") + e.what());
+            }
+        }
 
         // Atomic Jobs that need placement.
         for (auto& j : wq.jobs_needing_placement()) {

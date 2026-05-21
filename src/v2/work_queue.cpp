@@ -1,5 +1,7 @@
 #include "foxburrow/v2/work_queue.hpp"
 
+#include "foxburrow/stage.hpp"
+
 #include <spdlog/spdlog.h>
 
 namespace foxburrow::v2 {
@@ -23,6 +25,11 @@ void WorkQueue::reset_for_tests() {
 
 void WorkQueue::attach(EventBus& bus) { bus_ = &bus; }
 void WorkQueue::detach()              { bus_ = nullptr; }
+
+void WorkQueue::attach_stage_bus(foxburrow::StageBus& bus) {
+    stage_bus_ = &bus;
+}
+void WorkQueue::detach_stage_bus() { stage_bus_ = nullptr; }
 
 void WorkQueue::submit(std::shared_ptr<Job> job) {
     if (!job) return;
@@ -68,6 +75,16 @@ void WorkQueue::admit_stage_dag(const JobId& job_id,
         bk.stage = s;
         stages_[sid] = std::move(bk);
         by_job.push_back(sid);
+        // Pre-declare every output slot on the shared StageBus with
+        // its consumer count. Without this, publish() finds refcount=0
+        // and drops the tensor; the downstream stage's take() then
+        // sees an undefined tensor.
+        if (stage_bus_) {
+            auto& last = stages_[sid].stage;
+            for (const auto& decl : last->outputs()) {
+                stage_bus_->declare(last->id(), decl.slot, decl.consumer_count);
+            }
+        }
     }
     // Mark inputs-less stages Ready.
     for (auto& s : stages) {
@@ -111,6 +128,21 @@ std::vector<std::shared_ptr<Job>> WorkQueue::jobs_needing_placement() const {
     for (const auto& [id, j] : jobs_) {
         if (j->state() == JobState::Queued && !j->decomposes()) {
             out.push_back(j);
+        }
+    }
+    return out;
+}
+
+std::vector<std::shared_ptr<Job>> WorkQueue::jobs_needing_decomposition() const {
+    std::vector<std::shared_ptr<Job>> out;
+    std::lock_guard lk(mu_);
+    for (const auto& [id, j] : jobs_) {
+        if (j->state() == JobState::Queued && j->decomposes()) {
+            // Decomposed yet? Track via the stages_by_job_ map — if it
+            // already has an entry the DAG was admitted.
+            if (stages_by_job_.find(id) == stages_by_job_.end()) {
+                out.push_back(j);
+            }
         }
     }
     return out;

@@ -99,8 +99,12 @@ add_library(foxburrow_core STATIC
     src/clip_g.cpp
     src/clip_l.cpp
     src/component_manager.cpp
+    src/cost_model.cpp
     src/dispatcher.cpp
     src/dtype.cpp
+    src/event_bus.cpp
+    src/gpu.cpp
+    src/gpus.cpp
     src/file_cache.cpp
     src/fp_cache.cpp
     src/http_server.cpp
@@ -318,6 +322,36 @@ target_link_libraries(foxburrowd PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads
+)
+
+add_executable(test_event_bus src/test_event_bus.cpp)
+target_link_libraries(test_event_bus PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_event_bus PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_gpu src/test_gpu.cpp)
+target_link_libraries(test_gpu PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_gpu PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_cost_model src/test_cost_model.cpp)
+target_link_libraries(test_cost_model PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+target_compile_options(test_cost_model PRIVATE
+    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(bw_bench src/bw_bench.cpp)

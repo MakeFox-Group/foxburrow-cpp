@@ -1,0 +1,129 @@
+// Gpu — first-class object representing one CUDA device.
+//
+// One instance per enabled CUDA device, owned by Gpus (see gpus.hpp).
+// Replaces the ad-hoc `Dispatcher::Worker` struct's "what is this device?"
+// surface. State is observable (Online/Offline + Busy/Ready), and every
+// transition publishes an event on the supplied EventBus.
+//
+// Step 0 scope: identity + status + memory accounting + NUMA detection +
+// thermal/power stubs. The execution surface (run(Job&), run(Stage&)) and
+// the residency surface (load/evict, registry) land in Step 1.
+//
+// Thread-safety:
+//   - power_status / busy_status / offline_reason / error_count
+//       lock-free reads of atomics.
+//   - go_online / go_offline / set_busy / set_ready
+//       safe from any thread; serialised by an internal mutex.
+//   - free_vram_bytes / temperature_c / power_draw_watts
+//       direct CUDA/NVML calls; thread-safe.
+
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+#include <cuda_runtime.h>
+#include <torch/torch.h>
+
+namespace foxburrow {
+
+class EventBus;
+
+// Coarse architecture family for kernel-registry dispatch.
+// (Specific compute capability is still available via Gpu::compute_capability.)
+enum class GpuArch : std::uint8_t {
+    Unknown   = 0,
+    Pascal    = 60,  // sm_60..62
+    Volta     = 70,  // sm_70
+    Turing    = 75,  // sm_75
+    Ampere    = 80,  // sm_80..86
+    Ada       = 89,  // sm_89 (RTX 40-series)
+    Hopper    = 90,  // sm_90
+    Blackwell = 120, // sm_120 (RTX 50-series)
+};
+
+std::string_view to_string(GpuArch a);
+
+class Gpu {
+public:
+    enum class Power : std::uint8_t { Online, Offline };
+    enum class Busy  : std::uint8_t { Ready,  Busy };
+
+    // Constructed by Gpus during init. Not for direct use.
+    Gpu(int index, std::string uuid, std::string name,
+        cudaDeviceProp props, EventBus* bus);
+
+    // Move-only.
+    Gpu(Gpu&&) noexcept;
+    Gpu& operator=(Gpu&&) noexcept;
+    Gpu(const Gpu&) = delete;
+    Gpu& operator=(const Gpu&) = delete;
+    ~Gpu();
+
+    // ------- Identity -------
+    int                 index()                  const { return index_; }
+    const std::string&  uuid()                   const { return uuid_; }
+    const std::string&  name()                   const { return name_; }
+    torch::Device       device()                 const { return torch::Device(torch::kCUDA, index_); }
+    GpuArch             arch()                   const { return arch_; }
+    int                 compute_capability()     const { return cc_; }  // 89, 120, ...
+    const cudaDeviceProp& properties()           const { return props_; }
+
+    // ------- Status -------
+    Power               power_status()           const { return power_.load(std::memory_order_acquire); }
+    Busy                busy_status()            const { return busy_.load(std::memory_order_acquire); }
+    std::string         offline_reason()         const;
+    std::int64_t        error_count()            const { return error_count_.load(std::memory_order_acquire); }
+    std::chrono::steady_clock::time_point last_error_at() const;
+
+    // ------- Memory (true values via CUDA APIs) -------
+    std::size_t         total_vram_bytes()       const;
+    std::size_t         free_vram_bytes()        const;
+    std::size_t         reserved_vram_bytes()    const;  // cuDNN ws + ctx
+    std::size_t         resident_model_bytes()   const { return 0; }  // Step 1: real
+
+    // ------- NUMA -------
+    int                 cpu_numa_node()          const { return numa_node_; }
+
+    // ------- Thermal / power (Step 2: NVML; for now: stubs) -------
+    int                 temperature_c()          const { return 0; }
+    int                 power_draw_watts()       const { return 0; }
+    bool                throttled_now()          const { return false; }
+
+    // ------- Lifecycle (publishes events) -------
+    void                go_offline(std::string reason);
+    void                go_online();
+    void                set_busy();
+    void                set_ready();
+
+    // Bump the per-GPU error counter without changing power state.
+    void                record_error();
+
+private:
+    int                 index_;
+    std::string         uuid_;
+    std::string         name_;
+    cudaDeviceProp      props_{};
+    GpuArch             arch_ = GpuArch::Unknown;
+    int                 cc_   = 0;
+    int                 numa_node_ = -1;
+
+    EventBus*           bus_ = nullptr;  // nullable for tests; not owned
+
+    std::atomic<Power>  power_{Power::Online};
+    std::atomic<Busy>   busy_{Busy::Ready};
+    std::atomic<std::int64_t> error_count_{0};
+
+    mutable std::mutex  state_mu_;
+    std::string         offline_reason_;
+    std::chrono::steady_clock::time_point last_error_at_{};
+
+    static GpuArch arch_from_cc(int major, int minor);
+    static int     read_numa_node(int cuda_index);
+};
+
+}  // namespace foxburrow

@@ -1,0 +1,192 @@
+#include "foxburrow/gpu.hpp"
+
+#include "foxburrow/event_bus.hpp"
+#include "foxburrow/events.hpp"
+
+#include <cuda_runtime.h>
+
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <spdlog/spdlog.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+namespace foxburrow {
+
+std::string_view to_string(GpuArch a) {
+    switch (a) {
+        case GpuArch::Pascal:    return "Pascal";
+        case GpuArch::Volta:     return "Volta";
+        case GpuArch::Turing:    return "Turing";
+        case GpuArch::Ampere:    return "Ampere";
+        case GpuArch::Ada:       return "Ada";
+        case GpuArch::Hopper:    return "Hopper";
+        case GpuArch::Blackwell: return "Blackwell";
+        default:                 return "Unknown";
+    }
+}
+
+GpuArch Gpu::arch_from_cc(int major, int minor) {
+    int cc = major * 10 + minor;
+    if (cc >= 120) return GpuArch::Blackwell;
+    if (cc >= 90)  return GpuArch::Hopper;
+    if (cc == 89)  return GpuArch::Ada;
+    if (cc >= 80)  return GpuArch::Ampere;
+    if (cc == 75)  return GpuArch::Turing;
+    if (cc >= 70)  return GpuArch::Volta;
+    if (cc >= 60)  return GpuArch::Pascal;
+    return GpuArch::Unknown;
+}
+
+int Gpu::read_numa_node(int cuda_index) {
+    // /sys/bus/pci/devices/<bus_id>/numa_node
+    // bus_id from cudaDeviceGetPCIBusId is "0000:65:00.0"
+    char busid[32]{};
+    if (cudaDeviceGetPCIBusId(busid, sizeof(busid), cuda_index)
+        != cudaSuccess) {
+        return -1;
+    }
+
+    // Lowercase the bus id (sysfs paths use lowercase).
+    for (auto* p = busid; *p; ++p) {
+        if (*p >= 'A' && *p <= 'Z') *p = static_cast<char>(*p - 'A' + 'a');
+    }
+
+    std::string path = "/sys/bus/pci/devices/" + std::string(busid) + "/numa_node";
+    std::ifstream f(path);
+    if (!f) return -1;
+    int node = -1;
+    f >> node;
+    // Linux returns -1 for devices on single-node systems. Map to 0 so
+    // the scheduler treats it as "the only node" rather than "unknown".
+    return node < 0 ? 0 : node;
+}
+
+Gpu::Gpu(int index, std::string uuid, std::string name,
+         cudaDeviceProp props, EventBus* bus)
+    : index_(index),
+      uuid_(std::move(uuid)),
+      name_(std::move(name)),
+      props_(props),
+      arch_(arch_from_cc(props.major, props.minor)),
+      cc_(props.major * 10 + props.minor),
+      numa_node_(read_numa_node(index)),
+      bus_(bus) {}
+
+Gpu::Gpu(Gpu&& other) noexcept
+    : index_(other.index_),
+      uuid_(std::move(other.uuid_)),
+      name_(std::move(other.name_)),
+      props_(other.props_),
+      arch_(other.arch_),
+      cc_(other.cc_),
+      numa_node_(other.numa_node_),
+      bus_(other.bus_),
+      power_(other.power_.load()),
+      busy_(other.busy_.load()),
+      error_count_(other.error_count_.load()) {
+    std::lock_guard<std::mutex> lk(other.state_mu_);
+    offline_reason_ = std::move(other.offline_reason_);
+    last_error_at_  = other.last_error_at_;
+}
+
+Gpu& Gpu::operator=(Gpu&& other) noexcept {
+    if (this == &other) return *this;
+    index_     = other.index_;
+    uuid_      = std::move(other.uuid_);
+    name_      = std::move(other.name_);
+    props_     = other.props_;
+    arch_      = other.arch_;
+    cc_        = other.cc_;
+    numa_node_ = other.numa_node_;
+    bus_       = other.bus_;
+    power_.store(other.power_.load());
+    busy_.store(other.busy_.load());
+    error_count_.store(other.error_count_.load());
+    std::lock_guard<std::mutex> lk(other.state_mu_);
+    offline_reason_ = std::move(other.offline_reason_);
+    last_error_at_  = other.last_error_at_;
+    return *this;
+}
+
+Gpu::~Gpu() = default;
+
+std::string Gpu::offline_reason() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return offline_reason_;
+}
+
+std::chrono::steady_clock::time_point Gpu::last_error_at() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return last_error_at_;
+}
+
+std::size_t Gpu::total_vram_bytes() const {
+    return static_cast<std::size_t>(props_.totalGlobalMem);
+}
+
+std::size_t Gpu::free_vram_bytes() const {
+    c10::cuda::CUDAGuard guard(static_cast<int8_t>(index_));
+    std::size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
+    return free_b;
+}
+
+std::size_t Gpu::reserved_vram_bytes() const {
+    // Step 0 stub. Step 1's EvictionPlanner consults libtorch's allocator
+    // stats (the StatArray scope differs across libtorch versions; pin
+    // the right index when wiring it up). Until then, callers should
+    // treat free_vram_bytes() as the true headroom.
+    return 0;
+}
+
+void Gpu::go_offline(std::string reason) {
+    Power prev = power_.exchange(Power::Offline, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        offline_reason_ = std::move(reason);
+        last_error_at_  = std::chrono::steady_clock::now();
+    }
+    error_count_.fetch_add(1, std::memory_order_acq_rel);
+    if (prev != Power::Offline && bus_) {
+        bus_->publish(GpuOffline{index_, offline_reason()});
+    }
+}
+
+void Gpu::go_online() {
+    Power prev = power_.exchange(Power::Online, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        offline_reason_.clear();
+    }
+    if (prev != Power::Online && bus_) {
+        bus_->publish(GpuOnline{index_});
+    }
+}
+
+void Gpu::set_busy() {
+    Busy prev = busy_.exchange(Busy::Busy, std::memory_order_acq_rel);
+    if (prev != Busy::Busy && bus_) {
+        bus_->publish(GpuBusy{index_});
+    }
+}
+
+void Gpu::set_ready() {
+    Busy prev = busy_.exchange(Busy::Ready, std::memory_order_acq_rel);
+    if (prev != Busy::Ready && bus_) {
+        bus_->publish(GpuReady{index_});
+    }
+}
+
+void Gpu::record_error() {
+    error_count_.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lk(state_mu_);
+    last_error_at_ = std::chrono::steady_clock::now();
+}
+
+}  // namespace foxburrow

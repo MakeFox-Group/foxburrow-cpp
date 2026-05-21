@@ -6,6 +6,7 @@
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/noise_blend.hpp"
 #include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/regional.hpp"
@@ -583,22 +584,30 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         seed = (static_cast<int64_t>(rd()) << 32) | rd();
         if (seed < 0) seed = -seed;
     }
+    // Per-call CUDA generator (matches Z-Image / Flux2 — isolates this
+    // request's noise from any other RNG-consuming ops that ran on the
+    // same device, including the VAE encode above when img2img/inpaint
+    // is active). torch::manual_seed kept as a belt-and-suspenders fallback
+    // for any libtorch path that still consults the global RNG.
     torch::manual_seed(static_cast<uint64_t>(seed));
+    auto gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(seed));
 
     torch::Tensor x;
     if (resume_mode) {
         // No base sample to seed — x stays empty (unused below in resume).
     } else if (init_latent.defined()) {
-        // img2img: x_init = init_latent + noise * sigma_start.
-        auto noise = torch::randn({1, 4, H_latent, W_latent},
-                                  torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        // img2img / inpaint: x_init = init_latent + noise * sigma_start.
+        auto noise = foxburrow::build_init_noise_for(gen,
+            req.subseed, req.subseed_strength,
+            {1, 4, H_latent, W_latent}, device);
         const double sigma_start = sigmas[0].item<double>();
         x = init_latent.to(torch::kFloat32) + noise * sigma_start;
         x = x.to(dtype);
     } else {
         // t2i: pure noise at sigma_max.
-        x = torch::randn({1, 4, H_latent, W_latent},
-                         torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        x = foxburrow::build_init_noise_for(gen,
+            req.subseed, req.subseed_strength,
+            {1, 4, H_latent, W_latent}, device);
         // k-diffusion convention: scale initial noise by sigma_max.
         x = x * sigmas[0].item<double>();
         x = x.to(dtype);

@@ -723,7 +723,6 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // and emits a single job_event.
     torch::Tensor x_final;
     if (!resume_mode) {
-        report_active_stage(device, PipelineStage::Generating);
         RegionalScope rscope(regional_attn ? &rstate : nullptr);
         x_final = sample(sampler_choice, x, sigmas, denoise,
                          /*generator=*/nullptr,
@@ -1033,7 +1032,6 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // 6) Re-sample from the noised hires latent through the truncated schedule.
         //    Hires-fix uses the same sampler the user picked for the base pass.
         // Hires denoise runs on the local card (UNet was just reloaded above).
-        report_active_stage(device, PipelineStage::Refining);
         x_final = sample(sampler_choice, x_hr, sigmas_hr, denoise,
                          /*generator=*/nullptr, /*eta=*/1.0, /*s_noise=*/1.0);
         out_width  = hr_width;

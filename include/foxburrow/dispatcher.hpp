@@ -3,12 +3,10 @@
 #include "foxburrow/component_manager.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/file_cache.hpp"
-#include "foxburrow/job.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
-#include "foxburrow/stage_scheduler.hpp"
 #include "foxburrow/tokenization.hpp"
 #include "foxburrow/vram_registry.hpp"
 
@@ -18,15 +16,14 @@
 #include <torch/torch.h>
 
 #include <atomic>
-#include <condition_variable>
-#include <deque>
 #include <filesystem>
-#include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -118,47 +115,12 @@ public:
     Dispatcher(const Dispatcher&) = delete;
     Dispatcher& operator=(const Dispatcher&) = delete;
 
-    // Submit a job. worker_index < 0 → pick shortest queue (load-balance).
-    // worker_index >= 0 → submit specifically to that GPU. Throws
-    // std::out_of_range if index is invalid.
-    std::future<GeneratedImage> submit(GenerateRequest req, int worker_index = -1,
-                                       std::string job_id = "");
-
-    // Stage-DAG variant of submit. Routes the request to the named worker
-    // but tells the worker_loop to invoke `invoke(pipe, req)` instead of
-    // the default `pipe->generate(req)`. Used by SDXLStageJobCtx to
-    // dispatch stage 1 (generate_base_only) and stage 2
-    // (generate_hires_from_image) through the same per-worker setup
-    // plumbing (model bundle resolution, LoRA stack, progress hooks,
-    // active-stage hooks) without forking the loop's setup logic.
-    //
-    // Batching is disabled for custom-invoke jobs — each one represents
-    // a discrete stage with its own input dependencies. worker_index
-    // must be >= 0; we do NOT auto-pick because the StageScheduler has
-    // already placed this stage.
-    std::future<GeneratedImage> submit_with_invoke(
-        GenerateRequest req,
-        std::function<GeneratedImage(Pipeline*, const GenerateRequest&)> invoke,
-        int worker_index,
-        std::string job_id = "");
-
-    // SYNCHRONOUS generate — runs on the CALLER thread, bypasses the
-    // legacy worker_loop's queue+future dance. The caller MUST be the
-    // unique writer to this GPU (the only invariant the legacy
-    // worker_loop maintains by being the only thread that dequeues
-    // jobs). The redesign's per-Gpu runner is such a unique writer;
-    // it calls this directly instead of going through submit_with_invoke
-    // (which was unstable under repeated v2 calls — second call
-    // produced unrelated output, third hung).
-    //
-    // Does the same setup the legacy worker_loop does: model resolve,
-    // pipeline ensure, bundle resolve, LoRA resolve, per-card defaults
-    // applied, then invokes pipe->generate(req). No batching, no
-    // progress hooks, no JobStore touches.
+    // SYNCHRONOUS generate — runs on the CALLER thread. The caller MUST
+    // be the unique writer to this GPU (the foxburrow GpuRunner is such
+    // a unique writer). Does the same setup the legacy worker_loop used
+    // to do: model resolve, pipeline ensure, bundle resolve, LoRA resolve,
+    // per-card defaults applied, then invokes pipe->generate(req).
     GeneratedImage generate_direct(int worker_index, GenerateRequest req);
-
-    // Sum of queue depths across all workers.
-    std::size_t queue_size() const;
 
     // Per-GPU status snapshot for the /gpus endpoint.
     struct WorkerStatus {
@@ -270,35 +232,6 @@ public:
         const SafetensorsFile* vae_file,
         const std::string& vae_prefix) const;
 
-    // ---- Async job plumbing ------------------------------------------------
-    //
-    // The Scheduler routes async (foxburrow::Job) work by:
-    //   1. assigned()  → bookkeeping + transition to Assigned
-    //   2. enqueue_async(worker_index, job_id) → wakes worker's async thread
-    //
-    // The worker's async thread drains its queue, looks up the Job in the
-    // global JobStore, runs the appropriate op, and writes the result back.
-    // This runs in parallel with the legacy worker_loop (which still serves
-    // sync /generate). Both threads share the GPU; libtorch's allocator
-    // serializes them at the CUDA driver layer.
-
-    void enqueue_async(int worker_index, std::string job_id);
-
-    // Per-worker async-queue depth (for /capacity).
-    std::size_t async_queue_depth(int worker_index) const;
-    // Sum across all workers.
-    std::size_t async_queue_total() const;
-
-    // Snapshot of one worker's async-queue contents — used by the Router
-    // to compute predicted-free-time for placement decisions. Copies the
-    // job ids out under the worker's lock so the caller doesn't race
-    // mutations.
-    struct AsyncQueueInfo {
-        std::vector<std::string> queued_job_ids;
-        bool busy = false;
-    };
-    AsyncQueueInfo async_queue_info(int worker_index) const;
-
     // Snapshot for /status.
     ModelRegistry& registry() { return *registry_; }
     const ModelRegistry& registry() const { return *registry_; }
@@ -311,28 +244,6 @@ public:
     VRAMRegistry* vram_registry(int worker_index);
 
 private:
-    struct Job {
-        GenerateRequest req;
-        std::promise<GeneratedImage> result;
-        // Carries the JobStore id when an async caller has one. Worker
-        // loop publishes it as the thread-local progress hook target so
-        // the pipeline's per-step reports flow to set_progress(id, pct).
-        // Empty for legacy direct-submit paths (no live progress).
-        std::string job_id;
-        // Stage-DAG entry point. When non-null, the worker_loop invokes
-        // this callable instead of the default SDXLPipeline::generate(req)
-        // so the same job/pipeline plumbing (model bundle resolution, LoRA
-        // setup, progress + active-stage hooks) can run base-only,
-        // hires-from-image, or any future phase function. nullptr means
-        // legacy path: pipe->generate(req).
-        //
-        // Batching with peers is disabled when custom_invoke is set —
-        // the closure represents a specific stage with its own input
-        // dependencies, not a fungible Generate request. The worker_loop
-        // collapses queue scanning to size-1 batches for these jobs.
-        std::function<GeneratedImage(Pipeline*, const GenerateRequest&)> custom_invoke;
-    };
-
     struct Worker {
         Worker(int idx, torch::Device d, GpuConfig g, Dispatcher* p)
             : index(idx), device(d), gpu(std::move(g)),
@@ -340,103 +251,40 @@ private:
         int index;
         torch::Device device;
         GpuConfig gpu;
-        std::thread thread;
-        std::thread async_thread;
-        std::thread stage_thread;
 
         // Per-device VRAM registry — single source of truth for what's
-        // resident on this card. Created in the constructor; installed in
-        // the global registry table at Dispatcher construction so aux
-        // caches loading on this device can find it.
+        // resident on this card.
         std::unique_ptr<VRAMRegistry> vram;
 
-        // Z-Image pipeline is single-instance per worker (no multi-bundle
-        // co-residence in v1). Indexed by family for backwards compat.
+        // Z-Image / Flux2 pipelines (single-instance per worker).
         std::unordered_map<ModelFamily, std::unique_ptr<Pipeline>> pipelines;
         ModelFamily current_family = ModelFamily::Unknown;
 
-        // SDXL pipelines, one per resident checkpoint. The VRAMRegistry's
-        // LRU eviction reclaims VRAM from old checkpoints when a new one
-        // doesn't fit alongside the working set. Keyed by checkpoint
-        // short-name (matches ModelEntry::name).
+        // SDXL pipelines, one per resident checkpoint. VRAMRegistry's
+        // LRU eviction reclaims VRAM from old checkpoints.
         std::unordered_map<std::string, std::unique_ptr<SDXLPipeline>> sdxl_pipelines;
 
-        // Per-worker legacy job queue + sync. Each worker pops only from its
-        // own queue so a /gpu/N/generate request is guaranteed to run on N.
-        mutable std::mutex q_mu;
-        std::condition_variable q_cv;
-        std::deque<Job> queue;
-
-        // Async job queue — drained by async_thread. Stores job_ids; the
-        // actual Job lives in the global JobStore. The Scheduler pushes here
-        // after routing.
-        mutable std::mutex async_mu;
-        std::condition_variable async_cv;
-        std::deque<std::string> async_queue;
-        std::atomic<bool> async_busy{false};
-
         // ---- Worker health ----
-        // Healthy  : default; accepts work
-        // Quarantined: an unrecoverable error fired on the last job (OOM
-        //              that even hard_teardown couldn't fix, a CUDA driver
-        //              error, etc.). Stops accepting new work; every
-        //              dequeued job fails immediately with "device down".
-        //              Capability advertisement to the bot drops to zero so
-        //              the bot stops routing here within one push interval.
-        //              ONLY cleared by recover_from_quarantine() after a
-        //              successful health-probe forward.
+        // The foxburrow scheduler reads `Quarantined` to mask a card from
+        // capacity counts. State is updated externally by the runner /
+        // future recovery flow (currently always Healthy).
         enum class Health : int { Healthy = 0, Quarantined = 1 };
         std::atomic<Health> health{Health::Healthy};
-        // Reason string captured when health flipped to Quarantined.
-        // Read-only after the transition; reset on recovery. Guarded by
-        // health_reason_mu so concurrent readers (status broadcast)
-        // see a consistent string.
         mutable std::mutex health_reason_mu;
         std::string health_reason;
-        // When the worker entered Quarantined state — for the bot to
-        // surface to operators and for the recovery thread to throttle
-        // retries.
         std::chrono::steady_clock::time_point health_quarantined_at{};
-        // Recovery thread + its wake condvar. Sleeps until health flips
-        // to Quarantined (or 30 s elapse as a fallback); then runs
-        // hard_teardown → emptyCache → small-tensor probe. On success,
-        // flips Health back to Healthy and pings the status broadcaster.
-        std::thread health_recovery_thread;
-        mutable std::mutex health_mu;
-        std::condition_variable health_cv;
 
-        // ---- Tagger fast-path (moderation pipeline) ----
-        // A separate lane just for tag jobs. Runs on its own thread + CUDA
-        // stream so it can execute concurrently with the main lane (SDXL /
-        // upscale / etc.). The central Dispatcher::tagger_dispatch_thread_
-        // assigns one job at a time by writing into `tagger_assigned` and
-        // notifying `tagger_cv`. After execution the worker clears
-        // `tagger_busy` and wakes the dispatcher.
-        std::thread tagger_thread;
-        mutable std::mutex tagger_mu;
-        std::condition_variable tagger_cv;
-        std::optional<std::string> tagger_assigned;     // job_id when work pending
-        std::atomic<bool> tagger_busy{false};
-        // The set of tagger model names this worker has eagerly loaded
-        // (pinned in INI). Static after dispatcher construction; readers
-        // hold no lock since it's only mutated at startup.
+        // Taggers eager-loaded at startup. Used by Tag capacity gating
+        // (a "tags"-capable card with no pinned tagger is dark).
         std::set<std::string> tagger_models_loaded;
 
+        // Wired by Dispatcher::generate_direct (set true around
+        // pipe->generate). Read by worker_statuses.
         std::atomic<bool> busy{false};
 
-        // Count of Generate jobs routed to this worker via the stage
-        // scheduler. Bumped in submit_generate_via_stages, decremented
-        // in on_stage_job_done. The scheduler's route() reads it to
-        // balance new dispatches across workers — without this counter
-        // the scheduler can't see "load" until the stage_thread actually
-        // pulls the stage off the queue (after the previous one
-        // completes), so 4 simultaneous /generate calls all routed to
-        // the same warm worker before any of them started.
-        std::atomic<int> stage_pending{0};
-        // True while this worker is the dedicated TRT-builder for its arch
-        // (one worker per unique sm_arch × sm_count, picked at startup). The
-        // request router skips warming-up workers; queued jobs targeted at
-        // them block until the build completes.
+        // Reserved for cards that perform startup warmup work (TRT was
+        // retired but the flag is still surfaced as `warming_up` in the
+        // /status snapshot and the foxburrow scheduler).
         std::atomic<bool> warming_up{false};
         std::atomic<std::uint64_t> jobs_completed{0};
 
@@ -446,21 +294,6 @@ private:
 
         Dispatcher* parent;
     };
-
-    void worker_loop(Worker* w);
-    void async_loop(Worker* w);
-    void tagger_worker_loop(Worker* w);
-    void tagger_dispatch_loop();
-
-    // Worker-health management. quarantine_worker() flips a worker into
-    // a state where it advertises zero capacity (so the bot stops
-    // routing here) and immediately fails any further dequeued jobs.
-    // worker_recovery_loop() runs on a dedicated thread per worker and
-    // is the ONLY path back to Healthy: it tears down all non-pinned
-    // resident models, drains the caching allocator, and runs a small
-    // probe op; success → Healthy + broadcaster dirty. See Worker::Health.
-    void quarantine_worker(Worker* w, const std::string& reason);
-    void worker_recovery_loop(Worker* w);
 
 public:
     // Install a callback fired whenever something happens that
@@ -478,18 +311,6 @@ private:
     std::function<void()> status_dirty_hook_;
 
 public:
-    // ---- Tagger fast-path public API ----
-    // Submit a tag job to the central tagger queue. Returns the chosen
-    // worker index (only for diagnostics; the caller polls JobStore for
-    // completion). Throws std::runtime_error with a clear message if no
-    // GPU is configured for tagging at all (no taggers in any
-    // pinned_models). The actual model is resolved from the request's
-    // tagger_name; if empty, the first globally-pinned tagger is picked.
-    //
-    // The dispatcher routes inside its own thread. Submit just appends
-    // to the central queue and wakes the dispatcher.
-    void enqueue_tag(std::string job_id);
-
     // True iff at least one GPU has a pinned tagger model. Cheap.
     bool tagging_available() const;
 
@@ -517,7 +338,9 @@ public:
     // generate/img2img count cards able to host an SDXL or Z-Image
     // pipeline (sdxl or zimage capability). Workers currently `!enabled`
     // are excluded.
-    std::size_t max_concurrent(JobKind k) const;
+    // Kind: "generate" / "upscale" / "tag" / "bgremove" / "caption".
+    // Unknown kinds return 0.
+    std::size_t max_concurrent(std::string_view kind) const;
 
     // Total main-lane parallelism for this burrow. A worker's main async
     // thread serializes Generate / Upscale / Bgremove / Caption — only
@@ -538,12 +361,6 @@ public:
     // first one frees the sdxl_hires-capable worker.
     std::size_t max_concurrent_for_capability(const std::string& cap) const;
 
-    // Stage-scheduler pending count for a worker. Returns 0 if
-    // worker_index is out of range. Used by Scheduler::route to load-
-    // balance new Generate dispatches across workers — the legacy
-    // async_queue_info ignores stage-routed jobs.
-    int stage_pending_for(int worker_index) const;
-
     // Union of all enabled workers' capability sets. Used on `welcome`
     // and in `status_update` so the bot can immediately filter out
     // burrows that simply can't do a given kind (e.g. routing a
@@ -551,18 +368,9 @@ public:
     std::set<std::string> capabilities_union() const;
 
 private:
-    int pick_worker_for_submit() const;  // load-balance: shortest queue
-    // At construction: pick one worker per unique GPU arch and have it
-    // background-compile all missing TRT upscaler engines. Workers stay
-    // marked `warming_up=true` until their build finishes.
+    // Reserved for future startup warmup work (no-op since TRT was
+    // retired). Called from the ctor.
     void start_trt_warmup();
-
-    // Central tagger queue. The dispatch thread drains this and assigns
-    // jobs to worker tagger lanes.
-    mutable std::mutex tagger_q_mu_;
-    std::condition_variable tagger_q_cv_;
-    std::deque<std::string> tagger_queue_;
-    std::thread tagger_dispatch_thread_;
 
     Config config_;
     std::unique_ptr<ClipBPE> bpe_;
@@ -573,72 +381,9 @@ private:
     std::unique_ptr<FileCache>     vae_cache_;
     std::vector<std::unique_ptr<Worker>> workers_;
 
-    // TRT warmup threads (one per unique GPU arch needing builds). Joined in
-    // ~Dispatcher after stopping_=true.
-    std::vector<std::thread> warmup_threads_;
-
-    // Stage-DAG runtime. Generate jobs decompose into stages that the
-    // scheduler dispatches to per-worker stage_threads (separate from
-    // worker_loop). Constructed in the Dispatcher ctor after the
-    // worker pool exists; stopped before workers are joined.
-    std::unique_ptr<StageScheduler> stage_scheduler_;
-
-    // job_id → worker_index. Populated by submit_generate_via_stages,
-    // consumed by on_stage_job_done / on_stage_job_failed so they
-    // decrement the right worker's stage_pending. Lock-free: writes
-    // happen on the scheduler thread, reads on stage_thread callbacks.
-    mutable std::mutex stage_owner_mu_;
-    // For each stage-routed job: who entered it, when, and what model.
-    // Used by on_stage_job_done/on_stage_job_failed to decrement the
-    // worker's stage_pending counter AND record the runtime against
-    // TrafficStats (so the bot's in_flight view stays consistent —
-    // without this, the in_flight counter leaks since per-op stages
-    // run through worker_loop with custom_invoke, which bypasses the
-    // async_loop's on_complete call).
-    struct StageJobBookkeeping {
-        int                                    worker_index = -1;
-        std::string                            model;
-        JobKind                                kind = JobKind::Generate;
-        std::chrono::steady_clock::time_point  started_at;
-    };
-    std::unordered_map<std::string, StageJobBookkeeping> stage_owner_;
-
     std::atomic<bool> stopping_{false};
 
-    // Stage runner — pulls ready stages out of stage_scheduler_ for
-    // worker `w` and executes them. Each Worker has its own
-    // stage_thread invoking this method.
-    void stage_runner_loop(Worker* w);
-
-    // Wired into stage_scheduler_'s on_job_done callback. Receives
-    // the StageGraph after its result_stage_id completes, pulls the
-    // result tensor out of the bus, encodes PNG, and writes it back
-    // to the JobStore for the WS layer to deliver.
-    void on_stage_job_done(const std::string& job_id, StageGraph& graph);
-    void on_stage_job_failed(const std::string& job_id, const std::string& error);
-
 public:
-    // Submit a Generate job through the stage scheduler instead of the
-    // legacy per-worker queue. The Scheduler::route() pick determines
-    // which worker the gen stage is pinned to (preserves existing
-    // capability + locality scoring). The actual SDXLPipeline used
-    // for the call is the one already loaded on that worker for the
-    // requested checkpoint — ensure_pipeline() is invoked inside the
-    // stage's run() the same way the legacy worker_loop did.
-    //
-    // Returns false if the job isn't a Generate or has been cancelled.
-    bool submit_generate_via_stages(const std::string& job_id, int worker_index);
-
-    // Whether the named SDXL checkpoint can be routed through the
-    // stage-DAG path (i.e. it resolves to a SDXL ModelEntry, and the
-    // stage builder + worker_loop integration is wired up).
-    // Used by Scheduler::route() to pick the entry-point capability —
-    // SDXL-with-stages uses base-stage cap (`sdxl`) so the base sample
-    // can land on either sdxl-capable card; legacy paths need
-    // _hires-promoted caps. Returns false for Z-Image, future
-    // families, and unknown models.
-    bool has_sdxl_stage_path_for(const std::string& model_name) const;
-
     // ----- Capability advertisement for makefoxsrv (phase 7 of the
     // operator-level scheduler rewrite). The bot calls /api/v1/status
     // and reads these fields to decide which burrow can handle which

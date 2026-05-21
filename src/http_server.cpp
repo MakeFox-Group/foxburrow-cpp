@@ -527,10 +527,9 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
     head["capabilities"] = std::move(caps);
     nlohmann::json mc;
-    for (auto kind : {JobKind::Generate, JobKind::Upscale, JobKind::Tag,
-                      JobKind::Bgremove, JobKind::Caption})
+    for (const char* kind : {"generate", "upscale", "tag", "bgremove", "caption"})
     {
-        mc[job_kind_str(kind)] = dispatcher.max_concurrent(kind);
+        mc[kind] = dispatcher.max_concurrent(kind);
     }
     // Aggregate main-lane ceiling: how many non-tag jobs can ACTUALLY
     // run in parallel on this burrow. The async_thread serializes
@@ -830,9 +829,8 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     nlohmann::json out;
     auto& stats = global_traffic_stats();
     auto snap = stats.snapshot();
-    static const std::array<JobKind, 5> kKinds = {
-        JobKind::Generate, JobKind::Upscale, JobKind::Tag,
-        JobKind::Bgremove, JobKind::Caption,
+    static const std::array<const char*, 5> kKinds = {
+        "generate", "upscale", "tag", "bgremove", "caption",
     };
     nlohmann::json endpoints;
     for (std::size_t i = 0; i < kKinds.size(); ++i) {
@@ -845,7 +843,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         e["p99_ms"]              = snap[i].p99_ms;
         e["completed_last_hour"] = snap[i].completed_last_hour;
         e["completed_lifetime"]  = snap[i].completed_lifetime;
-        endpoints[job_kind_str(kKinds[i])] = std::move(e);
+        endpoints[kKinds[i]]     = std::move(e);
     }
     out["endpoints"] = std::move(endpoints);
 
@@ -1493,10 +1491,9 @@ void handle_one_request(
                         }
                         welcome["capabilities"] = std::move(caps);
                         nlohmann::json mc;
-                        for (auto kind : {JobKind::Generate, JobKind::Upscale,
-                                          JobKind::Tag, JobKind::Bgremove,
-                                          JobKind::Caption}) {
-                            mc[job_kind_str(kind)] = dispatcher.max_concurrent(kind);
+                        for (const char* kind : {"generate", "upscale", "tag",
+                                                  "bgremove", "caption"}) {
+                            mc[kind] = dispatcher.max_concurrent(kind);
                         }
                         mc["main_lane"] = dispatcher.max_concurrent_main_lane();
                         for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
@@ -2019,7 +2016,8 @@ go.addEventListener('click', async () => {
                 http::response<http::string_body> res{http::status::ok, req.version()};
                 res.set(http::field::server, "foxburrow-cpp/0.1");
                 res.set(http::field::content_type, "text/plain");
-                std::string body = "ok\nqueue=" + std::to_string(dispatcher.queue_size());
+                std::string body = "ok\nqueue=" +
+                    std::to_string(foxburrow::v2::WorkQueue::instance().job_count());
                 body += "\ncheckpoints=" + std::to_string(stats.ready_checkpoints) +
                         "/" + std::to_string(stats.total_checkpoints);
                 body += "\nloras=" + std::to_string(stats.ready_loras) +
@@ -2734,15 +2732,12 @@ go.addEventListener('click', async () => {
                 out["gpus"] = std::move(gpus);
                 // Per-kind capacity.
                 auto snap = global_traffic_stats().snapshot();
-                static const std::array<JobKind, 5> jks =
-                    {JobKind::Generate, JobKind::Upscale, JobKind::Tag,
-                     JobKind::Bgremove, JobKind::Caption};
                 static const std::array<const char*, 5> kinds =
                     {"generate","upscale","tag","bgremove","caption"};
                 nlohmann::json endpoints = nlohmann::json::object();
                 for (std::size_t i = 0; i < kinds.size(); ++i) {
                     nlohmann::json e;
-                    e["max_concurrent"]       = dispatcher.max_concurrent(jks[i]);
+                    e["max_concurrent"]       = dispatcher.max_concurrent(kinds[i]);
                     e["in_flight"]            = snap[i].in_flight;
                     e["queue_depth"]          = snap[i].queued;
                     e["p50_ms"]               = snap[i].p50_ms;

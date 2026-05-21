@@ -147,11 +147,8 @@ add_library(foxburrow_core STATIC
     src/flux2_vae.cpp
     src/flux2_pipeline.cpp
     src/sdxl_helpers.cpp
-    src/sdxl_stages.cpp
-    src/zimage_stages.cpp
     src/stage.cpp
     src/stage_peak_meter.cpp
-    src/stage_scheduler.cpp
     src/traffic_stats.cpp
     src/upscale_op.cpp
     src/vae_cache.cpp

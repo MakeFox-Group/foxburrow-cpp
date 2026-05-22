@@ -1,6 +1,7 @@
 #include "foxburrow/dispatcher.hpp"
 
 #include "foxburrow/clip_g.hpp"
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/png_writer.hpp"
@@ -797,6 +798,13 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
             s.health_quarantined_at_ms = std::chrono::duration_cast<
                 std::chrono::milliseconds>(wall_at.time_since_epoch()).count();
         }
+        // EXPECTATIONS §15 explicit `online`: gates on power_status AND
+        // not-quarantined. Easier for the bot to consume than parsing
+        // the health string.
+        s.online = (h != Worker::Health::Quarantined)
+            && (!Gpus::initialised()
+                || w->index >= static_cast<int>(Gpus::instance().count())
+                || Gpus::instance()[w->index].power_status() == Gpu::Power::Online);
 
         if (w->device.is_cuda()) {
             cudaDeviceProp prop{};

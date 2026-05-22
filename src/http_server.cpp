@@ -959,6 +959,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         g["name"]       = wst.device_name;
         g["index"]      = wst.index;
         g["busy"]       = wst.busy;
+        g["online"]     = wst.online;
         g["queue"]      = wst.queue_depth;
         g["jobs_done"]  = wst.jobs_completed;
         g["total_mib"]  = wst.total_vram_bytes / (1024 * 1024);
@@ -2709,6 +2710,7 @@ go.addEventListener('click', async () => {
                     j["total_vram_bytes"] = s.total_vram_bytes;
                     j["free_vram_bytes"]  = s.free_vram_bytes;
                     j["busy"]             = s.busy;
+                    j["online"]           = s.online;
                     j["warming_up"]       = s.warming_up;
                     j["queue_depth"]      = s.queue_depth;
                     j["jobs_completed"]   = s.jobs_completed;

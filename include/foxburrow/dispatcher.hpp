@@ -151,6 +151,12 @@ public:
         std::size_t free_vram_bytes  = 0;
         bool busy = false;
         bool warming_up = false;
+        // EXPECTATIONS §15: explicit `online` boolean for the bot's
+        // routing gate (replaces deducing from health string). True
+        // iff the GPU's power_status is Online AND not quarantined.
+        // Kept alongside health{,_reason,_quarantined_at_ms} for
+        // back-compat; existing bot dispatch reads health.
+        bool        online = true;
         // Worker::Health stringified ("healthy" or "quarantined").
         // Surfaced in status_update so the bot can mark a card down
         // immediately + the operator can see WHY it's down.

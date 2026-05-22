@@ -85,7 +85,11 @@ public:
     std::size_t         total_vram_bytes()       const;
     std::size_t         free_vram_bytes()        const;
     std::size_t         reserved_vram_bytes()    const;  // cuDNN ws + ctx
-    std::size_t         resident_model_bytes()   const { return 0; }  // Step 1: real
+    // Sum of bytes for every model currently resident on this device,
+    // sourced from the per-device VRAMRegistry. EXPECTATIONS §1.14
+    // "trivially observable which models AND which Jobs/Stages are
+    // loaded on a given GPU and how much memory each consumes."
+    std::size_t         resident_model_bytes()   const;
 
     // Per-card runtime overhead the daemon reserves before any model
     // load. cuDNN workspace comes from the INI's [defaults]

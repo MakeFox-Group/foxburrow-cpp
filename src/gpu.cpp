@@ -2,6 +2,7 @@
 
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
+#include "foxburrow/vram_registry.hpp"
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -154,6 +155,11 @@ void Gpu::set_reserved_overhead(std::size_t cudnn_ws_bytes,
                                 std::size_t cuda_ctx_bytes) {
     cudnn_ws_bytes_.store(cudnn_ws_bytes, std::memory_order_release);
     cuda_ctx_bytes_.store(cuda_ctx_bytes, std::memory_order_release);
+}
+
+std::size_t Gpu::resident_model_bytes() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->bytes_resident() : 0;
 }
 
 void Gpu::go_offline(std::string reason) {

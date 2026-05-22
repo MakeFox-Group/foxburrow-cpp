@@ -87,6 +87,14 @@ public:
     std::size_t         reserved_vram_bytes()    const;  // cuDNN ws + ctx
     std::size_t         resident_model_bytes()   const { return 0; }  // Step 1: real
 
+    // Per-card runtime overhead the daemon reserves before any model
+    // load. cuDNN workspace comes from the INI's [defaults]
+    // cudnn_workspace_mib; CUDA context overhead is measured at
+    // dispatcher init (touch a tiny tensor + read free delta).
+    // ComponentManager + reserved_vram_bytes() consume the sum.
+    void                set_reserved_overhead(std::size_t cudnn_ws_bytes,
+                                              std::size_t cuda_ctx_bytes);
+
     // ------- NUMA -------
     int                 cpu_numa_node()          const { return numa_node_; }
 
@@ -133,6 +141,8 @@ private:
     std::atomic<bool>   throttled_{false};
     std::atomic<int>    temperature_c_{0};
     std::atomic<int>    power_draw_w_{0};
+    std::atomic<std::size_t> cudnn_ws_bytes_{0};
+    std::atomic<std::size_t> cuda_ctx_bytes_{0};
     std::atomic<bool>   nvml_stop_{false};
     std::thread         nvml_probe_thread_;
 

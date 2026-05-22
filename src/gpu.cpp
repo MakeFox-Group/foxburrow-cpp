@@ -143,11 +143,17 @@ std::size_t Gpu::free_vram_bytes() const {
 }
 
 std::size_t Gpu::reserved_vram_bytes() const {
-    // Step 0 stub. Step 1's EvictionPlanner consults libtorch's allocator
-    // stats (the StatArray scope differs across libtorch versions; pin
-    // the right index when wiring it up). Until then, callers should
-    // treat free_vram_bytes() as the true headroom.
-    return 0;
+    // Sum of cuDNN workspace budget + measured CUDA context overhead.
+    // Both populated by Dispatcher::start once it has the per-card
+    // INI knobs and an empty cudaMemGetInfo baseline.
+    return cudnn_ws_bytes_.load(std::memory_order_acquire)
+         + cuda_ctx_bytes_.load(std::memory_order_acquire);
+}
+
+void Gpu::set_reserved_overhead(std::size_t cudnn_ws_bytes,
+                                std::size_t cuda_ctx_bytes) {
+    cudnn_ws_bytes_.store(cudnn_ws_bytes, std::memory_order_release);
+    cuda_ctx_bytes_.store(cuda_ctx_bytes, std::memory_order_release);
 }
 
 void Gpu::go_offline(std::string reason) {

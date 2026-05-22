@@ -357,6 +357,28 @@ int main(int argc, char** argv) {
     // ModelRegistry can attach before scanning. ----------------------
     foxburrow::EventBus v2_bus;
 
+    // Measure CUDA context overhead per device BEFORE the Dispatcher
+    // is constructed — Dispatcher.start() eager-loads pinned taggers,
+    // which would otherwise count toward the "context" measurement.
+    // The measurement: cudaMalloc(1) forces context creation, then
+    // total - free is the runtime/cuDNN context plus the negligible
+    // 1-byte alloc.
+    std::vector<std::size_t> per_device_ctx_bytes(cfg.devices.size(), 0);
+    for (std::size_t i = 0; i < cfg.devices.size(); ++i) {
+        const auto& dev = cfg.devices[i];
+        if (!dev.is_cuda()) continue;
+        cudaSetDevice(dev.index());
+        void* p = nullptr;
+        if (cudaMalloc(&p, 1) == cudaSuccess) {
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess
+             && total_b > free_b) {
+                per_device_ctx_bytes[i] = total_b - free_b;
+            }
+            cudaFree(p);
+        }
+    }
+
     foxburrow::Dispatcher dispatcher(std::move(cfg));
     dispatcher.registry().attach(v2_bus);
 
@@ -364,8 +386,23 @@ int main(int argc, char** argv) {
     // Start NVML thermal/power probe per GPU. Drives the GpuThrottle
     // event (EXPECTATIONS.md §4 line 181). Silently no-ops on hosts
     // where NVML init fails.
+    //
+    // Also populate per-card reserved_vram_bytes from (a) the INI's
+    // cuDNN workspace budget and (b) the pre-measured CUDA context
+    // overhead. ComponentManager already has its own cuDNN budget;
+    // this exposes the same numbers at the Gpu level for
+    // EvictionPlanner + status callers.
     for (std::size_t i = 0; i < foxburrow::Gpus::instance().count(); ++i) {
-        foxburrow::Gpus::instance()[static_cast<int>(i)].start_nvml_probe();
+        auto& g = foxburrow::Gpus::instance()[static_cast<int>(i)];
+        g.start_nvml_probe();
+        const std::size_t cudnn_ws_bytes = static_cast<std::size_t>(
+            ini.defaults.cudnn_workspace_mib) * 1024ULL * 1024ULL;
+        const std::size_t ctx_bytes = (i < per_device_ctx_bytes.size())
+            ? per_device_ctx_bytes[i] : 0;
+        g.set_reserved_overhead(cudnn_ws_bytes, ctx_bytes);
+        spdlog::info("gpu[{}] reserved overhead: cuDNN={:.0f} MiB, CUDA ctx={:.0f} MiB",
+                     i, cudnn_ws_bytes / (1024.0 * 1024.0),
+                     ctx_bytes / (1024.0 * 1024.0));
     }
     foxburrow::Models::init();
     foxburrow::UpscalerModel::register_factory();

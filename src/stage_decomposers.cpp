@@ -237,14 +237,20 @@ std::size_t activation_bytes_for(int width, int height, double bpp) {
 // ---------------------------------------------------------------------------
 
 struct SdxlBaseContext {
-    // Per-phase state across the SDXL 5-stage DAG:
-    //   TextEncodeStage    → encoded (CLIPs run on its GPU; CPU tensors)
-    //   InitLatentStage    → pass-through (init noise is built in
-    //                        DenoiseBase, where the latent shape +
-    //                        sigmas are known together with x)
-    //   DenoiseBaseStage   → x_final (UNet runs on its GPU)
-    //   VaeDecodeFinalStage→ image bytes (VAE runs on its GPU)
-    //   FinalizeStage      → PNG encode
+    // Per-phase state across the SDXL 5- (base) or 6-stage (hires) DAG:
+    //   TextEncodeStage     → encoded (CLIPs run on its GPU; CPU tensors)
+    //   InitLatentStage     → pass-through
+    //   DenoiseBaseStage    → x_final (UNet runs on its GPU)
+    //   VaeDecodeFinalStage → image bytes (VAE runs on its GPU)
+    //   FinalizeStage       → PNG encode
+    //
+    // Hires extension after DenoiseBase produces x_final:
+    //   EsrganStage             → upscaled RGB GeneratedImage
+    //   VaeEncodeHiresStage     → x_hr_pre_noise (CPU latent)
+    //   DenoiseHiresStage       → x_final_hires (CPU latent) + hires dims
+    //   VaeDecodeFinalHiresStage→ image bytes (VAE runs on its GPU)
+    //   FinalizeStage           → PNG encode
+    //
     // encoded may be empty (regional / CLIP-LoRA path); DenoiseBase
     // re-encodes locally as fallback.
     SDXLPipeline::EncodedPrompts encoded;
@@ -252,6 +258,11 @@ struct SdxlBaseContext {
     int                          width  = 0;
     int                          height = 0;
     bool                         produced = false;
+    // Hires intermediates (only populated when hires_upscale > 1).
+    foxburrow::GeneratedImage    hires_upscaled;     // after Esrgan
+    torch::Tensor                hires_x_pre_noise;  // CPU [1,4,hr_h/8,hr_w/8]
+    int                          hires_width  = 0;
+    int                          hires_height = 0;
 };
 
 class SdxlBaseContextRegistry {
@@ -503,22 +514,26 @@ public:
                                inputs()[0].slot, torch::kCPU);
         auto base   = image_from_tensor(base_t);
         auto up     = pipe->generate_hires_pre(base, req);
+        // Stash the upscaled image in shared context so downstream
+        // hires stages can pull it (VaeEncodeHires consumes it).
+        // Still publish a marker tensor so the StageBus dependency
+        // chain wakes the next stage.
+        auto ctx = SdxlBaseContextRegistry::instance()
+                       .get_or_create(job_id());
+        ctx->hires_upscaled = up;
         bus.publish(id(), kSlotImageBytes,
-                    tensor_from_image(up), torch::kCPU);
+                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
+                    g.device());
         set_state(StageState::Done);
     }
 private:
     int width_, height_;
 };
 
-// EXPECTATIONS.md §1.3 names this SdxlVaeEncodeHiresStage. Front-
-// loaded today: it runs the full generate_hires_post path
-// (VAE-encode-upscaled + denoise-hires + VAE-decode-final) and
-// stashes the result for the chained SdxlDenoiseHiresStage and
-// SdxlVaeDecodeFinalStage(hires-variant) pass-throughs to surface.
-// Splitting requires the same pipeline-internal refactor the base
-// path got (generate_hires_post → three phase methods); follow-up
-// when hires becomes a bottleneck (rare per project_foxburrow_lora_rarity).
+// EXPECTATIONS.md §1.3 SdxlVaeEncodeHiresStage. Now runs JUST the
+// VAE-encode on the upscaled image (via SDXLPipeline::hires_vae_encode_only)
+// and hands x_hr off to SdxlDenoiseHiresStage on a possibly-different
+// GPU through SdxlBaseContext.
 class SdxlVaeEncodeHiresStage : public Stage {
 public:
     SdxlVaeEncodeHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
@@ -532,63 +547,37 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return kSdxlUnetWeightsBytes + kSdxlClipBothWeightsBytes
-             + kSdxlVaeWeightsBytes
+        // VAE weights + per-pixel activation at hires resolution.
+        return kSdxlVaeWeightsBytes
              + activation_bytes_for(width_, height_,
-                                    kSdxlActivationBytesPerPixel);
+                                    kSdxlActivationBytesPerPixel / 4.0);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
+        (void)bus.take(inputs()[0].producer_stage_id,
+                       inputs()[0].slot, torch::kCPU);
         auto gj = generate_job_for(*this);
         auto req = legacy_request_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
-        auto up_t = bus.take(inputs()[0].producer_stage_id,
-                             inputs()[0].slot, torch::kCPU);
-        auto up   = image_from_tensor(up_t);
-        auto out  = pipe->generate_hires_post(up, req);
+        auto ctx = SdxlBaseContextRegistry::instance()
+                       .get_or_create(job_id());
+        // Pull upscaled image from upstream Esrgan stage's ctx slot.
+        auto enc = pipe->hires_vae_encode_only(ctx->hires_upscaled, req);
+        ctx->hires_x_pre_noise = enc.x_hr_pre_noise;
+        ctx->hires_width       = enc.hr_width;
+        ctx->hires_height      = enc.hr_height;
         bus.publish(id(), kSlotImageBytes,
-                    tensor_from_image(out), torch::kCPU);
+                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
+                    g.device());
         set_state(StageState::Done);
     }
 private:
     int width_, height_;
 };
 
-// Hires-variant VAE-decode-final. Distinct from the non-hires
-// SdxlVaeDecodeFinalStage class because the non-hires variant
-// consumes an x_final LATENT (and runs the actual VAE decode),
-// while the hires variant consumes the already-decoded IMAGE
-// (VAE decode was bundled into VaeEncodeHires's front-load).
-// Pass-through today; becomes a real VAE stage when
-// generate_hires_post is split into phase methods (same future
-// refactor as the base path got).
-class SdxlVaeDecodeFinalHiresStage : public Stage {
-public:
-    SdxlVaeDecodeFinalHiresStage(JobId jid, SchedulingClass sc,
-                                 ModelRef m, OutputRef img_ref,
-                                 int consumers)
-        : Stage(jid + ".vae_decode_final_hires", jid,
-                "sdxl_vae_decode_final_hires",
-                sc, std::move(m))
-    {
-        declare_input(img_ref);
-        declare_output({kSlotImageBytes, consumers});
-    }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return 16ull * kMiB;   // pass-through
-    }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
-        auto img_t = bus.take(inputs()[0].producer_stage_id,
-                              inputs()[0].slot, torch::kCPU);
-        bus.publish(id(), kSlotImageBytes, std::move(img_t), torch::kCPU);
-        (void)g;
-        set_state(StageState::Done);
-    }
-};
-
-// EXPECTATIONS.md §1.3 names SdxlDenoiseHiresStage + a separate
-// final VAE-decode. Front-loaded into SdxlVaeEncodeHiresStage
-// today; these are pass-throughs that take the upstream slot and
-// republish for the next stage.
+// EXPECTATIONS.md §1.3 SdxlDenoiseHiresStage. Runs JUST the noise-add
+// + UNet hires denoise loop via SDXLPipeline::hires_denoise_only.
+// Consumes x_hr from upstream VaeEncodeHires via SdxlBaseContext;
+// publishes x_final into ctx for VaeDecodeFinalHires.
 class SdxlDenoiseHiresStage : public Stage {
 public:
     SdxlDenoiseHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
@@ -602,19 +591,76 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        // Negligible — actual UNet denoise already ran in
-        // VaeEncodeHires's front-load.
-        return 16ull * kMiB;
+        // UNet + CLIPs + activations at hires resolution. (CLIPs
+        // because hires_denoise_only re-encodes locally; we haven't
+        // hooked the precomputed-prompts path through to hires yet.)
+        return kSdxlUnetWeightsBytes + kSdxlClipBothWeightsBytes
+             + activation_bytes_for(width_, height_,
+                                    kSdxlActivationBytesPerPixel);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
-        auto img_t = bus.take(inputs()[0].producer_stage_id,
-                              inputs()[0].slot, torch::kCPU);
-        bus.publish(id(), kSlotImageBytes, std::move(img_t), torch::kCPU);
-        (void)g;
+        (void)bus.take(inputs()[0].producer_stage_id,
+                       inputs()[0].slot, torch::kCPU);
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto ctx = SdxlBaseContextRegistry::instance()
+                       .get_or_create(job_id());
+        auto pd = pipe->hires_denoise_only(ctx->hires_x_pre_noise,
+                                            ctx->hires_width,
+                                            ctx->hires_height, req);
+        // Overwrite x_final + width/height with the HIRES result so
+        // VaeDecodeFinalHires (which calls vae_decode_x_final) sees
+        // the post-hires latent + dimensions.
+        ctx->x_final = pd.x_final;
+        ctx->width   = pd.width;
+        ctx->height  = pd.height;
+        ctx->produced = true;
+        bus.publish(id(), kSlotImageBytes,
+                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
+                    g.device());
         set_state(StageState::Done);
     }
 private:
     int width_, height_;
+};
+
+// Hires-variant VAE-decode-final. Now identical in behavior to the
+// non-hires VaeDecodeFinal class — calls vae_decode_x_final on
+// ctx->x_final (which DenoiseHires populated with the hires latent).
+class SdxlVaeDecodeFinalHiresStage : public Stage {
+public:
+    SdxlVaeDecodeFinalHiresStage(JobId jid, SchedulingClass sc,
+                                 ModelRef m, OutputRef img_ref,
+                                 int consumers)
+        : Stage(jid + ".vae_decode_final_hires", jid,
+                "sdxl_vae_decode_final_hires",
+                sc, std::move(m))
+    {
+        declare_input(img_ref);
+        declare_output({kSlotImageBytes, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // Same shape as the non-hires SdxlVaeDecodeFinalStage cost.
+        return kSdxlVaeWeightsBytes;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        (void)bus.take(inputs()[0].producer_stage_id,
+                       inputs()[0].slot, torch::kCPU);
+        auto ctx = SdxlBaseContextRegistry::instance().get(job_id());
+        if (!ctx || !ctx->produced) {
+            throw std::runtime_error(
+                "sdxl_vae_decode_final_hires: no context for job " + job_id());
+        }
+        auto gj = generate_job_for(*this);
+        auto req = legacy_request_for(*gj);
+        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto img = pipe->vae_decode_x_final(
+            ctx->x_final, ctx->width, ctx->height, req);
+        bus.publish(id(), kSlotImageBytes,
+                    tensor_from_image(img), g.device());
+        set_state(StageState::Done);
+    }
 };
 
 class SdxlFinalizeStage : public Stage {

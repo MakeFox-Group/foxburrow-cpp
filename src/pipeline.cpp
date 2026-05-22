@@ -176,11 +176,30 @@ void align_chunk_counts(EncodedSide& a, EncodedSide& b,
 // out_skip_decode to true; when populated, `out_x_final` carries the
 // post-denoise latent in CPU memory and the returned GeneratedImage's
 // rgb buffer is empty (only width/height are populated).
+//
+// skip_after_hires_encode = true ⟹ HIRES path only: bail right after
+// VAE-encode-hires produces x_hr (before noise add + UNet denoise).
+// Populates out.x_hr_pre_noise + hr_width/hr_height. Used by
+// SdxlVaeEncodeHiresStage.
 struct SdxlSplitDecodeOut {
     bool                skip_decode = false;
+    bool                skip_after_hires_encode = false;
     torch::Tensor       x_final;
+    torch::Tensor       x_hr_pre_noise;
     int                 width  = 0;
     int                 height = 0;
+};
+
+// Resume hires path from a precomputed x_hr CPU latent. When set,
+// sdxl_generate_impl's hires block skips the VAE-decode-base + ESRGAN
+// + bicubic + VAE-encode steps and uses this latent directly for
+// noise-add + UNet denoise. Used by SdxlDenoiseHiresStage to consume
+// what SdxlVaeEncodeHiresStage produced.
+struct SdxlHiresLatentResume {
+    torch::Tensor       x_hr_cpu;       // [1, 4, hr_h/8, hr_w/8]
+    int                 hr_width  = 0;
+    int                 hr_height = 0;
+    bool valid() const { return x_hr_cpu.defined() && hr_width > 0 && hr_height > 0; }
 };
 
 // Pre-encoded prompts passed in by SdxlTextEncodeStage when it ran
@@ -206,7 +225,8 @@ static GeneratedImage sdxl_generate_impl(ComponentManager& mgr,
                                          const GeneratedImage* resume_base_image = nullptr,
                                          bool resume_image_pre_upscaled = false,
                                          SdxlSplitDecodeOut* split_out = nullptr,
-                                         const SdxlPreEncodedIn* pre = nullptr);
+                                         const SdxlPreEncodedIn* pre = nullptr,
+                                         const SdxlHiresLatentResume* hires_resume = nullptr);
 
 }  // anonymous namespace
 
@@ -219,7 +239,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                   const GeneratedImage* resume_base_image,
                                   bool resume_image_pre_upscaled,
                                   SdxlSplitDecodeOut* split_out,
-                                  const SdxlPreEncodedIn* pre) {
+                                  const SdxlPreEncodedIn* pre,
+                                  const SdxlHiresLatentResume* hires_resume) {
     auto aux_finder_ = aux_finder;
     auto vae_aux_finder_ = vae_aux_finder;
     auto upscaler_aux_finder_ = upscaler_aux_finder;
@@ -921,7 +942,28 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                      use_esrgan ? req.hires_upscaler : "latent");
 
         torch::Tensor x_hr;
-        if (use_esrgan) {
+
+        // Phase-split resume: if SdxlVaeEncodeHiresStage already
+        // produced x_hr on a (possibly different) GPU, skip the entire
+        // VAE-decode-base + ESRGAN + bicubic + VAE-encode block and
+        // hydrate x_hr from the CPU tensor. Validates dimensions to
+        // catch a mismatched hires_upscale.
+        if (hires_resume && hires_resume->valid()) {
+            if (hires_resume->hr_width != hr_width
+             || hires_resume->hr_height != hr_height) {
+                throw std::invalid_argument(
+                    std::string("sdxl hires resume: latent dims ")
+                    + std::to_string(hires_resume->hr_width) + "x"
+                    + std::to_string(hires_resume->hr_height)
+                    + " do not match request hr "
+                    + std::to_string(hr_width) + "x"
+                    + std::to_string(hr_height));
+            }
+            x_hr = hires_resume->x_hr_cpu.to(device, dtype);
+            spdlog::info("sdxl hires-resume: using upstream x_hr "
+                         "[{},{},{},{}] from CPU",
+                         x_hr.size(0), x_hr.size(1), x_hr.size(2), x_hr.size(3));
+        } else if (use_esrgan) {
             // Pixel path: VAE decode → ESRGAN upscale → resize → VAE encode.
             //
             // Decide WHERE each stage runs BEFORE deciding what to evict.
@@ -1128,6 +1170,19 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                     .size(std::vector<int64_t>{H_lat_hr, W_lat_hr})
                     .mode(torch::kBilinear)
                     .align_corners(false));
+        }
+
+        // Phase-split exit: SdxlVaeEncodeHiresStage wants x_hr in CPU
+        // memory to hand off (via StageBus) to SdxlDenoiseHiresStage,
+        // potentially on a different GPU. Bail HERE before noise-add.
+        if (split_out && split_out->skip_after_hires_encode) {
+            split_out->x_hr_pre_noise = x_hr.detach().cpu();
+            split_out->width  = hr_width;
+            split_out->height = hr_height;
+            GeneratedImage stub;
+            stub.width  = hr_width;
+            stub.height = hr_height;
+            return stub;
         }
 
         // 2) Build a hires Karras schedule and slice off the high-sigma front
@@ -1680,12 +1735,19 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
         c10::cuda::CUDACachingAllocator::emptyCache();
     }
     auto x_final = x_final_cpu.to(mgr_.device(), mgr_.inference_dtype());
+    // Pass an EMPTY aux finder — the stage scheduler already placed
+    // this stage on its chosen GPU based on eviction-aware scoring.
+    // Letting sdxl_vae_decode_to_image's internal aux finder re-route
+    // mid-stream can land the larger hires latent on a card that
+    // doesn't fit it (observed: hires post-denoise UNet+CLIPs+VAE
+    // accumulated → aux picks the OTHER card thinking it's roomier,
+    // even though that card's true free is lower than reported).
     auto img = sdxl_vae_decode_to_image(
         mgr_, x_final,
         req.vae_tile_size,
         req.vae_tile_overlap,
         req.vae_tile_batch,
-        vae_aux_finder_);
+        /*vae_aux_finder=*/nullptr);
     // Identical post-VAE conversion to sdxl_generate_impl: [-1,1] → uint8 HWC.
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
     auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();
@@ -1784,6 +1846,79 @@ GeneratedImage SDXLPipeline::generate_hires_post(const GeneratedImage& upscaled,
                               upscaler_aux_finder_, req,
                               /*resume_base_image=*/&upscaled,
                               /*resume_image_pre_upscaled=*/true);
+}
+
+// Phase-split hires step 1: take the ESRGAN-upscaled RGB image, run
+// the VAE encode (matching what generate_hires_post does internally
+// up to and including x_hr = z_scaled), bail before noise-add. Returns
+// the x_hr latent on CPU + the hires dimensions so the downstream
+// SdxlDenoiseHiresStage can resume on a possibly-different GPU.
+SDXLPipeline::HiresEncodeResult
+SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
+                                    const GenerateRequest& req)
+{
+    if (req.hires_upscale <= 1.001f) {
+        throw std::invalid_argument(
+            "hires_vae_encode_only called with hires_upscale <= 1");
+    }
+    SdxlSplitDecodeOut split;
+    split.skip_after_hires_encode = true;
+    (void)sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+                             upscaler_aux_finder_, req,
+                             /*resume_base_image=*/&upscaled,
+                             /*resume_image_pre_upscaled=*/true,
+                             &split);
+    HiresEncodeResult out;
+    out.x_hr_pre_noise = split.x_hr_pre_noise;
+    out.hr_width       = split.width;
+    out.hr_height      = split.height;
+    return out;
+}
+
+// Phase-split hires step 2: take the x_hr latent from upstream,
+// run noise-add + UNet denoise loop, bail before final VAE decode.
+// Returns x_final on CPU. The downstream SdxlVaeDecodeFinalHiresStage
+// can then call vae_decode_x_final (shared with the non-hires path).
+//
+// `hr_width`/`hr_height` are passed alongside x_hr_cpu because they
+// can't be inferred safely from the latent shape — request validation
+// inside sdxl_generate_impl wants the user's claimed dims.
+SDXLPipeline::PreDecodeResult
+SDXLPipeline::hires_denoise_only(const torch::Tensor& x_hr_cpu,
+                                 int hr_width, int hr_height,
+                                 const GenerateRequest& req)
+{
+    if (req.hires_upscale <= 1.001f) {
+        throw std::invalid_argument(
+            "hires_denoise_only called with hires_upscale <= 1");
+    }
+    SdxlSplitDecodeOut split;
+    split.skip_decode = true;
+    SdxlHiresLatentResume hr;
+    hr.x_hr_cpu  = x_hr_cpu;
+    hr.hr_width  = hr_width;
+    hr.hr_height = hr_height;
+    // resume_base_image still needs a valid pointer to satisfy the
+    // resume-mode check, but the hires_resume short-circuit skips
+    // every use of resume_base_image's pixel content. We pass a
+    // tiny stub image at the hires resolution so the dimension
+    // validation inside the resume block passes.
+    GeneratedImage stub;
+    stub.width  = hr_width;
+    stub.height = hr_height;
+    stub.rgb.assign(static_cast<std::size_t>(hr_width) * hr_height * 3, 0);
+    (void)sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+                             upscaler_aux_finder_, req,
+                             /*resume_base_image=*/&stub,
+                             /*resume_image_pre_upscaled=*/true,
+                             &split,
+                             /*pre=*/nullptr,
+                             &hr);
+    PreDecodeResult out;
+    out.x_final = split.x_final;
+    out.width   = split.width;
+    out.height  = split.height;
+    return out;
 }
 
 namespace {

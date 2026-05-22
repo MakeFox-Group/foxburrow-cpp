@@ -147,6 +147,36 @@ public:
     GeneratedImage generate_hires_post(const GeneratedImage& upscaled,
                                        const GenerateRequest& req);
 
+    // ---- Hires phase-split methods (EXPECTATIONS §1.3 hires chain) ----
+    //
+    // generate_hires_post does VAE-encode + UNet denoise + final
+    // VAE decode in one call. These two methods carve it into the
+    // genuine per-phase entry points so SdxlVaeEncodeHiresStage and
+    // SdxlDenoiseHiresStage each run JUST their phase on their
+    // scheduled GPU. The final VAE decode reuses vae_decode_x_final
+    // (same method the non-hires path uses — latent shape is the
+    // only difference, and that flows through req's hr dims).
+
+    struct HiresEncodeResult {
+        torch::Tensor x_hr_pre_noise;   // CPU, [1, 4, hr_h/8, hr_w/8]
+        int hr_width  = 0;
+        int hr_height = 0;
+    };
+
+    // Run JUST the hires VAE encode on the upscaled image. Returns
+    // x_hr on CPU so SdxlDenoiseHiresStage on a different GPU can
+    // `.to(device)`. `upscaled` must already be at hires resolution
+    // (run generate_hires_pre first).
+    HiresEncodeResult hires_vae_encode_only(const GeneratedImage& upscaled,
+                                            const GenerateRequest& req);
+
+    // Run JUST the hires noise-add + UNet denoise. Returns x_final on
+    // CPU so SdxlVaeDecodeFinalHiresStage on a different GPU can
+    // call vae_decode_x_final to produce the image.
+    PreDecodeResult hires_denoise_only(const torch::Tensor& x_hr_cpu,
+                                       int hr_width, int hr_height,
+                                       const GenerateRequest& req);
+
     // Direct accessor for the ComponentManager (used by dispatcher status).
     ComponentManager& manager() { return mgr_; }
     // BPE tokenizer used for all text-encode work — exposed so the

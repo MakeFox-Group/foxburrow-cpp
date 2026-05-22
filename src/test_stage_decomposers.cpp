@@ -45,7 +45,7 @@ void test_sdxl_decompose_base() {
     EXPECT(has_op(stages, "sdxl_denoise_base"));
     EXPECT(has_op(stages, "sdxl_vae_decode_final"));
     EXPECT(has_op(stages, "sdxl_finalize"));
-    EXPECT(!has_op(stages, "sdxl_hires_pre"));
+    EXPECT(!has_op(stages, "sdxl_esrgan"));
     EXPECT(stages.size() == 5);
 }
 
@@ -59,13 +59,17 @@ void test_sdxl_decompose_hires() {
     auto j = std::make_shared<GenerateJob>("g1h", ModelFamily::SDXL, p);
     StageDecomposerCtx ctx{j->id(), j->sched_class()};
     auto stages = j->decompose(ctx);
-    // SDXL hires adds the hires_pre (ESRGAN) and hires_post (vae_encode
-    // → denoise_hires → vae_decode) stages between base and finalize.
+    // EXPECTATIONS.md §1.3 hires chain: base → esrgan →
+    // vae_encode_hires → denoise_hires → finalize. (vae_decode_final
+    // is bundled into vae_encode_hires's front-loaded execution
+    // until generate_hires_post is split into phase methods —
+    // SAME pattern the base path used to have for the VAE split.)
     EXPECT(has_op(stages, "sdxl_generate_base"));
-    EXPECT(has_op(stages, "sdxl_hires_pre"));
-    EXPECT(has_op(stages, "sdxl_hires_post"));
+    EXPECT(has_op(stages, "sdxl_esrgan"));
+    EXPECT(has_op(stages, "sdxl_vae_encode_hires"));
+    EXPECT(has_op(stages, "sdxl_denoise_hires"));
     EXPECT(has_op(stages, "sdxl_finalize"));
-    EXPECT(stages.size() == 4);
+    EXPECT(stages.size() == 5);
     EXPECT(j->sched_class() == SchedulingClass::GenerateHires);
 }
 

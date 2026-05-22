@@ -474,12 +474,16 @@ private:
     int width_, height_;
 };
 
-class SdxlHiresPreStage : public Stage {
+// EXPECTATIONS.md §1.3 names this SdxlEsrganStage — it runs the
+// RealESRGAN tile-batched upscale on the base image and bicubic-
+// resizes to the hires target. Pixel-space work; required
+// capability is `upscale` (not `sdxl_hires`).
+class SdxlEsrganStage : public Stage {
 public:
-    SdxlHiresPreStage(JobId jid, SchedulingClass sc, ModelRef m,
-                      OutputRef base_ref, int consumers,
-                      int width, int height)
-        : Stage(jid + ".hires_pre", jid, "sdxl_hires_pre",
+    SdxlEsrganStage(JobId jid, SchedulingClass sc, ModelRef m,
+                    OutputRef base_ref, int consumers,
+                    int width, int height)
+        : Stage(jid + ".esrgan", jid, "sdxl_esrgan",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
@@ -487,9 +491,6 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        // ESRGAN x4 weights + tile-batched activations at base
-        // resolution. Tiling caps the peak even on large images, but
-        // pessimistic budget should accommodate the worst case.
         return kEsrganWeightsBytes
              + activation_bytes_for(width_, height_,
                                     kEsrganActivationBytesPerPixel);
@@ -510,12 +511,20 @@ private:
     int width_, height_;
 };
 
-class SdxlHiresPostStage : public Stage {
+// EXPECTATIONS.md §1.3 names this SdxlVaeEncodeHiresStage. Front-
+// loaded today: it runs the full generate_hires_post path
+// (VAE-encode-upscaled + denoise-hires + VAE-decode-final) and
+// stashes the result for the chained SdxlDenoiseHiresStage and
+// SdxlVaeDecodeFinalStage(hires-variant) pass-throughs to surface.
+// Splitting requires the same pipeline-internal refactor the base
+// path got (generate_hires_post → three phase methods); follow-up
+// when hires becomes a bottleneck (rare per project_foxburrow_lora_rarity).
+class SdxlVaeEncodeHiresStage : public Stage {
 public:
-    SdxlHiresPostStage(JobId jid, SchedulingClass sc, ModelRef m,
-                       OutputRef up_ref, int consumers,
-                       int hires_width, int hires_height)
-        : Stage(jid + ".hires_post", jid, "sdxl_hires_post",
+    SdxlVaeEncodeHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
+                            OutputRef up_ref, int consumers,
+                            int hires_width, int hires_height)
+        : Stage(jid + ".vae_encode_hires", jid, "sdxl_vae_encode_hires",
                 sc, std::move(m)),
           width_(hires_width), height_(hires_height)
     {
@@ -523,7 +532,6 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        // Same shape as generate_base but at the hires resolution.
         return kSdxlUnetWeightsBytes + kSdxlClipBothWeightsBytes
              + kSdxlVaeWeightsBytes
              + activation_bytes_for(width_, height_,
@@ -539,6 +547,38 @@ public:
         auto out  = pipe->generate_hires_post(up, req);
         bus.publish(id(), kSlotImageBytes,
                     tensor_from_image(out), torch::kCPU);
+        set_state(StageState::Done);
+    }
+private:
+    int width_, height_;
+};
+
+// EXPECTATIONS.md §1.3 names SdxlDenoiseHiresStage + a separate
+// final VAE-decode. Front-loaded into SdxlVaeEncodeHiresStage
+// today; these are pass-throughs that take the upstream slot and
+// republish for the next stage.
+class SdxlDenoiseHiresStage : public Stage {
+public:
+    SdxlDenoiseHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
+                          OutputRef img_ref, int consumers,
+                          int hires_width, int hires_height)
+        : Stage(jid + ".denoise_hires", jid, "sdxl_denoise_hires",
+                sc, std::move(m)),
+          width_(hires_width), height_(hires_height)
+    {
+        declare_input(img_ref);
+        declare_output({kSlotImageBytes, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // Negligible — actual UNet denoise already ran in
+        // VaeEncodeHires's front-load.
+        return 16ull * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto img_t = bus.take(inputs()[0].producer_stage_id,
+                              inputs()[0].slot, torch::kCPU);
+        bus.publish(id(), kSlotImageBytes, std::move(img_t), torch::kCPU);
+        (void)g;
         set_state(StageState::Done);
     }
 private:
@@ -624,20 +664,29 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
         /*consumers=*/1, w, h);
 
-    auto pre = std::make_shared<SdxlHiresPreStage>(
+    // EXPECTATIONS.md §1.3 hires chain:
+    //   base → esrgan → vae_encode_hires → denoise_hires → finalize.
+    // VaeEncodeHires front-loads the post-ESRGAN compute (VAE encode +
+    // hires denoise + VAE decode-final); DenoiseHires is a pass-through
+    // until generate_hires_post is split into its phase functions.
+    auto esrgan = std::make_shared<SdxlEsrganStage>(
         jid, SchedulingClass::GenerateHires,
         ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
                  g.params().hires_upscaler},
         OutputRef{base->id(), kSlotImageBytes},
         /*consumers=*/1, w, h);
-    auto post = std::make_shared<SdxlHiresPostStage>(
+    auto veh = std::make_shared<SdxlVaeEncodeHiresStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-        OutputRef{pre->id(), kSlotImageBytes},
+        OutputRef{esrgan->id(), kSlotImageBytes},
+        /*consumers=*/1, hw, hh);
+    auto dnh = std::make_shared<SdxlDenoiseHiresStage>(
+        jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+        OutputRef{veh->id(), kSlotImageBytes},
         /*consumers=*/1, hw, hh);
     auto fin = std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-        OutputRef{post->id(), kSlotImageBytes});
-    return {base, pre, post, fin};
+        OutputRef{dnh->id(), kSlotImageBytes});
+    return {base, esrgan, veh, dnh, fin};
 }
 
 

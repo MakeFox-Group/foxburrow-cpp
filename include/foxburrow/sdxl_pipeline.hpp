@@ -138,25 +138,13 @@ public:
     GeneratedImage generate_hires_pre(const GeneratedImage& base,
                                       const GenerateRequest& req);
 
-    // Stage 2b — post-hires (split version). Takes the already-upscaled image
-    // (at hr_height × hr_width), runs VAE encode + hires UNet sample +
-    // final VAE decode, returns the final RGB image. This is the stage
-    // that needs `sdxl_hires` capability — UNet activations scale with the
-    // upscaled latent resolution, and the conservative card declines the
-    // cap to prevent OOM.
-    GeneratedImage generate_hires_post(const GeneratedImage& upscaled,
-                                       const GenerateRequest& req);
-
     // ---- Hires phase-split methods (EXPECTATIONS §1.3 hires chain) ----
     //
-    // generate_hires_post does VAE-encode + UNet denoise + final
-    // VAE decode in one call. These two methods carve it into the
-    // genuine per-phase entry points so SdxlVaeEncodeHiresStage and
-    // SdxlDenoiseHiresStage each run JUST their phase on their
-    // scheduled GPU. The final VAE decode reuses vae_decode_x_final
-    // (same method the non-hires path uses — latent shape is the
-    // only difference, and that flows through req's hr dims).
-
+    // hires_vae_encode_only + hires_denoise_only + vae_decode_x_final
+    // carve the post-ESRGAN compute into three GPU-routable phases.
+    // Each runs JUST its phase on the scheduled GPU. The final VAE
+    // decode reuses vae_decode_x_final (same method the non-hires
+    // path uses; only latent shape differs).
     struct HiresEncodeResult {
         torch::Tensor x_hr_pre_noise;   // CPU, [1, 4, hr_h/8, hr_w/8]
         int hr_width  = 0;

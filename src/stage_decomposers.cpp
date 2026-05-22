@@ -452,39 +452,6 @@ private:
     int width_, height_;
 };
 
-// Legacy single-stage class kept for the hires-fix paths that haven't
-// been re-split yet. The base no-hires path uses the four-stage chain
-// above. Hires (>1.0 upscale) still goes through generate_base + pre +
-// post; further split is tracked in AUDIT row §1.3.
-class SdxlGenerateBaseStage : public Stage {
-public:
-    SdxlGenerateBaseStage(JobId jid, SchedulingClass sc, ModelRef m,
-                          int consumers, int width, int height)
-        : Stage(jid + ".generate_base", jid, "sdxl_generate_base",
-                sc, std::move(m)),
-          width_(width), height_(height)
-    {
-        declare_output({kSlotImageBytes, consumers});
-    }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return kSdxlUnetWeightsBytes + kSdxlClipBothWeightsBytes
-             + kSdxlVaeWeightsBytes
-             + activation_bytes_for(width_, height_,
-                                    kSdxlActivationBytesPerPixel);
-    }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
-        auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
-        auto* pipe = ensure_sdxl_pipeline_for(g, req);
-        auto img = pipe->generate_base_only(req);
-        bus.publish(id(), kSlotImageBytes,
-                    tensor_from_image(img), g.device());
-        set_state(StageState::Done);
-    }
-private:
-    int width_, height_;
-};
-
 // EXPECTATIONS.md §1.3 names this SdxlEsrganStage — it runs the
 // RealESRGAN tile-batched upscale on the base image and bicubic-
 // resizes to the hires target. Pixel-space work; required

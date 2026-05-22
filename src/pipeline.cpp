@@ -1830,24 +1830,6 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
     return out;
 }
 
-GeneratedImage SDXLPipeline::generate_hires_post(const GeneratedImage& upscaled,
-                                                 const GenerateRequest& req)
-{
-    if (req.hires_upscale <= 1.001f) {
-        throw std::invalid_argument(
-            "generate_hires_post called with hires_upscale <= 1");
-    }
-    // The input is already at hires resolution — sdxl_generate_impl's
-    // resume mode skips the base sample; we additionally tell it to
-    // skip the ESRGAN+bicubic step inside the hires-fix block because
-    // hires_pre already did it. The dimension check inside the resume
-    // block validates the input matches hr_height×hr_width.
-    return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
-                              upscaler_aux_finder_, req,
-                              /*resume_base_image=*/&upscaled,
-                              /*resume_image_pre_upscaled=*/true);
-}
-
 // Phase-split hires step 1: take the ESRGAN-upscaled RGB image, run
 // the VAE encode (matching what generate_hires_post does internally
 // up to and including x_hr = z_scaled), bail before noise-add. Returns

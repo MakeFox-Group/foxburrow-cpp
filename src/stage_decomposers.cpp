@@ -553,6 +553,38 @@ private:
     int width_, height_;
 };
 
+// Hires-variant VAE-decode-final. Distinct from the non-hires
+// SdxlVaeDecodeFinalStage class because the non-hires variant
+// consumes an x_final LATENT (and runs the actual VAE decode),
+// while the hires variant consumes the already-decoded IMAGE
+// (VAE decode was bundled into VaeEncodeHires's front-load).
+// Pass-through today; becomes a real VAE stage when
+// generate_hires_post is split into phase methods (same future
+// refactor as the base path got).
+class SdxlVaeDecodeFinalHiresStage : public Stage {
+public:
+    SdxlVaeDecodeFinalHiresStage(JobId jid, SchedulingClass sc,
+                                 ModelRef m, OutputRef img_ref,
+                                 int consumers)
+        : Stage(jid + ".vae_decode_final_hires", jid,
+                "sdxl_vae_decode_final_hires",
+                sc, std::move(m))
+    {
+        declare_input(img_ref);
+        declare_output({kSlotImageBytes, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 16ull * kMiB;   // pass-through
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto img_t = bus.take(inputs()[0].producer_stage_id,
+                              inputs()[0].slot, torch::kCPU);
+        bus.publish(id(), kSlotImageBytes, std::move(img_t), torch::kCPU);
+        (void)g;
+        set_state(StageState::Done);
+    }
+};
+
 // EXPECTATIONS.md §1.3 names SdxlDenoiseHiresStage + a separate
 // final VAE-decode. Front-loaded into SdxlVaeEncodeHiresStage
 // today; these are pass-throughs that take the upstream slot and
@@ -665,10 +697,12 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         /*consumers=*/1, w, h);
 
     // EXPECTATIONS.md §1.3 hires chain:
-    //   base → esrgan → vae_encode_hires → denoise_hires → finalize.
-    // VaeEncodeHires front-loads the post-ESRGAN compute (VAE encode +
-    // hires denoise + VAE decode-final); DenoiseHires is a pass-through
-    // until generate_hires_post is split into its phase functions.
+    //   base → esrgan → vae_encode_hires → denoise_hires →
+    //          vae_decode_final → finalize.
+    // VaeEncodeHires front-loads the post-ESRGAN compute (VAE encode
+    // + hires denoise + VAE decode-final); DenoiseHires and
+    // VaeDecodeFinal (hires variant) are pass-throughs until
+    // generate_hires_post is split into its phase functions.
     auto esrgan = std::make_shared<SdxlEsrganStage>(
         jid, SchedulingClass::GenerateHires,
         ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
@@ -683,10 +717,22 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{veh->id(), kSlotImageBytes},
         /*consumers=*/1, hw, hh);
+    // Reuse the SdxlVaeDecodeFinalStage class — the non-hires path
+    // uses it for real VAE work; the hires path uses it as a
+    // pass-through for now (VAE decode bundled in VaeEncodeHires).
+    // The (ctx==nullptr || !produced) branch in its run() needs the
+    // image already published by DenoiseHires — that's the
+    // input ref below. Note: VAE-final in the hires path consumes
+    // an image tensor (not x_final latent) because the upstream
+    // already decoded.
+    auto vdf = std::make_shared<SdxlVaeDecodeFinalHiresStage>(
+        jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
+        OutputRef{dnh->id(), kSlotImageBytes},
+        /*consumers=*/1);
     auto fin = std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-        OutputRef{dnh->id(), kSlotImageBytes});
-    return {base, esrgan, veh, dnh, fin};
+        OutputRef{vdf->id(), kSlotImageBytes});
+    return {base, esrgan, veh, dnh, vdf, fin};
 }
 
 

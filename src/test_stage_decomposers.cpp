@@ -60,16 +60,18 @@ void test_sdxl_decompose_hires() {
     StageDecomposerCtx ctx{j->id(), j->sched_class()};
     auto stages = j->decompose(ctx);
     // EXPECTATIONS.md §1.3 hires chain: base → esrgan →
-    // vae_encode_hires → denoise_hires → finalize. (vae_decode_final
-    // is bundled into vae_encode_hires's front-loaded execution
-    // until generate_hires_post is split into phase methods —
-    // SAME pattern the base path used to have for the VAE split.)
+    // vae_encode_hires → denoise_hires → vae_decode_final → finalize.
+    // (vae_decode_final and denoise_hires are pass-throughs today;
+    // VaeEncodeHires front-loads their compute until
+    // generate_hires_post is split — same pattern the base path's
+    // VAE-split used.)
     EXPECT(has_op(stages, "sdxl_generate_base"));
     EXPECT(has_op(stages, "sdxl_esrgan"));
     EXPECT(has_op(stages, "sdxl_vae_encode_hires"));
     EXPECT(has_op(stages, "sdxl_denoise_hires"));
+    EXPECT(has_op(stages, "sdxl_vae_decode_final_hires"));
     EXPECT(has_op(stages, "sdxl_finalize"));
-    EXPECT(stages.size() == 5);
+    EXPECT(stages.size() == 6);
     EXPECT(j->sched_class() == SchedulingClass::GenerateHires);
 }
 

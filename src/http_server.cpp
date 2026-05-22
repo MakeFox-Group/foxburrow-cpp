@@ -1644,10 +1644,19 @@ void handle_one_request(
                                 nlohmann::json p; p["type"] = "pong";
                                 session->push_json(p);
                             } else if (type == "hello") {
+                                // ARCHITECTURE.md §11: handshake.
+                                // Log the client's identity + version so
+                                // the operator can see which bot is
+                                // connected on this WS session.
+                                const std::string cl  = j.value("client",      "");
+                                const std::string bv  = j.value("bot_version", "");
+                                spdlog::info("ws hello: client='{}' bot_version='{}' session_id={}",
+                                             cl, bv, session->session_id());
                                 nlohmann::json a;
-                                a["type"]   = "ack";
-                                a["of"]     = "hello";
-                                a["client"] = j.value("client", "");
+                                a["type"]        = "ack";
+                                a["of"]          = "hello";
+                                a["client"]      = cl;
+                                a["bot_version"] = bv;
                                 session->push_json(a);
                             } else if (type == "subscribe" || type == "unsubscribe") {
                                 auto apply = [&](const std::string& t) {

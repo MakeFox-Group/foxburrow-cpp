@@ -1886,7 +1886,8 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
 SDXLPipeline::PreDecodeResult
 SDXLPipeline::hires_denoise_only(const torch::Tensor& x_hr_cpu,
                                  int hr_width, int hr_height,
-                                 const GenerateRequest& req)
+                                 const GenerateRequest& req,
+                                 const EncodedPrompts* pre)
 {
     if (req.hires_upscale <= 1.001f) {
         throw std::invalid_argument(
@@ -1907,12 +1908,25 @@ SDXLPipeline::hires_denoise_only(const torch::Tensor& x_hr_cpu,
     stub.width  = hr_width;
     stub.height = hr_height;
     stub.rgb.assign(static_cast<std::size_t>(hr_width) * hr_height * 3, 0);
+    // Hydrate the SdxlPreEncodedIn from the public EncodedPrompts.
+    // The skip-encode fast path inside sdxl_generate_impl gates on
+    // non-regional + no CLIP-LoRAs; pre is silently ignored in those
+    // cases (encode runs locally).
+    SdxlPreEncodedIn pin{};
+    if (pre && pre->pos_sequence.defined() && pre->neg_sequence.defined()) {
+        pin.pos_sequence = pre->pos_sequence;
+        pin.pos_pooled   = pre->pos_pooled;
+        pin.pos_chunks   = pre->pos_chunks;
+        pin.neg_sequence = pre->neg_sequence;
+        pin.neg_pooled   = pre->neg_pooled;
+        pin.neg_chunks   = pre->neg_chunks;
+    }
     (void)sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
                              upscaler_aux_finder_, req,
                              /*resume_base_image=*/&stub,
                              /*resume_image_pre_upscaled=*/true,
                              &split,
-                             /*pre=*/nullptr,
+                             pin.valid() ? &pin : nullptr,
                              &hr);
     PreDecodeResult out;
     out.x_final = split.x_final;

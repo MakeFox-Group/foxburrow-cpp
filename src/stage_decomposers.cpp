@@ -606,9 +606,15 @@ public:
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
+        // Reuse encoded prompts produced by SdxlTextEncodeStage at
+        // the start of the chain. Hires denoise needs the same
+        // positive/negative for cross-attention; re-encoding here
+        // would waste ~200-500 ms of CLIP work per request.
+        const SDXLPipeline::EncodedPrompts* pre =
+            ctx->encoded.pos_sequence.defined() ? &ctx->encoded : nullptr;
         auto pd = pipe->hires_denoise_only(ctx->hires_x_pre_noise,
                                             ctx->hires_width,
-                                            ctx->hires_height, req);
+                                            ctx->hires_height, req, pre);
         // Overwrite x_final + width/height with the HIRES result so
         // VaeDecodeFinalHires (which calls vae_decode_x_final) sees
         // the post-hires latent + dimensions.

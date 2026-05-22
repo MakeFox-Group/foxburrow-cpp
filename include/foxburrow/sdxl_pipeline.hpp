@@ -173,9 +173,17 @@ public:
     // Run JUST the hires noise-add + UNet denoise. Returns x_final on
     // CPU so SdxlVaeDecodeFinalHiresStage on a different GPU can
     // call vae_decode_x_final to produce the image.
+    //
+    // `pre` is the same EncodedPrompts the base TextEncode stage
+    // produced. When non-null AND non-regional AND no CLIP-LoRAs,
+    // hires_denoise_only skips its own local CLIP encode and uses
+    // the precomputed prompts — saves ~200-500 ms of redundant
+    // CLIP work per hires request. Pass nullptr to force local
+    // encoding (fallback path).
     PreDecodeResult hires_denoise_only(const torch::Tensor& x_hr_cpu,
                                        int hr_width, int hr_height,
-                                       const GenerateRequest& req);
+                                       const GenerateRequest& req,
+                                       const EncodedPrompts* pre = nullptr);
 
     // Direct accessor for the ComponentManager (used by dispatcher status).
     ComponentManager& manager() { return mgr_; }

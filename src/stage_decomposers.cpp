@@ -744,22 +744,36 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         return out;
     }
 
-    auto base = std::make_shared<SdxlGenerateBaseStage>(
-        jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
+    // Unified hires DAG (EXPECTATIONS §1.3 base chain + hires
+    // extension). The base portion is the SAME 5 stages the no-hires
+    // path uses (text_encode → init_latent → denoise_base →
+    // vae_decode_final), giving hires:
+    //   - prompt reuse end-to-end (te's encoded prompts flow to
+    //     both denoise_base AND denoise_hires)
+    //   - eviction-aware placement on every base phase, not just
+    //     post-base hires phases
+    //   - the legacy front-loaded SdxlGenerateBaseStage retires from
+    //     hires too (was the last consumer)
+    // The base VaeDecodeFinal's RGB image becomes ESRGAN's input
+    // (kSlotSdxlImage == kSlotImageBytes == 0; both are CPU image
+    // tensors).
+    auto te = std::make_shared<SdxlTextEncodeStage>(
+        jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
         /*consumers=*/1, w, h);
-
-    // EXPECTATIONS.md §1.3 hires chain:
-    //   base → esrgan → vae_encode_hires → denoise_hires →
-    //          vae_decode_final → finalize.
-    // VaeEncodeHires front-loads the post-ESRGAN compute (VAE encode
-    // + hires denoise + VAE decode-final); DenoiseHires and
-    // VaeDecodeFinal (hires variant) are pass-throughs until
-    // generate_hires_post is split into its phase functions.
+    auto il = std::make_shared<SdxlInitLatentStage>(
+        jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
+        OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1, w, h);
+    auto dn = std::make_shared<SdxlDenoiseBaseStage>(
+        jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
+        OutputRef{il->id(), kSlotSdxlLatent}, /*consumers=*/1, w, h);
+    auto vd = std::make_shared<SdxlVaeDecodeFinalStage>(
+        jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
+        OutputRef{dn->id(), kSlotSdxlXFinal}, /*consumers=*/1, w, h);
     auto esrgan = std::make_shared<SdxlEsrganStage>(
         jid, SchedulingClass::GenerateHires,
         ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
                  g.params().hires_upscaler},
-        OutputRef{base->id(), kSlotImageBytes},
+        OutputRef{vd->id(), kSlotSdxlImage},
         /*consumers=*/1, w, h);
     auto veh = std::make_shared<SdxlVaeEncodeHiresStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
@@ -769,14 +783,6 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{veh->id(), kSlotImageBytes},
         /*consumers=*/1, hw, hh);
-    // Reuse the SdxlVaeDecodeFinalStage class — the non-hires path
-    // uses it for real VAE work; the hires path uses it as a
-    // pass-through for now (VAE decode bundled in VaeEncodeHires).
-    // The (ctx==nullptr || !produced) branch in its run() needs the
-    // image already published by DenoiseHires — that's the
-    // input ref below. Note: VAE-final in the hires path consumes
-    // an image tensor (not x_final latent) because the upstream
-    // already decoded.
     auto vdf = std::make_shared<SdxlVaeDecodeFinalHiresStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
         OutputRef{dnh->id(), kSlotImageBytes},
@@ -784,7 +790,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto fin = std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{vdf->id(), kSlotImageBytes});
-    return {base, esrgan, veh, dnh, vdf, fin};
+    return {te, il, dn, vd, esrgan, veh, dnh, vdf, fin};
 }
 
 

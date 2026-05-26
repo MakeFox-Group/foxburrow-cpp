@@ -245,17 +245,18 @@ struct VAEConfig {
     std::string sdxl;
     std::string sd15;
     std::string zimage;
-    // Compute dtype for the SDXL VAE, configurable because the fp16-fix
-    // VAE (the standalone default) is fp16-safe while the original
-    // embedded checkpoint VAE overflows fp16.
+    // Compute dtype for the SDXL VAE.
     //   standalone_dtype — used for the override/standalone VAE file
-    //                      (e.g. sdxl-vae-fp16-fix). Default fp16: ~2.4×
-    //                      faster decode than fp32, no quality loss.
+    //                      (e.g. sdxl-vae-fp16-fix).
     //   embedded_dtype   — used for the checkpoint's bundled VAE
-    //                      (vae_override=embedded). Default bf16: fp32
-    //                      exponent range (no overflow) + tensor cores.
+    //                      (vae_override=embedded).
+    // Both default to bf16: the fp16-fix VAE keeps fp16-safe *decode*, but its
+    // ENCODER still overflows fp16 at high resolution (hires/img2img re-encode
+    // → NaN latents → all-black output, seen at 1728x2048). bf16 has fp32's
+    // exponent range (no overflow, encode OR decode) at ~fp16 speed via tensor
+    // cores — there's no reason to risk fp16 for the marginal precision.
     // Accepted values: "fp32" | "fp16" | "bf16".
-    std::string standalone_dtype = "fp16";
+    std::string standalone_dtype = "bf16";
     std::string embedded_dtype   = "bf16";
 };
 

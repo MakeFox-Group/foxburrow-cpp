@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
     std::string vae_sdxl_default;
     std::string vae_sd15_default;
     std::string vae_zimage_default;
-    std::string vae_standalone_dtype = "fp16";
+    std::string vae_standalone_dtype = "bf16";
     std::string vae_embedded_dtype   = "bf16";
     int batch_window_ms = 0;   // 0 = no batching
     int batch_max = 1;

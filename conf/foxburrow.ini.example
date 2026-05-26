@@ -53,7 +53,7 @@ sdxl   = sdxl-vae-fp16-fix
 # faster decode than fp32, no quality loss); the embedded checkpoint VAE
 # overflows fp16, so it defaults to bf16 (fp32 range, still tensor cores).
 # Per-request override: ?vae_dtype=fp16|bf16|fp32. Values: fp32|fp16|bf16.
-standalone_dtype = fp16
+standalone_dtype = bf16
 embedded_dtype   = bf16
 
 [tokenizers]

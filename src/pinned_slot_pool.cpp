@@ -158,16 +158,12 @@ PinnedSlotPool::Slot PinnedSlotPool::acquire(std::size_t bytes, int preferred_no
         return Slot{p, bytes, -1, preferred_node};
     }
 
-    // Wait for a free, allocated slot. Two passes per scan: (1) match on
-    // preferred_node, (2) anything free. The two-pass scan avoids
-    // starvation if one node is hotter and lets the cv_wait reuse a
-    // single notification.
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(kWaitMs);
-    std::unique_lock lk(mu_);
-    bool fell_back = false;
-    while (true) {
-        // Pass 1: preferred node only
+    // Scan ONCE for a free allocated slot — no time-based waiting. Two
+    // passes: (1) preferred node, (2) any free slot. If none is free we grow
+    // the pool immediately (below) rather than stalling on a condvar; a
+    // generation must never block for seconds waiting on a host buffer.
+    {
+        std::unique_lock lk(mu_);
         if (preferred_node >= 0) {
             for (std::size_t i = 0; i < slots_.size(); ++i) {
                 if (slots_[i].allocated && !slots_[i].in_use
@@ -179,53 +175,45 @@ PinnedSlotPool::Slot PinnedSlotPool::acquire(std::size_t bytes, int preferred_no
                 }
             }
         }
-        // Pass 2: any free slot
         for (std::size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].allocated && !slots_[i].in_use) {
                 slots_[i].in_use = true;
-                if (preferred_node >= 0 && !fell_back
-                    && slots_[i].numa_node != preferred_node) {
-                    fell_back = true;
-                    spdlog::debug("pinned_pool[{}]: slot {} on node {} taken "
-                                  "(preferred {} had no free slot)",
-                                  name_, i, slots_[i].numa_node, preferred_node);
-                }
                 return Slot{slots_[i].ptr, slot_bytes_, static_cast<int>(i),
                             slots_[i].numa_node};
             }
         }
-        // Are there allocated slots at all, and is the warm thread done?
-        // If warming is over and still nothing free, no point waiting longer.
-        const bool any_alloc = [&]{
-            for (auto& s : slots_) if (s.allocated) return true;
-            return false;
-        }();
-        if (warm_complete_.load(std::memory_order_acquire) && !any_alloc) {
-            // Warming totally failed — go straight to ad-hoc.
-            break;
-        }
-        if (cv_.wait_until(lk, deadline) == std::cv_status::timeout) break;
     }
-    lk.unlock();
 
-    spdlog::warn("pinned_pool[{}]: no free slot after {} ms — falling back to ad-hoc alloc",
-                 name_, kWaitMs);
+    // No free slot → GROW the pool by allocating a new permanent slot right
+    // now (no wait). The new slot is a first-class pool slot: release() marks
+    // it free and it's reused thereafter, so the pool self-sizes to demand.
+    // The live slot count is bounded by the FileCache budget (each evicted
+    // file returns its slot), so this converges instead of growing forever.
+    const int node = preferred_node >= 0
+                     ? preferred_node
+                     : (nodes_.empty() ? 0 : nodes_.front());
     void* p = nullptr;
-    if (preferred_node >= 0) foxburrow::numa::bind_thread_to_node(preferred_node);
-    auto err = cudaHostAlloc(&p, bytes, cudaHostAllocPortable);
-    if (preferred_node >= 0) foxburrow::numa::unbind_thread();
+    if (node >= 0) foxburrow::numa::bind_thread_to_node(node);
+    auto err = cudaHostAlloc(&p, slot_bytes_, cudaHostAllocPortable);
+    if (node >= 0) foxburrow::numa::unbind_thread();
     if (err != cudaSuccess) {
-        spdlog::error("pinned_pool[{}]: ad-hoc cudaHostAlloc({:.2f} GiB) failed: {}",
-                      name_,
-                      bytes / (1024.0 * 1024.0 * 1024.0),
+        spdlog::error("pinned_pool[{}]: grow cudaHostAlloc({:.2f} GiB) failed: {}",
+                      name_, slot_bytes_ / (1024.0 * 1024.0 * 1024.0),
                       cudaGetErrorString(err));
         return Slot{};
     }
-    {
-        std::lock_guard lg(mu_);
-        ++ad_hoc_outstanding_;
-    }
-    return Slot{p, bytes, -1, preferred_node};
+    std::lock_guard lg(mu_);
+    slots_.emplace_back();
+    auto& ns = slots_.back();
+    ns.ptr        = p;
+    ns.allocated  = true;
+    ns.in_use     = true;
+    ns.numa_node  = node;
+    const int id = static_cast<int>(slots_.size()) - 1;
+    spdlog::info("pinned_pool[{}]: no free slot — grew pool to {} slots "
+                 "(new {:.2f} GiB slot on node {})",
+                 name_, slots_.size(), slot_bytes_ / (1024.0 * 1024.0 * 1024.0), node);
+    return Slot{p, slot_bytes_, id, node};
 }
 
 void PinnedSlotPool::release(Slot s) {

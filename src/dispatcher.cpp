@@ -62,15 +62,16 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // returns to the pool for the next load.
     ckpt_cache_->set_on_evict([this](const std::filesystem::path& path) {
         const std::string stem = path.stem().string();
+        // This runs on the LOADER thread that triggered the eviction — NOT
+        // the runner thread that owns each worker's sdxl_pipelines. Destroying
+        // (or even reading) that map here is a use-after-free + data race vs. a
+        // worker mid-stage on the pipeline. Just RECORD the stem; each worker
+        // drops the matching pipeline at its next ensure_pipeline (runner
+        // thread, between stages), which releases the SafetensorsFile and
+        // returns its pinned host slot to the pool.
         for (auto& w : workers_) {
-            auto it = w->sdxl_pipelines.find(stem);
-            if (it == w->sdxl_pipelines.end()) continue;
-            spdlog::info("worker[{}]: dropping stale SDXL pipeline for '{}' (file evicted from ckpt_cache)",
-                         w->index, stem);
-            // unique_ptr dtor → ComponentManager dtor → weights_ ref drops →
-            // if file_cache already erased its entry, this is the last ref →
-            // SafetensorsFile destructor → pinned slot returns to the pool.
-            w->sdxl_pipelines.erase(it);
+            std::lock_guard lg(w->pending_sdxl_drop_mu);
+            w->pending_sdxl_drops.insert(stem);
         }
     });
 
@@ -894,6 +895,30 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
     if (family == ModelFamily::SDXL) {
         if (!bpe) throw std::runtime_error("SDXL requested but CLIP BPE not loaded");
+
+        // Drain deferred pipeline drops: checkpoints evicted from the FileCache
+        // while we held their pipeline (recorded by on_evict on another thread).
+        // Safe to destroy them HERE — we're on this worker's runner thread,
+        // between stages, so nothing is using them. Never drop the checkpoint
+        // we're about to use (its pipeline is still valid even though the file
+        // left the FileCache — the ComponentManager holds the loaded weights).
+        {
+            std::set<std::string> drops;
+            {
+                std::lock_guard lg(w->pending_sdxl_drop_mu);
+                drops.swap(w->pending_sdxl_drops);
+            }
+            for (const auto& stem : drops) {
+                if (stem == checkpoint_label) continue;
+                auto dit = w->sdxl_pipelines.find(stem);
+                if (dit != w->sdxl_pipelines.end()) {
+                    spdlog::info("worker[{}]: dropping evicted SDXL pipeline '{}' "
+                                 "(deferred from FileCache eviction)", w->index, stem);
+                    w->sdxl_pipelines.erase(dit);
+                }
+            }
+        }
+
         auto sdit = w->sdxl_pipelines.find(checkpoint_label);
         if (sdit == w->sdxl_pipelines.end()) {
             auto p = std::make_unique<SDXLPipeline>(w->device, dtype, *bpe, w->vram.get());

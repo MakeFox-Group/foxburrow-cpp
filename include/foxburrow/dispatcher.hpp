@@ -278,7 +278,18 @@ private:
 
         // SDXL pipelines, one per resident checkpoint. VRAMRegistry's
         // LRU eviction reclaims VRAM from old checkpoints.
+        // INVARIANT: mutated ONLY on this worker's runner thread
+        // (ensure_pipeline). Other threads must NOT touch this map.
         std::unordered_map<std::string, std::unique_ptr<SDXLPipeline>> sdxl_pipelines;
+
+        // Checkpoints whose FileCache entry was evicted while this worker held
+        // their SDXL pipeline. The eviction callback runs on an unrelated
+        // (loader) thread and must not destroy — or even read — sdxl_pipelines
+        // (use-after-free + data race vs. the runner). It records stems here;
+        // the runner drops the matching pipelines at its next ensure_pipeline,
+        // returning their pinned host slots to the pool. Guarded by its mutex.
+        std::mutex pending_sdxl_drop_mu;
+        std::set<std::string> pending_sdxl_drops;
 
         // ---- Worker health ----
         // The foxburrow scheduler reads `Quarantined` to mask a card from

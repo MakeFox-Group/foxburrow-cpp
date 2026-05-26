@@ -51,10 +51,14 @@ public:
     // Threadsafe. Repeated calls with the same (weights_ptr, prefix, device)
     // return the same module without reloading; the registry's last_used is
     // touched on every hit.
+    // `dtype_override` (nullopt = use configured default for the prefix)
+    // selects the compute dtype; cache entries are keyed by dtype so
+    // fp16/fp32/bf16 variants of the same VAE coexist.
     LoadedVAE get(const std::shared_ptr<SafetensorsFile>& weights,
                   const std::string& prefix,
                   torch::Device device,
-                  std::string label);
+                  std::string label,
+                  std::optional<c10::ScalarType> dtype_override = std::nullopt);
 
     // Force-drop a specific entry (used by the registry's unload hook when
     // it evicts).
@@ -68,20 +72,33 @@ public:
     bool has_entry(SafetensorsFile* file_ptr, const std::string& prefix,
                    torch::Device device) const;
 
+    // Configure the compute dtype for loaded VAEs. `standalone` applies
+    // to override VAE files (prefix == ""), `embedded` to the SDXL
+    // checkpoint's bundled VAE (prefix != ""). Set once at startup from
+    // [vae] standalone_dtype / embedded_dtype. Defaults preserve the
+    // historical all-fp32 behavior until configured.
+    void set_dtypes(c10::ScalarType standalone, c10::ScalarType embedded) {
+        standalone_dtype_ = standalone;
+        embedded_dtype_   = embedded;
+    }
+
 private:
     struct Key {
         const SafetensorsFile* file;
         std::string            prefix;
         std::string            device_str;
+        int                    dtype;   // static_cast<int>(ScalarType)
         bool operator==(const Key& o) const {
-            return file == o.file && prefix == o.prefix && device_str == o.device_str;
+            return file == o.file && prefix == o.prefix
+                && device_str == o.device_str && dtype == o.dtype;
         }
     };
     struct KeyHash {
         std::size_t operator()(const Key& k) const noexcept {
             return std::hash<const void*>{}(k.file)
                  ^ (std::hash<std::string>{}(k.prefix) << 1)
-                 ^ (std::hash<std::string>{}(k.device_str) << 2);
+                 ^ (std::hash<std::string>{}(k.device_str) << 2)
+                 ^ (std::hash<int>{}(k.dtype) << 3);
         }
     };
     struct Entry {
@@ -92,6 +109,9 @@ private:
         // hold a reference to its raw pointer in the key.
         std::shared_ptr<SafetensorsFile> weights;
     };
+
+    c10::ScalarType standalone_dtype_ = c10::kFloat;
+    c10::ScalarType embedded_dtype_   = c10::kFloat;
 
     mutable std::shared_mutex mu_;
     std::unordered_map<Key, Entry, KeyHash> by_key_;

@@ -1,4 +1,4 @@
-// v2::StageDecomposer — the decompose() interface for composite Jobs.
+// StageDecomposer — the decompose() interface for composite Jobs.
 //
 // Per ARCHITECTURE.md §1.5 + COMPONENTS.md §C. One concrete StageDecomposer
 // per ModelFamily (SDXL, ZImage, Flux2). GenerateJob::decompose looks

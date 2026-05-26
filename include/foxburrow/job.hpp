@@ -18,6 +18,7 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model.hpp"          // ModelRef + ResidencyToken
+#include "foxburrow/pipeline.hpp"       // GenerateParams (canonical request struct)
 
 #include <atomic>
 #include <chrono>
@@ -239,35 +240,11 @@ private:
 // Composite Job (Generate)
 // ============================================================================
 
-// Request payload for a Generate job. Wraps the existing
-// GenerateRequest fields without depending on the legacy pipeline
-// header. The StageDecomposer reads this in decompose().
-struct GenerateParams {
-    std::string positive_prompt, negative_prompt;
-    std::string model_label;     // checkpoint name
-    int  width = 1024, height = 1024;
-    int  steps = 20;
-    double cfg = 7.0;
-    std::int64_t seed = -1;
-    std::int64_t subseed = -1;
-    double subseed_strength = 0.0;
-    // Img2img / inpaint (optional)
-    std::vector<std::uint8_t> init_image;
-    std::vector<std::uint8_t> init_mask;
-    double denoising_strength = 0.7;
-    // Hires
-    double hires_upscale = 0.0;     // 0 = no hires
-    int    hires_steps = 0;
-    double hires_denoise = 0.35;
-    std::string hires_upscaler;
-    // Soft inpaint
-    bool   soft_inpainting = false;
-    double soft_mask_blend_power = 1.0;
-    double soft_mask_blend_scale = 0.5;
-    double soft_inpaint_detail_preservation = 4.0;
-    // VAE override (file stem; empty = embedded)
-    std::string vae_override;
-};
+// Request payload for a Generate job is `GenerateParams`, the single
+// canonical request struct defined in pipeline.hpp (included above).
+// It is the complete user-facing request, enriched in-place at execution
+// by the Dispatcher (resolved_loras, per-card tile/cache defaults). The
+// StageDecomposer reads it via GenerateJob::params() in decompose().
 
 class GenerateJob : public Job {
 public:

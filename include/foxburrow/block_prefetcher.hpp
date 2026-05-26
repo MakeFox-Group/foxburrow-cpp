@@ -88,12 +88,11 @@ public:
     //
     // `post_load_hook` (optional): runs on the copy stream AFTER the
     // generic per-param copies and BEFORE the cudaEvent is recorded.
-    // Use it to do format-specific work that must happen alongside the
-    // bf16 dequant load — e.g. install FP8/MXFP8 weights into
-    // LinearImpl's unregistered fp8 members. Crucially, work submitted
-    // by the hook is sequenced into the same copy stream as the bf16
-    // copies, so it overlaps with prior-block compute on the compute
-    // stream instead of stalling it after wait_for_next().
+    // Work submitted by the hook is sequenced into the same copy stream
+    // as the bf16 copies, so it overlaps with prior-block compute on
+    // the compute stream instead of stalling it after wait_for_next().
+    // (MXFP8 install used to live here; removed 2026-05-22 along with
+    // the rest of MXFP8 support.)
     void prefetch(torch::nn::Module& block,
                   const std::string& block_prefix,
                   std::function<void()> post_load_hook = {});

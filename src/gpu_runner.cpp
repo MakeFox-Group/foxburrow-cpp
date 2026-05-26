@@ -1,11 +1,13 @@
 #include "foxburrow/gpu_runner.hpp"
 
 #include "foxburrow/traffic_stats.hpp"
+#include "foxburrow/vram_registry.hpp"
 #include "foxburrow/work_queue.hpp"
 
 #include <chrono>
 
 #include <spdlog/spdlog.h>
+#include <torch/torch.h>
 
 namespace foxburrow {
 
@@ -22,6 +24,7 @@ void GpuRunner::push(Work w) {
         std::lock_guard lk(mu_);
         inbox_.push(std::move(w));
     }
+    gpu_.bump_pending(+1);
     cv_.notify_one();
 }
 
@@ -52,7 +55,16 @@ void GpuRunner::loop() {
             w = std::move(inbox_.front());
             inbox_.pop();
         }
+        gpu_.bump_pending(-1);
         gpu_.set_busy();
+        // Inference-only — every Job/Stage runs without autograd. Z-Image
+        // and Flux2 paths added NoGradGuard internally; SDXL did not, and
+        // the missing guard turned tile=96 batch=4 SDXL VAE decodes
+        // (predicted peak 2.8 GiB) into 14+ GiB autograd-graph blowups
+        // that OOM'd 16 GiB cards. Guarding at the runner means every
+        // family + every helper (ESRGAN, bgremove, tagging, ...) inherits
+        // no-grad mode without each call site having to remember.
+        torch::NoGradGuard no_grad;
         try {
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 auto& job = **jp;
@@ -102,6 +114,17 @@ void GpuRunner::loop() {
                 WorkQueue::instance().on_stage_failed((*sp)->id(), "unknown");
             }
             gpu_.record_error();
+        }
+        // After each unit of work, probe the caching allocator for
+        // accumulated fragmentation. This is the producer for the
+        // AllocatorFragmented event (events.hpp). The probe is cheap
+        // (one DeviceStats read); only publishes when the ratio crosses
+        // the threshold. Subscribers in http_server forward to the
+        // gpus/status WS topics for operator visibility; the actual
+        // hard_teardown reaction is already handled lazily by the
+        // existing with_oom_recovery path next time pressure is felt.
+        if (auto* reg = vram_registry_for(gpu_.device())) {
+            reg->check_and_publish_fragmentation();
         }
         gpu_.set_ready();
     }

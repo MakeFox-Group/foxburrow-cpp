@@ -91,6 +91,12 @@ public:
     void set_vae_override(std::shared_ptr<SafetensorsFile> vae);
     std::shared_ptr<SafetensorsFile> current_vae_override() const { return vae_override_; }
 
+    // Per-request VAE compute-dtype override. nullopt → use the
+    // VAECache's configured default (fp16 standalone / bf16 embedded).
+    // Set by the SDXL pipeline from the request's `vae_dtype` API param.
+    void set_vae_dtype_override(std::optional<c10::ScalarType> dt) { vae_dtype_override_ = dt; }
+    std::optional<c10::ScalarType> vae_dtype_override() const { return vae_dtype_override_; }
+
     // Force-destroy all loaded components (used on shutdown).
     void invalidate_loaded();
 
@@ -111,6 +117,22 @@ public:
     void unload_clip_g();
     void unload_unet();
     void unload_vae();
+
+    // ---- At-output LoRA residency (EXPECTATIONS §3) -----------------------
+    // LoRAs are applied at-output (foxburrow::apply_lora pushes low-rank
+    // factors onto each LinearImpl) so the base weights stay pristine. The
+    // factors are tracked as ONE separate VRAMRegistry entry (family="lora")
+    // with a shorter-TTL evict_priority, so under pressure they are evicted
+    // before the checkpoint/UNet they decorate, and switching LoRA sets needs
+    // no checkpoint reload.
+
+    // Drop all at-output LoRA factors from the loaded components and release
+    // the LoRA residency entry. Call before applying a new (or empty) set.
+    void clear_loras_all();
+
+    // Register/replace the LoRA residency entry sized at `bytes` (sum of the
+    // at-output factors just applied across components). No-op when bytes==0.
+    void register_lora_residency(std::size_t bytes);
 
     // Return free VRAM in bytes (or SIZE_MAX for CPU).
     std::size_t free_vram() const;
@@ -181,6 +203,7 @@ private:
     VRAMRegistry* registry_;
     std::shared_ptr<SafetensorsFile> weights_;
     std::shared_ptr<SafetensorsFile> vae_override_;
+    std::optional<c10::ScalarType>   vae_dtype_override_;
     std::string label_;   // e.g. checkpoint short-name
 
     // Module holders. Null when unloaded; populated by get_*(). VAE no
@@ -197,6 +220,7 @@ private:
     VRAMRegistry::Token tok_clip_g_ = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token tok_unet_   = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token tok_vae_    = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token tok_lora_   = VRAMRegistry::kInvalidToken;
 
     bool v_pred_detected_ = false;
     bool ztsnr_detected_  = false;

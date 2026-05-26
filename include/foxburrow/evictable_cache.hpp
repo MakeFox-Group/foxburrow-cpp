@@ -5,13 +5,13 @@
 // ComponentManager already evicts the four bound SDXL components (CLIP_L,
 // CLIP_G, VAE, UNet) when a stage requests more VRAM than is currently
 // available. But the daemon also holds caches the manager doesn't know
-// about — upscalers (libtorch + TRT engines + shared scratch), taggers,
-// bgremovers — and they can each occupy multiple gigabytes per GPU.
+// about — upscalers (libtorch RRDBNet weights), taggers, bgremovers —
+// and they can each occupy multiple gigabytes per GPU.
 //
 // EvictableCache is the contract those caches implement so the manager
 // can ask them to release device memory when a heavy stage is about to
 // run. Symmetric and bidirectional: loading a UNet evicts upscalers if
-// VRAM is tight; loading a big TRT upscaler engine evicts CLIPs / VAE /
+// VRAM is tight; loading a big upscaler model evicts CLIPs / VAE /
 // UNet through the same path.
 
 #include <torch/torch.h>

@@ -23,7 +23,6 @@ struct UpscaleParams {
     int tile_pad = 10;
     int tile_batch_override = 0;        // 0 = use default
     bool channels_last = true;
-    bool trt = true;
 };
 
 struct TagParams {

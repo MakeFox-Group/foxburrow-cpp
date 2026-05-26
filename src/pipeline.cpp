@@ -1,4 +1,5 @@
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/dtype.hpp"
 #include "foxburrow/sdxl_helpers.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 
@@ -221,7 +222,7 @@ static GeneratedImage sdxl_generate_impl(ComponentManager& mgr,
                                          const AuxDeviceFinder& aux_finder,
                                          const VAEAuxFinder& vae_aux_finder,
                                          const UpscalerAuxFinder& upscaler_aux_finder,
-                                         const GenerateRequest& req_in,
+                                         const GenerateParams& req_in,
                                          const GeneratedImage* resume_base_image = nullptr,
                                          bool resume_image_pre_upscaled = false,
                                          SdxlSplitDecodeOut* split_out = nullptr,
@@ -235,7 +236,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                   const AuxDeviceFinder& aux_finder,
                                   const VAEAuxFinder& vae_aux_finder,
                                   const UpscalerAuxFinder& upscaler_aux_finder,
-                                  const GenerateRequest& req_in,
+                                  const GenerateParams& req_in,
                                   const GeneratedImage* resume_base_image,
                                   bool resume_image_pre_upscaled,
                                   SdxlSplitDecodeOut* split_out,
@@ -244,7 +245,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     auto aux_finder_ = aux_finder;
     auto vae_aux_finder_ = vae_aux_finder;
     auto upscaler_aux_finder_ = upscaler_aux_finder;
-    GenerateRequest req = req_in;  // local copy we may patch with auto-detected defaults
+    GenerateParams req = req_in;  // local copy we may patch with auto-detected defaults
     const bool resume_mode = (resume_base_image != nullptr);
     if (resume_mode && req.hires_upscale <= 1.001f) {
         throw std::invalid_argument(
@@ -275,11 +276,18 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // applied this time, invalidate any currently-warm components so that
     // get_*() reloads pristine base weights from the pinned safetensors,
     // ready to receive (possibly different) LoRA deltas this request.
+    // At-output LoRA (EXPECTATIONS §3): the base weights are NEVER mutated,
+    // so switching LoRA sets no longer needs a checkpoint reload — we just
+    // drop the previous set's at-output factors (and its residency entry).
+    // Cheap no-op when neither this nor the previous job used LoRAs.
     static thread_local bool last_request_had_loras = false;
     if (!req.resolved_loras.empty() || last_request_had_loras) {
-        mgr.invalidate_loaded();
+        mgr.clear_loras_all();
     }
     last_request_had_loras = !req.resolved_loras.empty();
+    // Sum of at-output factor bytes applied this job → registered as the
+    // (shorter-TTL, evict-first) LoRA residency entry after the UNet apply.
+    std::size_t lora_bytes = 0;
 
     torch::NoGradGuard no_grad;
 
@@ -304,7 +312,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         for (const auto& [lfile, lscale] : req.resolved_loras) {
             if (!lfile) continue;
             // *(ptr) is the holder, ** is the impl (apply_lora needs Module&).
-            int n = apply_lora(*(*clip_l_ptr), *lfile, "lora_te1_", lscale);
+            int n = apply_lora(*(*clip_l_ptr), *lfile, "lora_te1_", lscale, &lora_bytes);
             if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
         }
     } else {
@@ -535,51 +543,34 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             img_hwc = lanczos_resize_u8(img_hwc, req.height, req.width);
         }
 
-        // 2. To fp [-1, 1] NCHW on device, inference dtype.
-        auto img_pm1 = img_hwc.to(at::kFloat).div_(127.5f).sub_(1.0f);
-        img_pm1 = img_pm1.permute({2, 0, 1}).contiguous()
-                          .unsqueeze(0)
-                          .to(device, dtype);
+        // 2. To fp [0,1] NCHW on device — sdxl_vae_encode_to_latent does the
+        //    [0,1]→[-1,1] flip + the scaling-factor multiply internally.
+        auto img01 = img_hwc.to(at::kFloat).div_(255.0f)
+                            .permute({2, 0, 1}).contiguous()
+                            .unsqueeze(0)
+                            .to(device, dtype);
 
-        // 3. VAE encode (tiled, on local device). Same memory budget as the
-        //    hires-fix encode; activation peak scales with image area.
-        const std::size_t encode_act_bytes = static_cast<std::size_t>(
-            1400.0 * 1024 * 1024
-            * double(req.width * req.height) / (512.0 * 512.0));
-        mgr.ensure_vram_for_stage(encode_act_bytes, {ComponentKind::VAE});
-        auto vae_for_enc = mgr.get_vae();
-
-        // Device-specific syncs so the timer brackets actual GPU work.
-        // Bare cudaDeviceSynchronize() syncs the calling thread's
-        // current device — not guaranteed to be `device` in a
-        // multi-GPU process (see sdxl_helpers VAE-decode comment).
-        auto sync_dev = [&]{
-            if (device.is_cuda()) {
-                c10::cuda::CUDAGuard g(device);
-                torch::cuda::synchronize(device.index());
-            }
-        };
-        sync_dev();
-        auto t_enc0 = std::chrono::steady_clock::now();
-        // Use the request's vae_tile_size (0 = full image) and the encode
-        // tile-batch override if the caller set one, else fall back to
-        // vae_tile_batch.
+        // 3. VAE encode through the SAME VRAM-aware tiled path the hires-fix
+        //    encode uses. tile_size=0 runs the encode tile SELECTOR
+        //    (pick_vae_tile_encode), which auto-tiles by free VRAM. This is
+        //    REQUIRED at 2048²+: a full-frame encode's attention bmm needs
+        //    >8 GiB and OOMs. The old code called tiled_vae_encode_mean with
+        //    req.vae_tile_size (== 0, the bot never sets it) → NO tiling →
+        //    high-res img2img/Enhance OOM-looped.
         const int enc_tile_batch = (req.vae_enc_tile_batch > 0)
                                  ? req.vae_enc_tile_batch
                                  : std::max(1, req.vae_tile_batch);
-        const int enc_tile = req.vae_tile_size;    // 0 = no tiling
-        auto z_mean = tiled_vae_encode_mean(vae_for_enc, img_pm1,
-                                            /*tile=*/enc_tile,
-                                            /*overlap=*/req.vae_tile_overlap,
-                                            /*tile_batch=*/enc_tile_batch);
-        sync_dev();
+        auto t_enc0 = std::chrono::steady_clock::now();
+        init_latent = sdxl_vae_encode_to_latent(
+            mgr, img01, device, dtype,
+            /*tile_size=*/req.vae_tile_size,   // 0 → selector auto-tiles
+            req.vae_tile_overlap, enc_tile_batch,
+            {ComponentKind::VAE});
         auto t_enc1 = std::chrono::steady_clock::now();
-        spdlog::info("img2img VAE.encode: {} ms (latent [{},{},{},{}], tile={}, batch={})",
+        spdlog::info("img2img VAE.encode: {} ms (latent [{},{},{},{}])",
                      std::chrono::duration_cast<std::chrono::milliseconds>(t_enc1 - t_enc0).count(),
-                     z_mean.size(0), z_mean.size(1), z_mean.size(2), z_mean.size(3),
-                     enc_tile, enc_tile_batch);
-
-        init_latent = (z_mean * kSDXLScalingFactor).to(dtype);
+                     init_latent.size(0), init_latent.size(1),
+                     init_latent.size(2), init_latent.size(3));
 
         // 4. Truncate the sigma schedule. karras_sigmas returns
         //    [sigma_max, ..., sigma_min, 0] (length N+1, decreasing). For
@@ -705,9 +696,12 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // Apply UNet LoRAs (lora_unet_*) — the heart of where SDXL LoRAs land.
     for (const auto& [lfile, lscale] : req.resolved_loras) {
         if (!lfile) continue;
-        int n = apply_lora(*unet, *lfile, "lora_unet_", lscale);
+        int n = apply_lora(*unet, *lfile, "lora_unet_", lscale, &lora_bytes);
         spdlog::info("lora: applied {} UNet params (scale={:.2f})", n, lscale);
     }
+    // Publish the at-output LoRA factors as a single shorter-TTL residency
+    // entry (evicted before the checkpoint under pressure, EXPECTATIONS §3).
+    mgr.register_lora_residency(lora_bytes);
 
     const bool v_pred = (req.prediction == PredictionType::VPrediction);
 
@@ -911,8 +905,16 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     torch::Tensor x_final;
     if (!resume_mode) {
         RegionalScope rscope(regional_attn ? &rstate : nullptr);
+        // Ancestral samplers (euler_a, dpmpp_*_sde, dpmpp_2s_a) inject noise
+        // each step via this generator. It MUST be the per-call `gen` — not
+        // the process-global RNG — or the injected noise is corrupted by any
+        // other RNG-consuming op on the device (the other GpuRunner thread,
+        // the img2img/hires VAE-encode, a concurrent job), which surfaces as
+        // structured streak artifacts in the decoded image. (Regression fix:
+        // the per-call generator existed for the init noise but was never
+        // threaded into the sampler.)
         x_final = sample(sampler_choice, x, sigmas, denoise,
-                         /*generator=*/nullptr,
+                         /*generator=*/&gen,
                          /*eta=*/1.0, /*s_noise=*/1.0);
     }
     // In resume mode x_final stays empty; the hires-fix block populates img01
@@ -929,8 +931,12 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     int out_width  = req.width;
     int out_height = req.height;
     if (req.hires_upscale > 1.001f) {
-        const int hr_width  = static_cast<int>(std::round(req.width  * req.hires_upscale / 8.0)) * 8;
-        const int hr_height = static_cast<int>(std::round(req.height * req.hires_upscale / 8.0)) * 8;
+        // Multiple of 64 (NOT 8): the SDXL UNet's 3× latent downsample needs
+        // the latent (image/8) divisible by 8, else the upsample skip-cat
+        // size-mismatches (168 vs 167) and crashes. See the matching note in
+        // stage_decomposers.cpp.
+        const int hr_width  = static_cast<int>(std::round(req.width  * req.hires_upscale / 64.0)) * 64;
+        const int hr_height = static_cast<int>(std::round(req.height * req.hires_upscale / 64.0)) * 64;
         const int64_t H_lat_hr = hr_height / 8;
         const int64_t W_lat_hr = hr_width  / 8;
         const int hr_steps = (req.hires_steps > 0) ? req.hires_steps : req.steps;
@@ -1202,8 +1208,13 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
         // 3) Add noise at sigma_start: x_noised = x_hr + noise * sigma_start.
         //    (k-diffusion / forge img2img convention.)
-        torch::manual_seed(static_cast<uint64_t>(seed) + 0x9E3779B97F4A7C15ULL);
-        auto noise_hr = torch::randn({1, 4, H_lat_hr, W_lat_hr},
+        // Per-call generator (distinct seed offset from the base pass) so the
+        // hires re-noise AND the hires ancestral sampler below are both
+        // isolated from the global RNG — see the generator note at the base
+        // sample() call.
+        auto gen_hr = foxburrow::make_job_generator(
+            device, static_cast<uint64_t>(seed) + 0x9E3779B97F4A7C15ULL);
+        auto noise_hr = torch::randn({1, 4, H_lat_hr, W_lat_hr}, gen_hr,
                                      torch::TensorOptions().dtype(torch::kFloat32).device(device));
         x_hr = x_hr.to(torch::kFloat32) + noise_hr * sigma_start;
         x_hr = x_hr.to(dtype);
@@ -1229,6 +1240,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             // Re-apply LoRAs onto the reloaded UNet (the unload/reload cycle
             // lost the prior in-place patch).
             if (use_esrgan) {
+                foxburrow::clear_loras(*unet);  // no stacking onto a reused UNet
                 for (const auto& [lfile, lscale] : req.resolved_loras) {
                     if (!lfile) continue;
                     apply_lora(*unet, *lfile, "lora_unet_", lscale);
@@ -1254,7 +1266,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         //    Hires-fix uses the same sampler the user picked for the base pass.
         // Hires denoise runs on the local card (UNet was just reloaded above).
         x_final = sample(sampler_choice, x_hr, sigmas_hr, denoise,
-                         /*generator=*/nullptr, /*eta=*/1.0, /*s_noise=*/1.0);
+                         /*generator=*/&gen_hr, /*eta=*/1.0, /*s_noise=*/1.0);
         out_width  = hr_width;
         out_height = hr_height;
 
@@ -1315,7 +1327,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
                          const AuxDeviceFinder& aux_finder,
                          const VAEAuxFinder& vae_aux_finder,
                          const UpscalerAuxFinder& upscaler_aux_finder,
-                         const std::vector<GenerateRequest>& reqs_in)
+                         const std::vector<GenerateParams>& reqs_in)
 {
     const int N = static_cast<int>(reqs_in.size());
     if (N == 0) return {};
@@ -1328,7 +1340,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
     // Patch all reqs with auto-detected prediction/zsnr (identical across the
     // batch by can_batch contract; do it once on a representative).
-    std::vector<GenerateRequest> reqs = reqs_in;
+    std::vector<GenerateParams> reqs = reqs_in;
     if (reqs[0].prediction == PredictionType::Epsilon && mgr.detected_v_prediction()) {
         for (auto& r : reqs) r.prediction = PredictionType::VPrediction;
         spdlog::info("[batch] auto-detected v_prediction from checkpoint");
@@ -1363,6 +1375,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     auto& clip_l = mgr.get_clip_l();
     auto& clip_g = mgr.get_clip_g();
 
+    foxburrow::clear_loras(*clip_l);  // apply exactly this batch's set
     for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
         if (!lfile) continue;
         int n = apply_lora(*clip_l, *lfile, "lora_te1_", lscale);
@@ -1448,6 +1461,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     const int64_t W_latent = reqs[0].width  / 8;
     std::vector<torch::Tensor> noise_rows;
     noise_rows.reserve(N);
+    int64_t first_seed = 0;
     for (int i = 0; i < N; ++i) {
         // -1 means "pick a random seed". Any other negative is a valid
         // signed seed (bot's GetRandomInt32 returns signed int32).
@@ -1457,11 +1471,17 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
             seed = (static_cast<int64_t>(rd()) << 32) | rd();
             if (seed < 0) seed = -seed;
         }
-        torch::manual_seed(static_cast<uint64_t>(seed));
-        auto row = torch::randn({1, 4, H_latent, W_latent},
+        if (i == 0) first_seed = seed;
+        // Per-row per-call generator — isolates each row's init noise from
+        // the global RNG (see the generator note at the base sample() call).
+        auto row_gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(seed));
+        auto row = torch::randn({1, 4, H_latent, W_latent}, row_gen,
                                 torch::TensorOptions().dtype(torch::kFloat32).device(device));
         noise_rows.push_back(row);
     }
+    // One generator drives the batched ancestral sampler below (seeded from
+    // the first row so the batch is reproducible). Isolated from global RNG.
+    auto gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(first_seed));
     auto x = torch::cat(noise_rows, /*dim=*/0);   // [N, 4, H, W]
     x = x * sigmas[0].item<double>();
     x = x.to(dtype);
@@ -1475,6 +1495,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         mgr.ensure_vram_for_stage(unet_activations, {ComponentKind::UNet});
     }
     auto& unet = mgr.get_unet();
+    foxburrow::clear_loras(*unet);  // apply exactly this batch's set
     for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
         if (!lfile) continue;
         int n = apply_lora(*unet, *lfile, "lora_unet_", lscale);
@@ -1535,7 +1556,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     sync_unet_dev();
     auto t_unet0 = std::chrono::steady_clock::now();
     auto x_final = sample(sampler_choice, x, sigmas, denoise,
-                          /*generator=*/nullptr, /*eta=*/1.0, /*s_noise=*/1.0);
+                          /*generator=*/&gen, /*eta=*/1.0, /*s_noise=*/1.0);
     sync_unet_dev();
     auto t_unet1 = std::chrono::steady_clock::now();
     spdlog::info("[batch] UNet sampling: {} ms ({} samples, {} steps)",
@@ -1609,17 +1630,29 @@ void SDXLPipeline::set_bundle(Bundle bundle) {
     mgr_.set_vae_override(std::move(bundle.vae));
 }
 
-GeneratedImage SDXLPipeline::generate(const GenerateRequest& req) {
+// Per-request VAE compute-dtype override. Empty string → nullopt (use the
+// VAECache's configured default). Applied to the ComponentManager so the
+// VAE get()/decode/encode paths pick it up.
+void SDXLPipeline::apply_vae_dtype(const GenerateParams& req) {
+    std::optional<c10::ScalarType> dt;
+    if (!req.vae_dtype.empty())
+        dt = foxburrow::compute_dtype_from_string(req.vae_dtype, c10::kFloat);
+    mgr_.set_vae_dtype_override(dt);
+}
+
+GeneratedImage SDXLPipeline::generate(const GenerateParams& req) {
+    apply_vae_dtype(req);
     return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
                               upscaler_aux_finder_, req);
 }
 
-GeneratedImage SDXLPipeline::generate_base_only(const GenerateRequest& req) {
+GeneratedImage SDXLPipeline::generate_base_only(const GenerateParams& req) {
+    apply_vae_dtype(req);
     // Force hires_upscale = 1.0 so the function's hires-fix branch is skipped
     // and the final VAE decode runs at base resolution. Caller is responsible
     // for invoking generate_hires_from_image() on the result if the original
     // request was a hires job.
-    GenerateRequest patched = req;
+    GenerateParams patched = req;
     patched.hires_upscale = 1.0f;
     return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
                               upscaler_aux_finder_, patched);
@@ -1631,9 +1664,10 @@ GeneratedImage SDXLPipeline::generate_base_only(const GenerateRequest& req) {
 // SdxlVaeDecodeFinalStage on a possibly-different GPU finishes the
 // pipeline via vae_decode_x_final().
 SDXLPipeline::PreDecodeResult
-SDXLPipeline::generate_base_no_decode(const GenerateRequest& req,
+SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
                                       const EncodedPrompts* pre) {
-    GenerateRequest patched = req;
+    apply_vae_dtype(req);
+    GenerateParams patched = req;
     patched.hires_upscale = 1.0f;
     SdxlSplitDecodeOut split;
     split.skip_decode = true;
@@ -1669,7 +1703,7 @@ SDXLPipeline::generate_base_no_decode(const GenerateRequest& req,
 // consumer (DenoiseBase via generate_base_no_decode) re-encodes
 // locally on its own GPU with the regional logic intact.
 SDXLPipeline::EncodedPrompts
-SDXLPipeline::encode_prompts_only(const GenerateRequest& req) {
+SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     EncodedPrompts out;
     if (detect_regional_keywords(req.positive_prompt)) {
         return out;   // fall back
@@ -1678,6 +1712,7 @@ SDXLPipeline::encode_prompts_only(const GenerateRequest& req) {
                                {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
     auto& clip_l = mgr_.get_clip_l();
     auto& clip_g = mgr_.get_clip_g();
+    foxburrow::clear_loras(*clip_l);  // apply exactly this request's set
     for (const auto& [lfile, lscale] : req.resolved_loras) {
         if (!lfile) continue;
         int n = apply_lora(*clip_l, *lfile, "lora_te1_", lscale);
@@ -1695,16 +1730,18 @@ SDXLPipeline::encode_prompts_only(const GenerateRequest& req) {
     out.neg_sequence = neg.sequence.detach().cpu();
     out.neg_pooled   = neg.pooled.detach().cpu();
     out.neg_chunks   = neg.num_chunks;
-    // Drop CLIPs + emptyCache so a same-GPU DenoiseBase isn't
-    // blocked from getting UNet headroom by lingering CLIP residency
-    // (the b0155cd OOM bug). CLIPs reload from pinned safetensors
-    // on the next encode — a few hundred ms but worth the headroom.
-    mgr_.unload_clip_l();
-    mgr_.unload_clip_g();
-    if (mgr_.device().is_cuda()) {
-        c10::cuda::CUDAGuard guard(mgr_.device());
-        c10::cuda::CUDACachingAllocator::emptyCache();
-    }
+    // Don't unconditionally unload CLIPs here. EXPECTATIONS §3 / §5(2)
+    // says "Maximise model residency. Models stay loaded until something
+    // else needs the space." The next stage's `ensure_vram_for_stage`
+    // will lazily evict CLIPs if and only if there's a deficit — and
+    // when it does, it does so via the two-tier reserve_for path with
+    // the cost-aware planner, which is strictly better than blind drop.
+    //
+    // The b0155cd workaround that lived here predated the lazy-eviction
+    // path; with that path proven, keeping CLIPs resident enables the
+    // scheduler's residency_bonus to co-locate the next same-checkpoint
+    // request on this GPU (UNet+LoRA placement requirement, EXPECTATIONS
+    // §5).
     return out;
 }
 
@@ -1716,24 +1753,18 @@ SDXLPipeline::encode_prompts_only(const GenerateRequest& req) {
 GeneratedImage
 SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                  int width, int height,
-                                 const GenerateRequest& req)
+                                 const GenerateParams& req)
 {
-    // Same-GPU case (DenoiseBase ran here too): UNet + CLIPs may
-    // still be resident from the prior stage. Pre-emptively drop
-    // everything except VAE — they're not needed for the decode, and
-    // on a tight 12 GiB card the accumulated state from multiple
-    // renders leaves the caching allocator with no contiguous room
-    // for the VAE pass's larger allocs. Each component will re-load
-    // fast from the pinned safetensors when next needed.
-    // Cross-GPU case (DenoiseBase ran elsewhere): these are all
-    // no-ops on this mgr.
-    mgr_.unload_unet();
-    mgr_.unload_clip_l();
-    mgr_.unload_clip_g();
-    if (mgr_.device().is_cuda()) {
-        c10::cuda::CUDAGuard guard(mgr_.device());
-        c10::cuda::CUDACachingAllocator::emptyCache();
-    }
+    apply_vae_dtype(req);
+    // Don't unconditionally unload UNet+CLIPs. EXPECTATIONS §5(2)
+    // requires "Maximise model residency. Models stay loaded until
+    // something else needs the space." The VAE decode's
+    // `ensure_vram_for_stage` (called inside sdxl_vae_decode_to_image)
+    // will lazily evict via the two-tier reserve_for planner if (and
+    // only if) the decode's activation budget actually requires it.
+    // Keeping UNet+CLIPs resident here lets the scheduler's
+    // residency_bonus co-locate subsequent same-checkpoint requests
+    // (UNet+LoRA placement, EXPECTATIONS §5).
     auto x_final = x_final_cpu.to(mgr_.device(), mgr_.inference_dtype());
     // Pass an EMPTY aux finder — the stage scheduler already placed
     // this stage on its chosen GPU based on eviction-aware scoring.
@@ -1762,7 +1793,8 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
 }
 
 GeneratedImage SDXLPipeline::generate_hires_from_image(const GeneratedImage& base,
-                                                       const GenerateRequest& req) {
+                                                       const GenerateParams& req) {
+    apply_vae_dtype(req);
     if (req.hires_upscale <= 1.001f) {
         throw std::invalid_argument(
             "generate_hires_from_image called with hires_upscale <= 1");
@@ -1772,7 +1804,7 @@ GeneratedImage SDXLPipeline::generate_hires_from_image(const GeneratedImage& bas
 }
 
 GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
-                                                const GenerateRequest& req)
+                                                const GenerateParams& req)
 {
     // hires_pre is purely pixel-space: load the base image as a tensor,
     // run RealESRGAN tile-batched on this worker's device, then bicubic
@@ -1789,8 +1821,11 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
     }
     const auto device = mgr_.device();
     const auto dtype  = mgr_.inference_dtype();
-    const int hr_width  = static_cast<int>(std::round(req.width  * req.hires_upscale / 8.0)) * 8;
-    const int hr_height = static_cast<int>(std::round(req.height * req.hires_upscale / 8.0)) * 8;
+    // /64, matching the decomposer + hires denoise (latent must be /8 through
+    // the UNet's 3 downsamples). Must agree with stage_decomposers.cpp's hw/hh
+    // or the vae_encode_hires "resume image dimensions" check mismatches.
+    const int hr_width  = static_cast<int>(std::round(req.width  * req.hires_upscale / 64.0)) * 64;
+    const int hr_height = static_cast<int>(std::round(req.height * req.hires_upscale / 64.0)) * 64;
 
     // base image (uint8 H×W×3) → device tensor [1,3,H,W] in [0,1] in dtype.
     if (base.height != req.height || base.width != req.width) {
@@ -1837,8 +1872,9 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
 // SdxlDenoiseHiresStage can resume on a possibly-different GPU.
 SDXLPipeline::HiresEncodeResult
 SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
-                                    const GenerateRequest& req)
+                                    const GenerateParams& req)
 {
+    apply_vae_dtype(req);
     if (req.hires_upscale <= 1.001f) {
         throw std::invalid_argument(
             "hires_vae_encode_only called with hires_upscale <= 1");
@@ -1868,7 +1904,7 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
 SDXLPipeline::PreDecodeResult
 SDXLPipeline::hires_denoise_only(const torch::Tensor& x_hr_cpu,
                                  int hr_width, int hr_height,
-                                 const GenerateRequest& req,
+                                 const GenerateParams& req,
                                  const EncodedPrompts* pre)
 {
     if (req.hires_upscale <= 1.001f) {
@@ -1936,12 +1972,13 @@ bool lora_stacks_match(const std::vector<LoraRequest>& a,
 }  // namespace
 
 std::vector<GeneratedImage>
-SDXLPipeline::generate_batch(const std::vector<GenerateRequest>& reqs) {
+SDXLPipeline::generate_batch(const std::vector<GenerateParams>& reqs) {
+    if (!reqs.empty()) apply_vae_dtype(reqs.front());  // batch shares dtype
     return sdxl_generate_batch_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
                                      upscaler_aux_finder_, reqs);
 }
 
-bool SDXLPipeline::can_batch(const GenerateRequest& a, const GenerateRequest& b) const {
+bool SDXLPipeline::can_batch(const GenerateParams& a, const GenerateParams& b) const {
     if (a.model      != b.model)      return false;
     if (a.width      != b.width)      return false;
     if (a.height     != b.height)     return false;

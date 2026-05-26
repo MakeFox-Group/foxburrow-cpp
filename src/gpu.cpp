@@ -94,8 +94,10 @@ Gpu::Gpu(Gpu&& other) noexcept
       busy_(other.busy_.load()),
       error_count_(other.error_count_.load()) {
     std::lock_guard<std::mutex> lk(other.state_mu_);
-    offline_reason_ = std::move(other.offline_reason_);
-    last_error_at_  = other.last_error_at_;
+    offline_reason_   = std::move(other.offline_reason_);
+    last_error_at_    = other.last_error_at_;
+    last_teardown_at_ = other.last_teardown_at_;
+    reserved_until_   = other.reserved_until_;
 }
 
 Gpu& Gpu::operator=(Gpu&& other) noexcept {
@@ -112,14 +114,18 @@ Gpu& Gpu::operator=(Gpu&& other) noexcept {
     busy_.store(other.busy_.load());
     error_count_.store(other.error_count_.load());
     std::lock_guard<std::mutex> lk(other.state_mu_);
-    offline_reason_ = std::move(other.offline_reason_);
-    last_error_at_  = other.last_error_at_;
+    offline_reason_   = std::move(other.offline_reason_);
+    last_error_at_    = other.last_error_at_;
+    last_teardown_at_ = other.last_teardown_at_;
+    reserved_until_   = other.reserved_until_;
     return *this;
 }
 
 Gpu::~Gpu() {
     nvml_stop_.store(true, std::memory_order_release);
     if (nvml_probe_thread_.joinable()) nvml_probe_thread_.join();
+    recovery_probe_stop_.store(true, std::memory_order_release);
+    if (recovery_probe_thread_.joinable()) recovery_probe_thread_.join();
 }
 
 std::string Gpu::offline_reason() const {
@@ -130,6 +136,26 @@ std::string Gpu::offline_reason() const {
 std::chrono::steady_clock::time_point Gpu::last_error_at() const {
     std::lock_guard<std::mutex> lk(state_mu_);
     return last_error_at_;
+}
+
+std::chrono::steady_clock::time_point Gpu::last_teardown_at() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return last_teardown_at_;
+}
+
+void Gpu::record_teardown() {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    last_teardown_at_ = std::chrono::steady_clock::now();
+}
+
+std::chrono::steady_clock::time_point Gpu::reserved_until() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return reserved_until_;
+}
+
+void Gpu::set_reserved_until(std::chrono::steady_clock::time_point t) {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    reserved_until_ = t;
 }
 
 std::size_t Gpu::total_vram_bytes() const {
@@ -186,6 +212,22 @@ void Gpu::go_online() {
     }
 }
 
+void Gpu::bump_pending(std::ptrdiff_t delta) {
+    if (delta >= 0) {
+        pending_work_.fetch_add(static_cast<std::size_t>(delta),
+                                std::memory_order_acq_rel);
+    } else {
+        const auto sub = static_cast<std::size_t>(-delta);
+        std::size_t cur = pending_work_.load(std::memory_order_acquire);
+        while (cur > 0
+               && !pending_work_.compare_exchange_weak(
+                      cur, cur > sub ? cur - sub : 0,
+                      std::memory_order_acq_rel)) {
+            // CAS retry.
+        }
+    }
+}
+
 void Gpu::set_busy() {
     Busy prev = busy_.exchange(Busy::Busy, std::memory_order_acq_rel);
     if (prev != Busy::Busy && bus_) {
@@ -233,6 +275,68 @@ void ensure_nvml_init() {
 }
 
 }  // namespace
+
+void Gpu::start_recovery_probe(int probe_interval_s) {
+    // Idempotent — already running, don't start again.
+    bool expected = false;
+    if (!recovery_probe_running_.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    recovery_probe_stop_.store(false, std::memory_order_release);
+    // Join any prior probe thread that already exited (rare; CAS above
+    // prevents two-running, but a previous run that returned voluntarily
+    // leaves the thread joinable).
+    if (recovery_probe_thread_.joinable()) recovery_probe_thread_.join();
+
+    const int idx = index_;
+    const int interval = std::max(1, probe_interval_s);
+    recovery_probe_thread_ = std::thread([this, idx, interval]{
+        spdlog::info("[cuda:{}] recovery probe: started (interval={}s)",
+                     idx, interval);
+        while (!recovery_probe_stop_.load(std::memory_order_acquire)) {
+            // Sleep first so we don't probe the moment the OOM fired.
+            for (int s = 0; s < interval && !recovery_probe_stop_.load(); ++s) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+            if (recovery_probe_stop_.load()) break;
+            // Already online? (External admin recovery, maybe.)
+            if (power_status() == Power::Online) {
+                recovery_probe_running_.store(false, std::memory_order_release);
+                spdlog::info("[cuda:{}] recovery probe: already online; exiting",
+                             idx);
+                return;
+            }
+            // Small allocation test on the device. Drain PyTorch's
+            // caching allocator FIRST — the OOM cascade exhausted
+            // recovery, but PyTorch may still be holding allocator
+            // pool memory it hasn't returned to the driver. emptyCache
+            // hands those blocks back. If the driver can then satisfy
+            // 16 MiB the card has effectively recovered.
+            void* p = nullptr;
+            cudaError_t err = cudaSuccess;
+            {
+                c10::cuda::CUDAGuard g(static_cast<int8_t>(idx));
+                c10::cuda::CUDACachingAllocator::emptyCache();
+                err = cudaMalloc(&p, 16ULL * 1024 * 1024);
+                if (err == cudaSuccess && p) cudaFree(p);
+            }
+            if (err == cudaSuccess) {
+                spdlog::warn("[cuda:{}] recovery probe: 16 MiB alloc passed — "
+                             "bringing GPU back ONLINE",
+                             idx);
+                go_online();
+                recovery_probe_running_.store(false, std::memory_order_release);
+                return;
+            }
+            spdlog::info("[cuda:{}] recovery probe: 16 MiB alloc failed ({}); "
+                         "retrying in {}s",
+                         idx, cudaGetErrorString(err), interval);
+        }
+        recovery_probe_running_.store(false, std::memory_order_release);
+        spdlog::info("[cuda:{}] recovery probe: stop requested; exiting", idx);
+    });
+}
 
 void Gpu::start_nvml_probe() {
     if (nvml_probe_thread_.joinable()) return;

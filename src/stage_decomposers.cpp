@@ -30,39 +30,14 @@ const GenerateJob& as_generate(const Job& job) {
     return *g;
 }
 
-// Build a legacy foxburrow::GenerateRequest from the v2 GenerateParams,
-// matching what HttpServer + GenerateJob::run already did. Used by each
-// Stage to call into the per-phase entry points on the legacy StageDecomposer.
-foxburrow::GenerateRequest legacy_request_for(const GenerateJob& g)
+// A Stage needs a mutable copy of the Job's canonical GenerateParams so
+// the Dispatcher can enrich it in-place (resolve_loras + per-card tile/
+// cache defaults) without mutating the Job's authoritative copy. Each
+// stage independently copies + enriches; the enrichment is idempotent
+// given identical params.
+inline foxburrow::GenerateParams params_copy_for(const GenerateJob& g)
 {
-    foxburrow::GenerateRequest req;
-    const auto& p = g.params();
-    req.positive_prompt = p.positive_prompt;
-    req.negative_prompt = p.negative_prompt;
-    req.model           = p.model_label;
-    req.width           = p.width;
-    req.height          = p.height;
-    req.steps           = p.steps;
-    req.cfg_scale       = static_cast<float>(p.cfg);
-    req.seed            = p.seed;
-    req.subseed         = p.subseed;
-    req.subseed_strength= static_cast<float>(p.subseed_strength);
-    req.init_image      = p.init_image;
-    req.init_mask       = p.init_mask;
-    req.denoising_strength = static_cast<float>(p.denoising_strength);
-    req.hires_upscale   = static_cast<float>(p.hires_upscale);
-    req.hires_steps     = p.hires_steps;
-    req.hires_denoise   = static_cast<float>(p.hires_denoise);
-    req.hires_upscaler  = p.hires_upscaler;
-    req.soft_inpainting = p.soft_inpainting;
-    req.soft_mask_blend_power =
-        static_cast<float>(p.soft_mask_blend_power);
-    req.soft_mask_blend_scale =
-        static_cast<float>(p.soft_mask_blend_scale);
-    req.soft_inpaint_detail_preservation =
-        static_cast<float>(p.soft_inpaint_detail_preservation);
-    req.vae_override = p.vae_override;
-    return req;
+    return g.params();
 }
 
 // Pull the GenerateJob shared_ptr off the WorkQueue. Stages don't hold
@@ -87,55 +62,55 @@ std::shared_ptr<GenerateJob> generate_job_for(const Stage& s)
 }
 
 foxburrow::ZImagePipeline*
-ensure_zimage_pipeline_for(Gpu& g, foxburrow::GenerateRequest& req)
+ensure_zimage_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
 {
     auto* disp = dispatcher_for_generate();
     if (!disp) {
         throw std::runtime_error(
-            "v2 Z-Image stage: no Dispatcher set "
+            "Z-Image stage: no Dispatcher set "
             "(set_dispatcher_for_generate not called from main)");
     }
     foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
     auto* zi = dynamic_cast<foxburrow::ZImagePipeline*>(p);
     if (!zi) {
         throw std::runtime_error(
-            "v2 Z-Image stage: prepared pipeline is not a ZImageStageDecomposer");
+            "Z-Image stage: prepared pipeline is not a ZImageStageDecomposer");
     }
     return zi;
 }
 
 foxburrow::SDXLPipeline*
-ensure_sdxl_pipeline_for(Gpu& g, foxburrow::GenerateRequest& req)
+ensure_sdxl_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
 {
     auto* disp = dispatcher_for_generate();
     if (!disp) {
         throw std::runtime_error(
-            "v2 SDXL stage: no Dispatcher set "
+            "SDXL stage: no Dispatcher set "
             "(set_dispatcher_for_generate not called from main)");
     }
     foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
     auto* sx = dynamic_cast<foxburrow::SDXLPipeline*>(p);
     if (!sx) {
         throw std::runtime_error(
-            "v2 SDXL stage: prepared pipeline is not a SDXLPipeline");
+            "SDXL stage: prepared pipeline is not a SDXLPipeline");
     }
     return sx;
 }
 
 foxburrow::Flux2Pipeline*
-ensure_flux2_pipeline_for(Gpu& g, foxburrow::GenerateRequest& req)
+ensure_flux2_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
 {
     auto* disp = dispatcher_for_generate();
     if (!disp) {
         throw std::runtime_error(
-            "v2 Flux2 stage: no Dispatcher set "
+            "Flux2 stage: no Dispatcher set "
             "(set_dispatcher_for_generate not called from main)");
     }
     foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
     auto* f2 = dynamic_cast<foxburrow::Flux2Pipeline*>(p);
     if (!f2) {
         throw std::runtime_error(
-            "v2 Flux2 stage: prepared pipeline is not a Flux2StageDecomposer");
+            "Flux2 stage: prepared pipeline is not a Flux2StageDecomposer");
     }
     return f2;
 }
@@ -197,7 +172,14 @@ constexpr double kSdxlActivationBytesPerPixel  = 1280.0;
 constexpr double kEsrganActivationBytesPerPixel = 4500.0;
 constexpr double kZImageActivationBytesPerPixel = 600.0;
 constexpr double kFlux2ActivationBytesPerPixel  = 1100.0;
-constexpr double kPeakMultiplier = 2.0;  // intentionally pessimistic
+// Placement-gate activation multiplier. MUST match what the runtime
+// actually reserves (pipeline.cpp ensure_vram_for_stage uses the raw
+// per-pixel coefficient with NO peak multiplier) and what pixel_limits
+// advertises — otherwise the scheduler gate is stricter than reality and
+// falsely rejects jobs that fit and that the bot was told to send. The
+// transient activation peak above this is absorbed by the caching
+// allocator + the OOM-recovery escalation, NOT by inflating the gate.
+constexpr double kPeakMultiplier = 1.0;
 
 constexpr std::size_t kSdxlUnetWeightsBytes   = 5156ull * kMiB;   // 5.04 GiB
 constexpr std::size_t kSdxlClipBothWeightsBytes = 1695ull * kMiB; // CLIP-L 235 + CLIP-G 1460
@@ -314,7 +296,7 @@ public:
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         // Run JUST CLIP encoding on THIS GPU. Result moves to CPU
         // so SdxlDenoiseBaseStage on a possibly-different GPU can
@@ -384,7 +366,7 @@ public:
         (void)bus.take(inputs()[0].producer_stage_id,
                        inputs()[0].slot, torch::kCPU);
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         // Pick up the encoded prompts from TextEncode (CPU tensors)
         // if populated; the .to(device) inside sdxl_generate_impl
@@ -440,7 +422,7 @@ public:
         // scheduler here precisely because either (a) free room is
         // ample, or (b) evictable headroom makes it the best option.
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         auto img = pipe->vae_decode_x_final(
             ctx->x_final, ctx->width, ctx->height, req);
@@ -469,13 +451,24 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
+        // ESRGAN tiles to fit: pick_rrdbnet_tile_size adapts the tile to the
+        // free VRAM budget and never OOMs, so its activation peak is bounded
+        // by ONE tile — NOT the full frame. Costing width×height estimated a
+        // 2048²+ hires/Enhance at ~18 GiB and falsely rejected it, even though
+        // ESRGAN runs it tiled in a few GiB on any card. Cost a single ~1024²
+        // tile (the size the runtime picks when there's room); on tighter
+        // cards the runtime tiler simply uses a smaller tile.
+        constexpr long long kEsrganTilePx = 1024LL * 1024LL;
+        const long long px = std::min<long long>(
+            1LL * width_ * height_, kEsrganTilePx);
         return kEsrganWeightsBytes
-             + activation_bytes_for(width_, height_,
-                                    kEsrganActivationBytesPerPixel);
+             + static_cast<std::size_t>(kPeakMultiplier
+                   * kEsrganActivationBytesPerPixel
+                   * static_cast<double>(px));
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         auto base_t = bus.take(inputs()[0].producer_stage_id,
                                inputs()[0].slot, torch::kCPU);
@@ -523,7 +516,7 @@ public:
         (void)bus.take(inputs()[0].producer_stage_id,
                        inputs()[0].slot, torch::kCPU);
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
@@ -558,10 +551,13 @@ public:
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        // UNet + CLIPs + activations at hires resolution. (CLIPs
-        // because hires_denoise_only re-encodes locally; we haven't
-        // hooked the precomputed-prompts path through to hires yet.)
-        return kSdxlUnetWeightsBytes + kSdxlClipBothWeightsBytes
+        // UNet + activations at hires resolution. CLIPs are NOT counted:
+        // the denoise reservation keeps only {UNet} (ensure_vram_for_stage),
+        // so the CLIPs used by the local re-encode are evicted before the
+        // UNet activation peak — exactly like the base denoise stage. Adding
+        // them here over-counted by ~1.7 GiB and (with the old 2× peak)
+        // pushed a perfectly-runnable 2048² hires past the 16 GiB card.
+        return kSdxlUnetWeightsBytes
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel);
     }
@@ -569,7 +565,7 @@ public:
         (void)bus.take(inputs()[0].producer_stage_id,
                        inputs()[0].slot, torch::kCPU);
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
@@ -626,7 +622,7 @@ public:
                 "sdxl_vae_decode_final_hires: no context for job " + job_id());
         }
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         auto img = pipe->vae_decode_x_final(
             ctx->x_final, ctx->width, ctx->height, req);
@@ -673,7 +669,7 @@ std::vector<std::shared_ptr<Stage>>
 SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const auto& g  = as_generate(job);
     const auto& jid = ctx.job_id;
-    const auto& label = g.params().model_label;
+    const auto& label = g.params().model;
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::SDXL, sk, label};
     };
@@ -681,8 +677,14 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
 
     const int w = g.params().width;
     const int h = g.params().height;
-    const int hw = static_cast<int>(std::round(w * g.params().hires_upscale / 8.0)) * 8;
-    const int hh = static_cast<int>(std::round(h * g.params().hires_upscale / 8.0)) * 8;
+    // Round the hires target to a multiple of 64, NOT 8: the SDXL UNet
+    // downsamples the latent 3× (/2 each), so the latent (image/8) must be
+    // divisible by 8 — i.e. the IMAGE divisible by 64 — or the skip-connection
+    // cat on the upsample path hits an odd/even size mismatch (e.g. 168 vs
+    // 167) and crashes. /8 rounding let through odd latents at non-2×
+    // upscales (e.g. 2048×1.3 = 2664 → latent 333).
+    const int hw = static_cast<int>(std::round(w * g.params().hires_upscale / 64.0)) * 64;
+    const int hh = static_cast<int>(std::round(h * g.params().hires_upscale / 64.0)) * 64;
 
     if (!hires) {
         // Four-stage decomposition per EXPECTATIONS.md §1.3:
@@ -788,7 +790,7 @@ public:
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(g, req);
         auto text_hidden = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotTextHidden,
@@ -817,7 +819,7 @@ public:
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(g, req);
         auto x = pipe->stage_init_latent(req);
         bus.publish(id(), kSlotInitLatent, std::move(x), g.device());
@@ -852,7 +854,7 @@ private:
     int width_, height_;
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(g, req);
         auto text_hidden = bus.take(inputs()[0].producer_stage_id,
                                     inputs()[0].slot, g.device());
@@ -886,7 +888,7 @@ private:
     int width_, height_;
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(g, req);
         auto x_final = bus.take(inputs()[0].producer_stage_id,
                                 inputs()[0].slot, g.device());
@@ -909,7 +911,7 @@ public:
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         // The finalize stage doesn't touch the GPU but still uses the
         // pipeline to keep req in its "post-prepare" shape (per-card
         // defaults are folded in, matching what stage_pack_image expects).
@@ -934,7 +936,7 @@ std::vector<std::shared_ptr<Stage>>
 ZImageStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const auto& g  = as_generate(job);
     const auto& jid = ctx.job_id;
-    const auto& label = g.params().model_label;
+    const auto& label = g.params().model;
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::ZImage, sk, label};
     };
@@ -993,7 +995,7 @@ public:
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(g, req);
         auto ctx = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotF2TextHidden, std::move(ctx), g.device());
@@ -1021,7 +1023,7 @@ public:
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(g, req);
         auto noise = pipe->stage_init_latent(req);
         bus.publish(id(), kSlotF2InitNoise, std::move(noise), g.device());
@@ -1054,7 +1056,7 @@ private:
     int width_, height_;
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(g, req);
         auto text_ctx = bus.take(inputs()[0].producer_stage_id,
                                  inputs()[0].slot, g.device());
@@ -1088,7 +1090,7 @@ private:
     int width_, height_;
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(g, req);
         auto img_lat = bus.take(inputs()[0].producer_stage_id,
                                 inputs()[0].slot, g.device());
@@ -1112,7 +1114,7 @@ public:
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
-        auto req = legacy_request_for(*gj);
+        auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(g, req);
         auto img_t = bus.take(inputs()[0].producer_stage_id,
                               inputs()[0].slot, g.device());
@@ -1134,7 +1136,7 @@ std::vector<std::shared_ptr<Stage>>
 Flux2StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const auto& g  = as_generate(job);
     const auto& jid = ctx.job_id;
-    const auto& label = g.params().model_label;
+    const auto& label = g.params().model;
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::Flux2, sk, label};
     };

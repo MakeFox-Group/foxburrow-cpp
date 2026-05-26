@@ -394,7 +394,7 @@ struct Flux2Pipeline::Impl {
     }
 
     // ---- End-to-end generate ----
-    GeneratedImage generate(const GenerateRequest& req) {
+    GeneratedImage generate(const GenerateParams& req) {
         c10::cuda::CUDAGuard g(device);
         torch::NoGradGuard ng;
         // Resolve the seed once. -1 means "pick a random seed" (A1111
@@ -512,17 +512,17 @@ void Flux2Pipeline::invalidate_loaded() {
     impl_->unload_vae_inner();
 }
 
-GeneratedImage Flux2Pipeline::generate(const GenerateRequest& req) {
+GeneratedImage Flux2Pipeline::generate(const GenerateParams& req) {
     return impl_->generate(req);
 }
 
 // ---- Stage entry points (mirror Z-Image's stage_* layout) ----
 //
-// Each Stage subclass in src/v2/pipelines.cpp dispatches into exactly
+// Each Stage subclass in src/stage_decomposers.cpp dispatches into exactly
 // one of these. Calling them in sequence on the same GPU reproduces
 // what impl_->generate() does — byte-identical output is the contract.
 
-torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateRequest& req)
+torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateParams& req)
 {
     c10::cuda::CUDAGuard g(impl_->device);
     torch::NoGradGuard ng;
@@ -540,7 +540,7 @@ torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateRequest& req)
         {kQwenLayer1, kQwenLayer2, kQwenLayer3});
 }
 
-torch::Tensor Flux2Pipeline::stage_init_latent(const GenerateRequest& req)
+torch::Tensor Flux2Pipeline::stage_init_latent(const GenerateParams& req)
 {
     c10::cuda::CUDAGuard g(impl_->device);
     torch::NoGradGuard ng;
@@ -564,7 +564,7 @@ torch::Tensor Flux2Pipeline::stage_init_latent(const GenerateRequest& req)
         {1, L_img, kInChannels}, device).to(impl_->inference_dtype);
 }
 
-torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateRequest& req,
+torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
                                               const torch::Tensor& text_ctx,
                                               const torch::Tensor& init_noise)
 {
@@ -597,7 +597,7 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateRequest& req,
     return img_lat;
 }
 
-torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateRequest& req,
+torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
                                               const torch::Tensor& img_lat)
 {
     c10::cuda::CUDAGuard g(impl_->device);
@@ -613,7 +613,7 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateRequest& req,
     return impl_->vae->decode(z);
 }
 
-GeneratedImage Flux2Pipeline::stage_pack_image(const GenerateRequest& /*req*/,
+GeneratedImage Flux2Pipeline::stage_pack_image(const GenerateParams& /*req*/,
                                                const torch::Tensor& img_out_in)
 {
     auto img_out = (img_out_in.clamp(-1.0, 1.0) + 1.0) * 127.5;

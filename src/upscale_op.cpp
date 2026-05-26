@@ -88,9 +88,6 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     }
     out.tile_size = tile_size;
 
-    out.used_trt = false;
-    out.engine_kind = "libtorch";
-
     RrdbnetTiledOptions opts;
     opts.tile_size     = tile_size;
     opts.tile_pad      = params.tile_pad;
@@ -126,10 +123,10 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     const auto t5 = std::chrono::steady_clock::now();
     out.encode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t5 - t4).count();
 
-    spdlog::info("upscale: gpu={} model={} engine={} {}x{}→{}x{} "
+    spdlog::info("upscale: gpu={} model={} {}x{}→{}x{} "
                  "decode={}ms forward={}ms encode={}ms",
                  device.is_cuda() ? device.index() : -1,
-                 out.resolved_upscaler, out.engine_kind,
+                 out.resolved_upscaler,
                  out.input_w, out.input_h, out.output_w, out.output_h,
                  out.decode_ms, out.forward_ms, out.encode_ms);
 

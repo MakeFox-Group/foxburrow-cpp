@@ -6,6 +6,7 @@
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/work_queue.hpp"
 
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -23,6 +24,30 @@ namespace {
 constexpr double kPcieGbps          = 5.7;
 constexpr double kCrossNumaGbps     = 3.5;
 constexpr double kPerTransferFixedMs = 5.0;
+
+// PyTorch's CUDACachingAllocator holds reserved-but-unallocated blocks
+// that the driver counts as "used" — they show up in cudaMemGetInfo's
+// free as missing bytes even though `emptyCache()` would return them.
+// For placement decisions, we treat these as effectively-free: the next
+// allocation can reuse them with no driver round-trip. Otherwise a GPU
+// whose previous job left a fat caching pool looks "full" to the
+// scheduler and routes work elsewhere even though the resident model
+// we want is on it.
+std::size_t reclaimable_cache_bytes(torch::Device d) {
+    if (!d.is_cuda()) return 0;
+    try {
+        using c10::cuda::CUDACachingAllocator::getDeviceStats;
+        auto stats = getDeviceStats(static_cast<int>(d.index()));
+        const std::int64_t reserved  = stats.reserved_bytes[0].current;
+        const std::int64_t allocated = stats.allocated_bytes[0].current;
+        if (reserved > allocated) {
+            return static_cast<std::size_t>(reserved - allocated);
+        }
+    } catch (...) {
+        // libtorch sometimes throws if the device hasn't been used yet.
+    }
+    return 0;
+}
 
 double transfer_ms(int source_gpu, int target_gpu,
                    std::size_t bytes,
@@ -95,9 +120,13 @@ double residency_bonus(const Gpu& g, const ModelRef& m) {
 
 // EXPECTATIONS.md §5 (4): "Cluster shared components. SDXL family
 // shares one VAE — encourage the least-busy card to become the VAE
-// card rather than thrashing it." Bonus when the GPU has ANY model
-// in the same family as the requested model (e.g. another SDXL
-// checkpoint's CLIP/VAE that we'd save reload time on).
+// card rather than thrashing it."
+//
+// Implementation: a strong (-1000 ms) preference for the card that has
+// the standalone VAE for THIS family resident — promotes that card to
+// "VAE card" status for the duration the VAE stays loaded. A weak
+// (-50 ms) bonus for any same-family component (CLIP/UNet shares
+// across SDXL checkpoints, etc).
 double shared_component_bonus(const Gpu& g, const ModelRef& m) {
     if (m.family == ModelFamily::Unknown) return 0.0;
     auto* reg = vram_registry_for(g.device());
@@ -113,15 +142,28 @@ double shared_component_bonus(const Gpu& g, const ModelRef& m) {
     }();
     if (fam_str.empty()) return 0.0;
     auto snap = reg->snapshot();
+    bool vae_card  = false;     // this card holds the standalone VAE
+    bool fam_share = false;     // this card holds any other family component
     for (const auto& e : snap) {
+        if (e.family == "vae" && e.subkind == "standalone") {
+            // VAE override loaded — this card has effectively been
+            // promoted to "VAE card" status for THIS family. Strong
+            // bonus so subsequent VAE decodes route back here instead
+            // of thrashing the override on another card.
+            vae_card = true;
+        }
         if (e.family == fam_str) {
-            // Small flat bonus — calibrated so it tips ties toward
-            // the family-resident card without dominating the
-            // model-already-resident bonus.
-            return 50.0;
+            fam_share = true;
         }
     }
-    return 0.0;
+    // 1000 ms VAE-card bonus dominates everything except a same-model
+    // residency bonus (handled separately by residency_bonus). 50 ms
+    // family-share bonus tips ties toward the family-resident card
+    // without dominating.
+    double b = 0.0;
+    if (vae_card)  b += 1000.0;
+    if (fam_share) b += 50.0;
+    return b;
 }
 
 double health_penalty(const Gpu& g) {
@@ -136,14 +178,74 @@ double health_penalty(const Gpu& g) {
     return err * std::exp(-age / 60.0) * 50.0;
 }
 
+// EXPECTATIONS implicit §17 — cross-job quarantine learning. A GPU
+// that just went through hard_teardown has a freshly-drained caching
+// allocator + driver metadata that hasn't fully settled. Bias the next
+// placement away briefly so we don't immediately re-fragment. 60 s
+// decay (much shorter than health_penalty's 5 min — a healthy GPU
+// that simply tore down is fine again very quickly).
+double teardown_penalty(const Gpu& g) {
+    const auto last = g.last_teardown_at();
+    if (last.time_since_epoch().count() == 0) return 0.0;
+    const auto age =
+        std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - last).count();
+    if (age > 60.0) return 0.0;
+    // Magnitude comparable to load_penalty(busy GPU). Decays to zero
+    // over 60 s. Caps at +200 ms in score units immediately after.
+    return std::exp(-age / 20.0) * 200.0;
+}
+
+// EXPECTATIONS §7 — exclusive-GPU soft reservation. When the bot has
+// asked us to dedicate a GPU to a long-running campaign (e.g. a
+// training run), the scheduler still picks that GPU if nothing else
+// fits, but pays a heavy ms-equivalent penalty so any reasonable
+// alternative wins. Decays to zero the instant the reservation
+// timestamp elapses (no smooth fall-off — the bot's hint encodes the
+// expiry time directly).
+double reservation_penalty(const Gpu& g) {
+    const auto until = g.reserved_until();
+    if (until.time_since_epoch().count() == 0) return 0.0;
+    const auto now = std::chrono::steady_clock::now();
+    if (until <= now) return 0.0;
+    // 2000 ms in score units — enough to displace work to any GPU
+    // that isn't catastrophically slower, while still allowing the
+    // reserved card to take overflow when no alternative exists.
+    return 2000.0;
+}
+
 double thermal_penalty(const Gpu& g) {
     return g.throttled_now() ? 200.0 : 0.0;
 }
 
 double load_penalty(const Gpu& g) {
-    // Step 2 scaffold: queue depth / in-flight remaining come from
-    // WorkQueue lookup; for now use Gpu::busy_status as a thin proxy.
-    return g.busy_status() == Gpu::Busy::Busy ? 50.0 : 0.0;
+    // Estimated wait time for a new stage submitted to this card now.
+    // Two components, both in ms:
+    //   * pending_work() — the count of Jobs/Stages already in the
+    //     runner's inbox (the FIFO that GpuRunner pops from). We
+    //     approximate each pending unit as one representative stage
+    //     (~1000 ms). This is what makes the scheduler aware of a
+    //     bulk-submitted /upscale loop sitting in front of a hires
+    //     placement decision — busy_status alone bounces between in-
+    //     flight stages and undercounts; queue depth gives the steady
+    //     state.
+    //   * busy_status — adds ~1500 ms for the currently running
+    //     stage's remaining wall-time. Together with the pending
+    //     count, a card running stage N with 4 queued is "current
+    //     1500 + 4 × 1000 = 5500 ms wait" (vs an idle card paying 0).
+    //
+    // With w_load=8 the per-unit penalty (~1000 ms) becomes 8000
+    // score units. Small-aux residency bonuses (a 50 MiB upscaler is
+    // ~33 ms × w_resident=60 = 2000) lose handily; big-model UNet
+    // residency (~900 ms × 60 = 54 000) still wins one queue unit of
+    // wait, which is correct — reloading 5 GiB across PCIe Gen3 also
+    // costs ~900 ms, so 1 queued stage is a coin flip and ≥2 queued
+    // tips toward reloading on the idle card.
+    constexpr double kStageWallMs = 1000.0;
+    constexpr double kInflightWallMs = 1500.0;
+    const double queued = static_cast<double>(g.pending_work());
+    const double inflight = (g.busy_status() == Gpu::Busy::Busy) ? 1.0 : 0.0;
+    return queued * kStageWallMs + inflight * kInflightWallMs;
 }
 
 // Scheduling-class priority bias (Step 2.X — tagger fast-lane fold).
@@ -259,9 +361,80 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // to it, then OOM mid-stage.
         foxburrow::eviction::PlanResult plan;
         double evict_ms = 0.0;
-        const std::size_t free_b = g.free_vram_bytes();
-        if (sch.expected_vram_cost > free_b) {
-            const std::size_t deficit = sch.expected_vram_cost - free_b;
+        // Use the EFFECTIVE free bytes: cudaMemGetInfo's free minus the
+        // overhead Gpu reserves for cuDNN workspace + CUDA context (set
+        // by Gpus::init). Without this subtraction the scorer thinks a
+        // 12 GiB card with 11.5 GiB shown free has 11.5 GiB of activation
+        // headroom — it doesn't, because cuDNN's workspace pool consumes
+        // a chunk that won't show up in the registry. This is what let
+        // SDXL 1024² land on a 4070S (12 GiB) and OOM at VAE decode in
+        // the bench, even though cuda:1 (5080 16 GiB) had real headroom.
+        const std::size_t raw_free   = g.free_vram_bytes();
+        const std::size_t overhead   = g.reserved_vram_bytes();
+        // PyTorch's caching allocator may be holding reserved-but-unallocated
+        // pool memory that the driver reports as "used" but would be returned
+        // to the driver on the next emptyCache. Treat as effectively-free
+        // for placement scoring — otherwise a card whose prior job left a
+        // fat caching pool gets penalized as "full" and the scheduler
+        // reroutes work away from a card that actually has the resident
+        // model we want (UNet+LoRA co-location).
+        const std::size_t cache_reclaim = reclaimable_cache_bytes(g.device());
+        const std::size_t total_free_raw =
+            (raw_free + cache_reclaim > overhead)
+                ? raw_free + cache_reclaim - overhead : 0;
+        const std::size_t free_b = total_free_raw;
+        // Already-resident bytes of the REQUESTED model on this GPU.
+        // `expected_vram_cost` is the total job footprint (weights +
+        // activations); when the weights are ALREADY here we don't have
+        // to re-allocate them. Without this adjustment the deficit math
+        // double-counts the resident UNet, marks the card as "won't fit
+        // even with full eviction", and the placement scorer drives the
+        // job to a card without the model — the opposite of UNet+LoRA
+        // co-location (EXPECTATIONS §5).
+        std::size_t resident_request_bytes = 0;
+        if (!sch.model_ref.label.empty()) {
+            if (auto* reg2 = vram_registry_for(g.device())) {
+                for (const auto& e : reg2->snapshot()) {
+                    if (e.label == sch.model_ref.label) {
+                        resident_request_bytes += e.bytes;
+                    }
+                }
+            }
+        }
+        const std::size_t effective_cost =
+            (sch.expected_vram_cost > resident_request_bytes)
+                ? sch.expected_vram_cost - resident_request_bytes
+                : 0;
+        // HARD capacity check — based on TOTAL VRAM, not the live free/
+        // evictable snapshot. To run, the card must hold the job's full
+        // working set (weights + activation = expected_vram_cost) alongside
+        // the fixed reserved overhead; EVERYTHING else is evictable and the
+        // runtime also emptyCache-reclaims its caching pool on demand. The
+        // old check compared against free_b + (registry-evictable bytes),
+        // which under-counts what the runtime can actually free — it
+        // borderline-rejected, e.g., an ~8 GiB hires denoise on the 16 GiB
+        // 5080 that the runtime then ran fine after emptyCache. Reject ONLY
+        // when even the total capacity can't hold the working set → the card
+        // is genuinely incapable; if no GPU can, score_and_pick returns
+        // RejectReason and the driver re-routes (text kept free of "cuda"/
+        // "oom" so classify_error → Retryable, i.e. reroute, not GPU fault).
+        const std::size_t total    = g.total_vram_bytes();
+        const std::size_t capacity = (total > overhead) ? total - overhead : 0;
+        if (sch.expected_vram_cost > capacity) {
+            last_reason = std::string("not placeable on this burrow: ")
+                + sch.op_tag + " working set ~"
+                + std::to_string(sch.expected_vram_cost / (1024 * 1024))
+                + " MiB exceeds GPU " + std::to_string(i)
+                + " capacity " + std::to_string(capacity / (1024 * 1024)) + " MiB";
+            continue;
+        }
+
+        // Eviction COST (for SCORING only — prefer cards that need little or
+        // no eviction / already hold the model). NOT a reject: the capacity
+        // check above already proved the card can host it; the runtime frees
+        // room on demand via reserve_for + emptyCache.
+        if (effective_cost > free_b) {
+            const std::size_t deficit = effective_cost - free_b;
             auto* reg = vram_registry_for(g.device());
             if (reg) {
                 std::vector<foxburrow::eviction::Candidate> cands;
@@ -274,8 +447,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     c.score       = e.score;
                     c.pinned      = e.pinned;
                     c.label       = e.label;
-                    // Treat the requested model's components as
-                    // hard_active (don't evict what we're about to use).
                     c.hard_active = (!sch.model_ref.label.empty()
                                   && e.label == sch.model_ref.label);
                     c.reload_cost_ms =
@@ -283,20 +454,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     cands.push_back(std::move(c));
                 }
                 plan = foxburrow::eviction::plan(deficit, cands);
-                // Never reject — the runtime's ensure_vram_for_stage +
-                // OOM recovery is the safety net. Just record the cost
-                // (if insufficient, evict_ms reflects "best we could
-                // free" so the scorer still prefers a GPU that wouldn't
-                // need any eviction). Add a 1× scaling on the deficit
-                // remainder as a "pay even more if this might OOM"
-                // signal so insufficient-plan GPUs lose to sufficient
-                // ones.
                 evict_ms = plan.total_reload_ms();
-                if (!plan.sufficient(deficit)) {
-                    const std::size_t shortfall =
-                        deficit - plan.total_freeable_bytes();
-                    evict_ms += foxburrow::eviction::estimate_reload_ms(shortfall) * 2.0;
-                }
             }
         }
 
@@ -314,6 +472,34 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const double hp     = health_penalty(g);
         const double tp     = thermal_penalty(g);
         const double lp     = load_penalty(g);
+        const double td     = teardown_penalty(g);
+        const double rp     = reservation_penalty(g);
+
+        // Headroom safety: penalty proportional to "how tight will this
+        // be." The per-stage eviction plan only sees the WEIGHTS budget
+        // not the cross-stage PyTorch caching pool growth, so a card
+        // that's "fits one stage" can still OOM across the full Job's
+        // working set. Penalty kicks in once expected_vram_cost exceeds
+        // 50% of effective free; ramps to 5000 ms at 100%, dwarfing the
+        // residency bonus (≈900 ms for a 5 GiB resident model) when a
+        // job genuinely won't fit comfortably.
+        double headroom_bias = 0.0;
+        if (free_b > 0) {
+            // Same effective-cost adjustment as above: if the resident
+            // model accounts for some of the job's footprint, headroom
+            // is measured against the NEW allocation only, not the
+            // full job size.
+            const double ratio = static_cast<double>(effective_cost)
+                               / static_cast<double>(free_b);
+            if (ratio > 0.5) {
+                headroom_bias = (ratio - 0.5) * 10000.0;
+            }
+        }
+        // Tiny "more free is better" tiebreaker on top — only matters
+        // when above ratio penalty is identical (e.g. both cards have
+        // ample headroom).
+        headroom_bias -= static_cast<double>(g.free_vram_bytes())
+                        / (1024.0 * 1024.0 * 1024.0);
 
         const double score =
               w_.w_transfer  * (pcie + input_xfer)
@@ -323,7 +509,24 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             + w_.w_health    * hp
             + w_.w_thermal   * tp
             + w_.w_load      * lp
+            + w_.w_health    * td   // quarantine bias rides on health-weight knob
+            + rp                    // reservation is its own unweighted dimension (always 0 or 2000)
+            + headroom_bias
             + sched_class_bias(sch.sched_class);
+
+        // Per-stage placement scoring logged at debug only — flip to
+        // info to see why the scheduler picked card X over card Y.
+        spdlog::debug(
+            "[sched] {} on cuda:{} score={:.0f} = pcie*{}+xfer={:.0f} "
+            "+ evict*{}={:.0f} + resid*{}={:.0f} + shared*{}={:.0f} "
+            "+ headroom={:.1f} + class={:.0f}",
+            sch.op_tag, i, score,
+            w_.w_transfer, w_.w_transfer * (pcie + input_xfer),
+            w_.w_evict,    w_.w_evict * evict,
+            w_.w_resident, w_.w_resident * resid,
+            w_.w_shared,   w_.w_shared * shared,
+            headroom_bias,
+            sched_class_bias(sch.sched_class));
 
         if (score < best_score) {
             best_score      = score;

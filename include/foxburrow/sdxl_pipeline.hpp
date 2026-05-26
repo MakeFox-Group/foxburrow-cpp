@@ -51,11 +51,11 @@ public:
     ModelFamily family() const override { return ModelFamily::SDXL; }
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override { mgr_.invalidate_loaded(); }
-    GeneratedImage generate(const GenerateRequest& req) override;
+    GeneratedImage generate(const GenerateParams& req) override;
 
-    bool can_batch(const GenerateRequest& a, const GenerateRequest& b) const override;
+    bool can_batch(const GenerateParams& a, const GenerateParams& b) const override;
     std::vector<GeneratedImage>
-    generate_batch(const std::vector<GenerateRequest>& reqs) override;
+    generate_batch(const std::vector<GenerateParams>& reqs) override;
 
     // Stage-DAG entry points. For hires jobs, the stage scheduler splits the
     // pipeline into two stages so that the aux-heavy middle (ESRGAN+VAE encode
@@ -69,7 +69,7 @@ public:
     // directly (equivalent to generate(req)). For hires requests, returns the
     // base-resolution image (the input to ESRGAN). The dispatcher's
     // on_stage_job_done detects which case occurred from the request itself.
-    GeneratedImage generate_base_only(const GenerateRequest& req);
+    GeneratedImage generate_base_only(const GenerateParams& req);
 
     // ---- Phase-split base path (EXPECTATIONS §1.3 + §5(4) "VAE card") ----
     //
@@ -103,11 +103,11 @@ public:
         int           neg_chunks = 0;
     };
 
-    PreDecodeResult generate_base_no_decode(const GenerateRequest& req,
+    PreDecodeResult generate_base_no_decode(const GenerateParams& req,
                                             const EncodedPrompts* pre = nullptr);
     GeneratedImage  vae_decode_x_final(const torch::Tensor& x_final_cpu,
                                        int width, int height,
-                                       const GenerateRequest& req);
+                                       const GenerateParams& req);
 
     // Run JUST CLIP-L/CLIP-G encoding on THIS pipeline's GPU and
     // return CPU-side tensors. After encoding, drops the CLIPs and
@@ -116,7 +116,7 @@ public:
     // CLIP residency (the b0155cd bug). CLIPs reload from the
     // pinned safetensors on the next encode — a few hundred ms but
     // worth it for the cross-GPU steering benefit on tight cards.
-    EncodedPrompts encode_prompts_only(const GenerateRequest& req);
+    EncodedPrompts encode_prompts_only(const GenerateParams& req);
 
     // Stage 2 — hires-fix tail. Takes the base-resolution image from stage 1
     // and runs ESRGAN upscale + VAE encode + hires UNet sample + final VAE
@@ -125,7 +125,7 @@ public:
     // routed to any sdxl_hires-capable worker, not necessarily the one that
     // ran stage 1).
     GeneratedImage generate_hires_from_image(const GeneratedImage& base,
-                                             const GenerateRequest& req);
+                                             const GenerateParams& req);
 
     // Stage 2a — pre-hires (split version). ESRGAN upscale + bicubic resize
     // to the hires target. Returns the upscaled RGB image at
@@ -136,7 +136,7 @@ public:
     // the upscale-pinned card and only move to the sdxl_hires card for the
     // actual UNet pass. Effective predicted bytes: ~1.5 GiB (RRDBNet + scratch).
     GeneratedImage generate_hires_pre(const GeneratedImage& base,
-                                      const GenerateRequest& req);
+                                      const GenerateParams& req);
 
     // ---- Hires phase-split methods (EXPECTATIONS §1.3 hires chain) ----
     //
@@ -156,7 +156,7 @@ public:
     // `.to(device)`. `upscaled` must already be at hires resolution
     // (run generate_hires_pre first).
     HiresEncodeResult hires_vae_encode_only(const GeneratedImage& upscaled,
-                                            const GenerateRequest& req);
+                                            const GenerateParams& req);
 
     // Run JUST the hires noise-add + UNet denoise. Returns x_final on
     // CPU so SdxlVaeDecodeFinalHiresStage on a different GPU can
@@ -170,7 +170,7 @@ public:
     // encoding (fallback path).
     PreDecodeResult hires_denoise_only(const torch::Tensor& x_hr_cpu,
                                        int hr_width, int hr_height,
-                                       const GenerateRequest& req,
+                                       const GenerateParams& req,
                                        const EncodedPrompts* pre = nullptr);
 
     // Direct accessor for the ComponentManager (used by dispatcher status).
@@ -200,6 +200,9 @@ public:
     const UpscalerAuxFinder& upscaler_aux_finder() const { return upscaler_aux_finder_; }
 
 private:
+    // Apply req.vae_dtype to the ComponentManager (empty → config default).
+    void apply_vae_dtype(const GenerateParams& req);
+
     ComponentManager mgr_;
     const ClipBPE& bpe_;
     AuxDeviceFinder    aux_finder_;

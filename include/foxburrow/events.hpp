@@ -63,18 +63,46 @@ inline const char* to_string(ErrorClass ec) {
 // where the failure call site only has the legacy unstructured error
 // string. Producers that know the error class precisely should pass it
 // in directly via the JobFailed{...} brace-init.
+// Substring classifier over the daemon's actual throw vocabulary. This is
+// the interim form of EXPECTATIONS implicit §17 ("replace hardcoded
+// substring matching with structured error codes from the burrow") — the
+// strings below must track the real messages thrown at the deterministic
+// failure sites (dispatcher.cpp resolve, tiled_vae dim checks, etc.) so a
+// doomed job fails-fast instead of looping through the bot's retry path.
 inline ErrorClass classify_error(const std::string& s) {
     if (s.find("cancel") != std::string::npos)            return ErrorClass::Cancelled;
     if (s.find("out of memory") != std::string::npos
-     || s.find("OOM") != std::string::npos)               return ErrorClass::OutOfMemoryHard;
-    if (s.find("not found") != std::string::npos
+     || s.find("OOM") != std::string::npos
+     || s.find("CUDA out of memory") != std::string::npos) return ErrorClass::OutOfMemoryHard;
+    // Deterministic "the named model can't be resolved" — terminal. Covers
+    // the dispatcher's resolve throws: "unknown checkpoint: X",
+    // "unknown lora: X", "lora failed: X", and the bundle-resolve misses
+    // ("no VAE file in registry", "no text encoder in registry").
+    if (s.find("unknown checkpoint") != std::string::npos
+     || s.find("unknown lora") != std::string::npos
+     || s.find("lora failed") != std::string::npos
      || s.find("unknown model") != std::string::npos
-     || s.find("no such model") != std::string::npos)     return ErrorClass::ModelNotFound;
-    if (s.find("invalid") != std::string::npos
-     || s.find("required") != std::string::npos)          return ErrorClass::ParamInvalid;
+     || s.find("no such model") != std::string::npos
+     || s.find("not found") != std::string::npos
+     || s.find("no VAE") != std::string::npos
+     || s.find("no text encoder") != std::string::npos)  return ErrorClass::ModelNotFound;
+    // GPU/driver faults BEFORE the generic param check (a CUDA dimension
+    // assert message can contain "size"/"match" yet be a fault, but a clean
+    // device fault carries CUDA/driver/PCIe).
     if (s.find("CUDA") != std::string::npos
      || s.find("cuda") != std::string::npos
-     || s.find("driver") != std::string::npos)            return ErrorClass::GpuFault;
+     || s.find("driver") != std::string::npos
+     || s.find("PCIe") != std::string::npos)              return ErrorClass::GpuFault;
+    // Deterministic bad request — terminal. Re-running won't change the
+    // outcome (arch mismatch, malformed dims, out-of-range params).
+    if (s.find("invalid") != std::string::npos
+     || s.find("required") != std::string::npos
+     || s.find("doesn't match") != std::string::npos
+     || s.find("arch=") != std::string::npos
+     || s.find("must be") != std::string::npos
+     || s.find("must match") != std::string::npos
+     || s.find("multiple of") != std::string::npos
+     || s.find("out of range") != std::string::npos)      return ErrorClass::ParamInvalid;
     return ErrorClass::Retryable;
 }
 
@@ -143,10 +171,10 @@ struct LookaheadUpdated {
     int      upcoming_count;
 };
 
-// --- v2 Job + Stage lifecycle (published by v2::WorkQueue) -----------------
+// --- Job + Stage lifecycle (published by WorkQueue) -----------------
 struct JobSubmitted {
     std::string job_id;
-    int         kind;          // v2::JobKind
+    int         kind;          // JobKind
 };
 
 struct JobAssigned {
@@ -265,26 +293,19 @@ struct AllocatorFragmented {
 };
 
 // --- Transfer (StageBus handoff) -------------------------------------------
-// Cross-GPU tensor transfer completed and the consumer Stage may proceed.
-// Published by StageBus::publish() when the destination tensor is ready
-// on the consumer's device.
+// Cross-GPU tensor transfer completed. Published by StageBus::take()
+// when the requested tensor's source device differs from the consumer's
+// device — i.e., a real cross-GPU copy ran. The consumer was already
+// woken by the bus's internal condvar; this event is for observers
+// (cross-GPU traffic accounting, scheduler insight into transfer cost).
+// stage_id (consumer) is left empty — StageBus::take only knows the
+// producer's identity.
 struct TransferDone {
-    std::string stage_id;          // consumer stage
+    std::string stage_id;          // consumer stage (empty: not tracked)
     std::string source_stage_id;   // producer stage
     int         source_gpu;
     int         dest_gpu;
     std::size_t bytes;
-};
-
-// --- TRT engine build ------------------------------------------------------
-// Published when a TensorRT engine build (background, off the hot path)
-// completes. The model is moved out of the warming_up state and becomes
-// schedulable again.
-struct TrtBuildDone {
-    std::string model_label;
-    int         gpu_index;
-    bool        success;
-    std::string error;             // empty when success=true
 };
 
 // --- Job timeout (reserved) ------------------------------------------------

@@ -160,7 +160,9 @@ void compute_derived_caps(GpuConfig& g) {
         g.capabilities_derived.insert("flux2");
         if (allows({"vae_encode", "esrgan", "bicubic"})) {
             g.capabilities_derived.insert("sdxl_hires");
-            g.capabilities_derived.insert("zimage_hires");
+            // zimage_hires was removed 2026-05-22 — Z-Image handles
+            // larger resolutions in the normal generate path, no hires
+            // pass exists.
             g.capabilities_derived.insert("flux2_hires");
         }
     }
@@ -192,7 +194,7 @@ const std::set<std::string>& known_capabilities() {
     static const std::set<std::string> caps = {
         "sdxl", "sdxl_hires",
         "sd15", "sd15_hires",
-        "zimage", "zimage_hires",
+        "zimage",
         "flux2", "flux2_hires",
         "upscale", "tag", "tags", "bgremove", "vlm",
     };
@@ -419,6 +421,17 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.vae.sdxl   = get_or<std::string>(*s, "sdxl",   "");
         c.vae.sd15   = get_or<std::string>(*s, "sd15",   "");
         c.vae.zimage = get_or<std::string>(*s, "zimage", "");
+        c.vae.standalone_dtype =
+            get_or<std::string>(*s, "standalone_dtype", c.vae.standalone_dtype);
+        c.vae.embedded_dtype =
+            get_or<std::string>(*s, "embedded_dtype",   c.vae.embedded_dtype);
+        for (const auto* v : {&c.vae.standalone_dtype, &c.vae.embedded_dtype}) {
+            if (*v != "fp32" && *v != "fp16" && *v != "bf16") {
+                throw std::runtime_error(
+                    "[vae] standalone_dtype/embedded_dtype must be one of "
+                    "fp32|fp16|bf16, got '" + *v + "'");
+            }
+        }
     }
 
     if (auto* s = find_section(ini, "tokenizers")) {
@@ -511,7 +524,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                 throw std::runtime_error(
                     "[" + name + "]: deny_capabilities contains unknown capability '"
                     + cap + "'. Known: sdxl, sdxl_hires, sd15, sd15_hires, "
-                    "zimage, zimage_hires, flux2, flux2_hires, upscale, tag, "
+                    "zimage, flux2, flux2_hires, upscale, tag, "
                     "bgremove, vlm");
             }
             g.deny_capabilities.insert(cap);

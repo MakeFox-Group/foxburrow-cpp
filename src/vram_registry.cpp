@@ -2,6 +2,7 @@
 
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
+#include "foxburrow/gpus.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -67,7 +68,12 @@ double score_entry(const VRAMRegistry::Entry& e,
                    std::uint64_t access_count,
                    std::chrono::steady_clock::time_point now)
 {
-    return recency_factor(e.last_used, now)
+    // evict_priority (≤1) shortens the effective lifetime: it scales the
+    // whole keep-score down so a low-priority entry (LoRA) loses to a
+    // normal entry of equal recency/frequency/bytes and is evicted first
+    // (EXPECTATIONS §3). Default 1.0 leaves all existing entries unchanged.
+    return e.evict_priority
+         * recency_factor(e.last_used, now)
          * frequency_factor(access_count)
          * reload_cost_factor(e.bytes);
 }
@@ -471,6 +477,49 @@ std::size_t VRAMRegistry::recover_one_oom(const std::unordered_set<Token>& activ
     return freed;
 }
 
+double VRAMRegistry::check_and_publish_fragmentation(double threshold) {
+    if (!device_.is_cuda()) return 0.0;
+
+    // c10's caching allocator carries DeviceStats per-device. We read
+    // `inactive_split_bytes` (free memory locked inside split blocks
+    // that aren't large enough to satisfy a typical request) over
+    // `reserved_bytes` (total memory the allocator holds from the
+    // driver). A high ratio means the pool has lots of small free
+    // fragments — the kind of state where the next big allocation
+    // forces a driver round-trip even though the byte count was
+    // available.
+    using c10::cuda::CUDACachingAllocator::getDeviceStats;
+    using c10::cuda::CUDACachingAllocator::DeviceStats;
+    DeviceStats stats;
+    try {
+        stats = getDeviceStats(static_cast<int>(device_.index()));
+    } catch (const std::exception& e) {
+        spdlog::debug("[{}] vram-registry: fragmentation probe skipped — {}",
+                      device_.str(), e.what());
+        return 0.0;
+    }
+
+    const std::int64_t reserved = stats.reserved_bytes[0].current;
+    const std::int64_t inactive = stats.inactive_split_bytes[0].current;
+    if (reserved <= 0) return 0.0;
+
+    const double ratio = static_cast<double>(inactive)
+                       / static_cast<double>(reserved);
+
+    if (ratio < threshold) return ratio;
+
+    EventBus* bus = nullptr;
+    {
+        std::lock_guard lk2(g_vram_event_bus_mu);
+        bus = g_vram_event_bus;
+    }
+    if (bus) {
+        bus->publish(AllocatorFragmented{
+            device_.is_cuda() ? device_.index() : -1, ratio});
+    }
+    return ratio;
+}
+
 std::size_t VRAMRegistry::hard_teardown(const std::unordered_set<Token>& active) {
     // Collect all evictable tokens first; unload outside the shared_lock so
     // the per-token unload hook (which may take the registry write lock
@@ -508,6 +557,19 @@ std::size_t VRAMRegistry::hard_teardown(const std::unordered_set<Token>& active)
     spdlog::warn("[{}] vram-registry: hard_teardown freed {:.1f} MiB across "
                  "{} entries; caching allocator emptied",
                  device_.str(), freed / (1024.0 * 1024.0), victims.size());
+
+    // Quarantine learning (EXPECTATIONS implicit §17): mark the GPU so
+    // the scheduler's teardown_penalty deprioritises this card briefly
+    // on the next placement decision. Best-effort — if Gpus isn't
+    // initialised (e.g. unit-test path), skip the bookkeeping silently.
+    if (device_.is_cuda() && Gpus::initialised()) {
+        try {
+            Gpus::instance()[device_.index()].record_teardown();
+        } catch (...) {
+            // Index might be out of bounds in a torn-down test fixture;
+            // the bookkeeping is advisory, not load-bearing.
+        }
+    }
     return freed;
 }
 

@@ -569,17 +569,19 @@ struct ZImagePipeline::Impl {
         // Sample first param to learn the file's dtype (bf16 vs fp8).
         auto sample_entry = bundle.primary->get(file_prefix + "x_embedder.weight");
         const std::string file_dtype = sample_entry ? sample_entry->dtype : "BF16";
-        // MXFP8 detection: presence of a U8 [N, K/32] weight_scale entry
-        // for a streamed-layer weight is the signature. (Per-tensor fp8
-        // files don't have block scales; the bf16 file has no scales at
-        // all.) Check a deep representative key — layers.0 attention.qkv.
-        bool file_is_mxfp8 = false;
-        if (auto se = bundle.primary->get(file_prefix + "layers.0.attention.qkv.weight_scale")) {
-            file_is_mxfp8 = (se->dtype == "U8" && se->shape.size() == 2);
+        // Refuse MXFP8 files — support removed 2026-05-22. Detected by
+        // the U8 [N, K/32] weight_scale entry on a streamed layer; the
+        // generic dequant path can't apply per-block E8M0 scales, so
+        // loading would silently produce noise / black images.
+        if (auto se = bundle.primary->get(file_prefix + "layers.0.attention.qkv.weight_scale");
+            se && se->dtype == "U8" && se->shape.size() == 2)
+        {
+            throw std::runtime_error(
+                "Z-Image MXFP8 checkpoint is no longer supported; use the "
+                "bf16 or per-tensor fp8 variant instead");
         }
-        spdlog::info("[{}] loading S3-DiT (file={} prefix='{}'{}, streaming layers)",
-                     device.str(), file_dtype, file_prefix,
-                     file_is_mxfp8 ? ", MXFP8" : "");
+        spdlog::info("[{}] loading S3-DiT (file={} prefix='{}', streaming layers)",
+                     device.str(), file_dtype, file_prefix);
         dit = S3DiT();
         auto base_mapper = make_dit_key_mapper();
         auto mapper = [file_prefix, base_mapper](const std::string& name) -> std::optional<std::string> {
@@ -626,7 +628,6 @@ struct ZImagePipeline::Impl {
         src.device = device;
         src.dtype = inference_dtype;
         src.prefetch_depth = dit_prefetch_depth;  // 0 = auto
-        src.is_mxfp8 = file_is_mxfp8;
         dit->set_streaming_source(std::move(src));
 
         dit_loaded = true;
@@ -842,9 +843,9 @@ void ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
                  deficit / (1024.0 * 1024.0));
 }
 
-GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
+GeneratedImage ZImagePipeline::generate(const GenerateParams& req) {
     // The monolithic path: run every stage on this pipeline's GPU,
-    // in sequence. The v2 Stage scheduler can call the per-phase
+    // in sequence. The Stage scheduler can call the per-phase
     // slices below to spread the same work across multiple GPUs.
     auto text_hidden = stage_text_encode(req);
     auto x_init      = stage_init_latent(req);
@@ -853,7 +854,7 @@ GeneratedImage ZImagePipeline::generate(const GenerateRequest& req) {
     return stage_pack_image(req, img);
 }
 
-torch::Tensor ZImagePipeline::stage_text_encode(const GenerateRequest& req) {
+torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
     c10::cuda::CUDAGuard guard(impl_->device);
     torch::NoGradGuard no_grad;
 
@@ -900,7 +901,7 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateRequest& req) {
     return text_hidden;
 }
 
-torch::Tensor ZImagePipeline::stage_init_latent(const GenerateRequest& req) {
+torch::Tensor ZImagePipeline::stage_init_latent(const GenerateParams& req) {
     c10::cuda::CUDAGuard guard(impl_->device);
     torch::NoGradGuard no_grad;
 
@@ -942,7 +943,7 @@ torch::Tensor ZImagePipeline::stage_init_latent(const GenerateRequest& req) {
     return x;
 }
 
-torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateRequest& req,
+torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
                                                const torch::Tensor& text_hidden,
                                                const torch::Tensor& x_init)
 {
@@ -954,9 +955,14 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateRequest& req,
     const int64_t H_lat = req.height / 8;
     const int64_t W_lat = req.width  / 8;
 
-    // The encoded prompt is tiny ([1,T,2560] bf16, ~70 KiB) — keep it on the
-    // GPU but free the 7.6 GiB Qwen3 weights before loading the 11.7 GiB DiT.
-    impl_->unload_qwen();
+    // The encoded prompt is tiny ([1,T,2560] bf16, ~70 KiB) — keep it on
+    // the GPU. EXPECTATIONS §5(2) says "Maximise model residency"; the
+    // unconditional unload_qwen() that used to live here predated the
+    // lazy ensure_vram_for_stage path and was defeating the scheduler's
+    // residency_bonus. The DiT load below will lazily evict Qwen3 only
+    // if the card actually runs out of headroom (the registry-tracked
+    // peak footprint of Qwen3 ~7.6 GiB is well within the 5080's 16 GiB
+    // and tight but workable on the 4070S's 12 GiB).
 
     auto x = x_init;
 
@@ -984,7 +990,25 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateRequest& req,
         dit->set_streamer_loras(std::move(dit_loras));
     }
     const int N_img_tokens = static_cast<int>((H_lat * W_lat) / 4);  // patch_size 2 → /4
-    auto schedule = make_flow_match_schedule(req.steps, N_img_tokens);
+    // Z-Image-Turbo's scheduler_config.json sets
+    //   use_dynamic_shifting=false, shift=3.0
+    // so the noise schedule is INDEPENDENT of resolution. Our previous
+    // dynamic-shifting path (mu = lerp(base_shift, max_shift, image_seq_len))
+    // happened to land near log(3)=1.099 at 1024² by coincidence, but
+    // diverged at higher resolutions — mu=1.54 at 1280², mu=3.23 at
+    // 2048² — and the model produced structured-noise outputs at those
+    // sizes. With the static-shift formula
+    //   sigmas = shift * sigmas / (1 + (shift - 1) * sigmas)
+    // and our time_shift(mu, t) = exp(mu) / (exp(mu) + (1/t - 1)),
+    // setting mu = log(shift) makes them identical. Force constant mu
+    // = log(3) by passing equal base/max shift values; image_seq_len
+    // is then ignored.
+    const double kStaticMu = std::log(3.0);
+    auto schedule = make_flow_match_schedule(
+        req.steps, N_img_tokens,
+        /*base_shift=*/kStaticMu,
+        /*max_shift =*/kStaticMu,
+        /*base_seq_len=*/256, /*max_seq_len=*/4096);
     spdlog::info("[{}] flow-match schedule: {} steps, sigma_first={:.4f}, sigma_last={:.4f}",
                  device.str(), req.steps, schedule.sigmas.front(), schedule.sigmas.back());
 
@@ -1030,12 +1054,16 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateRequest& req,
                      xf.min().item<float>(), xf.max().item<float>());
     }
 
-    // Before VAE decode, free the 11.7 GiB DiT — the latent is small.
-    impl_->unload_dit();
+    // Don't unconditionally unload the DiT here. EXPECTATIONS §5(2):
+    // "Maximise model residency". The VAE decode's own
+    // ensure_vram_for_stage will evict the DiT lazily if the decode
+    // budget actually requires it. Keeping the DiT resident lets the
+    // scheduler's residency_bonus co-locate subsequent same-checkpoint
+    // requests on this GPU.
     return x_final;
 }
 
-torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateRequest& req,
+torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
                                                const torch::Tensor& x_final)
 {
     c10::cuda::CUDAGuard guard(impl_->device);
@@ -1065,7 +1093,18 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateRequest& req,
     int tile_overlap   = req.vae_tile_overlap;
     bool auto_picked   = false;
     if (tile_lat <= 0 && device.is_cuda()) {
-        // Free VRAM on this device (after DiT unload, with VAE weights resident).
+        // Drain PyTorch's caching allocator BEFORE measuring free.
+        // The DiT sample stage leaves multi-GiB activation blocks in
+        // the caching pool that cudaMemGetInfo counts as "used" but
+        // the next allocation would reuse them. Without the drain,
+        // free shows ~1 GiB on the 5080 even though the actual
+        // budget is 8+ GiB — that forced tiled VAE decode at every
+        // resolution above 1152², and the FLUX-VAE tiled path
+        // produces structured-noise output at those scales.
+        {
+            c10::cuda::CUDAGuard g(device);
+            c10::cuda::CUDACachingAllocator::emptyCache();
+        }
         std::size_t free_b = 0, total_b = 0;
         {
             c10::cuda::CUDAGuard g(device);
@@ -1119,7 +1158,7 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateRequest& req,
     return img;
 }
 
-GeneratedImage ZImagePipeline::stage_pack_image(const GenerateRequest& req,
+GeneratedImage ZImagePipeline::stage_pack_image(const GenerateParams& req,
                                                 const torch::Tensor& img)
 {
     // ---- 5) Pack to uint8 RGB ----

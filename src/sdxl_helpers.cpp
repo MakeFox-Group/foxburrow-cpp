@@ -257,7 +257,8 @@ torch::Tensor sdxl_vae_decode_to_image(
         const std::string prefix =
             mgr.current_vae_override() ? "" : "first_stage_model.";
         auto handle = global_vae_cache().get(
-            vae_file, prefix, decode_device, mgr.label());
+            vae_file, prefix, decode_device, mgr.label(),
+            mgr.vae_dtype_override());
         auto z_for_vae = (x_latent_aux.to(torch::kFloat32) / kSDXLScalingFactor);
 
         // Cross-GPU we'd rather clamp tile_batch to 1 — the target was
@@ -320,8 +321,9 @@ torch::Tensor sdxl_vae_decode_to_image(
 //   • Per-card activation budget (local: mgr.available_for_activations,
 //     aux: cudaMemGetInfo × 0.85 — we don't manage the aux card's
 //     ComponentManager from here).
-//   • Engine selection via global_upscaler_cache().get_slot + the
-//     TrtRrdbnet preference for that engine's tiling rules.
+//   • Upscaler resolution via global_upscaler_cache().get_slot — slot
+//     ownership keeps the RRDBNet weights warm across calls; tiling
+//     rules come from the model's own properties.
 //   • Returns the upscaled tensor on whichever device ran it. Caller
 //     decides whether to transfer back or run the next stage (VAE
 //     encode) on the same device (coordinated placement).
@@ -546,7 +548,8 @@ torch::Tensor sdxl_vae_encode_to_latent(
         const std::string vae_prefix =
             mgr.current_vae_override() ? "" : "first_stage_model.";
         auto handle = global_vae_cache().get(
-            vae_file, vae_prefix, encode_dev, mgr.label());
+            vae_file, vae_prefix, encode_dev, mgr.label(),
+            mgr.vae_dtype_override());
         c10::cuda::CUDAGuard g(encode_dev);
         z_mean = tiled_vae_encode_mean(handle.model, img_pm1,
                                         /*tile=*/sdxl_tile_size,

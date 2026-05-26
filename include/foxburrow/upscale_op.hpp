@@ -33,8 +33,6 @@ struct UpscaleResult {
     int  tile_size      = 0;
     int  tile_batch     = 0;
     bool channels_last  = false;
-    bool used_trt       = false;
-    std::string engine_kind = "libtorch";
     std::string resolved_upscaler;  // empty input → resolved to actual name
 };
 

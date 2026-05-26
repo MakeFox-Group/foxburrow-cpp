@@ -1,4 +1,4 @@
-// v2::pipelines — concrete StageDecomposer subclasses per family.
+// pipelines — concrete StageDecomposer subclasses per family.
 //
 // Per ARCHITECTURE.md §1.5 + COMPONENTS.md §C/§J. Each StageDecomposer knows
 // how to decompose a GenerateJob into a Stage DAG. The Stage subclasses

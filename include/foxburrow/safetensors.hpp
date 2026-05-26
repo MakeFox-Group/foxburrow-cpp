@@ -59,8 +59,8 @@ public:
     // Number of tensor entries (excludes __metadata__).
     std::size_t tensor_count() const { return index_.size(); }
 
-    // The path the file was opened from. Used by callers that need a stable
-    // identifier (e.g. building per-file TRT plan cache keys).
+    // The path the file was opened from. Used by callers that need a
+    // stable identifier (e.g. cache keys keyed by source file).
     const std::filesystem::path& path() const { return source_path_; }
 
 private:

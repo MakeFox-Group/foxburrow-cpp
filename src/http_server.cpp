@@ -1,6 +1,7 @@
 #include "foxburrow/http_server.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
@@ -73,13 +74,14 @@ namespace {
 //     {"type":"error", "code":"...", "message":"..."}
 //     {"type":"pong"}
 //     {"type":"job_event", "job_id":"...", "kind":"...", "old":"...","new":"...","progress_pct":N}
-//     {"type":"status_update", ...}  (periodic, 5s)
+//     {"type":"status_update", ...}  (event-driven via notify_dirty;
+//                                       5 s keep-alive fallback)
 //
 //   Topics:
 //     "all"                  every event (default subscription)
 //     "jobs"                 every job_event
 //     "job:<id>"             events for one specific job
-//     "status"               periodic status_update
+//     "status"               status_update (event-driven + 5 s heartbeat)
 //     "models"               model_added / model_removed
 //     "gpus"                 gpu state changes (reserved)
 //
@@ -434,7 +436,7 @@ private:
 // definitions live alongside their HTTP-path siblings (parse_generate_query
 // for params, entry_to_json for inventory entries).
 nlohmann::json entry_to_json(const ModelEntry& e);
-GenerateRequest parse_generate_query(
+GenerateParams parse_generate_query(
     const std::unordered_map<std::string, std::string>& q);
 
 // get_or<T> template — primary declared once, specialized below; both
@@ -544,7 +546,7 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // be in flight no matter how many main_lane slots are free,
     // because only one card is big enough to do the hires denoise.
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
-                            "zimage", "zimage_hires",
+                            "zimage",
                             "flux2", "flux2_hires", "upscale",
                             "bgremove", "vlm"})
     {
@@ -752,46 +754,35 @@ void ws_handle_submit(WSSession& session,
                 static_cast<std::uint64_t>(
                     get_or<std::int64_t>(q, "seed", -1)));
         } else if (kind_str == "generate" || kind_str == "img2img") {
-            auto legacy_req = parse_generate_query(q);
+            // parse_generate_query fills the full canonical GenerateParams;
+            // submit it directly (no lossy field-by-field copy).
+            auto p = parse_generate_query(q);
             if (kind_str == "img2img") {
                 if (image_bytes.empty())
                     return err("missing_payload",
                                "img2img: expected binary attachment with init image");
-                legacy_req.init_image = std::move(image_bytes);
-                legacy_req.denoising_strength =
+                p.init_image = std::move(image_bytes);
+                p.denoising_strength =
                     get_or<float>(q, "denoising_strength", 0.75f);
             }
-            foxburrow::GenerateParams p;
-            p.positive_prompt = legacy_req.positive_prompt;
-            p.negative_prompt = legacy_req.negative_prompt;
-            p.model_label     = legacy_req.model;
-            p.width           = legacy_req.width;
-            p.height          = legacy_req.height;
-            p.steps           = legacy_req.steps;
-            p.cfg             = legacy_req.cfg_scale;
-            p.seed            = legacy_req.seed;
-            p.subseed         = legacy_req.subseed;
-            p.subseed_strength= legacy_req.subseed_strength;
-            p.init_image      = legacy_req.init_image;
-            p.init_mask       = legacy_req.init_mask;
-            p.denoising_strength = legacy_req.denoising_strength;
-            p.hires_upscale   = legacy_req.hires_upscale;
-            p.hires_steps     = legacy_req.hires_steps;
-            p.hires_denoise   = legacy_req.hires_denoise;
-            p.hires_upscaler  = legacy_req.hires_upscaler;
-            p.soft_inpainting = legacy_req.soft_inpainting;
-            p.soft_mask_blend_power =
-                legacy_req.soft_mask_blend_power;
-            p.soft_mask_blend_scale =
-                legacy_req.soft_mask_blend_scale;
-            p.soft_inpaint_detail_preservation =
-                legacy_req.soft_inpaint_detail_preservation;
-            p.vae_override    = legacy_req.vae_override;
             foxburrow::ModelFamily family =
                 foxburrow::ModelFamily::SDXL;
             if (auto entry = dispatcher.registry()
-                .find_checkpoint(p.model_label)) {
+                .find_checkpoint(p.model)) {
                 family = family_of(entry->kind);
+            }
+            // Z-Image has no hires pass — large resolutions go through
+            // the normal generate path. Refuse hires params instead of
+            // silently dropping them (the prior behavior produced a
+            // 1024² output for a hires_upscale=2 request).
+            if (family == foxburrow::ModelFamily::ZImage
+                && (p.hires_upscale > 1.0001f
+                    || p.hires_steps > 0
+                    || !p.hires_upscaler.empty()))
+            {
+                return err("bad_params",
+                    "Z-Image does not support hires_* params; set "
+                    "width/height directly for larger outputs");
             }
             job = std::make_shared<foxburrow::GenerateJob>(
                 id_stem + "-gen",
@@ -858,7 +849,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // one card has the cap, even if main_lane still has a free slot).
     nlohmann::json cap_caps;
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
-                            "zimage", "zimage_hires", "upscale",
+                            "zimage", "upscale",
                             "bgremove", "vlm"}) {
         cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
     }
@@ -973,9 +964,22 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         g["health"]                  = wst.health;
         g["health_reason"]           = wst.health_reason;
         g["health_quarantined_at"]   = wst.health_quarantined_at_ms;
+        // EXPECTATIONS §15: each loaded model is a STRUCTURED object
+        // (family/subkind/label/bytes/idle_s/pinned) — identical to the
+        // /api/v1/gpus REST shape. The bot reads `family` for per-GPU
+        // family-affinity scoring (§6.3 #8) and `label` for LoadedSDXLSources;
+        // emitting bare label strings here (the prior behaviour) both
+        // violated §15 and broke the bot's family detection.
         nlohmann::json loaded = nlohmann::json::array();
         for (const auto& r : wst.loaded_models) {
-            loaded.push_back(r.label);
+            loaded.push_back({
+                {"family",  r.family},
+                {"subkind", r.subkind},
+                {"label",   r.label},
+                {"bytes",   r.bytes},
+                {"idle_s",  r.idle_s},
+                {"pinned",  r.pinned},
+            });
             resident.insert(r.label);
         }
         g["loaded_models"] = std::move(loaded);
@@ -1261,12 +1265,12 @@ std::pair<std::string, std::vector<LoraRequest>> extract_loras(const std::string
     return {out, loras};
 }
 
-// Build a GenerateRequest from a parsed query string. Shared by the legacy
+// Build a GenerateParams from a parsed query string. Shared by the legacy
 // sync /generate endpoint and the async /jobs/generate submitter.
-GenerateRequest parse_generate_query(
+GenerateParams parse_generate_query(
     const std::unordered_map<std::string, std::string>& q)
 {
-    GenerateRequest g;
+    GenerateParams g;
     g.model = get_or<std::string>(q, "model", "");
 
     // Per-request VAE override. Sanitize: reject path separators so an HTTP
@@ -1281,6 +1285,9 @@ GenerateRequest parse_generate_query(
         }
         // (silent drop on path-shaped values — log-only would be noisy)
     }
+    // Per-request VAE compute dtype override (benchmarking knob):
+    //   ?vae_dtype=fp16|bf16|fp32   (empty = use [vae] config default)
+    g.vae_dtype = get_or<std::string>(q, "vae_dtype", "");
 
     auto [stripped_pos, prompt_loras] =
         extract_loras(get_or<std::string>(q, "prompt", "a photo of a cat"));
@@ -1544,7 +1551,7 @@ void handle_one_request(
                         mc["main_lane"] = dispatcher.max_concurrent_main_lane();
                         for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
                                                 "sd15_hires", "zimage",
-                                                "zimage_hires", "upscale",
+                                                "upscale",
                                                 "bgremove", "vlm"}) {
                             mc[cap] = dispatcher.max_concurrent_for_capability(cap);
                         }
@@ -1564,6 +1571,42 @@ void handle_one_request(
                             ec_list.push_back(foxburrow::to_string(ec));
                         }
                         welcome["error_classes"] = std::move(ec_list);
+                        // job_kinds / ops_available / models_available /
+                        // pixel_limits — the bot's OnWelcomeFrame reads these
+                        // to set its JobKind* flags + pixel ceilings. The
+                        // welcome comment promises "route immediately without
+                        // waiting for the first status_update", but CanRunJobKind
+                        // gates on job_kinds, so they MUST be here too (not only
+                        // in status_update). Same assembly as the status frame.
+                        {
+                            auto ad = dispatcher.build_ops_advertisement();
+                            nlohmann::json ops = nlohmann::json::array();
+                            for (const auto& o : ad.ops_available) ops.push_back(o);
+                            welcome["ops_available"] = std::move(ops);
+
+                            nlohmann::json models = nlohmann::json::object();
+                            for (const auto& [group, set] : ad.models_available) {
+                                nlohmann::json arr = nlohmann::json::array();
+                                for (const auto& m : set) arr.push_back(m);
+                                models[group] = std::move(arr);
+                            }
+                            welcome["models_available"] = std::move(models);
+
+                            nlohmann::json jk;
+                            jk["generate"]       = ad.job_kinds.generate;
+                            jk["generate_hires"] = ad.job_kinds.generate_hires;
+                            jk["tag"]            = ad.job_kinds.tag;
+                            jk["upscale"]        = ad.job_kinds.upscale;
+                            jk["bgremove"]       = ad.job_kinds.bgremove;
+                            jk["caption"]        = ad.job_kinds.caption;
+                            welcome["job_kinds"] = std::move(jk);
+
+                            auto lim = dispatcher.pixel_limits();
+                            nlohmann::json pl;
+                            pl["generate"]       = lim.generate_pixels;
+                            pl["generate_hires"] = lim.generate_hires_pixels;
+                            welcome["pixel_limits"] = std::move(pl);
+                        }
                         session->push_json(welcome);
                     }
 
@@ -1737,6 +1780,49 @@ void handle_one_request(
                                 a["of"]              = "lookahead";
                                 a["model_label"]     = label;
                                 a["upcoming_count"]  = upcoming;
+                                session->push_json(a);
+                            } else if (type == "reserve_gpu") {
+                                // EXPECTATIONS §7 — soft exclusive-GPU
+                                // hint. Bot asks the daemon to reserve
+                                // a GPU for a long-running campaign
+                                // (training run, eval sweep, etc.).
+                                // Soft: scheduler adds a heavy placement
+                                // penalty for the duration, but the GPU
+                                // still takes overflow if nothing else
+                                // can satisfy the request. Caller passes
+                                // `gpu` (CUDA index) + `duration_s`
+                                // (seconds); `duration_s = 0` clears
+                                // any active reservation.
+                                const int gpu_idx = j.value("gpu", -1);
+                                const int dur_s   = j.value("duration_s", 0);
+                                bool ok = false;
+                                std::string reason;
+                                if (gpu_idx < 0) {
+                                    reason = "missing gpu index";
+                                } else if (!foxburrow::Gpus::initialised()) {
+                                    reason = "Gpus singleton not initialised";
+                                } else {
+                                    try {
+                                        auto& g = foxburrow::Gpus::instance()[gpu_idx];
+                                        if (dur_s <= 0) {
+                                            g.clear_reservation();
+                                        } else {
+                                            g.set_reserved_until(
+                                                std::chrono::steady_clock::now()
+                                                + std::chrono::seconds(dur_s));
+                                        }
+                                        ok = true;
+                                    } catch (const std::exception& e) {
+                                        reason = e.what();
+                                    }
+                                }
+                                nlohmann::json a;
+                                a["type"]       = "ack";
+                                a["of"]         = "reserve_gpu";
+                                a["gpu"]        = gpu_idx;
+                                a["duration_s"] = dur_s;
+                                a["ok"]         = ok;
+                                if (!ok) a["reason"] = reason;
                                 session->push_json(a);
                             } else if (type == "result_ack") {
                                 // Bot confirms it received the binary
@@ -2282,7 +2368,7 @@ go.addEventListener('click', async () => {
                 {
                     auto q = parse_query(target);
                     {
-                        const auto write_v2_result = [&](
+                        const auto write_result = [&](
                             std::shared_ptr<foxburrow::Job> j)
                         {
                             const auto deadline =
@@ -2306,12 +2392,21 @@ go.addEventListener('click', async () => {
                                         : http::status::gateway_timeout,
                                     req.version()};
                                 r.set(http::field::content_type, "application/json");
-                                r.set(http::field::server, "foxburrow-cpp/v2");
+                                r.set(http::field::server, "foxburrow-cpp");
                                 nlohmann::json e;
-                                e["v2"]     = true;
                                 e["status"] = (s == foxburrow::JobState::Failed
                                                ? "failed" : "timeout");
                                 e["error"]  = j->error_message();
+                                // EXPECTATIONS §8: error_class drives the
+                                // caller's retry vs fail-fast decision. WS
+                                // job_event already carries it; REST sync
+                                // callers need it too so they can mirror
+                                // the bot's retry logic.
+                                if (s == foxburrow::JobState::Failed) {
+                                    const auto ec_str = foxburrow::to_string(
+                                        foxburrow::classify_error(j->error_message()));
+                                    e["error_class"] = std::string(ec_str);
+                                }
                                 r.body() = e.dump();
                                 r.prepare_payload();
                                 http::write(socket, r, ec);
@@ -2320,7 +2415,7 @@ go.addEventListener('click', async () => {
                             const auto& rr = j->result();
                             http::response<http::string_body> r{
                                 http::status::ok, req.version()};
-                            r.set(http::field::server, "foxburrow-cpp/v2");
+                            r.set(http::field::server, "foxburrow-cpp");
                             r.set(http::field::content_type,
                                   rr.content_type.empty() ? "application/octet-stream"
                                                           : rr.content_type);
@@ -2333,10 +2428,10 @@ go.addEventListener('click', async () => {
                             reinterpret_cast<const std::uint8_t*>(req.body().data()),
                             reinterpret_cast<const std::uint8_t*>(req.body().data())
                               + req.body().size());
-                        std::shared_ptr<foxburrow::Job> v2_job;
+                        std::shared_ptr<foxburrow::Job> rest_job;
                         if (kind_str == "tag") {
-                            v2_job = std::make_shared<foxburrow::TagJob>(
-                                "v2-rest-tag-" + std::to_string(::getpid()) + "-"
+                            rest_job = std::make_shared<foxburrow::TagJob>(
+                                "rest-tag-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()
                                     .time_since_epoch().count()),
                                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
@@ -2346,8 +2441,8 @@ go.addEventListener('click', async () => {
                                 get_or<float>(q, "threshold", 0.2f),
                                 std::max(1, get_or<int>(q, "top_k", 250)));
                         } else if (kind_str == "upscale") {
-                            v2_job = std::make_shared<foxburrow::UpscaleJob>(
-                                "v2-rest-upscale-" + std::to_string(::getpid()) + "-"
+                            rest_job = std::make_shared<foxburrow::UpscaleJob>(
+                                "rest-upscale-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()
                                     .time_since_epoch().count()),
                                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
@@ -2358,8 +2453,9 @@ go.addEventListener('click', async () => {
                                 std::max(0, get_or<int>(q, "tile_pad", 10)),
                                 std::max(0, get_or<int>(q, "tile_batch", 0)));
                         } else if (kind_str == "generate" || kind_str == "img2img") {
-                            // Reuse the legacy parser, copy fields → v2.
-                            auto legacy_req = parse_generate_query(q);
+                            // parse_generate_query fills the full canonical
+                            // GenerateParams; submit it directly.
+                            auto p = parse_generate_query(q);
                             if (kind_str == "img2img") {
                                 if (body_bytes.empty()) {
                                     http::response<http::string_body> r{
@@ -2371,53 +2467,41 @@ go.addEventListener('click', async () => {
                                     if (ec || !req.keep_alive()) break;
                                     continue;
                                 }
-                                legacy_req.init_image = body_bytes;
-                                legacy_req.denoising_strength =
+                                p.init_image = body_bytes;
+                                p.denoising_strength =
                                     get_or<float>(q, "denoising_strength", 0.75f);
                             }
-                            foxburrow::GenerateParams p;
-                            p.positive_prompt = legacy_req.positive_prompt;
-                            p.negative_prompt = legacy_req.negative_prompt;
-                            p.model_label     = legacy_req.model;
-                            p.width           = legacy_req.width;
-                            p.height          = legacy_req.height;
-                            p.steps           = legacy_req.steps;
-                            p.cfg             = legacy_req.cfg_scale;
-                            p.seed            = legacy_req.seed;
-                            p.subseed         = legacy_req.subseed;
-                            p.subseed_strength= legacy_req.subseed_strength;
-                            p.init_image      = legacy_req.init_image;
-                            p.init_mask       = legacy_req.init_mask;
-                            p.denoising_strength = legacy_req.denoising_strength;
-                            p.hires_upscale   = legacy_req.hires_upscale;
-                            p.hires_steps     = legacy_req.hires_steps;
-                            p.hires_denoise   = legacy_req.hires_denoise;
-                            p.hires_upscaler  = legacy_req.hires_upscaler;
-                            p.soft_inpainting = legacy_req.soft_inpainting;
-                            p.soft_mask_blend_power =
-                                legacy_req.soft_mask_blend_power;
-                            p.soft_mask_blend_scale =
-                                legacy_req.soft_mask_blend_scale;
-                            p.soft_inpaint_detail_preservation =
-                                legacy_req.soft_inpaint_detail_preservation;
-                            p.vae_override    = legacy_req.vae_override;
                             // Family from model registry. Default SDXL if
                             // unknown — the legacy dispatcher does the
                             // same fallback.
                             foxburrow::ModelFamily family =
                                 foxburrow::ModelFamily::SDXL;
                             if (auto entry = dispatcher.registry()
-                                .find_checkpoint(p.model_label)) {
+                                .find_checkpoint(p.model)) {
                                 family = family_of(entry->kind);
                             }
-                            v2_job = std::make_shared<foxburrow::GenerateJob>(
-                                "v2-rest-gen-" + std::to_string(::getpid()) + "-"
+                            if (family == foxburrow::ModelFamily::ZImage
+                                && (p.hires_upscale > 1.0001f
+                                    || p.hires_steps > 0
+                                    || !p.hires_upscaler.empty()))
+                            {
+                                http::response<http::string_body> r{
+                                    http::status::bad_request, req.version()};
+                                r.set(http::field::content_type, "application/json");
+                                r.body() = R"({"error":"Z-Image does not support hires_* params; set width/height directly"})";
+                                r.prepare_payload();
+                                http::write(socket, r, ec);
+                                if (ec || !req.keep_alive()) break;
+                                continue;
+                            }
+                            rest_job = std::make_shared<foxburrow::GenerateJob>(
+                                "rest-gen-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()
                                     .time_since_epoch().count()),
                                 family, std::move(p));
                         } else if (kind_str == "bgremove") {
-                            v2_job = std::make_shared<foxburrow::BgremoveJob>(
-                                "v2-rest-bgremove-" + std::to_string(::getpid()) + "-"
+                            rest_job = std::make_shared<foxburrow::BgremoveJob>(
+                                "rest-bgremove-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()
                                     .time_since_epoch().count()),
                                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
@@ -2426,20 +2510,18 @@ go.addEventListener('click', async () => {
                                 std::move(body_bytes),
                                 get_or<std::string>(q, "format", "rgba"));
                         }
-                        if (v2_job) {
+                        if (rest_job) {
                             // ?gpu=N hard-pins the job to a specific GPU
                             // index inside this daemon. Bypasses scoring;
                             // used for benchmarking and forced placement.
-                            // The legacy ?worker=N alias is accepted as
-                            // deprecated until external callers migrate.
+                            // (Per PLAN.md Q12, the legacy `?worker=N` alias
+                            // was retired in favour of the single name.)
                             int gpu_pin = -1;
                             if (auto it = q.find("gpu"); it != q.end()) {
                                 try { gpu_pin = std::stoi(it->second); } catch (...) {}
-                            } else if (auto it2 = q.find("worker"); it2 != q.end()) {
-                                try { gpu_pin = std::stoi(it2->second); } catch (...) {}
                             }
-                            if (gpu_pin >= 0) v2_job->set_pinned_gpu(gpu_pin);
-                            write_v2_result(v2_job);
+                            if (gpu_pin >= 0) rest_job->set_pinned_gpu(gpu_pin);
+                            write_result(rest_job);
                             if (ec || !req.keep_alive()) break;
                             continue;
                         }
@@ -2459,7 +2541,7 @@ go.addEventListener('click', async () => {
                 }
             }
             // Helper: foxburrow::Job → JSON shape used by /jobs endpoints.
-            auto v2_job_to_json = [](const foxburrow::Job& j) {
+            auto job_to_json = [](const foxburrow::Job& j) {
                 nlohmann::json out;
                 out["job_id"] = j.id();
                 out["kind"]   = std::string(foxburrow::to_string(j.kind()));
@@ -2507,7 +2589,7 @@ go.addEventListener('click', async () => {
                 nlohmann::json arr = nlohmann::json::array();
                 for (const auto& j :
                      foxburrow::WorkQueue::instance().list_jobs(sf, kf)) {
-                    arr.push_back(v2_job_to_json(*j));
+                    arr.push_back(job_to_json(*j));
                 }
                 if (!write_json(arr)) break;
                 if (!req.keep_alive()) break;
@@ -2594,7 +2676,7 @@ go.addEventListener('click', async () => {
                 }
 
                 if (!want_result) {
-                    if (!write_json(v2_job_to_json(*jp))) break;
+                    if (!write_json(job_to_json(*jp))) break;
                     if (!req.keep_alive()) break;
                     continue;
                 }
@@ -2610,7 +2692,7 @@ go.addEventListener('click', async () => {
                     continue;
                 }
                 if (state != foxburrow::JobState::Done) {
-                    auto j = v2_job_to_json(*jp);
+                    auto j = job_to_json(*jp);
                     auto res = make_json_response<http::string_body>(
                         req.version(), req.keep_alive(), j);
                     res.result(http::status::accepted);
@@ -2898,7 +2980,7 @@ go.addEventListener('click', async () => {
                 nlohmann::json cap_caps;
                 for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
                                         "sd15_hires", "zimage",
-                                        "zimage_hires", "upscale",
+                                        "upscale",
                                         "bgremove", "vlm"}) {
                     cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
                 }
@@ -3064,15 +3146,50 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // `job_event` frame on the catch-all `jobs` topic and the per-id
     // `job:<id>` topic; terminal transitions also push `result_ready`
     // point-to-point to the submitting session.
+    // Monotonic, stage-granular progress for the bot's progress bar.
+    // Maps a stage op tag to the cumulative % complete when that stage
+    // STARTS. Ordering follows the canonical SDXL/Z-Image/Flux2 DAGs
+    // (text_encode → init → denoise_base → [hires: esrgan → vae_encode →
+    // denoise_hires →] vae_decode → finalize). Unknown ops report -1
+    // (omitted from the frame). Per-denoise-step granularity would need a
+    // JobProgress event plumbed through the sampler loops — this
+    // stage-level bar is the honest signal available from StageStarted.
+    auto stage_progress_pct = [](const std::string& op) -> int {
+        // base-pass stages
+        if (op.find("text_encode") != std::string::npos) return 8;
+        if (op.find("init_latent") != std::string::npos) return 10;
+        if (op.find("dit_sample")  != std::string::npos) return 20;   // Z-Image/Flux2
+        if (op.find("denoise_hires") != std::string::npos) return 88;
+        if (op.find("denoise_base") != std::string::npos) return 25;
+        if (op.find("esrgan") != std::string::npos || op.find("hires_pre") != std::string::npos) return 70;
+        if (op.find("vae_encode") != std::string::npos) return 80;
+        if (op.find("vae_decode") != std::string::npos) return 92;
+        if (op.find("finalize")   != std::string::npos) return 98;
+        return -1;
+    };
+
+    // Canonical job_event schema (ARCHITECTURE.md §1.9 / EXPECTATIONS §7):
+    //   job_id, kind, old_state, new_state, [gpu_index], [stage],
+    //   [progress_pct], [error], [error_class].
+    // `new_state` (NOT `state`) is the field the bot's state machine reads.
+    // `old_state` is informational. gpu_index/stage/progress_pct are present
+    // on assigned/running so the bot can show "running on GPU-N · <stage>"
+    // with a monotonic progress bar.
     auto frame_for = [](const std::string& id, const std::string& kind,
-                        const std::string& state,
-                        const std::string& extra = "") {
+                        const std::string& new_state,
+                        const std::string& old_state = "",
+                        int gpu_index = -1,
+                        const std::string& stage = "",
+                        int progress_pct = -1) {
         nlohmann::json f;
-        f["type"]   = "job_event";
-        f["job_id"] = id;
-        f["kind"]   = kind;
-        f["state"]  = state;
-        if (!extra.empty()) f["extra"] = extra;
+        f["type"]      = "job_event";
+        f["job_id"]    = id;
+        f["kind"]      = kind;
+        f["new_state"] = new_state;
+        if (!old_state.empty()) f["old_state"] = old_state;
+        if (gpu_index >= 0)     f["gpu_index"] = gpu_index;
+        if (!stage.empty())     f["stage"]     = stage;
+        if (progress_pct >= 0)  f["progress_pct"] = progress_pct;
         return f.dump();
     };
     bus.subscribe<JobSubmitted>([frame_for](const JobSubmitted& ev) {
@@ -3088,8 +3205,25 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
-            frame_for(ev.job_id, kind, "assigned",
-                      std::to_string(ev.gpu_index)));
+            frame_for(ev.job_id, kind, "assigned", "queued", ev.gpu_index));
+        StatusBroadcaster::get().notify_dirty();
+    });
+    // StageStarted → a `running` job_event carrying the active stage label
+    // and a monotonic stage-ordinal progress. Composite Generate jobs fire
+    // this once per stage as the DAG advances, giving the bot live
+    // "Generating → Upscaling → Refining → Decoding" transitions + a moving
+    // progress bar without per-denoise-step plumbing. `stage_id` is
+    // "<job_id>.<op>"; we surface the op tag as the stage label.
+    bus.subscribe<StageStarted>([frame_for, stage_progress_pct](const StageStarted& ev) {
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        const std::string kind =
+            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+        std::string op = ev.stage_id;
+        if (auto dot = op.find_last_of('.'); dot != std::string::npos)
+            op = op.substr(dot + 1);
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, kind, "running", "assigned",
+                      ev.gpu_index, op, stage_progress_pct(op)));
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobDone>([frame_for](const JobDone& ev) {
@@ -3117,8 +3251,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["type"]        = "job_event";
         f["job_id"]      = ev.job_id;
         f["kind"]        = kind;
-        f["state"]       = "failed";
-        f["extra"]       = ev.error;
+        f["new_state"]   = "failed";
+        f["error"]       = ev.error;
         f["error_class"] = foxburrow::to_string(ev.error_class);
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f.dump());
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
@@ -3236,15 +3370,6 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["dest_gpu"]        = ev.dest_gpu;
         f["bytes"]           = ev.bytes;
         WSManager::get().broadcast({"gpus", "status"}, f.dump());
-    });
-    bus.subscribe<TrtBuildDone>([](const TrtBuildDone& ev) {
-        nlohmann::json f;
-        f["type"]        = "trt_build_done";
-        f["model_label"] = ev.model_label;
-        f["gpu_index"]   = ev.gpu_index;
-        f["success"]     = ev.success;
-        f["error"]       = ev.error;
-        WSManager::get().broadcast({"status"}, f.dump());
     });
     bus.subscribe<AllocatorFragmented>([](const AllocatorFragmented& ev) {
         nlohmann::json f;

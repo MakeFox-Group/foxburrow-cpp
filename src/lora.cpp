@@ -1,5 +1,7 @@
 #include "foxburrow/lora.hpp"
 
+#include "foxburrow/no_init_layers.hpp"
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -167,20 +169,31 @@ std::optional<std::string> sgm_to_diffusers_unet_stem(const std::string& sgm_ste
 }  // namespace
 
 int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
-               const std::string& prefix, float scale)
+               const std::string& prefix, float scale,
+               std::size_t* out_bytes)
 {
     torch::NoGradGuard nograd;
     int patched = 0;
     int patched_diffusers = 0;   // diagnostic: how many keys came via remap
+    std::size_t lora_bytes = 0;  // GPU bytes the at-output A/B factors add
 
-    for (auto& kv : module.named_parameters(/*recurse=*/true)) {
-        const std::string& name = kv.key();
-        if (!ends_with(name, ".weight")) continue;
+    // AT-OUTPUT application (EXPECTATIONS §3): instead of baking the delta
+    // into the bf16 `weight` (which dirties the checkpoint and forces a
+    // reload before the next non-matching job), we push the low-rank
+    // factors onto each LinearImpl's `loras` list. forward() folds
+    // `scale*(x@A.T)@B.T` into the GEMM output. The weight stays pristine,
+    // so the factors are a SEPARATE, independently-evictable GPU residency
+    // (registered with a shorter-TTL evict_priority by the caller), and the
+    // no-LoRA hot path is byte-identical (the `loras` list stays empty).
+    for (auto& kv : module.named_modules(/*name_prefix=*/std::string(),
+                                         /*recurse=*/true)) {
+        auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get());
+        if (!lin) continue;
+        if (!lin->weight.defined() || lin->weight.dim() != 2) continue;
+        const auto& target = lin->weight;
+        const std::string& mod_name = kv.key();   // e.g. input_blocks.1.0.proj_in
 
-        auto& target = kv.value();
-        if (target.dim() != 2) continue;  // Linear only for now
-
-        const std::string sgm_stem = prefix + to_lora_stem(name);
+        const std::string sgm_stem = prefix + to_lora_stem(mod_name + ".weight");
 
         // Two-step lookup:
         //   1. Try the SGM stem verbatim (kohya-default-named LoRAs hit this)
@@ -232,17 +245,48 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
             if (rank > 0.0f) alpha_over_rank = alpha / rank;
         }
 
-        auto delta = torch::matmul(up, down) * (scale * alpha_over_rank);
-        target.data().add_(delta.to(target.dtype()));
+        // Push the low-rank factors at-output (no weight mutation). Store in
+        // the weight's run dtype (bf16) — halves the resident footprint vs
+        // fp32 and keeps the fold-in matmul on tensor cores. forward()
+        // computes scale*(x@A.T)@B.T with A=down [rank,in], B=up [out,rank].
+        const auto run_dtype = target.scalar_type();
+        foxburrow::nn::LinearImpl::LoraRec rec;
+        rec.A = down.to(run_dtype);              // (rank, in)
+        rec.B = up.to(run_dtype);                // (out, rank)
+        rec.scale = scale * alpha_over_rank;
+        rec.row_offset = 0;
+        rec.row_size   = 0;                      // full-output
+        lora_bytes += rec.A.numel() * rec.A.element_size()
+                    + rec.B.numel() * rec.B.element_size();
+        lin->loras.push_back(std::move(rec));
         ++patched;
         if (came_from_diffusers) ++patched_diffusers;
     }
+    if (out_bytes) *out_bytes += lora_bytes;
     if (patched_diffusers > 0) {
         spdlog::info("lora: {}/{} weights matched via diffusers→SGM key remap "
                      "(prefix={}, scale={:.2f})",
                      patched_diffusers, patched, prefix, scale);
     }
     return patched;
+}
+
+int clear_loras(torch::nn::Module& module)
+{
+    // Drop every at-output LoRA factor across the module's LinearImpls,
+    // releasing their GPU memory. The pristine `weight` is untouched, so the
+    // component is back to clean base — no reload needed. Called before
+    // applying a new LoRA set (so sets don't stack) and from the LoRA
+    // residency entry's eviction unload hook.
+    int cleared = 0;
+    for (auto& kv : module.named_modules(/*name_prefix=*/std::string(),
+                                         /*recurse=*/true)) {
+        auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get());
+        if (!lin || lin->loras.empty()) continue;
+        cleared += static_cast<int>(lin->loras.size());
+        lin->loras.clear();
+    }
+    return cleared;
 }
 
 }  // namespace foxburrow

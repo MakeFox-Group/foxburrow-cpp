@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
     foxburrow::ComponentManager mgr(device, dtype, reg.get());
     mgr.set_checkpoint(sf);
 
-    foxburrow::GenerateRequest req;
+    foxburrow::GenerateParams req;
     req.positive_prompt = prompt;
     req.negative_prompt = "low quality, blurry, deformed, watermark";
     req.width  = 1024;

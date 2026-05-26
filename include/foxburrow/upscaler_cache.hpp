@@ -19,10 +19,7 @@
 namespace foxburrow {
 
 // One slot in the cache — holds the libtorch RRDBNet for an upscaler
-// model on a specific device. TensorRT support was removed
-// 2026-05-20 (the build serialization + on-disk plan cache + per-SKU
-// fingerprinting were collectively fragile and the libtorch path is
-// fast enough on the target fleet). All upscale forwards go through
+// model on a specific device. All upscale forwards go through
 // `rrdbnet_tiled_forward` against `slot.net`.
 struct UpscalerSlot {
     RRDBNet net{nullptr};                       // libtorch model

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
+#include <utility>
 
 namespace foxburrow {
 
@@ -27,6 +29,17 @@ namespace {
 constexpr double kReloadGbps = 10.0;          // GB/s effective throughput
 constexpr double kReloadFixedMs = 25.0;       // dispatch + small-copy fixed cost
 
+// Fixed overhead the tiled path pays that the whole-image path does NOT:
+// allocating + zeroing the fp32 accum/weights canvases, the cat/split of
+// tile groups, the per-tile feather multiply, and the final divide. The
+// per-pixel decode rate below does not capture any of this, so without it
+// the model wrongly prefers tiling a small image by a sub-2ms margin even
+// though tiling is measurably slower there (480×832: ~117ms tiled vs
+// ~70ms whole). For large images the cuDNN-efficiency win from smaller
+// tiles dwarfs this term, so it never blocks beneficial tiling — it only
+// stops gratuitous tiling of images that comfortably decode whole.
+constexpr double kTileSetupMs = 35.0;
+
 double reload_cost_ms(std::size_t bytes) {
     const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
     return kReloadFixedMs + gb * 1000.0 / kReloadGbps;
@@ -47,14 +60,33 @@ constexpr double kEncodeBytesPerPx = 800.0;    // encoder ~30% lighter
 constexpr std::size_t kVaeWeightsBytes = 320ULL * 1024 * 1024;
 constexpr std::size_t kAccumBytesPerPx = 12;   // [B,3,H,W] fp32 = 12 B/px
 
+// Tiles are not required to be square: the nominal latent edge `T` is
+// clamped independently per axis to the image's latent extent (matching
+// tiled_vae_*’s runtime behaviour). A 60-wide / 104-tall latent with T=96
+// is scored as a 60×96 tile, not a 96×96 one — so the selector sees the
+// real (smaller) peak and real (fewer) tile count for non-square images
+// and can pick a larger, more efficient tile than a square-only model would.
+struct ClampedTile {
+    int h_px, w_px;     // actual tile size in IMAGE pixels
+    int n_tiles;        // total tiles across the image
+    int long_edge_px;   // larger tile edge — drives the cuDNN-tactic curve
+};
+ClampedTile clamp_tile(int tile_size_latent, int latent_h, int latent_w) {
+    if (tile_size_latent <= 0) {           // no-tile: one tile = whole image
+        return {latent_h * 8, latent_w * 8, 1, std::max(latent_h, latent_w) * 8};
+    }
+    const int th = std::min(tile_size_latent, latent_h);
+    const int tw = std::min(tile_size_latent, latent_w);
+    const int n_h = (latent_h + th - 1) / th;
+    const int n_w = (latent_w + tw - 1) / tw;
+    return {th * 8, tw * 8, std::max(1, n_h * n_w), std::max(th, tw) * 8};
+}
+
 std::size_t peak_decode_bytes(int tile_size_latent, int tile_batch,
                               int out_h, int out_w) {
-    // tile_size=0 means no-tile path: peak ≈ full output × per-pixel cost.
-    const int effective_tile_px = (tile_size_latent <= 0)
-        ? std::max(out_h, out_w)
-        : tile_size_latent * 8;
+    const ClampedTile ct = clamp_tile(tile_size_latent, out_h / 8, out_w / 8);
     const std::size_t per_tile = static_cast<std::size_t>(
-        kDecodeBytesPerPx * effective_tile_px * effective_tile_px);
+        kDecodeBytesPerPx * ct.h_px * ct.w_px);
     const std::size_t batched_peak = per_tile *
         static_cast<std::size_t>(std::max(1, tile_batch));
     const std::size_t accum = kAccumBytesPerPx *
@@ -64,11 +96,9 @@ std::size_t peak_decode_bytes(int tile_size_latent, int tile_batch,
 
 std::size_t peak_encode_bytes(int tile_size_latent, int tile_batch,
                               int in_h, int in_w) {
-    const int effective_tile_px = (tile_size_latent <= 0)
-        ? std::max(in_h, in_w)
-        : tile_size_latent * 8;
+    const ClampedTile ct = clamp_tile(tile_size_latent, in_h / 8, in_w / 8);
     const std::size_t per_tile = static_cast<std::size_t>(
-        kEncodeBytesPerPx * effective_tile_px * effective_tile_px);
+        kEncodeBytesPerPx * ct.h_px * ct.w_px);
     const std::size_t batched_peak = per_tile *
         static_cast<std::size_t>(std::max(1, tile_batch));
     const std::size_t accum = kAccumBytesPerPx *
@@ -100,28 +130,25 @@ double decode_time_ms(int tile_size_latent, int tile_batch,
                       int out_h, int out_w) {
     const std::size_t output_pixels =
         static_cast<std::size_t>(out_h) * out_w;
-    const int tile_px = tile_size_latent <= 0
-        ? std::max(out_h, out_w)
-        : tile_size_latent * 8;
+    const ClampedTile ct = clamp_tile(tile_size_latent, out_h / 8, out_w / 8);
 
     // Per-tile-pixel cost (microseconds per pixel). Quadratic well around
     // T=96 (768 px tile); deep penalty for very small or very large tiles.
-    const double T = static_cast<double>(tile_px);
+    // The cuDNN tactic is driven by the LONGER tile edge, so the penalty
+    // curve keys on that (a 60×768 tile behaves like a 768 tile, not 60).
+    const double T = static_cast<double>(ct.long_edge_px);
     const double T_opt = 768.0;
     const double penalty = (T - T_opt) * (T - T_opt) / (T_opt * T_opt);   // 0 at optimum
     const double base_us_per_px = 0.40;        // optimum rate
     const double us_per_px = base_us_per_px * (1.0 + 1.5 * penalty);
 
-    // Kernel-launch overhead per tile group. Smaller tiles → more groups.
-    const int tiles_per_dim = (tile_size_latent <= 0)
-        ? 1
-        : std::max(1, (out_h / 8 + tile_size_latent - 1) / tile_size_latent);
-    const int total_tiles = tiles_per_dim * tiles_per_dim;
-    const int n_groups = (total_tiles + std::max(1, tile_batch) - 1)
+    // Kernel-launch overhead per tile group. Fewer (non-square) tiles → fewer groups.
+    const int n_groups = (ct.n_tiles + std::max(1, tile_batch) - 1)
                        / std::max(1, tile_batch);
     const double launch_ms = 25.0 * n_groups;
+    const double setup_ms = (tile_size_latent > 0) ? kTileSetupMs : 0.0;
 
-    return launch_ms + (output_pixels * us_per_px) / 1000.0;
+    return setup_ms + launch_ms + (output_pixels * us_per_px) / 1000.0;
 }
 
 double encode_time_ms(int tile_size_latent, int tile_batch,
@@ -141,25 +168,20 @@ double encode_time_ms(int tile_size_latent, int tile_batch,
     // at larger tile sizes. Decoder's compute is top-heavy (deep layers
     // at coarse resolution) and tolerates bigger tiles.
     const std::size_t in_pixels = static_cast<std::size_t>(in_h) * in_w;
-    const int tile_px = tile_size_latent <= 0
-        ? std::max(in_h, in_w)
-        : tile_size_latent * 8;
+    const ClampedTile ct = clamp_tile(tile_size_latent, in_h / 8, in_w / 8);
 
-    const double T = static_cast<double>(tile_px);
+    const double T = static_cast<double>(ct.long_edge_px);
     const double T_opt = 512.0;   // ← T=64 latent = 512 px (encode optimum)
     const double penalty = (T - T_opt) * (T - T_opt) / (T_opt * T_opt);
     const double base_us_per_px = 0.28;   // encode ~30% faster than decode at optimum
     const double us_per_px = base_us_per_px * (1.0 + 2.5 * penalty);
 
-    const int latent_dim = (tile_size_latent <= 0)
-        ? 1
-        : std::max(1, (in_h / 8 + tile_size_latent - 1) / tile_size_latent);
-    const int total_tiles = latent_dim * latent_dim;
-    const int n_groups = (total_tiles + std::max(1, tile_batch) - 1)
+    const int n_groups = (ct.n_tiles + std::max(1, tile_batch) - 1)
                        / std::max(1, tile_batch);
     const double launch_ms = 25.0 * n_groups;
+    const double setup_ms = (tile_size_latent > 0) ? kTileSetupMs : 0.0;
 
-    return launch_ms + (in_pixels * us_per_px) / 1000.0;
+    return setup_ms + launch_ms + (in_pixels * us_per_px) / 1000.0;
 }
 
 // ── Candidate tile sizes to consider ───────────────────────────────
@@ -275,10 +297,18 @@ VAETileChoice pick_generic(
     std::vector<Option> options;
     options.reserve(candidate_tile_sizes().size() * 3);
 
+    std::set<std::pair<int,int>> seen_rects;   // dedupe identical clamped tiles
     for (int T : candidate_tile_sizes()) {
-        // Skip tile sizes that don't make sense for this resolution:
-        // T=0 (no tile) only when fits; T>=latent_dim doesn't tile either.
-        if (T > 0 && T > std::max(latent_h, latent_w)) continue;
+        // A tile that clamps to ≥ BOTH axes covers the whole image — that's
+        // the no-tile case (T=0), so skip the redundant candidate. Otherwise
+        // dedupe candidates that clamp to the same rectangle (e.g. T=256 and
+        // T=128 both → full image on a small input).
+        if (T > 0) {
+            if (T >= latent_h && T >= latent_w) continue;
+            const auto rect = std::make_pair(std::min(T, latent_h),
+                                             std::min(T, latent_w));
+            if (!seen_rects.insert(rect).second) continue;
+        }
 
         // For tile_batch, walk down from requested to 1 — we'd rather
         // shrink tile_batch than tile_size since tile_batch reduces
@@ -352,11 +382,15 @@ VAETileChoice pick_generic(
     choice.predicted_peak_bytes = best->peak_bytes;
     choice.predicted_decode_ms = best->decode_ms;
 
-    spdlog::info("vae-tile-selector ({}): chose tile={} batch={} "
-                 "peak={:.0f} MiB free={:.0f} MiB "
+    // Report the actual (possibly non-square) latent tile the impl will use.
+    const ClampedTile rect = clamp_tile(best->tile_size, latent_h, latent_w);
+    spdlog::info("vae-tile-selector ({}): chose tile={} ({}x{} latent, {} tiles) "
+                 "batch={} peak={:.0f} MiB free={:.0f} MiB "
                  "evict={} comp(s) ({:.0f} MiB, +{:.0f} ms reload-next) "
                  "predicted decode={:.0f} ms",
-                 op_label, best->tile_size, best->tile_batch,
+                 op_label, best->tile_size,
+                 rect.h_px / 8, rect.w_px / 8, rect.n_tiles,
+                 best->tile_batch,
                  best->peak_bytes / (1024.0*1024.0),
                  free_vram / (1024.0*1024.0),
                  best->evict_tokens.size(),

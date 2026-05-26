@@ -158,9 +158,9 @@ struct DefaultsConfig {
     //  kernel never worked properly. Per docs/redesign/PLAN.md §8 Q10.)
 };
 
-// Scheduler weights — INI knobs surfacing the v2::Scheduler scoring
+// Scheduler weights — INI knobs surfacing the Scheduler scoring
 // formula's coefficients (per ARCHITECTURE.md §4 + COMPONENTS.md §K).
-// Defaults match v2::ScoringWeights; per-deployment tuning lives in
+// Defaults match ScoringWeights; per-deployment tuning lives in
 // `[scheduler]` section of foxburrow.ini.
 struct SchedulerConfig {
     double w_transfer = 100.0;
@@ -245,6 +245,18 @@ struct VAEConfig {
     std::string sdxl;
     std::string sd15;
     std::string zimage;
+    // Compute dtype for the SDXL VAE, configurable because the fp16-fix
+    // VAE (the standalone default) is fp16-safe while the original
+    // embedded checkpoint VAE overflows fp16.
+    //   standalone_dtype — used for the override/standalone VAE file
+    //                      (e.g. sdxl-vae-fp16-fix). Default fp16: ~2.4×
+    //                      faster decode than fp32, no quality loss.
+    //   embedded_dtype   — used for the checkpoint's bundled VAE
+    //                      (vae_override=embedded). Default bf16: fp32
+    //                      exponent range (no overflow) + tensor cores.
+    // Accepted values: "fp32" | "fp16" | "bf16".
+    std::string standalone_dtype = "fp16";
+    std::string embedded_dtype   = "bf16";
 };
 
 struct Config {

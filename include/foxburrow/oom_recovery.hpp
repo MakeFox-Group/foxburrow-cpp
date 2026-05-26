@@ -14,9 +14,9 @@
 //   3. hard_teardown — drop EVERY non-pinned non-active entry on this
 //                    device, then emptyCache. Used as a last-resort
 //                    defrag: forces any cache that's been hoarding
-//                    scratch (TRT engines, persistent allocators) to
-//                    release. Next request reloads from pinned host
-//                    memory in ~450 ms per model — cheap insurance.
+//                    persistent allocator scratch to release. Next
+//                    request reloads from pinned host memory in
+//                    ~450 ms per model — cheap insurance.
 //   4. Final retry fails → re-throw so the worker marks the job FAILED.
 //
 // At every step the retry count is bounded; the function returns or
@@ -34,6 +34,7 @@
 //       return unet->forward(x, t, ctx);
 //   });
 
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/vram_registry.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
@@ -131,11 +132,29 @@ auto with_oom_recovery(torch::Device device,
             registry.hard_teardown(active);
             return;
         }
-        // Phases exhausted — rethrow.
+        // Phases exhausted — spec §8 demands "any error on a GPU advertises
+        // the GPU offline → makefoxsrv re-queues → self-corrects → advertises
+        // online when probe passes". Wire that here BEFORE rethrowing so
+        // GpuOffline fires once per unrecoverable OOM (Gpu::go_offline is
+        // idempotent on same state — subsequent OOMs don't republish).
         phase = 4;
         spdlog::error("[{}] OOM unrecoverable (drained={}, evicts={}, "
-                      "teardown=done) — propagating",
+                      "teardown=done) — marking GPU offline + starting "
+                      "recovery probe",
                       device.str(), drained_once, per_entry_attempts);
+        if (device.is_cuda() && Gpus::initialised()) {
+            try {
+                auto& g = Gpus::instance()[device.index()];
+                g.go_offline("OOM exhausted (drain + per-entry evict + "
+                             "hard_teardown all failed)");
+                // Start the probe so the card auto-recovers when the
+                // driver/allocator state settles. No-op if already running.
+                g.start_recovery_probe();
+            } catch (...) {
+                // Best effort — singleton race during shutdown shouldn't
+                // suppress the original OOM throw.
+            }
+        }
         throw;  // re-throws the currently-handled exception
     };
 

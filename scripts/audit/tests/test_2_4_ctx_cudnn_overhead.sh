@@ -1,0 +1,15 @@
+#!/bin/bash
+# 2.4 — CUDA context + cuDNN workspace accounted (Gpu::reserved_vram_bytes).
+source "$(dirname "$0")/../lib_common.sh"
+
+# Code: Gpu::set_reserved_overhead exists and is called from dispatcher init.
+require_grep "set_reserved_overhead" "$REPO_ROOT/include/foxburrow/gpu.hpp"
+grep -qE 'set_reserved_overhead' "$REPO_ROOT/src/main.cpp" "$REPO_ROOT/src/dispatcher.cpp" \
+    || flunk "set_reserved_overhead not called in main.cpp or dispatcher.cpp"
+
+# Live: daemon log must record the per-GPU reserved overhead.
+LOG=$(daemon_log)
+require_grep "reserved overhead: cuDNN=" "$LOG"
+require_grep "CUDA ctx=" "$LOG"
+
+pass "Gpu::set_reserved_overhead wired; cuDNN + CUDA-ctx logged at init"

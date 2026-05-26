@@ -120,9 +120,9 @@ public:
     // a unique writer). Does the same setup the legacy worker_loop used
     // to do: model resolve, pipeline ensure, bundle resolve, LoRA resolve,
     // per-card defaults applied, then invokes pipe->generate(req).
-    GeneratedImage generate_direct(int worker_index, GenerateRequest req);
+    GeneratedImage generate_direct(int worker_index, GenerateParams req);
 
-    // Setup half of generate_direct, exposed for the v2 Stage hierarchy.
+    // Setup half of generate_direct, exposed for the Stage hierarchy.
     // Resolves the checkpoint, ensures the per-GPU pipeline exists with
     // its model bundle + LoRAs in place, fills per-card defaults onto
     // req, and returns the Pipeline* the Stage will dispatch into.
@@ -130,7 +130,7 @@ public:
     // cheap pointer lookup. Mutates req.resolved_loras + req.*_tile_*
     // defaults + req.cache_interval.
     Pipeline* prepare_pipeline_for_generate(int worker_index,
-                                            GenerateRequest& req);
+                                            GenerateParams& req);
 
     // Per-GPU status snapshot for the /gpus endpoint.
     struct WorkerStatus {
@@ -298,9 +298,10 @@ private:
         // pipe->generate). Read by worker_statuses.
         std::atomic<bool> busy{false};
 
-        // Reserved for cards that perform startup warmup work (TRT was
-        // retired but the flag is still surfaced as `warming_up` in the
-        // /status snapshot and the foxburrow scheduler).
+        // Reserved for cards that perform startup warmup work. Always
+        // false today; kept because the `warming_up` flag is part of
+        // the /status snapshot contract and the foxburrow scheduler
+        // reads it to skip not-yet-ready cards.
         std::atomic<bool> warming_up{false};
         std::atomic<std::uint64_t> jobs_completed{0};
 
@@ -384,10 +385,6 @@ public:
     std::set<std::string> capabilities_union() const;
 
 private:
-    // Reserved for future startup warmup work (no-op since TRT was
-    // retired). Called from the ctor.
-    void start_trt_warmup();
-
     Config config_;
     std::unique_ptr<ClipBPE> bpe_;
     std::unique_ptr<struct Qwen3Tokenizer> qwen_tok_;

@@ -61,9 +61,15 @@ std::size_t free_vram_on(torch::Device device) {
 LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
                         const std::string& prefix,
                         torch::Device device,
-                        std::string label)
+                        std::string label,
+                        std::optional<c10::ScalarType> dtype_override)
 {
-    Key k{weights.get(), prefix, device.str()};
+    // Resolve the compute dtype: per-request override wins, else the
+    // configured default for this prefix (standalone vs embedded).
+    const c10::ScalarType vae_dtype = dtype_override.has_value()
+        ? *dtype_override
+        : (prefix.empty() ? standalone_dtype_ : embedded_dtype_);
+    Key k{weights.get(), prefix, device.str(), static_cast<int>(vae_dtype)};
 
     // Fast path: already loaded.
     {
@@ -102,16 +108,21 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
     spdlog::info("VAECache: loading VAE on {} prefix='{}' label='{}'",
                  device.str(), prefix.empty() ? "<bare>" : prefix, label);
 
-    // Build + load on `device`. VAE always fp32 (NaN-prone in fp16 on SDXL).
+    // vae_dtype resolved at the top of get() (per-request override or the
+    // configured standalone/embedded default).
+    spdlog::info("VAECache: dtype={} for label='{}' (prefix='{}')",
+                 vae_dtype == c10::kFloat ? "fp32"
+                   : vae_dtype == c10::kHalf ? "fp16" : "bf16",
+                 label, prefix.empty() ? "<bare>" : prefix);
     AutoencoderKL model(/*include_encoder=*/true);
     const auto before = free_vram_on(device);
-    allocate_storage_on(*model, device, c10::kFloat);
+    allocate_storage_on(*model, device, vae_dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
     }
     auto stats = load_state_dict_with_prefix(*model, *weights, prefix,
-                                             device, c10::kFloat);
+                                             device, vae_dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
@@ -166,27 +177,38 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
 bool VAECache::has_entry(SafetensorsFile* file_ptr, const std::string& prefix,
                           torch::Device device) const
 {
-    Key k{file_ptr, prefix, device.str()};
+    // Match on (file, prefix, device) across any dtype variant.
+    const std::string dev = device.str();
     std::shared_lock rl(mu_);
-    return by_key_.find(k) != by_key_.end();
+    for (const auto& [k, e] : by_key_) {
+        if (k.file == file_ptr && k.prefix == prefix && k.device_str == dev)
+            return true;
+    }
+    return false;
 }
 
 void VAECache::drop(SafetensorsFile* file_ptr, const std::string& prefix,
                     torch::Device device)
 {
-    Key k{file_ptr, prefix, device.str()};
-    VRAMRegistry::Token tok = VRAMRegistry::kInvalidToken;
+    // Drop every dtype variant of (file, prefix, device).
+    const std::string dev = device.str();
+    std::vector<VRAMRegistry::Token> toks;
+    std::vector<Key> dead;
     {
         std::shared_lock rl(mu_);
-        auto it = by_key_.find(k);
-        if (it == by_key_.end()) return;
-        tok = it->second.token;
+        for (const auto& [k, e] : by_key_) {
+            if (k.file == file_ptr && k.prefix == prefix && k.device_str == dev) {
+                if (e.token != VRAMRegistry::kInvalidToken) toks.push_back(e.token);
+                else dead.push_back(k);
+            }
+        }
     }
-    if (tok != VRAMRegistry::kInvalidToken) {
+    for (auto tok : toks) {
         if (auto* reg = vram_registry_for(device)) reg->unload(tok);
-    } else {
+    }
+    if (!dead.empty()) {
         std::unique_lock wl(mu_);
-        by_key_.erase(k);
+        for (const auto& k : dead) by_key_.erase(k);
     }
 }
 

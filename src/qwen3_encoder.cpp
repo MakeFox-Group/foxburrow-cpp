@@ -341,7 +341,6 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
         if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
             lin->weight_fp8         = torch::Tensor{};
             lin->weight_scale       = torch::Tensor{};
-            lin->weight_scale_block = torch::Tensor{};
             lin->loras.clear();
         }
     }

@@ -63,6 +63,14 @@ public:
         std::chrono::steady_clock::time_point last_used;
         std::uint64_t access_count = 0; // real touch() count — drives frequency_factor
         bool pinned = false;
+        // Eviction-priority / lifetime multiplier on the keep-score
+        // (EXPECTATIONS §3). 1.0 = normal. <1.0 = SHORTER effective
+        // lifetime → ranked ahead in cold-first eviction even when
+        // recency/frequency/bytes would otherwise tie. LoRA entries set
+        // this below 1 because their per-byte reuse probability is low
+        // (most jobs use no LoRA), so a rarely-reused LoRA must not keep
+        // a hot UNet's neighbour resident.
+        double evict_priority = 1.0;
         std::function<void()> unload;   // called by registry on eviction
     };
 
@@ -177,10 +185,21 @@ public:
     // device is left with only the caller's currently-needed handles
     // resident; everything else will be reloaded on next use.
     //
-    // NOTE: any entry whose unload hook releases TRT scratch / persistent
-    // allocators will also have that scratch released — this is what
-    // breaks /upscale TRT-engine accumulation.
+    // NOTE: any entry whose unload hook releases persistent allocator
+    // scratch will also have that scratch released — this is what
+    // breaks accumulation of cached intermediates across /upscale runs.
     std::size_t hard_teardown(const std::unordered_set<Token>& active);
+
+    // Allocator-fragmentation probe (EXPECTATIONS §4 / events.hpp::
+    // AllocatorFragmented). Reads c10::cuda::CUDACachingAllocator
+    // DeviceStats for this device; if `inactive_split_bytes /
+    // reserved_bytes` crosses the configured threshold (default 0.5),
+    // publishes AllocatorFragmented with the current ratio so a
+    // subscriber can schedule a hard_teardown at the next safe point.
+    // Returns the observed ratio (0.0 = perfectly packed, 1.0 = worst).
+    // Safe to call after each major op; cheap (one allocator stats
+    // read).
+    double check_and_publish_fragmentation(double threshold = 0.5);
 
     // Current resident-byte total (sum of all entries on this device).
     std::size_t bytes_resident() const;

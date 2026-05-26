@@ -40,7 +40,7 @@ public:
     ModelFamily family() const override { return ModelFamily::Flux2; }
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;
-    GeneratedImage generate(const GenerateRequest& req) override;
+    GeneratedImage generate(const GenerateParams& req) override;
 
     // Per-card BlockPrefetcher depth for DiT block streaming.
     // 0 = auto-tune from VRAM headroom. Set by the dispatcher at
@@ -82,14 +82,14 @@ public:
 
     // Per-stage execution slices, mirroring Z-Image's stage_* layout.
     // Each Stage subclass dispatches into exactly one of these.
-    torch::Tensor   stage_text_encode (const GenerateRequest& req);
-    torch::Tensor   stage_init_latent (const GenerateRequest& req);
-    torch::Tensor   stage_dit_sample  (const GenerateRequest& req,
+    torch::Tensor   stage_text_encode (const GenerateParams& req);
+    torch::Tensor   stage_init_latent (const GenerateParams& req);
+    torch::Tensor   stage_dit_sample  (const GenerateParams& req,
                                        const torch::Tensor& text_ctx,
                                        const torch::Tensor& init_noise);
-    torch::Tensor   stage_vae_decode  (const GenerateRequest& req,
+    torch::Tensor   stage_vae_decode  (const GenerateParams& req,
                                        const torch::Tensor& img_lat);
-    GeneratedImage  stage_pack_image  (const GenerateRequest& req,
+    GeneratedImage  stage_pack_image  (const GenerateParams& req,
                                        const torch::Tensor& img_out);
 
 private:

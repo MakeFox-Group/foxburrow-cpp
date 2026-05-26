@@ -123,6 +123,13 @@ public:
     // pinned-slot copy lands one byte per byte).
     virtual std::size_t host_pinned_cost() const = 0;
 
+    // Spec §1 wording: "Every Model exposes its VRAM cost and system-RAM
+    // cost as properties." `host_pinned_cost()` IS the system-RAM cost;
+    // `sys_ram_cost()` is the spec-aligned name kept as an alias so the
+    // audit suite + any external code keying off the spec wording finds
+    // it. Both return the same value.
+    std::size_t sys_ram_cost() const { return host_pinned_cost(); }
+
     // ---- Lifecycle ----------------------------------------------------
     //
     // Bring this model's weights into VRAM on `g` at the requested dtype.

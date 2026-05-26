@@ -76,10 +76,10 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // A single LoRA contribution (delta = scale * B @ A applied to the
     // weight, or equivalently at-output: scale * (x @ A.T) @ B.T).
     // Stored on the LinearImpl rather than baked into `weight` when the
-    // module is in an fp8/MXFP8 mode, because the fp8 path bypasses
-    // the bf16 `weight` Parameter — modifying it does nothing. The
-    // at-output form is mathematically equivalent and adds only a tiny
-    // low-rank matmul on top of the main fp8 GEMM.
+    // module is in fp8 mode, because the fp8 path bypasses the bf16
+    // `weight` Parameter — modifying it does nothing. The at-output
+    // form is mathematically equivalent and adds only a tiny low-rank
+    // matmul on top of the main GEMM.
     struct LoraRec {
         torch::Tensor A;            // (r, in)   fp16/bf16/fp32
         torch::Tensor B;            // (out_full or row_size, r)
@@ -89,27 +89,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     };
 
     torch::Tensor forward(const torch::Tensor& input) {
-        // Dispatch priority (highest perf-per-precision first):
-        //   1. MXFP8 (E8M0 per-32-elem block scales) — Blackwell sm_120+
-        //   2. FP8 native (per-tensor or scalar=1.0 scale) — sm_89+
-        //   3. at::linear with bf16 — universal fallback
-        torch::Tensor out;
-        if (weight_fp8.defined() && weight_fp8.numel() > 0) {
-            if (weight_scale_block.defined() && weight_scale_block.numel() > 0) {
-                // MXFP8 path (Blackwell block-scaled tensor cores).
-                out = foxburrow::fp8::mxfp8_scaled_linear(
-                    input, weight_fp8, weight_scale_block, bias);
-            } else {
-                // Plain bf16/fp16 path. (The pre-Step-1.J custom fp8
-                // weight-only kernel — gated by sdxl_unet_fp8 — was
-                // removed because it never worked properly and the
-                // MXFP8/NVFP4 paths above handle the cases we actually
-                // care about. Per docs/redesign/PLAN.md §8 Q10.)
-                out = at::linear(input, weight, bias);
-            }
-        } else {
-            out = at::linear(input, weight, bias);
-        }
+        // Per-tensor fp8 (weight_fp8 populated) ends up going through
+        // at::linear too — the BlockPrefetcher dequants fp8 → bf16 on
+        // the copy stream into the bf16 `weight` Parameter, which is
+        // what at::linear reads. Per-tensor native fp8 GEMM at B=1 is
+        // measurably slower than the bf16 path on the cards we target,
+        // so install_block_fp8_weights deliberately does NOT promote
+        // (see s3_dit.cpp). MXFP8 was removed 2026-05-22.
+        torch::Tensor out = at::linear(input, weight, bias);
 
         // At-output LoRA: each record adds `scale * (x @ A.T) @ B.T` to
         // the relevant rows of `out`. Mathematically identical to the
@@ -148,8 +135,7 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // pointer access; module iteration (named_parameters / named_buffers)
     // ignores them. Clear them out on unload to release GPU memory.
     torch::Tensor weight_fp8;
-    torch::Tensor weight_scale;        // per-tensor fp32 scale (fp8-native path)
-    torch::Tensor weight_scale_block;  // (N, K/32) E8M0 per-block scales (MXFP8)
+    torch::Tensor weight_scale;        // per-tensor fp32 scale (fp8 path)
     // Host-side cache of the per-tensor scale. Set alongside weight_scale
     // by the loader/promoter so forward() does NOT have to call
     // tensor.item<float>() per call (which forces a D→H cudaMemcpy and

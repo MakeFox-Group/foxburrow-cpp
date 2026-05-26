@@ -77,9 +77,40 @@ public:
     // ------- Status -------
     Power               power_status()           const { return power_.load(std::memory_order_acquire); }
     Busy                busy_status()            const { return busy_.load(std::memory_order_acquire); }
+    // Scheduler queue depth: count of work units (Jobs or Stages)
+    // sitting in this card's GpuRunner inbox WAITING for execution.
+    // Updated by GpuRunner on push/pop. Used by the placement scorer's
+    // load_penalty to actually reflect wait time — busy_status alone
+    // bounces between in-flight stages and undercounts the true queue.
+    std::size_t         pending_work()           const { return pending_work_.load(std::memory_order_acquire); }
+    void                bump_pending(std::ptrdiff_t delta);
     std::string         offline_reason()         const;
     std::int64_t        error_count()            const { return error_count_.load(std::memory_order_acquire); }
     std::chrono::steady_clock::time_point last_error_at() const;
+
+    // Cross-job quarantine learning (EXPECTATIONS implicit §17): the
+    // last time this GPU went through a hard_teardown. The scheduler's
+    // teardown_penalty consults this so the next job placement biases
+    // away briefly (60 s decay window) — gives the caching allocator
+    // headroom + lets driver-side metadata settle. NOT an error; a
+    // recently-torndown GPU is healthy, just freshly drained.
+    std::chrono::steady_clock::time_point last_teardown_at() const;
+    void                record_teardown();
+
+    // Exclusive-GPU hint (EXPECTATIONS §7). Soft reservation: the
+    // scheduler's reservation_penalty consults `reserved_until()` and
+    // adds a strong placement penalty while the timestamp is in the
+    // future. Not a hard exclusion — the GPU still accepts work if
+    // nothing else fits, matching the "soft hint, not hard contract"
+    // wording in EXPECTATIONS. Set via the WS `reserve_gpu` frame,
+    // cleared automatically when the timestamp elapses; explicit
+    // `clear_reservation()` also works (set to time_point{}).
+    std::chrono::steady_clock::time_point reserved_until() const;
+    void                set_reserved_until(std::chrono::steady_clock::time_point t);
+    void                clear_reservation()
+    {
+        set_reserved_until(std::chrono::steady_clock::time_point{});
+    }
 
     // ------- Memory (true values via CUDA APIs) -------
     std::size_t         total_vram_bytes()       const;
@@ -119,6 +150,15 @@ public:
     // missing dev node, etc.) so non-Linux/non-NVIDIA builds work.
     void                start_nvml_probe();
 
+    // EXPECTATIONS §8: "self-corrects … advertises online when probe
+    // passes." Spawns a recovery probe thread (1 thread per Gpu max,
+    // idempotent) that periodically attempts a small cudaMalloc on the
+    // device while it's in the Offline state. On success it calls
+    // go_online() and the thread exits. Joined by the destructor or
+    // by go_online (whichever fires first). Called by oom_recovery
+    // when the recovery cascade exhausts.
+    void                start_recovery_probe(int probe_interval_s = 10);
+
     // ------- Lifecycle (publishes events) -------
     void                go_offline(std::string reason);
     void                go_online();
@@ -141,6 +181,7 @@ private:
 
     std::atomic<Power>  power_{Power::Online};
     std::atomic<Busy>   busy_{Busy::Ready};
+    std::atomic<std::size_t> pending_work_{0};
     std::atomic<std::int64_t> error_count_{0};
     std::atomic<bool>   throttled_{false};
     std::atomic<int>    temperature_c_{0};
@@ -149,10 +190,15 @@ private:
     std::atomic<std::size_t> cuda_ctx_bytes_{0};
     std::atomic<bool>   nvml_stop_{false};
     std::thread         nvml_probe_thread_;
+    std::atomic<bool>   recovery_probe_running_{false};
+    std::atomic<bool>   recovery_probe_stop_{false};
+    std::thread         recovery_probe_thread_;
 
     mutable std::mutex  state_mu_;
     std::string         offline_reason_;
     std::chrono::steady_clock::time_point last_error_at_{};
+    std::chrono::steady_clock::time_point last_teardown_at_{};
+    std::chrono::steady_clock::time_point reserved_until_{};
 
     static GpuArch arch_from_cc(int major, int minor);
     static int     read_numa_node(int cuda_index);

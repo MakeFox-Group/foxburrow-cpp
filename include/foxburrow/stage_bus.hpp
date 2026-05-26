@@ -18,6 +18,13 @@
 
 namespace foxburrow {
 
+class EventBus;
+
+// Wire StageBus to the global EventBus so cross-GPU handoffs publish
+// TransferDone (events.hpp). nullptr = events dropped silently
+// (default); main.cpp calls this once with the bus pointer.
+void set_stage_bus_event_bus(EventBus* bus);
+
 class StageBus {
 public:
     StageBus() = default;

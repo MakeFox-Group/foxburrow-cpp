@@ -34,7 +34,7 @@ void SchedulerDriver::start() {
     sub_gpu_ready_     = events_.subscribe<GpuReady>(wake_now);
     sub_gpu_online_    = events_.subscribe<GpuOnline>(wake_now);
     thread_ = std::thread([this] { loop(); });
-    spdlog::info("v2 scheduler driver: started ({} runners)", runners_.size());
+    spdlog::info("scheduler driver: started ({} runners)", runners_.size());
 }
 
 void SchedulerDriver::stop() {
@@ -112,8 +112,13 @@ void SchedulerDriver::loop() {
                         "no runner for gpu " + std::to_string(p->gpu_index));
                 }
             } else if (auto* r = std::get_if<RejectReason>(&decision)) {
-                spdlog::warn("scheduler: job {} rejected: {}",
+                // Not placeable on this burrow. FAIL it immediately (no
+                // delay, no silent drop) so makefoxsrv is told and can
+                // re-route to a different burrow. on_job_failed publishes
+                // JobFailed{error_class} which the bot consumes to re-queue.
+                spdlog::warn("scheduler: job {} not placeable: {}",
                               j->id(), r->text);
+                wq.on_job_failed(j->id(), r->text);
             }
         }
 
@@ -132,12 +137,16 @@ void SchedulerDriver::loop() {
                         "no runner for gpu " + std::to_string(p->gpu_index));
                 }
             } else if (auto* r = std::get_if<RejectReason>(&decision)) {
-                spdlog::debug("v2 driver: stage {} rejected: {}",
+                // Not placeable on this burrow. Fail the stage immediately;
+                // on_stage_failed cascades to JobFailed so makefoxsrv re-routes
+                // the whole job to a different burrow (no delay, no hang).
+                spdlog::warn("scheduler driver: stage {} not placeable: {}",
                               s->id(), r->text);
+                wq.on_stage_failed(s->id(), r->text);
             }
         }
     }
-    spdlog::info("v2 scheduler driver: stopped");
+    spdlog::info("scheduler driver: stopped");
 }
 
 }  // namespace foxburrow

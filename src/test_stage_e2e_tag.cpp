@@ -1,13 +1,13 @@
-// test_v2_e2e_tag — end-to-end proof of life for the v2 architecture.
+// test_stage_e2e_tag — end-to-end proof of life for the stage architecture.
 //
-// Stands up the FULL v2 plumbing (EventBus + Gpus + Models +
+// Stands up the FULL stage plumbing (EventBus + Gpus + Models +
 // DemandTracker + PinnedHostCache + WorkQueue + SchedulerDriver +
 // per-GPU runners), submits a TagJob carrying a real image, and
 // waits for its JobResult to be populated. Prints the resulting
 // tag JSON.
 //
 // Usage:
-//   ./test_v2_e2e_tag <image_path> [tagger_name=JTP-3]
+//   ./test_stage_e2e_tag <image_path> [tagger_name=JTP-3]
 //
 // What this proves:
 //   - WorkQueue::submit publishes JobSubmitted on the bus.
@@ -17,7 +17,7 @@
 //     marks Done, calls WorkQueue::on_job_complete.
 //   - TagJob::run delegates to the legacy run_tag() entry point —
 //     same load path the v1 daemon uses today, now reached through
-//     the v2 scheduler.
+//     the stage scheduler.
 //   - The JobResult is populated with content_type="application/json"
 //     and bytes = the tag JSON.
 
@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
     const auto st = job->state();
     if (st == foxburrow::JobState::Done) {
         const auto& r = job->result();
-        std::printf("\n=== v2 %sJob DONE ===\n", kind_arg.c_str());
+        std::printf("\n=== %sJob DONE ===\n", kind_arg.c_str());
         std::printf("content_type: %s\n", r.content_type.c_str());
         std::printf("body: %zu bytes\n", r.bytes.size());
         if (r.content_type == "application/json") {
@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
         } else {
             // Image — write to disk for visual inspection.
             const std::string out =
-                "/tmp/v2_e2e_" + kind_arg + "_out.png";
+                "/tmp/stage_e2e_" + kind_arg + "_out.png";
             std::ofstream f(out, std::ios::binary);
             f.write(reinterpret_cast<const char*>(r.bytes.data()),
                     static_cast<std::streamsize>(r.bytes.size()));
@@ -178,12 +178,12 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (st == foxburrow::JobState::Failed) {
-        std::fprintf(stderr, "v2 TagJob FAILED: %s\n",
+        std::fprintf(stderr, "TagJob FAILED: %s\n",
                      job->error_message().c_str());
         driver.stop();
         return 1;
     }
-    std::fprintf(stderr, "v2 TagJob TIMEOUT (state=%d)\n", static_cast<int>(st));
+    std::fprintf(stderr, "TagJob TIMEOUT (state=%d)\n", static_cast<int>(st));
     driver.stop();
     return 1;
 }

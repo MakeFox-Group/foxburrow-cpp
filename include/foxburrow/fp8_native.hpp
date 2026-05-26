@@ -70,57 +70,16 @@ at::Tensor fp8_scaled_linear(const at::Tensor& x_bf16,
                              const at::Tensor& w_scale,
                              const at::Tensor& bias);
 
-// ============================================================
-// MXFP8 — Microscaling FP8 per-block (32-element groups)
-// ============================================================
+// MXFP8 support was removed 2026-05-22 — never produced correct output
+// in production. The Blackwell sm_120 (5080) path hit a `_scaled_mxfp8_mxfp8`
+// scale_a dimension mismatch and the sm_89 (4070-Super) fallback silently
+// produced solid-black outputs because the BlockPrefetcher's generic
+// per-tensor dequant couldn't apply per-block E8M0 scales correctly.
+// Per-tensor fp8 (above) stays — Qwen3 and Z-Image fp8 files work via
+// the BlockPrefetcher's dequant-to-bf16 path.
 //
-// Native MXFP8 GEMM via at::_scaled_mm_v2 with the BlockWise1x32
-// recipe. Each 32-element block along K shares a single E8M0
-// (fp8_e8m0fnu) scale — finer-grained than per-tensor, better
-// accuracy than per-row.
-//
-// HARDWARE: MXFP8 GEMM requires Blackwell tensor cores
-// (sm_100 datacenter / sm_120 consumer e.g. 5080). On Ada (sm_89)
-// has_mxfp8_tensorcores() returns false and callers must fall
-// back to dequant-to-bf16 + at::linear.
-//
-// has_mxfp8_tensorcores(device) — cached cudaDeviceProp lookup.
-bool has_mxfp8_tensorcores(torch::Device device);
-
-// Per-block (32 elements along last dim) dynamic activation quant.
-// Returns:
-//   x_fp8        (M, K)        Float8_E4M3FN   (M = product of leading dims)
-//   x_scale_e8m0 (M, K/32)     Float8_E8M0FNU  (one byte per 32-elem block)
-//
-// K MUST be a multiple of 32. The MXFP8 spec mandates 32-element
-// groups along the contraction axis; non-multiples have to be padded
-// (caller's responsibility — every transformer weight matrix we care
-// about has K ∈ {2560, 3840, 10240}, all multiples of 32).
-struct QuantizedMXFP8Input {
-    at::Tensor x_fp8;
-    at::Tensor x_scale_e8m0;
-};
-QuantizedMXFP8Input dynamic_quant_bf16_to_mxfp8(const at::Tensor& x_bf16);
-
-// Native MXFP8 linear forward. Like fp8_scaled_linear but uses
-// per-block E8M0 scales on BOTH sides:
-//
-//   w_fp8:           (N, K) Float8_E4M3FN row-major
-//   w_scale_e8m0:    (N, K/32) Float8_E8M0FNU per-block scales (from file)
-//   bias:            (N,) BFloat16 or undefined / empty
-//
-// Returns BFloat16 (..., N). Only valid on devices where
-// has_mxfp8_tensorcores() == true; caller MUST gate the dispatch.
-at::Tensor mxfp8_scaled_linear(const at::Tensor& x_bf16,
-                               const at::Tensor& w_fp8,
-                               const at::Tensor& w_scale_e8m0,
-                               const at::Tensor& bias);
-
-// Convert a bf16 weight tensor (N, K) to fp8_e4m3 + per-tensor scale.
-// quantize_weight_to_fp8 + promote_linears_to_fp8 +
-// set_sdxl_unet_fp8_enabled / sdxl_unet_fp8_enabled were removed with
-// the broken fp8 weight-only kernel (Step 1.J, per docs/redesign/PLAN.md
-// §8 Q10). The MXFP8 / NVFP4 paths above are the fp8 surface that
-// remains.
+// Weight-only fp8 (quantize_weight_to_fp8 etc.) was removed earlier
+// per docs/redesign/PLAN.md §8 Q10. The remaining fp8 surface is
+// fp8_scaled_linear above + the BlockPrefetcher's dequant path.
 
 }  // namespace foxburrow::fp8

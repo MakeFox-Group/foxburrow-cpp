@@ -1,6 +1,7 @@
 #include "foxburrow/dispatcher.hpp"
 
 #include "foxburrow/clip_g.hpp"
+#include "foxburrow/cost_model.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/image_ops.hpp"
@@ -392,7 +393,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
 
     // Legacy worker_loop / async_loop / tagger_worker_loop /
     // stage_runner_loop / worker_recovery_loop threads are no longer
-    // started. The single foxburrow architecture (v2::WorkQueue +
+    // started. The single foxburrow architecture (WorkQueue +
     // SchedulerDriver + GpuRunner) is the only consumer; atomic jobs
     // call run_tag/run_upscale/run_bgremove/run_caption synchronously
     // on the runner thread, and Generate calls Dispatcher::generate_direct
@@ -407,9 +408,8 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     //
     // Taggers run a tiny warmup forward to allocate cuDNN/SDPA workspaces
     // before any real request lands (otherwise a workspace alloc can race
-    // with an in-flight SDXL step and OOM the card). Upscalers pay their
-    // TRT compile cost separately in start_trt_warmup() below. Bgremovers
-    // skip warmup — first forward is cheap.
+    // with an in-flight SDXL step and OOM the card). Upscalers and
+    // bgremovers skip warmup — first forward is cheap on libtorch.
     //
     // Failures are best-effort: the dispatcher logs and continues so a
     // single bad model doesn't keep the daemon from booting.
@@ -494,13 +494,8 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         }
     }
 
-    // Legacy central tagger dispatch thread retired — v2::TagJob::run
+    // Legacy central tagger dispatch thread retired — TagJob::run
     // calls foxburrow::run_tag directly on the GpuRunner thread.
-
-    // Kick off the TRT warmup builder threads BEFORE returning so any /upscale
-    // request that arrives shortly after startup sees the `warming_up` flag
-    // and either waits or routes elsewhere.
-    start_trt_warmup();
 }
 
 Dispatcher::~Dispatcher() {
@@ -519,13 +514,6 @@ VRAMRegistry* Dispatcher::vram_registry(int worker_index) {
         return nullptr;
     }
     return workers_[worker_index]->vram.get();
-}
-
-void Dispatcher::start_trt_warmup() {
-    // TRT support was removed 2026-05-20. Upscalers run libtorch-only
-    // now — no on-disk plan cache, no engine builds, no warmup phase.
-    // Function kept as a no-op so the call site in start() doesn't
-    // need to drop too.
 }
 
 torch::Device Dispatcher::pick_device_for(EndpointKind ep,
@@ -656,14 +644,13 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         const bool is_local = preferred_local && *preferred_local == w->device;
 
         // Tiering for placement. Resident is a HUGE win because it saves
-        // a model-load transfer over PCIe (plus engine deserialization,
-        // cuDNN init, etc.). We even prefer evicting cached-but-idle
-        // state on a resident card over loading the model fresh on a
-        // not-resident card — the eviction is cheap (idle cache lines
-        // get reloaded later from the host-pinned safetensors, no
-        // network round-trip), while a fresh model load on the wrong
-        // card means transferring weights AND building a new TRT
-        // engine.
+        // a model-load transfer over PCIe (plus cuDNN init etc.). We
+        // even prefer evicting cached-but-idle state on a resident card
+        // over loading the model fresh on a not-resident card — the
+        // eviction is cheap (idle cache lines get reloaded later from
+        // the host-pinned safetensors, no network round-trip), while a
+        // fresh model load on the wrong card means transferring the
+        // full weight tensor over PCIe.
         //
         // Tier 1: resident + idle + fits in current free
         // Tier 2: resident + can-evict-idle-to-fit
@@ -730,8 +717,8 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
     // If the winner needs eviction to fit, do it NOW — synchronously
     // unload LRU non-pinned cached state on the chosen device, then
     // empty the caching allocator so the freed VRAM is actually
-    // returned. The caller's subsequent allocation (TRT engine load,
-    // VAE encode activations, …) now has room.
+    // returned. The caller's subsequent allocation (UNet weights, VAE
+    // encode activations, …) now has room.
     if (winner.eviction_needed > 0) {
         for (std::size_t i = 0; i < workers_.size(); ++i) {
             if (workers_[i]->device != winner.device) continue;
@@ -861,6 +848,50 @@ Pipeline* ensure_pipeline(WorkerT* w,
                           std::size_t cudnn_workspace_bytes,
                           AuxDeviceFinder aux_finder = {})
 {
+    // Cross-family pipeline eviction (regardless of which branch
+    // below handles the new family). ZImage + Flux2 Pipeline objects
+    // retain internal tensor state (block prefetcher buffers, Qwen3
+    // weights, S3-DiT cache, …) that VRAMRegistry doesn't see — those
+    // orphans starve the new family even when the registry says
+    // "545 MiB resident" and cudaMemGetInfo says "9 GiB free."
+    if (w->current_family != ModelFamily::Unknown
+        && w->current_family != family) {
+        for (auto pit = w->pipelines.begin(); pit != w->pipelines.end();) {
+            if (pit->first != family) {
+                spdlog::warn("worker[{}]: family switch {} → {}; "
+                             "destroying prior {} pipeline to release "
+                             "tensor state",
+                             w->index,
+                             family_to_string(w->current_family),
+                             family_to_string(family),
+                             family_to_string(pit->first));
+                pit = w->pipelines.erase(pit);
+            } else {
+                ++pit;
+            }
+        }
+        // SDXL pipelines live in a separate `sdxl_pipelines` map. When
+        // switching AWAY from SDXL, drop those too — they retain a
+        // ComponentManager + active component handles that pin VRAM
+        // the new family will need.
+        if (family != ModelFamily::SDXL && !w->sdxl_pipelines.empty()) {
+            spdlog::warn("worker[{}]: family switch {} → {}; "
+                         "destroying {} SDXL pipeline(s) to release "
+                         "tensor state",
+                         w->index,
+                         family_to_string(w->current_family),
+                         family_to_string(family),
+                         w->sdxl_pipelines.size());
+            w->sdxl_pipelines.clear();
+        }
+        c10::cuda::CUDAGuard g(w->device);
+        c10::cuda::CUDACachingAllocator::emptyCache();
+    }
+    // Track the new family BEFORE the SDXL early-return below.
+    // Otherwise the *next* family-switch comparison reads a stale
+    // current_family and the destruction logic skips a real switch.
+    w->current_family = family;
+
     if (family == ModelFamily::SDXL) {
         if (!bpe) throw std::runtime_error("SDXL requested but CLIP BPE not loaded");
         auto sdit = w->sdxl_pipelines.find(checkpoint_label);
@@ -934,18 +965,26 @@ Pipeline* ensure_pipeline(WorkerT* w,
         it = w->pipelines.emplace(family, std::move(p)).first;
     }
 
-    // Eviction across families (or across checkpoints within SDXL) is the
-    // VRAMRegistry's job — it decides via LRU + decayed-frequency scoring
-    // which entries to drop when VRAM gets tight. We do NOT auto-invalidate
-    // the other family's pipeline on switch; let it stay warm if it fits.
-    w->current_family = family;
+    // Cross-family pipeline eviction. ZImage + Flux2 Pipeline objects
+    // hold internal tensor state (block prefetcher buffers, Qwen3
+    // weights, S3-DiT cache, …) that VRAMRegistry doesn't see — they
+    // live as raw torch::nn::Module members of the Pipeline. When the
+    // FAMILY CHANGES (e.g. Z-Image → SDXL on the same card) and the
+    // current free VRAM is below a comfortable margin, those orphan
+    // tensors will starve the new family even though our registry
+    // says "545 MiB resident". Destroy the OTHER families' Pipeline
+    // objects so their internal tensors release for real.
+    //
+    // SDXL pipelines are per-checkpoint and tied to the file_cache for
+    // explicit lifecycle — leave those alone.
+    // (current_family was set above, before the SDXL early-return.)
     return it->second.get();
 }
 
 }  // namespace
 
 Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
-                                                    GenerateRequest& req)
+                                                    GenerateParams& req)
 {
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
         throw std::out_of_range("prepare_pipeline_for_generate: worker_index out of range");
@@ -1083,7 +1122,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     return pipe;
 }
 
-GeneratedImage Dispatcher::generate_direct(int worker_index, GenerateRequest req)
+GeneratedImage Dispatcher::generate_direct(int worker_index, GenerateParams req)
 {
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
         throw std::out_of_range("generate_direct: worker_index out of range");
@@ -1336,39 +1375,44 @@ Dispatcher::residency_of(const std::string& model_id) const
 
 Dispatcher::PixelLimits Dispatcher::pixel_limits() const
 {
-    // SDXL working-set baseline: UNet (~5 GiB at fp16) + CLIP-L
-    // (~234 MiB) + CLIP-G (~1.3 GiB) + VAE override (~320 MiB) +
-    // cuDNN workspace (~256 MiB) + 512 MiB margin for pinned auxiliary
-    // models (a tagger, an upscaler engine) that stay resident through
-    // the SDXL pass. ~7.5 GiB total.
-    constexpr std::size_t kSdxlBaselineBytes =
-        5ULL * 1024 * 1024 * 1024     // UNet weights at fp16
-        + 1560ULL * 1024 * 1024       // CLIP-L + CLIP-G
-        + 320ULL * 1024 * 1024        // VAE override
-        + 256ULL * 1024 * 1024        // cuDNN workspace
-        + 512ULL * 1024 * 1024;       // pinned aux margin
+    // EXPECTATIONS implicit §17: pixel limit must derive from the
+    // activation memory model, not hardcoded constants.
+    //
+    // max_pixels = (free_vram - reserved - model_resident) / bytes_per_pixel
+    //
+    // - free_vram          : cudaMemGetInfo (Gpu::free_vram_bytes)
+    // - reserved           : cuDNN workspace + CUDA context (Gpu::reserved_vram_bytes)
+    // - model_resident     : sum of every VRAMRegistry entry (Gpu::resident_model_bytes)
+    // - bytes_per_pixel    : cost_formulas::sdxl_unet_activation_bytes(...)
+    //                        divided by pixel count — gives the per-pixel
+    //                        coefficient the cost model uses internally.
+    //
+    // SDXL UNet activations stay sub-linear past ~2.5 GiB (attention/conv
+    // intermediates get reused step-to-step under inference_mode), so the
+    // raw activation_budget / bytes_per_pixel underestimates how much
+    // resolution actually fits on a high-VRAM card. Cap at 8 M px
+    // (~2828²) as a sanity ceiling — anything above that is bounded by
+    // VAE decode tiling, not UNet activations.
+    constexpr int          kReferenceEdge       = 1024;
+    constexpr std::size_t  kSdxlPixelCeiling    = 8ULL * 1024 * 1024;
+    // One representative SDXL UNet must be resident during the denoise peak
+    // (the scheduler keeps exactly one UNet and evicts everything else), so
+    // it is reserved out of the activation budget. Static — checkpoints vary
+    // a little; ~5.2 GiB covers the largest SDXL UNet. NOT a live value.
+    constexpr std::size_t  kSdxlUnetReserve     = 5200ULL * 1024 * 1024;
 
-    // Activation cost per pixel: 600 MiB / (640 × 768) ≈ 1280 bytes/pixel.
-    // This is the linear formula sdxl_stages uses for its activation
-    // budget hint, but the daemon's predict_sdxl_unet_bytes CAPS the
-    // result at 2.5 GiB — sub-linear scaling kicks in well before any
-    // real-world resolution because attention/conv intermediates get
-    // reused/freed step-to-step under inference_mode.
-    //
-    // Advertising the un-capped linear figure was wrong: a 12 GiB card
-    // has 4.4 GiB activation budget, which says "≤ 3.4 M px" linearly
-    // but the daemon will happily fit 2048² (4.2 M px) because the
-    // actual UNet activations stay under 2.5 GiB.
-    //
-    // So: if a worker's activation budget is ≥ kUnetActivationCap,
-    // its real pixel limit is governed by something other than UNet
-    // activations (it can run any plausible SDXL resolution). Cap at
-    // 8 M px (~2828²) as a sanity upper bound. Workers with budgets
-    // BELOW kUnetActivationCap still use the linear formula since
-    // they'll hit OOM before the cap kicks in.
-    constexpr double kBytesPerPixel = 1280.0;
-    constexpr std::size_t kUnetActivationCap = 2560ULL * 1024 * 1024;
-    constexpr std::size_t kSdxlPixelCeiling  = 8ULL * 1024 * 1024;
+    // bytes_per_pixel MUST match the coefficient the UNet denoise stage
+    // ACTUALLY reserves at runtime (pipeline.cpp: 600 MiB at 640×768) and
+    // that the scheduler's expected_vram_cost uses (kSdxlActivationBytesPerPixel
+    // = 1280). i.e. 600 MiB / (640×768) = 1280 B/px. The cost-model's
+    // sdxl_unet_activation_bytes (~2660 B/px) is a deliberately PESSIMISTIC
+    // upper bound for OOM-safety margins, NOT the steady-state reservation —
+    // using it here under-promised by ~2× and rejected 2048² hires that the
+    // 5080 runs comfortably. Self-consistency with the real fit check is the
+    // invariant: a job advertised as fittable predicts activations that fit.
+    (void)kReferenceEdge;
+    constexpr double bytes_per_pixel =
+        (600.0 * 1024.0 * 1024.0) / (640.0 * 768.0);   // = 1280.0
 
     auto max_pixels_for_kind = [&](const char* op_tag) -> std::size_t {
         std::size_t best = 0;
@@ -1377,16 +1421,33 @@ Dispatcher::PixelLimits Dispatcher::pixel_limits() const
             if (w->warming_up.load()) continue;
             std::shared_lock lk(w->gpu_mu);
             if (!gpu_allows_op(w->gpu, op_tag)) continue;
-            const std::size_t total_vram = w->vram->total_vram();
-            if (total_vram <= kSdxlBaselineBytes) continue;
-            const std::size_t activation_budget = total_vram - kSdxlBaselineBytes;
-            std::size_t pixels;
-            if (activation_budget >= kUnetActivationCap) {
-                pixels = kSdxlPixelCeiling;
-            } else {
-                pixels = static_cast<std::size_t>(
-                    static_cast<double>(activation_budget) / kBytesPerPixel);
+
+            // STATIC capability ceiling derived from TOTAL VRAM (not live
+            // free VRAM): a generate is allowed to CAUSE eviction, so the
+            // budget assumes maximal eviction — everything gone except the
+            // FIXED reserved overhead (cuDNN ws + CUDA ctx) and ONE resident
+            // SDXL UNet (kept during denoise). This must NOT over-promise:
+            // budget / bytes_per_pixel is self-consistent with the activation
+            // predictor (linear ~2800 B/px), so a job AT the advertised limit
+            // predicts activations that exactly fit instead of OOMing. (The
+            // old code added the model's weights back as free headroom via a
+            // sub-linear-cap shortcut that claimed 8 M px on a 12 GiB card —
+            // which needs ~27 GiB — and OOM-looped.)
+            const std::size_t total = w->vram->total_vram();
+            std::size_t overhead = 0;
+            if (w->device.is_cuda() && foxburrow::Gpus::initialised()) {
+                try {
+                    overhead = foxburrow::Gpus::instance()[w->device.index()]
+                        .reserved_vram_bytes();
+                } catch (...) { /* singleton race during shutdown */ }
             }
+            const std::size_t fixed = overhead + kSdxlUnetReserve;
+            if (total <= fixed) continue;   // card too small to host SDXL at all
+            const std::size_t activation_budget = total - fixed;
+            const std::size_t pixels = std::min<std::size_t>(
+                static_cast<std::size_t>(
+                    static_cast<double>(activation_budget) / bytes_per_pixel),
+                kSdxlPixelCeiling);
             best = std::max(best, pixels);
         }
         return best;

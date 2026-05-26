@@ -30,4 +30,14 @@ std::size_t safetensors_dtype_size(std::string_view dtype) {
     throw std::invalid_argument("Unknown safetensors dtype: " + std::string(dtype));
 }
 
+c10::ScalarType compute_dtype_from_string(std::string_view s,
+                                          c10::ScalarType fallback) {
+    if (s.empty()) return fallback;
+    if (s == "fp32" || s == "float32" || s == "float")   return c10::kFloat;
+    if (s == "fp16" || s == "half"    || s == "float16") return c10::kHalf;
+    if (s == "bf16" || s == "bfloat16")                  return c10::kBFloat16;
+    throw std::invalid_argument(
+        "Unknown compute dtype: '" + std::string(s) + "' (want fp32|fp16|bf16)");
+}
+
 }  // namespace foxburrow

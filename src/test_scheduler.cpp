@@ -1,4 +1,4 @@
-// test_v2_scheduler — placement decisions on a real Gpus singleton.
+// test_scheduler — placement decisions on a real Gpus singleton.
 
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/gpu.hpp"
@@ -135,7 +135,7 @@ void test_lower_score_wins_with_two_gpus() {
 
 int main() {
     if (!has_cuda()) {
-        std::printf("test_v2_scheduler: SKIP no CUDA device\n");
+        std::printf("test_scheduler: SKIP no CUDA device\n");
         return 0;
     }
     test_place_atomic_job_picks_a_gpu();
@@ -148,9 +148,9 @@ int main() {
     foxburrow::Gpus::reset_for_tests();
 
     if (failures == 0) {
-        std::printf("test_v2_scheduler: ALL PASS\n");
+        std::printf("test_scheduler: ALL PASS\n");
         return 0;
     }
-    std::fprintf(stderr, "test_v2_scheduler: %d failure(s)\n", failures);
+    std::fprintf(stderr, "test_scheduler: %d failure(s)\n", failures);
     return 1;
 }

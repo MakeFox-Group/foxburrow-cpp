@@ -2,6 +2,7 @@
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/lora.hpp"
 #include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/vae_cache.hpp"
@@ -202,6 +203,7 @@ void ComponentManager::set_label(std::string label) {
 }
 
 void ComponentManager::invalidate_loaded() {
+    clear_loras_all();
     if (clip_l_loaded_) unload_clip_l();
     if (clip_g_loaded_) unload_clip_g();
     if (unet_loaded_)   unload_unet();
@@ -210,6 +212,51 @@ void ComponentManager::invalidate_loaded() {
         c10::cuda::CUDAGuard guard(device_);
         c10::cuda::CUDACachingAllocator::emptyCache();
     }
+}
+
+// Eviction-priority for the LoRA residency entry. Well below 1 so a LoRA
+// always loses the keep-score tie to the checkpoint/UNet it decorates and
+// is evicted first under pressure (EXPECTATIONS §3: LoRAs have a SHORTER
+// effective lifetime because their per-byte reuse probability is low).
+static constexpr double kLoraEvictPriority = 0.10;
+
+void ComponentManager::clear_loras_all() {
+    if (clip_l_loaded_) foxburrow::clear_loras(*clip_l_);
+    if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
+    if (unet_loaded_)   foxburrow::clear_loras(*unet_);
+    if (tok_lora_ != VRAMRegistry::kInvalidToken) {
+        registry_->forget(tok_lora_);
+        tok_lora_ = VRAMRegistry::kInvalidToken;
+    }
+}
+
+void ComponentManager::register_lora_residency(std::size_t bytes) {
+    // Replace any prior entry (a stale set was just cleared by the caller).
+    if (tok_lora_ != VRAMRegistry::kInvalidToken) {
+        registry_->forget(tok_lora_);
+        tok_lora_ = VRAMRegistry::kInvalidToken;
+    }
+    if (bytes == 0) return;
+    VRAMRegistry::Entry e;
+    e.family         = "lora";
+    e.subkind        = "at_output";
+    e.label          = label_;     // the checkpoint these LoRAs decorate
+    e.bytes          = bytes;
+    e.loaded_at      = std::chrono::steady_clock::now();
+    e.last_used      = e.loaded_at;
+    e.access_count   = 1;          // non-zero so the score reflects evict_priority
+    e.pinned         = false;
+    e.evict_priority = kLoraEvictPriority;
+    // On eviction the registry calls this; drop the at-output factors so the
+    // decorated components revert to clean base (no reload — the weights were
+    // never mutated). Clears the token so a later clear_loras_all is a no-op.
+    e.unload = [this]{
+        if (clip_l_loaded_) foxburrow::clear_loras(*clip_l_);
+        if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
+        if (unet_loaded_)   foxburrow::clear_loras(*unet_);
+        tok_lora_ = VRAMRegistry::kInvalidToken;
+    };
+    tok_lora_ = registry_->register_entry(std::move(e));
 }
 
 template <typename LoadFn, typename UnloadFn, typename ModuleSizeFn>
@@ -357,7 +404,8 @@ AutoencoderKL ComponentManager::get_vae() {
         from_override ? vae_override_ : weights_,
         from_override ? "" : "first_stage_model.",
         device_,
-        /*label=*/ label_);
+        /*label=*/ label_,
+        vae_dtype_override_);
     tok_vae_ = handle.token;   // remember for ensure_vram_for_stage / OOM active
     return handle.model;
 }
@@ -441,6 +489,10 @@ void ComponentManager::ensure_vram_for_stage(std::size_t activation_bytes,
 
     std::size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
+    spdlog::info("[{}] ensure_vram ENTRY: act={:.0f} MiB free={:.0f} MiB",
+                 device_.str(),
+                 activation_bytes / (1024.0 * 1024.0),
+                 free_b / (1024.0 * 1024.0));
 
     // Account for components in `keep` that are NOT YET LOADED — we'll
     // need their bytes too. Otherwise we under-reserve and the load itself
@@ -459,6 +511,26 @@ void ComponentManager::ensure_vram_for_stage(std::size_t activation_bytes,
 
     const std::size_t needed = activation_bytes + cudnn_workspace_bytes_ + unloaded_keep_bytes;
     if (free_b >= needed) return;
+
+    // Drain PyTorch's caching allocator FIRST. Prior pipelines (e.g. a
+    // Z-Image run on this card before this SDXL job arrived) can hold
+    // multi-GiB blocks in PyTorch's caching pool even after their
+    // components unloaded from our registry. cudaMemGetInfo reports
+    // those blocks as "used" but emptyCache returns them to the
+    // driver. Without this, we'd skip straight to registry eviction,
+    // find nothing to evict (since the prior pipeline already unloaded
+    // its registered components), and then OOM at the actual
+    // allocation site even though the bytes were sitting in the cache.
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
+    if (free_b >= needed) {
+        spdlog::info("[{}] ensure_vram: emptyCache reclaimed enough — "
+                     "free now {:.1f} MiB (needed {:.1f} MiB)",
+                     device_.str(),
+                     free_b / (1024.0 * 1024.0),
+                     needed / (1024.0 * 1024.0));
+        return;
+    }
     const std::size_t deficit = needed - free_b;
 
     // Two-tier active sets — passed to registry::reserve_for so it

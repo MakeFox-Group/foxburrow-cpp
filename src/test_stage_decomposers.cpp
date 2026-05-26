@@ -1,4 +1,4 @@
-// test_v2_pipelines — SDXL/ZImage/Flux2 decompose shapes.
+// test_stage_decomposers — SDXL/ZImage/Flux2 decompose shapes.
 
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage_decomposer.hpp"
@@ -32,7 +32,7 @@ void test_sdxl_decompose_base() {
     StageDecomposerRegistry::reset_for_tests();
     register_all_stage_decomposers();
     GenerateParams p;
-    p.model_label = "xavier_v10";
+    p.model = "xavier_v10";
     auto j = std::make_shared<GenerateJob>("g1", ModelFamily::SDXL, p);
     StageDecomposerCtx ctx{j->id(), j->sched_class()};
     auto stages = j->decompose(ctx);
@@ -53,7 +53,7 @@ void test_sdxl_decompose_hires() {
     StageDecomposerRegistry::reset_for_tests();
     register_all_stage_decomposers();
     GenerateParams p;
-    p.model_label = "xavier_v10";
+    p.model = "xavier_v10";
     p.hires_upscale = 2.0;
     p.hires_upscaler = "RealESRGAN_x2plus";
     auto j = std::make_shared<GenerateJob>("g1h", ModelFamily::SDXL, p);
@@ -81,7 +81,7 @@ void test_sdxl_decompose_hires() {
 void test_zimage_decompose() {
     StageDecomposerRegistry::reset_for_tests();
     register_all_stage_decomposers();
-    GenerateParams p; p.model_label = "z_image_turbo_bf16";
+    GenerateParams p; p.model = "z_image_turbo_bf16";
     auto j = std::make_shared<GenerateJob>("z1", ModelFamily::ZImage, p);
     StageDecomposerCtx ctx{j->id(), j->sched_class()};
     auto stages = j->decompose(ctx);
@@ -96,7 +96,7 @@ void test_zimage_decompose() {
 void test_flux2_decompose() {
     StageDecomposerRegistry::reset_for_tests();
     register_all_stage_decomposers();
-    GenerateParams p; p.model_label = "flux2_klein_9b";
+    GenerateParams p; p.model = "flux2_klein_9b";
     auto j = std::make_shared<GenerateJob>("f1", ModelFamily::Flux2, p);
     StageDecomposerCtx ctx{j->id(), j->sched_class()};
     auto stages = j->decompose(ctx);
@@ -111,7 +111,7 @@ void test_flux2_decompose() {
 void test_each_stage_has_expected_vram_cost() {
     StageDecomposerRegistry::reset_for_tests();
     register_all_stage_decomposers();
-    GenerateParams p; p.model_label = "f";
+    GenerateParams p; p.model = "f";
     auto j = std::make_shared<GenerateJob>("f2", ModelFamily::Flux2, p);
     StageDecomposerCtx ctx{j->id(), j->sched_class()};
     auto stages = j->decompose(ctx);
@@ -134,9 +134,9 @@ int main() {
     StageDecomposerRegistry::reset_for_tests();
 
     if (failures == 0) {
-        std::printf("test_v2_pipelines: ALL PASS\n");
+        std::printf("test_stage_decomposers: ALL PASS\n");
         return 0;
     }
-    std::fprintf(stderr, "test_v2_pipelines: %d failure(s)\n", failures);
+    std::fprintf(stderr, "test_stage_decomposers: %d failure(s)\n", failures);
     return 1;
 }

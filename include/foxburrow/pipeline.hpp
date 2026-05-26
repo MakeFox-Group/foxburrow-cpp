@@ -25,7 +25,13 @@ struct LoraRequest {
     float scale = 1.0f;
 };
 
-struct GenerateRequest {
+// The single canonical request struct for a Generate job. Owned by
+// GenerateJob (see job.hpp). Populated by the HTTP/WS layer
+// (parse_generate_query) from the wire request, then enriched in-place
+// at execution time by the Dispatcher (resolved_loras, per-card
+// tile/cache defaults — see Dispatcher::prepare_pipeline_for_generate).
+// Every pipeline phase method consumes it by const reference.
+struct GenerateParams {
     std::string positive_prompt;
     std::string negative_prompt;
 
@@ -40,6 +46,10 @@ struct GenerateRequest {
     //   "<stem>"     → bare-name lookup in [dirs].vaes / <stem>.safetensors
     // The HTTP layer rejects values containing path separators.
     std::string vae_override;
+
+    // Per-request VAE compute dtype ("fp32"|"fp16"|"bf16"; empty = config
+    // default). Threaded into ComponentManager::set_vae_dtype_override.
+    std::string vae_dtype;
 
     // LoRAs to apply on top of the base for this request. SDXL-only for now;
     // ignored by Z-Image. Names are resolved by the dispatcher before pipeline.
@@ -83,17 +93,6 @@ struct GenerateRequest {
     //              verbatim (probably garbage; only useful for debugging).
     // Ignored when the prompt contains no regional keywords.
     std::string regional_mode = "attn";
-
-    // Set by submit_generate_via_stages when the job has an explicit
-    // `?worker=N` pin. When true, intra-stage cross-card auxiliaries
-    // (VAE handoff via vae_aux_finder, ESRGAN handoff via the upscaler
-    // finder) get suppressed so the entire job stays on the pinned
-    // card. Required for accurate per-card benchmarking — otherwise
-    // the VAE decode opportunistically migrates to whichever card has
-    // the module already resident, and the bench measures the wrong
-    // card. Production traffic leaves this false to keep the
-    // cross-card optimization active.
-    bool hard_pinned = false;
 
     // ADDBASE blend weight. When the positive prompt contains ADDBASE,
     // the text before the keyword becomes a "base" prompt encoded
@@ -265,18 +264,18 @@ public:
     virtual void invalidate_loaded() = 0;
 
     // Run a single generation end-to-end. Throws on error.
-    virtual GeneratedImage generate(const GenerateRequest& req) = 0;
+    virtual GeneratedImage generate(const GenerateParams& req) = 0;
 
     // Can these two requests share one UNet pass? Default = no. Pipelines that
     // batch override this; the dispatcher uses it to coalesce compatible jobs.
-    virtual bool can_batch(const GenerateRequest& /*a*/,
-                           const GenerateRequest& /*b*/) const { return false; }
+    virtual bool can_batch(const GenerateParams& /*a*/,
+                           const GenerateParams& /*b*/) const { return false; }
 
     // Run N samples in one batched pass. Default falls back to N sequential
     // generate() calls so any pipeline works correctly; only pipelines that
     // override are actually batched.
     virtual std::vector<GeneratedImage>
-    generate_batch(const std::vector<GenerateRequest>& reqs) {
+    generate_batch(const std::vector<GenerateParams>& reqs) {
         std::vector<GeneratedImage> out;
         out.reserve(reqs.size());
         for (const auto& r : reqs) out.push_back(generate(r));

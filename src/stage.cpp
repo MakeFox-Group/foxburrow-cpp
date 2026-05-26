@@ -1,10 +1,28 @@
 #include "foxburrow/stage.hpp"
 
+#include "foxburrow/event_bus.hpp"
+#include "foxburrow/events.hpp"
+
 #include <c10/cuda/CUDAGuard.h>
 
+#include <mutex>
 #include <stdexcept>
 
 namespace foxburrow {
+
+// Optional EventBus wiring for StageBus. main.cpp calls
+// set_stage_bus_event_bus(&bus) once after construction. nullptr =
+// events dropped silently (default; non-CUDA / unit-test builds).
+namespace {
+EventBus*  g_stage_bus_event_bus = nullptr;
+std::mutex g_stage_bus_event_bus_mu;
+}  // namespace
+
+void set_stage_bus_event_bus(EventBus* bus) {
+    std::lock_guard lk(g_stage_bus_event_bus_mu);
+    g_stage_bus_event_bus = bus;
+}
+
 
 void StageBus::declare(const std::string& stage_id, int slot,
                        int consumer_count)
@@ -52,11 +70,30 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
     if (s.refcount > 0) --s.refcount;
     if (s.refcount == 0) s.tensor.reset();
     if (t.defined() && t.device() != want_device) {
+        const torch::Device source_device = t.device();
+        const std::size_t bytes = static_cast<std::size_t>(t.nbytes());
         lk.unlock();
         t = t.to(want_device, /*non_blocking=*/true);
         if (want_device.is_cuda()) {
             c10::cuda::CUDAGuard g(want_device);
             torch::cuda::synchronize(want_device.index());
+        }
+        // Publish TransferDone (events.hpp). Subscribers (http_server WS
+        // forwarder + future scheduler observers) see cross-GPU handoff
+        // costs. The condvar above already woke this consumer; the event
+        // is for observers, not synchronisation.
+        EventBus* bus = nullptr;
+        {
+            std::lock_guard ebmu(g_stage_bus_event_bus_mu);
+            bus = g_stage_bus_event_bus;
+        }
+        if (bus) {
+            bus->publish(TransferDone{
+                /*stage_id=*/std::string{},     // consumer's id not tracked by StageBus
+                /*source_stage_id=*/stage_id,
+                /*source_gpu=*/source_device.is_cuda() ? source_device.index() : -1,
+                /*dest_gpu=*/  want_device.is_cuda()   ? want_device.index()   : -1,
+                /*bytes=*/     bytes});
         }
         return t;
     }

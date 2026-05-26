@@ -1,11 +1,11 @@
-// v2::GpuRunner — per-GPU executor thread.
+// GpuRunner — per-GPU executor thread.
 //
 // One runner per Gpu. Pulls Job or Stage items from its inbox and
 // invokes their run() on its bound GPU. On success, notifies the
 // WorkQueue (on_job_complete or on_stage_complete). On failure,
 // the corresponding failed-event path.
 //
-// This is the v2 counterpart to the legacy Dispatcher::Worker's
+// This is the counterpart to the legacy Dispatcher::Worker's
 // async_loop. It owns nothing but its thread + inbox; all model
 // loading + execution happens inside the Job/Stage::run() body.
 

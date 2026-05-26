@@ -1,4 +1,4 @@
-// v2::SchedulerDriver — event-driven placement loop.
+// SchedulerDriver — event-driven placement loop.
 //
 // Single thread. Wakes on:
 //   - Job submission (a Job entered the queue Queued).

@@ -1,4 +1,4 @@
-// test_v2_workqueue — Job + Stage + WorkQueue + Pipeline contract.
+// test_workqueue — Job + Stage + WorkQueue + Pipeline contract.
 // Pure logic; no CUDA, no model files.
 
 #include "foxburrow/job.hpp"
@@ -252,9 +252,9 @@ int main() {
     foxburrow::StageDecomposerRegistry::reset_for_tests();
 
     if (failures == 0) {
-        std::printf("test_v2_workqueue: ALL PASS\n");
+        std::printf("test_workqueue: ALL PASS\n");
         return 0;
     }
-    std::fprintf(stderr, "test_v2_workqueue: %d failure(s)\n", failures);
+    std::fprintf(stderr, "test_workqueue: %d failure(s)\n", failures);
     return 1;
 }

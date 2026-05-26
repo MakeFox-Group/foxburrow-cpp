@@ -18,8 +18,10 @@
 
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/dtype.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/http_server.hpp"
+#include "foxburrow/vae_cache.hpp"
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/gpus.hpp"
@@ -110,6 +112,8 @@ int main(int argc, char** argv) {
     std::string vae_sdxl_default;
     std::string vae_sd15_default;
     std::string vae_zimage_default;
+    std::string vae_standalone_dtype = "fp16";
+    std::string vae_embedded_dtype   = "bf16";
     int batch_window_ms = 0;   // 0 = no batching
     int batch_max = 1;
     std::string devices_str;
@@ -189,6 +193,8 @@ int main(int argc, char** argv) {
         vae_sdxl_default   = ini.vae.sdxl;
         vae_sd15_default   = ini.vae.sd15;
         vae_zimage_default = ini.vae.zimage;
+        vae_standalone_dtype = ini.vae.standalone_dtype;
+        vae_embedded_dtype   = ini.vae.embedded_dtype;
     }
 
     // Sensible defaults if no dirs given.
@@ -355,7 +361,7 @@ int main(int argc, char** argv) {
 
     // -------- foxburrow event bus must outlive Dispatcher so that its
     // ModelRegistry can attach before scanning. ----------------------
-    foxburrow::EventBus v2_bus;
+    foxburrow::EventBus bus;
 
     // Measure CUDA context overhead per device BEFORE the Dispatcher
     // is constructed — Dispatcher.start() eager-loads pinned taggers,
@@ -379,10 +385,18 @@ int main(int argc, char** argv) {
         }
     }
 
-    foxburrow::Dispatcher dispatcher(std::move(cfg));
-    dispatcher.registry().attach(v2_bus);
+    // Configure VAE compute dtypes (fp16-fix VAE → fp16 by default, embedded
+    // → bf16). A per-request `vae_dtype` API param can still override these.
+    foxburrow::global_vae_cache().set_dtypes(
+        foxburrow::compute_dtype_from_string(vae_standalone_dtype, c10::kFloat),
+        foxburrow::compute_dtype_from_string(vae_embedded_dtype,   c10::kFloat));
+    spdlog::info("VAE dtypes: standalone={} embedded={}",
+                 vae_standalone_dtype, vae_embedded_dtype);
 
-    foxburrow::Gpus::init(v2_bus);
+    foxburrow::Dispatcher dispatcher(std::move(cfg));
+    dispatcher.registry().attach(bus);
+
+    foxburrow::Gpus::init(bus);
     // Start NVML thermal/power probe per GPU. Drives the GpuThrottle
     // event (EXPECTATIONS.md §4 line 181). Silently no-ops on hosts
     // where NVML init fails.
@@ -408,7 +422,7 @@ int main(int argc, char** argv) {
     foxburrow::UpscalerModel::register_factory();
     foxburrow::register_all_aux_model_factories();
     foxburrow::register_all_stage_decomposers();
-    foxburrow::DemandTracker::instance().attach(v2_bus);
+    foxburrow::DemandTracker::instance().attach(bus);
     foxburrow::PinnedHostCacheConfig phcc;
     phcc.cap_n0_bytes = static_cast<std::size_t>(ini.caches.pinned_n0_gib)
                         * 1024ull * 1024 * 1024;
@@ -417,11 +431,11 @@ int main(int argc, char** argv) {
     phcc.mirror_demand_threshold = ini.caches.mirror_demand_threshold;
     foxburrow::PinnedHostCache::instance().configure(phcc);
     foxburrow::PinnedHostCache::instance().attach(
-        v2_bus, &foxburrow::DemandTracker::instance());
+        bus, &foxburrow::DemandTracker::instance());
 
     // PinnedSlotReturned producer (§4 line 170): each pool release fires
     // the catalog event so loaders parked on the pool can be woken.
-    auto& release_bus = v2_bus;
+    auto& release_bus = bus;
     if (auto* p = foxburrow::global_large_pinned_pool()) {
         p->set_release_hook([&release_bus](int node, std::size_t bytes) {
             release_bus.publish(foxburrow::PinnedSlotReturned{node, bytes});
@@ -432,25 +446,28 @@ int main(int argc, char** argv) {
             release_bus.publish(foxburrow::PinnedSlotReturned{node, bytes});
         });
     }
-    foxburrow::WorkQueue::instance().attach(v2_bus);
+    foxburrow::WorkQueue::instance().attach(bus);
     // Wire every VRAMRegistry to publish ModelLoaded / ModelEvicted on
     // residency transitions (ARCHITECTURE.md §1.9).
-    foxburrow::set_vram_event_bus(&v2_bus);
+    foxburrow::set_vram_event_bus(&bus);
     foxburrow::set_dispatcher_for_generate(&dispatcher);
-    // Shared StageBus for v2 stage handoffs (uses the existing
+    // Shared StageBus for stage handoffs (uses the existing
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).
-    foxburrow::StageBus v2_stage_bus;
-    foxburrow::WorkQueue::instance().attach_stage_bus(v2_stage_bus);
-    foxburrow::SchedulerDriver v2_driver(v2_bus, v2_stage_bus);
+    foxburrow::StageBus stage_bus;
+    foxburrow::WorkQueue::instance().attach_stage_bus(stage_bus);
+    // Wire StageBus to the event bus so cross-GPU handoffs publish
+    // TransferDone (events.hpp).
+    foxburrow::set_stage_bus_event_bus(&bus);
+    foxburrow::SchedulerDriver driver(bus, stage_bus);
     auto sw = ini.scheduler;
     foxburrow::ScoringWeights wts;
     wts.w_transfer = sw.w_transfer; wts.w_evict    = sw.w_evict;
     wts.w_resident = sw.w_resident; wts.w_shared   = sw.w_shared;
     wts.w_health   = sw.w_health;   wts.w_thermal  = sw.w_thermal;
     wts.w_load     = sw.w_load;
-    v2_driver.scheduler().set_weights(wts);
-    v2_driver.start();
-    spdlog::info("v2: WorkQueue + SchedulerDriver wired alongside legacy");
+    driver.scheduler().set_weights(wts);
+    driver.start();
+    spdlog::info("WorkQueue + SchedulerDriver wired");
 
     // Real hot-reload handler — POST /admin/reload_config invokes this.
     // Re-reads the INI from the original path and applies runtime-safe
@@ -459,7 +476,7 @@ int main(int argc, char** argv) {
     // can echo them; publishes ConfigReloaded with the same list.
     {
         const std::string ini_path = config_path;
-        foxburrow::register_reload_handler([ini_path, &v2_driver]() {
+        foxburrow::register_reload_handler([ini_path, &driver]() {
             std::vector<std::string> applied;
             try {
                 auto new_ini = foxburrow::load_config_from_ini(ini_path);
@@ -487,7 +504,7 @@ int main(int argc, char** argv) {
                 wts.w_health   = new_ini.scheduler.w_health;
                 wts.w_thermal  = new_ini.scheduler.w_thermal;
                 wts.w_load     = new_ini.scheduler.w_load;
-                v2_driver.scheduler().set_weights(wts);
+                driver.scheduler().set_weights(wts);
                 applied.push_back("scheduler.w_transfer");
                 applied.push_back("scheduler.w_evict");
                 applied.push_back("scheduler.w_resident");
@@ -504,7 +521,7 @@ int main(int argc, char** argv) {
         });
     }
 
-    foxburrow::HttpServer server(dispatcher, v2_bus,
+    foxburrow::HttpServer server(dispatcher, bus,
                                   static_cast<uint16_t>(port), io_threads,
                                   ini.server.api_token);
     if (ini.server.api_token.empty()) {
@@ -520,10 +537,11 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, [](int){ if (g_server) g_server->stop(); });
 
     server.run();
-    v2_driver.stop();
+    driver.stop();
     foxburrow::PinnedHostCache::instance().detach();
     foxburrow::DemandTracker::instance().detach();
     foxburrow::set_vram_event_bus(nullptr);
+    foxburrow::set_stage_bus_event_bus(nullptr);
     foxburrow::WorkQueue::instance().detach_stage_bus();
     foxburrow::WorkQueue::instance().detach();
     return 0;

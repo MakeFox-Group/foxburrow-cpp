@@ -409,6 +409,12 @@ std::vector<PromptFragment> parse_attention(std::string_view prompt) {
     }
     flush();
 
+    // A1111 parity: any brackets still open at end-of-string still apply their
+    // default multiplier to everything from the open position onward (the
+    // `for pos in round_brackets/square_brackets` tail of parse_prompt_attention).
+    for (const auto& frame : round_brackets) multiply_range(frame.first, kRoundMult);
+    for (std::size_t start : square_brackets) multiply_range(start, kSquareMult);
+
     // Coalesce adjacent fragments with equal weight (and not separated by BREAK).
     std::vector<PromptFragment> merged;
     for (auto& f : out) {
@@ -478,7 +484,13 @@ std::vector<PromptChunk> build_chunks(
                         if (cur_tokens[j] == comma_id) { back_idx = j; break; }
                     }
                 }
-                if (back_idx >= 0 && back_idx + 1 < static_cast<int>(cur_tokens.size())) {
+                // A1111 only backtracks to the last comma when the tail after
+                // it is within opts.comma_padding_backtrack (default 20) tokens;
+                // a comma further back than that is left split at the chunk
+                // boundary. Match that so multi-chunk prompts break identically.
+                constexpr int kCommaPaddingBacktrack = 20;
+                if (back_idx >= 0 && back_idx + 1 < static_cast<int>(cur_tokens.size())
+                    && (static_cast<int>(cur_tokens.size()) - 1 - back_idx) <= kCommaPaddingBacktrack) {
                     // Split: keep [0..back_idx] in current chunk, move rest to next.
                     std::vector<int32_t> spill_t(cur_tokens.begin() + back_idx + 1, cur_tokens.end());
                     std::vector<float>   spill_w(cur_weights.begin() + back_idx + 1, cur_weights.end());

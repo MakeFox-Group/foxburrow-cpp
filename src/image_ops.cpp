@@ -7,6 +7,8 @@
 #include "foxburrow/tagger.hpp"
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/vlm_cache.hpp"
+#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/oom_recovery.hpp"
 
 #include <chrono>
 
@@ -50,7 +52,22 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
 
     auto img_hwc = decode_image_bytes(params.input, /*prefer_rgba=*/true);
     auto tagger  = global_tagger_cache().get(mname, device);
-    auto probs   = tagger->forward_image(img_hwc, device, c10::kHalf);
+    // The tagger shares the GPU with generation; on a full card its forward
+    // activations OOM (e.g. swiglu intermediates). Wrap it in the same
+    // recovery machinery generation uses — on OOM, drain the caching pool and
+    // evict NON-pinned residents (generation UNet/CLIP/VAE), then retry. The
+    // tagger model is pinned, so it survives eviction and the tag job
+    // completes instead of failing. Reactive (vs. a pre-flight reserve) is
+    // correct here because a co-scheduled generation job can fill the card
+    // AFTER placement.
+    torch::Tensor probs;
+    if (auto* reg = vram_registry_for(device); reg && device.is_cuda()) {
+        probs = with_oom_recovery(device, *reg, /*active=*/{}, [&] {
+            return tagger->forward_image(img_hwc, device, c10::kHalf);
+        });
+    } else {
+        probs = tagger->forward_image(img_hwc, device, c10::kHalf);
+    }
     auto top     = jtp_top_tags(probs, tagger->tags(),
                                 params.threshold, params.top_k);
 

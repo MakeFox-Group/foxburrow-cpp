@@ -4,6 +4,10 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/upscaler_cache.hpp"
+#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/oom_recovery.hpp"
+
+#include <unordered_set>
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -99,7 +103,21 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     torch::Tensor up;
     {
         std::lock_guard<std::mutex> fwd_lock(*slot.mu);
-        up = rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
+        // Same OOM handling as generation/tagger: on a full GPU the tiled
+        // ESRGAN forward can still OOM (cuDNN workspace / a tile that won't
+        // fit). Wrap it so OOM drains the cache + evicts NON-pinned residents
+        // (the generation models co-resident on this card) and retries; keep
+        // the upscaler itself resident via its registry token.
+        std::unordered_set<VRAMRegistry::Token> keep;
+        if (slot.registry_token != VRAMRegistry::kInvalidToken)
+            keep.insert(slot.registry_token);
+        if (auto* reg = vram_registry_for(device); reg && device.is_cuda()) {
+            up = with_oom_recovery(device, *reg, keep, [&] {
+                return rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
+            });
+        } else {
+            up = rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
+        }
     }
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard guard(device);

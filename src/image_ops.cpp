@@ -101,12 +101,25 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
     torch::Tensor logit;
     {
         torch::NoGradGuard ng;
-        auto outs = loaded.model->forward(inp);
-        if (device.is_cuda()) {
-            c10::cuda::CUDAGuard g(device);
-            torch::cuda::synchronize(device.index());
+        // BiRefNet runs full-resolution (no tiling); on a full GPU it OOMs.
+        // Same recovery as generation/tagger/upscale: on OOM, drain the cache
+        // + evict NON-pinned residents (the co-resident generation models) and
+        // retry. Empty active set is safe — recovery evicts lowest-score
+        // (stale generation weights) first; the just-loaded BiRefNet is
+        // highest-score and won't be reached before the alloc fits.
+        auto run = [&]() -> torch::Tensor {
+            auto outs = loaded.model->forward(inp);
+            if (device.is_cuda()) {
+                c10::cuda::CUDAGuard g(device);
+                torch::cuda::synchronize(device.index());
+            }
+            return outs.back().squeeze(0).squeeze(0);
+        };
+        if (auto* reg = vram_registry_for(device); reg && device.is_cuda()) {
+            logit = with_oom_recovery(device, *reg, /*active=*/{}, run);
+        } else {
+            logit = run();
         }
-        logit = outs.back().squeeze(0).squeeze(0);
     }
     auto alpha = birefnet_postprocess_alpha(logit, H, W);
     // Drop intermediates and drain the caching allocator. Same rationale

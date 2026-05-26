@@ -671,6 +671,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         }
     }
     ready_cv_.notify_all();
+    // Announce the now-hashed, classified entry so the WS layer can push a
+    // coalesced inventory_delta to connected bots (hot-drop without reconnect).
+    if (bus_) bus_->publish(ModelReady{e->name, e->path.string()});
     // (Pre-existing dangling-pointer bug fixed: build the kind label as a
     // std::string so the LoRA branch's temporary string outlives the log
     // call — the old `.c_str()` of a temporary was UB.)

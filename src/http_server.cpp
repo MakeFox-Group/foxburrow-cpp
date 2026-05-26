@@ -458,6 +458,119 @@ template <> double      get_or(const std::unordered_map<std::string, std::string
                                const std::string&, double);
 
 // ===========================================================================
+// InventoryDeltaBroadcaster — when the on-disk catalog changes at runtime
+// (inotify discovery → hash → Ready, or a file removed) coalesce the churn
+// into ONE `inventory_delta` frame pushed to all `status` subscribers, so the
+// bot ingests hot-dropped models/loras without a reconnect. `added` entries
+// carry the full serialized entry (entry_to_json — name/sha256/sha256_data/
+// kind/arch/metadata); `removed` entries carry just the name. Non-user-visible
+// kinds (zimage/flux2 VAE+text-encoder components) are naturally skipped: they
+// aren't in the checkpoint/lora maps, so find_checkpoint/find_lora miss them.
+// ===========================================================================
+class InventoryDeltaBroadcaster {
+public:
+    static InventoryDeltaBroadcaster& get() {
+        static InventoryDeltaBroadcaster inst;
+        return inst;
+    }
+
+    void install(Dispatcher* d) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (running_) return;
+        dispatcher_ = d;
+        running_ = true;
+        stop_ = false;
+        thr_ = std::thread(&InventoryDeltaBroadcaster::loop, this);
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!running_) return;
+            stop_ = true;
+            cv_.notify_all();
+        }
+        if (thr_.joinable()) thr_.join();
+        std::lock_guard<std::mutex> lk(mu_);
+        running_ = false;
+    }
+
+    void on_added(const std::string& name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        added_.insert(name);
+        removed_.erase(name);
+        dirty_ = true;
+        cv_.notify_one();
+    }
+
+    void on_removed(const std::string& name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        removed_.insert(name);
+        added_.erase(name);
+        dirty_ = true;
+        cv_.notify_one();
+    }
+
+    ~InventoryDeltaBroadcaster() { shutdown(); }
+
+private:
+    InventoryDeltaBroadcaster() = default;
+
+    void loop() {
+        using namespace std::chrono_literals;
+        for (;;) {
+            std::set<std::string> added, removed;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return dirty_ || stop_; });
+                if (stop_) return;
+                // Coalesce a burst (e.g. a batch file-drop) into one frame.
+                cv_.wait_for(lk, 300ms, [&] { return stop_; });
+                if (stop_) return;
+                added.swap(added_);
+                removed.swap(removed_);
+                dirty_ = false;
+            }
+            if (!dispatcher_) continue;
+            auto& reg = dispatcher_->registry();
+
+            nlohmann::json add_arr = nlohmann::json::array();
+            for (const auto& name : added) {
+                if (removed.count(name)) continue;  // net-removed within the window
+                std::optional<ModelEntry> e = reg.find_checkpoint(name);
+                if (!e) e = reg.find_lora(name);
+                // Only user-visible, fully-hashed entries. Components
+                // (vae/text-encoder) miss both lookups; not-yet-Ready entries
+                // will re-announce on their own ModelReady.
+                if (!e || e->status != HashStatus::Ready) continue;
+                add_arr.push_back(entry_to_json(*e));
+            }
+            nlohmann::json rm_arr = nlohmann::json::array();
+            for (const auto& name : removed) rm_arr.push_back(name);
+
+            if (add_arr.empty() && rm_arr.empty()) continue;
+            nlohmann::json f;
+            f["type"]    = "inventory_delta";
+            f["added"]   = std::move(add_arr);
+            f["removed"] = std::move(rm_arr);
+            WSManager::get().broadcast({"status"}, f.dump());
+            spdlog::info("inventory_delta: +{} -{} pushed to bots",
+                         added.size(), removed.size());
+        }
+    }
+
+    Dispatcher* dispatcher_ = nullptr;
+    std::thread thr_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    bool dirty_ = false;
+    bool running_ = false;
+    std::set<std::string> added_;
+    std::set<std::string> removed_;
+};
+
+// ===========================================================================
 // WebSocket-only submit/result helpers.
 //
 // Foxburrow-cpp's REST POST /api/v1/jobs/<kind> stays available for tooling
@@ -3141,6 +3254,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
 
+    // Push a coalesced inventory_delta when the on-disk catalog changes at
+    // runtime, so hot-dropped models/loras reach the bot without a reconnect.
+    InventoryDeltaBroadcaster::get().install(&dispatcher_);
+
     // Wire foxburrow EventBus → WebSocket. Every Job lifecycle event
     // (submitted / assigned / done / failed) is mirrored as a
     // `job_event` frame on the catch-all `jobs` topic and the per-id
@@ -3360,6 +3477,15 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["subkind"] = ev.subkind;
         f["label"]   = ev.label;
         WSManager::get().broadcast({"status"}, f.dump());
+    });
+    // Hot-drop propagation: ModelReady (post-hash) → coalesced inventory_delta
+    // `added`; ModelRemoved → `removed`. The legacy model_discovered/
+    // model_removed frames above stay (informational; the bot ignores them).
+    bus.subscribe<ModelReady>([](const ModelReady& ev) {
+        InventoryDeltaBroadcaster::get().on_added(ev.name);
+    });
+    bus.subscribe<ModelRemoved>([](const ModelRemoved& ev) {
+        InventoryDeltaBroadcaster::get().on_removed(ev.label);
     });
     bus.subscribe<TransferDone>([](const TransferDone& ev) {
         nlohmann::json f;

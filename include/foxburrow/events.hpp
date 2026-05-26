@@ -276,6 +276,16 @@ struct ModelRemoved {
     std::string label;
 };
 
+// Published when a discovered file finishes hashing and reaches Ready
+// (sha256 known + classified) — distinct from ModelDiscovered, which fires
+// at raw file appearance before the hash exists. The WS layer coalesces
+// these into an `inventory_delta` frame so the bot can ingest a hot-dropped
+// model/lora (with its hash) without a reconnect.
+struct ModelReady {
+    std::string name;
+    std::string path;
+};
+
 // --- Config -----------------------------------------------------------------
 // foxburrow.ini reloaded — gates and quotas may have changed. Subscribers
 // re-evaluate ineligible queued work.

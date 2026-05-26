@@ -52,10 +52,18 @@ encode_clip_g_chunk(CLIPGEncoder& clip, const PromptChunk& chunk, torch::Device 
     return clip->forward(input_ids, /*return_layer=*/-2);
 }
 
-// Forge's emphasis for SDXL is the no-renorm variant: just scale token
-// embeddings by per-token weights. (A1111's EmphasisOriginal renormalizes by
-// orig_mean/new_mean — numerically unstable for zero-centered SDXL CLIP outputs.
-// EmphasisOriginalNoNorm is what forge actually uses for SDXL.)
+// A1111 "EmphasisOriginal": scale token embeddings by per-token weights, then
+// renormalize so the CHUNK's mean magnitude is preserved. Without the renorm
+// (the old no-renorm variant), extreme weights (e.g. (...:5.0)) inflate the
+// overall conditioning magnitude — the UNet then behaves as if CFG were cranked
+// way up and the image overcooks into oversaturated, fragmented garbage
+// (reported on novaFurryXL with a (...:5.0)/(...:3.0)-heavy prompt). Renorm
+// keeps the magnitude fixed so weights change only the RELATIVE emphasis.
+//
+// orig_mean / new_mean can blow up if new_mean lands near zero (SDXL CLIP
+// penultimate-layer outputs are roughly zero-centered), so we compute the
+// means in fp32 and skip the rescale when it would be degenerate — that was
+// the instability the old code sidestepped by dropping renorm entirely.
 torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& weights) {
     auto w = torch::from_blob(
         const_cast<float*>(weights.data()),
@@ -64,7 +72,14 @@ torch::Tensor apply_emphasis(const torch::Tensor& z, const std::vector<float>& w
         .clone()
         .to(z.device())
         .to(z.dtype());
-    return z * w.unsqueeze(0).unsqueeze(-1);
+    const float orig_mean = z.to(torch::kFloat32).mean().item<float>();
+    auto zw = z * w.unsqueeze(0).unsqueeze(-1);
+    const float new_mean = zw.to(torch::kFloat32).mean().item<float>();
+    if (std::abs(new_mean) > 1e-4f) {
+        const float ratio = orig_mean / new_mean;
+        if (std::isfinite(ratio)) zw = zw * ratio;
+    }
+    return zw;
 }
 
 // Encode one side (positive OR negative) of a prompt: produces the full

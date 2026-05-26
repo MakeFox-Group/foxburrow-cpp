@@ -20,7 +20,50 @@
 #include <unordered_map>
 #include <vector>
 
+#include <pthread.h>
+
 namespace foxburrow {
+
+// A shared mutex that PREFERS WRITERS, used for the registry lock. The model
+// hasher is a writer (it flips an entry's status and inserts into the kind
+// maps under a unique_lock), while generation is a relentless reader
+// (find_checkpoint / find_lora / list_* on every job). glibc's default
+// shared_mutex / pthread_rwlock is reader-preferring, so under sustained
+// generation load the hasher's writer lock is starved indefinitely — the
+// hasher blocks on its first unique_lock and never makes progress (newly
+// detected models never get hashed, so no inventory_delta is ever emitted).
+// PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP makes a pending writer block
+// NEW readers, so the (microsecond) hasher sections always get their turn;
+// hasher writes are bursty, not continuous, so readers are never starved in
+// return. Drop-in: satisfies the SharedMutex named requirements so the
+// existing std::shared_lock / std::unique_lock call sites are unchanged.
+// NOTE: no thread may hold a read lock and then re-acquire the lock (shared or
+// exclusive) on the same thread — that can deadlock under writer preference.
+// The registry never nests mu_ acquisitions, so this holds.
+class WriterPreferringSharedMutex {
+public:
+    WriterPreferringSharedMutex() {
+        pthread_rwlockattr_t attr;
+        pthread_rwlockattr_init(&attr);
+        pthread_rwlockattr_setkind_np(
+            &attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+        pthread_rwlock_init(&rw_, &attr);
+        pthread_rwlockattr_destroy(&attr);
+    }
+    ~WriterPreferringSharedMutex() { pthread_rwlock_destroy(&rw_); }
+    WriterPreferringSharedMutex(const WriterPreferringSharedMutex&) = delete;
+    WriterPreferringSharedMutex& operator=(const WriterPreferringSharedMutex&) = delete;
+
+    void lock()             { pthread_rwlock_wrlock(&rw_); }
+    bool try_lock()         { return pthread_rwlock_trywrlock(&rw_) == 0; }
+    void unlock()           { pthread_rwlock_unlock(&rw_); }
+    void lock_shared()      { pthread_rwlock_rdlock(&rw_); }
+    bool try_lock_shared()  { return pthread_rwlock_tryrdlock(&rw_) == 0; }
+    void unlock_shared()    { pthread_rwlock_unlock(&rw_); }
+
+private:
+    pthread_rwlock_t rw_;
+};
 
 enum class ModelKind {
     Unknown,
@@ -201,7 +244,7 @@ private:
     std::vector<std::unique_ptr<FpCache>> caches_;      // owned; one per actual containing dir
     std::unordered_map<std::string, FpCache*> dir_to_cache_;
 
-    mutable std::shared_mutex mu_;
+    mutable WriterPreferringSharedMutex mu_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> by_path_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> ckpt_by_lname_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> lora_by_lname_;

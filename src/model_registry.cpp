@@ -388,8 +388,76 @@ void ModelRegistry::watch_loop() {
     // up to PATH_MAX + sizeof(inotify_event)).
     constexpr std::size_t kBufBytes = 8192;
     alignas(struct inotify_event) char buf[kBufBytes];
+    // Files seen by the watcher but not yet queued for hashing. A transfer
+    // (scp/rsync/cp) can fire IN_CREATE / IN_CLOSE_WRITE / IN_MOVED_TO while
+    // the file is still being written (batch renames, staged writes), and
+    // hashing a partial file fails — and a Failed entry is never retried. So
+    // we hold a detected file here and only queue it once its SIZE has been
+    // stable for kSettleWindow (i.e. the transfer is actually finished).
+    // Touched only from this (watcher) thread, so no lock is needed.
+    struct Settle {
+        std::uint64_t                          size = 0;
+        std::chrono::steady_clock::time_point  last_change{};
+        bool                                   announced = false;
+    };
+    std::unordered_map<std::string, Settle> settling;
+    constexpr auto kSettleWindow = std::chrono::milliseconds(2000);
+
+    auto sweep_settled = [&]() {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = settling.begin(); it != settling.end(); ) {
+            const std::string path = it->first;
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(path, ec)) {
+                it = settling.erase(it);            // vanished before it settled
+                continue;
+            }
+            const auto sz = static_cast<std::uint64_t>(
+                std::filesystem::file_size(path, ec));
+            if (ec) { ++it; continue; }
+            if (sz != it->second.size) {            // still growing → reset timer
+                it->second.size = sz;
+                it->second.last_change = now;
+                ++it;
+                continue;
+            }
+            if (now - it->second.last_change < kSettleWindow) { ++it; continue; }
+
+            // Size held steady for the whole window → transfer finished. NOW
+            // register + queue it for hashing (the path that used to run
+            // inline on the inotify event).
+            auto fp = std::filesystem::path(path);
+            auto e  = std::make_shared<ModelEntry>();
+            e->path       = fp;
+            e->name       = fp.stem().string();
+            e->size_bytes = sz;
+            e->mtime_ns   = file_mtime_ns(fp);
+            e->status     = HashStatus::Pending;
+            e->kind       = ModelKind::Unknown;
+            {
+                std::unique_lock lk(mu_);
+                if (by_path_.contains(path)) { it = settling.erase(it); continue; }
+                by_path_[path] = e;
+            }
+            if (bus_) {
+                bus_->publish(ModelDiscovered{
+                    /*family=*/std::string{}, /*subkind=*/std::string{},
+                    /*label=*/e->name, /*path=*/path});
+            }
+            spdlog::info("registry: '{}' settled ({:.1f} MiB) — queued for hashing",
+                         e->name, sz / 1048576.0);
+            {
+                std::lock_guard qlk(q_mu_);
+                queue_.push_back(e);
+            }
+            q_cv_.notify_one();
+            it = settling.erase(it);
+        }
+    };
+
     while (!stopping_.load(std::memory_order_acquire)) {
-        // Poll with a 200 ms timeout so destructor can join us promptly.
+        // Poll with a 200 ms timeout so the destructor can join us promptly,
+        // and so settling files are re-checked even when no events arrive.
         struct timespec ts{0, 200 * 1000 * 1000};
         fd_set rfds;
         FD_ZERO(&rfds);
@@ -400,9 +468,9 @@ void ModelRegistry::watch_loop() {
             if (errno == EINTR) continue;
             break;
         }
-        if (r == 0) continue;
+        if (r == 0) { sweep_settled(); continue; }
         ssize_t n = ::read(inotify_fd_, buf, sizeof(buf));
-        if (n <= 0) continue;
+        if (n <= 0) { sweep_settled(); continue; }
         char* p = buf;
         while (p < buf + n) {
             auto* ev = reinterpret_cast<struct inotify_event*>(p);
@@ -429,39 +497,47 @@ void ModelRegistry::watch_loop() {
             if (!is_dir && full.extension() != ".safetensors") continue;
 
             if (is_create && !is_dir) {
-                // IN_CLOSE_WRITE is the safe trigger: file fully written
-                // and closed. IN_CREATE alone may fire mid-write.
-                if ((ev->mask & IN_CLOSE_WRITE) == 0
-                 && (ev->mask & IN_MOVED_TO) == 0) continue;
+                // A .safetensors appeared (created / closed-after-write /
+                // moved in). Do NOT queue it for hashing on the event —
+                // transfers fire these mid-copy. Start (or refresh) tracking
+                // it; the settle sweep queues it once its size goes quiet.
                 std::error_code ec;
                 if (!std::filesystem::is_regular_file(full, ec)) continue;
-                auto e = std::make_shared<ModelEntry>();
-                e->path = full;
-                e->name = full.stem().string();
-                e->size_bytes = static_cast<std::uint64_t>(
-                    std::filesystem::file_size(full, ec));
-                e->mtime_ns   = file_mtime_ns(full);
-                e->status     = HashStatus::Pending;
-                e->kind       = ModelKind::Unknown;
                 {
                     std::unique_lock lk(mu_);
-                    if (by_path_.contains(full.string())) continue;
-                    by_path_[full.string()] = e;
+                    auto kit = by_path_.find(full.string());
+                    if (kit != by_path_.end()) {
+                        // Already tracked. Retry ONLY if a prior attempt FAILED
+                        // (e.g. the file was hashed mid-transfer): the close /
+                        // move event now means it finished, so drop the stale
+                        // Failed entry and let the settle+queue below redo it.
+                        // Ready / Hashing / Pending entries are left untouched.
+                        if (kit->second->status != HashStatus::Failed) continue;
+                        if (kit->second->kind == ModelKind::LoRA)
+                            lora_by_lname_.erase(to_lower(kit->second->name));
+                        else
+                            ckpt_by_lname_.erase(to_lower(kit->second->name));
+                        by_path_.erase(kit);
+                        spdlog::info("registry: '{}' changed after a failed hash — "
+                                     "will retry once it settles", full.stem().string());
+                    }
                 }
-                if (bus_) {
-                    bus_->publish(ModelDiscovered{
-                        /*family=*/std::string{}, /*subkind=*/std::string{},
-                        /*label=*/e->name, /*path=*/full.string()});
+                const auto sz = static_cast<std::uint64_t>(
+                    std::filesystem::file_size(full, ec));
+                if (ec) continue;
+                auto& st = settling[full.string()];
+                if (st.size != sz) {
+                    st.size = sz;
+                    st.last_change = std::chrono::steady_clock::now();
                 }
-                spdlog::info("registry: live discovery '{}' ({})",
-                             e->name, full.string());
-                {
-                    std::lock_guard qlk(q_mu_);
-                    queue_.push_back(e);
+                if (!st.announced) {
+                    st.announced = true;
+                    spdlog::info("registry: detected '{}' — waiting for transfer "
+                                 "to settle before hashing", full.stem().string());
                 }
-                q_cv_.notify_one();
             }
             if (is_delete && !is_dir) {
+                settling.erase(full.string());   // gone before it ever settled
                 std::shared_ptr<ModelEntry> e;
                 {
                     std::unique_lock lk(mu_);
@@ -593,13 +669,20 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         std::unique_lock lock(mu_);
         e->status = HashStatus::Hashing;
     }
+    spdlog::debug("registry: hashing '{}' ({:.1f} MiB) {}",
+                  e->name, e->size_bytes / 1048576.0, e->path.string());
 
     // Inspect safetensors header (fast — just reads first N MB at most).
     auto header = read_safetensors_header(e->path);
     if (!header.is_object() || header.empty()) {
-        std::unique_lock lock(mu_);
-        e->status = HashStatus::Failed;
+        {
+            std::unique_lock lock(mu_);
+            e->status = HashStatus::Failed;
+        }
         ready_cv_.notify_all();
+        spdlog::warn("registry: '{}' FAILED — unreadable / invalid safetensors "
+                     "header (truncated or still transferring?): {}",
+                     e->name, e->path.string());
         return;
     }
     classify(header, *e);
@@ -620,9 +703,14 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     //   sha256_data  data-section only (kohya/AddNet/civitai AutoV2)
     auto hashes = compute_safetensors_hashes(e->path);
     if (!hashes || hashes->sha256_full.empty()) {
-        std::unique_lock lock(mu_);
-        e->status = HashStatus::Failed;
+        {
+            std::unique_lock lock(mu_);
+            e->status = HashStatus::Failed;
+        }
         ready_cv_.notify_all();
+        spdlog::warn("registry: '{}' FAILED — could not compute hash "
+                     "(read error / truncated file?): {}",
+                     e->name, e->path.string());
         return;
     }
 
@@ -726,7 +814,7 @@ std::optional<ModelEntry> ModelRegistry::await_ready(
     }
     if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) return *e;
 
-    std::unique_lock<std::shared_mutex> lock(mu_);
+    std::unique_lock<WriterPreferringSharedMutex> lock(mu_);
     if (!ready_cv_.wait_for(lock, timeout, [&]{
         return e->status == HashStatus::Ready || e->status == HashStatus::Failed;
     })) {

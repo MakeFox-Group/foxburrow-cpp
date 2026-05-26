@@ -79,22 +79,50 @@ std::filesystem::path UpscalerCache::resolve(const std::string& name) const {
     return {};
 }
 
-UpscalerSlot UpscalerCache::get_slot(const std::string& name, torch::Device device) {
-    const std::string k = key_of(name, device);
+UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device device) {
+    // Fast path: already loaded under the requested name.
     {
         std::shared_lock rl(mu_);
-        auto it = by_key_.find(k);
+        auto it = by_key_.find(key_of(requested, device));
         if (it != by_key_.end()) return it->second;
     }
+
+    // Resolve to an installed, loadable (.pth/.pt) file.
+    std::string name = requested;
     auto path = resolve(name);
-    if (path.empty()) {
-        throw std::runtime_error("upscaler not found: " + name +
-            " (checked " + std::to_string(dirs_.size()) + " dir(s))");
+    if (path.empty() || (path.extension() != ".pth" && path.extension() != ".pt")) {
+        // Requested upscaler is missing or an unsupported format — fall back to
+        // the first installed, loadable upscaler so /upscale degrades
+        // gracefully instead of failing the whole job.
+        std::string fb;
+        std::filesystem::path fb_path;
+        for (const auto& cand : available_names()) {
+            auto cp = resolve(cand);
+            if (!cp.empty() && (cp.extension() == ".pth" || cp.extension() == ".pt")) {
+                fb = cand;
+                fb_path = cp;
+                break;
+            }
+        }
+        if (fb.empty()) {
+            throw std::runtime_error("upscaler not found: " + requested +
+                " (checked " + std::to_string(dirs_.size()) + " dir(s)); no "
+                "installed .pth/.pt upscaler to fall back to");
+        }
+        if (fb != requested) {
+            spdlog::warn("UpscalerCache: upscaler '{}' unavailable — falling back "
+                         "to installed '{}'", requested, fb);
+        }
+        name = fb;
+        path = fb_path;
+
+        // The fallback may already be loaded under its own key.
+        std::shared_lock rl(mu_);
+        auto it = by_key_.find(key_of(name, device));
+        if (it != by_key_.end()) return it->second;
     }
-    if (path.extension() != ".pth" && path.extension() != ".pt") {
-        throw std::runtime_error("upscaler '" + name + "': only .pth/.pt supported "
-            "(got " + path.extension().string() + ")");
-    }
+
+    const std::string k = key_of(name, device);
 
     UpscalerSlot slot;
     slot.net = build_rrdbnet_from_pth(path);

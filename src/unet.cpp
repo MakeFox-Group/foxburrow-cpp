@@ -424,11 +424,19 @@ struct UpsampleImpl : torch::nn::Module {
     UpsampleImpl(int channels) {
         conv = register_module("conv", make_conv3x3(channels, channels));
     }
-    torch::Tensor forward(const torch::Tensor& x) {
-        auto h = torch::nn::functional::interpolate(
-            x, torch::nn::functional::InterpolateFuncOptions()
-                   .scale_factor(std::vector<double>{2.0, 2.0})
-                   .mode(torch::kNearest));
+    // When `target_hw` is given, interpolate to that EXACT spatial size
+    // rather than a blind 2×. The SDXL UNet downsamples the latent 3× with
+    // stride-2 convs (floor division), so for a latent dim not divisible by
+    // 8 the up path's blind 2× overshoots the corresponding skip by one
+    // (e.g. 45→90 down, 23→46 up → cat mismatch). Targeting the next skip's
+    // size — diffusers' `upsample_size` mechanism — keeps every output_block
+    // concat aligned for any image divisible by 8 (not just 64).
+    torch::Tensor forward(const torch::Tensor& x,
+                          const c10::optional<std::vector<int64_t>>& target_hw = c10::nullopt) {
+        auto opts = torch::nn::functional::InterpolateFuncOptions().mode(torch::kNearest);
+        if (target_hw.has_value()) opts = opts.size(*target_hw);
+        else                       opts = opts.scale_factor(std::vector<double>{2.0, 2.0});
+        auto h = torch::nn::functional::interpolate(x, opts);
         return conv->forward(h);
     }
     foxburrow::nn::Conv2d conv{nullptr};
@@ -486,7 +494,8 @@ struct TimestepEmbedSequentialImpl : torch::nn::Module {
     void push_downsample(int channels);
     void push_upsample(int channels);
 
-    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& emb, const torch::Tensor& context);
+    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& emb, const torch::Tensor& context,
+                          const c10::optional<std::vector<int64_t>>& upsample_hw = c10::nullopt);
 
     torch::nn::ModuleList children_{nullptr};
 };
@@ -531,14 +540,15 @@ void TimestepEmbedSequentialImpl::push_upsample(int channels) {
 }
 
 torch::Tensor TimestepEmbedSequentialImpl::forward(
-    const torch::Tensor& x_in, const torch::Tensor& emb, const torch::Tensor& context)
+    const torch::Tensor& x_in, const torch::Tensor& emb, const torch::Tensor& context,
+    const c10::optional<std::vector<int64_t>>& upsample_hw)
 {
     auto h = x_in;
     for (auto& c : *children_) {
         if (auto* rb = c->as<ResBlockImpl>())                  h = rb->forward(h, emb);
         else if (auto* st = c->as<SpatialTransformerImpl>())   h = st->forward(h, context);
         else if (auto* ds = c->as<DownsampleImpl>())           h = ds->forward(h);
-        else if (auto* us = c->as<UpsampleImpl>())             h = us->forward(h);
+        else if (auto* us = c->as<UpsampleImpl>())             h = us->forward(h, upsample_hw);
         else throw std::logic_error("TimestepEmbedSequential: unknown child type");
     }
     return h;
@@ -717,7 +727,15 @@ torch::Tensor SDXLUNetImpl::forward(
     auto run_output_block = [&](std::size_t i) {
         auto skip = skips.back(); skips.pop_back();
         h = torch::cat({h, skip}, /*dim=*/1);
-        h = output_blocks[i]->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context);
+        // If this block ends in an Upsample, it must land on the spatial
+        // size of the NEXT skip (now at the top of the stack) so the
+        // following output_block's concat aligns even for latents whose
+        // dims aren't divisible by 8. The last block has no further skip
+        // (and no upsample) → leave the target unset.
+        c10::optional<std::vector<int64_t>> up_hw;
+        if (!skips.empty())
+            up_hw = std::vector<int64_t>{skips.back().size(2), skips.back().size(3)};
+        h = output_blocks[i]->as<TimestepEmbedSequentialImpl>()->forward(h, emb, context, up_hw);
     };
 
     if (full_step) {

@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace foxburrow {
 
@@ -40,6 +41,12 @@ public:
     // Snapshot for /status: total resident bytes (cached + held externally).
     std::size_t resident_bytes() const;
     std::size_t entry_count() const;
+
+    // Filename stems of every cached file (e.g. "novaFurryXL_V160"). This is
+    // the "warm" set — checkpoints resident in pinned host RAM, reloadable to
+    // VRAM without a disk read. Matches the checkpoint `label` convention used
+    // in the /status loaded_models entries, so the bot can score warm vs cold.
+    std::vector<std::string> resident_labels() const;
     std::size_t max_bytes() const { return max_bytes_; }
     void set_max_bytes(std::size_t b);
 

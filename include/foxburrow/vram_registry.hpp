@@ -47,6 +47,42 @@
 
 namespace foxburrow {
 
+class VRAMRegistry;
+
+// RAII handle for a transient VRAM reservation — the activation / cuDNN
+// workspace bytes an in-flight stage is about to allocate. While alive it
+// holds those bytes in the registry's deterministic ledger so concurrent
+// admission on the SAME device (the other runner thread, a cross-thread aux
+// load) sees them and won't double-commit the card past its budget. Released
+// automatically when the stage scope exits. Move-only.
+//
+// This is the mechanism that replaces the old racy "read cudaMemGetInfo free,
+// hope nobody else allocates" admission: reservations make the in-flight peak
+// VISIBLE to the ledger between the headroom check and the actual alloc.
+class VRAMReservation {
+public:
+    VRAMReservation() = default;
+    VRAMReservation(VRAMRegistry* reg, std::size_t bytes)
+        : reg_(reg), bytes_(bytes) {}
+    VRAMReservation(VRAMReservation&& o) noexcept
+        : reg_(o.reg_), bytes_(o.bytes_) { o.reg_ = nullptr; o.bytes_ = 0; }
+    VRAMReservation& operator=(VRAMReservation&& o) noexcept {
+        if (this != &o) { release(); reg_ = o.reg_; bytes_ = o.bytes_;
+                          o.reg_ = nullptr; o.bytes_ = 0; }
+        return *this;
+    }
+    VRAMReservation(const VRAMReservation&) = delete;
+    VRAMReservation& operator=(const VRAMReservation&) = delete;
+    ~VRAMReservation() { release(); }
+
+    std::size_t bytes() const { return bytes_; }
+
+private:
+    void release();   // defined in vram_registry.cpp (needs full VRAMRegistry)
+    VRAMRegistry* reg_ = nullptr;
+    std::size_t   bytes_ = 0;
+};
+
 class VRAMRegistry {
 public:
     using Token = std::uint64_t;
@@ -222,7 +258,77 @@ public:
     std::size_t resident_bytes_for(const std::string& family,
                                    const std::string& label) const;
 
-    // Free / total VRAM via cudaMemGetInfo on this device.
+    // ---- Deterministic VRAM ledger (EXPECTATIONS §2) ----------------------
+    //
+    // The ledger is the SINGLE source of truth for admission/eviction
+    // decisions. It is pure math — no cudaMemGetInfo poll, which races with
+    // concurrent stages on this device and is polluted by the caching pool:
+    //
+    //     available_bytes() = budget_bytes_ − resident_bytes_ − reserved_bytes_
+    //
+    //   • budget_bytes_   — usable capacity = total_vram − (CUDA context +
+    //                       cuDNN workspace + safety margin), measured once at
+    //                       startup. Set via set_budget().
+    //   • resident_bytes_ — sum of all registered entries (measured at load).
+    //   • reserved_bytes_ — transient in-flight activation reservations
+    //                       (VRAMReservation handles), released at stage end.
+    //
+    // cudaMemGetInfo / free_vram() remain ONLY for one-time measurement
+    // (register_entry load delta, startup context probe) and status reporting.
+
+    // Set the deterministic budget. `overhead_bytes` = CUDA context + cuDNN
+    // workspace (already measured at worker startup); `safety_margin_bytes`
+    // absorbs allocator fragmentation + small untracked allocs. budget =
+    // total_vram − overhead − safety. Idempotent; call once per device.
+    void set_budget(std::size_t overhead_bytes, std::size_t safety_margin_bytes);
+
+    std::size_t budget_bytes() const;     // usable cap (0 = unset / non-CUDA)
+    std::size_t reserved_bytes() const;   // transient in-flight reservations
+
+    // PERSISTENT headroom carved out of the budget for an off-ledger pinned
+    // consumer's forward workspace — the tagger. The tagger shares a card with
+    // generation but runs reactively (not through reserve_activation), so
+    // without this its forward OOMs when generation has filled the card. This
+    // is pure accounting (no real allocation): it shrinks available_bytes so
+    // generation admission LEAVES this much physically free, which the tagger
+    // forward then uses — guaranteeing tag jobs never OOM, with NO runtime
+    // eviction (which would be catastrophic against a concurrently-running
+    // gen). Idempotent: keeps the max requested. Set when the tagger pins.
+    void reserve_pinned_workspace(std::size_t bytes);
+    std::size_t pinned_workspace_bytes() const;
+
+    // Deterministic free-for-new-work. budget − resident − reserved, clamped
+    // at 0. Returns SIZE_MAX when no budget is set (non-CUDA / unconfigured),
+    // so callers degrade to "unlimited" rather than "nothing fits".
+    std::size_t available_bytes() const;
+
+    // Admission + reservation, atomic w.r.t. concurrent reserve_activation on
+    // this device. Evicts (two-tier, deterministic) until `room_needed` bytes
+    // are available, then holds `hold_bytes` as a transient reservation and
+    // returns the RAII handle.
+    //
+    //   • room_needed — headroom the stage needs before it runs: the transient
+    //                   activation/workspace peak PLUS any keep components not
+    //                   yet resident (they'll register as resident right after,
+    //                   so they need cleared room now).
+    //   • hold_bytes  — the transient peak to keep reserved for the stage's
+    //                   duration (activation + cuDNN workspace). NOT the keep
+    //                   components — those become resident_bytes_ when loaded.
+    //
+    // Best-effort: if eviction can't reach room_needed (everything else is
+    // pinned/active), it frees what it can and still returns a reservation —
+    // with_oom_recovery is the last-resort net for a genuinely over-subscribed
+    // card, per EXPECTATIONS §3.
+    VRAMReservation reserve_activation(
+        std::size_t room_needed, std::size_t hold_bytes,
+        const std::unordered_set<Token>& hard_active,
+        const std::unordered_set<Token>& soft_active);
+
+    // Called by ~VRAMReservation. Public so the RAII handle can reach it.
+    void release_reservation(std::size_t bytes);
+
+    // Free / total VRAM via cudaMemGetInfo on this device. MEASUREMENT/REPORTING
+    // ONLY — never use for admission/eviction decisions (use available_bytes()).
     std::size_t free_vram() const;
     std::size_t total_vram() const;
 
@@ -244,6 +350,16 @@ private:
     std::atomic<Token> next_token_{1};
     std::unordered_map<Token, InternalEntry> entries_;
     std::size_t     resident_bytes_ = 0;
+    // Deterministic ledger (see set_budget / available_bytes). 0 budget means
+    // "unset" → available_bytes() returns SIZE_MAX (unlimited).
+    std::size_t     budget_bytes_   = 0;
+    std::size_t     reserved_bytes_ = 0;
+    // Persistent off-ledger workspace headroom (tagger). See reserve_pinned_workspace.
+    std::size_t     pinned_workspace_bytes_ = 0;
+    // Serializes reserve_activation so the available-check + eviction +
+    // reservation-commit form one atomic admission step against concurrent
+    // stages on this device.
+    std::mutex      admission_mu_;
     StagePeakMeter  peaks_;
 };
 

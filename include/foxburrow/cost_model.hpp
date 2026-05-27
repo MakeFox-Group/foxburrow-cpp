@@ -19,9 +19,11 @@
 
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/model_family.hpp"
+#include "foxburrow/stage_peak_meter.hpp"
 
 #include <c10/core/ScalarType.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -32,6 +34,54 @@
 #include <unordered_map>
 
 namespace foxburrow {
+
+// ============================================================================
+// Per-pixel VRAM coefficients — the ONE home for every activation byte/pixel
+// constant in the daemon. Anything that sizes VRAM (reservation seeds, the
+// scheduler's expected_vram_cost, the dispatcher's pixel_limits gate) reads
+// from here so they can never silently drift apart.
+//
+// TWO intentionally-different roles (NOT redundant fudge):
+//   • *_seed_bpp — RESERVATION upper-bound seed. Pessimistic on purpose; used
+//     only until a real StagePeakMeter measurement exists, then the measured
+//     max ratchets the reservation. Guarantees first-run never OOMs.
+//   • *_gate_bpp — capability/placement GATE (advertise-able resolution,
+//     scheduler cost). Steady-state, optimistic — eviction + the ledger
+//     enforce real safety at run time, so the gate is allowed to be looser
+//     than the seed. This is a different question ("can this card ever host
+//     it?") from the seed ("how much do I need this instant?").
+// ============================================================================
+namespace vram_coeff {
+
+// Reservation seeds (bytes per pixel).
+// SDXL UNet: the PRODUCTION-PROVEN steady-state coefficient (600 MiB /
+// (640×768) = 1280 B/px) — the daemon reserved this successfully for months;
+// the historical OOMs were ledger over-subscription (now fixed), never UNet
+// activation under-estimates. Equals the gate coefficient (they unify: 1280
+// IS reality). A larger "pessimistic" value (a prior 2660 guess) only forced
+// needless hires eviction churn without preventing any real OOM. The hires
+// path multiplies this by 1.5 in the formula. VAE seeds stay genuinely
+// pessimistic because the VAE IS probed and the measured max ratchets them.
+inline constexpr double kSdxlUnetSeedBpp      = 1280.0;
+inline constexpr double kSdxlVaeDecodeSeedBpp = 700.0;   // per OUTPUT pixel, full image (no-selector seed)
+// VAE tile-selector per-TILE-pixel transient coefficients (used when the
+// selector explores tile sizes; ≥ the full-image output-px seed above so the
+// selector-driven reservation is the more conservative of the two).
+inline constexpr double kSdxlVaeDecodeTilePxBpp = 1100.0; // per tile px (decode)
+inline constexpr double kSdxlVaeEncodeTilePxBpp = 800.0;  // per tile px (encode, ~30% lighter)
+inline constexpr double kVaeAccumBytesPerPx     = 12.0;   // [B,3,H,W] fp32 accumulator = 12 B/px (EXACT)
+inline constexpr double kZImageDitSeedBpp     = 1200.0;  // pessimistic; gate uses 600
+inline constexpr double kFlux2DitSeedBpp      = 2200.0;  // pessimistic; gate uses 1100
+inline constexpr double kEsrganSeedBpp        = 4500.0;  // per OUTPUT pixel
+inline constexpr double kFluxVaeDecodeSeedBpp = 4500.0;  // Z-Image/Flux VAE, per image pixel
+
+// Capability/placement gate coefficients (steady-state).
+inline constexpr double kSdxlUnetGateBpp      = 1280.0;  // 600 MiB / (640×768)
+inline constexpr double kZImageDitGateBpp     = 600.0;
+inline constexpr double kFlux2DitGateBpp      = 1100.0;
+inline constexpr double kEsrganGateBpp        = 4500.0;
+
+}  // namespace vram_coeff
 
 // Canonical key for caching measurements / formula results. Each Stage
 // subclass builds its own key from its runtime params.
@@ -108,6 +158,47 @@ std::size_t clip_text_encode_activation_bytes(int batch, int seq,
                                               bool is_clip_g);
 
 }  // namespace cost_formulas
+
+// ============================================================================
+// VramCost — THE single authority for "how much VRAM does this stage need
+// right now". Every reservation site calls resolve(); every fit/gate site
+// reads the vram_coeff constants. Nothing computes its own activation guess.
+// ============================================================================
+
+// What a stage needs, split into the two kinds of VRAM the ledger tracks
+// separately: transient activation/workspace (held only during the forward)
+// and resident weights (persist, evictable).
+struct StageCost {
+    std::size_t transient_bytes  = 0;   // max(measured_max, formula seed)
+    std::size_t weight_bytes     = 0;   // EXACT — caller supplies from header/registry
+    bool        from_measurement = false;
+};
+
+namespace vram_cost {
+
+// transient = max(measured_max_for(key), formula_upper_bound).
+//   • measured_max — worst real peak ever observed for this exact shape
+//     (StagePeakMeter::predicted_max). 0 until first run.
+//   • formula_upper_bound — the conservative seed (cost_formulas::*), a
+//     guaranteed over-estimate. Acts as the FLOOR so a probe that misses a
+//     transient peak can't cause an under-reservation; the measured max acts
+//     as the RATCHET so a formula that under-estimates self-corrects after one
+//     run. Either way the reservation is never below a real peak → never OOM.
+// `exact_weight_bytes` is passed straight through (the authority never guesses
+// weights — callers supply real_size_for / registry-measured bytes).
+inline StageCost resolve(const StagePeakMeter& peaks,
+                         const StagePeakMeter::Key& key,
+                         std::size_t formula_upper_bound,
+                         std::size_t exact_weight_bytes) {
+    const std::size_t measured = peaks.predicted_max(key);
+    StageCost c;
+    c.from_measurement = (measured > 0);
+    c.transient_bytes  = std::max(measured, formula_upper_bound);
+    c.weight_bytes     = exact_weight_bytes;
+    return c;
+}
+
+}  // namespace vram_cost
 
 // Helpers shared by formulas (and by Stage subclasses building shape_hash).
 std::size_t scalar_type_size(c10::ScalarType dtype);

@@ -77,14 +77,34 @@ UpscaleResult run_upscale(const UpscaleParams& params,
 
     int tile_size = params.tile_size_override;
     if (tile_size == 0) {
-        std::size_t budget = 0;
-        if (device.is_cuda()) {
+        std::size_t budget = SIZE_MAX;
+        auto* reg = device.is_cuda() ? vram_registry_for(device) : nullptr;
+        if (reg) {
+            // Deterministic tile budget from the ledger — NOT a cudaMemGetInfo
+            // poll. The upscale forward runs under with_oom_recovery, which
+            // evicts the co-resident generation models on demand, so the
+            // budget is the ledger free PLUS everything evictable (non-pinned,
+            // excluding the upscaler's own resident weights). 0.90 trims a
+            // sliver for allocator slack on top of the budget's safety margin.
+            std::size_t evictable = 0;
+            for (const auto& e : reg->snapshot()) {
+                if (e.pinned) continue;
+                if (e.token == slot.registry_token) continue;
+                evictable += e.bytes;
+            }
+            const std::size_t avail = reg->available_bytes();
+            if (avail == SIZE_MAX) {
+                budget = SIZE_MAX;   // ledger unconfigured → no tiling cap
+            } else {
+                budget = static_cast<std::size_t>(double(avail + evictable) * 0.90);
+            }
+        } else if (device.is_cuda()) {
+            // No registry (shouldn't happen on a configured worker) — last
+            // resort: a conservative live read so we still pick *some* tiling.
             c10::cuda::CUDAGuard guard(device);
             std::size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             budget = static_cast<std::size_t>(double(free_b) * 0.85);
-        } else {
-            budget = SIZE_MAX;
         }
         tile_size = pick_rrdbnet_tile_size(
             out.model_scale, out.input_h, out.input_w,

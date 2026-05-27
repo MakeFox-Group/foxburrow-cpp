@@ -127,9 +127,13 @@ struct GpuReady {
 
 // Thermal / power telemetry threshold crossing (Step 2 will publish).
 struct GpuThrottle {
-    int  index;
-    int  temperature_c;
-    bool throttling;
+    int         index;
+    int         temperature_c;
+    bool        throttling;
+    // Specific NVML clock-throttle reason(s), comma-joined (e.g.
+    // "hw_thermal", "sw_power_cap", "hw_power_brake"). Empty when clearing
+    // (throttling=false) or when no decodable reason is set.
+    std::string reason;
 };
 
 // --- Pinned host cache (per-NUMA-node) -------------------------------------

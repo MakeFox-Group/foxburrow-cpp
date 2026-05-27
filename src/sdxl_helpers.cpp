@@ -1,5 +1,6 @@
 #include "foxburrow/sdxl_helpers.hpp"
 
+#include "foxburrow/cost_model.hpp"
 #include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/realesrgan.hpp"
@@ -80,7 +81,7 @@ torch::Tensor sdxl_vae_decode_to_image(
     if (tile_size <= 0 && mgr.device().is_cuda()) {
         auto choice = pick_vae_tile_decode(
             mgr.registry(),
-            mgr.free_vram(),
+            mgr.registry().available_bytes(),   // deterministic ledger free, not cudaMemGetInfo
             out_h, out_w,
             sdxl_tile_batch,
             /*active_tokens=*/{mgr.token_vae()});
@@ -90,43 +91,27 @@ torch::Tensor sdxl_vae_decode_to_image(
         selector_peak_bytes = choice.predicted_peak_bytes;
     }
 
-    // Activation prediction for eviction sizing. Three sources, in
-    // precedence order:
-    //   1. Selector's peak (when selector ran) — most accurate, based
-    //      on the same calibration as the tile choice itself.
-    //   2. StagePeakMeter measured value — from a prior run at this
-    //      exact (tile_size, tile_batch) shape.
-    //   3. Conservative seed formula — the old 1400 MiB × ratio × batch
-    //      heuristic, used when neither selector nor meter has data.
-    //
-    // Using the seed alone was causing eviction thrash: the seed
-    // returns ~12 GiB for tile=96 batch=4 (vs the selector's accurate
-    // ~2.8 GiB), forcing evict-and-reload of UNet on every hires VAE
-    // step. Trust the selector first.
-    const std::size_t predicted_vae_activations = [&]{
-        if (selector_peak_bytes > 0) {
-            // Selector's peak already includes weights + accumulator;
-            // subtract those for the activation-only number that
-            // ensure_vram_for_stage expects (it adds weights itself).
-            constexpr std::size_t kWeightsAndAccumGuess = 400ULL * 1024 * 1024;
-            return selector_peak_bytes > kWeightsAndAccumGuess
-                ? selector_peak_bytes - kWeightsAndAccumGuess
-                : selector_peak_bytes;
-        }
-        const auto key = StagePeakMeter::Key{
-            "sdxl:vae_decode",
-            hash_shape({sdxl_tile_size, sdxl_tile_batch})};
-        const std::size_t measured = mgr.registry().peaks().predicted(key);
-        const int tile_pixels = sdxl_tile_size * 8 * sdxl_tile_size * 8;
-        const std::size_t seed = static_cast<std::size_t>(
-            1400.0 * 1024 * 1024 * (double)tile_pixels / (512.0 * 512.0)
-            * sdxl_tile_batch);
-        return measured > 0 ? measured : seed;
-    }();
+    // ONE authority for the transient activation reservation:
+    //   transient = max(measured_max, formula_seed).
+    // The selector's peak (transient-only now — it no longer folds in weights)
+    // is the most shape-accurate first-run seed; when the selector didn't run
+    // (explicit tile), the cost_formulas seed is used. The StagePeakMeter
+    // measured MAX ratchets the reservation above either if a real peak ever
+    // exceeds the seed. No 400 MiB re-derivation, no 1400 MiB heuristic.
+    const StagePeakMeter::Key vae_key{
+        "sdxl:vae_decode", hash_shape({sdxl_tile_size, sdxl_tile_batch})};
+    const std::size_t vae_formula_seed = selector_peak_bytes > 0
+        ? selector_peak_bytes
+        : cost_formulas::sdxl_vae_decode_activation_bytes(
+              out_h / 8, out_w / 8, sdxl_tile_size, sdxl_tile_batch, c10::kHalf);
+    // EXACT VAE weight bytes (header-derived, cached) — replaces the 320 MiB guess.
+    const std::size_t exact_vae_weights = mgr.real_size_for(ComponentKind::VAE);
+    const auto vae_cost = vram_cost::resolve(
+        mgr.registry().peaks(), vae_key, vae_formula_seed, exact_vae_weights);
+    const std::size_t predicted_vae_activations = vae_cost.transient_bytes;
     const std::size_t predicted_vae_bytes =
-        predicted_vae_activations +
-        320ULL * 1024 * 1024 +    // VAE weights
-        256ULL * 1024 * 1024;      // cuDNN workspace headroom
+        predicted_vae_activations + exact_vae_weights +
+        256ULL * 1024 * 1024;      // fixed cuDNN workspace reserve (not a guess)
 
     torch::Device decode_device = mgr.device();
     if (vae_aux_finder) {
@@ -144,11 +129,13 @@ torch::Tensor sdxl_vae_decode_to_image(
     // we should drop, BEFORE starting the decode. Pre-evicting (vs
     // reacting to OOM mid-decode) is the whole point — in-flight conv
     // activations can't be freed once started.
+    // Held across the decode below (which runs outside this if-block).
+    VRAMReservation vram_hold;
     if (decode_device == mgr.device()) {
         for (auto tok : pre_evict_tokens) {
             mgr.registry().unload(tok);
         }
-        mgr.ensure_vram_for_stage(predicted_vae_activations,
+        vram_hold = mgr.ensure_vram_for_stage(predicted_vae_activations,
                                   {ComponentKind::VAE});
     }
 
@@ -368,9 +355,19 @@ EsrganResult sdxl_esrgan_upscale(
     auto slot = global_upscaler_cache().get_slot(upscaler_name, esrgan_dev);
     auto& net = slot.net;
 
+    // CONSERVATIVE budget — this in-pipeline ESRGAN forward is NOT wrapped in
+    // with_oom_recovery (unlike the standalone /upscale op), and it runs with
+    // the generation components (UNet/CLIP/VAE) still resident for the hires
+    // denoise that follows. So the tile selector must size against what is
+    // ACTUALLY free RIGHT NOW — the ledger's available_bytes (budget −
+    // resident − reserved) — NOT the optimistic "if everything were evicted"
+    // available_for_activations, and NOT a cudaMemGetInfo poll. Over-promising
+    // here is what picked tile=1024 on a card with 11.7 GiB resident and
+    // hard-OOM'd on a 534 MiB alloc.
+    auto* esrgan_reg = vram_registry_for(esrgan_dev);
     std::size_t esrgan_budget;
-    if (!ran_remote) {
-        esrgan_budget = mgr.available_for_activations(keep_components);
+    if (esrgan_reg && esrgan_reg->available_bytes() != SIZE_MAX) {
+        esrgan_budget = esrgan_reg->available_bytes();
     } else {
         c10::cuda::CUDAGuard g(esrgan_dev);
         std::size_t free_b = 0, total_b = 0;
@@ -455,7 +452,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
         const int in_w = static_cast<int>(img01.size(3));
         auto choice = pick_vae_tile_encode(
             mgr.registry(),
-            mgr.free_vram(),
+            mgr.registry().available_bytes(),   // deterministic ledger free, not cudaMemGetInfo
             in_h, in_w,
             enc_tile_batch,
             /*active_tokens=*/{mgr.token_vae()});
@@ -465,30 +462,33 @@ torch::Tensor sdxl_vae_encode_to_latent(
         selector_peak_bytes = choice.predicted_peak_bytes;
     }
 
-    // Activation prediction for eviction sizing. Prefer the selector's
-    // peak (when selector ran) over the conservative seed formula —
-    // the seed overestimates by ~3-4× at typical tile sizes, causing
-    // eviction thrash (UNet evicted then immediately reloaded for the
-    // next stage). See the matching comment in sdxl_vae_decode_to_image.
-    const int budget_px = (sdxl_tile_size > 0) ? sdxl_tile_size
-                                               : std::max(static_cast<int>(img01.size(2)),
-                                                          static_cast<int>(img01.size(3)));
-    const std::size_t encode_act_bytes = selector_peak_bytes > 0
-        ? (selector_peak_bytes > 400ULL * 1024 * 1024
-            ? selector_peak_bytes - 400ULL * 1024 * 1024
-            : selector_peak_bytes)
-        : static_cast<std::size_t>(1400.0 * 1024 * 1024
-            * double(budget_px * budget_px) / (512.0 * 512.0) * enc_tile_batch);
+    // ONE authority: transient = max(measured_max, formula_seed). Selector's
+    // (transient-only) peak is the seed when it ran; otherwise the decode
+    // formula, which is ≥ the lighter encode peak so it's a safe upper bound.
+    // measured MAX ratchets. No 400 MiB re-derivation, no 1400 MiB heuristic.
+    const StagePeakMeter::Key enc_key{
+        "sdxl:vae_encode", hash_shape({sdxl_tile_size, enc_tile_batch})};
+    const std::size_t enc_formula_seed = selector_peak_bytes > 0
+        ? selector_peak_bytes
+        : cost_formulas::sdxl_vae_decode_activation_bytes(
+              static_cast<int>(img01.size(2)) / 8, static_cast<int>(img01.size(3)) / 8,
+              sdxl_tile_size, enc_tile_batch, c10::kHalf);
+    const std::size_t exact_vae_weights_enc = mgr.real_size_for(ComponentKind::VAE);
+    const auto enc_cost = vram_cost::resolve(
+        mgr.registry().peaks(), enc_key, enc_formula_seed, exact_vae_weights_enc);
+    const std::size_t encode_act_bytes = enc_cost.transient_bytes;
 
     auto img_pm1 = img01.mul(2.0f).sub(1.0f);
 
+    // Held across the encode below (which runs outside this if-block).
+    VRAMReservation vram_hold;
     if (encode_dev == mgr.device()) {
         // Pre-evict before ensure_vram so the selector's plan actually
         // takes effect (ensure_vram only frees up to a threshold).
         for (auto tok : pre_evict_tokens) {
             mgr.registry().unload(tok);
         }
-        mgr.ensure_vram_for_stage(encode_act_bytes, keep_components);
+        vram_hold = mgr.ensure_vram_for_stage(encode_act_bytes, keep_components);
     }
     report_active_stage(encode_dev, PipelineStage::Encoding);
 
@@ -516,10 +516,22 @@ torch::Tensor sdxl_vae_encode_to_latent(
         bool done = false;
         while (!done) {
             try {
+                // Probe the real peak so vram_cost::resolve ratchets future
+                // encode reservations to measured reality (key matches the
+                // predict key built above on the no-reduction path).
+                StagePeakMeter::Probe probe(
+                    mgr.registry().peaks(),
+                    StagePeakMeter::Key{"sdxl:vae_encode",
+                                        hash_shape({cur_T, cur_B})});
                 z_mean = tiled_vae_encode_mean(vae_ref, img_pm1,
                                                 /*tile=*/cur_T,
                                                 /*overlap=*/tile_overlap,
                                                 /*tile_batch=*/cur_B);
+                if (mgr.device().is_cuda()) {
+                    c10::cuda::CUDAGuard g(mgr.device());
+                    torch::cuda::synchronize(mgr.device().index());
+                }
+                probe.sample();
                 done = true;
             } catch (const c10::OutOfMemoryError& e) {
                 if (!reduce_config()) throw;

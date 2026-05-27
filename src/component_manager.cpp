@@ -481,27 +481,19 @@ std::size_t ComponentManager::real_size_for(ComponentKind k) {
     return cached;
 }
 
-void ComponentManager::ensure_vram_for_stage(std::size_t activation_bytes,
-                                             const std::set<ComponentKind>& keep)
+VRAMReservation ComponentManager::ensure_vram_for_stage(
+    std::size_t activation_bytes, const std::set<ComponentKind>& keep)
 {
-    if (!device_.is_cuda()) return;
-    c10::cuda::CUDAGuard guard(device_);
+    if (!device_.is_cuda()) return {};
 
-    std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
-    spdlog::info("[{}] ensure_vram ENTRY: act={:.0f} MiB free={:.0f} MiB",
-                 device_.str(),
-                 activation_bytes / (1024.0 * 1024.0),
-                 free_b / (1024.0 * 1024.0));
-
-    // Account for components in `keep` that are NOT YET LOADED — we'll
-    // need their bytes too. Otherwise we under-reserve and the load itself
-    // OOMs (which the wrapper would recover from, but predicting up front
-    // avoids the retry cycle and is correct).
+    // Components in `keep` that are NOT YET LOADED need cleared room NOW —
+    // they'll register as resident immediately after this returns. Already-
+    // loaded keep components are tracked by the registry (resident_bytes_), so
+    // the ledger's available_bytes() already accounts for them; don't add them.
     std::size_t unloaded_keep_bytes = 0;
     auto bytes_if_unloaded = [&](ComponentKind k, VRAMRegistry::Token t) {
         if (keep.count(k) == 0) return;
-        if (t != VRAMRegistry::kInvalidToken) return;   // already loaded — registry tracks it
+        if (t != VRAMRegistry::kInvalidToken) return;   // already resident
         unloaded_keep_bytes += real_size_for(k);
     };
     bytes_if_unloaded(ComponentKind::CLIP_L, tok_clip_l_);
@@ -509,47 +501,11 @@ void ComponentManager::ensure_vram_for_stage(std::size_t activation_bytes,
     bytes_if_unloaded(ComponentKind::UNet,   tok_unet_);
     bytes_if_unloaded(ComponentKind::VAE,    tok_vae_);
 
-    const std::size_t needed = activation_bytes + cudnn_workspace_bytes_ + unloaded_keep_bytes;
-    if (free_b >= needed) return;
-
-    // Drain PyTorch's caching allocator FIRST. Prior pipelines (e.g. a
-    // Z-Image run on this card before this SDXL job arrived) can hold
-    // multi-GiB blocks in PyTorch's caching pool even after their
-    // components unloaded from our registry. cudaMemGetInfo reports
-    // those blocks as "used" but emptyCache returns them to the
-    // driver. Without this, we'd skip straight to registry eviction,
-    // find nothing to evict (since the prior pipeline already unloaded
-    // its registered components), and then OOM at the actual
-    // allocation site even though the bytes were sitting in the cache.
-    c10::cuda::CUDACachingAllocator::emptyCache();
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
-    if (free_b >= needed) {
-        spdlog::info("[{}] ensure_vram: emptyCache reclaimed enough — "
-                     "free now {:.1f} MiB (needed {:.1f} MiB)",
-                     device_.str(),
-                     free_b / (1024.0 * 1024.0),
-                     needed / (1024.0 * 1024.0));
-        return;
-    }
-    const std::size_t deficit = needed - free_b;
-
-    // Two-tier active sets — passed to registry::reserve_for so it
-    // does tiered eviction (stale first, current-model second).
-    //
-    //   hard_active = tokens for components in `keep` that are LOADED.
-    //                 The caller explicitly requires these for THIS
-    //                 step. Registry will not evict them under any
-    //                 circumstance.
-    //
-    //   soft_active = OTHER current-model components that are LOADED
-    //                 but not in `keep`. These are preferred-keep
-    //                 because the next stage / next job will likely
-    //                 need them — but evictable if stale-tier alone
-    //                 can't satisfy the deficit.
-    //
-    // OTHER models' components live in the registry as "stale" and
-    // get evicted FIRST, automatically — they're neither hard_active
-    // nor soft_active here.
+    // Two-tier active sets for the registry's eviction:
+    //   hard_active = LOADED keep components — never evict.
+    //   soft_active = OTHER LOADED same-model components — evict only after
+    //                 all stale (other-model) entries are exhausted.
+    // Other models' components are neither set → evicted first.
     std::unordered_set<VRAMRegistry::Token> hard_active;
     std::unordered_set<VRAMRegistry::Token> soft_active;
     auto add_hard = [&](ComponentKind k, VRAMRegistry::Token t) {
@@ -567,9 +523,6 @@ void ComponentManager::ensure_vram_for_stage(std::size_t activation_bytes,
     add_soft(ComponentKind::UNet,   tok_unet_);
     add_soft(ComponentKind::VAE,    tok_vae_);
 
-    // Build a human-readable summary of the "why" — what kinds the
-    // caller passed in `keep`, and the in-flight tok_* state. Saves
-    // the operator a code dive when diagnosing eviction logs.
     std::string keep_summary;
     auto kn = [&](ComponentKind k, const char* name) {
         if (keep.count(k)) {
@@ -583,40 +536,38 @@ void ComponentManager::ensure_vram_for_stage(std::size_t activation_bytes,
     kn(ComponentKind::VAE,    "VAE");
     if (keep_summary.empty()) keep_summary = "<none>";
 
-    spdlog::info("[{}] ensure_vram: deficit {:.1f} MiB for model='{}' keep={{{}}}; "
-                 "need {:.1f} MiB free [act={:.0f} + cudnn={:.0f} + unloaded-keep={:.0f}], "
-                 "have {:.1f} MiB. hard_active={} entr(ies), soft_active={} entr(ies). "
-                 "Asking registry to evict (phase-1: stale; phase-2: same-model fallback)",
-                 device_.str(),
-                 deficit / (1024.0 * 1024.0),
-                 label_, keep_summary,
-                 needed  / (1024.0 * 1024.0),
+    // hold = transient peak kept reserved for the stage (activations + cuDNN
+    //        workspace). room = hold + components about to load.
+    const std::size_t hold = activation_bytes + cudnn_workspace_bytes_;
+    const std::size_t room = hold + unloaded_keep_bytes;
+
+    spdlog::info("[{}] ensure_vram (ledger): model='{}' keep={{{}}} hold={:.0f} MiB "
+                 "[act={:.0f}+cudnn={:.0f}] room={:.0f} MiB [+unloaded-keep={:.0f}] "
+                 "available={:.0f} MiB",
+                 device_.str(), label_, keep_summary,
+                 hold / (1024.0 * 1024.0),
                  activation_bytes / (1024.0 * 1024.0),
                  cudnn_workspace_bytes_ / (1024.0 * 1024.0),
+                 room / (1024.0 * 1024.0),
                  unloaded_keep_bytes / (1024.0 * 1024.0),
-                 free_b  / (1024.0 * 1024.0),
-                 hard_active.size(), soft_active.size());
+                 registry_->available_bytes() / (1024.0 * 1024.0));
 
-    const std::size_t freed = registry_->reserve_for(
-        deficit, hard_active, soft_active);
-    spdlog::info("[{}] ensure_vram: freed {:.1f} MiB (deficit was {:.1f} MiB)",
-                 device_.str(),
-                 freed / (1024.0 * 1024.0),
-                 deficit / (1024.0 * 1024.0));
+    return registry_->reserve_activation(room, hold, hard_active, soft_active);
 }
 
 std::size_t ComponentManager::available_for_activations(
     const std::set<ComponentKind>& keep)
 {
     if (!device_.is_cuda()) return SIZE_MAX;
-    c10::cuda::CUDAGuard guard(device_);
-    std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
 
-    // What's the largest activation budget we could have if we evicted
-    // everything not in `keep`? That's total - (cuda_ctx + cudnn +
-    // bytes_of(keep)). bytes_of(keep) is measured from the registry if the
-    // components are loaded; falls back to real_size_for if not.
+    // Largest activation budget achievable if we evicted everything NOT in
+    // `keep`. Deterministic from the ledger budget (= total − CUDA ctx −
+    // safety margin), no cudaMemGetInfo poll: budget − cuDNN workspace −
+    // bytes_of(keep). bytes_of(keep) is the registry-measured size if loaded,
+    // else the header-derived real_size_for.
+    const std::size_t budget = registry_->budget_bytes();
+    if (budget == 0) return SIZE_MAX;   // ledger unconfigured → treat as unlimited
+
     std::size_t keep_bytes = 0;
     auto bytes_of = [&](ComponentKind k, VRAMRegistry::Token t) -> std::size_t {
         if (t != VRAMRegistry::kInvalidToken) {
@@ -632,12 +583,9 @@ std::size_t ComponentManager::available_for_activations(
     if (keep.count(ComponentKind::UNet))   keep_bytes += bytes_of(ComponentKind::UNet,   tok_unet_);
     if (keep.count(ComponentKind::VAE))    keep_bytes += bytes_of(ComponentKind::VAE,    tok_vae_);
 
-    // Approximate CUDA-context overhead as 200 MiB (we don't have a measured
-    // value here; ensure_vram_for_stage is the authoritative path).
-    constexpr std::size_t ctx = 200ULL * 1024 * 1024;
-    const std::size_t reserved = ctx + cudnn_workspace_bytes_ + keep_bytes;
-    if (total_b <= reserved) return 0;
-    return total_b - reserved;
+    const std::size_t reserved = cudnn_workspace_bytes_ + keep_bytes;
+    if (budget <= reserved) return 0;
+    return budget - reserved;
 }
 
 }  // namespace foxburrow

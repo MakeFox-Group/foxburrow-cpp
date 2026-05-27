@@ -34,7 +34,22 @@ std::size_t StagePeakMeter::predicted(const Key& key) const {
     // The predictor returns the EWMA *floor* below which we'd be guessing
     // optimistically. We add 10% headroom over the EWMA to absorb routine
     // variance; for the worst-case max, callers can read snapshot().
+    // DIAGNOSTIC ONLY — reservations must use predicted_max (never the EWMA
+    // average, which by definition sits below ~half the observed peaks).
     return static_cast<std::size_t>(it->second.ewma_peak_bytes * 1.10);
+}
+
+std::size_t StagePeakMeter::predicted_max(const Key& key) const {
+    // Worst-case observed peak for this (stage, shape). This — not the EWMA —
+    // is the authority for VRAM reservations: it is the largest real demand
+    // ever measured for this exact shape, so reserving it can never sit below
+    // a peak we've already seen. The cudaMemGetInfo free-delta the Probe
+    // measures is, if anything, an OVER-estimate (a concurrent stage's alloc
+    // only lowers free → raises the measured peak), so this is conservative.
+    std::shared_lock lk(mu_);
+    auto it = samples_.find(key);
+    if (it == samples_.end()) return 0;
+    return it->second.max_peak_bytes;
 }
 
 void StagePeakMeter::commit(const Key& key, std::size_t observed_peak_bytes) {

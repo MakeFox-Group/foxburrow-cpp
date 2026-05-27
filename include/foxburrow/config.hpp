@@ -131,6 +131,14 @@ struct DefaultsConfig {
     // 256 MiB suits typical SDXL/Z-Image conv stacks at fp16; bump higher if
     // you hit OOM during a forward pass.
     int cudnn_workspace_mib   = 256;
+    // Safety margin held out of the deterministic VRAM ledger budget per GPU
+    // (budget = total − CUDA context − this). Absorbs caching-allocator
+    // fragmentation ("reserved but unallocated" blocks) and small untracked
+    // allocations so the ledger never admits a stage the card can't physically
+    // hold. 768 MiB matches the worst fragmentation observed on the live fleet
+    // (≈640 MiB). Raise if forwards still OOM at the budget edge; lower to
+    // claw back residency headroom on a card that never fragments.
+    int vram_safety_margin_mib = 768;
     int max_input_edge        = 4096;
     int max_output_edge       = 4096;
     // DeepCache (SDXL UNet block-level feature caching). interval ≤ 1

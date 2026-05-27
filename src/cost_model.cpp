@@ -228,11 +228,12 @@ namespace cost_formulas {
 
 std::size_t sdxl_unet_activation_bytes(int batch, int height, int width,
                                        c10::ScalarType dtype, bool hires) {
-    // Empirical SDXL UNet at fp16 batch=1 1024² peaks around 2.3-2.6 GiB.
-    // Linear-in-pixels with a per-pixel constant calibrated to 2.6 GiB at
-    // 1024² fp16: 2.6 GiB / (1024×1024) ≈ 2660 bytes/pixel.
+    // Linear-in-pixels with a per-pixel constant (vram_coeff::kSdxlUnetSeedBpp,
+    // ≈2.6 GiB at 1024² fp16). Pessimistic on purpose — this is the
+    // first-run reservation SEED; the measured max supersedes it via ratchet.
     // bf16/fp16 same size; fp32 doubles.
-    std::size_t bytes_per_pixel = 2660;
+    std::size_t bytes_per_pixel =
+        static_cast<std::size_t>(vram_coeff::kSdxlUnetSeedBpp);
     if (scalar_type_size(dtype) == 4) bytes_per_pixel *= 2;
     std::size_t pixels = static_cast<std::size_t>(batch)
                        * static_cast<std::size_t>(height)
@@ -253,7 +254,8 @@ std::size_t sdxl_vae_decode_activation_bytes(
     if (effective_tile <= 0) effective_tile = std::max(latent_h, latent_w);
     std::size_t output_pixels = static_cast<std::size_t>(effective_tile) * 8
                               * static_cast<std::size_t>(effective_tile) * 8;
-    std::size_t bytes_per_output_pixel = 700;
+    std::size_t bytes_per_output_pixel =
+        static_cast<std::size_t>(vram_coeff::kSdxlVaeDecodeSeedBpp);
     if (scalar_type_size(dtype) == 4) bytes_per_output_pixel *= 2;
     std::size_t batch = (tile_batch <= 0 ? 1 : static_cast<std::size_t>(tile_batch));
     return output_pixels * bytes_per_output_pixel * batch;

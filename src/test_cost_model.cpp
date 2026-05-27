@@ -179,6 +179,37 @@ void test_resolve_returns_zero_when_no_formula() {
     EXPECT_EQ_SZ(v, 0);
 }
 
+// The NEW authority: transient = max(measured_max, formula seed); weights pass
+// through exact; from_measurement flips once a peak is observed. This is the
+// never-OOM contract — the reservation can never sit below the formula floor
+// (robust to a probe that misses a peak) nor below a real observed peak.
+void test_vram_cost_resolve_never_below_max_or_formula() {
+    foxburrow::StagePeakMeter meter(torch::Device(torch::kCPU));
+    foxburrow::StagePeakMeter::Key key{"test:op", 0xABCDEF};
+
+    // No measurement yet → formula seed wins; weights pass through.
+    auto c1 = foxburrow::vram_cost::resolve(meter, key, /*formula=*/1000, /*weight=*/500);
+    EXPECT_EQ_SZ(c1.transient_bytes, 1000);
+    EXPECT_EQ_SZ(c1.weight_bytes, 500);
+    EXPECT(!c1.from_measurement);
+
+    // Measured max BELOW the formula → formula FLOOR holds (never under-reserve).
+    meter.commit(key, 800);
+    auto c2 = foxburrow::vram_cost::resolve(meter, key, 1000, 500);
+    EXPECT_EQ_SZ(c2.transient_bytes, 1000);
+    EXPECT(c2.from_measurement);
+
+    // Measured max ABOVE the formula → measured RATCHETS the reservation up.
+    meter.commit(key, 1500);
+    auto c3 = foxburrow::vram_cost::resolve(meter, key, 1000, 500);
+    EXPECT_EQ_SZ(c3.transient_bytes, 1500);
+
+    // commit takes the MAX, so a later smaller observation can't lower it.
+    meter.commit(key, 900);
+    auto c4 = foxburrow::vram_cost::resolve(meter, key, 1000, 500);
+    EXPECT_EQ_SZ(c4.transient_bytes, 1500);
+}
+
 }  // namespace
 
 int main() {
@@ -191,6 +222,7 @@ int main() {
     test_measurement_store_lifecycle();
     test_resolve_uses_measurement_then_formula();
     test_resolve_returns_zero_when_no_formula();
+    test_vram_cost_resolve_never_below_max_or_formula();
 
     if (failures == 0) {
         std::printf("test_cost_model: ALL PASS\n");

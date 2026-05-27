@@ -134,6 +134,18 @@ std::size_t FileCache::entry_count() const {
     return entries_.size();
 }
 
+std::vector<std::string> FileCache::resident_labels() const {
+    std::lock_guard lock(mu_);
+    std::vector<std::string> out;
+    out.reserve(entries_.size());
+    for (const auto& [key, e] : entries_) {
+        // key is the canonical path; the checkpoint label is its filename stem
+        // (matches the loaded_models[].label convention).
+        out.push_back(e.path.stem().string());
+    }
+    return out;
+}
+
 void FileCache::set_max_bytes(std::size_t b) {
     {
         std::lock_guard lock(mu_);

@@ -142,7 +142,8 @@ public:
     // publishes on a real transition. Watchdog (NVML probe / fallback
     // log scan) wires later; explicit setter today lets tests and any
     // future probe drive the catalog event.
-    void                set_throttling(bool throttling, int temperature_c);
+    void                set_throttling(bool throttling, int temperature_c,
+                                        std::string reason = {});
 
     // Start a 5-second NVML poll thread that calls set_throttling with
     // the real driver-reported state. Joined by destructor. Safe to call

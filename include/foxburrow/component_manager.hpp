@@ -137,14 +137,19 @@ public:
     // Return free VRAM in bytes (or SIZE_MAX for CPU).
     std::size_t free_vram() const;
 
-    // Pre-stage hook: ask the registry to make `activation_bytes` of room
-    // available, KEEPING the components in `keep` resident plus any already-
-    // loaded component the caller didn't include in `keep` IF it's currently
-    // active in another stage (caller tracks via tokens). The registry's LRU
-    // picks the lowest-scored non-active non-pinned entries to evict, stops
-    // when enough space is reserved. Replaces the old ad-hoc eviction logic.
-    void ensure_vram_for_stage(std::size_t activation_bytes,
-                               const std::set<ComponentKind>& keep);
+    // Pre-stage hook: reserve room for this stage's transient peak against the
+    // registry's DETERMINISTIC ledger (budget − resident − reserved), evicting
+    // the lowest-scored non-active non-pinned entries as needed. KEEPS the
+    // components in `keep` resident plus any already-loaded component active in
+    // another stage. No cudaMemGetInfo poll — the math is exact and race-free.
+    //
+    // Returns an RAII VRAMReservation that holds the transient activation +
+    // cuDNN-workspace bytes in the ledger for the stage's duration. The CALLER
+    // MUST keep it alive across the forward (e.g. `auto resv = ...;`) so a
+    // concurrent stage on this device sees the in-flight peak. Discarding it
+    // immediately reopens the over-subscription race this design closes.
+    [[nodiscard]] VRAMReservation ensure_vram_for_stage(
+        std::size_t activation_bytes, const std::set<ComponentKind>& keep);
 
     // Bytes available for activations IF only the components in `keep` were
     // resident on this device. Used by the pipeline to decide whether a

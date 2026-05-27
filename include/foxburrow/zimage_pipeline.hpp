@@ -82,8 +82,10 @@ public:
     // two-tier policy (hard_active = components in `keep` that are
     // loaded; soft_active = OTHER loaded Z-Image components, allowed
     // to evict only if the stale tier can't satisfy the deficit).
-    void ensure_vram_for_stage(std::size_t activation_bytes,
-                               const std::set<Component>& keep);
+    // Returns an RAII VRAMReservation holding the transient activation peak in
+    // the ledger; the caller MUST keep it alive across the forward.
+    [[nodiscard]] VRAMReservation ensure_vram_for_stage(
+        std::size_t activation_bytes, const std::set<Component>& keep);
 
     // ────────────────────────────────────────────────────────────────────
     // Per-stage execution slices. These mirror the phases of the

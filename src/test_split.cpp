@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
     mgr1->set_checkpoint(wf);
 
     spdlog::info("loading CLIPs + UNet on {}", d0.str());
-    mgr0->ensure_vram_for_stage(0, {foxburrow::ComponentKind::CLIP_L,
+    auto _h0 = mgr0->ensure_vram_for_stage(0, {foxburrow::ComponentKind::CLIP_L,
                                     foxburrow::ComponentKind::CLIP_G,
                                     foxburrow::ComponentKind::UNet});
     auto& clip_l = mgr0->get_clip_l();
@@ -192,7 +192,7 @@ int main(int argc, char** argv) {
     auto& unet   = mgr0->get_unet();
 
     spdlog::info("loading VAE on {}", d1.str());
-    mgr1->ensure_vram_for_stage(0, {foxburrow::ComponentKind::VAE});
+    auto _h1 = mgr1->ensure_vram_for_stage(0, {foxburrow::ComponentKind::VAE});
     auto vae = mgr1->get_vae();
 
     foxburrow::global_upscaler_cache().set_dirs({std::filesystem::path(upscaler_dir)});

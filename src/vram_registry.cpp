@@ -265,6 +265,13 @@ std::vector<const EvictCand*> pick_min_subset(
                 }
             }
         }
+        // No subset reaches `need` — the total of everything evictable is
+        // still short. Free EVERYTHING available (best-effort) rather than
+        // nothing: returning {} here was the "freed 0.0 MiB while a STALE
+        // entry sat right there" bug. The caller + OOM-recovery handle the
+        // residual shortfall; giving up 4954 MiB of headroom because it
+        // wasn't the full 8835 MiB only guarantees the next alloc OOMs too.
+        if (best.empty()) return cands;
         return best;
     }
 
@@ -644,6 +651,115 @@ std::size_t VRAMRegistry::total_vram() const {
     std::size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
     return total_b;
+}
+
+// ---- Deterministic VRAM ledger --------------------------------------------
+
+void VRAMRegistry::set_budget(std::size_t overhead_bytes,
+                              std::size_t safety_margin_bytes) {
+    if (!device_.is_cuda()) return;
+    const std::size_t total = total_vram();   // static per device; safe one-time read
+    const std::size_t reserved = overhead_bytes + safety_margin_bytes;
+    std::unique_lock lk(mu_);
+    budget_bytes_ = (total > reserved) ? (total - reserved) : 0;
+    spdlog::info("[{}] vram-registry: budget set — total={:.0f} MiB "
+                 "− overhead={:.0f} MiB − safety={:.0f} MiB = {:.0f} MiB usable",
+                 device_.str(),
+                 total / (1024.0 * 1024.0),
+                 overhead_bytes / (1024.0 * 1024.0),
+                 safety_margin_bytes / (1024.0 * 1024.0),
+                 budget_bytes_ / (1024.0 * 1024.0));
+}
+
+std::size_t VRAMRegistry::budget_bytes() const {
+    std::shared_lock lk(mu_);
+    return budget_bytes_;
+}
+
+std::size_t VRAMRegistry::reserved_bytes() const {
+    std::shared_lock lk(mu_);
+    return reserved_bytes_;
+}
+
+std::size_t VRAMRegistry::available_bytes() const {
+    std::shared_lock lk(mu_);
+    if (budget_bytes_ == 0) return SIZE_MAX;   // unset / non-CUDA → unlimited
+    const std::size_t committed =
+        resident_bytes_ + reserved_bytes_ + pinned_workspace_bytes_;
+    return (budget_bytes_ > committed) ? (budget_bytes_ - committed) : 0;
+}
+
+void VRAMRegistry::reserve_pinned_workspace(std::size_t bytes) {
+    std::unique_lock lk(mu_);
+    if (bytes <= pinned_workspace_bytes_) return;   // keep the max
+    pinned_workspace_bytes_ = bytes;
+    spdlog::info("[{}] vram-registry: pinned workspace headroom set to {:.0f} MiB "
+                 "(carved out of the {:.0f} MiB budget for the off-ledger tagger "
+                 "forward so generation leaves room — tag jobs never OOM)",
+                 device_.str(),
+                 pinned_workspace_bytes_ / (1024.0 * 1024.0),
+                 budget_bytes_ / (1024.0 * 1024.0));
+}
+
+std::size_t VRAMRegistry::pinned_workspace_bytes() const {
+    std::shared_lock lk(mu_);
+    return pinned_workspace_bytes_;
+}
+
+VRAMReservation VRAMRegistry::reserve_activation(
+    std::size_t room_needed, std::size_t hold_bytes,
+    const std::unordered_set<Token>& hard_active,
+    const std::unordered_set<Token>& soft_active)
+{
+    // No budget configured (non-CUDA / unconfigured) → no admission control;
+    // just hand back a no-op reservation so callers stay uniform.
+    if (!device_.is_cuda() || budget_bytes() == 0) {
+        return VRAMReservation(this, 0);
+    }
+
+    // Serialize admission: the available-check, eviction, and reservation
+    // commit must be one atomic step, or two concurrent stages on this device
+    // both read the same headroom and double-commit the card.
+    std::lock_guard<std::mutex> admit(admission_mu_);
+
+    const std::size_t avail = available_bytes();
+    if (room_needed > avail) {
+        const std::size_t deficit = room_needed - avail;
+        spdlog::info("[{}] vram-registry: admission needs {:.1f} MiB, ledger "
+                     "has {:.1f} MiB available (budget {:.1f} − resident {:.1f} "
+                     "− reserved {:.1f}); evicting {:.1f} MiB",
+                     device_.str(),
+                     room_needed / (1024.0 * 1024.0),
+                     avail / (1024.0 * 1024.0),
+                     budget_bytes() / (1024.0 * 1024.0),
+                     bytes_resident() / (1024.0 * 1024.0),
+                     reserved_bytes() / (1024.0 * 1024.0),
+                     deficit / (1024.0 * 1024.0));
+        // reserve_for does the two-tier min-subset eviction + emptyCache.
+        reserve_for(deficit, hard_active, soft_active);
+    }
+
+    // Commit the transient reservation regardless of whether eviction fully
+    // satisfied the deficit — an over-subscribed card still runs the stage
+    // under with_oom_recovery, and the reservation keeps the NEXT admission
+    // honest about what this stage is holding.
+    {
+        std::unique_lock lk(mu_);
+        reserved_bytes_ += hold_bytes;
+    }
+    return VRAMReservation(this, hold_bytes);
+}
+
+void VRAMRegistry::release_reservation(std::size_t bytes) {
+    if (bytes == 0) return;
+    std::unique_lock lk(mu_);
+    reserved_bytes_ = (reserved_bytes_ > bytes) ? (reserved_bytes_ - bytes) : 0;
+}
+
+void VRAMReservation::release() {
+    if (reg_ && bytes_ > 0) reg_->release_reservation(bytes_);
+    reg_ = nullptr;
+    bytes_ = 0;
 }
 
 std::vector<VRAMRegistry::EntrySnapshot> VRAMRegistry::snapshot() const {

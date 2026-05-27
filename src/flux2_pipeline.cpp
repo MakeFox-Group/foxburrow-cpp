@@ -14,6 +14,7 @@
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/cost_model.hpp"
 #include "foxburrow/vram_registry.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -574,6 +575,19 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     // Qwen3 weights are large; the original generate() drops them
     // before loading the DiT. Same here.
     impl_->unload_qwen_inner();
+    // Reserve transient DiT activation against the ledger (one authority).
+    // Held across the sampling loop (function scope). No probe — DiT peak is
+    // mid-loop and freed by return, so the pessimistic seed is the authority.
+    const std::size_t f2_dit_seed = static_cast<std::size_t>(
+        vram_coeff::kFlux2DitSeedBpp * double(req.width) * double(req.height));
+    VRAMReservation dit_hold;
+    if (auto* reg = vram_registry_for(device)) {
+        const StagePeakMeter::Key dit_key{
+            "flux2:dit_denoise", hash_shape({req.height, req.width})};
+        const std::size_t dit_act =
+            vram_cost::resolve(reg->peaks(), dit_key, f2_dit_seed, 0).transient_bytes;
+        dit_hold = ensure_vram_for_stage(dit_act, {Component::DiT});
+    }
     impl_->load_dit();
     const int Hlat = req.height / kVaeStride;
     const int Wlat = req.width  / kVaeStride;
@@ -603,14 +617,36 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
     c10::cuda::CUDAGuard g(impl_->device);
     torch::NoGradGuard ng;
     const auto device = impl_->device;
-    (void)device;
     impl_->load_vae();
     const int Hlat = req.height / kVaeStride;
     const int Wlat = req.width  / kVaeStride;
     auto z = img_lat.transpose(1, 2).contiguous()
              .reshape({1, kInChannels, Hlat, Wlat})
              .to(torch::kFloat32);
-    return impl_->vae->decode(z);
+
+    // Reserve the transient VAE decode peak against the ledger + probe it
+    // (the accumulator is held to end-of-decode, so the probe captures the
+    // real peak and ratchets future reservations). One authority.
+    const std::size_t f2_vae_seed = static_cast<std::size_t>(
+        vram_coeff::kFluxVaeDecodeSeedBpp * double(req.width) * double(req.height));
+    const StagePeakMeter::Key vae_key{
+        "flux2:vae_decode", hash_shape({req.height, req.width})};
+    auto* reg = vram_registry_for(device);
+    VRAMReservation vae_hold;
+    if (reg) {
+        const std::size_t vae_act =
+            vram_cost::resolve(reg->peaks(), vae_key, f2_vae_seed, 0).transient_bytes;
+        vae_hold = ensure_vram_for_stage(vae_act, {Component::VAE});
+    }
+    std::optional<StagePeakMeter::Probe> probe;
+    if (reg) probe.emplace(reg->peaks(), vae_key);
+    auto img = impl_->vae->decode(z);
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard sg(device);
+        torch::cuda::synchronize(device.index());
+    }
+    if (probe) probe->sample();
+    return img;
 }
 
 GeneratedImage Flux2Pipeline::stage_pack_image(const GenerateParams& /*req*/,
@@ -654,15 +690,15 @@ void Flux2Pipeline::unload_vae()    { impl_->unload_vae_inner(); }
 bool Flux2Pipeline::vae_loaded() const { return impl_->vae_loaded; }
 VRAMRegistry::Token Flux2Pipeline::vae_token() const { return impl_->tok_vae; }
 
-void Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
+VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
                                           const std::set<Component>& keep)
 {
-    // Minimal implementation: register the keep set with VRAMRegistry's
-    // reserve_for so it doesn't evict our hot components mid-stage.
-    // A full mirror of ZImagePipeline's two-tier policy can come later;
-    // for v1 we just nudge the registry.
+    // Reserve the transient activation peak against the deterministic ledger
+    // (same machinery as SDXL/Z-Image). hard_active = the keep set's loaded
+    // tokens so they're never evicted mid-stage. Returns an RAII reservation
+    // the caller must hold across the forward.
     auto* reg = vram_registry_for(impl_->device);
-    if (!reg) return;
+    if (!reg) return {};
     std::unordered_set<VRAMRegistry::Token> hard;
     for (auto c : keep) {
         VRAMRegistry::Token tk = VRAMRegistry::kInvalidToken;
@@ -673,7 +709,9 @@ void Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
         }
         if (tk != VRAMRegistry::kInvalidToken) hard.insert(tk);
     }
-    reg->reserve_for(activation_bytes, hard, /*soft_active=*/{});
+    constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
+    const std::size_t hold = activation_bytes + kCudnnWs;
+    return reg->reserve_activation(hold, hold, hard, /*soft_active=*/{});
 }
 
 }  // namespace foxburrow

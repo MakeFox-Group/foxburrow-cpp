@@ -4,6 +4,7 @@
 #include "foxburrow/sdxl_pipeline.hpp"
 
 #include "foxburrow/component_manager.hpp"
+#include "foxburrow/cost_model.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/lora.hpp"
@@ -30,6 +31,48 @@
 namespace foxburrow {
 
 namespace {
+
+// ── Stage VRAM reservations via the ONE authority (vram_cost::resolve) ──────
+// Each returns the TRANSIENT activation bytes to reserve = max(measured_max,
+// pessimistic formula seed). Weight bytes are handled separately by
+// ensure_vram_for_stage (the component is in its keep set, sized via
+// real_size_for). No inline byte guesses.
+//
+// NOTE on probes: UNet denoise / CLIP encode are NOT probed. Their activation
+// peak occurs MID-forward and is freed by the time the call returns, so an
+// end-of-stage cudaMemGetInfo probe would read ~0 (StagePeakMeter::commit
+// ignores 0) — it cannot capture the peak. So the pessimistic formula seed IS
+// the authority here, and it is sound: the seed fits physically (verified at
+// base/batch res), over-reservation at hires is phantom (released at stage
+// end) and harmless with one runner per GPU. VAE decode/encode ARE probed —
+// their accumulator is held to end-of-decode, so the peak is captured. (A
+// future StagePeakMeter using CUDACachingAllocator peak-stats could capture
+// the UNet mid-loop peak too; not needed for the never-OOM contract.)
+
+std::size_t sdxl_unet_activation_reservation(ComponentManager& mgr,
+                                             int width, int height,
+                                             int batch, bool hires) {
+    const std::size_t seed = cost_formulas::sdxl_unet_activation_bytes(
+        batch, height, width, mgr.inference_dtype(), hires);
+    const StagePeakMeter::Key key{
+        "sdxl:unet_denoise", hash_shape({height, width, batch, hires ? 1 : 0})};
+    return vram_cost::resolve(mgr.registry().peaks(), key, seed,
+                              mgr.real_size_for(ComponentKind::UNet)).transient_bytes;
+}
+
+std::size_t sdxl_clip_activation_reservation(ComponentManager& mgr, int batch) {
+    // Conservative seq seed (77×8 ≈ 8 chunks) covers typical prompts; the
+    // measured max ratchets above it for longer prompts after first run. The
+    // formula sums CLIP-L + CLIP-G (both encoders run) and over-counts layers
+    // (not all coexist), so it's a safe upper bound — replaces the old flat
+    // 128 MiB which actually UNDER-sized long multi-chunk prompts.
+    constexpr int kSeedSeq = 77 * 8;
+    const std::size_t seed =
+        cost_formulas::clip_text_encode_activation_bytes(batch, kSeedSeq, mgr.inference_dtype(), false)
+      + cost_formulas::clip_text_encode_activation_bytes(batch, kSeedSeq, mgr.inference_dtype(), true);
+    const StagePeakMeter::Key key{"sdxl:clip_text_encode", hash_shape({batch})};
+    return vram_cost::resolve(mgr.registry().peaks(), key, seed, 0).transient_bytes;
+}
 
 // Convert a vector<int32_t> of token ids into a [1, T] int64 tensor on device.
 torch::Tensor ids_to_tensor(const std::vector<int32_t>& ids, torch::Device device) {
@@ -262,6 +305,14 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     auto upscaler_aux_finder_ = upscaler_aux_finder;
     GenerateParams req = req_in;  // local copy we may patch with auto-detected defaults
     const bool resume_mode = (resume_base_image != nullptr);
+
+    // Transient VRAM reservation held against the deterministic ledger for the
+    // duration of whichever stage is currently running on this card. Each
+    // stage boundary REASSIGNS it (move-assign releases the prior stage's hold,
+    // acquires the new), so exactly one stage's activation peak is reserved at
+    // a time and it stays held across the forward — closing the parallel-job
+    // over-subscription race. Released when this function returns.
+    VRAMReservation vram_hold;
     if (resume_mode && req.hires_upscale <= 1.001f) {
         throw std::invalid_argument(
             "sdxl_generate_impl: resume mode requires hires_upscale > 1.0 "
@@ -320,8 +371,9 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     CLIPLEncoder* clip_l_ptr = nullptr;
     CLIPGEncoder* clip_g_ptr = nullptr;
     if (!can_use_pre) {
-        mgr.ensure_vram_for_stage(/*activation_bytes=*/128ULL * 1024 * 1024,
-                                  {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
+        vram_hold = mgr.ensure_vram_for_stage(
+            sdxl_clip_activation_reservation(mgr, /*batch=*/1),
+            {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
         clip_l_ptr = &mgr.get_clip_l();
         clip_g_ptr = &mgr.get_clip_g();
         for (const auto& [lfile, lscale] : req.resolved_loras) {
@@ -698,14 +750,10 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     }
 
     // ---------- Stage 2: denoise with UNet ----------
-    // UNet activation memory scales roughly with image area. Empirically
-    // ~600 MB at 640x768 fp16 (one step at a time, residuals + attention).
-    {
-        const double pixel_scale = double(req.width * req.height) / (640.0 * 768.0);
-        const std::size_t unet_activations =
-            static_cast<std::size_t>(600.0 * 1024 * 1024 * pixel_scale);
-        mgr.ensure_vram_for_stage(unet_activations, {ComponentKind::UNet});
-    }
+    vram_hold = mgr.ensure_vram_for_stage(
+        sdxl_unet_activation_reservation(mgr, req.width, req.height,
+                                         /*batch=*/1, /*hires=*/false),
+        {ComponentKind::UNet});
     auto& unet = mgr.get_unet();
 
     // Apply UNet LoRAs (lora_unet_*) — the heart of where SDXL LoRAs land.
@@ -1010,15 +1058,18 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             }
             const bool esrgan_will_go_aux = aux_dev.has_value() && *aux_dev != device;
 
-            const std::size_t base_decode_act = static_cast<std::size_t>(
-                1400.0 * 1024 * 1024
-                * double(req.width * req.height) / (512.0 * 512.0));
+            // Cross-GPU placement estimates via the one cost authority's VAE
+            // formula (no 1400 MiB guess). Full-frame decode at the base res;
+            // encode at the budget tile.
+            const std::size_t base_decode_act =
+                cost_formulas::sdxl_vae_decode_activation_bytes(
+                    req.height / 8, req.width / 8, /*tile=*/0, /*batch=*/1, c10::kHalf);
             const int enc_tile_for_budget =
                 (hr_width > 1024 || hr_height > 1024) ? 512 : std::max(hr_width, hr_height);
-            const std::size_t enc_act_per_tile = static_cast<std::size_t>(
-                1400.0 * 1024 * 1024
-                * double(enc_tile_for_budget) * double(enc_tile_for_budget)
-                / (512.0 * 512.0));
+            const std::size_t enc_act_per_tile =
+                cost_formulas::sdxl_vae_decode_activation_bytes(
+                    enc_tile_for_budget / 8, enc_tile_for_budget / 8,
+                    /*tile=*/0, /*batch=*/1, c10::kHalf);
             // Smallest ESRGAN tile we'd ever try: 128 (+ 20 pad) at batch=1.
             const std::size_t esrgan_min_act = estimate_rrdbnet_peak_bytes(
                 /*tile_in=*/148, /*batch=*/1, /*scale=*/2);
@@ -1101,7 +1152,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                               .div(255.0f)
                               .clamp(0.0f, 1.0f);
             } else {
-                mgr.ensure_vram_for_stage(base_decode_act, keep_decode);
+                vram_hold = mgr.ensure_vram_for_stage(base_decode_act, keep_decode);
                 auto vae_dec = mgr.get_vae();
                 auto z_for_dec = x_final.to(torch::kFloat32) / kSDXLScalingFactor;
                 auto img = vae_dec->decode(z_for_dec);  // [1,3,H,W] in [-1,1]
@@ -1247,10 +1298,10 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         //    branch evicted it for the encode.
         {
             mgr.unload_vae();
-            const double pixel_scale = double(hr_width * hr_height) / (640.0 * 768.0);
-            const std::size_t unet_activations =
-                static_cast<std::size_t>(600.0 * 1024 * 1024 * pixel_scale);
-            mgr.ensure_vram_for_stage(unet_activations, {ComponentKind::UNet});
+            vram_hold = mgr.ensure_vram_for_stage(
+                sdxl_unet_activation_reservation(mgr, hr_width, hr_height,
+                                                 /*batch=*/1, /*hires=*/true),
+                {ComponentKind::UNet});
             (void)mgr.get_unet();   // rebind the lambda's UNet reference
             // Re-apply LoRAs onto the reloaded UNet (the unload/reload cycle
             // lost the prior in-place patch).
@@ -1353,6 +1404,11 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         return out;
     }
 
+    // Transient ledger reservation, reassigned at each stage boundary; held
+    // across the forward, released on return (incl. exception unwind). See the
+    // matching declaration in sdxl_generate_impl.
+    VRAMReservation vram_hold;
+
     // Patch all reqs with auto-detected prediction/zsnr (identical across the
     // batch by can_batch contract; do it once on a representative).
     std::vector<GenerateParams> reqs = reqs_in;
@@ -1385,8 +1441,9 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
                  N, reqs[0].width, reqs[0].height, reqs[0].steps);
 
     // ---------- Stage 1: text encoding for all N requests ----------
-    mgr.ensure_vram_for_stage(/*activation_bytes=*/128ULL * 1024 * 1024,
-                              {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
+    vram_hold = mgr.ensure_vram_for_stage(
+        sdxl_clip_activation_reservation(mgr, /*batch=*/N),
+        {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
     auto& clip_l = mgr.get_clip_l();
     auto& clip_g = mgr.get_clip_g();
 
@@ -1502,13 +1559,10 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     x = x.to(dtype);
 
     // ---------- Stage 2: batched denoise ----------
-    // Activation memory scales with (pixels * batch).
-    {
-        const double pixel_scale = double(reqs[0].width * reqs[0].height) / (640.0 * 768.0);
-        const std::size_t unet_activations =
-            static_cast<std::size_t>(600.0 * 1024 * 1024 * pixel_scale * N);
-        mgr.ensure_vram_for_stage(unet_activations, {ComponentKind::UNet});
-    }
+    vram_hold = mgr.ensure_vram_for_stage(
+        sdxl_unet_activation_reservation(mgr, reqs[0].width, reqs[0].height,
+                                         /*batch=*/N, /*hires=*/false),
+        {ComponentKind::UNet});
     auto& unet = mgr.get_unet();
     foxburrow::clear_loras(*unet);  // apply exactly this batch's set
     for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
@@ -1581,26 +1635,34 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // ---------- Stage 3: batched VAE decode ----------
     const int sdxl_tile_size = reqs[0].vae_tile_size > 0 ? reqs[0].vae_tile_size : 64;
     const int sdxl_tile_batch = std::max(1, reqs[0].vae_tile_batch);
+    const StagePeakMeter::Key batch_vae_key{
+        "sdxl:vae_decode_batch",
+        hash_shape({sdxl_tile_size, sdxl_tile_batch, N})};
     {
-        const int tile_pixels = sdxl_tile_size * 8 * sdxl_tile_size * 8;
-        const std::size_t seed =
-            static_cast<std::size_t>(1400.0 * 1024 * 1024
-                * double(tile_pixels) / (512.0 * 512.0) * N * sdxl_tile_batch);
-        // Cold-start seed; the StagePeakMeter overrides this once we've
-        // observed one batch decode at this shape.
-        const auto key = StagePeakMeter::Key{
-            "sdxl:vae_decode_batch",
-            hash_shape({sdxl_tile_size, sdxl_tile_batch, N})};
-        const std::size_t measured = mgr.registry().peaks().predicted(key);
-        const std::size_t vae_activations = measured > 0 ? measured : seed;
-        mgr.ensure_vram_for_stage(vae_activations, {ComponentKind::VAE});
+        // ONE authority: max(measured_max, formula seed). N images in flight →
+        // effective tile_batch = N × per-image tile_batch.
+        const std::size_t seed = cost_formulas::sdxl_vae_decode_activation_bytes(
+            reqs[0].height / 8, reqs[0].width / 8, sdxl_tile_size,
+            N * sdxl_tile_batch, c10::kHalf);
+        const auto cost = vram_cost::resolve(
+            mgr.registry().peaks(), batch_vae_key, seed,
+            mgr.real_size_for(ComponentKind::VAE));
+        vram_hold = mgr.ensure_vram_for_stage(cost.transient_bytes, {ComponentKind::VAE});
     }
     auto z_for_vae = x_final.to(torch::kFloat32) / kSDXLScalingFactor;
     auto vae = mgr.get_vae();
     sync_unet_dev();   // sync before timing the VAE
     auto t_vae0 = std::chrono::steady_clock::now();
-    auto img = tiled_vae_decode(vae, z_for_vae, sdxl_tile_size, reqs[0].vae_tile_overlap, sdxl_tile_batch);  // [N, 3, H, W]
-    sync_unet_dev();
+    torch::Tensor img;
+    {
+        // Probe the real batch-decode peak so the reservation ratchets to
+        // measured reality next time (key matches the predict key above —
+        // fixes the old "predict a key no probe ever commits" dead path).
+        StagePeakMeter::Probe probe(mgr.registry().peaks(), batch_vae_key);
+        img = tiled_vae_decode(vae, z_for_vae, sdxl_tile_size, reqs[0].vae_tile_overlap, sdxl_tile_batch);  // [N, 3, H, W]
+        sync_unet_dev();
+        probe.sample();
+    }
     auto t_vae1 = std::chrono::steady_clock::now();
     spdlog::info("[batch] VAE decode: {} ms",
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_vae1 - t_vae0).count());
@@ -1723,8 +1785,9 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     if (detect_regional_keywords(req.positive_prompt)) {
         return out;   // fall back
     }
-    mgr_.ensure_vram_for_stage(/*activation_bytes=*/128ULL * 1024 * 1024,
-                               {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
+    auto vram_hold = mgr_.ensure_vram_for_stage(
+        sdxl_clip_activation_reservation(mgr_, /*batch=*/1),
+        {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
     auto& clip_l = mgr_.get_clip_l();
     auto& clip_g = mgr_.get_clip_g();
     foxburrow::clear_loras(*clip_l);  // apply exactly this request's set

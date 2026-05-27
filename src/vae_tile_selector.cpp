@@ -1,5 +1,7 @@
 #include "foxburrow/vae_tile_selector.hpp"
 
+#include "foxburrow/cost_model.hpp"   // vram_coeff coefficient home
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -52,13 +54,17 @@ double reload_cost_ms(std::size_t bytes) {
 //   T=128 (1024 px tile) → ~1150 MiB per slot
 //   T=256 (2048 px tile) → ~4600 MiB per slot
 //
-// Scales roughly as (T*8)². We use 1100 bytes per output-pixel as the
-// per-tile peak, calibrated to measurements. Plus the persistent
-// accumulator buffer (image-size × 3 × fp32) and weights (~320 MiB).
-constexpr double kDecodeBytesPerPx = 1100.0;
-constexpr double kEncodeBytesPerPx = 800.0;    // encoder ~30% lighter
-constexpr std::size_t kVaeWeightsBytes = 320ULL * 1024 * 1024;
-constexpr std::size_t kAccumBytesPerPx = 12;   // [B,3,H,W] fp32 = 12 B/px
+// Scales roughly as (T*8)². Per-tile-px coefficients + the persistent
+// accumulator buffer (image-size × 3 × fp32) come from the ONE coefficient
+// home (vram_coeff). peak_*_bytes return TRANSIENT activation only — VAE
+// WEIGHTS are deliberately excluded: the ledger's available_bytes already
+// nets out the resident VAE, and ensure_vram_for_stage adds the weight bytes
+// (exact, real_size_for) itself via its unloaded-keep accounting. Folding a
+// weight constant in here too would double-count (the bug that drove the old
+// `selector_peak − 400 MiB guess` re-derivation in sdxl_helpers).
+constexpr double kDecodeBytesPerPx = vram_coeff::kSdxlVaeDecodeTilePxBpp;
+constexpr double kEncodeBytesPerPx = vram_coeff::kSdxlVaeEncodeTilePxBpp;
+constexpr double kAccumBytesPerPx  = vram_coeff::kVaeAccumBytesPerPx;
 
 // Tiles are not required to be square: the nominal latent edge `T` is
 // clamped independently per axis to the image's latent extent (matching
@@ -89,9 +95,9 @@ std::size_t peak_decode_bytes(int tile_size_latent, int tile_batch,
         kDecodeBytesPerPx * ct.h_px * ct.w_px);
     const std::size_t batched_peak = per_tile *
         static_cast<std::size_t>(std::max(1, tile_batch));
-    const std::size_t accum = kAccumBytesPerPx *
-        static_cast<std::size_t>(out_h) * out_w;
-    return batched_peak + accum + kVaeWeightsBytes;
+    const std::size_t accum = static_cast<std::size_t>(
+        kAccumBytesPerPx * static_cast<double>(out_h) * out_w);
+    return batched_peak + accum;   // TRANSIENT only — weights handled by ensure_vram
 }
 
 std::size_t peak_encode_bytes(int tile_size_latent, int tile_batch,
@@ -101,9 +107,9 @@ std::size_t peak_encode_bytes(int tile_size_latent, int tile_batch,
         kEncodeBytesPerPx * ct.h_px * ct.w_px);
     const std::size_t batched_peak = per_tile *
         static_cast<std::size_t>(std::max(1, tile_batch));
-    const std::size_t accum = kAccumBytesPerPx *
-        static_cast<std::size_t>(in_h / 8) * (in_w / 8) * 4;   // [B,4,H/8,W/8] fp32 = 16 B/px
-    return batched_peak + accum + kVaeWeightsBytes;
+    const std::size_t accum = static_cast<std::size_t>(
+        kAccumBytesPerPx * static_cast<double>(in_h / 8) * (in_w / 8) * 4);  // [B,4,H/8,W/8] fp32
+    return batched_peak + accum;   // TRANSIENT only — weights handled by ensure_vram
 }
 
 // ── Decode-time model (5080-calibrated) ────────────────────────────

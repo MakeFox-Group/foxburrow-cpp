@@ -1,6 +1,8 @@
 #include "foxburrow/stage_decomposers.hpp"
 
+#include "foxburrow/cost_model.hpp"   // vram_coeff coefficient home
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/image_io.hpp"     // decode_image_bytes (Enhance source stage)
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/png_writer.hpp"
@@ -168,10 +170,16 @@ constexpr int kSlotImageBytes = 0;  // shared slot id for image tensors
 // resident the VRAMRegistry's measured `bytes` supersedes our estimate
 // (per §2 "real residency must be measured via cudaMemGetInfo delta").
 
-constexpr double kSdxlActivationBytesPerPixel  = 1280.0;
-constexpr double kEsrganActivationBytesPerPixel = 4500.0;
-constexpr double kZImageActivationBytesPerPixel = 600.0;
-constexpr double kFlux2ActivationBytesPerPixel  = 1100.0;
+// Placement-GATE coefficients sourced from the ONE coefficient home
+// (vram_coeff). These are the capability/advertise gate (steady-state) — the
+// scheduler decides "can this card host the job?"; real run-time safety is
+// enforced by the ledger reservation + eviction, which use the pessimistic
+// *_seed_bpp. Sourcing both from vram_coeff guarantees gate and seed can't
+// silently drift into an "advertise a fit the reservation can't honor" gap.
+constexpr double kSdxlActivationBytesPerPixel  = vram_coeff::kSdxlUnetGateBpp;
+constexpr double kEsrganActivationBytesPerPixel = vram_coeff::kEsrganGateBpp;
+constexpr double kZImageActivationBytesPerPixel = vram_coeff::kZImageDitGateBpp;
+constexpr double kFlux2ActivationBytesPerPixel  = vram_coeff::kFlux2DitGateBpp;
 // Placement-gate activation multiplier. MUST match what the runtime
 // actually reserves (pipeline.cpp ensure_vram_for_stage uses the raw
 // per-pixel coefficient with NO peak multiplier) and what pixel_limits
@@ -434,6 +442,47 @@ private:
     int width_, height_;
 };
 
+// Enhance / hires-on-a-supplied-image source. When the request carries an
+// init_image (and no inpaint mask) AND hires is on, the supplied image IS the
+// base — there is NO base generation. This stage decodes init_image and hands
+// it straight to ESRGAN, replacing init_latent → denoise_base → vae_decode
+// entirely (no re-roll, no VAE round-trip). It depends on TextEncode purely
+// for ordering, so ctx->encoded is populated before DenoiseHires reads it.
+class SdxlEnhanceSourceStage : public Stage {
+public:
+    SdxlEnhanceSourceStage(JobId jid, SchedulingClass sc, ModelRef m,
+                           OutputRef order_ref, int consumers)
+        : Stage(jid + ".enhance_source", jid, "sdxl_enhance_source",
+                sc, std::move(m))
+    {
+        declare_input(order_ref);                       // TextEncode — ordering only
+        declare_output({kSlotImageBytes, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return 16ull * kMiB;                            // CPU decode; negligible
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        (void)bus.take(inputs()[0].producer_stage_id,
+                       inputs()[0].slot, torch::kCPU);   // wait for TextEncode
+        auto gj  = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        if (req.init_image.empty())
+            throw std::runtime_error("sdxl_enhance_source: no init_image");
+        auto hwc = foxburrow::decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
+        if (hwc.dim() != 3)
+            throw std::runtime_error("sdxl_enhance_source: bad init_image decode");
+        if (hwc.size(2) > 3) hwc = hwc.slice(2, 0, 3).contiguous();
+        foxburrow::GeneratedImage img;
+        img.height = static_cast<int>(hwc.size(0));
+        img.width  = static_cast<int>(hwc.size(1));
+        auto c = hwc.to(torch::kCPU, torch::kUInt8).contiguous();
+        const std::size_t n = static_cast<std::size_t>(img.height) * img.width * 3;
+        img.rgb.assign(c.data_ptr<std::uint8_t>(), c.data_ptr<std::uint8_t>() + n);
+        bus.publish(id(), kSlotImageBytes, tensor_from_image(img), g.device());
+        set_state(StageState::Done);
+    }
+};
+
 // EXPECTATIONS.md §1.3 names this SdxlEsrganStage — it runs the
 // RealESRGAN tile-batched upscale on the base image and bicubic-
 // resizes to the hires target. Pixel-space work; required
@@ -674,6 +723,14 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         return ModelRef{ModelFamily::SDXL, sk, label};
     };
     const bool hires = g.params().hires_upscale > 1.001;
+    // Enhance = hires applied to a SUPPLIED image: the input IS the base, so
+    // there's no base generation — decode it, ESRGAN-upscale, hires-refine.
+    // (Inpaint+hires keeps the masked base pass.) A txt2img+hires request has
+    // no init_image → the normal base-gen + ESRGAN + hires DAG runs (A1111
+    // hires-fix). The discriminator is purely the presence of an input image.
+    const bool enhance = hires
+        && !g.params().init_image.empty()
+        && g.params().init_mask.empty();
 
     const int w = g.params().width;
     const int h = g.params().height;
@@ -709,6 +766,51 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         out.push_back(il);
         out.push_back(dn);
         out.push_back(vd);
+        out.push_back(fin);
+        return out;
+    }
+
+    if (enhance) {
+        // Enhance DAG: the supplied image IS the base. NO init_latent /
+        // denoise_base / vae_decode — decode the input, ESRGAN-upscale it,
+        // then run the hires refine. Matches the old A1111 Enhance exactly
+        // (RealESRGAN_x2plus upscale → img2img refine at hires_denoise).
+        // TextEncode still runs (DenoiseHires reuses its prompts via
+        // ctx->encoded); the source stage orders after it.
+        auto te = std::make_shared<SdxlTextEncodeStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
+            /*consumers=*/1, w, h);
+        auto src = std::make_shared<SdxlEnhanceSourceStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
+            OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1);
+        auto esrgan = std::make_shared<SdxlEsrganStage>(
+            jid, SchedulingClass::GenerateHires,
+            ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
+                     g.params().hires_upscaler},
+            OutputRef{src->id(), kSlotImageBytes},
+            /*consumers=*/1, w, h);
+        auto veh = std::make_shared<SdxlVaeEncodeHiresStage>(
+            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+            OutputRef{esrgan->id(), kSlotImageBytes},
+            /*consumers=*/1, hw, hh);
+        auto dnh = std::make_shared<SdxlDenoiseHiresStage>(
+            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+            OutputRef{veh->id(), kSlotImageBytes},
+            /*consumers=*/1, hw, hh);
+        auto vdf = std::make_shared<SdxlVaeDecodeFinalHiresStage>(
+            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
+            OutputRef{dnh->id(), kSlotImageBytes},
+            /*consumers=*/1);
+        auto fin = std::make_shared<SdxlFinalizeStage>(
+            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+            OutputRef{vdf->id(), kSlotImageBytes});
+        std::vector<std::shared_ptr<Stage>> out;
+        out.push_back(te);
+        out.push_back(src);
+        out.push_back(esrgan);
+        out.push_back(veh);
+        out.push_back(dnh);
+        out.push_back(vdf);
         out.push_back(fin);
         return out;
     }

@@ -1104,6 +1104,16 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     for (const auto& s : resident) mr.push_back(s);
     out["models_resident"] = std::move(mr);
 
+    // "warm" set — checkpoints resident in the pinned-host FileCache (CPU RAM).
+    // These reload to VRAM without a disk read, so the bot scores them above
+    // cold (disk-only) but below hot (already in VRAM, in loaded_models above).
+    // Warm is per-daemon (the file cache is shared across GPUs), hence a flat
+    // top-level list rather than per-GPU. Labels match loaded_models[].label.
+    nlohmann::json warm = nlohmann::json::array();
+    for (const auto& s : dispatcher.checkpoint_cache().resident_labels())
+        warm.push_back(s);
+    out["warm_models"] = std::move(warm);
+
     // LoRA count rather than full list — the bot got the list via the
     // initial inventory frame and tracks deltas. Sending 200k names per
     // tick would saturate.
@@ -3453,6 +3463,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["gpu_index"]     = ev.index;
         f["temperature_c"] = ev.temperature_c;
         f["throttling"]    = ev.throttling;
+        f["reason"]        = ev.reason;   // e.g. "hw_thermal", "sw_power_cap"
         WSManager::get().broadcast({"gpus", "status"}, f.dump());
     });
     bus.subscribe<ConfigReloaded>([](const ConfigReloaded& ev) {

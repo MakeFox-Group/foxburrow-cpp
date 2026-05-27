@@ -1,5 +1,6 @@
 #include "foxburrow/zimage_pipeline.hpp"
 
+#include "foxburrow/cost_model.hpp"
 #include "foxburrow/flow_match_sampler.hpp"
 #include "foxburrow/noise_blend.hpp"
 #include "foxburrow/flux_vae.hpp"
@@ -758,23 +759,13 @@ VRAMRegistry::Token ZImagePipeline::vae_token() const { return impl_->tok_vae; }
 // soft_active is the set of OTHER loaded Z-Image components (preferred-
 // keep — the next stage probably needs them, but evictable as fallback
 // once stale-tier entries can't satisfy the deficit).
-void ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
+VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
                                            const std::set<Component>& keep)
 {
     auto* d = impl_.get();
-    if (!d->device.is_cuda()) return;
-    c10::cuda::CUDAGuard guard(d->device);
-
-    // CRITICAL: drop libtorch's caching-allocator reserves before
-    // reading free VRAM. Without this, blocks that the allocator is
-    // holding (released-but-cached activations from the previous
-    // stage) count as "used" in cudaMemGetInfo, even though no live
-    // tensor references them. The 4070S would otherwise report only
-    // ~3 GiB free right after dit_sample (out of 12 GiB physical),
-    // triggering a spurious eviction → cold reload → next-gen tax.
-    c10::cuda::CUDACachingAllocator::emptyCache();
-    std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
+    if (!d->device.is_cuda()) return {};
+    auto* reg = vram_registry_for(d->device);
+    if (!reg) return {};
 
     // For each Z-Image component in `keep` that's NOT currently loaded,
     // account for its bytes too — we'll need that headroom for the load
@@ -793,16 +784,6 @@ void ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
     bytes_if_unloaded(Component::Qwen3, d->qwen_loaded, d->expected_qwen_bytes);
     bytes_if_unloaded(Component::DiT,   d->dit_loaded,  d->expected_dit_bytes);
     bytes_if_unloaded(Component::VAE,   d->vae_loaded,  d->expected_vae_bytes);
-
-    // 256 MiB cuDNN workspace allowance — matches the SDXL path's
-    // constant and the default in foxburrow.ini's [defaults] section.
-    constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
-    const std::size_t needed = activation_bytes + kCudnnWs + unloaded_keep_bytes;
-    if (free_b >= needed) return;
-    const std::size_t deficit = needed - free_b;
-
-    auto* reg = vram_registry_for(d->device);
-    if (!reg) return;
 
     // Build hard/soft active sets from the live tokens.
     std::unordered_set<VRAMRegistry::Token> hard_active;
@@ -824,23 +805,22 @@ void ZImagePipeline::ensure_vram_for_stage(std::size_t activation_bytes,
         add("VAE",   keep.count(Component::VAE));
         return s.empty() ? std::string("<none>") : s;
     }();
-    spdlog::info("[{}] ensure_vram (zimage): deficit {:.1f} MiB keep={{{}}}; "
-                 "need {:.1f} MiB free [act={:.0f} + cudnn=256 + unloaded-keep={:.0f}], "
-                 "have {:.1f} MiB. hard_active={} entr(ies), soft_active={} entr(ies).",
-                 d->device.str(),
-                 deficit / (1024.0 * 1024.0),
-                 keep_summary,
-                 needed  / (1024.0 * 1024.0),
-                 activation_bytes / (1024.0 * 1024.0),
-                 unloaded_keep_bytes / (1024.0 * 1024.0),
-                 free_b  / (1024.0 * 1024.0),
-                 hard_active.size(), soft_active.size());
 
-    const std::size_t freed = reg->reserve_for(deficit, hard_active, soft_active);
-    spdlog::info("[{}] ensure_vram (zimage): freed {:.1f} MiB (deficit was {:.1f} MiB)",
-                 d->device.str(),
-                 freed / (1024.0 * 1024.0),
-                 deficit / (1024.0 * 1024.0));
+    // 256 MiB cuDNN workspace allowance — matches the SDXL path's constant.
+    constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
+    const std::size_t hold = activation_bytes + kCudnnWs;
+    const std::size_t room = hold + unloaded_keep_bytes;
+    spdlog::info("[{}] ensure_vram (zimage, ledger): keep={{{}}} hold={:.0f} MiB "
+                 "[act={:.0f}+cudnn=256] room={:.0f} MiB [+unloaded-keep={:.0f}] "
+                 "available={:.0f} MiB",
+                 d->device.str(), keep_summary,
+                 hold / (1024.0 * 1024.0),
+                 activation_bytes / (1024.0 * 1024.0),
+                 room / (1024.0 * 1024.0),
+                 unloaded_keep_bytes / (1024.0 * 1024.0),
+                 reg->available_bytes() / (1024.0 * 1024.0));
+
+    return reg->reserve_activation(room, hold, hard_active, soft_active);
 }
 
 GeneratedImage ZImagePipeline::generate(const GenerateParams& req) {
@@ -966,6 +946,23 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
 
     auto x = x_init;
 
+    // Reserve the transient DiT activation against the ledger BEFORE loading
+    // the DiT (one authority: max(measured_max, seed); weight/streaming-window
+    // bytes handled by ensure_vram_for_stage via expected_dit_bytes). Held
+    // across the whole sampling loop. No probe: like the SDXL UNet, the DiT
+    // activation peak is mid-loop and freed by the time the call returns, so
+    // an end probe can't capture it — the pessimistic seed is the authority.
+    const std::size_t dit_seed = static_cast<std::size_t>(
+        vram_coeff::kZImageDitSeedBpp * double(req.width) * double(req.height));
+    const StagePeakMeter::Key dit_key{
+        "zimage:dit_denoise", hash_shape({req.height, req.width})};
+    VRAMReservation dit_hold;
+    if (auto* reg = vram_registry_for(device)) {
+        const std::size_t dit_act =
+            vram_cost::resolve(reg->peaks(), dit_key, dit_seed, 0).transient_bytes;
+        dit_hold = ensure_vram_for_stage(dit_act, {Component::DiT});
+    }
+
     // ---- 3) Flow-match Euler sampling ----
     auto& dit = impl_->load_dit();
     // Install Z-Image LoRAs (if any) onto the streamer. Names come from req.loras
@@ -1086,8 +1083,8 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
     // Tuned so 1024×1024 (~4.5 GiB) fits on an 8 GB card after DiT/Qwen3 are
     // unloaded — we saw 1024×1024 succeed on a 4060 Ti with ~7.8 GiB free.
     // Add a 10% safety margin so we don't OOM on first try.
-    constexpr double kFluxVAEBytesPerImagePixel = 4500.0;
-    constexpr double kVAEDecodeSafetyMargin    = 0.90;
+    constexpr double kFluxVAEBytesPerImagePixel = vram_coeff::kFluxVaeDecodeSeedBpp;
+    constexpr double kVAEDecodeSafetyMargin    = 0.90;  // allocator-slack cushion on the tile-fit budget
 
     int tile_lat       = req.vae_tile_size;
     int tile_overlap   = req.vae_tile_overlap;
@@ -1105,8 +1102,16 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
             c10::cuda::CUDAGuard g(device);
             c10::cuda::CUDACachingAllocator::emptyCache();
         }
-        std::size_t free_b = 0, total_b = 0;
-        {
+        // Deterministic ledger free (budget − resident − reserved), NOT a
+        // cudaMemGetInfo poll. The ledger never counts the caching pool as
+        // used, so it reports the true ~8 GiB logical free directly — the
+        // exact pollution the emptyCache above was working around for the old
+        // poll. Fall back to a live read only if the ledger is unconfigured.
+        std::size_t free_b = 0;
+        if (auto* reg = vram_registry_for(device); reg && reg->available_bytes() != SIZE_MAX) {
+            free_b = reg->available_bytes();
+        } else {
+            std::size_t total_b = 0;
             c10::cuda::CUDAGuard g(device);
             cudaMemGetInfo(&free_b, &total_b);
         }
@@ -1141,8 +1146,33 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
                          : std::string("FULL-FRAME"));
     }
 
+    // Reserve the transient decode peak against the ledger (one authority:
+    // max(measured_max, seed)). Held across the decode; weight bytes handled
+    // by ensure_vram_for_stage (VAE in keep). The Flux VAE accumulator is held
+    // to end-of-decode so the probe captures the real peak (unlike DiT).
+    const bool will_tile = (tile_lat > 0 && (tile_lat < Hl || tile_lat < Wl));
+    const std::size_t dec_px = will_tile
+        ? static_cast<std::size_t>(tile_lat * 8) * static_cast<std::size_t>(tile_lat * 8)
+        : static_cast<std::size_t>(8 * Hl) * static_cast<std::size_t>(8 * Wl);
+    const std::size_t vae_seed =
+        static_cast<std::size_t>(kFluxVAEBytesPerImagePixel * static_cast<double>(dec_px));
+    const StagePeakMeter::Key vae_key{
+        "zimage:vae_decode", hash_shape({tile_lat, Hl, Wl})};
+    auto* reg = vram_registry_for(device);
+    VRAMReservation vae_hold;
+    if (reg) {
+        const std::size_t vae_act = vram_cost::resolve(
+            reg->peaks(), vae_key, vae_seed, impl_->expected_vae_bytes).transient_bytes;
+        vae_hold = ensure_vram_for_stage(vae_act, {Component::VAE});
+    }
+
+    // Probe the decode peak (optional — only when a registry exists). The Flux
+    // VAE accumulator is held to end-of-decode so the probe captures the peak.
+    std::optional<StagePeakMeter::Probe> probe;
+    if (reg) probe.emplace(reg->peaks(), vae_key);
+
     torch::Tensor img;
-    if (tile_lat > 0 && (tile_lat < Hl || tile_lat < Wl)) {
+    if (will_tile) {
         spdlog::info("[{}] Flux VAE: tiled decode tile={} (overlap={}) latent={}x{}",
                      device.str(), tile_lat, tile_overlap, Hl, Wl);
         img = tiled_vae_decode(vae, z_for_vae, tile_lat, tile_overlap);
@@ -1155,6 +1185,7 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
     }
+    if (probe) probe->sample();
     return img;
 }
 

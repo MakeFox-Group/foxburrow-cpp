@@ -74,6 +74,16 @@ void usage() {
 }
 
 int main(int argc, char** argv) {
+    // NOTE: do NOT enable PYTORCH_CUDA_ALLOC_CONF=expandable_segments here.
+    // It backs device allocations with the CUDA VMM API, which is
+    // incompatible with this daemon's custom pinned-host → device
+    // cudaMemcpyAsync weight-load path (PinnedSlotPool): it triggers
+    // cudaErrorInvalidValue on the weight copies and escalates to "illegal
+    // memory access" that corrupts the context across all GPUs. The
+    // fragmentation it would address is instead handled by the deterministic
+    // VRAM ledger + targeted emptyCache, not by changing the allocator's
+    // segment strategy. (Verified failing on the live Silver daemon.)
+
     spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");
     // Default info; bump via FOXBURROW_LOG=debug for connection-level traces.
     if (const char* lvl = std::getenv("FOXBURROW_LOG")) {
@@ -417,6 +427,22 @@ int main(int argc, char** argv) {
         spdlog::info("gpu[{}] reserved overhead: cuDNN={:.0f} MiB, CUDA ctx={:.0f} MiB",
                      i, cudnn_ws_bytes / (1024.0 * 1024.0),
                      ctx_bytes / (1024.0 * 1024.0));
+
+        // Seed the deterministic VRAM ledger budget for this device's
+        // registry. Overhead is the CUDA context only — the cuDNN workspace is
+        // transient and reserved per-stage inside the activation hold, so
+        // folding it into the budget too would double-count it. The safety
+        // margin absorbs allocator fragmentation. After this, all admission /
+        // eviction decisions use the ledger (available_bytes), not a racy
+        // cudaMemGetInfo poll. NOTE: `cfg` was std::move'd into `dispatcher`
+        // above, so reach the registry through the dispatcher (worker index ==
+        // device index == per_device_ctx_bytes index), not via cfg.devices.
+        if (auto* reg = dispatcher.vram_registry(static_cast<int>(i))) {
+            const std::size_t safety_bytes =
+                static_cast<std::size_t>(ini.defaults.vram_safety_margin_mib)
+                * 1024ULL * 1024ULL;
+            reg->set_budget(ctx_bytes, safety_bytes);
+        }
     }
     foxburrow::Models::init();
     foxburrow::UpscalerModel::register_factory();

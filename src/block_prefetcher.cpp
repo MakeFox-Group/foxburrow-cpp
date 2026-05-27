@@ -124,8 +124,16 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& sample_block,
     // Larger images would need a bigger reserve; conservative is fine here
     // because we err toward LESS prefetch, not too much.
     constexpr std::size_t kReserveBytes = 1536ULL * 1024 * 1024;
-    std::size_t free_b = 0, total_b = 0;
-    {
+    auto* reg = vram_registry_for(device_);
+    // Prefetch into the DETERMINISTIC ledger free, not a cudaMemGetInfo poll:
+    // available_bytes() already subtracts the in-flight stage's activation
+    // reservation, so prefetched block weights land in room the forward isn't
+    // about to claim. Falls back to a live read if the ledger is unconfigured.
+    std::size_t free_b = 0;
+    if (reg && reg->available_bytes() != SIZE_MAX) {
+        free_b = reg->available_bytes();
+    } else {
+        std::size_t total_b = 0;
         c10::cuda::CUDAGuard g(device_);
         cudaMemGetInfo(&free_b, &total_b);
     }
@@ -133,8 +141,6 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& sample_block,
 
     // Operator's requested upper bound. 0 = no ceiling (let formula pick freely).
     const int max_d = (requested > 0) ? std::min(requested, 6) : 6;
-
-    auto* reg = vram_registry_for(device_);
 
     // Net-benefit scan. Pick the D that maximizes (gain - cost). Walk in
     // increasing order; the first D that exceeds the running max is kept.

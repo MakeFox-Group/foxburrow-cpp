@@ -77,8 +77,8 @@ public:
     // (subkinds qwen3_8b / flux2_dit / flux2_vae).
     enum class Component { Qwen3, DiT, VAE };
 
-    void ensure_vram_for_stage(std::size_t activation_bytes,
-                               const std::set<Component>& keep);
+    [[nodiscard]] VRAMReservation ensure_vram_for_stage(
+        std::size_t activation_bytes, const std::set<Component>& keep);
 
     // Per-stage execution slices, mirroring Z-Image's stage_* layout.
     // Each Stage subclass dispatches into exactly one of these.

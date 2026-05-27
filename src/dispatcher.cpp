@@ -1420,24 +1420,14 @@ Dispatcher::PixelLimits Dispatcher::pixel_limits() const
     // VAE decode tiling, not UNet activations.
     constexpr int          kReferenceEdge       = 1024;
     constexpr std::size_t  kSdxlPixelCeiling    = 8ULL * 1024 * 1024;
-    // One representative SDXL UNet must be resident during the denoise peak
-    // (the scheduler keeps exactly one UNet and evicts everything else), so
-    // it is reserved out of the activation budget. Static — checkpoints vary
-    // a little; ~5.2 GiB covers the largest SDXL UNet. NOT a live value.
-    constexpr std::size_t  kSdxlUnetReserve     = 5200ULL * 1024 * 1024;
-
-    // bytes_per_pixel MUST match the coefficient the UNet denoise stage
-    // ACTUALLY reserves at runtime (pipeline.cpp: 600 MiB at 640×768) and
-    // that the scheduler's expected_vram_cost uses (kSdxlActivationBytesPerPixel
-    // = 1280). i.e. 600 MiB / (640×768) = 1280 B/px. The cost-model's
-    // sdxl_unet_activation_bytes (~2660 B/px) is a deliberately PESSIMISTIC
-    // upper bound for OOM-safety margins, NOT the steady-state reservation —
-    // using it here under-promised by ~2× and rejected 2048² hires that the
-    // 5080 runs comfortably. Self-consistency with the real fit check is the
-    // invariant: a job advertised as fittable predicts activations that fit.
+    // bytes_per_pixel is the capability GATE coefficient (steady-state), from
+    // the one coefficient home. It MUST be the gate value, not the pessimistic
+    // reservation seed: the gate answers "can this card ever host it?" (real
+    // safety is enforced at run time by the ledger reservation + eviction,
+    // which use the *_seed_bpp). Using the seed here under-promised by ~2× and
+    // wrongly rejected hires the card runs fine.
     (void)kReferenceEdge;
-    constexpr double bytes_per_pixel =
-        (600.0 * 1024.0 * 1024.0) / (640.0 * 768.0);   // = 1280.0
+    constexpr double bytes_per_pixel = vram_coeff::kSdxlUnetGateBpp;   // 1280
 
     auto max_pixels_for_kind = [&](const char* op_tag) -> std::size_t {
         std::size_t best = 0;
@@ -1466,7 +1456,17 @@ Dispatcher::PixelLimits Dispatcher::pixel_limits() const
                         .reserved_vram_bytes();
                 } catch (...) { /* singleton race during shutdown */ }
             }
-            const std::size_t fixed = overhead + kSdxlUnetReserve;
+            // Reserve one resident SDXL UNet out of the budget. Use the REAL
+            // largest resident SDXL UNet bytes (measured at load) when present;
+            // else the documented header-fallback constant (ComponentSizes) —
+            // NOT a fresh 5.2 GiB magic number.
+            std::size_t unet_reserve = 0;
+            for (const auto& e : w->vram->snapshot()) {
+                if (e.family == "sdxl" && e.subkind == "unet")
+                    unet_reserve = std::max(unet_reserve, e.bytes);
+            }
+            if (unet_reserve == 0) unet_reserve = ComponentSizes::unet_bytes;
+            const std::size_t fixed = overhead + unet_reserve;
             if (total <= fixed) continue;   // card too small to host SDXL at all
             const std::size_t activation_budget = total - fixed;
             const std::size_t pixels = std::min<std::size_t>(

@@ -92,8 +92,14 @@ public:
     };
 
     // Predicted peak for a stage. Returns 0 if no observation yet — caller
-    // falls back to its own hardcoded seed.
+    // falls back to its own hardcoded seed. EWMA-based — DIAGNOSTIC ONLY.
     std::size_t predicted(const Key& key) const;
+
+    // Worst-case observed peak (max, not average). THE authority for sizing a
+    // VRAM reservation — reserving this can never be below a peak already
+    // seen for this exact shape. Returns 0 if never observed (caller uses the
+    // conservative formula seed instead). See vram_cost::resolve.
+    std::size_t predicted_max(const Key& key) const;
 
     // Convenience overload — uses the string overload for ad-hoc shapes
     // (e.g. when the caller wants the SAME prediction across small shape

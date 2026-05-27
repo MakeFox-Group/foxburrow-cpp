@@ -361,28 +361,21 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // to it, then OOM mid-stage.
         foxburrow::eviction::PlanResult plan;
         double evict_ms = 0.0;
-        // Use the EFFECTIVE free bytes: cudaMemGetInfo's free minus the
-        // overhead Gpu reserves for cuDNN workspace + CUDA context (set
-        // by Gpus::init). Without this subtraction the scorer thinks a
-        // 12 GiB card with 11.5 GiB shown free has 11.5 GiB of activation
-        // headroom — it doesn't, because cuDNN's workspace pool consumes
-        // a chunk that won't show up in the registry. This is what let
-        // SDXL 1024² land on a 4070S (12 GiB) and OOM at VAE decode in
-        // the bench, even though cuda:1 (5080 16 GiB) had real headroom.
-        const std::size_t raw_free   = g.free_vram_bytes();
-        const std::size_t overhead   = g.reserved_vram_bytes();
-        // PyTorch's caching allocator may be holding reserved-but-unallocated
-        // pool memory that the driver reports as "used" but would be returned
-        // to the driver on the next emptyCache. Treat as effectively-free
-        // for placement scoring — otherwise a card whose prior job left a
-        // fat caching pool gets penalized as "full" and the scheduler
-        // reroutes work away from a card that actually has the resident
-        // model we want (UNet+LoRA co-location).
-        const std::size_t cache_reclaim = reclaimable_cache_bytes(g.device());
-        const std::size_t total_free_raw =
-            (raw_free + cache_reclaim > overhead)
-                ? raw_free + cache_reclaim - overhead : 0;
-        const std::size_t free_b = total_free_raw;
+        // Deterministic free-for-new-work from the registry ledger
+        // (budget − resident − reserved), NOT a cudaMemGetInfo poll. The poll
+        // races with the in-flight stage already running on this card and is
+        // polluted by the caching pool; it's what let SDXL 1024² land on a
+        // 4070S and OOM at VAE decode. available_bytes() already nets out the
+        // CUDA context + safety margin (the budget) plus everything resident
+        // and reserved — and it is the EXACT number the admission gate
+        // (reserve_activation) will use, so placement and admission can't
+        // disagree and thrash-evict each other. Caching-pool reclaim no longer
+        // needs special handling: the ledger never counted the pool as
+        // committed, so those bytes are already inside available_bytes().
+        auto* reg = vram_registry_for(g.device());
+        const std::size_t overhead = g.reserved_vram_bytes();
+        const std::size_t free_b   = reg ? reg->available_bytes()
+                                          : g.free_vram_bytes();
         // Already-resident bytes of the REQUESTED model on this GPU.
         // `expected_vram_cost` is the total job footprint (weights +
         // activations); when the weights are ALREADY here we don't have
@@ -393,8 +386,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // co-location (EXPECTATIONS §5).
         std::size_t resident_request_bytes = 0;
         if (!sch.model_ref.label.empty()) {
-            if (auto* reg2 = vram_registry_for(g.device())) {
-                for (const auto& e : reg2->snapshot()) {
+            if (reg) {
+                for (const auto& e : reg->snapshot()) {
                     if (e.label == sch.model_ref.label) {
                         resident_request_bytes += e.bytes;
                     }
@@ -435,7 +428,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // room on demand via reserve_for + emptyCache.
         if (effective_cost > free_b) {
             const std::size_t deficit = effective_cost - free_b;
-            auto* reg = vram_registry_for(g.device());
             if (reg) {
                 std::vector<foxburrow::eviction::Candidate> cands;
                 auto snap = reg->snapshot();
@@ -497,8 +489,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         }
         // Tiny "more free is better" tiebreaker on top — only matters
         // when above ratio penalty is identical (e.g. both cards have
-        // ample headroom).
-        headroom_bias -= static_cast<double>(g.free_vram_bytes())
+        // ample headroom). Uses the same ledger free as the rest of the
+        // scorer, not a separate cudaMemGetInfo poll.
+        headroom_bias -= static_cast<double>(free_b)
                         / (1024.0 * 1024.0 * 1024.0);
 
         const double score =

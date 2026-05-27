@@ -248,11 +248,18 @@ void Gpu::record_error() {
     last_error_at_ = std::chrono::steady_clock::now();
 }
 
-void Gpu::set_throttling(bool throttling, int temperature_c) {
+void Gpu::set_throttling(bool throttling, int temperature_c, std::string reason) {
     temperature_c_.store(temperature_c, std::memory_order_release);
     const bool prev = throttled_.exchange(throttling, std::memory_order_acq_rel);
-    if (prev != throttling && bus_) {
-        bus_->publish(GpuThrottle{index_, temperature_c, throttling});
+    if (prev != throttling) {
+        spdlog::info("[cuda:{}] {} @ {}°C{}", index_,
+                     throttling ? "THROTTLING" : "throttle cleared",
+                     temperature_c,
+                     throttling && !reason.empty() ? " [" + reason + "]" : "");
+        if (bus_) {
+            bus_->publish(GpuThrottle{index_, temperature_c, throttling,
+                                      std::move(reason)});
+        }
     }
 }
 
@@ -272,6 +279,30 @@ void ensure_nvml_init() {
             spdlog::warn("nvml: init failed; GpuThrottle producer disabled");
         }
     });
+}
+
+// Decode the active NVML clock-throttle reason bits into a comma-joined
+// human string (e.g. "hw_thermal", "sw_power_cap,hw_power_brake"). 86°C with
+// "hw_thermal" is a real heat problem; 58°C with "sw_power_cap" is just the
+// card hitting its power limit — same boolean, very different meaning, which
+// is exactly why the specific reason is worth recording.
+std::string decode_throttle_reasons(unsigned long long bits) {
+    struct R { unsigned long long bit; const char* name; };
+    static const R kReasons[] = {
+        { nvmlClocksThrottleReasonSwPowerCap,           "sw_power_cap"   },
+        { nvmlClocksThrottleReasonHwSlowdown,           "hw_slowdown"    },
+        { nvmlClocksThrottleReasonHwThermalSlowdown,    "hw_thermal"     },
+        { nvmlClocksThrottleReasonSwThermalSlowdown,    "sw_thermal"     },
+        { nvmlClocksThrottleReasonHwPowerBrakeSlowdown, "hw_power_brake" },
+        { nvmlClocksThrottleReasonSyncBoost,            "sync_boost"     },
+        { nvmlClocksThrottleReasonDisplayClockSetting,  "display_clock"  },
+    };
+    std::string out;
+    for (const auto& r : kReasons) {
+        if (bits & r.bit) { if (!out.empty()) out += ","; out += r.name; }
+    }
+    if (out.empty() && bits != 0) out = "unknown";   // a bit we don't name
+    return out;
 }
 
 }  // namespace
@@ -362,9 +393,11 @@ void Gpu::start_nvml_probe() {
                 nvmlClocksThrottleReasonGpuIdle
               | nvmlClocksThrottleReasonApplicationsClocksSetting
               | nvmlClocksThrottleReasonNone;
-            const bool throttling =
-                (throttle_reasons & ~kNonThrottle) != 0;
-            set_throttling(throttling, static_cast<int>(temp));
+            const unsigned long long real = throttle_reasons & ~kNonThrottle;
+            const bool throttling = real != 0;
+            set_throttling(throttling, static_cast<int>(temp),
+                           throttling ? decode_throttle_reasons(real)
+                                      : std::string{});
             power_draw_w_.store(static_cast<int>(power_mw / 1000),
                                 std::memory_order_release);
             for (int i = 0; i < 50 && !nvml_stop_.load(std::memory_order_acquire); ++i) {

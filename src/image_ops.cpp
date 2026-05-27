@@ -62,9 +62,36 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
     // AFTER placement.
     torch::Tensor probs;
     if (auto* reg = vram_registry_for(device); reg && device.is_cuda()) {
+        // MEASURE the tagger forward's true transient peak via the caching
+        // allocator's peak stat (captures the mid-forward peak even though it's
+        // freed by return — a free-delta probe would miss it), then set a
+        // PERSISTENT workspace reservation so generation admission leaves this
+        // much physically free on this card. After the first tag job the
+        // reservation guarantees no further tagger OOM; the first job is
+        // covered by with_oom_recovery (the backstop below). No guessed
+        // constant — the tagger's fixed-size input makes the measured peak
+        // stable. (Concurrency only inflates the reading → still safe.)
+        namespace cca = c10::cuda::CUDACachingAllocator;
+        const int didx = device.index();
+        std::size_t before = 0;
+        {
+            c10::cuda::CUDAGuard g(device);
+            before = cca::getDeviceStats(didx).allocated_bytes[0].current;
+            cca::resetPeakStats(didx);
+        }
         probs = with_oom_recovery(device, *reg, /*active=*/{}, [&] {
             return tagger->forward_image(img_hwc, device, c10::kHalf);
         });
+        {
+            c10::cuda::CUDAGuard g(device);
+            torch::cuda::synchronize(didx);
+            const std::size_t peak = cca::getDeviceStats(didx).allocated_bytes[0].peak;
+            const std::size_t workspace = (peak > before) ? (peak - before) : 0;
+            if (workspace > 0) {
+                // +10% headroom over the measured peak for run-to-run variance.
+                reg->reserve_pinned_workspace(workspace + workspace / 10);
+            }
+        }
     } else {
         probs = tagger->forward_image(img_hwc, device, c10::kHalf);
     }

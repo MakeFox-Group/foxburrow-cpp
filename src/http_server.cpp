@@ -557,8 +557,6 @@ private:
             f["added"]   = std::move(add_arr);
             f["removed"] = std::move(rm_arr);
             WSManager::get().broadcast({"status"}, f.dump());
-            spdlog::info("inventory_delta: +{} -{} pushed to bots",
-                         added.size(), removed.size());
         }
     }
 

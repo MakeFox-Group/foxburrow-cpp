@@ -631,6 +631,16 @@ torch::Tensor sample_unipc(
 
     auto lambda_of = [](double s) { return -std::log(std::max(s, 1e-30)); };
 
+    // VE sigma → VP (alpha, sigma_vp), the bounded variance-preserving form
+    // A1111's UniPC works in. VE: x = x0 + sigma_ve·eps (sigma_ve unbounded).
+    // VP: x = alpha·x0 + sigma_vp·eps with alpha² + sigma_vp² = 1, sigma_ve =
+    // sigma_vp/alpha. So alpha = 1/sqrt(1+sigma_ve²), sigma_vp = sigma_ve·alpha.
+    // x_vp = alpha·x_ve. lambda = -log(sigma_ve) is unchanged (invariant).
+    auto vp_of = [](double sigma_ve) -> std::pair<double, double> {
+        const double denom = std::sqrt(1.0 + sigma_ve * sigma_ve);
+        return {1.0 / denom, sigma_ve / denom};   // {alpha, sigma_vp}
+    };
+
     // History, newest at back: denoised (x0) prediction + its sigma.
     std::vector<torch::Tensor> model_prev;
     std::vector<double>        sigma_hist;
@@ -649,8 +659,12 @@ torch::Tensor sample_unipc(
         const double h         = lambda_t - lambda_p0;     // > 0 as sigma drops
         const double hh        = -h;                       // predict_x0
         const double h_phi_1   = std::expm1(hh);           // e^{-h} - 1
-        const double s_ratio   = sigma_t / sigma_p0;       // = e^{-h}
         const double B_h       = (variant == "bh1") ? hh : std::expm1(hh);
+        // VP (alpha/sigma) quantities for the update — see vp_of. Working in VP
+        // keeps x bounded (sigma_vp ≤ 1); the VE sigmas blow up to ~4500 on
+        // zSNR/v-pred models and wreck UniPC's multistep precision.
+        const auto [alpha_t, svp_t] = vp_of(sigma_t);
+        const double svp_p0 = vp_of(sigma_p0).second;
 
         // Step-ratio history (rks) and divided differences (D1s).
         std::vector<double> rks;
@@ -690,31 +704,36 @@ torch::Tensor sample_unipc(
                                   : solve_leading(R, b, order);
         }
 
-        // x_t_ (first-order base): s_ratio·x − h_phi_1·model_prev_0  (alpha_t=1).
-        torch::Tensor x_t_ = s_ratio * x_in - h_phi_1 * model_prev_0;
+        // x_t_ (first-order base), VP: (sigma_vp_t/sigma_vp_prev0)·x − alpha_t·h_phi_1·x0.
+        // x_in is the VP-space latent; model_prev_0 is the x0 prediction.
+        torch::Tensor x_t_ = (svp_t / svp_p0) * x_in - (alpha_t * h_phi_1) * model_prev_0;
 
-        // Predictor: subtract B_h · Σ ρ_p[k]·D1s[k].
+        // Predictor: subtract alpha_t · B_h · Σ ρ_p[k]·D1s[k].
         torch::Tensor x_t = x_t_;
         if (order >= 2) {
             torch::Tensor pred_res = rhos_p[0] * D1s[0];
             for (int k = 1; k < order - 1; ++k) pred_res = pred_res + rhos_p[k] * D1s[k];
-            x_t = x_t_ - B_h * pred_res;
+            x_t = x_t_ - (alpha_t * B_h) * pred_res;
         }
 
-        // Corrector: re-denoise at the target, refine with ρ_c.
+        // Corrector: re-denoise at the target (converting the VP latent back to
+        // the VE form the denoiser expects: x_ve = x_vp / alpha_t), refine with ρ_c.
         torch::Tensor model_t;   // undefined unless corrector runs
         if (use_corrector) {
-            model_t = denoise(x_t, sigma_t);
+            model_t = denoise(x_t / alpha_t, sigma_t);
             torch::Tensor corr = rhos_c[order - 1] * (model_t - model_prev_0);
             for (int k = 0; k < order - 1; ++k) corr = corr + rhos_c[k] * D1s[k];
-            x_t = x_t_ - B_h * corr;
+            x_t = x_t_ - (alpha_t * B_h) * corr;
         }
         return {x_t, model_t};
     };
 
-    // Initial model eval at the top of the schedule.
-    model_prev.push_back(denoise(x, sigmas[0].item<double>()));
-    sigma_hist.push_back(sigmas[0].item<double>());
+    // Initial model eval at the top of the schedule. x_init is VE; denoise it
+    // as-is, then carry x in VP form (bounded) for the rest of the trajectory.
+    const double sigma0 = sigmas[0].item<double>();
+    model_prev.push_back(denoise(x, sigma0));
+    sigma_hist.push_back(sigma0);
+    x = vp_of(sigma0).first * x;   // VE → VP: x_vp = alpha(sigma0) · x_ve
 
     for (int64_t step = 1; step <= N; ++step) {
         const double sigma_t = sigmas[step].item<double>();

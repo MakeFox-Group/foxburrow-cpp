@@ -41,6 +41,7 @@
 
 #include <csignal>
 #include <cstdlib>
+#include <unistd.h>   // write / STDERR_FILENO for the async-signal-safe SIGINT handler
 #include <filesystem>
 #include <iostream>
 #include <sstream>
@@ -570,10 +571,24 @@ int main(int argc, char** argv) {
         spdlog::info("API authentication enabled (token configured)");
     }
 
-    // Graceful shutdown on SIGINT/SIGTERM.
-    static foxburrow::HttpServer* g_server = &server;
-    std::signal(SIGINT,  [](int){ if (g_server) g_server->stop(); });
-    std::signal(SIGTERM, [](int){ if (g_server) g_server->stop(); });
+    // IMMEDIATE shutdown on SIGINT (CTRL+C) / SIGTERM. We deliberately do NOT
+    // drain in-flight work or run the graceful teardown below — that path
+    // joins runner/probe threads and tears down singletons, which can hang or
+    // race a live thread (the "futex facility returned an unexpected error"
+    // seen under load). _Exit terminates the process right now: the OS reaps
+    // every thread and reclaims all GPU + pinned-host memory (the CUDA driver
+    // does per-process cleanup), so it's a clean kill with no graceful wait.
+    // The handler uses only async-signal-safe calls (write + _Exit) — no spdlog
+    // (it takes locks), so we can't deadlock if the signal interrupts a logging
+    // thread. Prior log lines are already flushed (the logger is synchronous).
+    auto immediate_shutdown = [](int){
+        static const char msg[] =
+            "\n[shutdown] signal received -- immediate shutdown (not draining work)\n";
+        ssize_t n = ::write(STDERR_FILENO, msg, sizeof(msg) - 1); (void)n;
+        std::_Exit(0);
+    };
+    std::signal(SIGINT,  immediate_shutdown);
+    std::signal(SIGTERM, immediate_shutdown);
 
     server.run();
     driver.stop();

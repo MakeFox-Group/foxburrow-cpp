@@ -838,7 +838,7 @@ std::optional<ModelEntry> ModelRegistry::await_ready(
     }
     if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) return *e;
 
-    std::unique_lock<WriterPreferringSharedMutex> lock(mu_);
+    std::unique_lock<FairSharedMutex> lock(mu_);
     if (!ready_cv_.wait_for(lock, timeout, [&]{
         return e->status == HashStatus::Ready || e->status == HashStatus::Failed;
     })) {

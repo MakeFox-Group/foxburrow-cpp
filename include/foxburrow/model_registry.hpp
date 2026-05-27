@@ -24,45 +24,73 @@
 
 namespace foxburrow {
 
-// A shared mutex that PREFERS WRITERS, used for the registry lock. The model
-// hasher is a writer (it flips an entry's status and inserts into the kind
-// maps under a unique_lock), while generation is a relentless reader
-// (find_checkpoint / find_lora / list_* on every job). glibc's default
-// shared_mutex / pthread_rwlock is reader-preferring, so under sustained
-// generation load the hasher's writer lock is starved indefinitely — the
-// hasher blocks on its first unique_lock and never makes progress (newly
-// detected models never get hashed, so no inventory_delta is ever emitted).
-// PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP makes a pending writer block
-// NEW readers, so the (microsecond) hasher sections always get their turn;
-// hasher writes are bursty, not continuous, so readers are never starved in
-// return. Drop-in: satisfies the SharedMutex named requirements so the
-// existing std::shared_lock / std::unique_lock call sites are unchanged.
-// NOTE: no thread may hold a read lock and then re-acquire the lock (shared or
-// exclusive) on the same thread — that can deadlock under writer preference.
-// The registry never nests mu_ acquisitions, so this holds.
-class WriterPreferringSharedMutex {
+// A FAIR (FIFO) reader-writer mutex for the registry lock. Neither readers nor
+// writers are preferred: every lock request takes a monotonically-increasing
+// ticket and is served strictly in arrival order, so neither side can starve
+// the other. This matters in both directions:
+//   - reader-preferring (glibc default) starves the hasher's writes under
+//     sustained generation — newly detected models never hash;
+//   - writer-preferring starves generation's reads under a write storm — e.g.
+//     a fresh server hashing 18k LoRAs stalls every find_checkpoint for tens
+//     of seconds.
+// FIFO fairness bounds the wait on both sides. Consecutive readers still run
+// concurrently: when a reader's ticket is served it admits itself and
+// immediately releases the next ticket, so a run of reader tickets shares the
+// lock; a writer ticket waits for in-flight readers to drain, runs exclusively,
+// then releases the next ticket. Satisfies the SharedMutex named requirements
+// so the existing std::shared_lock / std::unique_lock call sites are unchanged.
+// NOTE: non-recursive — a thread must not re-acquire while holding (it would
+// deadlock behind its own later ticket). The registry never nests mu_.
+class FairSharedMutex {
 public:
-    WriterPreferringSharedMutex() {
-        pthread_rwlockattr_t attr;
-        pthread_rwlockattr_init(&attr);
-        pthread_rwlockattr_setkind_np(
-            &attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
-        pthread_rwlock_init(&rw_, &attr);
-        pthread_rwlockattr_destroy(&attr);
-    }
-    ~WriterPreferringSharedMutex() { pthread_rwlock_destroy(&rw_); }
-    WriterPreferringSharedMutex(const WriterPreferringSharedMutex&) = delete;
-    WriterPreferringSharedMutex& operator=(const WriterPreferringSharedMutex&) = delete;
+    FairSharedMutex() = default;
+    FairSharedMutex(const FairSharedMutex&) = delete;
+    FairSharedMutex& operator=(const FairSharedMutex&) = delete;
 
-    void lock()             { pthread_rwlock_wrlock(&rw_); }
-    bool try_lock()         { return pthread_rwlock_trywrlock(&rw_) == 0; }
-    void unlock()           { pthread_rwlock_unlock(&rw_); }
-    void lock_shared()      { pthread_rwlock_rdlock(&rw_); }
-    bool try_lock_shared()  { return pthread_rwlock_tryrdlock(&rw_) == 0; }
-    void unlock_shared()    { pthread_rwlock_unlock(&rw_); }
+    void lock() {                                  // exclusive (writer)
+        std::unique_lock<std::mutex> lk(m_);
+        const std::uint64_t my = next_ticket_++;
+        cv_.wait(lk, [&] { return my == serving_ && readers_ == 0 && !writer_; });
+        writer_ = true;
+    }
+    bool try_lock() {
+        std::lock_guard<std::mutex> lk(m_);
+        if (next_ticket_ != serving_ || readers_ != 0 || writer_) return false;
+        ++next_ticket_; writer_ = true; return true;
+    }
+    void unlock() {
+        { std::lock_guard<std::mutex> lk(m_); writer_ = false; ++serving_; }
+        cv_.notify_all();
+    }
+
+    void lock_shared() {                           // shared (reader)
+        std::unique_lock<std::mutex> lk(m_);
+        const std::uint64_t my = next_ticket_++;
+        cv_.wait(lk, [&] { return my == serving_ && !writer_; });
+        ++serving_;            // admit; let the next ticket proceed (readers cascade)
+        ++readers_;
+        lk.unlock();
+        cv_.notify_all();
+    }
+    bool try_lock_shared() {
+        std::unique_lock<std::mutex> lk(m_);
+        if (next_ticket_ != serving_ || writer_) return false;
+        ++next_ticket_; ++serving_; ++readers_;
+        lk.unlock(); cv_.notify_all(); return true;
+    }
+    void unlock_shared() {
+        bool last;
+        { std::lock_guard<std::mutex> lk(m_); last = (--readers_ == 0); }
+        if (last) cv_.notify_all();
+    }
 
 private:
-    pthread_rwlock_t rw_;
+    std::mutex              m_;
+    std::condition_variable cv_;
+    std::uint64_t           next_ticket_ = 0;   // next ticket to hand out
+    std::uint64_t           serving_     = 0;   // ticket currently admitted
+    std::uint64_t           readers_     = 0;   // in-flight shared holders
+    bool                    writer_      = false;
 };
 
 enum class ModelKind {
@@ -251,7 +279,7 @@ private:
     std::vector<std::unique_ptr<FpCache>> caches_;      // owned; one per actual containing dir
     std::unordered_map<std::string, FpCache*> dir_to_cache_;
 
-    mutable WriterPreferringSharedMutex mu_;
+    mutable FairSharedMutex mu_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> by_path_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> ckpt_by_lname_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> lora_by_lname_;

@@ -183,6 +183,15 @@ struct DefaultsConfig {
     // (≈640 MiB). Raise if forwards still OOM at the budget edge; lower to
     // claw back residency headroom on a card that never fragments.
     int vram_safety_margin_mib = 768;
+    // Proactive defrag: at each job boundary the runner probes the caching
+    // allocator's inactive-split ratio (free fragments / total reserved); when
+    // it reaches this, the allocator's "reserved but unallocated" blocks are
+    // returned to the driver so the NEXT job starts unfragmented. This is what
+    // keeps fragmentation from accumulating into the safety margin and OOM-ing
+    // small allocations under sustained mixed load. 0 disables (rely only on the
+    // reactive OOM-recovery emptyCache). Default 0.6 = defrag once ≥60% of the
+    // pool is stranded in free fragments (and ≥512 MiB is reclaimable).
+    double defrag_fragmentation_threshold = 0.6;
     int max_input_edge        = 4096;
     int max_output_edge       = 4096;
     // DeepCache (SDXL UNet block-level feature caching). interval ≤ 1

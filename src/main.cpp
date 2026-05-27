@@ -587,6 +587,8 @@ int main(int argc, char** argv) {
     // Wire every VRAMRegistry to publish ModelLoaded / ModelEvicted on
     // residency transitions (ARCHITECTURE.md §1.9).
     foxburrow::set_vram_event_bus(&bus);
+    // Proactive per-job-boundary defrag threshold (see DefaultsConfig).
+    foxburrow::set_defrag_fragmentation_threshold(ini.defaults.defrag_fragmentation_threshold);
     foxburrow::set_dispatcher_for_generate(&dispatcher);
     // Shared StageBus for stage handoffs (uses the existing
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).

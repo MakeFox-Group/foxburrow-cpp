@@ -10,6 +10,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
@@ -90,11 +91,20 @@ VRAMRegistry::VRAMRegistry(torch::Device device)
 namespace {
 EventBus*  g_vram_event_bus = nullptr;
 std::mutex g_vram_event_bus_mu;
+
+// Proactive-defrag knob. When the caching allocator's inactive-split ratio at a
+// job boundary reaches this, return the fragmented cache to the driver so the
+// NEXT job starts unfragmented. 0 disables. See set_defrag_fragmentation_threshold.
+std::atomic<double> g_defrag_frag_threshold{0.6};
 }  // namespace
 
 void set_vram_event_bus(EventBus* bus) {
     std::lock_guard lk(g_vram_event_bus_mu);
     g_vram_event_bus = bus;
+}
+
+void set_defrag_fragmentation_threshold(double t) {
+    g_defrag_frag_threshold.store(t, std::memory_order_relaxed);
 }
 
 VRAMRegistry::Token VRAMRegistry::register_entry(Entry e) {
@@ -523,6 +533,27 @@ double VRAMRegistry::check_and_publish_fragmentation(double threshold) {
     if (bus) {
         bus->publish(AllocatorFragmented{
             device_.is_cuda() ? device_.index() : -1, ratio});
+    }
+
+    // Proactive defrag. This runs at a job boundary (the GpuRunner is the only
+    // thread touching this device, and it's between work units), so it's a safe
+    // point to return the inactive split blocks to the driver. Jobs that fit the
+    // ledger WITHOUT eviction never hit reserve_for's emptyCache, so without this
+    // they inherit the previous job's fragmentation — which under load grows into
+    // the "reserved but unallocated" wall that fails small allocations (and eats
+    // the safety margin) even though the byte budget said there was room. We only
+    // bother when there's a worthwhile amount of reclaimable fragmentation
+    // (≥512 MiB) so a healthy, well-packed pool is never needlessly emptied.
+    const double defrag_t = g_defrag_frag_threshold.load(std::memory_order_relaxed);
+    if (defrag_t > 0.0 && ratio >= defrag_t && inactive >= (std::int64_t{512} << 20)) {
+        c10::cuda::CUDAGuard g(device_);
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        spdlog::info("[{}] vram-registry: proactive defrag — returned ~{:.0f} MiB "
+                     "fragmented cache to the driver (inactive {:.0f} / reserved "
+                     "{:.0f} MiB, ratio {:.2f} ≥ {:.2f})",
+                     device_.str(), inactive / (1024.0 * 1024.0),
+                     inactive / (1024.0 * 1024.0), reserved / (1024.0 * 1024.0),
+                     ratio, defrag_t);
     }
     return ratio;
 }

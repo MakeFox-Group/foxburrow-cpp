@@ -382,4 +382,10 @@ void uninstall_vram_registry(VRAMRegistry* reg);
 class EventBus;
 void set_vram_event_bus(EventBus* bus);
 
+// Inactive-split ratio at which the per-job-boundary fragmentation probe
+// proactively empties the caching allocator (returns "reserved but unallocated"
+// memory to the driver) so the next job starts unfragmented. 0 disables. Set
+// once at startup from [defaults] defrag_fragmentation_threshold.
+void set_defrag_fragmentation_threshold(double threshold);
+
 }  // namespace foxburrow

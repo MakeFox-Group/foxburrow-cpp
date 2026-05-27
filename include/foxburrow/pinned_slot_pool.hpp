@@ -45,8 +45,15 @@ public:
     // FileCache budget (which pre-evicts before each load) keeps live demand
     // at/under max_slots in steady state, so the pool grows from warm_slots up
     // to ~max_slots and then recycles.
+    // free_watermark : if > 0, a background maintainer thread keeps at least
+    // this many free, already-page-locked slots available PER NUMA node by
+    // pre-allocating reserved slots ahead of demand (up to max_slots). This
+    // moves the slow cudaHostAlloc entirely off acquire()'s hot path without
+    // raising the memory ceiling — it only pre-pays the page-lock for slots
+    // that are already within the max_slots budget.
     PinnedSlotPool(std::size_t slot_bytes, std::size_t warm_slots,
-                   std::size_t max_slots, const char* name);
+                   std::size_t max_slots, const char* name,
+                   std::size_t free_watermark = 0);
     ~PinnedSlotPool();
 
     PinnedSlotPool(const PinnedSlotPool&) = delete;
@@ -105,12 +112,18 @@ public:
 
 private:
     void warm_fn_();
+    void maintain_fn_();
+    // Allocate (page-lock) the reserved slot at `idx` on its node. Caller must
+    // have claimed it (allocating=true) under mu_ first. Runs the slow
+    // cudaHostAlloc WITHOUT holding mu_. Returns true on success.
+    bool back_reserved_slot_(std::size_t idx);
 
     struct PoolEntry {
-        void* ptr       = nullptr;
-        bool  in_use    = false;
-        bool  allocated = false;
-        int   numa_node = -1;
+        void* ptr        = nullptr;
+        bool  in_use     = false;
+        bool  allocated  = false;  // backed by real page-locked memory
+        bool  allocating = false;  // a thread is mid-cudaHostAlloc on this slot
+        int   numa_node  = -1;
     };
 
     mutable std::mutex      mu_;
@@ -118,10 +131,13 @@ private:
     std::vector<PoolEntry>  slots_;       // sized to max_slots; lazily allocated
     std::size_t             slot_bytes_;
     std::size_t             warm_slots_   = 0;   // pre-allocated at startup
+    std::size_t             free_watermark_ = 0; // min free slots/node the maintainer keeps
     std::size_t             ad_hoc_outstanding_ = 0;
     bool                    warm_started_       = false;
     std::atomic<bool>       warm_complete_{false};
+    std::atomic<bool>       stopping_{false};
     std::thread             warm_thread_;
+    std::thread             maintain_thread_;
     const char*             name_ = "pool";
     std::vector<int>        nodes_;  // active NUMA nodes the pool spans
     ReleaseHook             release_hook_;
@@ -139,7 +155,8 @@ PinnedSlotPool* global_medium_pinned_pool();  // taggers, VAEs, big LoRAs
 void init_global_pinned_pools(std::size_t large_slot_bytes,
                               std::size_t large_warm_slots, std::size_t large_max_slots,
                               std::size_t medium_slot_bytes,
-                              std::size_t medium_warm_slots, std::size_t medium_max_slots);
+                              std::size_t medium_warm_slots, std::size_t medium_max_slots,
+                              std::size_t free_watermark = 0);
 
 // Pick the best pool for `bytes`. Returns nullptr if neither pool is
 // initialized or the request is too big for both — caller does

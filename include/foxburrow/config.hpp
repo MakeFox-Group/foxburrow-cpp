@@ -104,6 +104,15 @@ struct CachesConfig {
     // budget (legacy behavior). Aux (lora/vae) pools warm a small fixed initial.
     int pinned_warm_gib = 24;
 
+    // Background grower watermark: the minimum number of free, already
+    // page-locked checkpoint slots the pool keeps ready PER NUMA node, refilled
+    // by a maintainer thread ahead of demand. This hides the ~0.5s/GiB
+    // cudaHostAlloc page-lock from the cold-load hot path (the `slot-acquire`
+    // stalls) without raising the ceiling — it only pre-pays slots already
+    // within checkpoint_gib. 0 = disabled (lazy grow on the hot path). 1–2 is
+    // plenty; higher just commits more RAM eagerly. Applies to both pools.
+    int pinned_free_watermark = 1;
+
     // Per-NUMA-node pinned host cache cap. Bilateral pinning lets
     // hot models sit on BOTH nodes so the scheduler doesn't have to
     // choose between cross-NUMA H2D and a worse GPU; the per-node cap

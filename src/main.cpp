@@ -377,10 +377,17 @@ int main(int argc, char** argv) {
             : std::clamp<std::size_t>((warm_bytes + typical_ckpt_bytes - 1) / typical_ckpt_bytes,
                                       2, large_max);
         std::size_t medium_warm = std::min<std::size_t>(4, medium_max);
-        spdlog::info("pinned pools: large warm={} max={} ({} GiB cap), medium warm={} max={}",
-                     large_warm, large_max, ckpt_cache_gib, medium_warm, medium_max);
+        // Background grower keeps this many free, page-locked slots ready per
+        // NUMA node so cold loads don't pay the cudaHostAlloc page-lock inline.
+        const std::size_t free_watermark =
+            std::max<int>(0, ini.caches.pinned_free_watermark);
+        spdlog::info("pinned pools: large warm={} max={} ({} GiB cap), medium warm={} max={}, "
+                     "free-watermark={}/node",
+                     large_warm, large_max, ckpt_cache_gib, medium_warm, medium_max,
+                     free_watermark);
         foxburrow::init_global_pinned_pools(large_slot, large_warm, large_max,
-                                            medium_slot, medium_warm, medium_max);
+                                            medium_slot, medium_warm, medium_max,
+                                            free_watermark);
     }
 
     // -------- foxburrow event bus must outlive Dispatcher so that its

@@ -444,6 +444,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.lora_gib       = get_or<int>(*s, "lora_gib",       c.caches.lora_gib);
         c.caches.vae_gib        = get_or<int>(*s, "vae_gib",        c.caches.vae_gib);
         c.caches.pinned_warm_gib = get_or<int>(*s, "pinned_warm_gib", c.caches.pinned_warm_gib);
+        c.caches.pinned_free_watermark =
+            get_or<int>(*s, "pinned_free_watermark", c.caches.pinned_free_watermark);
         c.caches.pinned_n0_gib  = get_or<int>(*s, "pinned_n0_gib",  c.caches.pinned_n0_gib);
         c.caches.pinned_n1_gib  = get_or<int>(*s, "pinned_n1_gib",  c.caches.pinned_n1_gib);
         c.caches.mirror_demand_threshold =

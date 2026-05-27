@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <fstream>
 
 namespace foxburrow {
@@ -21,6 +23,60 @@ std::string to_lower(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
+
+// ---- hashing-progress formatting helpers ----------------------------------
+
+// Group an integer with thousands separators: 12345 -> "12,345".
+std::string commafy(std::uint64_t v) {
+    std::string s = std::to_string(v);
+    std::string out;
+    out.reserve(s.size() + s.size() / 3);
+    const int n = static_cast<int>(s.size());
+    for (int i = 0; i < n; ++i) {
+        if (i && (n - i) % 3 == 0) out.push_back(',');
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+// Humanize a duration in seconds: "2d 4h", "3h 12m", "5m 09s", "42s".
+std::string human_dur(double sec) {
+    if (!std::isfinite(sec) || sec < 0) return "—";
+    auto s = static_cast<std::uint64_t>(sec + 0.5);
+    const std::uint64_t d = s / 86400; s %= 86400;
+    const std::uint64_t h = s / 3600;  s %= 3600;
+    const std::uint64_t m = s / 60;    s %= 60;
+    char buf[48];
+    if      (d) std::snprintf(buf, sizeof buf, "%llud %lluh", (unsigned long long)d, (unsigned long long)h);
+    else if (h) std::snprintf(buf, sizeof buf, "%lluh %llum", (unsigned long long)h, (unsigned long long)m);
+    else if (m) std::snprintf(buf, sizeof buf, "%llum %02llus", (unsigned long long)m, (unsigned long long)s);
+    else        std::snprintf(buf, sizeof buf, "%llus", (unsigned long long)s);
+    return buf;
+}
+
+// Files-per-minute, with a decimal only when the rate is slow enough to need it.
+std::string fmt_rate(double per_min) {
+    char buf[32];
+    if (per_min >= 100.0) std::snprintf(buf, sizeof buf, "%.0f/min", per_min);
+    else                  std::snprintf(buf, sizeof buf, "%.1f/min", per_min);
+    return buf;
+}
+
+// Compact unicode progress bar: ▕████████░░░░░░░░░░░░▏
+std::string progress_bar(double frac, int width = 18) {
+    frac = frac < 0 ? 0 : (frac > 1 ? 1 : frac);
+    const int fill = static_cast<int>(frac * width + 0.5);
+    std::string b = "▕";  // ▕
+    for (int i = 0; i < width; ++i) b += (i < fill ? "█" : "░");  // █ / ░
+    b += "▏";  // ▏
+    return b;
+}
+
+// Above this many pending files we consider the run a "bulk" batch: per-file
+// log lines drop to debug and the periodic progress line takes over.
+constexpr std::uint64_t kBulkThreshold = 8;
+// Minimum gap between progress lines.
+constexpr double kProgressIntervalS = 3.0;
 
 std::int64_t file_mtime_ns(const std::filesystem::path& p) {
     std::error_code ec;
@@ -451,6 +507,7 @@ void ModelRegistry::watch_loop() {
                 queue_.push_back(e);
             }
             q_cv_.notify_one();
+            note_hash_enqueued();
             it = settling.erase(it);
         }
     };
@@ -645,9 +702,12 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         }
 
         if (!cached_ready) {
-            std::lock_guard ql(q_mu_);
-            queue_.push_back(e);
+            {
+                std::lock_guard ql(q_mu_);
+                queue_.push_back(e);
+            }
             q_cv_.notify_one();
+            note_hash_enqueued();
         }
     }
 }
@@ -663,6 +723,77 @@ void ModelRegistry::hasher_loop() {
             queue_.pop_front();
         }
         process_entry(std::move(e));
+        // Count the file as done (whether it hashed cleanly or failed — either
+        // way it left the queue) and tick the progress reporter.
+        hash_done_.fetch_add(1, std::memory_order_relaxed);
+        report_hash_progress();
+    }
+}
+
+void ModelRegistry::note_hash_enqueued() {
+    const std::uint64_t total = hash_total_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::uint64_t done  = hash_done_.load(std::memory_order_relaxed);
+    // A backlog bigger than a handful of files → bulk run; quiet the per-file
+    // lines so the periodic progress line is the only info-level output.
+    if (total - done > kBulkThreshold)
+        hash_bulk_mode_.store(true, std::memory_order_relaxed);
+
+    std::lock_guard lk(progress_mu_);
+    if (!prog_running_) {
+        prog_running_    = true;
+        prog_ticked_     = false;
+        prog_base_total_ = total - 1;  // everything enqueued before this batch
+        prog_base_done_  = done;
+        prog_last_done_  = done;
+        prog_rate_       = 0.0;
+        prog_start_      = prog_last_ = std::chrono::steady_clock::now();
+    }
+}
+
+void ModelRegistry::report_hash_progress() {
+    using namespace std::chrono;
+    std::lock_guard lk(progress_mu_);
+    if (!prog_running_) return;  // no batch open (shouldn't happen on completion)
+
+    const auto now = steady_clock::now();
+    const std::uint64_t total = hash_total_.load(std::memory_order_relaxed);
+    const std::uint64_t done  = hash_done_.load(std::memory_order_relaxed);
+    const bool drained = done >= total;
+
+    const double since = duration<double>(now - prog_last_).count();
+    if (!drained && since < kProgressIntervalS) return;
+
+    // Smooth the rate over the window since the last line (EMA, recent-weighted)
+    // so the ETA doesn't whipsaw as individual files of varying size complete.
+    const double dt   = std::max(since, 1e-3);
+    const double inst = static_cast<double>(done - prog_last_done_) / dt;  // files/sec
+    prog_rate_     = prog_rate_ <= 0.0 ? inst : 0.5 * prog_rate_ + 0.5 * inst;
+    prog_last_     = now;
+    prog_last_done_ = done;
+
+    // Batch-relative counts.
+    const std::uint64_t b_total = total - prog_base_total_;
+    const std::uint64_t b_done  = done  - prog_base_done_;
+
+    if (!drained) {
+        if (hash_bulk_mode_.load(std::memory_order_relaxed)) {
+            const double frac = b_total ? static_cast<double>(b_done) / b_total : 0.0;
+            const double eta  = prog_rate_ > 1e-6
+                ? static_cast<double>(b_total - b_done) / prog_rate_ : -1.0;
+            spdlog::info("registry: hashing {}  {} / {}  ({:.0f}%)  ·  {}  ·  ETA {}",
+                         progress_bar(frac), commafy(b_done), commafy(b_total),
+                         frac * 100.0, fmt_rate(prog_rate_ * 60.0), human_dur(eta));
+            prog_ticked_ = true;
+        }
+    } else {
+        if (prog_ticked_) {  // only summarise runs that actually showed progress
+            const double elapsed = duration<double>(now - prog_start_).count();
+            const double avg_min = elapsed > 0 ? static_cast<double>(b_done) / elapsed * 60.0 : 0.0;
+            spdlog::info("registry: hashing complete  ·  {} file(s) in {}  ·  {} avg",
+                         commafy(b_done), human_dur(elapsed), fmt_rate(avg_min));
+        }
+        prog_running_ = false;
+        hash_bulk_mode_.store(false, std::memory_order_relaxed);
     }
 }
 
@@ -786,10 +917,20 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             break;
         default:                            kind_str = "unknown"; break;
     }
-    spdlog::info("registry: hashed {} ({}, {:.2f} MiB) [{}]",
-                 e->path.filename().string(), kind_str,
-                 e->size_bytes / (1024.0 * 1024.0),
-                 e->sha256.substr(0, 10));
+    // During a bulk startup scan the periodic progress line is the info-level
+    // output; demote the per-file confirmation to debug so it doesn't drown it.
+    // A lone drop-in (steady state) still logs its name/kind/hash at info.
+    if (hash_bulk_mode_.load(std::memory_order_relaxed)) {
+        spdlog::debug("registry: hashed {} ({}, {:.2f} MiB) [{}]",
+                      e->path.filename().string(), kind_str,
+                      e->size_bytes / (1024.0 * 1024.0),
+                      e->sha256.substr(0, 10));
+    } else {
+        spdlog::info("registry: hashed {} ({}, {:.2f} MiB) [{}]",
+                     e->path.filename().string(), kind_str,
+                     e->size_bytes / (1024.0 * 1024.0),
+                     e->sha256.substr(0, 10));
+    }
 }
 
 std::optional<ModelEntry> ModelRegistry::find_checkpoint(std::string_view name) const {

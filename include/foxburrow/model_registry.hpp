@@ -267,6 +267,17 @@ private:
     void hasher_loop();
     void process_entry(std::shared_ptr<ModelEntry> e);
 
+    // Hashing-progress reporter. `note_hash_enqueued` is called once per file
+    // pushed onto the hash queue (bumps the batch total + opens a batch if one
+    // isn't running); `report_hash_progress` is called once per file completed
+    // and emits, at most every ~3 s while a bulk batch is in flight, a single
+    // human-readable line (count / percent / rate / ETA) — replacing the
+    // per-file log spam during the multi-thousand-file startup scan. A "batch"
+    // spans from the first enqueue while idle to the moment the queue drains;
+    // counts are baseline-relative so each batch reports its own totals.
+    void note_hash_enqueued();
+    void report_hash_progress();
+
     // Returns the FpCache for a directory, creating + loading it on first
     // use. Caches live in the same directory as the file (e.g.
     // /loras/style/.fpcache for files under /loras/style/) — this keeps each
@@ -301,6 +312,24 @@ private:
     std::vector<std::thread> hashers_;
     std::atomic<bool> started_{false};
     std::atomic<bool> stopping_{false};
+
+    // Hashing-progress accounting. Totals are cumulative for the daemon's
+    // life; per-batch display is derived against the baselines captured at
+    // batch start. `hash_bulk_mode_` (set when the pending backlog exceeds a
+    // few files) tells process_entry to demote its per-file "hashed X" line to
+    // debug so only the periodic progress line shows at info level.
+    std::atomic<std::uint64_t> hash_total_{0};   // files ever enqueued for hashing
+    std::atomic<std::uint64_t> hash_done_{0};     // files ever completed (ready or failed)
+    std::atomic<bool>          hash_bulk_mode_{false};
+    std::mutex                 progress_mu_;       // guards the fields below
+    bool        prog_running_   = false;           // a batch is in flight
+    bool        prog_ticked_    = false;           // emitted ≥1 progress line this batch
+    std::uint64_t prog_base_total_ = 0;            // hash_total_ at batch start
+    std::uint64_t prog_base_done_  = 0;            // hash_done_  at batch start
+    std::uint64_t prog_last_done_  = 0;            // hash_done_ at last progress line
+    double        prog_rate_       = 0.0;          // smoothed files/sec (EMA)
+    std::chrono::steady_clock::time_point prog_start_{};  // batch start
+    std::chrono::steady_clock::time_point prog_last_{};   // last progress line
 
     EventBus* bus_ = nullptr;
 

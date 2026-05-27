@@ -164,6 +164,7 @@ add_library(foxburrow_core STATIC
     src/s3_dit.cpp
     src/safetensors.cpp
     src/pinned_slot_pool.cpp
+    src/pinned_staging.cpp
     src/block_prefetcher.cpp
     src/fp8_native.cpp
     src/sampler.cpp

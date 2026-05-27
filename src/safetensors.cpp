@@ -12,14 +12,29 @@
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <system_error>
 
 namespace foxburrow {
+
+// When false (DEFAULT), a loaded model's data section is left in its mmap
+// (OS page-cache / ZFS-ARC backed, pageable) and every H→D copy runs from
+// pageable memory — no per-model page-locking at all. When true, the whole
+// data section is copied into a page-locked pinned buffer for max-bandwidth
+// async DMA (legacy behavior), which locks up to [caches] checkpoint_gib of
+// RAM, serializes process-wide on cudaHostAlloc's mm-lock, and (via the host
+// cache) installs NUMA mirror copies — the cause of multi-minute burrow
+// stalls and ARC starvation under load. Set from [caches] pin_model_cache.
+static std::atomic<bool> g_pin_model_cache{false};
+void set_pin_model_cache(bool on) {
+    g_pin_model_cache.store(on, std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -97,6 +112,10 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
     // page-locked memory (~PCIe bandwidth) instead of a synchronous transfer
     // through libtorch's internal staging (~1-3 GB/s, the cause of the
     // multi-second-per-component load times).
+    // Pinning is OPT-IN (off by default). When off, data_section_ keeps
+    // pointing at the mmap (set above) and H2D runs from pageable/ARC memory —
+    // no page-locking, no NUMA mirror. See g_pin_model_cache.
+    if (g_pin_model_cache.load(std::memory_order_relaxed)) {
     auto t_alloc_start = std::chrono::steady_clock::now();
     bool pool_hit = false;
     if (auto* pool = pick_pinned_pool_for(data_section_bytes)) {
@@ -211,6 +230,68 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
                 /*source_id=*/self.get());
         }
     }
+    }  // end if (g_pin_model_cache)
+    else {
+        // DEFAULT (unpinned): copy the data section into a resident PAGEABLE
+        // buffer (malloc) with a single sequential pread pass. This is the RAM
+        // cache — the file is read and parsed exactly once; the bytes then sit
+        // in ordinary reclaimable system RAM (no page-locking, no cudaHostAlloc,
+        // so nothing serializes on the CUDA driver allocation lock). H→D copies
+        // stream from here through the fixed pinned staging ring. We malloc
+        // rather than lean on the mmap so the data is guaranteed resident (not
+        // re-faulted from disk on every load) and decoupled from page-cache /
+        // ARC eviction pressure.
+        const auto t_alloc_start = std::chrono::steady_clock::now();
+        void* buf = std::malloc(data_section_bytes);
+        if (!buf) {
+            // Couldn't get the buffer — fall back to the (lazy, pageable) mmap.
+            spdlog::warn("safetensors[{}]: malloc({:.2f} GiB) for resident cache failed; "
+                         "falling back to mmap (lazy page faults on every load)",
+                         path.filename().string(),
+                         data_section_bytes / (1024.0 * 1024.0 * 1024.0));
+        } else {
+            auto* dst = static_cast<std::byte*>(buf);
+            const off_t data_off = static_cast<off_t>(8 + header_len);
+            constexpr std::size_t kChunk = std::size_t{1} << 30;  // 1 GiB
+            std::size_t done = 0;
+            bool ok = true;
+            while (done < data_section_bytes) {
+                const std::size_t want = std::min(kChunk, data_section_bytes - done);
+                const ssize_t got = ::pread(self->fd_, dst + done, want,
+                                            data_off + static_cast<off_t>(done));
+                if (got <= 0) {
+                    spdlog::warn("safetensors[{}]: resident pread stalled at {}/{} "
+                                 "(got={}, errno={}); filling rest from mmap",
+                                 path.filename().string(), done, data_section_bytes,
+                                 got, errno);
+                    std::memcpy(dst + done, mmap_data_section + done,
+                                data_section_bytes - done);
+                    ok = false;
+                    break;
+                }
+                done += static_cast<std::size_t>(got);
+            }
+            const auto t_fill_end = std::chrono::steady_clock::now();
+            self->resident_buffer_ = buf;
+            self->resident_size_   = data_section_bytes;
+            self->data_section_    = static_cast<const std::byte*>(buf);
+
+            auto ms = [](auto a, auto b) {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+            };
+            const auto fill_ms = ms(t_alloc_start, t_fill_end);
+            const double gib   = data_section_bytes / (1024.0 * 1024.0 * 1024.0);
+            const double gbps  = fill_ms > 0 ? (data_section_bytes / 1e9) / (fill_ms / 1000.0) : 0.0;
+            spdlog::info("safetensors[{}] resident-fill: {:.2f} GiB in {} ms ({:.2f} GB/s) "
+                         "[{} open+fadvise={}ms mmap={}ms header={}ms] (pageable, staged H2D)",
+                         path.filename().string(), gib, fill_ms, gbps,
+                         ok ? "pread" : "pread+mmap-fallback",
+                         ms(t_start, t_after_open), ms(t_after_open, t_after_mmap),
+                         ms(t_after_mmap, t_after_header));
+            // Bytes are now in our malloc buffer; drop the page-cache copy.
+            ::posix_fadvise(self->fd_, 0, self->map_size_, POSIX_FADV_DONTNEED);
+        }
+    }
 
     self->index_.reserve(header.size());
     for (auto it = header.begin(); it != header.end(); ++it) {
@@ -287,6 +368,9 @@ SafetensorsFile::~SafetensorsFile() {
             cudaFreeHost(pinned_buffer_);
         }
     }
+    if (resident_buffer_) {
+        std::free(resident_buffer_);
+    }
     if (map_ && map_ != MAP_FAILED) {
         if (host_registered_) {
             cudaHostUnregister(map_);
@@ -330,6 +414,45 @@ torch::Tensor SafetensorsFile::materialize(std::string_view key) {
         /*deleter=*/[self](void*) { (void)self; },
         options
     );
+}
+
+const torch::Tensor& SafetensorsFile::materialize_ready(std::string_view key,
+                                                        c10::ScalarType dtype) {
+    auto it = index_.find(std::string(key));
+    if (it == index_.end()) {
+        throw std::out_of_range("safetensors key not found: " + std::string(key));
+    }
+    const TensorEntry& e = it->second;
+    const std::string cache_key =
+        std::string(key) + "@" + std::to_string(static_cast<int>(dtype));
+
+    {
+        std::lock_guard<std::mutex> lk(ready_mu_);
+        auto cit = ready_.find(cache_key);
+        if (cit != ready_.end()) return cit->second;
+    }
+
+    // Build the ready (post-math) tensor WITHOUT retaining `self`: the result
+    // lives inside `ready_` (a member of this file), so it must not hold a
+    // shared_ptr back to the file or the file could never be destroyed. The
+    // backing bytes (resident/pinned buffer) outlive every ready_ entry, so a
+    // no-op-deleter view is safe as the conversion source; .to()/.clone() then
+    // produce a self-owned tensor that no longer references those bytes.
+    auto src_opts = torch::TensorOptions()
+        .dtype(safetensors_dtype_to_torch(e.dtype))
+        .device(torch::kCPU);
+    torch::Tensor raw = torch::from_blob(
+        const_cast<std::byte*>(e.data), c10::IntArrayRef(e.shape),
+        /*deleter=*/[](void*) {}, src_opts);
+    torch::Tensor ready = (raw.scalar_type() == dtype)
+        ? raw.clone()
+        : raw.to(dtype).contiguous();
+
+    std::lock_guard<std::mutex> lk(ready_mu_);
+    // emplace is a no-op if another thread populated it first; references into
+    // an unordered_map stay valid across rehash, so returning one is safe.
+    auto [iter, _] = ready_.emplace(cache_key, std::move(ready));
+    return iter->second;
 }
 
 }  // namespace foxburrow

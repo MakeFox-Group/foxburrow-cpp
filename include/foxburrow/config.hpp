@@ -104,6 +104,17 @@ struct CachesConfig {
     // budget (legacy behavior). Aux (lora/vae) pools warm a small fixed initial.
     int pinned_warm_gib = 24;
 
+    // Copy each loaded model's data section into a page-locked pinned host
+    // buffer for max-bandwidth async H2D DMA. DEFAULT FALSE: pinning the model
+    // cache locks up to checkpoint_gib of RAM (non-reclaimable — starves ZFS
+    // ARC and the whole OS), and every cudaHostAlloc (primary fill, NUMA
+    // mirror, or pool grow) serializes ALL cudaMalloc on the CUDA driver's
+    // allocation lock — freezing every GPU mid-generation. With it off, models
+    // stay in their mmap (ARC-backed) and H2D copies run from pageable memory:
+    // slightly lower per-copy bandwidth, but zero page-locking and zero driver-
+    // lock contention. When false, the pinned slot pools are not created at all.
+    bool pin_model_cache = false;
+
     // Background grower watermark: the minimum number of free, already
     // page-locked checkpoint slots the pool keeps ready PER NUMA node, refilled
     // by a maintainer thread ahead of demand. This hides the ~0.5s/GiB
@@ -130,6 +141,18 @@ struct CachesConfig {
     // Hysteresis: drop the mirror when demand drops below
     // threshold / 2. Step 1.G.b will read this.
     double mirror_demand_threshold = 3.0;
+
+    // Pinned staging ring (the Option-B H2D path, used when pin_model_cache is
+    // off). A small, FIXED set of page-locked buffers PER DEVICE, cudaHostAlloc'd
+    // once (lazily on first use of each card) and reused forever — the only
+    // pinned host memory in the process. Cached models live in pageable RAM; a
+    // copy to a GPU streams through these buffers (memcpy pageable->pinned, then
+    // DMA pinned->device), pipelined `count` deep. `count` buffers of `mib` MiB
+    // each PER DEVICE (default 4 × 256 = 1 GiB/device). A buffer should comfortably
+    // hold the largest single tensor; more buffers deepen the pipeline. Total
+    // pinned RAM = count × mib × (#GPUs).
+    int staging_ring_count = 4;
+    int staging_buffer_mib = 256;
 };
 
 // Per-card knobs that may live in [defaults] (apply to all GPUs unless

@@ -1,6 +1,7 @@
 #include "foxburrow/state_dict_loader.hpp"
 
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/pinned_staging.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
@@ -51,35 +52,52 @@ void copy_one(
     }
 
     (void)target_dtype;
+
+    if (!target_device.is_cuda()) {
+        // CPU target (rare): plain libtorch copy with on-the-fly conversion.
+        auto src = weights.materialize(key);
+        dst.data().copy_(src, /*non_blocking=*/false);
+        stats.bytes_copied += entry->bytes;
+        return;
+    }
+
+    auto stream = at::cuda::getCurrentCUDAStream(target_device.index());
     const bool same_dtype =
         safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type();
 
-    if (target_device.is_cuda() && same_dtype) {
-        // Fast path: source is pinned host memory (cudaHostAlloc'd by
-        // SafetensorsFile), dest is GPU with matching dtype. Do a direct
-        // async cudaMemcpy on the worker's current stream — libtorch's
-        // copy_() can't take this path because torch::from_blob() doesn't
-        // mark the resulting CPU tensor as pinned, so libtorch would fall
-        // back to the synchronous pageable transfer (~300 MB/s).
-        auto stream = at::cuda::getCurrentCUDAStream(target_device.index());
-        const std::size_t bytes = entry->bytes;
-        if (auto err = cudaMemcpyAsync(
-                dst.data_ptr(), entry->data, bytes,
-                cudaMemcpyHostToDevice, stream.stream());
+    // Source bytes, already in the destination dtype:
+    //  - same dtype  → the resident/pinned bytes directly;
+    //  - convert     → a memoized post-math CPU tensor (the conversion runs at
+    //                  most ONCE per (key, dtype); after that it's a byte copy).
+    const void* src_ptr;
+    std::size_t bytes;
+    if (same_dtype) {
+        src_ptr = entry->data;
+        bytes   = entry->bytes;
+    } else {
+        const torch::Tensor& ready = weights.materialize_ready(key, dst.scalar_type());
+        src_ptr = ready.data_ptr();
+        bytes   = ready.nbytes();
+    }
+
+    if (weights.is_pinned() && same_dtype) {
+        // Legacy pinned cache: the bytes are already page-locked, so DMA them
+        // straight to the card — no staging hop needed.
+        if (auto err = cudaMemcpyAsync(dst.data_ptr(), src_ptr, bytes,
+                                       cudaMemcpyHostToDevice, stream.stream());
             err != cudaSuccess)
         {
             throw std::runtime_error(
                 std::string("cudaMemcpyAsync(") + key + "): " + cudaGetErrorString(err));
         }
-        stats.bytes_copied += bytes;
-        return;
+    } else {
+        // Pageable source (the default RAM cache): stream it to the GPU through
+        // the fixed pinned staging ring — full DMA bandwidth, no per-model
+        // page-locking.
+        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), src_ptr, bytes,
+                                               stream.stream(), target_device.index());
     }
-
-    // Slow / fallback path: dtype conversion or non-CUDA target. Use libtorch.
-    auto src = weights.materialize(key);
-    const bool non_blocking = target_device.is_cuda();
-    dst.data().copy_(src, /*non_blocking=*/non_blocking);
-    stats.bytes_copied += entry->bytes;
+    stats.bytes_copied += bytes;
 }
 
 }  // namespace

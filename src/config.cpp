@@ -444,12 +444,15 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.lora_gib       = get_or<int>(*s, "lora_gib",       c.caches.lora_gib);
         c.caches.vae_gib        = get_or<int>(*s, "vae_gib",        c.caches.vae_gib);
         c.caches.pinned_warm_gib = get_or<int>(*s, "pinned_warm_gib", c.caches.pinned_warm_gib);
+        c.caches.pin_model_cache = get_or<bool>(*s, "pin_model_cache", c.caches.pin_model_cache);
         c.caches.pinned_free_watermark =
             get_or<int>(*s, "pinned_free_watermark", c.caches.pinned_free_watermark);
         c.caches.pinned_n0_gib  = get_or<int>(*s, "pinned_n0_gib",  c.caches.pinned_n0_gib);
         c.caches.pinned_n1_gib  = get_or<int>(*s, "pinned_n1_gib",  c.caches.pinned_n1_gib);
         c.caches.mirror_demand_threshold =
             get_or<double>(*s, "mirror_demand_threshold", c.caches.mirror_demand_threshold);
+        c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);
+        c.caches.staging_buffer_mib = get_or<int>(*s, "staging_buffer_mib", c.caches.staging_buffer_mib);
     }
 
     if (auto* s = find_section(ini, "defaults")) {

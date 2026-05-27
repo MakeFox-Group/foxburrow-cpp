@@ -30,6 +30,7 @@
 #include "foxburrow/models/upscaler_model.hpp"
 #include "foxburrow/pinned_host_cache.hpp"
 #include "foxburrow/pinned_slot_pool.hpp"
+#include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/stage_decomposers.hpp"
@@ -358,6 +359,26 @@ int main(int argc, char** argv) {
     // proportion to actual load instead of allocating the whole budget upfront.
     // SDXL checkpoints ~6.5 GiB; slots are 8 GiB for headroom (Z-Image / fp32
     // VAE-embedded ckpts).
+    // Whether models are pinned (page-locked) at all. OFF by default: pinning
+    // locks huge non-reclaimable RAM (starves ARC + the OS) and every
+    // cudaHostAlloc serializes all cudaMalloc on the CUDA driver lock, freezing
+    // generation. When off we skip the pinned pools entirely and H2D from the
+    // mmap (pageable / ARC-backed).
+    foxburrow::set_pin_model_cache(ini.caches.pin_model_cache);
+
+    // Pinned staging ring — the ONLY pinned host memory in the process when
+    // pin_model_cache is off. A fixed handful of page-locked buffers allocated
+    // once here; cached (pageable) models stream to the GPUs through them. Init
+    // unconditionally: it's the H2D path for the unpinned default and harmless
+    // (a small fixed reservation) when legacy pinning is on.
+    {
+        const std::size_t cnt = std::max<int>(2, ini.caches.staging_ring_count);
+        const std::size_t bb  = static_cast<std::size_t>(std::max<int>(32, ini.caches.staging_buffer_mib))
+                                * 1024 * 1024;
+        foxburrow::PinnedStagingRing::instance().configure(cnt, bb);
+    }
+
+    if (ini.caches.pin_model_cache)
     {
         const std::size_t large_slot         = 8ULL  * 1024 * 1024 * 1024;
         const std::size_t medium_slot        = 1536ULL * 1024 * 1024;
@@ -388,6 +409,12 @@ int main(int argc, char** argv) {
         foxburrow::init_global_pinned_pools(large_slot, large_warm, large_max,
                                             medium_slot, medium_warm, medium_max,
                                             free_watermark);
+    }
+    else
+    {
+        spdlog::info("pinned pools: DISABLED (pin_model_cache=false) — models stay "
+                     "in mmap (page-cache/ARC), H2D from pageable memory; no "
+                     "cudaHostAlloc page-locking, no NUMA mirrors");
     }
 
     // -------- foxburrow event bus must outlive Dispatcher so that its

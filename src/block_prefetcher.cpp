@@ -2,6 +2,7 @@
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/vram_registry.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
@@ -251,17 +252,29 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
         if (!mapped) continue;
         auto entry = file_->get(*mapped);
         if (!entry) continue;
-        // Same dtype: direct async copy from pinned host (fastest path).
-        if (safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type()) {
-            const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
+        const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
+        const bool same_dtype =
+            safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type();
+        if (file_->is_pinned() && same_dtype) {
+            // Legacy pinned cache: bytes are page-locked → direct DMA.
             cudaMemcpyAsync(dst.data_ptr(), entry->data, entry->bytes,
                             cudaMemcpyHostToDevice, stream.stream());
             continue;
         }
-        // Dtype convert: libtorch's copy_(non_blocking=true) honors the
-        // current stream and runs the conversion on it.
-        auto src_t = file_->materialize(*mapped);
-        dst.data().copy_(src_t, /*non_blocking=*/true);
+        // Pageable RAM cache: same-dtype bytes (or a memoized post-math
+        // conversion) streamed to the GPU through the pinned staging ring.
+        const void* src_ptr;
+        std::size_t bytes;
+        if (same_dtype) {
+            src_ptr = entry->data;
+            bytes   = entry->bytes;
+        } else {
+            const torch::Tensor& ready = file_->materialize_ready(*mapped, dst.scalar_type());
+            src_ptr = ready.data_ptr();
+            bytes   = ready.nbytes();
+        }
+        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), src_ptr, bytes,
+                                               stream.stream(), device_.index());
     }
 }
 

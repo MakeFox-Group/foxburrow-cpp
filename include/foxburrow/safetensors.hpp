@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -50,6 +51,19 @@ public:
     // The returned tensor retains a shared_ptr to this file so the mmap stays alive.
     torch::Tensor materialize(std::string_view key);
 
+    // Materialize a CPU tensor for `key` already converted to `dtype`,
+    // contiguous and ready to upload — the "after the weird math" form. The
+    // result is MEMOIZED on this file: the dtype conversion runs at most once
+    // per (key, dtype), then every load is a same-dtype byte copy that can be
+    // streamed straight to a GPU through the pinned staging ring. When the
+    // file's stored dtype already matches, this returns a zero-copy view over
+    // the resident buffer (no conversion, no extra RAM). Thread-safe.
+    const torch::Tensor& materialize_ready(std::string_view key, c10::ScalarType dtype);
+
+    // True when the data section lives in page-locked (pinned) host memory and
+    // can be DMA'd to a GPU directly without staging (legacy pin_model_cache).
+    bool is_pinned() const { return pinned_buffer_ != nullptr; }
+
     // Optional __metadata__ JSON object if present (key/value strings).
     const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
 
@@ -93,9 +107,31 @@ private:
     std::string debug_name_;
     std::filesystem::path source_path_;
 
+    // Resident pageable cache of the data section (default, pin_model_cache
+    // off). Filled once with a single pread() pass at open() so the bytes are
+    // actually in RAM — parsed once, never re-read — without page-locking. NULL
+    // when pinning is on (pinned_buffer_ holds the bytes instead) or on the
+    // legacy mmap-only path. Freed in the destructor.
+    void* resident_buffer_ = nullptr;
+    std::size_t resident_size_ = 0;
+
+    // Memoized post-math (dtype-converted, contiguous) CPU tensors, keyed by
+    // "<safetensors-key>@<scalar-type-int>". Populated lazily by
+    // materialize_ready(); each entry is the ready-to-upload form so repeat
+    // loads skip the conversion. Guarded by ready_mu_.
+    std::mutex ready_mu_;
+    std::unordered_map<std::string, torch::Tensor> ready_;
+
     const std::byte* data_section_ = nullptr;
     std::unordered_map<std::string, TensorEntry> index_;
     std::unordered_map<std::string, std::string> metadata_;
 };
+
+// Toggle whether loaded model data sections are copied into page-locked pinned
+// host buffers (legacy: max-bandwidth async DMA, but locks huge RAM and
+// serializes every cudaMalloc on cudaHostAlloc's driver lock) or left in their
+// mmap and copied H2D from pageable/ARC memory (default: no page-locking).
+// Set once at startup from [caches] pin_model_cache. Default OFF.
+void set_pin_model_cache(bool on);
 
 }  // namespace foxburrow

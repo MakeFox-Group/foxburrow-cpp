@@ -248,6 +248,30 @@ void Gpu::record_error() {
     last_error_at_ = std::chrono::steady_clock::now();
 }
 
+void Gpu::set_active_model(std::string label) {
+    std::lock_guard<std::mutex> lk(active_mu_);
+    active_model_ = std::move(label);
+    active_since_ = std::chrono::steady_clock::now();
+}
+
+void Gpu::clear_active_model() {
+    std::lock_guard<std::mutex> lk(active_mu_);
+    active_model_.clear();
+    active_since_ = {};
+}
+
+std::string Gpu::active_model() const {
+    std::lock_guard<std::mutex> lk(active_mu_);
+    return active_model_;
+}
+
+double Gpu::active_model_age_s() const {
+    std::lock_guard<std::mutex> lk(active_mu_);
+    if (active_model_.empty()) return 0.0;
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - active_since_).count();
+}
+
 void Gpu::set_throttling(bool throttling, int temperature_c, std::string reason) {
     temperature_c_.store(temperature_c, std::memory_order_release);
     const bool prev = throttled_.exchange(throttling, std::memory_order_acq_rel);

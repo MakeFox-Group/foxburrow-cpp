@@ -169,6 +169,13 @@ public:
         // taggers, bgremovers, override VAEs. The Dispatcher fills this from
         // the per-worker VRAMRegistry. Sorted most-recently-used first.
         std::vector<Resident> loaded_models;
+        // Label of the checkpoint the GPU's current unit of work is on, "" when
+        // idle (Gpu::active_model). The bot derives "this GPU is LOADING M" =
+        // active_model == M AND M not present in loaded_models — so it can count
+        // in-flight cold loads (no redundant load of the same model elsewhere)
+        // and estimate the load ETA from active_model_age_s.
+        std::string active_model;
+        double      active_model_age_s = 0.0;
     };
     std::vector<WorkerStatus> worker_statuses() const;
     std::size_t worker_count() const { return workers_.size(); }

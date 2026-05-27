@@ -1107,6 +1107,14 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
             resident.insert(r.label);
         }
         g["loaded_models"] = std::move(loaded);
+        // Active-model signal: the label the GPU's current unit of work is on
+        // (empty when idle) and how long it's been running. The bot reads
+        // `active_model` + cross-references `loaded_models`: present-and-active
+        // == warm hit, active-but-not-resident == an in-flight COLD LOAD. The
+        // latter lets FoxQueueScheduler count loads actually underway (vs. its
+        // dispatch-rate estimate) and bias new same-model work elsewhere.
+        g["active_model"]       = wst.active_model;
+        g["active_model_age_s"] = wst.active_model_age_s;
         gpus.push_back(std::move(g));
     }
     out["gpus"] = std::move(gpus);

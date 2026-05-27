@@ -160,6 +160,18 @@ public:
     // when the recovery cascade exhausts.
     void                start_recovery_probe(int probe_interval_s = 10);
 
+    // ------- Active job model (for cold-load visibility) -------
+    // Label of the checkpoint the current Job/Stage is working on, set by the
+    // GpuRunner while a unit of work runs ("" when idle). Combined with the
+    // resident-model set in the status frame, the bot derives "this GPU is
+    // LOADING model M" = active_model == M AND M is not yet resident — so it can
+    // count in-flight cold loads and avoid redundantly loading the same model
+    // on another GPU. seconds-since-start drives a load ETA / wait estimate.
+    void                set_active_model(std::string label);
+    void                clear_active_model();
+    std::string         active_model() const;
+    double              active_model_age_s() const;  // 0 when idle
+
     // ------- Lifecycle (publishes events) -------
     void                go_offline(std::string reason);
     void                go_online();
@@ -179,6 +191,10 @@ private:
     int                 numa_node_ = -1;
 
     EventBus*           bus_ = nullptr;  // nullable for tests; not owned
+
+    mutable std::mutex  active_mu_;
+    std::string         active_model_;                 // current job's checkpoint label ("" idle)
+    std::chrono::steady_clock::time_point active_since_{};
 
     std::atomic<Power>  power_{Power::Online};
     std::atomic<Busy>   busy_{Busy::Ready};

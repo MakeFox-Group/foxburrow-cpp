@@ -71,6 +71,17 @@ void GpuRunner::loop() {
         }
         gpu_.bump_pending(-1);
         gpu_.set_busy();
+        // Record the checkpoint this unit of work is on so the status frame can
+        // expose "GPU is loading model M" (active_model + not-yet-resident) to
+        // the bot's cold-load scheduler. Cleared in finally below.
+        {
+            std::string m;
+            if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
+                m = (*jp)->primary_model().label;
+            else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
+                m = (*sp)->model_ref().label;
+            gpu_.set_active_model(std::move(m));
+        }
         // Inference-only — every Job/Stage runs without autograd. Z-Image
         // and Flux2 paths added NoGradGuard internally; SDXL did not, and
         // the missing guard turned tile=96 batch=4 SDXL VAE decodes
@@ -140,6 +151,7 @@ void GpuRunner::loop() {
         if (auto* reg = vram_registry_for(gpu_.device())) {
             reg->check_and_publish_fragmentation();
         }
+        gpu_.clear_active_model();
         gpu_.set_ready();
     }
 }

@@ -794,6 +794,16 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
                 || w->index >= static_cast<int>(Gpus::instance().count())
                 || Gpus::instance()[w->index].power_status() == Gpu::Power::Online);
 
+        // Active-model signal (cold-load visibility): the checkpoint the GPU's
+        // current unit of work is on + how long it's been running. The bot
+        // crosses this with loaded_models to detect in-flight cold loads.
+        if (Gpus::initialised()
+            && w->index < static_cast<int>(Gpus::instance().count())) {
+            const auto& g = Gpus::instance()[w->index];
+            s.active_model       = g.active_model();
+            s.active_model_age_s = g.active_model_age_s();
+        }
+
         if (w->device.is_cuda()) {
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, w->device.index()) == cudaSuccess) {

@@ -89,6 +89,21 @@ find_package(Threads REQUIRED)
 find_package(PNG REQUIRED)
 find_package(OpenSSL REQUIRED)
 
+# Override the system allocator with jemalloc. With 100+ threads (hashers,
+# loaders, OpenMP) churning model-tensor allocations, glibc malloc's per-arena
+# retention bloats RSS and is slow to return memory to the OS — on a shared,
+# RAM-tight box that means swap/OOM. jemalloc keeps RSS lower under heavy
+# threading and (with background_thread, see src/jemalloc_conf.cpp) purges back
+# to the OS aggressively. Linked directly to the daemon so it interposes
+# malloc/free process-wide — no LD_PRELOAD needed. We link the runtime soname
+# directly so no -devel package is required (we don't call jemalloc APIs).
+find_library(JEMALLOC_LIBRARY NAMES jemalloc)
+if(NOT JEMALLOC_LIBRARY)
+    find_file(JEMALLOC_LIBRARY NAMES libjemalloc.so.2 libjemalloc.so
+              PATHS /usr/lib64 /lib64 /usr/lib /usr/local/lib REQUIRED)
+endif()
+message(STATUS "jemalloc: ${JEMALLOC_LIBRARY}")
+
 # libtorch ships its own CUDA runtime (cudart, cublas, cudnn) in libtorch/lib.
 # RPATH it in so we don't need LD_LIBRARY_PATH at runtime.
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
@@ -329,8 +344,9 @@ target_compile_options(test_generate PRIVATE
     $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
 )
 
-add_executable(foxburrowd src/main.cpp)
+add_executable(foxburrowd src/main.cpp src/jemalloc_conf.cpp)
 target_link_libraries(foxburrowd PRIVATE
+    ${JEMALLOC_LIBRARY}   # FIRST so its malloc/free interpose over libc's
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads

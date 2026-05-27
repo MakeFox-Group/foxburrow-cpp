@@ -550,6 +550,8 @@ void ModelRegistry::watch_loop() {
                     } else {
                         ckpt_by_lname_.erase(to_lower(e->name));
                     }
+                    if (!e->sha256.empty())      by_sha256_.erase(e->sha256);
+                    if (!e->sha256_data.empty()) by_sha256_data_.erase(e->sha256_data);
                 }
                 if (bus_) {
                     bus_->publish(ModelRemoved{
@@ -757,6 +759,10 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         } else if (e->kind == ModelKind::LoRA) {
             lora_by_lname_[lname] = e;
         }
+        // Index by content fingerprint now that both hashes are known (used by
+        // the on-demand metadata detail endpoint). All kinds indexed.
+        if (!e->sha256.empty())      by_sha256_[e->sha256] = e;
+        if (!e->sha256_data.empty()) by_sha256_data_[e->sha256_data] = e;
     }
     ready_cv_.notify_all();
     // Announce the now-hashed, classified entry so the WS layer can push a
@@ -800,6 +806,24 @@ std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const 
     auto it = lora_by_lname_.find(lname);
     if (it == lora_by_lname_.end()) return std::nullopt;
     return *it->second;
+}
+
+std::optional<ModelEntry> ModelRegistry::find_by_hash(std::string_view hash) const {
+    if (hash.empty()) return std::nullopt;
+    const std::string h(hash);
+    std::shared_lock lock(mu_);
+    if (auto it = by_sha256_.find(h); it != by_sha256_.end())
+        return *it->second;
+    if (auto it = by_sha256_data_.find(h); it != by_sha256_data_.end())
+        return *it->second;
+    // Short-hash (A1111 UI) prefix: first >=10 hex chars of the full sha256.
+    // Linear scan of the (Ready-only) full-hash index — detail lookups are
+    // rare and per-key, so the O(n) fallback is acceptable.
+    if (h.size() >= 10) {
+        for (const auto& [full, e] : by_sha256_)
+            if (full.compare(0, h.size(), h) == 0) return *e;
+    }
+    return std::nullopt;
 }
 
 std::optional<ModelEntry> ModelRegistry::await_ready(
@@ -856,11 +880,18 @@ ModelRegistry::Stats ModelRegistry::stats() const {
     return s;
 }
 
+// NOTE: the four list/name accessors below return ONLY Ready entries. They feed
+// every "usable inventory" consumer — the REST list endpoints, the WS inventory
+// frames, and the capability advertisement — and an unhashed model has an empty
+// sha256 and must not be listed, advertised, or routed work until hashing
+// completes. The unfiltered view (with per-entry status) is list_all(), used by
+// stats() and the admin `?include_unhashed=1` debug path.
 std::vector<std::string> ModelRegistry::checkpoint_names() const {
     std::vector<std::string> out;
     std::shared_lock lock(mu_);
     out.reserve(ckpt_by_lname_.size());
-    for (auto& [_, e] : ckpt_by_lname_) out.push_back(e->name);
+    for (auto& [_, e] : ckpt_by_lname_)
+        if (e->status == HashStatus::Ready) out.push_back(e->name);
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -869,7 +900,8 @@ std::vector<std::string> ModelRegistry::lora_names() const {
     std::vector<std::string> out;
     std::shared_lock lock(mu_);
     out.reserve(lora_by_lname_.size());
-    for (auto& [_, e] : lora_by_lname_) out.push_back(e->name);
+    for (auto& [_, e] : lora_by_lname_)
+        if (e->status == HashStatus::Ready) out.push_back(e->name);
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -879,7 +911,7 @@ std::vector<ModelEntry> ModelRegistry::list_checkpoints_of_kind(ModelKind kind) 
     std::shared_lock lock(mu_);
     out.reserve(ckpt_by_lname_.size());
     for (auto& [_, e] : ckpt_by_lname_) {
-        if (e->kind == kind) out.push_back(*e);
+        if (e->kind == kind && e->status == HashStatus::Ready) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
@@ -891,6 +923,7 @@ std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::string_view arch)
     std::shared_lock lock(mu_);
     out.reserve(lora_by_lname_.size());
     for (auto& [_, e] : lora_by_lname_) {
+        if (e->status != HashStatus::Ready) continue;
         if (arch.empty() || e->lora_arch == arch) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),

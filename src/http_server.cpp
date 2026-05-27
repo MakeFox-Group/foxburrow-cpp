@@ -436,6 +436,9 @@ private:
 // definitions live alongside their HTTP-path siblings (parse_generate_query
 // for params, entry_to_json for inventory entries).
 nlohmann::json entry_to_json(const ModelEntry& e);
+nlohmann::json entry_to_slim_json(const ModelEntry& e);
+std::optional<std::string> validate_models_ready(
+    ModelRegistry& reg, const GenerateParams& p);
 GenerateParams parse_generate_query(
     const std::unordered_map<std::string, std::string>& q);
 
@@ -543,7 +546,7 @@ private:
                 // (vae/text-encoder) miss both lookups; not-yet-Ready entries
                 // will re-announce on their own ModelReady.
                 if (!e || e->status != HashStatus::Ready) continue;
-                add_arr.push_back(entry_to_json(*e));
+                add_arr.push_back(entry_to_slim_json(*e));  // slim wire contract
             }
             nlohmann::json rm_arr = nlohmann::json::array();
             for (const auto& name : removed) rm_arr.push_back(name);
@@ -667,16 +670,18 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     }
     head["max_concurrent"] = std::move(mc);
 
-    // Checkpoints — typically tens, not thousands. Inline.
+    // Checkpoints — typically tens, not thousands. Inline. Slim contract:
+    // identity + checksum only (see entry_to_slim_json). list_*_of_kind is
+    // Ready-filtered at the registry, so unhashed models never appear here.
     nlohmann::json ckpts = nlohmann::json::array();
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::SDXLCheckpoint)) {
-        ckpts.push_back(entry_to_json(e));
+        ckpts.push_back(entry_to_slim_json(e));
     }
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::ZImageDiT)) {
-        ckpts.push_back(entry_to_json(e));
+        ckpts.push_back(entry_to_slim_json(e));
     }
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::Flux2DiT)) {
-        ckpts.push_back(entry_to_json(e));
+        ckpts.push_back(entry_to_slim_json(e));
     }
     head["checkpoints"] = std::move(ckpts);
 
@@ -684,11 +689,13 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     const auto all_loras = reg.list_loras_of_arch("");
     head["loras_total"] = all_loras.size();
 
-    static constexpr std::size_t kPageSize = 1000;
+    // Slim items are ~10× smaller than the old full form, so a larger page
+    // still fits the ~1 MiB/frame target while cutting frame count.
+    static constexpr std::size_t kPageSize = 4000;
     nlohmann::json first_page = nlohmann::json::array();
     const std::size_t first_n = std::min<std::size_t>(kPageSize, all_loras.size());
     for (std::size_t i = 0; i < first_n; ++i) {
-        first_page.push_back(entry_to_json(all_loras[i]));
+        first_page.push_back(entry_to_slim_json(all_loras[i]));
     }
     head["loras"] = std::move(first_page);
     head["loras_more"] = all_loras.size() > kPageSize;
@@ -703,7 +710,7 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
         nlohmann::json arr = nlohmann::json::array();
         const std::size_t end = std::min(off + kPageSize, all_loras.size());
         for (std::size_t i = off; i < end; ++i) {
-            arr.push_back(entry_to_json(all_loras[i]));
+            arr.push_back(entry_to_slim_json(all_loras[i]));
         }
         page["loras"] = std::move(arr);
         page["more"]  = end < all_loras.size();
@@ -877,6 +884,10 @@ void ws_handle_submit(WSSession& session,
                 p.init_image = std::move(image_bytes);
                 p.denoising_strength =
                     get_or<float>(q, "denoising_strength", 0.75f);
+            }
+            // Reject work for unhashed/unknown models before queuing.
+            if (auto why = validate_models_ready(dispatcher.registry(), p)) {
+                return err("model_not_ready", *why);
             }
             foxburrow::ModelFamily family =
                 foxburrow::ModelFamily::SDXL;
@@ -1232,14 +1243,51 @@ double get_or(const std::unordered_map<std::string, std::string>& q, const std::
 }
 
 // Serialize one ModelEntry to JSON for the /models /loras endpoints.
+const char* model_kind_wire(ModelKind k) {
+    switch (k) {
+        case ModelKind::SDXLCheckpoint: return "sdxl";
+        case ModelKind::SD15Checkpoint: return "sd15";
+        case ModelKind::ZImageDiT:      return "zimage";
+        case ModelKind::Flux2DiT:       return "flux2";
+        case ModelKind::LoRA:           return "lora";
+        default:                        return "unknown";
+    }
+}
+
+// Identity fields shared by the slim and full serializers: the routing-
+// essential subset makefoxsrv (and the scheduler) actually consume — name,
+// checksum, kind, and the cheap routing flags. The heavy bits (size, full
+// status, sha256_data, the kohya `metadata` blob) are full-only.
+void entry_fill_identity(nlohmann::json& j, const ModelEntry& e) {
+    j["name"]   = e.name;
+    j["sha256"] = e.sha256;                 // A1111/Forge full-file hash
+    if (!e.sha256.empty()) j["short_hash"] = e.sha256.substr(0, 10);
+    j["kind"] = model_kind_wire(e.kind);
+    if (e.kind == ModelKind::SDXLCheckpoint) {
+        if (e.sdxl_v_pred) j["v_pred"] = true;
+        if (e.sdxl_ztsnr)  j["ztsnr"]  = true;
+    }
+    if (e.kind == ModelKind::LoRA && !e.lora_arch.empty()) j["arch"] = e.lora_arch;
+}
+
+// Slim serializer — the DEFAULT wire contract for the REST list endpoints and
+// the WS inventory frames. Identity only; deliberately omits `size`, `status`
+// (slim paths are Ready-filtered at the registry, so it's always "ready") and
+// the heavy `sha256_data`/`metadata` blob. ~150–200 B/item vs ~2 KB for the
+// full form. Full metadata is fetched on demand per item via /…/detail.
+nlohmann::json entry_to_slim_json(const ModelEntry& e) {
+    nlohmann::json j;
+    entry_fill_identity(j, e);
+    return j;
+}
+
+// Full serializer — identity plus size, granular hash status, the data-section
+// hash, and the cached kohya `__metadata__` blob. Served by the /…/detail
+// endpoint and the `?full=1` debug escape on the list endpoints.
 nlohmann::json entry_to_json(const ModelEntry& e) {
     nlohmann::json j;
-    j["name"]   = e.name;
-    j["size"]   = e.size_bytes;
-    j["sha256"] = e.sha256;                 // A1111/Forge full-file hash
-    if (!e.sha256.empty()) {
-        j["short_hash"] = e.sha256.substr(0, 10);
-    }
+    entry_fill_identity(j, e);
+    j["size"] = e.size_bytes;
     if (!e.sha256_data.empty()) {
         j["sha256_data"] = e.sha256_data;   // kohya/AddNet/civitai AutoV2
     }
@@ -1248,21 +1296,6 @@ nlohmann::json entry_to_json(const ModelEntry& e) {
         e.status == HashStatus::Hashing ? "hashing" :
         e.status == HashStatus::Ready   ? "ready" :
         e.status == HashStatus::Failed  ? "failed" : "unknown";
-    switch (e.kind) {
-        case ModelKind::SDXLCheckpoint: j["kind"] = "sdxl";   break;
-        case ModelKind::SD15Checkpoint: j["kind"] = "sd15";   break;
-        case ModelKind::ZImageDiT:      j["kind"] = "zimage"; break;
-        case ModelKind::Flux2DiT:       j["kind"] = "flux2";  break;
-        case ModelKind::LoRA:           j["kind"] = "lora";   break;
-        default:                        j["kind"] = "unknown"; break;
-    }
-    if (e.kind == ModelKind::SDXLCheckpoint) {
-        if (e.sdxl_v_pred) j["v_pred"] = true;
-        if (e.sdxl_ztsnr)  j["ztsnr"]  = true;
-    }
-    if (e.kind == ModelKind::LoRA && !e.lora_arch.empty()) {
-        j["arch"] = e.lora_arch;
-    }
     // Cached kohya `__metadata__` blob — present iff the file had one.
     // Already JSON-stringified by the registry; embed as a parsed object so
     // clients don't have to double-decode.
@@ -1279,6 +1312,12 @@ nlohmann::json entry_to_json(const ModelEntry& e) {
 nlohmann::json entries_to_json(const std::vector<ModelEntry>& entries) {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& e : entries) arr.push_back(entry_to_json(e));
+    return arr;
+}
+
+nlohmann::json entries_to_slim_json(const std::vector<ModelEntry>& entries) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& e : entries) arr.push_back(entry_to_slim_json(e));
     return arr;
 }
 
@@ -1532,6 +1571,35 @@ GenerateParams parse_generate_query(
         std::clamp(get_or<float>(q, "soft_composite_difference_contrast", 2.0f),
                    0.0f, 8.0f);
     return g;
+}
+
+// Acceptance-time gate: the burrow must not accept work for an unhashed (or
+// unknown) model of any kind. Returns an error string to reject the job, or
+// nullopt if every referenced model is hashed (Ready) and resolvable.
+//
+// find_checkpoint/find_lora only resolve entries that have reached Ready (the
+// name maps are populated at hash completion), so a Pending/Hashing/unknown
+// reference simply misses — exactly what we want to reject here. An empty model
+// is allowed: the dispatcher resolves it to the first Ready checkpoint.
+std::optional<std::string> validate_models_ready(
+    ModelRegistry& reg, const GenerateParams& p)
+{
+    if (!p.model.empty()) {
+        auto c = reg.find_checkpoint(p.model);
+        if (!c || c->status != HashStatus::Ready) {
+            return "checkpoint '" + p.model +
+                   "' is not available (unknown or not finished hashing)";
+        }
+    }
+    for (const auto& l : p.loras) {
+        if (l.name.empty()) continue;
+        auto m = reg.find_lora(l.name);
+        if (!m || m->status != HashStatus::Ready) {
+            return "lora '" + l.name +
+                   "' is not available (unknown or not finished hashing)";
+        }
+    }
+    return std::nullopt;
 }
 
 // Translate the request target → either "/generate" handler or "/status" handler.
@@ -2370,83 +2438,157 @@ go.addEventListener('click', async () => {
                 return !ec;
             };
 
-            // /models           → all checkpoints AND loras (back-compat-ish; JSON now)
+            // Model/LoRA listing — SLIM by default (identity + checksum only;
+            // see entry_to_slim_json), Ready-only at the registry source. Two
+            // opt-in debug escapes via query flags:
+            //   ?full=1            emit the full per-item form (size, status,
+            //                      sha256_data, kohya `metadata` blob).
+            //   ?include_unhashed=1  also include not-yet-hashed entries (implies
+            //                      full, since `status` is what you're inspecting).
+            // Production clients (makefoxsrv) take the slim default and fetch
+            // full metadata on demand per item via /loras|/models /detail.
+            //
+            // /models           → all checkpoints AND loras (back-compat-ish)
             // /models/sdxl      → SDXL checkpoints only
             // /models/sd15      → SD1.5 checkpoints only
             // /models/zimage    → Z-Image DiT checkpoints only
             // /models/all       → every checkpoint kind (no loras)
+            // /models/detail?keys=<sha256|short_hash|sha256_data|name>[,…]
             // /loras            → all LoRAs
             // /loras/sdxl       → SDXL-compatible LoRAs
             // /loras/sd15       → SD1.5-compatible LoRAs
-            if (path_only == "/models") {
-                nlohmann::json body;
-                body["checkpoints"] = nlohmann::json::array();
-                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::SDXLCheckpoint))
-                    body["checkpoints"].push_back(entry_to_json(e));
-                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::SD15Checkpoint))
-                    body["checkpoints"].push_back(entry_to_json(e));
-                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::ZImageDiT))
-                    body["checkpoints"].push_back(entry_to_json(e));
-                body["loras"] = entries_to_json(dispatcher.registry().list_loras_of_arch(""));
-                if (!write_json(body)) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (path_only == "/models/sdxl") {
-                auto entries = dispatcher.registry().list_checkpoints_of_kind(ModelKind::SDXLCheckpoint);
-                if (!write_json(entries_to_json(entries))) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (path_only == "/models/sd15") {
-                auto entries = dispatcher.registry().list_checkpoints_of_kind(ModelKind::SD15Checkpoint);
-                if (!write_json(entries_to_json(entries))) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (path_only == "/models/zimage") {
-                auto entries = dispatcher.registry().list_checkpoints_of_kind(ModelKind::ZImageDiT);
-                if (!write_json(entries_to_json(entries))) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (path_only == "/models/flux2") {
-                auto entries = dispatcher.registry().list_checkpoints_of_kind(ModelKind::Flux2DiT);
-                if (!write_json(entries_to_json(entries))) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (path_only == "/models/all") {
-                nlohmann::json arr = nlohmann::json::array();
-                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::SDXLCheckpoint))
-                    arr.push_back(entry_to_json(e));
-                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::SD15Checkpoint))
-                    arr.push_back(entry_to_json(e));
-                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::ZImageDiT))
-                    arr.push_back(entry_to_json(e));
-                for (auto& e : dispatcher.registry().list_checkpoints_of_kind(ModelKind::Flux2DiT))
-                    arr.push_back(entry_to_json(e));
-                if (!write_json(arr)) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (path_only == "/loras") {
-                auto entries = dispatcher.registry().list_loras_of_arch("");
-                if (!write_json(entries_to_json(entries))) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (path_only == "/loras/sdxl") {
-                auto entries = dispatcher.registry().list_loras_of_arch("sdxl");
-                if (!write_json(entries_to_json(entries))) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-            if (path_only == "/loras/sd15") {
-                auto entries = dispatcher.registry().list_loras_of_arch("sd15");
-                if (!write_json(entries_to_json(entries))) break;
-                if (!req.keep_alive()) break;
-                continue;
+            // /loras/detail?keys=<sha256|short_hash|sha256_data|name>[,…]
+            {
+                auto flag = [&](const char* k) {
+                    auto it = query_for_auth.find(k);
+                    return it != query_for_auth.end() && it->second != "0";
+                };
+                const bool want_unhashed = flag("include_unhashed");
+                const bool want_full     = want_unhashed || flag("full");
+                auto& reg = dispatcher.registry();
+
+                auto ser = [&](const std::vector<ModelEntry>& v) {
+                    return want_full ? entries_to_json(v) : entries_to_slim_json(v);
+                };
+                // Ready-only listings come from the registry's filtered
+                // accessors; the rare ?include_unhashed view filters the full
+                // list_all() (which carries every status) by kind/arch.
+                auto ckpts_of = [&](ModelKind k) -> std::vector<ModelEntry> {
+                    if (!want_unhashed) return reg.list_checkpoints_of_kind(k);
+                    std::vector<ModelEntry> out;
+                    for (auto& e : reg.list_all()) if (e.kind == k) out.push_back(e);
+                    return out;
+                };
+                auto loras_of = [&](std::string_view arch) -> std::vector<ModelEntry> {
+                    if (!want_unhashed) return reg.list_loras_of_arch(arch);
+                    std::vector<ModelEntry> out;
+                    for (auto& e : reg.list_all())
+                        if (e.kind == ModelKind::LoRA
+                            && (arch.empty() || e.lora_arch == arch))
+                            out.push_back(e);
+                    return out;
+                };
+                // On-demand FULL metadata for a handful of items, by checksum
+                // or name — "all the metadata, but not all at once". Resolves
+                // each key as hash (full/short/data) then checkpoint/lora name;
+                // missing keys are simply absent. Always the full serializer.
+                auto detail = [&]() -> nlohmann::json {
+                    nlohmann::json arr = nlohmann::json::array();
+                    std::size_t requested = 0;
+                    std::unordered_set<std::string> seen;  // dedup by path
+                    auto it = query_for_auth.find("keys");
+                    if (it != query_for_auth.end() && !it->second.empty()) {
+                        std::string_view ks = it->second;
+                        while (!ks.empty()) {
+                            auto comma = ks.find(',');
+                            std::string key(ks.substr(0, comma));
+                            if (comma == std::string_view::npos) ks = {};
+                            else ks = ks.substr(comma + 1);
+                            // trim surrounding spaces
+                            auto b = key.find_first_not_of(" \t");
+                            auto e = key.find_last_not_of(" \t");
+                            if (b == std::string::npos) continue;
+                            key = key.substr(b, e - b + 1);
+                            ++requested;
+                            std::optional<ModelEntry> m = reg.find_by_hash(key);
+                            if (!m) m = reg.find_checkpoint(key);
+                            if (!m) m = reg.find_lora(key);
+                            if (!m) continue;
+                            if (!seen.insert(m->path.string()).second) continue;
+                            arr.push_back(entry_to_json(*m));
+                        }
+                    }
+                    nlohmann::json body;
+                    body["requested"] = requested;
+                    body["found"]     = arr.size();
+                    body["models"]    = std::move(arr);
+                    return body;
+                };
+
+                if (path_only == "/models/detail" || path_only == "/loras/detail") {
+                    if (!write_json(detail())) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+                if (path_only == "/models") {
+                    nlohmann::json body;
+                    body["checkpoints"] = nlohmann::json::array();
+                    for (auto& e : ckpts_of(ModelKind::SDXLCheckpoint))
+                        body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
+                    for (auto& e : ckpts_of(ModelKind::SD15Checkpoint))
+                        body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
+                    for (auto& e : ckpts_of(ModelKind::ZImageDiT))
+                        body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
+                    body["loras"] = ser(loras_of(""));
+                    if (!write_json(body)) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+                if (path_only == "/models/sdxl") {
+                    if (!write_json(ser(ckpts_of(ModelKind::SDXLCheckpoint)))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+                if (path_only == "/models/sd15") {
+                    if (!write_json(ser(ckpts_of(ModelKind::SD15Checkpoint)))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+                if (path_only == "/models/zimage") {
+                    if (!write_json(ser(ckpts_of(ModelKind::ZImageDiT)))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+                if (path_only == "/models/flux2") {
+                    if (!write_json(ser(ckpts_of(ModelKind::Flux2DiT)))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+                if (path_only == "/models/all") {
+                    std::vector<ModelEntry> all;
+                    for (auto& e : ckpts_of(ModelKind::SDXLCheckpoint)) all.push_back(e);
+                    for (auto& e : ckpts_of(ModelKind::SD15Checkpoint)) all.push_back(e);
+                    for (auto& e : ckpts_of(ModelKind::ZImageDiT))      all.push_back(e);
+                    for (auto& e : ckpts_of(ModelKind::Flux2DiT))       all.push_back(e);
+                    if (!write_json(ser(all))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+                if (path_only == "/loras") {
+                    if (!write_json(ser(loras_of("")))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+                if (path_only == "/loras/sdxl") {
+                    if (!write_json(ser(loras_of("sdxl")))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
+                if (path_only == "/loras/sd15") {
+                    if (!write_json(ser(loras_of("sd15")))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
             }
 
             // ========== /jobs/* — async job API ==========
@@ -2593,6 +2735,20 @@ go.addEventListener('click', async () => {
                                 p.init_image = body_bytes;
                                 p.denoising_strength =
                                     get_or<float>(q, "denoising_strength", 0.75f);
+                            }
+                            // Reject work for unhashed/unknown models before queuing.
+                            if (auto why = validate_models_ready(
+                                    dispatcher.registry(), p)) {
+                                http::response<http::string_body> r{
+                                    http::status::bad_request, req.version()};
+                                r.set(http::field::content_type, "application/json");
+                                r.body() = nlohmann::json{
+                                    {"error", *why},
+                                    {"code", "model_not_ready"}}.dump();
+                                r.prepare_payload();
+                                http::write(socket, r, ec);
+                                if (ec || !req.keep_alive()) break;
+                                continue;
                             }
                             // Family from model registry. Default SDXL if
                             // unknown — the legacy dispatcher does the

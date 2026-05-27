@@ -180,6 +180,13 @@ public:
     std::optional<ModelEntry> find_checkpoint(std::string_view name) const;
     std::optional<ModelEntry> find_lora(std::string_view name) const;
 
+    // Lookup by content fingerprint. Matches, in order: exact full-file
+    // `sha256`, exact data-section `sha256_data`, then a >=10-char `sha256`
+    // short-hash prefix (A1111 UI hash). Only Ready entries are indexed (the
+    // hashes are empty until then), so a hit is always a hashed model. Used by
+    // the on-demand metadata detail endpoint.
+    std::optional<ModelEntry> find_by_hash(std::string_view hash) const;
+
     // Block until the entry at `path` is Ready or Failed, or `timeout` elapses.
     // If the entry isn't in the registry, returns nullopt.
     std::optional<ModelEntry> await_ready(const std::filesystem::path& path,
@@ -248,6 +255,12 @@ private:
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> by_path_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> ckpt_by_lname_;
     std::unordered_map<std::string, std::shared_ptr<ModelEntry>> lora_by_lname_;
+    // Content-fingerprint indexes for find_by_hash(). Populated when an entry
+    // transitions to Ready (both hashes are empty until then) and cleared when
+    // the file is removed. Cover every kind, not just checkpoints/LoRAs, so the
+    // detail endpoint can resolve any model by hash.
+    std::unordered_map<std::string, std::shared_ptr<ModelEntry>> by_sha256_;
+    std::unordered_map<std::string, std::shared_ptr<ModelEntry>> by_sha256_data_;
 
     // Hash queue. Workers pull from front; new entries pushed to back.
     std::mutex q_mu_;

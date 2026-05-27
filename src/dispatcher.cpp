@@ -1522,6 +1522,9 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     };
 
     if (registry_) {
+        // list_checkpoints_of_kind returns ONLY Ready (hashed) entries — the
+        // filter lives in the registry accessor — so the burrow never advertises
+        // that it can accept work for an unhashed model.
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::SDXLCheckpoint)) {
             add_if_allowed("sdxl_checkpoints", e.name);

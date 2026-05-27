@@ -1016,28 +1016,55 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     }
     auto* w = workers_[worker_index].get();
 
-    // Model resolve.
+    // Model resolve. Hot path: consult the resolved-checkpoint cache FIRST so a
+    // gen does NOT take the registry lock once a model has been resolved — a
+    // no-LoRA prompt then never touches the registry (and the hasher's write
+    // storm can't stall it). find_checkpoint is hit only on a cache miss or a
+    // stale (file-removed) entry; only Ready checkpoints are cached.
     std::string model_name = req.model;
     if (model_name.empty()) {
         auto names = registry_->checkpoint_names();
         if (names.empty()) throw std::runtime_error("no checkpoints in registry");
         model_name = names.front();
     }
-    auto entry = registry_->find_checkpoint(model_name);
-    if (!entry) throw std::runtime_error("unknown checkpoint: " + model_name);
-    if (entry->status == HashStatus::Pending ||
-        entry->status == HashStatus::Hashing) {
-        registry_->prioritize(entry->path);
-        auto e2 = registry_->await_ready(entry->path, std::chrono::minutes(5));
-        if (e2) entry = std::move(e2);
-        if (entry->status == HashStatus::Pending ||
-            entry->status == HashStatus::Hashing) {
-            throw std::runtime_error(
-                "timed out waiting for checkpoint '" + entry->name + "' (5 min)");
+    std::string lname = model_name;
+    std::transform(lname.begin(), lname.end(), lname.begin(),
+                   [](unsigned char c){ return std::tolower(c); });
+
+    std::optional<ModelEntry> entry;
+    {
+        std::lock_guard<std::mutex> lk(ckpt_resolve_mu_);
+        auto it = ckpt_resolve_cache_.find(lname);
+        if (it != ckpt_resolve_cache_.end()) {
+            std::error_code ec;
+            if (std::filesystem::exists(it->second.path, ec)) {
+                entry = it->second;                 // hit — no registry lock taken
+            } else {
+                ckpt_resolve_cache_.erase(it);       // file gone → re-resolve below
+            }
         }
     }
-    if (entry->status == HashStatus::Failed) {
-        throw std::runtime_error("checkpoint failed: " + entry->name);
+    if (!entry) {
+        entry = registry_->find_checkpoint(model_name);
+        if (!entry) throw std::runtime_error("unknown checkpoint: " + model_name);
+        if (entry->status == HashStatus::Pending ||
+            entry->status == HashStatus::Hashing) {
+            registry_->prioritize(entry->path);
+            auto e2 = registry_->await_ready(entry->path, std::chrono::minutes(5));
+            if (e2) entry = std::move(e2);
+            if (entry->status == HashStatus::Pending ||
+                entry->status == HashStatus::Hashing) {
+                throw std::runtime_error(
+                    "timed out waiting for checkpoint '" + entry->name + "' (5 min)");
+            }
+        }
+        if (entry->status == HashStatus::Failed) {
+            throw std::runtime_error("checkpoint failed: " + entry->name);
+        }
+        if (entry->status == HashStatus::Ready) {
+            std::lock_guard<std::mutex> lk(ckpt_resolve_mu_);
+            ckpt_resolve_cache_[lname] = *entry;
+        }
     }
     const ModelFamily family = family_of(entry->kind);
 

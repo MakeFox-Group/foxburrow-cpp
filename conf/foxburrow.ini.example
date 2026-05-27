@@ -64,12 +64,22 @@ clip  = /var/lib/foxburrow/assets/tokenizer
 qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
 
 [caches]
-# Pinned host RAM for safetensors files. The respective Cache objects evict
-# LRU when their pinned bytes exceed these caps. Bytes are real (mlock-style),
+# MAX pinned host RAM for safetensors files (eviction thresholds). The Cache
+# objects hold models in pinned RAM up to these caps, then evict coldest-first;
+# they also cap the pinned slot pools' growth. Bytes are real (mlock-style),
 # so set conservatively relative to system RAM.
 checkpoint_gib = 20
 lora_gib       =  4
 vae_gib        =  4
+
+# INITIAL pinned RAM to pre-allocate at startup for the checkpoint pool. The
+# pool warms this much fast, then grows ON DEMAND up to checkpoint_gib as
+# models load (each grow pays one slot-sized cudaHostAlloc). Keeps startup
+# quick and host-RAM use proportional to demand instead of pinning the whole
+# budget upfront. 0 = warm the full budget (legacy). E.g. a 9-GPU box:
+# checkpoint_gib=300, pinned_warm_gib=32; a 2-GPU box: checkpoint_gib=60,
+# pinned_warm_gib=20.
+pinned_warm_gib = 24
 
 # Per-NUMA-node pinned cache caps. Bilateral pinning (see ARCHITECTURE.md
 # §2.6) holds hot models on BOTH NUMA nodes so the scheduler can pick the

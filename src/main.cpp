@@ -350,12 +350,13 @@ int main(int argc, char** argv) {
     // thread off now means slot 0 is usually ready by the time the first
     // load asks for it.
     //
-    // Sizing: the pool must have at least as many slots as the FileCache
-    // will hold files at peak, otherwise loads block waiting for a slot.
-    // SDXL checkpoints are ~6.5 GiB; we size slots at 8 GiB for headroom
-    // (Z-Image / fatter fp32 VAE-embedded ckpts) and ceil(budget/6.5) the
-    // slot count so we never starve. This OVER-pins host RAM relative to
-    // the FileCache budget — fine on this fleet (220 GiB host RAM).
+    // Sizing: MAX slots = ceil(cache budget / typical model) — the ceiling the
+    // pool can grow to (consistent with the FileCache eviction budget). WARM
+    // slots = how many to pre-allocate at startup; the rest fill lazily on
+    // demand in acquire(). This makes startup fast and pins host RAM in
+    // proportion to actual load instead of allocating the whole budget upfront.
+    // SDXL checkpoints ~6.5 GiB; slots are 8 GiB for headroom (Z-Image / fp32
+    // VAE-embedded ckpts).
     {
         const std::size_t large_slot         = 8ULL  * 1024 * 1024 * 1024;
         const std::size_t medium_slot        = 1536ULL * 1024 * 1024;
@@ -363,10 +364,22 @@ int main(int argc, char** argv) {
         const std::size_t typical_med_bytes  =  768ULL * 1024 * 1024;
         const std::size_t ckpt_bytes = static_cast<std::size_t>(ckpt_cache_gib) * 1024 * 1024 * 1024ULL;
         const std::size_t aux_bytes  = static_cast<std::size_t>(lora_cache_gib + vae_cache_gib) * 1024 * 1024 * 1024ULL;
-        std::size_t large_n  = std::max<std::size_t>(2, (ckpt_bytes + typical_ckpt_bytes - 1) / typical_ckpt_bytes);
-        std::size_t medium_n = std::max<std::size_t>(4, (aux_bytes  + typical_med_bytes  - 1) / typical_med_bytes);
-        foxburrow::init_global_pinned_pools(large_slot, large_n,
-                                            medium_slot, medium_n);
+        const std::size_t warm_bytes = static_cast<std::size_t>(ini.caches.pinned_warm_gib) * 1024 * 1024 * 1024ULL;
+
+        std::size_t large_max  = std::max<std::size_t>(2, (ckpt_bytes + typical_ckpt_bytes - 1) / typical_ckpt_bytes);
+        std::size_t medium_max = std::max<std::size_t>(4, (aux_bytes  + typical_med_bytes  - 1) / typical_med_bytes);
+        // Initial warm: pinned_warm_gib worth of large slots (0 ⇒ warm the full
+        // budget = legacy). Clamp to [2, large_max]. Aux pool warms a small
+        // fixed initial (it's cheap) and grows on demand.
+        std::size_t large_warm = (ini.caches.pinned_warm_gib <= 0)
+            ? large_max
+            : std::clamp<std::size_t>((warm_bytes + typical_ckpt_bytes - 1) / typical_ckpt_bytes,
+                                      2, large_max);
+        std::size_t medium_warm = std::min<std::size_t>(4, medium_max);
+        spdlog::info("pinned pools: large warm={} max={} ({} GiB cap), medium warm={} max={}",
+                     large_warm, large_max, ckpt_cache_gib, medium_warm, medium_max);
+        foxburrow::init_global_pinned_pools(large_slot, large_warm, large_max,
+                                            medium_slot, medium_warm, medium_max);
     }
 
     // -------- foxburrow event bus must outlive Dispatcher so that its

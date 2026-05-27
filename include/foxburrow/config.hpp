@@ -89,9 +89,20 @@ struct TokenizersConfig {
 };
 
 struct CachesConfig {
+    // checkpoint_gib / lora_gib / vae_gib are the MAX pinned-host cache budgets
+    // (eviction thresholds): the FileCache holds models in pinned RAM up to
+    // these sizes, then evicts coldest-first. They also cap the pinned slot
+    // pools' growth.
     int checkpoint_gib = 20;
     int lora_gib       =  4;
     int vae_gib        =  4;
+    // INITIAL pinned host RAM to pre-allocate at startup for the checkpoint
+    // (large) slot pool. The pool warms this much fast, then grows on demand up
+    // to checkpoint_gib as models load (each grow pays one slot-sized
+    // cudaHostAlloc). Keeps startup quick and host-RAM use proportional to
+    // actual demand instead of pre-pinning the whole budget. 0 = warm the full
+    // budget (legacy behavior). Aux (lora/vae) pools warm a small fixed initial.
+    int pinned_warm_gib = 24;
 
     // Per-NUMA-node pinned host cache cap. Bilateral pinning lets
     // hot models sit on BOTH nodes so the scheduler doesn't have to

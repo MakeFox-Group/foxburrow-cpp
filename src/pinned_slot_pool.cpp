@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 
@@ -31,12 +32,15 @@ std::vector<int> distribute_slots(std::size_t num_slots) {
 
 }  // namespace
 
-PinnedSlotPool::PinnedSlotPool(std::size_t slot_bytes, std::size_t num_slots,
-                               const char* name)
-    : slots_(num_slots), slot_bytes_(slot_bytes), name_(name)
+PinnedSlotPool::PinnedSlotPool(std::size_t slot_bytes, std::size_t warm_slots,
+                               std::size_t max_slots, const char* name)
+    : slots_(max_slots), slot_bytes_(slot_bytes),
+      warm_slots_(std::min(warm_slots, max_slots)), name_(name)
 {
-    auto assignment = distribute_slots(num_slots);
-    for (std::size_t i = 0; i < num_slots; ++i) {
+    // Pre-size to max_slots with NUMA assignments, but leave them unallocated;
+    // warm_fn_ allocates the first warm_slots_, the rest fill lazily in acquire.
+    auto assignment = distribute_slots(max_slots);
+    for (std::size_t i = 0; i < max_slots; ++i) {
         slots_[i].numa_node = assignment[i];
     }
     nodes_ = foxburrow::numa::active_nodes();
@@ -61,23 +65,28 @@ void PinnedSlotPool::start_warm() {
 void PinnedSlotPool::warm_fn_() {
     const double gib_per_slot = slot_bytes_ / (1024.0 * 1024.0 * 1024.0);
     const auto t0 = std::chrono::steady_clock::now();
-    spdlog::info("pinned_pool[{}]: warming {} × {:.2f} GiB ({:.2f} GiB total) "
-                 "across {} NUMA node(s)",
-                 name_, slots_.size(), gib_per_slot,
-                 slots_.size() * gib_per_slot, nodes_.size());
+    // Warm only warm_slots_ at startup — the rest of the (max) slots stay
+    // reserved-but-unallocated and are cudaHostAlloc'd lazily by acquire() as
+    // demand grows. This keeps startup fast and pinned host RAM proportional
+    // to what's actually loaded, instead of pre-pinning the whole cache budget.
+    const std::size_t warm_n = warm_slots_;
+    spdlog::info("pinned_pool[{}]: warming {} × {:.2f} GiB ({:.2f} GiB initial; "
+                 "grows on demand to {} slots / {:.2f} GiB max) across {} NUMA node(s)",
+                 name_, warm_n, gib_per_slot, warm_n * gib_per_slot,
+                 slots_.size(), slots_.size() * gib_per_slot, nodes_.size());
 
     // Pre-snapshot the per-slot node assignment so we don't hold mu_
     // across the slow cudaHostAlloc call.
-    std::vector<int> node_for(slots_.size());
+    std::vector<int> node_for(warm_n);
     {
         std::lock_guard lg(mu_);
-        for (std::size_t i = 0; i < slots_.size(); ++i) {
+        for (std::size_t i = 0; i < warm_n; ++i) {
             node_for[i] = slots_[i].numa_node;
         }
     }
 
     int current_node = -1;
-    for (std::size_t i = 0; i < slots_.size(); ++i) {
+    for (std::size_t i = 0; i < warm_n; ++i) {
         const int target_node = node_for[i];
         if (target_node != current_node) {
             // Rebind thread to the target NUMA node so first-touch lands
@@ -96,10 +105,10 @@ void PinnedSlotPool::warm_fn_() {
             err != cudaSuccess)
         {
             spdlog::warn("pinned_pool[{}]: cudaHostAlloc slot {} (node {}) failed: {} — "
-                         "leaving remaining {} slots unallocated (acquire will fall back "
-                         "to ad-hoc)",
+                         "stopping initial warm with {} of {} initial slots done "
+                         "(acquire will grow lazily / fall back to ad-hoc)",
                          name_, i, target_node, cudaGetErrorString(err),
-                         slots_.size() - i);
+                         i, warm_n);
             warm_complete_.store(true, std::memory_order_release);
             cv_.notify_all();
             foxburrow::numa::unbind_thread();
@@ -184,11 +193,56 @@ PinnedSlotPool::Slot PinnedSlotPool::acquire(std::size_t bytes, int preferred_no
         }
     }
 
-    // No free slot → GROW the pool by allocating a new permanent slot right
-    // now (no wait). The new slot is a first-class pool slot: release() marks
-    // it free and it's reused thereafter, so the pool self-sizes to demand.
-    // The live slot count is bounded by the FileCache budget (each evicted
-    // file returns its slot), so this converges instead of growing forever.
+    // No free slot → GROW into a RESERVED-but-unallocated slot (within the
+    // max_slots ceiling) by cudaHostAlloc'ing it now (no wait). Prefer an
+    // unallocated slot on the preferred node. release() marks it free and it's
+    // reused thereafter, so the pool self-sizes to demand up to max. This is
+    // where the on-demand cost lands (a ~slot-sized cudaHostAlloc), paid only
+    // when load actually exceeds the warmed set — vs pre-pinning everything.
+    int grow_idx = -1;
+    {
+        std::unique_lock lk(mu_);
+        if (preferred_node >= 0) {
+            for (std::size_t i = 0; i < slots_.size(); ++i) {
+                if (!slots_[i].allocated && slots_[i].numa_node == preferred_node) {
+                    grow_idx = static_cast<int>(i); break;
+                }
+            }
+        }
+        if (grow_idx < 0) {
+            for (std::size_t i = 0; i < slots_.size(); ++i) {
+                if (!slots_[i].allocated) { grow_idx = static_cast<int>(i); break; }
+            }
+        }
+    }
+
+    if (grow_idx >= 0) {
+        const int node = slots_[grow_idx].numa_node;
+        void* p = nullptr;
+        if (node >= 0) foxburrow::numa::bind_thread_to_node(node);
+        auto err = cudaHostAlloc(&p, slot_bytes_, cudaHostAllocPortable);
+        if (node >= 0) foxburrow::numa::unbind_thread();
+        if (err != cudaSuccess) {
+            spdlog::error("pinned_pool[{}]: grow cudaHostAlloc({:.2f} GiB) failed: {}",
+                          name_, slot_bytes_ / (1024.0 * 1024.0 * 1024.0),
+                          cudaGetErrorString(err));
+            return Slot{};
+        }
+        std::lock_guard lg(mu_);
+        auto& ns = slots_[grow_idx];
+        ns.ptr = p; ns.allocated = true; ns.in_use = true; ns.numa_node = node;
+        std::size_t allocated = 0;
+        for (const auto& s : slots_) if (s.allocated) ++allocated;
+        spdlog::info("pinned_pool[{}]: grew on demand → slot {} now backed "
+                     "({} of {} slots allocated, {:.2f} GiB pinned) on node {}",
+                     name_, grow_idx, allocated, slots_.size(),
+                     allocated * slot_bytes_ / (1024.0 * 1024.0 * 1024.0), node);
+        return Slot{p, slot_bytes_, grow_idx, node};
+    }
+
+    // At max_slots and all in use → temporary ad-hoc alloc so we NEVER block a
+    // load. FileCache pre-evicts before each open, so in steady state a slot is
+    // free here; this is the rare burst safety valve (freed on release()).
     const int node = preferred_node >= 0
                      ? preferred_node
                      : (nodes_.empty() ? 0 : nodes_.front());
@@ -197,23 +251,19 @@ PinnedSlotPool::Slot PinnedSlotPool::acquire(std::size_t bytes, int preferred_no
     auto err = cudaHostAlloc(&p, slot_bytes_, cudaHostAllocPortable);
     if (node >= 0) foxburrow::numa::unbind_thread();
     if (err != cudaSuccess) {
-        spdlog::error("pinned_pool[{}]: grow cudaHostAlloc({:.2f} GiB) failed: {}",
+        spdlog::error("pinned_pool[{}]: at-max ad-hoc cudaHostAlloc({:.2f} GiB) failed: {}",
                       name_, slot_bytes_ / (1024.0 * 1024.0 * 1024.0),
                       cudaGetErrorString(err));
         return Slot{};
     }
-    std::lock_guard lg(mu_);
-    slots_.emplace_back();
-    auto& ns = slots_.back();
-    ns.ptr        = p;
-    ns.allocated  = true;
-    ns.in_use     = true;
-    ns.numa_node  = node;
-    const int id = static_cast<int>(slots_.size()) - 1;
-    spdlog::info("pinned_pool[{}]: no free slot — grew pool to {} slots "
-                 "(new {:.2f} GiB slot on node {})",
+    {
+        std::lock_guard lg(mu_);
+        ++ad_hoc_outstanding_;
+    }
+    spdlog::info("pinned_pool[{}]: at max {} slots, all in use — temporary ad-hoc "
+                 "{:.2f} GiB alloc (node {})",
                  name_, slots_.size(), slot_bytes_ / (1024.0 * 1024.0 * 1024.0), node);
-    return Slot{p, slot_bytes_, id, node};
+    return Slot{p, slot_bytes_, -1, node};
 }
 
 void PinnedSlotPool::release(Slot s) {
@@ -279,16 +329,20 @@ PinnedSlotPool* global_medium_pinned_pool() {
     return g_medium.get();
 }
 
-void init_global_pinned_pools(std::size_t large_slot_bytes, std::size_t large_num_slots,
-                              std::size_t medium_slot_bytes, std::size_t medium_num_slots)
+void init_global_pinned_pools(std::size_t large_slot_bytes,
+                              std::size_t large_warm_slots, std::size_t large_max_slots,
+                              std::size_t medium_slot_bytes,
+                              std::size_t medium_warm_slots, std::size_t medium_max_slots)
 {
     std::lock_guard lg(g_pool_mu);
-    if (!g_large && large_num_slots > 0) {
-        g_large = std::make_unique<PinnedSlotPool>(large_slot_bytes, large_num_slots, "large");
+    if (!g_large && large_max_slots > 0) {
+        g_large = std::make_unique<PinnedSlotPool>(
+            large_slot_bytes, large_warm_slots, large_max_slots, "large");
         g_large->start_warm();
     }
-    if (!g_medium && medium_num_slots > 0) {
-        g_medium = std::make_unique<PinnedSlotPool>(medium_slot_bytes, medium_num_slots, "medium");
+    if (!g_medium && medium_max_slots > 0) {
+        g_medium = std::make_unique<PinnedSlotPool>(
+            medium_slot_bytes, medium_warm_slots, medium_max_slots, "medium");
         g_medium->start_warm();
     }
 }

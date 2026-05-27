@@ -37,7 +37,16 @@ namespace foxburrow {
 
 class PinnedSlotPool {
 public:
-    PinnedSlotPool(std::size_t slot_bytes, std::size_t num_slots, const char* name);
+    // slot_bytes : size of each slot. warm_slots : how many to pre-allocate at
+    // startup (the rest are reserved but lazily cudaHostAlloc'd on first demand
+    // in acquire()) — keeps startup fast and host-RAM use proportional to
+    // actual demand. max_slots : hard ceiling on permanent pool slots; beyond
+    // it acquire() falls back to temporary ad-hoc allocs (never blocks). The
+    // FileCache budget (which pre-evicts before each load) keeps live demand
+    // at/under max_slots in steady state, so the pool grows from warm_slots up
+    // to ~max_slots and then recycles.
+    PinnedSlotPool(std::size_t slot_bytes, std::size_t warm_slots,
+                   std::size_t max_slots, const char* name);
     ~PinnedSlotPool();
 
     PinnedSlotPool(const PinnedSlotPool&) = delete;
@@ -106,8 +115,9 @@ private:
 
     mutable std::mutex      mu_;
     std::condition_variable cv_;
-    std::vector<PoolEntry>  slots_;
+    std::vector<PoolEntry>  slots_;       // sized to max_slots; lazily allocated
     std::size_t             slot_bytes_;
+    std::size_t             warm_slots_   = 0;   // pre-allocated at startup
     std::size_t             ad_hoc_outstanding_ = 0;
     bool                    warm_started_       = false;
     std::atomic<bool>       warm_complete_{false};
@@ -126,8 +136,10 @@ private:
 PinnedSlotPool* global_large_pinned_pool();   // SDXL / Z-Image checkpoints
 PinnedSlotPool* global_medium_pinned_pool();  // taggers, VAEs, big LoRAs
 
-void init_global_pinned_pools(std::size_t large_slot_bytes, std::size_t large_num_slots,
-                              std::size_t medium_slot_bytes, std::size_t medium_num_slots);
+void init_global_pinned_pools(std::size_t large_slot_bytes,
+                              std::size_t large_warm_slots, std::size_t large_max_slots,
+                              std::size_t medium_slot_bytes,
+                              std::size_t medium_warm_slots, std::size_t medium_max_slots);
 
 // Pick the best pool for `bytes`. Returns nullptr if neither pool is
 // initialized or the request is too big for both — caller does

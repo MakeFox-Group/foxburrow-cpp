@@ -135,7 +135,36 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
     }
     if (self->pinned_buffer_) {
         const auto t_alloc_end = std::chrono::steady_clock::now();
-        std::memcpy(self->pinned_buffer_, mmap_data_section, data_section_bytes);
+        // Fill the pinned buffer by reading the data section straight from the
+        // fd with pread(), instead of memcpy()ing from the mmap. The old
+        // mmap→memcpy path moved the bytes through memory TWICE (disk → pageable
+        // page-cache pages via fault, then a second user-space copy into the
+        // pinned buffer) and serialized on per-page faults. pread() does the
+        // disk→pinned copy in one in-kernel pass with proper sequential I/O.
+        // read() caps a single call at ~2 GiB, so loop in ≤1 GiB chunks.
+        auto* dst = static_cast<std::byte*>(self->pinned_buffer_);
+        const off_t data_off = static_cast<off_t>(8 + header_len);
+        constexpr std::size_t kChunk = std::size_t{1} << 30;  // 1 GiB
+        std::size_t done = 0;
+        const char* fill_method = "pread";
+        while (done < data_section_bytes) {
+            const std::size_t want = std::min(kChunk, data_section_bytes - done);
+            const ssize_t got = ::pread(self->fd_, dst + done, want,
+                                        data_off + static_cast<off_t>(done));
+            if (got <= 0) {
+                // Short read / error → fall back to faulting the rest in via
+                // the mmap (the original path) so we never ship a partial buffer.
+                spdlog::warn("safetensors[{}]: pread fill stalled at {}/{} bytes "
+                             "(got={}, errno={}); falling back to mmap copy",
+                             path.filename().string(), done, data_section_bytes,
+                             got, errno);
+                std::memcpy(dst + done, mmap_data_section + done,
+                            data_section_bytes - done);
+                fill_method = "pread+mmap-fallback";
+                break;
+            }
+            done += static_cast<std::size_t>(got);
+        }
         const auto t_copy_end = std::chrono::steady_clock::now();
         self->pinned_data_section_ = static_cast<const std::byte*>(self->pinned_buffer_);
         self->data_section_ = self->pinned_data_section_;
@@ -150,9 +179,10 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
             ? (data_section_bytes / 1e9) / (copy_ms / 1000.0)
             : 0.0;
         spdlog::info("safetensors[{}] pinned-fill: {:.2f} GiB in {} ms ({:.2f} GB/s) "
-                     "[open+fadvise={}ms mmap={}ms header={}ms slot-acquire={}ms ({})]",
+                     "[{} open+fadvise={}ms mmap={}ms header={}ms slot-acquire={}ms ({})]",
                      path.filename().string(),
                      gib, copy_ms, gbps,
+                     fill_method,
                      ms(t_start,        t_after_open),
                      ms(t_after_open,   t_after_mmap),
                      ms(t_after_mmap,   t_after_header),

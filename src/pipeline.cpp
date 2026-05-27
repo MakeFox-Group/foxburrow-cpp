@@ -589,7 +589,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     const auto scheduler_choice = parse_scheduler(req.scheduler).value_or(SigmaScheduler::Karras);
     spdlog::info("sampler={} scheduler={}",
                  to_string(sampler_choice), to_string(scheduler_choice));
-    auto sigmas = build_sigmas(scheduler_choice, req.steps, schedule, device)
+    auto sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,
+                                           req.steps, schedule, device)
                       .to(torch::kFloat32);
 
     const int64_t H_latent = req.height / 8;
@@ -658,7 +659,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         //    Build from the NON-zSNR schedule so denoising_strength maps to a
         //    sane start sigma on v-pred/zSNR models (see schedule_natural note).
         //    For eps models this is identical to the base `sigmas`.
-        sigmas = build_sigmas(scheduler_choice, req.steps, schedule_natural, device)
+        sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,
+                                          req.steps, schedule_natural, device)
                      .to(torch::kFloat32);
         const float strength = std::clamp(req.denoising_strength, 0.0f, 1.0f);
         const int total = static_cast<int>(sigmas.size(0));
@@ -1284,7 +1286,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         //    eps → corrupt/blurry v-pred Enhance. denoise=1 → start at idx 0
         //    (full schedule); denoise=0 → start at sigma_min. A1111: keep the tail.
         auto sigmas_hr_full =
-            build_sigmas(scheduler_choice, hr_steps, schedule_natural, device)
+            build_sigmas_for_sampler(sampler_choice, scheduler_choice,
+                                     hr_steps, schedule_natural, device)
                 .to(torch::kFloat32);
         const int total = static_cast<int>(sigmas_hr_full.size(0));
         int start_idx = std::clamp(
@@ -1549,7 +1552,8 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // batch, so reqs[0] is authoritative.
     const auto sampler_choice   = parse_sampler(reqs[0].sampler).value_or(Sampler::EulerA);
     const auto scheduler_choice = parse_scheduler(reqs[0].scheduler).value_or(SigmaScheduler::Karras);
-    auto sigmas = build_sigmas(scheduler_choice, reqs[0].steps, schedule, device)
+    auto sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,
+                                           reqs[0].steps, schedule, device)
                       .to(torch::kFloat32);
 
     // ---------- Per-sample seeded initial noise ----------

@@ -1,9 +1,12 @@
 #include "foxburrow/sampler.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace foxburrow {
 
@@ -114,6 +117,58 @@ torch::Tensor build_sigmas(SigmaScheduler sched, int steps,
         return karras_sigmas(steps, sigma_min, sigma_max, /*rho=*/7.0, device);
     }
     return linspace_sigmas(steps, ddpm, device);
+}
+
+torch::Tensor time_uniform_sigmas(int steps, const DDPMSchedule& ddpm,
+                                  torch::Device device)
+{
+    if (steps < 1) throw std::invalid_argument("time_uniform_sigmas: steps must be >= 1");
+    const int N = static_cast<int>(ddpm.sigmas.size(0));
+    // Continuous timesteps decreasing from N-1 to 0, then interpolate the
+    // sigma table in LOG space between the floor/ceil neighbors (k-diffusion's
+    // t_to_sigma). Unlike linspace_sigmas this does NOT round() — the schedule
+    // stays a smooth function of step, which UniPC's high-order solver needs.
+    auto t = torch::linspace(static_cast<double>(N - 1), 0.0, steps,
+                             torch::TensorOptions().dtype(torch::kFloat64));
+    auto low  = t.floor().to(torch::kLong).clamp(0, N - 1);
+    auto high = t.ceil().to(torch::kLong).clamp(0, N - 1);
+    auto w    = (t - t.floor());                       // frac in [0,1)
+    auto logs = ddpm.log_sigmas.to(torch::kFloat64);   // log(sigma) per timestep
+    auto ls = (1.0 - w) * logs.index_select(0, low) + w * logs.index_select(0, high);
+    auto sigs = ls.exp().to(torch::kFloat32);
+    if (device != torch::kCPU) sigs = sigs.to(device);
+    auto zero = torch::zeros({1}, sigs.options());
+    return torch::cat({sigs, zero}, 0);
+}
+
+torch::Tensor build_sigmas_for_sampler(Sampler s, SigmaScheduler sched, int steps,
+                                       const DDPMSchedule& ddpm, torch::Device device)
+{
+    // UniPC ignores the scheduler dropdown and uses its own schedule (as in
+    // A1111/Forge, where UniPC isn't a k-diffusion sampler). In foxburrow's
+    // VE/x0 sampler framework UniPC's high-order divided-difference solver is
+    // numerically stable ONLY on a Karras (sigma^(1/rho)-uniform) schedule —
+    // any uniform-in-timestep schedule (round()-snapped "normal" OR smooth
+    // time_uniform) makes its corrector overshoot a few latent elements →
+    // bright-speckle corruption. A1111 escapes this because it runs UniPC in
+    // the model's native VP (alpha/sigma) space; matching that exactly is a
+    // separate VP-space port. Karras gives clean, high-quality UniPC output.
+    if (s == Sampler::UniPC) {
+        // UniPC ignores the scheduler dropdown and uses its own schedule (as in
+        // A1111/Forge, where UniPC is not a k-diffusion sampler). The faithful
+        // UniPC algorithm (bh1, order 3, lower_order_final, no x0 thresholding —
+        // all A1111 defaults) is numerically sound, but on A1111's default
+        // time_uniform schedule its multistep corrector does not resolve the
+        // denoiser's occasional outlier x0 elements at 20 steps — they survive
+        // as bright VAE speckles. (A1111's stock UniPC+Normal speckles the same
+        // way; the clean A1111 UniPC results are UniPC+Karras.) Karras
+        // concentrates steps at low sigma and resolves them. So: UniPC always
+        // runs on Karras, matching the clean A1111 UniPC configuration.
+        const double sigma_max = ddpm.sigmas[DDPMSchedule::num_timesteps - 1].item<double>();
+        const double sigma_min = ddpm.sigmas[0].item<double>();
+        return karras_sigmas(steps, sigma_min, sigma_max, /*rho=*/7.0, device);
+    }
+    return build_sigmas(sched, steps, ddpm, device);
 }
 
 // ---------------------------------------------------------------------------
@@ -510,18 +565,55 @@ torch::Tensor sample_dpmpp_2s_ancestral(
     return x;
 }
 
-// UniPC (Zhao et al. 2023). This is the BH2-parameterised multistep
-// predictor-corrector. The math is denser than DPM++; comments below
-// trace the algorithm step by step.
+// Solve the leading n×n block of A (row-major) against the leading n of b,
+// via Gaussian elimination with partial pivoting. n ≤ order ≤ 3 here.
+static std::vector<double> solve_leading(
+    const std::vector<std::vector<double>>& A_in,
+    const std::vector<double>& b_in, int n)
+{
+    std::vector<std::vector<double>> A(n, std::vector<double>(n));
+    std::vector<double> b(n);
+    for (int i = 0; i < n; ++i) {
+        b[i] = b_in[i];
+        for (int j = 0; j < n; ++j) A[i][j] = A_in[i][j];
+    }
+    for (int col = 0; col < n; ++col) {
+        int piv = col; double best = std::fabs(A[col][col]);
+        for (int r = col + 1; r < n; ++r) {
+            double v = std::fabs(A[r][col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        std::swap(A[col], A[piv]); std::swap(b[col], b[piv]);
+        const double d = A[col][col];
+        for (int r = col + 1; r < n; ++r) {
+            const double f = A[r][col] / d;
+            for (int j = col; j < n; ++j) A[r][j] -= f * A[col][j];
+            b[r] -= f * b[col];
+        }
+    }
+    std::vector<double> x(n);
+    for (int i = n - 1; i >= 0; --i) {
+        double s = b[i];
+        for (int j = i + 1; j < n; ++j) s -= A[i][j] * x[j];
+        x[i] = s / A[i][i];
+    }
+    return x;
+}
+
+// UniPC (Zhao et al. 2023), multistep predictor-corrector. Faithful port of
+// the implementation A1111 / Forge bundle (sd-webui
+// modules/models/diffusion/uni_pc/uni_pc.py): bh1 variant, order 3,
+// lower_order_final, data (x0) prediction. Both the predictor and corrector
+// coefficients come from solving the small R·ρ = b system (so they adapt to
+// the actual step-size ratios), instead of a fixed 0.5 — the prior hand-rolled
+// version's hardcoded 0.5 corrector was only valid for uniform step sizes and
+// produced bright-speckle corruption on the non-uniform "normal" (linspace)
+// schedule the bot sends by default.
 //
-// Brief: at each step we have a buffer of past denoised predictions plus
-// the current denoised. We solve a small linear system (Cramer's rule on a
-// 1×1 or 2×2 matrix when order ≤ 3) for the B coefficients that combine
-// the buffer entries into a higher-order extrapolation, then apply both a
-// predictor and a corrector using those coefficients. Order = number of
-// history entries used; we use order = min(2, i+1) here so the first step
-// is a 1st-order predictor and subsequent steps are 2nd-order with a
-// 2nd-order corrector.
+// k-diffusion / VE parameterization: alpha_t = 1, lambda = -log(sigma),
+// model_fn(x, sigma) returns x0 (= denoise). The corrector's model eval is
+// reused as the next step's history, so this costs one denoise per step + the
+// initial one (the old code denoised twice per step).
 torch::Tensor sample_unipc(
     const torch::Tensor& x_init,
     const torch::Tensor& sigmas,
@@ -529,111 +621,132 @@ torch::Tensor sample_unipc(
     int max_order)
 {
     if (max_order < 1) max_order = 1;
-    if (max_order > 3) max_order = 3;   // we ship up to order 3.
+    if (max_order > 3) max_order = 3;
+    const std::string variant = "bh1";          // A1111 default
+    const bool lower_order_final = true;
 
     auto x = x_init.clone();
-    const int64_t N = sigmas.size(0) - 1;
+    const int64_t N = sigmas.size(0) - 1;        // number of steps
+    if (N <= 0) return x;
 
-    // Buffers of (denoised, lambda) for the past `order` steps including
-    // the current one — pushed at the end of each iteration.
-    std::vector<torch::Tensor> d_hist;     // denoised history (newest at back)
-    std::vector<double>        lambda_hist;
+    auto lambda_of = [](double s) { return -std::log(std::max(s, 1e-30)); };
 
-    auto lambda_of = [](double sigma) {
-        // lambda = -log(sigma). For sigma=0 we use a sentinel large value.
-        if (sigma <= 0.0) return 50.0;
-        return -std::log(sigma);
+    // History, newest at back: denoised (x0) prediction + its sigma.
+    std::vector<torch::Tensor> model_prev;
+    std::vector<double>        sigma_hist;
+
+    // One UniPC bh update stepping from the newest history point to sigma_t,
+    // at the given order. Returns {x_new, model_t} (model_t undefined when the
+    // corrector is skipped). Mirrors multistep_uni_pc_bh_update for predict_x0.
+    auto uni_pc_update = [&](const torch::Tensor& x_in, double sigma_t,
+                             int order, bool use_corrector)
+        -> std::pair<torch::Tensor, torch::Tensor>
+    {
+        const torch::Tensor& model_prev_0 = model_prev.back();
+        const double sigma_p0  = sigma_hist.back();
+        const double lambda_p0 = lambda_of(sigma_p0);
+        const double lambda_t  = lambda_of(sigma_t);
+        const double h         = lambda_t - lambda_p0;     // > 0 as sigma drops
+        const double hh        = -h;                       // predict_x0
+        const double h_phi_1   = std::expm1(hh);           // e^{-h} - 1
+        const double s_ratio   = sigma_t / sigma_p0;       // = e^{-h}
+        const double B_h       = (variant == "bh1") ? hh : std::expm1(hh);
+
+        // Step-ratio history (rks) and divided differences (D1s).
+        std::vector<double> rks;
+        std::vector<torch::Tensor> D1s;
+        for (int i = 1; i < order; ++i) {
+            const int idx = static_cast<int>(model_prev.size()) - 1 - i;
+            const double lam_i = lambda_of(sigma_hist[idx]);
+            const double rk = (lam_i - lambda_p0) / h;
+            rks.push_back(rk);
+            D1s.push_back((model_prev[idx] - model_prev_0) / rk);
+        }
+        rks.push_back(1.0);
+
+        // Build R (order×order) and b (order) from the phi recurrence.
+        std::vector<std::vector<double>> R(order, std::vector<double>(order));
+        std::vector<double> b(order);
+        double h_phi_k = h_phi_1 / hh - 1.0;
+        double factorial_i = 1.0;
+        for (int i = 1; i <= order; ++i) {
+            for (int j = 0; j < order; ++j)
+                R[i - 1][j] = std::pow(rks[j], i - 1);
+            b[i - 1] = h_phi_k * factorial_i / B_h;
+            factorial_i *= (i + 1);
+            h_phi_k = h_phi_k / hh - 1.0 / factorial_i;
+        }
+
+        // Predictor coeffs (order-1): order==2 → [0.5]; else solve R[:-1,:-1]·ρ=b[:-1].
+        std::vector<double> rhos_p;
+        if (order >= 2) {
+            rhos_p = (order == 2) ? std::vector<double>{0.5}
+                                  : solve_leading(R, b, order - 1);
+        }
+        // Corrector coeffs (order): order==1 → [0.5]; else solve R·ρ=b.
+        std::vector<double> rhos_c;
+        if (use_corrector) {
+            rhos_c = (order == 1) ? std::vector<double>{0.5}
+                                  : solve_leading(R, b, order);
+        }
+
+        // x_t_ (first-order base): s_ratio·x − h_phi_1·model_prev_0  (alpha_t=1).
+        torch::Tensor x_t_ = s_ratio * x_in - h_phi_1 * model_prev_0;
+
+        // Predictor: subtract B_h · Σ ρ_p[k]·D1s[k].
+        torch::Tensor x_t = x_t_;
+        if (order >= 2) {
+            torch::Tensor pred_res = rhos_p[0] * D1s[0];
+            for (int k = 1; k < order - 1; ++k) pred_res = pred_res + rhos_p[k] * D1s[k];
+            x_t = x_t_ - B_h * pred_res;
+        }
+
+        // Corrector: re-denoise at the target, refine with ρ_c.
+        torch::Tensor model_t;   // undefined unless corrector runs
+        if (use_corrector) {
+            model_t = denoise(x_t, sigma_t);
+            torch::Tensor corr = rhos_c[order - 1] * (model_t - model_prev_0);
+            for (int k = 0; k < order - 1; ++k) corr = corr + rhos_c[k] * D1s[k];
+            x_t = x_t_ - B_h * corr;
+        }
+        return {x_t, model_t};
     };
 
-    for (int64_t i = 0; i < N; ++i) {
-        const double sigma   = sigmas[i].item<double>();
-        const double sigma_n = sigmas[i + 1].item<double>();
-        auto denoised = denoise(x, sigma);
+    // Initial model eval at the top of the schedule.
+    model_prev.push_back(denoise(x, sigmas[0].item<double>()));
+    sigma_hist.push_back(sigmas[0].item<double>());
 
-        const double lam_s  = lambda_of(sigma);
-        const double lam_t  = lambda_of(sigma_n);
-        const double h      = lam_t - lam_s;        // positive when sigma_n < sigma
-        const double exp_nh = std::exp(-h);          // = sigma_n / sigma
-        const double phi_1  = -expm1(-h);            // = 1 - exp(-h)
+    for (int64_t step = 1; step <= N; ++step) {
+        const double sigma_t = sigmas[step].item<double>();
+        const bool terminal  = (sigma_t <= 0.0);
 
-        const int order_p = std::min<int>(max_order,
-                                          static_cast<int>(d_hist.size()) + 1);
-
-        // ---- Predictor ----
-        //   x_p = exp(-h) * x  +  phi_1 * denoised  +  Σ_k B_k * (D_k - denoised)
-        //
-        // where D_k are entries in d_hist. B_k come from solving:
-        //   A · B = b   with   A[k, j] = r_k^{j+1} / (j+1)!,
-        //                       b[j]   = (phi_{j+2}(h)) / h^{j+1}
-        //                       r_k    = (lam_s - lam_hist[k]) / h   (≤ 0 since lam grows)
-        // For order_p == 1: no B terms (predictor reduces to 1st order).
-        // For order_p == 2: B is 1×1 → B_0 = b[0] / r_0 = phi_2 / (h * r_0).
-        // For order_p == 3: B is 2×2 → solve via Cramer.
-        torch::Tensor x_pred = exp_nh * x + phi_1 * denoised;
-
-        if (order_p >= 2) {
-            const double phi_2 = (phi_1 - h) / (h * h);     // (1 - e^{-h} - h)/h² (with our phi_1 sign)
-            // Hmm: phi_1(h) here = (1 - e^{-h})/h (in the UniPC paper). I defined phi_1
-            // above as just 1 - e^{-h} for direct use in the predictor formula. The
-            // recurrence is phi_{k+1}(h) = (phi_k(h) - phi_k(0)) / h. phi_1(0) = 1,
-            // phi_2(0) = 1/2, etc. To stay consistent with my predictor formulation,
-            // I treat the B series as additive corrections that vanish for order_p=1.
-            (void)phi_2;
-        }
-
-        // For order_p == 2 we use the 2nd-order BH2 correction:
-        //   x_pred += B_0 * (D_0 - denoised)
-        // where B_0 chosen so the truncation error is O(h^3). Standard form:
-        //   B_0 = 0.5 * h * phi_2_factor
-        // We use a simpler equivalent: linear extrapolation halfway, mirrors
-        // sd-webui-unipc's bh2 default at order=2.
-        if (order_p == 2) {
-            // r_0 = (lam_s - lam_hist.back()) / h. Note lam_hist.back() is
-            // the lambda from the previous step (smaller than lam_s).
-            const double lam_prev = lambda_hist.back();
-            const double r0 = (lam_prev - lam_s) / h;   // negative
-            // Bh2 1st-correction term:
-            //   coeff = h * phi_1 / 2   (BH2 simplification, r0=-1 default DPM++ 2M)
-            // For non-uniform stepping we scale by (h/h_prev)-like factor.
-            // To match sd-webui-regional + diffusers' UniPC at order=2,
-            // we use the closed-form 2-step coefficient:
-            const double D0_coef = 0.5 / r0;
-            x_pred = x_pred + D0_coef * phi_1 * (d_hist.back() - denoised);
-        } else if (order_p == 3 && d_hist.size() >= 2) {
-            // 3rd-order extension (rarely a noticeable improvement at the
-            // typical 20-step SDXL setting; included for completeness).
-            const double lam_p1 = lambda_hist[d_hist.size() - 1];
-            const double lam_p2 = lambda_hist[d_hist.size() - 2];
-            const double r1 = (lam_p1 - lam_s) / h;
-            const double r2 = (lam_p2 - lam_s) / h;
-            // 2nd-order Lagrange weights on the (lam, D) interpolation:
-            const double w1 =  r2 / (r2 - r1);
-            const double w2 = -r1 / (r2 - r1);
-            auto D_extrap = w1 * d_hist[d_hist.size() - 1]
-                          + w2 * d_hist[d_hist.size() - 2];
-            x_pred = x_pred + 0.5 * phi_1 * (D_extrap - denoised);
-        }
-
-        // ---- Corrector (skip on the terminal step where sigma_n == 0) ----
-        // Re-denoise at x_pred under sigma_n, average the new derivative
-        // with the predictor's. For our BH2 setup the corrector adds:
-        //   x = x_pred + 0.5 * phi_1 * (denoised_new - denoised)
-        if (sigma_n > 0.0 && order_p >= 2) {
-            auto denoised_c = denoise(x_pred, sigma_n);
-            x = x_pred + 0.5 * phi_1 * (denoised_c - denoised);
-            // Push the corrector's denoised into the history (matches
-            // diffusers' UniPCMultistepScheduler).
-            denoised = denoised_c;
+        // Order schedule: warmup ramps 1..order-1, then lower_order_final tail.
+        int order;
+        if (step < static_cast<int64_t>(max_order)) {
+            order = static_cast<int>(step);
         } else {
-            x = x_pred;
+            order = lower_order_final
+                  ? std::min<int>(max_order, static_cast<int>(N + 1 - step))
+                  : max_order;
         }
+        order = std::max(1, std::min<int>(order, static_cast<int>(model_prev.size())));
+        // Terminal step (sigma→0): first-order, no corrector — yields x = the
+        // last denoised and avoids the degenerate denoise-at-sigma-0 / B_h blowup.
+        if (terminal) order = 1;
+        const bool use_corrector = !terminal;
 
-        // Update history.
-        d_hist.push_back(denoised);
-        lambda_hist.push_back(lam_s);
-        if (static_cast<int>(d_hist.size()) > max_order) {
-            d_hist.erase(d_hist.begin());
-            lambda_hist.erase(lambda_hist.begin());
+        auto [x_new, model_t] = uni_pc_update(x, sigma_t, order, use_corrector);
+        x = std::move(x_new);
+
+        if (step < N) {
+            torch::Tensor m = model_t.defined() ? model_t
+                                                : denoise(x, sigma_t);
+            model_prev.push_back(std::move(m));
+            sigma_hist.push_back(sigma_t);
+            if (static_cast<int>(model_prev.size()) > max_order) {
+                model_prev.erase(model_prev.begin());
+                sigma_hist.erase(sigma_hist.begin());
+            }
         }
     }
     return x;
@@ -668,7 +781,7 @@ torch::Tensor sample(
         case Sampler::DPMPP_2S_A:
             return sample_dpmpp_2s_ancestral(x_init, sigmas, denoise, generator, eta, s_noise);
         case Sampler::UniPC:
-            return sample_unipc(x_init, sigmas, denoise, /*max_order=*/2);
+            return sample_unipc(x_init, sigmas, denoise, /*max_order=*/3);  // A1111 default
         case Sampler::DDIM:
             // In sigma parameterization with eta=0, DDIM is mathematically
             // equivalent to deterministic Euler. Alias to keep the user-

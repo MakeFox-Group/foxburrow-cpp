@@ -216,35 +216,53 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
         return out.to(caller_dtype);
     }
 
-    const int tiles_x = static_cast<int>((W + tile_size - 1) / tile_size);
-    const int tiles_y = static_cast<int>((H + tile_size - 1) / tile_size);
-
-    // Pad input so every tile is exactly (tile_size + 2*tile_pad)² — that way
-    // each batched forward sees an identical input shape and `torch::cat`
-    // along dim=0 just works without any per-tile shape juggling.
-    //   • left/top pad = tile_pad (the usual overlap margin)
-    //   • right/bottom pad = tile_pad + how-many-pixels-the-last-tile-
-    //                                     extends-past-the-image
     namespace F = torch::nn::functional;
-    const int64_t pad_right  = tiles_x * tile_size - W + tile_pad;
-    const int64_t pad_bottom = tiles_y * tile_size - H + tile_pad;
+
+    // Effective PER-AXIS tile dimension. An axis only tiles when it's larger
+    // than a tile PLUS the overlap margin; otherwise the whole axis is one tile
+    // sized exactly to the image (th = H / tw = W). This way a dimension that
+    // fits in a tile is never padded past its content — no wasted upscaling of
+    // huge pad regions, and the reflect pad below stays within the image. (The
+    // "+ tile_pad" guard also keeps an axis that's only a hair over a tile from
+    // spawning a near-empty second tile whose fill pad would exceed the image.)
+    auto eff_tile = [&](int64_t dim) -> std::pair<int64_t, int> {
+        if (dim <= int64_t(tile_size) + tile_pad) return {dim, 1};
+        return {int64_t(tile_size),
+                static_cast<int>((dim + tile_size - 1) / tile_size)};
+    };
+    const auto [th, tiles_y] = eff_tile(H);
+    const auto [tw, tiles_x] = eff_tile(W);
+
+    // Overlap margin, clamped so reflection padding never exceeds the image on a
+    // tiny axis (reflect requires pad < dim).
+    const int64_t pmy = std::min<int64_t>(tile_pad, std::max<int64_t>(H - 1, 0));
+    const int64_t pmx = std::min<int64_t>(tile_pad, std::max<int64_t>(W - 1, 0));
+
+    // Pad so every tile is exactly (th + 2*pmy) × (tw + 2*pmx) — uniform shape
+    // lets a batch of tiles cat along dim 0 and forward in one shot. left/top =
+    // margin; right/bottom = margin + how far the last tile runs past the image.
+    const int64_t pad_right  = int64_t(tiles_x) * tw - W + pmx;
+    const int64_t pad_bottom = int64_t(tiles_y) * th - H + pmy;
     auto padded = F::pad(img,
-        F::PadFuncOptions({tile_pad, pad_right, tile_pad, pad_bottom})
-            .mode(torch::kReflect));
-    const int64_t tile_full = tile_size + 2 * tile_pad;
+        F::PadFuncOptions({pmx, pad_right, pmy, pad_bottom}).mode(torch::kReflect));
+
+    const int64_t tile_full_h = th + 2 * pmy;
+    const int64_t tile_full_w = tw + 2 * pmx;
 
     // Accumulate the (padded, upscaled) output into `out_padded`, then crop
     // to the actual H*scale × W*scale at the end.
-    const int64_t out_h_padded = tiles_y * tile_size * scale;
-    const int64_t out_w_padded = tiles_x * tile_size * scale;
+    const int64_t out_h_padded = int64_t(tiles_y) * th * scale;
+    const int64_t out_w_padded = int64_t(tiles_x) * tw * scale;
     auto out_padded = at::empty({B, C, out_h_padded, out_w_padded},
                                 img.options().dtype(compute_dtype));
     if (opts.channels_last) {
         out_padded = out_padded.contiguous(at::MemoryFormat::ChannelsLast);
     }
 
-    const int64_t pad_out       = int64_t(tile_pad)  * scale;
-    const int64_t tile_core_out = int64_t(tile_size) * scale;
+    const int64_t pad_out_y    = pmy * scale;
+    const int64_t pad_out_x    = pmx * scale;
+    const int64_t core_out_h   = th  * scale;
+    const int64_t core_out_w   = tw  * scale;
 
     const int total_tiles = tiles_x * tiles_y;
     std::vector<torch::Tensor> batch_slices;
@@ -253,9 +271,8 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
     auto flush_batch = [&](int batch_first_idx) {
         if (batch_slices.empty()) return;
         torch::NoGradGuard ng;
-        // Each slice is [B, C, tile_full, tile_full] — cat along dim=0 gives
-        // [B * n, C, tile_full, tile_full]; the net is fully convolutional so
-        // batch dim is independent.
+        // Each slice is [B, C, tile_full_h, tile_full_w] — cat along dim=0 gives
+        // [B * n, ...]; the net is fully convolutional so the batch dim is free.
         auto stacked = to_compute(torch::cat(batch_slices, /*dim=*/0));
         auto stacked_out = forward_one(stacked);
 
@@ -264,15 +281,15 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
             const int idx = batch_first_idx + j;
             const int ty = idx / tiles_x;
             const int tx = idx % tiles_x;
-            // Strip the pad margin and write the tile_core_out × tile_core_out
-            // patch into the padded output canvas.
+            // Strip the pad margin and write the core_out_h × core_out_w patch
+            // into the padded output canvas.
             auto piece = stacked_out
                 .slice(0, int64_t(j) * B, int64_t(j + 1) * B)
-                .slice(2, pad_out, pad_out + tile_core_out)
-                .slice(3, pad_out, pad_out + tile_core_out);
+                .slice(2, pad_out_y, pad_out_y + core_out_h)
+                .slice(3, pad_out_x, pad_out_x + core_out_w);
             out_padded
-                .slice(2, int64_t(ty) * tile_core_out, int64_t(ty + 1) * tile_core_out)
-                .slice(3, int64_t(tx) * tile_core_out, int64_t(tx + 1) * tile_core_out)
+                .slice(2, int64_t(ty) * core_out_h, int64_t(ty + 1) * core_out_h)
+                .slice(3, int64_t(tx) * core_out_w, int64_t(tx + 1) * core_out_w)
                 .copy_(piece);
         }
         batch_slices.clear();
@@ -281,13 +298,10 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
     for (int idx = 0; idx < total_tiles; ++idx) {
         const int ty = idx / tiles_x;
         const int tx = idx % tiles_x;
-        const int64_t y0 = int64_t(ty) * tile_size;
-        const int64_t x0 = int64_t(tx) * tile_size;
-        // padded coords: the tile spans [y0, y0 + tile_full) in the padded
-        // image — `tile_pad` already baked into y0=0 mapping to the first
-        // valid pixel of the unpadded image after stripping `pad_out`.
-        auto tile_in = padded.slice(2, y0, y0 + tile_full)
-                             .slice(3, x0, x0 + tile_full);
+        const int64_t y0 = int64_t(ty) * th;
+        const int64_t x0 = int64_t(tx) * tw;
+        auto tile_in = padded.slice(2, y0, y0 + tile_full_h)
+                             .slice(3, x0, x0 + tile_full_w);
         batch_slices.push_back(tile_in);
         if (static_cast<int>(batch_slices.size()) == tile_batch) {
             flush_batch(idx + 1 - tile_batch);

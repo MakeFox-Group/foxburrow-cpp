@@ -2,6 +2,9 @@
 
 #include <openssl/evp.h>
 
+#include <fcntl.h>     // posix_fadvise
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -69,6 +72,14 @@ std::optional<SafetensorsHashes> compute_safetensors_hashes(
 {
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return std::nullopt;
+
+    // Hashing reads the WHOLE file. On a busy box the hasher runs many threads
+    // over the entire model library (tens of TB), so if we let those reads
+    // accumulate in the page cache they evict everything else and drive the host
+    // into swap (whole-system lag). Read sequentially and drop each consumed
+    // range from the page cache as we go, keeping the hasher near cache-neutral.
+    const int fd = ::fileno(fp);
+    if (fd >= 0) ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
     // Parse the 8-byte little-endian header length so we know where the data
     // section starts. If the file isn't a valid safetensors (too short, header
@@ -144,12 +155,19 @@ std::optional<SafetensorsHashes> compute_safetensors_hashes(
             }
         }
 
+        // Drop the just-read range from the page cache so the hasher's
+        // footprint stays flat instead of growing by the whole file.
+        if (fd >= 0)
+            ::posix_fadvise(fd, static_cast<off_t>(done),
+                            static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+
         done += n;
         if (progress && !progress(done, total)) {
             std::fclose(fp);
             return std::nullopt;
         }
     }
+    if (fd >= 0) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     std::fclose(fp);
 
     SafetensorsHashes out;

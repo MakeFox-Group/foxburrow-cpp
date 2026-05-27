@@ -256,25 +256,19 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
         const bool same_dtype =
             safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type();
         if (file_->is_pinned() && same_dtype) {
-            // Legacy pinned cache: bytes are page-locked → direct DMA.
+            // Legacy pinned cache: bytes are page-locked + dest dtype → direct DMA.
             cudaMemcpyAsync(dst.data_ptr(), entry->data, entry->bytes,
                             cudaMemcpyHostToDevice, stream.stream());
             continue;
         }
-        // Pageable RAM cache: same-dtype bytes (or a memoized post-math
-        // conversion) streamed to the GPU through the pinned staging ring.
-        const void* src_ptr;
-        std::size_t bytes;
-        if (same_dtype) {
-            src_ptr = entry->data;
-            bytes   = entry->bytes;
-        } else {
-            const torch::Tensor& ready = file_->materialize_ready(*mapped, dst.scalar_type());
-            src_ptr = ready.data_ptr();
-            bytes   = ready.nbytes();
-        }
-        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), src_ptr, bytes,
-                                               stream.stream(), device_.index());
+        // Default path: source from our malloc'd, dest-dtype cache tensor
+        // (materialize_ready) for BOTH convert and same-dtype, so the block
+        // weights live in our LRU-controlled RAM (raw file never retained) and
+        // each upload is a single staged byte copy through the pinned ring.
+        const torch::Tensor& ready = file_->materialize_ready(*mapped, dst.scalar_type());
+        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ready.data_ptr(),
+                                               ready.nbytes(), stream.stream(),
+                                               device_.index());
     }
 }
 

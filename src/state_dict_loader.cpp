@@ -65,39 +65,31 @@ void copy_one(
     const bool same_dtype =
         safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type();
 
-    // Source bytes, already in the destination dtype:
-    //  - same dtype  → the resident/pinned bytes directly;
-    //  - convert     → a memoized post-math CPU tensor (the conversion runs at
-    //                  most ONCE per (key, dtype); after that it's a byte copy).
-    const void* src_ptr;
-    std::size_t bytes;
-    if (same_dtype) {
-        src_ptr = entry->data;
-        bytes   = entry->bytes;
-    } else {
-        const torch::Tensor& ready = weights.materialize_ready(key, dst.scalar_type());
-        src_ptr = ready.data_ptr();
-        bytes   = ready.nbytes();
-    }
-
     if (weights.is_pinned() && same_dtype) {
-        // Legacy pinned cache: the bytes are already page-locked, so DMA them
-        // straight to the card — no staging hop needed.
-        if (auto err = cudaMemcpyAsync(dst.data_ptr(), src_ptr, bytes,
+        // Legacy pinned cache: the bytes are already page-locked AND in the
+        // dest dtype, so DMA them straight from the pinned buffer — no staging,
+        // no extra copy.
+        if (auto err = cudaMemcpyAsync(dst.data_ptr(), entry->data, entry->bytes,
                                        cudaMemcpyHostToDevice, stream.stream());
             err != cudaSuccess)
         {
             throw std::runtime_error(
                 std::string("cudaMemcpyAsync(") + key + "): " + cudaGetErrorString(err));
         }
-    } else {
-        // Pageable source (the default RAM cache): stream it to the GPU through
-        // the fixed pinned staging ring — full DMA bandwidth, no per-model
-        // page-locking.
-        PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), src_ptr, bytes,
-                                               stream.stream(), target_device.index());
+        stats.bytes_copied += entry->bytes;
+        return;
     }
-    stats.bytes_copied += bytes;
+
+    // Default path: the load source is ALWAYS our malloc'd, dest-dtype cache
+    // tensor (materialize_ready), built once from the transient mmap — for both
+    // the convert case AND the same-dtype case. This keeps the loaded model in
+    // our LRU-controlled RAM (the raw file is never retained) and lets every
+    // upload be a single staged byte copy through the pinned ring.
+    const torch::Tensor& ready = weights.materialize_ready(key, dst.scalar_type());
+    PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ready.data_ptr(),
+                                           ready.nbytes(), stream.stream(),
+                                           target_device.index());
+    stats.bytes_copied += ready.nbytes();
 }
 
 }  // namespace

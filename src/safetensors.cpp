@@ -233,65 +233,18 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
     }
     }  // end if (g_pin_model_cache)
     else {
-        // DEFAULT (unpinned): copy the data section into a resident PAGEABLE
-        // buffer (malloc) with a single sequential pread pass. This is the RAM
-        // cache — the file is read and parsed exactly once; the bytes then sit
-        // in ordinary reclaimable system RAM (no page-locking, no cudaHostAlloc,
-        // so nothing serializes on the CUDA driver allocation lock). H→D copies
-        // stream from here through the fixed pinned staging ring. We malloc
-        // rather than lean on the mmap so the data is guaranteed resident (not
-        // re-faulted from disk on every load) and decoupled from page-cache /
-        // ARC eviction pressure.
-        const auto t_alloc_start = std::chrono::steady_clock::now();
-        void* buf = std::malloc(data_section_bytes);
-        if (!buf) {
-            // Couldn't get the buffer — fall back to the (lazy, pageable) mmap.
-            spdlog::warn("safetensors[{}]: malloc({:.2f} GiB) for resident cache failed; "
-                         "falling back to mmap (lazy page faults on every load)",
-                         path.filename().string(),
-                         data_section_bytes / (1024.0 * 1024.0 * 1024.0));
-        } else {
-            auto* dst = static_cast<std::byte*>(buf);
-            const off_t data_off = static_cast<off_t>(8 + header_len);
-            constexpr std::size_t kChunk = std::size_t{1} << 30;  // 1 GiB
-            std::size_t done = 0;
-            bool ok = true;
-            while (done < data_section_bytes) {
-                const std::size_t want = std::min(kChunk, data_section_bytes - done);
-                const ssize_t got = ::pread(self->fd_, dst + done, want,
-                                            data_off + static_cast<off_t>(done));
-                if (got <= 0) {
-                    spdlog::warn("safetensors[{}]: resident pread stalled at {}/{} "
-                                 "(got={}, errno={}); filling rest from mmap",
-                                 path.filename().string(), done, data_section_bytes,
-                                 got, errno);
-                    std::memcpy(dst + done, mmap_data_section + done,
-                                data_section_bytes - done);
-                    ok = false;
-                    break;
-                }
-                done += static_cast<std::size_t>(got);
-            }
-            const auto t_fill_end = std::chrono::steady_clock::now();
-            self->resident_buffer_ = buf;
-            self->resident_size_   = data_section_bytes;
-            self->data_section_    = static_cast<const std::byte*>(buf);
-
-            auto ms = [](auto a, auto b) {
-                return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
-            };
-            const auto fill_ms = ms(t_alloc_start, t_fill_end);
-            const double gib   = data_section_bytes / (1024.0 * 1024.0 * 1024.0);
-            const double gbps  = fill_ms > 0 ? (data_section_bytes / 1e9) / (fill_ms / 1000.0) : 0.0;
-            spdlog::info("safetensors[{}] resident-fill: {:.2f} GiB in {} ms ({:.2f} GB/s) "
-                         "[{} open+fadvise={}ms mmap={}ms header={}ms] (pageable, staged H2D)",
-                         path.filename().string(), gib, fill_ms, gbps,
-                         ok ? "pread" : "pread+mmap-fallback",
-                         ms(t_start, t_after_open), ms(t_after_open, t_after_mmap),
-                         ms(t_after_mmap, t_after_header));
-            // Bytes are now in our malloc buffer; drop the page-cache copy.
-            ::posix_fadvise(self->fd_, 0, self->map_size_, POSIX_FADV_DONTNEED);
-        }
+        // DEFAULT (unpinned): do NOT keep the raw safetensors file resident. The
+        // model cache is the LOADED, post-math tensors (materialize_ready → our
+        // malloc, evicted only by the FileCache LRU — never the kernel), not the
+        // on-disk file. The mmap here is only a TRANSIENT read source used to
+        // build those tensors; materialize_ready FADV_DONTNEEDs each range right
+        // after consuming it, so the raw bytes never accumulate in RAM (no
+        // raw+converted double-cache, and the discarded parts — e.g. the embedded
+        // VAE when a standalone VAE override is configured — are never cached at
+        // all). data_section_ already points at the mmap (set above). Hint the
+        // kernel to read the data section ahead sequentially so the first
+        // (cold) materialize streams from disk instead of seeking.
+        ::madvise(self->map_, self->map_size_, MADV_WILLNEED);
     }
 
     self->index_.reserve(header.size());
@@ -454,6 +407,18 @@ const torch::Tensor& SafetensorsFile::materialize_ready(std::string_view key,
     torch::Tensor ready = (raw.scalar_type() == dtype)
         ? raw.clone()
         : raw.to(dtype).contiguous();
+
+    // The bytes now live in `ready` (our malloc'd cache). When we're serving
+    // from the transient mmap (default path — no pinned/resident buffer), drop
+    // this tensor's range from the page cache so the raw file doesn't accumulate
+    // in RAM behind the loaded tensors.
+    if (map_ && fd_ >= 0 && !pinned_buffer_ && !resident_buffer_) {
+        const auto* base = static_cast<const std::byte*>(map_);
+        if (e.data >= base && e.data < base + map_size_) {
+            ::posix_fadvise(fd_, static_cast<off_t>(e.data - base),
+                            static_cast<off_t>(e.bytes), POSIX_FADV_DONTNEED);
+        }
+    }
 
     std::lock_guard<std::mutex> lk(ready_mu_);
     // emplace is a no-op if another thread populated it first; references into

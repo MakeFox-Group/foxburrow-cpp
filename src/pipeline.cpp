@@ -554,6 +554,17 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
     // ---------- Sigmas + initial noise ----------
     DDPMSchedule schedule;
+    // Natural (never zSNR-rescaled) copy. Used ONLY for the img2img / hires
+    // PARTIAL-denoise start-sigma mapping below. zSNR inflates sigma_max to
+    // thousands, which is correct for txt2img (start from pure noise) but
+    // breaks denoising_strength for partial denoise: a 0.33 strength would land
+    // at sigma ~9.6 instead of ~0.32 (measured), dumping 30× the intended noise
+    // and leaving the few hires steps unable to clean it → corrupt/blurry
+    // output on v-pred models. Partial denoise never touches the terminal, so
+    // the zSNR terminal fix is irrelevant there; the natural schedule makes
+    // strength mean the same thing for eps and v-pred. (eps models don't
+    // rescale, so schedule_natural == schedule and behavior is unchanged.)
+    DDPMSchedule schedule_natural;
     // For v-pred models we usually rescale to zero terminal SNR. This makes
     // sigma_max effectively infinite (well, ~very large) and is what forge /
     // NoobAI-VPred / similar expect. Without it, v-pred outputs are washed
@@ -570,6 +581,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     }
     const double sigma_max = schedule.sigmas[schedule.num_timesteps - 1].item<double>();
     const double sigma_min = schedule.sigmas[0].item<double>();
+    (void)sigma_max; (void)sigma_min;   // txt2img scales by sigmas[0]; img2img/
+                                        // hires now build from schedule_natural.
 
     // Resolve sampler + scheduler from request (default = Euler A + Karras).
     const auto sampler_choice   = parse_sampler(req.sampler).value_or(Sampler::EulerA);
@@ -642,6 +655,11 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // 4. Truncate the sigma schedule. karras_sigmas returns
         //    [sigma_max, ..., sigma_min, 0] (length N+1, decreasing). For
         //    img2img we keep the tail [start_idx : N+1].
+        //    Build from the NON-zSNR schedule so denoising_strength maps to a
+        //    sane start sigma on v-pred/zSNR models (see schedule_natural note).
+        //    For eps models this is identical to the base `sigmas`.
+        sigmas = build_sigmas(scheduler_choice, req.steps, schedule_natural, device)
+                     .to(torch::kFloat32);
         const float strength = std::clamp(req.denoising_strength, 0.0f, 1.0f);
         const int total = static_cast<int>(sigmas.size(0));
         const int start_idx = std::clamp(
@@ -1257,11 +1275,17 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             return stub;
         }
 
-        // 2) Build a hires Karras schedule and slice off the high-sigma front
-        //    for img2img. karras_sigmas returns [sigma_max, ..., sigma_min, 0]
-        //    (DECREASING). denoise=1 → start at idx 0 (full schedule); denoise=0
-        //    → start at sigma_min (no-op). Standard A1111: keep the tail.
-        auto sigmas_hr_full = karras_sigmas(hr_steps, sigma_min, sigma_max, 7.0, device).to(torch::kFloat32);
+        // 2) Build the hires schedule and slice off the high-sigma front for
+        //    img2img. Built from the NON-zSNR schedule (and honoring the
+        //    requested scheduler, like the base pass) so denoising_strength maps
+        //    to the same start sigma for eps and v-pred/zSNR models. The old
+        //    karras_sigmas(sigma_min, sigma_max) used the zSNR-inflated
+        //    sigma_max (≈4519), putting a 0.33 hires at sigma ≈9.6 vs ≈0.32 for
+        //    eps → corrupt/blurry v-pred Enhance. denoise=1 → start at idx 0
+        //    (full schedule); denoise=0 → start at sigma_min. A1111: keep the tail.
+        auto sigmas_hr_full =
+            build_sigmas(scheduler_choice, hr_steps, schedule_natural, device)
+                .to(torch::kFloat32);
         const int total = static_cast<int>(sigmas_hr_full.size(0));
         int start_idx = std::clamp(
             static_cast<int>(std::round((1.0f - hr_denoise) * (total - 1))),

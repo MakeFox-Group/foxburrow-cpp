@@ -1,5 +1,6 @@
 #include "foxburrow/gpu_runner.hpp"
 
+#include "foxburrow/numa.hpp"
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/work_queue.hpp"
@@ -42,6 +43,19 @@ std::size_t GpuRunner::inbox_depth() const {
 }
 
 void GpuRunner::loop() {
+    // Pin this runner to its GPU's NUMA node for life. One runner == one GPU,
+    // and ALL of this GPU's host-side load work runs on this thread: the
+    // SafetensorsFile resident malloc+pread, the post-math dtype conversion,
+    // and the pinned-staging memcpy. Binding here means every one of those
+    // first-touches on the GPU's local node (Linux first-touch policy) — the
+    // model's host cache homes on this node and the H2D staging stays
+    // node-local — with no per-allocation binding anywhere downstream. We
+    // never unbind: the runner serves this one GPU until shutdown.
+    const int node = gpu_.cpu_numa_node();
+    if (node >= 0 && numa::bind_thread_to_node(node)) {
+        spdlog::info("[gpu-{}] runner thread bound to NUMA node {}",
+                     gpu_.index(), node);
+    }
     while (true) {
         Work w;
         {

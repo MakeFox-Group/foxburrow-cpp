@@ -12,15 +12,25 @@
 // memcpy overlaps the current chunk's DMA.
 //
 // These rings are the ONLY pinned host memory in the process: a handful of
-// fixed buffers PER DEVICE, cudaHostAlloc'd ONCE (lazily on first use of a
-// device) and reused forever. There is no runtime cudaHostAlloc on any hot
-// path — which is what was serializing every GPU's cudaMalloc on the driver
-// allocation lock and freezing the burrow.
+// fixed buffers PER DEVICE, cudaHostAlloc'd ONCE at startup (preallocate()) and
+// reused forever. There is no runtime cudaHostAlloc on any hot path — which is
+// what was serializing every GPU's cudaMalloc on the driver allocation lock and
+// freezing the burrow.
 //
-// One sub-ring PER DEVICE: CUDA events are device-bound (cudaEventRecord
-// requires the event and stream share a device), and buffer reuse is gated on
-// the prior DMA's event, so each device owns its own buffers + events with no
-// cross-device coordination.
+// One sub-ring PER DEVICE, and each device's buffers are physically allocated
+// on that GPU's NUMA node (the allocating thread is bound to the node before
+// cudaHostAlloc, so Linux first-touch lands the pages locally). Reasons:
+//   - CUDA events are device-bound (cudaEventRecord requires the event and
+//     stream share a device), so each device owns its own events.
+//   - Each device's ring is touched by exactly ONE thread — that GPU's single
+//     GpuRunner — so the free-list mutex is uncontended and the hot path never
+//     blocks. (The only other caller, the startup eager-load loop, runs before
+//     the runners start, so it is temporally disjoint.)
+//   - The pinned staging dest is node-local to the GPU, so the H2D DMA never
+//     crosses the inter-socket link.
+//
+// Rings are preallocated for the full device set at startup; the per-call
+// lookup is a bare vector index — no map, no lock.
 
 #include <condition_variable>
 #include <cstddef>
@@ -28,7 +38,6 @@
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace foxburrow {
@@ -38,10 +47,18 @@ public:
     // Process-wide instance.
     static PinnedStagingRing& instance();
 
-    // Record the per-device ring geometry. Buffers are allocated lazily the
-    // first time a given device is used (under that device's guard), so this
-    // just stores the shape; it does not allocate. Safe to call once at start.
+    // Record the per-device ring geometry (count of buffers and bytes each).
+    // Does not allocate; call before preallocate(). Safe to call once at start.
     void configure(std::size_t count_per_device, std::size_t buffer_bytes);
+
+    // Allocate every device's ring up front. `device_nodes[d]` is the NUMA node
+    // of CUDA device d (from Gpu::cpu_numa_node(); <0 means unknown → not bound).
+    // For each device the allocating thread is bound to that node, the buffers
+    // are cudaHostAlloc'd under a CUDAGuard(d) (events device-bound), then the
+    // thread is unbound before moving to the next device (whose node may
+    // differ). Idempotent. Must run after Gpus are initialised and before the
+    // GpuRunners start consuming work.
+    void preallocate(const std::vector<int>& device_nodes);
 
     // Stream `bytes` from PAGEABLE host `src` to `dst` on device `device_index`,
     // chunked through that device's ring on `stream` (async w.r.t. the host;
@@ -76,10 +93,14 @@ private:
         bool                      alloc_failed = false;
     };
 
-    DeviceRing& ring_for(int device_index);
+    // Bare index into the preallocated ring vector — no lock (the vector is
+    // sized once at preallocate() and never resized). Returns nullptr if the
+    // device has no ring (out of range or allocation failed) → caller falls
+    // back to a direct pageable copy.
+    DeviceRing* ring_for(int device_index);
 
-    std::mutex                                            map_mu_;
-    std::unordered_map<int, std::unique_ptr<DeviceRing>>  rings_;
+    // Sized once by preallocate(); read-only afterward, so reads need no lock.
+    std::vector<std::unique_ptr<DeviceRing>> rings_;
     std::size_t  count_per_device_ = 8;
     std::size_t  buf_bytes_        = 256ULL * 1024 * 1024;
 };

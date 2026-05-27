@@ -222,6 +222,7 @@ struct SchedulerConfig {
     double w_health   =  15.0;
     double w_thermal  =  10.0;
     double w_load     =   8.0;
+    double w_node_affinity = 1.0;  // model→home-NUMA-node affinity (penalty is ms-scaled)
 };
 
 // What this card primarily serves. Drives the endpoint-aware router.

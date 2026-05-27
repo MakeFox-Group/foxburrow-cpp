@@ -64,6 +64,13 @@ public:
     // can be DMA'd to a GPU directly without staging (legacy pin_model_cache).
     bool is_pinned() const { return pinned_buffer_ != nullptr; }
 
+    // NUMA node this file's host data (resident buffer + post-math `ready_`
+    // tensors) was first-touched on, or -1 if unknown/single-node. Captured at
+    // open() from the loading (GpuRunner) thread, which is bound to its GPU's
+    // node — so this is the node the model is "homed" on. The scheduler uses it
+    // to prefer routing this model's work to same-node GPUs.
+    int home_node() const { return home_node_; }
+
     // Optional __metadata__ JSON object if present (key/value strings).
     const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
 
@@ -114,6 +121,9 @@ private:
     // legacy mmap-only path. Freed in the destructor.
     void* resident_buffer_ = nullptr;
     std::size_t resident_size_ = 0;
+
+    // NUMA node the host data was first-touched on (see home_node()).
+    int home_node_ = -1;
 
     // Memoized post-math (dtype-converted, contiguous) CPU tensors, keyed by
     // "<safetensors-key>@<scalar-type-int>". Populated lazily by

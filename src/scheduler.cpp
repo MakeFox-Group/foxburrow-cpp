@@ -2,6 +2,7 @@
 
 #include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/home_node_registry.hpp"
 #include "foxburrow/pinned_host_cache.hpp"
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/work_queue.hpp"
@@ -164,6 +165,29 @@ double shared_component_bonus(const Gpu& g, const ModelRef& m) {
     if (vae_card)  b += 1000.0;
     if (fam_share) b += 50.0;
     return b;
+}
+
+// Model→home-node affinity. The model's host cache (FileCache resident buffer +
+// post-math tensors) lives on exactly ONE NUMA node; staging to a GPU on that
+// node is fully node-local, while a GPU on the other node reads the single copy
+// cross-socket (UPI ≫ PCIe Gen3, so never the bottleneck). Prefer same-node
+// GPUs so each model's work concentrates on its home node and both memory
+// controllers serve their own GPUs independently.
+//
+// Returns a flat 300 ms penalty for placing off-home; 0 if same-node or the
+// model has no home yet (cold → pure load-balance, and the first load homes it
+// wherever it lands). 300 ms ≫ the 50 ms family-share bonus, so it concentrates
+// cold/tie placements on the home node — but ≪ one queue unit of load_penalty
+// (~1000 ms × w_load) and ≪ a big model's residency_bonus, so it YIELDS under
+// load (work spills to the other node, which is fine) and never forces a reload
+// to chase affinity when the model is already VRAM-resident off-home.
+double node_affinity_penalty(const Gpu& g, const ModelRef& m) {
+    if (m.label.empty()) return 0.0;
+    auto home = HomeNodeRegistry::instance().home_of(m.label);
+    if (!home) return 0.0;                            // no home yet
+    const int node = g.cpu_numa_node();
+    if (node < 0 || node == *home) return 0.0;        // same node (or unknown)
+    return 300.0;                                     // off-home, ms-scaled
 }
 
 double health_penalty(const Gpu& g) {
@@ -494,6 +518,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         headroom_bias -= static_cast<double>(free_b)
                         / (1024.0 * 1024.0 * 1024.0);
 
+        // Model→home-node affinity (NUMA): prefer the node where this model's
+        // host cache lives so staging stays node-local. Soft — yields to load
+        // and residency (see node_affinity_penalty).
+        const double node_aff = node_affinity_penalty(g, sch.model_ref);
+
         const double score =
               w_.w_transfer  * (pcie + input_xfer)
             + w_.w_evict     * evict
@@ -503,6 +532,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             + w_.w_thermal   * tp
             + w_.w_load      * lp
             + w_.w_health    * td   // quarantine bias rides on health-weight knob
+            + w_.w_node_affinity * node_aff
             + rp                    // reservation is its own unweighted dimension (always 0 or 2000)
             + headroom_bias
             + sched_class_bias(sch.sched_class);
@@ -512,12 +542,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         spdlog::debug(
             "[sched] {} on cuda:{} score={:.0f} = pcie*{}+xfer={:.0f} "
             "+ evict*{}={:.0f} + resid*{}={:.0f} + shared*{}={:.0f} "
-            "+ headroom={:.1f} + class={:.0f}",
+            "+ node_aff*{}={:.0f} + headroom={:.1f} + class={:.0f}",
             sch.op_tag, i, score,
             w_.w_transfer, w_.w_transfer * (pcie + input_xfer),
             w_.w_evict,    w_.w_evict * evict,
             w_.w_resident, w_.w_resident * resid,
             w_.w_shared,   w_.w_shared * shared,
+            w_.w_node_affinity, w_.w_node_affinity * node_aff,
             headroom_bias,
             sched_class_bias(sch.sched_class));
 

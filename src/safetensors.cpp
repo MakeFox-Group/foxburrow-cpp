@@ -1,6 +1,7 @@
 #include "foxburrow/safetensors.hpp"
 
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/numa.hpp"
 #include "foxburrow/pinned_host_cache.hpp"
 #include "foxburrow/pinned_slot_pool.hpp"
 
@@ -348,6 +349,12 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
 
         self->index_.emplace(key, std::move(e));
     }
+
+    // Label the home node: the resident buffer + post-math tensors were first-
+    // touched by this (the loading) thread, which for diffusion checkpoints is
+    // a GpuRunner bound to its GPU's NUMA node. The scheduler reads this to keep
+    // the model's work on its home node. -1 on single-node / unknown.
+    self->home_node_ = numa::current_node();
 
     return self;
 }

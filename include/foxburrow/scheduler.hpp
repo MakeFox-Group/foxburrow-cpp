@@ -57,6 +57,7 @@ struct ScoringWeights {
     double w_health   =  15.0;   // recent-error penalty
     double w_thermal  =  10.0;   // throttle penalty
     double w_load     =   8.0;   // queue depth + in-flight remaining ms
+    double w_node_affinity = 1.0; // model→home-node affinity (penalty is ms-scaled)
 };
 
 struct Placement {

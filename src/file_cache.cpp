@@ -1,14 +1,30 @@
 #include "foxburrow/file_cache.hpp"
 
+#include "foxburrow/event_bus.hpp"
+#include "foxburrow/events.hpp"
+
 #include <spdlog/spdlog.h>
 
 namespace foxburrow {
+
+namespace {
+// Publish HostModelDropped for each evicted label. Always called OUT OF LOCK.
+void publish_dropped(EventBus* bus, const std::vector<std::string>& labels) {
+    if (!bus) return;
+    for (const auto& l : labels) bus->publish(HostModelDropped{l});
+}
+}  // namespace
 
 FileCache::FileCache(std::size_t max_bytes) : max_bytes_(max_bytes) {}
 
 void FileCache::set_on_evict(OnEvict cb) {
     std::lock_guard lg(mu_);
     on_evict_ = std::move(cb);
+}
+
+void FileCache::set_event_bus(EventBus* bus) {
+    std::lock_guard lg(mu_);
+    bus_ = bus;
 }
 
 std::shared_ptr<SafetensorsFile> FileCache::get(const std::filesystem::path& path) {
@@ -24,20 +40,32 @@ std::shared_ptr<SafetensorsFile> FileCache::get(const std::filesystem::path& pat
         return it->second.file;
     }
 
-    // Not cached. Pre-evict to budget BEFORE we open the new file so any
-    // pinned slot the LRU file is holding gets returned to the pool first —
-    // otherwise the new SafetensorsFile::open blocks waiting for a slot
-    // that won't free until the old SafetensorsFile destructs (which
-    // happens AFTER the new one's load completes).
-    //
-    // Stat the file outside the lock so we know its size; then evict
-    // under-lock until making room would still fit it.
+    // Single-flight: if another thread is already building this exact file,
+    // park on its latch instead of redundantly reading the same file from disk.
+    if (auto fit = inflight_.find(key); fit != inflight_.end()) {
+        auto latch = fit->second;
+        lock.unlock();
+        std::unique_lock llk(latch->m);
+        latch->cv.wait(llk, [&] { return latch->done; });
+        if (latch->error) std::rethrow_exception(latch->error);
+        return latch->file;
+    }
+
+    // We are the winner. Register the latch so concurrent same-key callers park.
+    auto latch = std::make_shared<InFlight>();
+    inflight_.emplace(key, latch);
+
+    std::vector<std::string> dropped;   // evicted labels (HostModelDropped, out of lock)
+
+    // Pre-evict to budget BEFORE we open the new file so any pinned slot the LRU
+    // file is holding gets returned to the pool first — otherwise the new
+    // SafetensorsFile::open blocks waiting for a slot that won't free until the
+    // old SafetensorsFile destructs (which happens AFTER the new one's load).
     std::size_t new_size = 0;
     try {
         new_size = static_cast<std::size_t>(std::filesystem::file_size(path));
     } catch (...) {
-        // Best-effort: if stat fails, fall through with new_size=0; the
-        // post-open eviction below will still trim once we know the real size.
+        // Best-effort: post-open trim below still runs once the real size is known.
     }
     if (new_size > 0) {
         while (resident_bytes_ + new_size > max_bytes_ && !lru_.empty()) {
@@ -50,6 +78,7 @@ std::shared_ptr<SafetensorsFile> FileCache::get(const std::filesystem::path& pat
                          path.filename().string(),
                          new_size / (1024.0 * 1024.0));
             const auto victim_path = vit->second.path;
+            dropped.push_back(victim_path.stem().string());
             resident_bytes_ -= vit->second.size_bytes;
             lru_.pop_back();
             entries_.erase(vit);
@@ -59,40 +88,63 @@ std::shared_ptr<SafetensorsFile> FileCache::get(const std::filesystem::path& pat
                 lock.unlock();
                 on_evict_(victim_path);
                 lock.lock();
-                // entries_ may have changed; if we're done with budget, exit.
                 if (resident_bytes_ + new_size <= max_bytes_) break;
             }
         }
     }
 
-    // Release the lock during the slow open (mmap + pinned alloc + memcpy)
-    // so other threads can hit the cache concurrently.
+    // Release the lock during the slow open (mmap + resident pread + post-math)
+    // so callers for OTHER files hit the cache / open in parallel; callers for
+    // THIS file park on `latch` above.
     lock.unlock();
-    auto file = SafetensorsFile::open(path);
-    const std::size_t size = file->file_size();
+    std::shared_ptr<SafetensorsFile> file;
+    std::exception_ptr build_err;
+    try {
+        file = SafetensorsFile::open(path);
+    } catch (...) {
+        build_err = std::current_exception();
+    }
     lock.lock();
+    inflight_.erase(key);   // marker gone regardless of outcome
 
-    // Recheck for race: another thread may have inserted while we were opening.
-    it = entries_.find(key);
-    if (it != entries_.end()) {
-        lru_.erase(it->second.lru_it);
-        lru_.push_front(key);
-        it->second.lru_it = lru_.begin();
-        return it->second.file;
+    // On failure: publish the drops we already made, fail the latch (so parked
+    // waiters get the error rather than hanging or seeing null), and rethrow.
+    if (build_err) {
+        EventBus* bus = bus_;
+        lock.unlock();
+        publish_dropped(bus, dropped);
+        { std::lock_guard llk(latch->m); latch->error = build_err; latch->done = true; }
+        latch->cv.notify_all();
+        std::rethrow_exception(build_err);
     }
 
-    lru_.push_front(key);
-    Entry e;
-    e.path = path;
-    e.file = file;
-    e.size_bytes = size;
-    e.lru_it = lru_.begin();
-    entries_[key] = std::move(e);
-    resident_bytes_ += size;
+    const std::size_t size = file->file_size();
+    const int         home = file->home_node();
+    const std::string stem = path.stem().string();
 
-    spdlog::info("file_cache: loaded {} ({:.2f} MiB) [resident: {:.2f} GiB / {:.2f} GiB max]",
+    try {
+        lru_.push_front(key);
+        Entry e;
+        e.path = path;
+        e.file = file;
+        e.size_bytes = size;
+        e.lru_it = lru_.begin();
+        entries_[key] = std::move(e);
+        resident_bytes_ += size;
+    } catch (...) {
+        if (!lru_.empty() && lru_.front() == key) lru_.pop_front();
+        auto insert_err = std::current_exception();
+        EventBus* bus = bus_;
+        lock.unlock();
+        publish_dropped(bus, dropped);
+        { std::lock_guard llk(latch->m); latch->error = insert_err; latch->done = true; }
+        latch->cv.notify_all();
+        std::rethrow_exception(insert_err);
+    }
+
+    spdlog::info("file_cache: loaded {} ({:.2f} MiB, home node {}) [resident: {:.2f} GiB / {:.2f} GiB max]",
                  path.filename().string(),
-                 size / (1024.0 * 1024.0),
+                 size / (1024.0 * 1024.0), home,
                  resident_bytes_ / (1024.0 * 1024.0 * 1024.0),
                  max_bytes_ / (1024.0 * 1024.0 * 1024.0));
 
@@ -105,23 +157,40 @@ std::shared_ptr<SafetensorsFile> FileCache::get(const std::filesystem::path& pat
         spdlog::info("file_cache: evicting {} ({:.2f} MiB)",
                      vit->second.path.filename().string(),
                      vit->second.size_bytes / (1024.0 * 1024.0));
+        dropped.push_back(vit->second.path.stem().string());
         resident_bytes_ -= vit->second.size_bytes;
         lru_.pop_back();
         entries_.erase(vit);
     }
+
+    EventBus* bus = bus_;
+    lock.unlock();
+
+    // Wake parked same-key callers with the result, then publish events.
+    { std::lock_guard llk(latch->m); latch->file = file; latch->done = true; }
+    latch->cv.notify_all();
+    publish_dropped(bus, dropped);
+    if (bus) bus->publish(HostModelHomed{stem, home, size});
     return file;
 }
 
 void FileCache::trim_to_budget() {
-    std::unique_lock lock(mu_);
-    while (resident_bytes_ > max_bytes_ && !lru_.empty()) {
-        const std::string victim = lru_.back();
-        auto vit = entries_.find(victim);
-        if (vit == entries_.end()) { lru_.pop_back(); continue; }
-        resident_bytes_ -= vit->second.size_bytes;
-        lru_.pop_back();
-        entries_.erase(vit);
+    std::vector<std::string> dropped;
+    EventBus* bus = nullptr;
+    {
+        std::unique_lock lock(mu_);
+        bus = bus_;
+        while (resident_bytes_ > max_bytes_ && !lru_.empty()) {
+            const std::string victim = lru_.back();
+            auto vit = entries_.find(victim);
+            if (vit == entries_.end()) { lru_.pop_back(); continue; }
+            dropped.push_back(vit->second.path.stem().string());
+            resident_bytes_ -= vit->second.size_bytes;
+            lru_.pop_back();
+            entries_.erase(vit);
+        }
     }
+    publish_dropped(bus, dropped);
 }
 
 std::size_t FileCache::resident_bytes() const {

@@ -262,6 +262,20 @@ struct ModelEvicted {
     std::size_t bytes;
 };
 
+// Host-side (FileCache) residency lifecycle for the pageable model cache.
+// HostModelHomed fires when a model's host data is first built (read+parsed,
+// post-math) on a NUMA node; HostModelDropped when the FileCache evicts it.
+// Drives the scheduler's model->node affinity (HomeNodeRegistry): prefer
+// routing a model's work to GPUs on the node where its host cache lives.
+struct HostModelHomed {
+    std::string label;   // path stem (matches ModelRef::label convention)
+    int         node;    // NUMA node the host data was first-touched on
+    std::size_t bytes;
+};
+struct HostModelDropped {
+    std::string label;
+};
+
 // --- Inventory ------------------------------------------------------------
 // File-system inventory delta — published when the model scanner picks
 // up a new file under one of the configured model dirs, or notices one

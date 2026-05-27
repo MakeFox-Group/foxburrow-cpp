@@ -2,7 +2,9 @@
 
 #include "foxburrow/safetensors.hpp"
 
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <list>
@@ -13,6 +15,8 @@
 #include <vector>
 
 namespace foxburrow {
+
+class EventBus;
 
 // LRU cache of SafetensorsFile instances, keyed by canonical path.
 //
@@ -58,6 +62,11 @@ public:
     using OnEvict = std::function<void(const std::filesystem::path& path)>;
     void set_on_evict(OnEvict cb);
 
+    // Optional EventBus for HostModelHomed (on build) / HostModelDropped (on
+    // eviction) — feeds the scheduler's model->node affinity. Raw pointer; the
+    // bus outlives the cache. Set once at startup.
+    void set_event_bus(EventBus* bus);
+
 private:
     struct Entry {
         std::filesystem::path path;
@@ -66,12 +75,26 @@ private:
         std::list<std::string>::iterator lru_it;  // points into lru_
     };
 
+    // Single-flight latch: the first caller to miss on `key` becomes the winner
+    // and builds the file (slow disk read + parse + post-math) OUT OF LOCK;
+    // concurrent callers for the SAME key park on this latch instead of each
+    // redundantly reading the file from disk.
+    struct InFlight {
+        std::mutex                       m;
+        std::condition_variable          cv;
+        bool                             done = false;
+        std::shared_ptr<SafetensorsFile> file;   // result on success
+        std::exception_ptr               error;  // propagated on failure
+    };
+
     mutable std::mutex mu_;
     std::unordered_map<std::string, Entry> entries_;
+    std::unordered_map<std::string, std::shared_ptr<InFlight>> inflight_;
     std::list<std::string> lru_;     // front = most recent, back = oldest
     std::size_t resident_bytes_ = 0;
     std::size_t max_bytes_;
     OnEvict on_evict_;
+    EventBus* bus_ = nullptr;
 };
 
 }  // namespace foxburrow

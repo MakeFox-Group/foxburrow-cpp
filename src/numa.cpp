@@ -126,6 +126,22 @@ bool bind_thread_to_node(int node) {
     return true;
 }
 
+int node_of_cpu(int cpu) {
+    if (cpu < 0) return -1;
+    for (int node : active_nodes()) {
+        for (int c : cpulist_for_node(node)) {
+            if (c == cpu) return node;
+        }
+    }
+    return -1;
+}
+
+int current_node() {
+    const int cpu = ::sched_getcpu();
+    if (cpu < 0) return -1;
+    return node_of_cpu(cpu);
+}
+
 bool unbind_thread() {
     cpu_set_t set;
     CPU_ZERO(&set);

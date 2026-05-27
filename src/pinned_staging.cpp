@@ -1,5 +1,7 @@
 #include "foxburrow/pinned_staging.hpp"
 
+#include "foxburrow/numa.hpp"
+
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
@@ -14,69 +16,74 @@ PinnedStagingRing& PinnedStagingRing::instance() {
 }
 
 void PinnedStagingRing::configure(std::size_t count_per_device, std::size_t buffer_bytes) {
-    std::lock_guard<std::mutex> lk(map_mu_);
     count_per_device_ = std::max<std::size_t>(2, count_per_device);
     buf_bytes_        = std::max<std::size_t>(std::size_t{1} << 20, buffer_bytes);
     spdlog::info("PinnedStagingRing: configured {} × {:.0f} MiB pinned staging buffers "
-                 "per device ({:.2f} GiB/device, allocated lazily on first use)",
+                 "per device ({:.2f} GiB/device)",
                  count_per_device_, buf_bytes_ / (1024.0 * 1024.0),
                  count_per_device_ * buf_bytes_ / (1024.0 * 1024.0 * 1024.0));
 }
 
-PinnedStagingRing::DeviceRing& PinnedStagingRing::ring_for(int device_index) {
-    // One lock for the whole first-touch: a found ring returns immediately; a
-    // missing one is allocated under the lock so two threads can't both build
-    // (and leak) a sub-ring for the same device. After warmup this is a cheap
-    // hash lookup per upload; allocation happens once per device.
-    std::lock_guard<std::mutex> lk(map_mu_);
-    auto it = rings_.find(device_index);
-    if (it != rings_.end()) return *it->second;
+void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
+    if (!rings_.empty()) return;  // idempotent
+    rings_.resize(device_nodes.size());
+    for (std::size_t dev = 0; dev < device_nodes.size(); ++dev) {
+        const int node = device_nodes[dev];
+        auto dr = std::make_unique<DeviceRing>();
 
-    // Allocate this device's buffers under its guard (cudaHostAlloc'd once;
-    // events are device-bound so they must be created with this device current).
-    auto dr = std::make_unique<DeviceRing>();
-    {
-        c10::cuda::CUDAGuard g(device_index);
-        int cur = -1;
-        cudaGetDevice(&cur);
-        if (cur != device_index)
-            spdlog::error("PinnedStagingRing: ring_for({}) but current device is {} — "
-                          "events would be created on the wrong device", device_index, cur);
-        dr->bufs.resize(count_per_device_);
-        for (std::size_t i = 0; i < count_per_device_; ++i) {
-            if (auto err = cudaHostAlloc(&dr->bufs[i].ptr, buf_bytes_, cudaHostAllocPortable);
-                err != cudaSuccess) {
-                spdlog::error("PinnedStagingRing[dev {}]: cudaHostAlloc({:.0f} MiB) buffer {} "
-                              "failed: {} — H2D on this device falls back to pageable copies",
-                              device_index, buf_bytes_ / (1024.0 * 1024.0), i,
-                              cudaGetErrorString(err));
-                for (std::size_t j = 0; j < i; ++j) cudaFreeHost(dr->bufs[j].ptr);
-                dr->bufs.clear();
-                dr->alloc_failed = true;
-                break;
+        // Bind the allocating thread to the GPU's NUMA node so the pinned pages
+        // land locally (first-touch), then allocate under a CUDAGuard so the
+        // device-bound events are created on the right device. Unbind before the
+        // next device — its node may differ.
+        const bool bound = (node >= 0) && numa::bind_thread_to_node(node);
+        {
+            c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
+            dr->bufs.resize(count_per_device_);
+            for (std::size_t i = 0; i < count_per_device_; ++i) {
+                if (auto err = cudaHostAlloc(&dr->bufs[i].ptr, buf_bytes_, cudaHostAllocPortable);
+                    err != cudaSuccess) {
+                    spdlog::error("PinnedStagingRing[dev {}]: cudaHostAlloc({:.0f} MiB) buffer {} "
+                                  "failed: {} — H2D on this device falls back to pageable copies",
+                                  dev, buf_bytes_ / (1024.0 * 1024.0), i, cudaGetErrorString(err));
+                    for (std::size_t j = 0; j < i; ++j) cudaFreeHost(dr->bufs[j].ptr);
+                    dr->bufs.clear();
+                    dr->alloc_failed = true;
+                    break;
+                }
+                cudaEventCreateWithFlags(&dr->bufs[i].ev, cudaEventDisableTiming);
+                dr->free.push_back(i);
             }
-            cudaEventCreateWithFlags(&dr->bufs[i].ev, cudaEventDisableTiming);
-            dr->free.push_back(i);
         }
+        if (bound) numa::unbind_thread();
+
+        if (!dr->alloc_failed) {
+            spdlog::info("PinnedStagingRing[dev {}]: {} × {:.0f} MiB pinned staging buffers "
+                         "ready on NUMA node {} ({:.2f} GiB)",
+                         dev, count_per_device_, buf_bytes_ / (1024.0 * 1024.0), node,
+                         count_per_device_ * buf_bytes_ / (1024.0 * 1024.0 * 1024.0));
+        }
+        rings_[dev] = std::move(dr);
     }
-    if (!dr->alloc_failed) {
-        spdlog::info("PinnedStagingRing[dev {}]: {} × {:.0f} MiB pinned staging buffers ready",
-                     device_index, count_per_device_, buf_bytes_ / (1024.0 * 1024.0));
-    }
-    auto [iter, _] = rings_.emplace(device_index, std::move(dr));
-    return *iter->second;
+}
+
+PinnedStagingRing::DeviceRing* PinnedStagingRing::ring_for(int device_index) {
+    // Lock-free: the vector is sized once in preallocate() and never resized.
+    if (device_index < 0 || static_cast<std::size_t>(device_index) >= rings_.size())
+        return nullptr;
+    return rings_[device_index].get();
 }
 
 void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                                  cudaStream_t stream, int device_index) {
     if (bytes == 0) return;
 
-    DeviceRing& dr = ring_for(device_index);
-    if (dr.alloc_failed || dr.bufs.empty()) {
+    DeviceRing* drp = ring_for(device_index);
+    if (!drp || drp->alloc_failed || drp->bufs.empty()) {
         // No staging buffers for this device: direct (pageable, slow) copy.
         cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
         return;
     }
+    DeviceRing& dr = *drp;
 
     // cudaEventRecord requires the CURRENT device to match the event's device,
     // and callers (e.g. the SDXL load path) don't always have the right device

@@ -44,4 +44,12 @@ bool        bind_thread_to_node(int node);
 // thread freely. Sets affinity to the union of all NUMA cpulists.
 bool        unbind_thread();
 
+// NUMA node the calling thread is currently running on (via sched_getcpu()),
+// or -1 if it can't be determined. For a thread bound via bind_thread_to_node()
+// this returns that node. Used to label a host allocation's home node.
+int         current_node();
+
+// NUMA node owning CPU `cpu` (scan of node cpulists), or -1 if unknown.
+int         node_of_cpu(int cpu);
+
 }  // namespace foxburrow::numa

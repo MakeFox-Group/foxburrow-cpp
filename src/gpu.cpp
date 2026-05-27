@@ -375,9 +375,14 @@ void Gpu::start_nvml_probe() {
     if (!g_nvml_ok.load(std::memory_order_acquire)) return;
     nvml_probe_thread_ = std::thread([this]{
         nvmlDevice_t dev{};
-        if (nvmlDeviceGetHandleByIndex_v2(static_cast<unsigned>(index_), &dev)
-                != NVML_SUCCESS) {
-            spdlog::warn("nvml: GetHandleByIndex({}) failed", index_);
+        // Resolve the NVML handle by UUID, NOT by index: NVML enumerates by PCI
+        // bus order while CUDA uses its own order (and CUDA_VISIBLE_DEVICES
+        // remaps CUDA indices entirely), so the NVML index ≠ this->index_. Using
+        // the index read temperature/power/throttle off the WRONG card. The UUID
+        // is the same string on both sides (CUDA cudaGetDeviceProperties →
+        // canonical "GPU-..."; NVML resolves it directly), so it's unambiguous.
+        if (nvmlDeviceGetHandleByUUID(uuid_.c_str(), &dev) != NVML_SUCCESS) {
+            spdlog::warn("nvml: GetHandleByUUID({}) failed for cuda:{}", uuid_, index_);
             return;
         }
         while (!nvml_stop_.load(std::memory_order_acquire)) {

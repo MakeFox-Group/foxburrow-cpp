@@ -264,6 +264,37 @@ int main(int argc, char** argv) {
     std::vector<torch::Device> devices;
     std::vector<foxburrow::GpuConfig> per_gpu;
 
+    // Confine CUDA to ONLY the enabled cards, by UUID, BEFORE the first CUDA
+    // call. The UUID is unambiguous across CUDA / NVML / PCI orderings (unlike
+    // the device index). Effect: the CUDA runtime cannot enumerate, create a
+    // primary context on, run a GpuRunner for, or schedule work onto a disabled
+    // card — so a disabled GPU shows ZERO foxburrowd footprint. Previously,
+    // nothing confined CUDA, so runtime init created a ~190 MiB primary context
+    // on the default device (cuda:0), which under FASTEST_FIRST ordering was
+    // often a *disabled* card. Only when an INI drives the device set, and only
+    // if the operator hasn't already pinned CUDA_VISIBLE_DEVICES themselves.
+    // NOTE: this renumbers CUDA indices to 0..N-1 over the enabled set, in
+    // [GPU-...] INI order — `?gpu=N` and device-index references are now 0-based
+    // over the enabled cards.
+    if (have_ini && ::getenv("CUDA_VISIBLE_DEVICES") == nullptr) {
+        std::string vis;
+        int n_enabled = 0;
+        for (const auto& g : ini.gpus) {
+            if (!g.enabled) continue;
+            if (!vis.empty()) vis += ',';
+            vis += g.uuid;
+            ++n_enabled;
+        }
+        if (!vis.empty()) {
+            ::setenv("CUDA_VISIBLE_DEVICES", vis.c_str(), /*overwrite=*/1);
+            spdlog::info("CUDA_VISIBLE_DEVICES set to {} enabled card(s) by UUID: {}",
+                         n_enabled, vis);
+        }
+    } else if (have_ini) {
+        spdlog::info("CUDA_VISIBLE_DEVICES already set in environment ({}); "
+                     "not overriding from INI", ::getenv("CUDA_VISIBLE_DEVICES"));
+    }
+
     if (!torch::cuda::is_available()) {
         spdlog::error("no CUDA devices available");
         return 1;

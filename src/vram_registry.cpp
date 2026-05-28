@@ -698,10 +698,12 @@ void VRAMRegistry::set_budget(std::size_t free_post_bytes,
     // absolute total−free read folds in foreign occupants, and a hardcoded
     // context constant can't track them. Asking "with CUDA started, how much
     // is left?" sidesteps both.
-    const std::size_t total = total_vram();   // telemetry only
-    std::unique_lock lk(mu_);
-    budget_bytes_ = (free_post_bytes > safety_margin_bytes)
-                  ? (free_post_bytes - safety_margin_bytes) : 0;
+    const std::size_t total = total_vram();
+    {
+        std::unique_lock lk(mu_);
+        budget_bytes_ = (free_post_bytes > safety_margin_bytes)
+                      ? (free_post_bytes - safety_margin_bytes) : 0;
+    }
     spdlog::info("[{}] vram-registry: budget set — free_post={:.0f} MiB "
                  "− safety={:.0f} MiB = {:.0f} MiB usable (card total={:.0f} MiB)",
                  device_.str(),
@@ -709,6 +711,27 @@ void VRAMRegistry::set_budget(std::size_t free_post_bytes,
                  safety_margin_bytes / (1024.0 * 1024.0),
                  budget_bytes_ / (1024.0 * 1024.0),
                  total / (1024.0 * 1024.0));
+
+    // Physical fence: cap the caching allocator's reserved pool at the same
+    // budget. The ledger admission math is our PRIMARY guard (it predicts each
+    // op's footprint before it runs), but if a prediction ever undershoots,
+    // this makes the allocator throw a catchable c10::OutOfMemoryError instead
+    // of the driver hard-OOMing (which can corrupt the context). The fraction
+    // is of TOTAL device memory; the CUDA context lives BELOW the allocator and
+    // is already excluded by anchoring to free_post, so budget/total is exactly
+    // "the allocator may use what was free after CUDA came up." Any residual
+    // non-pool overhead (cuBLAS/cuDNN handle scratch) is absorbed by the safety
+    // margin — raise it from 0 if real driver OOMs ever appear at the fence.
+    if (total > 0 && budget_bytes_ > 0) {
+        const double fraction = static_cast<double>(budget_bytes_)
+                              / static_cast<double>(total);
+        c10::cuda::CUDAGuard guard(device_);
+        c10::cuda::CUDACachingAllocator::setMemoryFraction(
+            fraction, static_cast<c10::DeviceIndex>(device_.index()));
+        spdlog::info("[{}] vram-registry: allocator memory fence set at {:.3f} "
+                     "({:.0f} MiB) — over-budget allocs throw, not driver-OOM",
+                     device_.str(), fraction, budget_bytes_ / (1024.0 * 1024.0));
+    }
 }
 
 std::size_t VRAMRegistry::budget_bytes() const {

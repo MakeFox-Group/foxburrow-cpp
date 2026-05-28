@@ -1335,19 +1335,30 @@ bool Dispatcher::tagging_available() const {
 }
 
 std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
-    // Count workers that can IMMEDIATELY accept a `kind` job — capability-
-    // gated AND with no work currently executing or queued on their runner.
-    // The bot's BurrowFreeSlots ceiling rides directly on this number, so
-    // advertising "9 slots" while 5 workers are mid-stage caused the bot
-    // to oversend; jobs landed in WorkQueue and sat behind in-flight stages
-    // instead of dispatching immediately.
+    // Count workers that can IMMEDIATELY accept a `kind` job. For
+    // main-lane work (generate / img2img / upscale / bgremove / caption)
+    // the contract is strict: the worker's runner must be fully idle
+    // (Gpu::Busy::Ready AND pending_work==0) or the HTTP hard-reject
+    // fires and the bot's BurrowFreeSlots accounting stays honest.
+    //
+    // `tag` is a PURE CAPABILITY gate — tagger forwards do NOT go through
+    // the SchedulerDriver / GpuRunner queue. They run on a blocking HTTP
+    // endpoint that calls the tagger directly, in parallel with whatever
+    // the runner is doing on that GPU. The carved-out `pinned_workspace_
+    // bytes` reservation (set at eager-load via
+    // VRAMRegistry::reserve_pinned_workspace) guarantees space for the
+    // forward without competing with the generate path. So tag's max is
+    // just "how many workers have a tagger model loaded" — runner busy
+    // state is irrelevant.
+    const bool is_tag = (kind == "tag");
     std::size_t n = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed)
             == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
-        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())) {
+        if (!is_tag && w->index >= 0
+            && w->index < static_cast<int>(Gpus::instance().count())) {
             const auto& g = Gpus::instance()[w->index];
             if (g.busy_status() == Gpu::Busy::Busy) continue;
             if (g.pending_work() > 0) continue;

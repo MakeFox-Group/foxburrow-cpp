@@ -496,17 +496,28 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // not the cross-stage PyTorch caching pool growth, so a card
         // that's "fits one stage" can still OOM across the full Job's
         // working set. Penalty kicks in once expected_vram_cost exceeds
-        // 50% of effective free; ramps to 5000 ms at 100%, dwarfing the
-        // residency bonus (≈900 ms for a 5 GiB resident model) when a
-        // job genuinely won't fit comfortably.
+        // 50% of POST-EVICTION reclaimable space; ramps to 5000 ms at
+        // 100%, dwarfing the residency bonus (≈900 ms for a 5 GiB
+        // resident model) when a job genuinely won't fit comfortably.
+        //
+        // Crucially this uses RECLAIMABLE space, not raw free_b: a card
+        // sitting on 0 free + 6 GB of stale non-pinned residency from a
+        // previous job is NOT tight — the planner can evict it (eviction
+        // cost is already captured in `evict_ms`). Using raw free_b here
+        // produced a deadlock where cards holding stale residency
+        // accumulated 50M-point penalties and never received new work,
+        // so the stale residency never got displaced — observed live on
+        // Maltose cuda:3 sitting 18+ minutes on Lattes_yiffymixXIffymix.
+        const std::size_t reclaimable_b =
+            reg ? reg->reclaimable_bytes() : free_b;
         double headroom_bias = 0.0;
-        if (free_b > 0) {
+        if (reclaimable_b > 0) {
             // Same effective-cost adjustment as above: if the resident
             // model accounts for some of the job's footprint, headroom
             // is measured against the NEW allocation only, not the
             // full job size.
             const double ratio = static_cast<double>(effective_cost)
-                               / static_cast<double>(free_b);
+                               / static_cast<double>(reclaimable_b);
             if (ratio > 0.5) {
                 headroom_bias = (ratio - 0.5) * 10000.0;
             }

@@ -3628,6 +3628,17 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // composite Job whose Stages were assigned there. The bot's
     // recovery path then re-queues each via the preserveQueuePosition
     // flow (EXPECTATIONS.md §8 + §5.1).
+    // Runner busy/ready transitions change max_concurrent.main_lane
+    // (honest-capacity contract: only count workers IMMEDIATELY available).
+    // Without this hook the bot waits up to one 1 Hz heartbeat to learn
+    // that a slot freed up, leaving it under-dispatching.
+    bus.subscribe<GpuReady>([](const GpuReady&) {
+        StatusBroadcaster::get().notify_dirty();
+    });
+    bus.subscribe<GpuBusy>([](const GpuBusy&) {
+        StatusBroadcaster::get().notify_dirty();
+    });
+
     bus.subscribe<GpuOffline>([](const GpuOffline& ev) {
         std::vector<std::string> affected;
         for (const auto& j :

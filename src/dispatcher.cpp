@@ -1314,12 +1314,23 @@ bool Dispatcher::tagging_available() const {
 }
 
 std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
+    // Count workers that can IMMEDIATELY accept a `kind` job — capability-
+    // gated AND with no work currently executing or queued on their runner.
+    // The bot's BurrowFreeSlots ceiling rides directly on this number, so
+    // advertising "9 slots" while 5 workers are mid-stage caused the bot
+    // to oversend; jobs landed in WorkQueue and sat behind in-flight stages
+    // instead of dispatching immediately.
     std::size_t n = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed)
             == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
+        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())) {
+            const auto& g = Gpus::instance()[w->index];
+            if (g.busy_status() == Gpu::Busy::Busy) continue;
+            if (g.pending_work() > 0) continue;
+        }
         const auto& caps = w->gpu.capabilities_derived;
         if (kind == "generate" || kind == "img2img") {
             if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")) ++n;
@@ -1349,6 +1360,13 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
         // status_update read. See [foxburrow Worker::Health].
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
+        // Honest-capacity contract: only count workers IMMEDIATELY
+        // available, matching max_concurrent(kind).
+        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())) {
+            const auto& g = Gpus::instance()[w->index];
+            if (g.busy_status() == Gpu::Busy::Busy) continue;
+            if (g.pending_work() > 0) continue;
+        }
         if (w->gpu.capabilities_derived.count(cap)) ++n;
     }
     return n;
@@ -1357,19 +1375,27 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
 std::size_t Dispatcher::max_concurrent_main_lane() const {
     // Each worker contributes ONE main-lane slot regardless of how many
     // main-lane caps it advertises — its async_thread serializes them
-    // (only Tag runs on the separate tagger_thread). Workers warming-up
-    // can't accept work this instant, so they don't count toward the
-    // burrow's advertised parallelism.
+    // (only Tag runs on the separate tagger_thread).
+    //
+    // HONEST-CAPACITY CONTRACT: we only count workers that can pick up a
+    // job RIGHT NOW. Warming-up, quarantined, currently-executing, and
+    // workers with anything queued in their GpuRunner inbox all contribute
+    // 0. Advertising a slot the daemon cannot immediately fill caused the
+    // bot's BurrowFreeSlots to oversend: jobs landed in WorkQueue behind
+    // already-running stages and the bot saw them as in-flight even though
+    // no GPU was actually starting them. Now `BurrowFreeSlots = n_idle -
+    // bot_in_flight` so the bot only dispatches when a worker is truly
+    // ready to execute the job's next stage on the cycle.
     std::size_t n = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
-        // Quarantined workers must not advertise capacity. They keep
-        // their entries in worker_statuses() (so the operator can see
-        // them flagged DOWN) but contribute 0 to every kind/cap count,
-        // forcing the bot's scheduler to route elsewhere on its next
-        // status_update read. See [foxburrow Worker::Health].
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         std::shared_lock lk(w->gpu_mu);
+        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())) {
+            const auto& g = Gpus::instance()[w->index];
+            if (g.busy_status() == Gpu::Busy::Busy) continue;
+            if (g.pending_work() > 0) continue;
+        }
         const auto& caps = w->gpu.capabilities_derived;
         if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")
          || caps.count("upscale") || caps.count("bgremove")

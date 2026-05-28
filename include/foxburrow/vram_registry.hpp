@@ -285,6 +285,14 @@ public:
     std::size_t budget_bytes() const;     // usable cap (0 = unset / non-CUDA)
     std::size_t reserved_bytes() const;   // transient in-flight reservations
 
+    // Bytes the eviction planner COULD make available for a new admission.
+    // Computed as available_bytes() + sum of non-pinned resident entries —
+    // i.e. current free PLUS everything the planner is allowed to evict.
+    // Used by the scheduler's headroom_bias to avoid falsely penalising
+    // cards whose raw `free_b` is tiny because of stale residency that
+    // CAN be evicted to make room. Returns SIZE_MAX when budget is unset.
+    std::size_t reclaimable_bytes() const;
+
     // PERSISTENT headroom carved out of the budget for an off-ledger pinned
     // consumer's forward workspace — the tagger. The tagger shares a card with
     // generation but runs reactively (not through reserve_activation), so

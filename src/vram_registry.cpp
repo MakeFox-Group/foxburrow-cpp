@@ -720,6 +720,19 @@ std::size_t VRAMRegistry::available_bytes() const {
     return (budget_bytes_ > committed) ? (budget_bytes_ - committed) : 0;
 }
 
+std::size_t VRAMRegistry::reclaimable_bytes() const {
+    std::shared_lock lk(mu_);
+    if (budget_bytes_ == 0) return SIZE_MAX;
+    // Free right now + everything evictable. Pinned residency stays.
+    std::size_t pinned_resident = 0;
+    for (const auto& [_, ie] : entries_) {
+        if (ie.e.pinned) pinned_resident += ie.e.bytes;
+    }
+    const std::size_t locked =
+        pinned_resident + reserved_bytes_ + pinned_workspace_bytes_;
+    return (budget_bytes_ > locked) ? (budget_bytes_ - locked) : 0;
+}
+
 void VRAMRegistry::reserve_pinned_workspace(std::size_t bytes) {
     std::unique_lock lk(mu_);
     if (bytes <= pinned_workspace_bytes_) return;   // keep the max

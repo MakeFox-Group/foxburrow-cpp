@@ -56,7 +56,19 @@ struct ScoringWeights {
     double w_shared   =  40.0;   // shared-component bias (e.g. SDXL VAE)
     double w_health   =  15.0;   // recent-error penalty
     double w_thermal  =  10.0;   // throttle penalty
-    double w_load     =   8.0;   // queue depth + in-flight remaining ms
+    // w_load was 8.0 — calibrated when the scheduler's job was minimising
+    // TOTAL placement cost. That math let residency_bonus (~70 000 score
+    // units for a 6 GB resident UNet) dwarf load_penalty (12 000 units per
+    // busy stage), so 5+ jobs of the same model stacked on the warm GPU
+    // while empty GPUs sat idle waiting. Per direction "Weighting alone
+    // should never cause a GPU to not accept a job — the scheduler picks
+    // WHICH, not WHETHER" — bumped to 100 (matching w_transfer) so a
+    // single busy/queued stage costs ~150 000-250 000 units, larger than
+    // any residency saving plus PCIe reload combined. Idle cards now win
+    // over warm-but-busy ones (forcing cold-load on an empty card before
+    // stacking on a hot one); when EVERY card is busy the residency term
+    // still picks the best of them.
+    double w_load     = 100.0;   // queue depth + in-flight remaining ms
     double w_node_affinity = 1.0; // model→home-node affinity (penalty is ms-scaled)
 };
 

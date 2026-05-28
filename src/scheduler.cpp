@@ -412,7 +412,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // needs special handling: the ledger never counted the pool as
         // committed, so those bytes are already inside available_bytes().
         auto* reg = vram_registry_for(g.device());
-        const std::size_t overhead = g.reserved_vram_bytes();
         const std::size_t free_b   = reg ? reg->available_bytes()
                                           : g.free_vram_bytes();
         // Already-resident bytes of the REQUESTED model on this GPU.
@@ -437,29 +436,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             (sch.expected_vram_cost > resident_request_bytes)
                 ? sch.expected_vram_cost - resident_request_bytes
                 : 0;
-        // HARD capacity check — based on TOTAL VRAM, not the live free/
-        // evictable snapshot. To run, the card must hold the job's full
-        // working set (weights + activation = expected_vram_cost) alongside
-        // the fixed reserved overhead; EVERYTHING else is evictable and the
-        // runtime also emptyCache-reclaims its caching pool on demand. The
-        // old check compared against free_b + (registry-evictable bytes),
-        // which under-counts what the runtime can actually free — it
-        // borderline-rejected, e.g., an ~8 GiB hires denoise on the 16 GiB
-        // 5080 that the runtime then ran fine after emptyCache. Reject ONLY
-        // when even the total capacity can't hold the working set → the card
-        // is genuinely incapable; if no GPU can, score_and_pick returns
-        // RejectReason and the driver re-routes (text kept free of "cuda"/
-        // "oom" so classify_error → Retryable, i.e. reroute, not GPU fault).
-        const std::size_t total    = g.total_vram_bytes();
-        const std::size_t capacity = (total > overhead) ? total - overhead : 0;
-        if (sch.expected_vram_cost > capacity) {
-            last_reason = std::string("not placeable on this burrow: ")
-                + sch.op_tag + " working set ~"
-                + std::to_string(sch.expected_vram_cost / (1024 * 1024))
-                + " MiB exceeds GPU " + std::to_string(i)
-                + " capacity " + std::to_string(capacity / (1024 * 1024)) + " MiB";
-            continue;
-        }
+        // No capacity hard-reject. Per standing directive: the scheduler's job
+        // is to SCORE which card runs the job, not to gate jobs out of the
+        // burrow. The registry will evict to make room (reserve_for +
+        // emptyCache); if a real OOM still hits, OOM recovery downstream
+        // resolves it. The placement scorer below biases toward cards that
+        // need little or no eviction, so a card that's genuinely too small
+        // gets out-scored naturally without anyone hard-rejecting.
 
         // Eviction COST (for SCORING only — prefer cards that need little or
         // no eviction / already hold the model). NOT a reject: the capacity

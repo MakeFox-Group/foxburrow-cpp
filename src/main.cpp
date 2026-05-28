@@ -417,6 +417,31 @@ int main(int argc, char** argv) {
     // mmap (pageable / ARC-backed).
     foxburrow::set_pin_model_cache(ini.caches.pin_model_cache);
 
+    // Measure CUDA context overhead per device FIRST — before any pinned-host /
+    // staging-ring allocation, before any cublas/cudnn warm. cudaHostAlloc'd
+    // buffers register a UVA mapping that shows up in cudaMemGetInfo("used") on
+    // Linux; if we measure after the staging ring is configured we get 10–14
+    // GiB of bogus "context" overhead and the deterministic ledger ends up with
+    // negative budget. cudaMalloc(1) forces primary-context creation; the
+    // (total − free) delta immediately after is the pure context footprint.
+    std::vector<std::size_t> per_device_ctx_bytes(cfg.devices.size(), 0);
+    for (std::size_t i = 0; i < cfg.devices.size(); ++i) {
+        const auto& dev = cfg.devices[i];
+        if (!dev.is_cuda()) continue;
+        cudaSetDevice(dev.index());
+        void* p = nullptr;
+        if (cudaMalloc(&p, 1) == cudaSuccess) {
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess
+             && total_b > free_b) {
+                per_device_ctx_bytes[i] = total_b - free_b;
+            }
+            cudaFree(p);
+        }
+        spdlog::info("gpu[{}] CUDA context measured at {:.0f} MiB (pre-staging-ring)",
+                     i, per_device_ctx_bytes[i] / (1024.0 * 1024.0));
+    }
+
     // Pinned staging ring — the ONLY pinned host memory in the process when
     // pin_model_cache is off. A fixed handful of page-locked buffers allocated
     // once here; cached (pageable) models stream to the GPUs through them. Init
@@ -479,28 +504,6 @@ int main(int argc, char** argv) {
     // before anything can publish them, so the scheduler's affinity map never
     // misses a homing event.
     foxburrow::HomeNodeRegistry::instance().attach(bus);
-
-    // Measure CUDA context overhead per device BEFORE the Dispatcher
-    // is constructed — Dispatcher.start() eager-loads pinned taggers,
-    // which would otherwise count toward the "context" measurement.
-    // The measurement: cudaMalloc(1) forces context creation, then
-    // total - free is the runtime/cuDNN context plus the negligible
-    // 1-byte alloc.
-    std::vector<std::size_t> per_device_ctx_bytes(cfg.devices.size(), 0);
-    for (std::size_t i = 0; i < cfg.devices.size(); ++i) {
-        const auto& dev = cfg.devices[i];
-        if (!dev.is_cuda()) continue;
-        cudaSetDevice(dev.index());
-        void* p = nullptr;
-        if (cudaMalloc(&p, 1) == cudaSuccess) {
-            std::size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess
-             && total_b > free_b) {
-                per_device_ctx_bytes[i] = total_b - free_b;
-            }
-            cudaFree(p);
-        }
-    }
 
     // Configure VAE compute dtypes (fp16-fix VAE → fp16 by default, embedded
     // → bf16). A per-request `vae_dtype` API param can still override these.

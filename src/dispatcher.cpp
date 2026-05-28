@@ -1393,6 +1393,59 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
     return n;
 }
 
+std::size_t Dispatcher::total_main_lane() const {
+    // Static-capacity counterpart to max_concurrent_main_lane: counts every
+    // healthy capable worker regardless of busy/queued state. Bot uses this
+    // as the dispatch ceiling; max_concurrent (idle count) is for telemetry.
+    std::size_t n = 0;
+    for (const auto& w : workers_) {
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        std::shared_lock lk(w->gpu_mu);
+        const auto& caps = w->gpu.capabilities_derived;
+        if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")
+         || caps.count("upscale") || caps.count("bgremove")
+         || caps.count("vlm")) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
+    std::size_t n = 0;
+    for (const auto& w : workers_) {
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        std::shared_lock lk(w->gpu_mu);
+        const auto& caps = w->gpu.capabilities_derived;
+        if (kind == "generate" || kind == "img2img") {
+            if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")) ++n;
+        } else if (kind == "upscale") {
+            if (caps.count("upscale")) ++n;
+        } else if (kind == "tag") {
+            if (!w->tagger_models_loaded.empty()) ++n;
+        } else if (kind == "bgremove") {
+            if (caps.count("bgremove")) ++n;
+        } else if (kind == "caption") {
+            if (caps.count("vlm")) ++n;
+        }
+    }
+    return n;
+}
+
+std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
+    if (cap.empty()) return 0;
+    std::size_t n = 0;
+    for (const auto& w : workers_) {
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        std::shared_lock lk(w->gpu_mu);
+        if (w->gpu.capabilities_derived.count(cap)) ++n;
+    }
+    return n;
+}
+
 std::size_t Dispatcher::max_concurrent_main_lane() const {
     // Each worker contributes ONE main-lane slot regardless of how many
     // main-lane caps it advertises — its async_thread serializes them

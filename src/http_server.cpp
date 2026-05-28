@@ -980,17 +980,27 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // alongside the per-endpoint values without nesting weirdness.
     out["max_concurrent_main_lane"] = dispatcher.max_concurrent_main_lane();
 
+    // TOTAL count of healthy capable workers, IGNORING busy/queued state.
+    // This is what the bot uses as its dispatch ceiling for
+    // BurrowFreeSlots = total - in_flight - local. max_concurrent_main_lane
+    // (idle count) is for telemetry only; using it as the bot's ceiling
+    // raced with status push timing and produced over-dispatch.
+    out["total_main_lane"] = dispatcher.total_main_lane();
+
     // Per-capability ceilings — how many workers can host each cap.
     // The bot enforces these as ADDITIONAL gates on top of main_lane
     // (so e.g. dispatching a 2nd sdxl_hires job is blocked when only
     // one card has the cap, even if main_lane still has a free slot).
     nlohmann::json cap_caps;
+    nlohmann::json cap_totals;
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "upscale",
                             "bgremove", "vlm"}) {
-        cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
+        cap_caps[cap]   = dispatcher.max_concurrent_for_capability(cap);
+        cap_totals[cap] = dispatcher.total_for_capability(cap);
     }
     out["max_concurrent_caps"] = std::move(cap_caps);
+    out["total_caps"]          = std::move(cap_totals);
 
     nlohmann::json caps = nlohmann::json::array();
     for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
@@ -1756,18 +1766,27 @@ void handle_one_request(
                         }
                         welcome["capabilities"] = std::move(caps);
                         nlohmann::json mc;
+                        nlohmann::json tot;
                         for (const char* kind : {"generate", "upscale", "tag",
                                                   "bgremove", "caption"}) {
-                            mc[kind] = dispatcher.max_concurrent(kind);
+                            mc[kind]  = dispatcher.max_concurrent(kind);
+                            tot[kind] = dispatcher.total_for_kind(kind);
                         }
-                        mc["main_lane"] = dispatcher.max_concurrent_main_lane();
+                        mc["main_lane"]  = dispatcher.max_concurrent_main_lane();
+                        tot["main_lane"] = dispatcher.total_main_lane();
                         for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
                                                 "sd15_hires", "zimage",
                                                 "upscale",
                                                 "bgremove", "vlm"}) {
-                            mc[cap] = dispatcher.max_concurrent_for_capability(cap);
+                            mc[cap]  = dispatcher.max_concurrent_for_capability(cap);
+                            tot[cap] = dispatcher.total_for_capability(cap);
                         }
                         welcome["max_concurrent"] = std::move(mc);
+                        // Static-capacity twin of max_concurrent. The bot uses
+                        // this as its dispatch ceiling so its own accounting
+                        // (total - in_flight - local) doesn't race with status
+                        // push timing.
+                        welcome["total_capacity"] = std::move(tot);
                         // Error-class catalog advertisement per PLAN.md
                         // §8 Q3 — bot asserts its hand-maintained
                         // ErrorClass.cs matches this list at startup;

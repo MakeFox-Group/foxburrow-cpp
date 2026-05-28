@@ -397,6 +397,26 @@ public:
     // Excludes warming-up workers.
     std::size_t max_concurrent_main_lane() const;
 
+    // TOTAL count of healthy, capable main-lane workers — does NOT change
+    // with busy/queued state. This is what the bot should use as its
+    // capacity ceiling for `BurrowFreeSlots = total - in_flight - local`.
+    // The honest max_concurrent_main_lane (idle count, fluctuates) is
+    // diagnostic only; using it as the bot's ceiling races with status
+    // push timing and produces over-dispatch → hard-reject churn.
+    //
+    // Only excludes warming_up and quarantined workers; busy ones still
+    // count toward total since they CAN take work after their current
+    // job completes.
+    std::size_t total_main_lane() const;
+
+    // Per-kind total capable workers (same semantics as
+    // max_concurrent(kind) but ignoring busy/queued state).
+    std::size_t total_for_kind(std::string_view kind) const;
+
+    // Per-capability total capable workers (same semantics as
+    // max_concurrent_for_capability but ignoring busy/queued state).
+    std::size_t total_for_capability(const std::string& cap) const;
+
     // Count of workers that declare a specific capability and are
     // ready to take work (excludes warming-up). Lets the
     // bot enforce sub-capability ceilings — e.g. on a 2-GPU burrow

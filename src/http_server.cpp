@@ -918,6 +918,20 @@ void ws_handle_submit(WSSession& session,
         return err("unknown_kind", "unrecognized submit kind: " + kind_str);
     }
 
+    // Honest-capacity hard reject — see the matching block on the REST
+    // POST /jobs/<kind> path. Direction: "Job comes in, job gets a GPU.
+    // PERIOD. If it cannot get a GPU IMMEDIATELY, it MUST BE HARD
+    // REJECTED." Bot's retry path re-submits when max_concurrent flips
+    // above 0; daemon's GpuReady-triggered status_update tells it when.
+    {
+        const std::string admit_kind =
+            (kind_str == "img2img") ? "generate" : kind_str;
+        if (dispatcher.max_concurrent(admit_kind) == 0) {
+            err("no_idle_gpu", "no GPU immediately available — retry when status_update.endpoints['" + admit_kind + "'].max_concurrent > 0");
+            return;
+        }
+    }
+
     const std::string id = job->id();
     // Register THIS session as the submitter so result_ready routes
     // back point-to-point.
@@ -2643,6 +2657,32 @@ go.addEventListener('click', async () => {
                         const auto write_result = [&](
                             std::shared_ptr<foxburrow::Job> j)
                         {
+                            // Honest-capacity hard reject. Per direction "Job
+                            // comes in, job gets a GPU. PERIOD. If it cannot get
+                            // a GPU IMMEDIATELY, it MUST BE HARD REJECTED." We
+                            // do NOT enqueue work that can't run right now —
+                            // the bot's `error_class` retry path re-submits
+                            // when a slot frees up (and the daemon's max_
+                            // concurrent push signals exactly when that is).
+                            // kind="generate" / "img2img" share the generate
+                            // pool; others are kind-specific.
+                            const std::string admit_kind =
+                                (kind_str == "img2img") ? "generate" : kind_str;
+                            if (dispatcher.max_concurrent(admit_kind) == 0) {
+                                http::response<http::string_body> r{
+                                    http::status::service_unavailable, req.version()};
+                                r.set(http::field::content_type, "application/json");
+                                r.set(http::field::server, "foxburrow-cpp");
+                                r.set("X-Foxburrow-Reject", "no-idle-gpu");
+                                nlohmann::json e;
+                                e["status"]      = "rejected";
+                                e["error"]       = "no GPU immediately available";
+                                e["error_class"] = "retryable";
+                                r.body() = e.dump();
+                                r.prepare_payload();
+                                http::write(socket, r, ec);
+                                return;
+                            }
                             const auto deadline =
                                 std::chrono::steady_clock::now()
                                 + std::chrono::milliseconds(

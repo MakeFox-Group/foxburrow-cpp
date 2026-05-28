@@ -8,6 +8,7 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/sdxl_checkpoint_loader.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/unet.hpp"
@@ -54,25 +55,37 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     ckpt_cache_ = std::make_unique<FileCache>(config_.checkpoint_cache_bytes);
     lora_cache_ = std::make_unique<FileCache>(config_.lora_cache_bytes);
     vae_cache_  = std::make_unique<FileCache>(config_.vae_cache_bytes);
+    // New SDXL-primary cache. Holds parsed SDXLCheckpoint values (UNet +
+    // CLIPs + optional VAE as Weights bags), file already closed at load
+    // time. Shares the budget knob with `ckpt_cache_` during the transition
+    // — once Z-Image and Flux2 also move off `ckpt_cache_`, the file-cache
+    // shrinks naturally and the budget knob means "checkpoint RAM total"
+    // across both caches.
+    sdxl_ckpt_cache_ =
+        std::make_unique<Cache<SDXLCheckpoint>>(config_.checkpoint_cache_bytes);
+
+    // Eviction → drop the now-stale per-worker SDXLPipeline. Same mechanism
+    // as the file-cache callback below — the eviction fires on the loader
+    // thread, but the runner thread owns the pipeline map, so we just queue
+    // a "drop this stem" marker and the runner cleans it up between stages
+    // at its next ensure_pipeline call.
+    auto queue_pipeline_drop = [this](const std::filesystem::path& path) {
+        const std::string stem = path.stem().string();
+        for (auto& w : workers_) {
+            std::lock_guard lg(w->pending_sdxl_drop_mu);
+            w->pending_sdxl_drops.insert(stem);
+        }
+    };
+    sdxl_ckpt_cache_->set_on_evict(queue_pipeline_drop);
 
     // When the checkpoint FileCache evicts a file, the SDXLPipeline that
     // owns that checkpoint (in worker.sdxl_pipelines) is the long-lived
     // ref keeping the SafetensorsFile alive — which keeps its pinned host
     // slot occupied. Drop those pipelines synchronously so the slot
     // returns to the pool for the next load.
-    ckpt_cache_->set_on_evict([this](const std::filesystem::path& path) {
-        const std::string stem = path.stem().string();
-        // This runs on the LOADER thread that triggered the eviction — NOT
-        // the runner thread that owns each worker's sdxl_pipelines. Destroying
-        // (or even reading) that map here is a use-after-free + data race vs. a
-        // worker mid-stage on the pipeline. Just RECORD the stem; each worker
-        // drops the matching pipeline at its next ensure_pipeline (runner
-        // thread, between stages), which releases the SafetensorsFile and
-        // returns its pinned host slot to the pool.
-        for (auto& w : workers_) {
-            std::lock_guard lg(w->pending_sdxl_drop_mu);
-            w->pending_sdxl_drops.insert(stem);
-        }
+    ckpt_cache_->set_on_evict([queue_pipeline_drop](const std::filesystem::path& path) {
+        // Same queue-only treatment as above — see queue_pipeline_drop.
+        queue_pipeline_drop(path);
     });
 
     ModelRegistry::Config rcfg;
@@ -738,17 +751,17 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
 std::optional<torch::Device> Dispatcher::find_vae_aux_device(
     torch::Device local_device,
     std::size_t predicted_bytes,
-    const SafetensorsFile* vae_file,
-    const std::string& vae_prefix) const
+    const void* vae_identity,
+    const std::string& vae_qualifier) const
 {
     // Wrap the unified placement picker for the SDXL pipeline's VAE
     // handoff hook. Returns nullopt to keep VAE decode local.
     auto pick = find_placement_for(
         predicted_bytes,
-        /*capability=*/"sdxl",   // any SDXL-capable card can decode the override VAE
-        [vae_file, vae_prefix](torch::Device d) {
-            return vae_file && global_vae_cache().has_entry(
-                const_cast<SafetensorsFile*>(vae_file), vae_prefix, d);
+        /*capability=*/"sdxl",   // any SDXL-capable card can decode the VAE
+        [vae_identity, vae_qualifier](torch::Device d) {
+            return vae_identity && global_vae_cache().has_entry(
+                vae_identity, vae_qualifier, d);
         },
         local_device);
     if (!pick) return std::nullopt;
@@ -939,10 +952,10 @@ Pipeline* ensure_pipeline(WorkerT* w,
             // (prefers siblings with the VAE already cached, falls back to
             // most-free-VRAM). Pipeline supplies the per-request VAE file.
             p->set_vae_aux_finder([w](std::size_t predicted_bytes,
-                                     const SafetensorsFile* vae_file,
-                                     const std::string& vae_prefix) {
+                                     const void* vae_identity,
+                                     const std::string& vae_qualifier) {
                 return w->parent->find_vae_aux_device(
-                    w->device, predicted_bytes, vae_file, vae_prefix);
+                    w->device, predicted_bytes, vae_identity, vae_qualifier);
             });
             // Smart upscaler placement for hires-fix ESRGAN handoff. Uses
             // the unified placement algorithm: prefers cards with the
@@ -1091,8 +1104,8 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                                      cudnn_ws_bytes, std::move(aux));
 
     Pipeline::Bundle bundle;
-    bundle.primary = ckpt_cache_->get(entry->path);
     if (family == ModelFamily::ZImage) {
+        bundle.primary = ckpt_cache_->get(entry->path);
         auto vae_e = registry_->first_zimage_vae();
         auto te_pref = ModelRegistry::ZImageTEPref::Smallest;
         {
@@ -1110,6 +1123,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         bundle.vae          = ckpt_cache_->get(vae_e->path);
         bundle.text_encoder = ckpt_cache_->get(te_e->path);
     } else if (family == ModelFamily::Flux2) {
+        bundle.primary = ckpt_cache_->get(entry->path);
         auto vae_e = registry_->first_flux2_vae();
         auto te_e  = registry_->first_flux2_text_encoder();
         if (!vae_e) throw std::runtime_error("Flux2: no VAE file in registry");
@@ -1117,17 +1131,37 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         bundle.vae          = ckpt_cache_->get(vae_e->path);
         bundle.text_encoder = ckpt_cache_->get(te_e->path);
     } else if (family == ModelFamily::SDXL) {
+        // VAE-override decision FIRST — it controls whether the
+        // SDXLCheckpoint loader bothers materialising the embedded
+        // `first_stage_model.*` Weights bag. If a standalone override
+        // applies, we skip ~160 MiB of dead-weight tensors per cached
+        // checkpoint.
         const std::string& req_vae = req.vae_override;
         std::string chosen;
         if (req_vae == "embedded") chosen.clear();
         else if (!req_vae.empty()) chosen = req_vae;
         else                       chosen = config_.vae_sdxl_default;
+        const bool want_embedded_vae = chosen.empty();
+
         if (!chosen.empty()) {
             auto path = resolve_vae_path(chosen, config_.vaes_dir);
             if (!path.empty() && std::filesystem::exists(path)) {
                 bundle.vae = vae_cache_->get(path);
             }
         }
+
+        // Build (or hit cache for) the typed SDXLCheckpoint. Per user
+        // directive, the cache key does NOT include `want_embedded_vae`
+        // — first load fixes whether the embedded VAE is materialised;
+        // a later mismatch is handled inside ComponentManager.
+        const auto target_dtype = config_.inference_dtype;
+        bundle.sdxl_ckpt = sdxl_ckpt_cache_->get_or_load(
+            entry->path,
+            [&entry, target_dtype, want_embedded_vae]() {
+                return std::make_shared<const SDXLCheckpoint>(
+                    load_sdxl_checkpoint(entry->path, target_dtype,
+                                         want_embedded_vae));
+            });
     }
     pipe->set_bundle(std::move(bundle));
 

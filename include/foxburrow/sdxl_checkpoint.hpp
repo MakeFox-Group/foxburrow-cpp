@@ -1,0 +1,67 @@
+#pragma once
+
+#include "foxburrow/weights.hpp"
+
+#include <cstddef>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <unordered_map>
+
+namespace foxburrow {
+
+// SDXL checkpoint as a strongly-typed value: four `Weights` bags (UNet,
+// CLIP-L, CLIP-G, optional VAE) plus the scheduler-relevant metadata
+// (v_pred / ztsnr / sha256 / kohya __metadata__) we used to re-read from
+// the safetensors file at every binding.
+//
+// Built once by `load_sdxl_checkpoint`, then held in
+// `Cache<SDXLCheckpoint>` as `shared_ptr<const SDXLCheckpoint>`. After
+// construction it is logically immutable, so every reader path —
+// component DMA to GPU, residency lookups, metadata queries — is
+// lock-free across as many worker threads as want it.
+//
+// The embedded VAE is `optional<Weights>`: when the dispatcher knows at
+// load time that a standalone VAE override will be used, the loader
+// skips the `first_stage_model.*` keys entirely (no allocation, no host
+// memory wasted on ~160 MiB the pipeline will never touch). Per user
+// directive, the cache key does NOT encode this choice — first load
+// wins; a later request that explicitly needs the embedded VAE on a
+// checkpoint cached without one pays an ad-hoc disk reload at that
+// request's expense.
+struct SDXLCheckpoint {
+    Weights unet;
+    Weights clip_l;
+    Weights clip_g;
+    std::optional<Weights> vae;   // present iff loaded with want_embedded_vae=true
+
+    bool v_pred = false;
+    bool ztsnr  = false;
+
+    // kohya `__metadata__` block (key/value strings). Reused by anyone who
+    // would have called `SafetensorsFile::metadata()` for an SDXL primary.
+    std::unordered_map<std::string, std::string> metadata;
+
+    // Optional. Today we don't propagate sha256 from the loader (the
+    // registry already has it from scan time) but the field is here for
+    // future symmetry — e.g. a per-checkpoint identity check.
+    std::string sha256;
+
+    // NUMA node the loader's thread was bound to when the tensors were
+    // first-touched. -1 if unknown / single-node. Mirrors
+    // `SafetensorsFile::home_node()` shape.
+    int home_node = -1;
+
+    // The path the loader was given. Used for diagnostics + the cache key.
+    std::filesystem::path source_path;
+
+    // Total bytes held in RAM by this checkpoint's `Weights`. Required by
+    // the generic `Cache<SDXLCheckpoint>` for budget tracking — the
+    // template invokes this via `T::bytes()`.
+    std::size_t bytes() const noexcept {
+        return unet.bytes() + clip_l.bytes() + clip_g.bytes()
+             + (vae ? vae->bytes() : 0);
+    }
+};
+
+}  // namespace foxburrow

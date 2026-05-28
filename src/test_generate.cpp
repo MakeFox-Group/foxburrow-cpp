@@ -4,6 +4,8 @@
 #include "foxburrow/component_manager.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"
+#include "foxburrow/sdxl_checkpoint_loader.hpp"
 #include "foxburrow/tokenization.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -35,14 +37,15 @@ int main(int argc, char** argv) {
 
     spdlog::info("device: {}, dtype: {}", device.str(), c10::toString(dtype));
     spdlog::info("opening checkpoint: {}", ckpt.string());
-    auto sf = foxburrow::SafetensorsFile::open(ckpt);
+    auto sdxl_ckpt = std::make_shared<const foxburrow::SDXLCheckpoint>(
+        foxburrow::load_sdxl_checkpoint(ckpt, dtype, /*want_embedded_vae=*/true));
 
     const std::filesystem::path asset_dir = "/home/makefoxbot/foxburrow-cpp/assets/tokenizer";
     auto bpe = foxburrow::ClipBPE::load(asset_dir / "vocab.json", asset_dir / "merges.txt");
 
     auto reg = std::make_unique<foxburrow::VRAMRegistry>(device);
     foxburrow::ComponentManager mgr(device, dtype, reg.get());
-    mgr.set_checkpoint(sf);
+    mgr.set_sdxl_checkpoint(sdxl_ckpt);
 
     foxburrow::GenerateParams req;
     req.positive_prompt = prompt;

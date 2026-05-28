@@ -1728,7 +1728,17 @@ SDXLPipeline::SDXLPipeline(torch::Device device, c10::ScalarType inference_dtype
     : mgr_(device, inference_dtype, registry), bpe_(bpe) {}
 
 void SDXLPipeline::set_bundle(Bundle bundle) {
-    mgr_.set_checkpoint(std::move(bundle.primary));
+    // SDXL now receives a fully-parsed `SDXLCheckpoint` in
+    // bundle.sdxl_ckpt. The dispatcher's old `bundle.primary` slot is
+    // not used by the SDXL path anymore — it's null when this is
+    // called from the SDXL branch of dispatcher.cpp bundle
+    // construction. (Z-Image and Flux2 still use bundle.primary.)
+    if (!bundle.sdxl_ckpt) {
+        throw std::runtime_error(
+            "SDXLPipeline::set_bundle: missing sdxl_ckpt (dispatcher must "
+            "populate bundle.sdxl_ckpt via sdxl_checkpoint_cache().get_or_load)");
+    }
+    mgr_.set_sdxl_checkpoint(std::move(bundle.sdxl_ckpt));
     // bundle.vae is optional — null means "use the VAE embedded in the
     // checkpoint", non-null means a standalone VAE file (e.g.
     // sdxl-vae-fp16-fix) supplied by the dispatcher per request.

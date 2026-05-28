@@ -25,12 +25,17 @@ using AuxDeviceFinder =
 //     (saves the 320 MiB VAE reload over PCIe — biggest single win)
 //   - whether local has the room without evicting (cheapest of all)
 //   - free VRAM on other siblings (fallback)
-// `vae_file` + `vae_prefix` identify the desired VAE in the global cache.
+// `vae_identity` + `vae_qualifier` identify the desired VAE in the global
+// VAECache. The finder uses these only as an opaque cache key — never
+// dereferenced. SafetensorsFile-backed (override) and SDXLCheckpoint-backed
+// (embedded) VAEs share the same key shape:
+//   override:  identity = SafetensorsFile* , qualifier = ""
+//   embedded:  identity = &SDXLCheckpoint::vae (Weights*) , qualifier = "embedded"
 // Returns std::nullopt for "stay local"; otherwise the target device.
 using VAEAuxFinder = std::function<std::optional<torch::Device>(
     std::size_t predicted_bytes,
-    const SafetensorsFile* vae_file,
-    const std::string& vae_prefix)>;
+    const void* vae_identity,
+    const std::string& vae_qualifier)>;
 
 // Callback the hires-fix path uses BEFORE running ESRGAN. Same unified
 // placement contract as the VAE finder: prefer cards where the upscaler

@@ -19,8 +19,11 @@
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vram_registry.hpp"
 
+#include "foxburrow/state_dict_loader.hpp"   // LoadStats
+
 #include <torch/torch.h>
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -28,6 +31,8 @@
 #include <unordered_map>
 
 namespace foxburrow {
+
+struct SDXLCheckpoint;
 
 // A handle to a loaded VAE. Both fields are valid for the lifetime of the
 // returned struct; the underlying AutoencoderKL is held by the cache (the
@@ -60,17 +65,40 @@ public:
                   std::string label,
                   std::optional<c10::ScalarType> dtype_override = std::nullopt);
 
-    // Force-drop a specific entry (used by the registry's unload hook when
-    // it evicts).
-    void drop(SafetensorsFile* file_ptr, const std::string& prefix,
-              torch::Device device);
+    // Embedded-VAE flavor: the VAE Weights bag lives inside a cached
+    // SDXLCheckpoint (when no standalone override is in play). Shares the
+    // same underlying cache (keyed by opaque identity = address of the
+    // checkpoint's Weights bag) so cross-GPU dispatch, hires-fix, and the
+    // ComponentManager paths all hit a single entry per device per dtype.
+    // Pinning the shared_ptr<const SDXLCheckpoint> in the cache entry keeps
+    // the Weights bag alive even if the dispatcher's Cache<SDXLCheckpoint>
+    // evicts the source checkpoint while this VAE is still resident.
+    LoadedVAE get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ckpt,
+                           torch::Device device,
+                           std::string label,
+                           std::optional<c10::ScalarType> dtype_override = std::nullopt);
 
-    // Cheap query: is the (file, prefix, device) entry currently loaded?
-    // The cross-GPU VAE handoff picker uses this to prefer aux devices
-    // that already have the requested VAE resident — saving the 320 MiB
-    // load that would otherwise hit PCIe.
-    bool has_entry(SafetensorsFile* file_ptr, const std::string& prefix,
+    // Force-drop a specific entry (used by the registry's unload hook when
+    // it evicts). The opaque-identity overload covers both the
+    // SafetensorsFile (qualifier == prefix) and SDXLCheckpoint embedded
+    // (qualifier == "embedded") flavors.
+    void drop(const void* identity, const std::string& qualifier,
+              torch::Device device);
+    void drop(SafetensorsFile* file_ptr, const std::string& prefix,
+              torch::Device device) {
+        drop(static_cast<const void*>(file_ptr), prefix, device);
+    }
+
+    // Cheap query: is the (identity, qualifier, device) entry currently
+    // loaded? The cross-GPU VAE handoff picker uses this to prefer aux
+    // devices that already have the requested VAE resident — saving the
+    // 320 MiB load that would otherwise hit PCIe.
+    bool has_entry(const void* identity, const std::string& qualifier,
                    torch::Device device) const;
+    bool has_entry(SafetensorsFile* file_ptr, const std::string& prefix,
+                   torch::Device device) const {
+        return has_entry(static_cast<const void*>(file_ptr), prefix, device);
+    }
 
     // Configure the compute dtype for loaded VAEs. `standalone` applies
     // to override VAE files (prefix == ""), `embedded` to the SDXL
@@ -84,19 +112,19 @@ public:
 
 private:
     struct Key {
-        const SafetensorsFile* file;
-        std::string            prefix;
+        const void*            identity;   // SafetensorsFile* OR &SDXLCheckpoint::vae
+        std::string            qualifier;  // safetensors prefix OR "embedded"
         std::string            device_str;
-        int                    dtype;   // static_cast<int>(ScalarType)
+        int                    dtype;      // static_cast<int>(ScalarType)
         bool operator==(const Key& o) const {
-            return file == o.file && prefix == o.prefix
+            return identity == o.identity && qualifier == o.qualifier
                 && device_str == o.device_str && dtype == o.dtype;
         }
     };
     struct KeyHash {
         std::size_t operator()(const Key& k) const noexcept {
-            return std::hash<const void*>{}(k.file)
-                 ^ (std::hash<std::string>{}(k.prefix) << 1)
+            return std::hash<const void*>{}(k.identity)
+                 ^ (std::hash<std::string>{}(k.qualifier) << 1)
                  ^ (std::hash<std::string>{}(k.device_str) << 2)
                  ^ (std::hash<int>{}(k.dtype) << 3);
         }
@@ -105,10 +133,29 @@ private:
         AutoencoderKL       model{nullptr};
         VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
         std::string         label;
-        // Pinned the safetensors file so it can't be deallocated while we
-        // hold a reference to its raw pointer in the key.
-        std::shared_ptr<SafetensorsFile> weights;
+        // Pin the upstream identity owner so it can't be deallocated while
+        // we hold its raw pointer in the key. Exactly one of these is set
+        // depending on which get() overload populated the entry.
+        std::shared_ptr<SafetensorsFile>      sft_pin;
+        std::shared_ptr<const SDXLCheckpoint> ckpt_pin;
     };
+
+    using VaeLoadFn = std::function<LoadStats(AutoencoderKL&,
+                                              torch::Device,
+                                              c10::ScalarType)>;
+
+    // Unified get-or-load. Both public overloads route here; the loader
+    // closure encapsulates which source (SafetensorsFile vs Weights bag)
+    // the caller is loading from.
+    LoadedVAE load_or_get_internal(
+        const void* identity,
+        const std::string& qualifier,
+        torch::Device device,
+        std::string label,
+        c10::ScalarType vae_dtype,
+        std::shared_ptr<SafetensorsFile> sft_pin,
+        std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
+        const VaeLoadFn& loader);
 
     c10::ScalarType standalone_dtype_ = c10::kFloat;
     c10::ScalarType embedded_dtype_   = c10::kFloat;

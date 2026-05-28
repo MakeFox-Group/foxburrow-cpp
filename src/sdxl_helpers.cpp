@@ -115,13 +115,19 @@ torch::Tensor sdxl_vae_decode_to_image(
 
     torch::Device decode_device = mgr.device();
     if (vae_aux_finder) {
-        const auto* vae_file = mgr.current_vae_override()
-                             ? mgr.current_vae_override().get()
-                             : mgr.current_checkpoint().get();
-        const std::string vae_prefix =
-            mgr.current_vae_override() ? "" : "first_stage_model.";
-        if (auto aux = vae_aux_finder(predicted_vae_bytes, vae_file, vae_prefix); aux) {
-            decode_device = *aux;
+        const void* vae_identity = nullptr;
+        std::string vae_qualifier;
+        if (mgr.current_vae_override()) {
+            vae_identity  = mgr.current_vae_override().get();
+            vae_qualifier = "";
+        } else if (auto ck = mgr.current_sdxl_checkpoint(); ck && ck->vae.has_value()) {
+            vae_identity  = &ck->vae.value();
+            vae_qualifier = "embedded";
+        }
+        if (vae_identity) {
+            if (auto aux = vae_aux_finder(predicted_vae_bytes, vae_identity, vae_qualifier); aux) {
+                decode_device = *aux;
+            }
         }
     }
 
@@ -238,14 +244,16 @@ torch::Tensor sdxl_vae_decode_to_image(
         auto* aux_registry = vram_registry_for(decode_device);
         if (!aux_registry) aux_registry = &mgr.registry();
 
-        auto vae_file = mgr.current_vae_override()
-                      ? mgr.current_vae_override()
-                      : mgr.current_checkpoint();
-        const std::string prefix =
-            mgr.current_vae_override() ? "" : "first_stage_model.";
-        auto handle = global_vae_cache().get(
-            vae_file, prefix, decode_device, mgr.label(),
-            mgr.vae_dtype_override());
+        LoadedVAE handle;
+        if (mgr.current_vae_override()) {
+            handle = global_vae_cache().get(
+                mgr.current_vae_override(), "", decode_device, mgr.label(),
+                mgr.vae_dtype_override());
+        } else {
+            handle = global_vae_cache().get_embedded(
+                mgr.current_sdxl_checkpoint(), decode_device, mgr.label(),
+                mgr.vae_dtype_override());
+        }
         auto z_for_vae = (x_latent_aux.to(torch::kFloat32) / kSDXLScalingFactor);
 
         // Cross-GPU we'd rather clamp tile_batch to 1 — the target was
@@ -554,14 +562,16 @@ torch::Tensor sdxl_vae_encode_to_latent(
             torch::cuda::synchronize(mgr.device().index());
         }
     } else {
-        auto vae_file = mgr.current_vae_override()
-                      ? mgr.current_vae_override()
-                      : mgr.current_checkpoint();
-        const std::string vae_prefix =
-            mgr.current_vae_override() ? "" : "first_stage_model.";
-        auto handle = global_vae_cache().get(
-            vae_file, vae_prefix, encode_dev, mgr.label(),
-            mgr.vae_dtype_override());
+        LoadedVAE handle;
+        if (mgr.current_vae_override()) {
+            handle = global_vae_cache().get(
+                mgr.current_vae_override(), "", encode_dev, mgr.label(),
+                mgr.vae_dtype_override());
+        } else {
+            handle = global_vae_cache().get_embedded(
+                mgr.current_sdxl_checkpoint(), encode_dev, mgr.label(),
+                mgr.vae_dtype_override());
+        }
         c10::cuda::CUDAGuard g(encode_dev);
         z_mean = tiled_vae_encode_mean(handle.model, img_pm1,
                                         /*tile=*/sdxl_tile_size,

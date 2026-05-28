@@ -1,0 +1,279 @@
+#pragma once
+
+#include <spdlog/spdlog.h>
+
+#include <condition_variable>
+#include <cstddef>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace foxburrow {
+
+// Generic LRU cache of immutable typed objects, keyed by canonical path.
+//
+// Built directly from `FileCache` — same single-flight + LRU + on_evict
+// semantics — but templated so the cache can hold typed values (e.g.
+// `SDXLCheckpoint`) instead of `SafetensorsFile`. Two key shape changes:
+//
+//   1. Values are read-only after construction: `get_or_load` returns
+//      `shared_ptr<const T>`. Once the loader returns, no API on the cached
+//      object can mutate it. This is what lets N GpuRunner threads read
+//      from the same cached value in parallel with NO locking — there is
+//      no writer to race against.
+//
+//   2. The loader is a caller-supplied closure (rather than a hard-coded
+//      `SafetensorsFile::open`). The closure runs ONCE per cold key, OUT
+//      OF LOCK. Concurrent same-key callers park on a per-key latch (its
+//      own `mutex` + `condition_variable`), not the cache mutex — so a
+//      slow cold load on key A never blocks fast hits on key B.
+//
+// Eviction policy is byte-budgeted LRU. The cached value reports its size
+// via a member `bytes() const noexcept` (i.e. the type T must implement
+// `std::size_t bytes() const noexcept`). When inserting would exceed the
+// budget, the least-recently-used entries are dropped from the cache map.
+// External shared_ptr holders keep dropped values alive until their last
+// reference dies — so in-flight workers are NEVER torn down by an eviction
+// they're racing with.
+//
+// Thread-safe.
+template <typename T>
+class Cache {
+public:
+    using OnEvict = std::function<void(const std::filesystem::path&)>;
+    using Loader  = std::function<std::shared_ptr<const T>()>;
+
+    explicit Cache(std::size_t max_bytes) : max_bytes_(max_bytes) {}
+
+    void set_on_evict(OnEvict cb) {
+        std::lock_guard lg(mu_);
+        on_evict_ = std::move(cb);
+    }
+
+    // Cache hit: refresh LRU, return existing handle.
+    // Cache miss: register a per-key single-flight latch, release the
+    // cache mutex, invoke `loader()` out of lock to build the value (this
+    // is the slow path — disk reads, dtype conversion, etc.), then re-take
+    // the cache mutex, insert into the map, pre-evict to budget, drop
+    // external holders for evicted entries via `on_evict_`, and finally
+    // wake every parked same-key caller. Concurrent same-key callers see
+    // exactly ONE loader invocation; everyone else returns the cached
+    // value.
+    std::shared_ptr<const T> get_or_load(
+        const std::filesystem::path& path, const Loader& loader)
+    {
+        const auto key = std::filesystem::weakly_canonical(path).string();
+
+        std::unique_lock lock(mu_);
+        if (auto it = entries_.find(key); it != entries_.end()) {
+            lru_.erase(it->second.lru_it);
+            lru_.push_front(key);
+            it->second.lru_it = lru_.begin();
+            return it->second.value;
+        }
+
+        // Single-flight: park if another thread is already building the value.
+        if (auto fit = inflight_.find(key); fit != inflight_.end()) {
+            auto latch = fit->second;
+            lock.unlock();
+            std::unique_lock llk(latch->m);
+            latch->cv.wait(llk, [&] { return latch->done; });
+            if (latch->error) std::rethrow_exception(latch->error);
+            return latch->value;
+        }
+
+        // We're the winner. Register the latch so concurrent same-key callers park.
+        auto latch = std::make_shared<InFlight>();
+        inflight_.emplace(key, latch);
+
+        // Release the lock during the slow loader. Callers for OTHER keys
+        // run in parallel against the cache; same-key callers park on the
+        // latch above.
+        lock.unlock();
+
+        std::shared_ptr<const T> value;
+        std::exception_ptr build_err;
+        try {
+            value = loader();
+        } catch (...) {
+            build_err = std::current_exception();
+        }
+        if (!value && !build_err) {
+            build_err = std::make_exception_ptr(
+                std::runtime_error("Cache: loader returned null without throwing"));
+        }
+
+        lock.lock();
+        inflight_.erase(key);
+
+        if (build_err) {
+            lock.unlock();
+            { std::lock_guard llk(latch->m); latch->error = build_err; latch->done = true; }
+            latch->cv.notify_all();
+            std::rethrow_exception(build_err);
+        }
+
+        const std::size_t size = value->bytes();
+        const std::string stem = path.stem().string();
+
+        // Pre-evict to fit the new entry. on_evict callback runs OUT OF LOCK
+        // so it can re-enter the cache or take other locks.
+        std::vector<std::filesystem::path> evicted;
+        while (resident_bytes_ + size > max_bytes_ && !lru_.empty()) {
+            const std::string victim_key = lru_.back();
+            auto vit = entries_.find(victim_key);
+            if (vit == entries_.end()) { lru_.pop_back(); continue; }
+            spdlog::info("cache: pre-evicting {} ({:.2f} MiB) to make room for {} ({:.2f} MiB)",
+                         vit->second.path.filename().string(),
+                         vit->second.size_bytes / (1024.0 * 1024.0),
+                         path.filename().string(),
+                         size / (1024.0 * 1024.0));
+            evicted.push_back(vit->second.path);
+            resident_bytes_ -= vit->second.size_bytes;
+            lru_.pop_back();
+            entries_.erase(vit);
+        }
+
+        try {
+            lru_.push_front(key);
+            Entry e;
+            e.path       = path;
+            e.value      = value;
+            e.size_bytes = size;
+            e.lru_it     = lru_.begin();
+            entries_[key] = std::move(e);
+            resident_bytes_ += size;
+        } catch (...) {
+            if (!lru_.empty() && lru_.front() == key) lru_.pop_front();
+            auto insert_err = std::current_exception();
+            lock.unlock();
+            fire_on_evict_out_of_lock(evicted);
+            { std::lock_guard llk(latch->m); latch->error = insert_err; latch->done = true; }
+            latch->cv.notify_all();
+            std::rethrow_exception(insert_err);
+        }
+
+        spdlog::info("cache: loaded {} ({:.2f} MiB) [resident: {:.2f} GiB / {:.2f} GiB max]",
+                     path.filename().string(),
+                     size / (1024.0 * 1024.0),
+                     resident_bytes_ / (1024.0 * 1024.0 * 1024.0),
+                     max_bytes_ / (1024.0 * 1024.0 * 1024.0));
+
+        lock.unlock();
+
+        fire_on_evict_out_of_lock(evicted);
+
+        // Publish to parked same-key callers AFTER on_evict has fired, so they
+        // see a fully-consistent cache state if they immediately re-check it.
+        { std::lock_guard llk(latch->m); latch->value = value; latch->done = true; }
+        latch->cv.notify_all();
+        return value;
+    }
+
+    // Lookup-only. Does NOT bump LRU. Returns nullptr on miss.
+    std::shared_ptr<const T> get_if_present(const std::filesystem::path& path) const {
+        const auto key = std::filesystem::weakly_canonical(path).string();
+        std::lock_guard lock(mu_);
+        if (auto it = entries_.find(key); it != entries_.end()) return it->second.value;
+        return nullptr;
+    }
+
+    // Drop entries down to budget. Useful for `set_max_bytes` and any
+    // external pressure-driven eviction.
+    void trim_to_budget() {
+        std::vector<std::filesystem::path> evicted;
+        {
+            std::lock_guard lock(mu_);
+            while (resident_bytes_ > max_bytes_ && !lru_.empty()) {
+                const std::string victim_key = lru_.back();
+                auto vit = entries_.find(victim_key);
+                if (vit == entries_.end()) { lru_.pop_back(); continue; }
+                evicted.push_back(vit->second.path);
+                resident_bytes_ -= vit->second.size_bytes;
+                lru_.pop_back();
+                entries_.erase(vit);
+            }
+        }
+        fire_on_evict_out_of_lock(evicted);
+    }
+
+    // Reservoir snapshots for /status & sizing.
+    std::size_t resident_bytes() const {
+        std::lock_guard lock(mu_);
+        return resident_bytes_;
+    }
+    std::size_t entry_count() const {
+        std::lock_guard lock(mu_);
+        return entries_.size();
+    }
+    std::vector<std::filesystem::path> resident_paths() const {
+        std::lock_guard lock(mu_);
+        std::vector<std::filesystem::path> out;
+        out.reserve(entries_.size());
+        for (const auto& [_, e] : entries_) out.push_back(e.path);
+        return out;
+    }
+    // Filename stems (matches the `loaded_models[].label` convention).
+    std::vector<std::string> resident_labels() const {
+        std::lock_guard lock(mu_);
+        std::vector<std::string> out;
+        out.reserve(entries_.size());
+        for (const auto& [_, e] : entries_) out.push_back(e.path.stem().string());
+        return out;
+    }
+
+    std::size_t max_bytes() const {
+        std::lock_guard lock(mu_);
+        return max_bytes_;
+    }
+    void set_max_bytes(std::size_t b) {
+        {
+            std::lock_guard lock(mu_);
+            max_bytes_ = b;
+        }
+        trim_to_budget();
+    }
+
+private:
+    struct Entry {
+        std::filesystem::path                  path;
+        std::shared_ptr<const T>               value;
+        std::size_t                            size_bytes;
+        typename std::list<std::string>::iterator lru_it;
+    };
+
+    struct InFlight {
+        std::mutex                m;
+        std::condition_variable   cv;
+        bool                      done = false;
+        std::shared_ptr<const T>  value;
+        std::exception_ptr        error;
+    };
+
+    void fire_on_evict_out_of_lock(const std::vector<std::filesystem::path>& evicted) {
+        OnEvict cb;
+        {
+            std::lock_guard lock(mu_);
+            cb = on_evict_;
+        }
+        if (!cb) return;
+        for (const auto& p : evicted) cb(p);
+    }
+
+    mutable std::mutex                                  mu_;
+    std::unordered_map<std::string, Entry>              entries_;
+    std::unordered_map<std::string, std::shared_ptr<InFlight>> inflight_;
+    std::list<std::string>                              lru_;       // front = most recent
+    std::size_t                                         resident_bytes_ = 0;
+    std::size_t                                         max_bytes_;
+    OnEvict                                             on_evict_;
+};
+
+}  // namespace foxburrow

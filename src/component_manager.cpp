@@ -4,8 +4,10 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/lora.hpp"
 #include "foxburrow/oom_recovery.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/vae_cache.hpp"
+#include "foxburrow/weights.hpp"
 
 #include <c10/core/ScalarType.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -44,12 +46,11 @@ void allocate_storage_on(torch::nn::Module& m,
 }
 
 template <typename Module>
-void load_into(Module& m,
-               SafetensorsFile& weights,
-               const std::string& prefix,
-               torch::Device device,
-               c10::ScalarType dtype,
-               const char* name)
+void load_module_from_weights(Module& m,
+                              const Weights& weights,
+                              torch::Device device,
+                              c10::ScalarType dtype,
+                              const char* name)
 {
     auto t0 = std::chrono::steady_clock::now();
     allocate_storage_on(*m, device, dtype);
@@ -58,7 +59,7 @@ void load_into(Module& m,
         torch::cuda::synchronize(device.index());
     }
     auto t1 = std::chrono::steady_clock::now();
-    auto stats = load_state_dict_with_prefix(*m, weights, prefix, device, dtype);
+    auto stats = weights.load_into(*m, device, dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
@@ -173,14 +174,16 @@ ComponentManager::~ComponentManager() {
     invalidate_loaded();
 }
 
-void ComponentManager::set_checkpoint(std::shared_ptr<SafetensorsFile> ckpt) {
-    if (weights_ == ckpt) return;
+void ComponentManager::set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoint> ckpt) {
+    if (sdxl_ckpt_ == ckpt) return;
     invalidate_loaded();
-    weights_ = std::move(ckpt);
+    sdxl_ckpt_ = std::move(ckpt);
     real_sizes_.fill(0);
-    v_pred_detected_ = weights_ && weights_->get("v_pred").has_value();
-    ztsnr_detected_  = weights_ && weights_->get("ztsnr").has_value();
-    if (weights_ && (v_pred_detected_ || ztsnr_detected_)) {
+    // Markers come straight off the typed checkpoint (the loader probed the
+    // safetensors top-level keys once at construction; no file IO here).
+    v_pred_detected_ = sdxl_ckpt_ && sdxl_ckpt_->v_pred;
+    ztsnr_detected_  = sdxl_ckpt_ && sdxl_ckpt_->ztsnr;
+    if (sdxl_ckpt_ && (v_pred_detected_ || ztsnr_detected_)) {
         spdlog::info("[{}] checkpoint markers ({}): v_pred={} ztsnr={}",
                      device_.str(), label_, v_pred_detected_, ztsnr_detected_);
     }
@@ -308,9 +311,12 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
         clip_l_ = CLIPLEncoder();
         tok_clip_l_ = register_load("clip_l",
             [&]{
-                load_into(clip_l_, *weights_,
-                          "conditioner.embedders.0.transformer.text_model.",
-                          device_, inference_dtype_, "CLIP-L");
+                if (!sdxl_ckpt_) {
+                    throw std::runtime_error(
+                        "ComponentManager::get_clip_l: no SDXLCheckpoint bound");
+                }
+                load_module_from_weights(clip_l_, sdxl_ckpt_->clip_l,
+                                         device_, inference_dtype_, "CLIP-L");
             },
             [this]{
                 if (clip_l_loaded_) {
@@ -339,9 +345,12 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
         clip_g_ = CLIPGEncoder();
         tok_clip_g_ = register_load("clip_g",
             [&]{
-                load_into(clip_g_, *weights_,
-                          "conditioner.embedders.1.model.",
-                          device_, inference_dtype_, "CLIP-G");
+                if (!sdxl_ckpt_) {
+                    throw std::runtime_error(
+                        "ComponentManager::get_clip_g: no SDXLCheckpoint bound");
+                }
+                load_module_from_weights(clip_g_, sdxl_ckpt_->clip_g,
+                                         device_, inference_dtype_, "CLIP-G");
             },
             [this]{
                 if (clip_g_loaded_) {
@@ -370,9 +379,12 @@ SDXLUNet& ComponentManager::get_unet() {
         unet_ = SDXLUNet();
         tok_unet_ = register_load("unet",
             [&]{
-                load_into(unet_, *weights_,
-                          "model.diffusion_model.",
-                          device_, inference_dtype_, "UNet");
+                if (!sdxl_ckpt_) {
+                    throw std::runtime_error(
+                        "ComponentManager::get_unet: no SDXLCheckpoint bound");
+                }
+                load_module_from_weights(unet_, sdxl_ckpt_->unet,
+                                         device_, inference_dtype_, "UNet");
             },
             [this]{
                 if (unet_loaded_) {
@@ -395,17 +407,26 @@ SDXLUNet& ComponentManager::get_unet() {
 }
 
 AutoencoderKL ComponentManager::get_vae() {
-    // Delegated to the global VAECache. The cache is keyed by
-    // (file, prefix, device) so multiple checkpoints sharing the same
-    // override VAE only load it once per device. The cache also handles
-    // VRAMRegistry registration + measurement.
-    const bool from_override = static_cast<bool>(vae_override_);
-    auto handle = global_vae_cache().get(
-        from_override ? vae_override_ : weights_,
-        from_override ? "" : "first_stage_model.",
-        device_,
-        /*label=*/ label_,
-        vae_dtype_override_);
+    // Delegated to the global VAECache. Two flavors share the same cache:
+    //   override → keyed by SafetensorsFile*, qualifier=""
+    //   embedded → keyed by &SDXLCheckpoint::vae (Weights*), qualifier="embedded"
+    // The cache handles VRAMRegistry registration + measurement; pinning
+    // the source (SafetensorsFile or SDXLCheckpoint shared_ptr) is held in
+    // the entry so the VAE stays valid even if the upstream cache evicts
+    // the checkpoint while this VAE is still resident.
+    LoadedVAE handle;
+    if (vae_override_) {
+        handle = global_vae_cache().get(
+            vae_override_, "", device_, label_, vae_dtype_override_);
+    } else if (sdxl_ckpt_ && sdxl_ckpt_->vae.has_value()) {
+        handle = global_vae_cache().get_embedded(
+            sdxl_ckpt_, device_, label_, vae_dtype_override_);
+    } else {
+        throw std::runtime_error(
+            "ComponentManager::get_vae: no override VAE and no embedded VAE "
+            "on the bound SDXLCheckpoint (checkpoint cached with "
+            "want_embedded_vae=false; ad-hoc embedded reload NYI)");
+    }
     tok_vae_ = handle.token;   // remember for ensure_vram_for_stage / OOM active
     return handle.model;
 }
@@ -428,11 +449,15 @@ void ComponentManager::unload_unet() {
 }
 void ComponentManager::unload_vae() {
     // The CM's VAE is owned by the global VAECache. Ask it to drop the
-    // (file, prefix, device) entry — that releases the cache's ref so the
-    // module destructs, freeing GPU memory.
-    auto file = vae_override_ ? vae_override_ : weights_;
-    const std::string prefix = vae_override_ ? "" : "first_stage_model.";
-    if (file) global_vae_cache().drop(file.get(), prefix, device_);
+    // entry — that releases the cache's ref so the module destructs,
+    // freeing GPU memory. Identity matches the get/get_embedded keying:
+    //   override → SafetensorsFile* + qualifier=""
+    //   embedded → &SDXLCheckpoint::vae (Weights*) + qualifier="embedded"
+    if (vae_override_) {
+        global_vae_cache().drop(vae_override_.get(), "", device_);
+    } else if (sdxl_ckpt_ && sdxl_ckpt_->vae.has_value()) {
+        global_vae_cache().drop(&sdxl_ckpt_->vae.value(), "embedded", device_);
+    }
     tok_vae_ = VRAMRegistry::kInvalidToken;
 }
 
@@ -470,12 +495,28 @@ std::size_t sdxl_component_bytes_on_device(
 std::size_t ComponentManager::real_size_for(ComponentKind k) {
     auto& cached = real_sizes_[static_cast<int>(k)];
     if (cached > 0) return cached;
-    if (!weights_) return fallback_size(k);
 
-    const bool vae_from_override = (k == ComponentKind::VAE) && vae_override_;
-    const SafetensorsFile& source = vae_from_override ? *vae_override_ : *weights_;
-    const std::size_t total = sdxl_component_bytes_on_device(
-        source, k, inference_dtype_, vae_from_override);
+    // VAE override path keeps the safetensors-based estimator — a
+    // standalone .safetensors file is still the source.
+    if (k == ComponentKind::VAE && vae_override_) {
+        const std::size_t total = sdxl_component_bytes_on_device(
+            *vae_override_, k, inference_dtype_, /*vae_from_override=*/true);
+        if (total == 0) return fallback_size(k);
+        cached = total;
+        return cached;
+    }
+
+    if (!sdxl_ckpt_) return fallback_size(k);
+
+    std::size_t total = 0;
+    switch (k) {
+        case ComponentKind::CLIP_L: total = sdxl_ckpt_->clip_l.bytes(); break;
+        case ComponentKind::CLIP_G: total = sdxl_ckpt_->clip_g.bytes(); break;
+        case ComponentKind::UNet:   total = sdxl_ckpt_->unet.bytes();   break;
+        case ComponentKind::VAE:
+            total = sdxl_ckpt_->vae ? sdxl_ckpt_->vae->bytes() : 0;
+            break;
+    }
     if (total == 0) return fallback_size(k);
     cached = total;
     return cached;

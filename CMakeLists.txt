@@ -178,6 +178,8 @@ add_library(foxburrow_core STATIC
     src/qwen3_tokenizer.cpp
     src/s3_dit.cpp
     src/safetensors.cpp
+    src/sdxl_checkpoint_loader.cpp
+    src/weights.cpp
     src/pinned_slot_pool.cpp
     src/pinned_staging.cpp
     src/home_node_registry.cpp

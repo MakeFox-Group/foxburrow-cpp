@@ -16,6 +16,8 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/sampler.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"
+#include "foxburrow/sdxl_checkpoint_loader.hpp"
 #include "foxburrow/tiled_vae.hpp"
 #include "foxburrow/tokenization.hpp"
 #include "foxburrow/unet.hpp"
@@ -171,7 +173,9 @@ int main(int argc, char** argv) {
     // --- Load tokenizer + checkpoint ---
     auto bpe = ClipBPE::load(tokenizer_dir + "/vocab.json",
                               tokenizer_dir + "/merges.txt");
-    auto wf = SafetensorsFile::open(ckpt);
+    auto sdxl_ckpt = std::make_shared<const foxburrow::SDXLCheckpoint>(
+        foxburrow::load_sdxl_checkpoint(ckpt, c10::kHalf,
+                                        /*want_embedded_vae=*/true));
 
     // Standalone test — give each manager its own local VRAMRegistry (not
     // installed globally; aux caches in this test only run on the same
@@ -179,9 +183,9 @@ int main(int argc, char** argv) {
     auto reg0 = std::make_unique<foxburrow::VRAMRegistry>(d0);
     auto reg1 = std::make_unique<foxburrow::VRAMRegistry>(d1);
     auto mgr0 = std::make_unique<ComponentManager>(d0, c10::kHalf, reg0.get());
-    mgr0->set_checkpoint(wf);
+    mgr0->set_sdxl_checkpoint(sdxl_ckpt);
     auto mgr1 = std::make_unique<ComponentManager>(d1, c10::kHalf, reg1.get());
-    mgr1->set_checkpoint(wf);
+    mgr1->set_sdxl_checkpoint(sdxl_ckpt);
 
     spdlog::info("loading CLIPs + UNet on {}", d0.str());
     auto _h0 = mgr0->ensure_vram_for_stage(0, {foxburrow::ComponentKind::CLIP_L,

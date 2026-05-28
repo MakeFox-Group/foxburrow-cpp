@@ -3,6 +3,7 @@
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/unet.hpp"
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vram_registry.hpp"
@@ -82,8 +83,16 @@ public:
     // semantically wrong to keep with new weights. (Multi-checkpoint co-
     // residence is achieved by the Worker holding MULTIPLE ComponentManager
     // instances, one per checkpoint; not by one CM holding multiple.)
-    void set_checkpoint(std::shared_ptr<SafetensorsFile> ckpt);
-    std::shared_ptr<SafetensorsFile> current_checkpoint() const { return weights_; }
+    //
+    // SDXLCheckpoint is the typed, post-load, file-detached form: the four
+    // component Weights bags (UNet, CLIP-L, CLIP-G, optional embedded VAE)
+    // are already materialised in pageable host RAM at the target dtype.
+    // The original .safetensors file is closed before the cache publishes
+    // the object, so binding incurs no disk IO. const enforces
+    // write-once-read-many semantics — multiple GPU worker threads load
+    // into different devices in parallel with zero lock contention.
+    void set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoint> ckpt);
+    std::shared_ptr<const SDXLCheckpoint> current_sdxl_checkpoint() const { return sdxl_ckpt_; }
 
     // Bind an override VAE file. When non-null, get_vae() loads weights from
     // this file with empty prefix instead of the checkpoint's
@@ -206,13 +215,14 @@ private:
     torch::Device device_;
     c10::ScalarType inference_dtype_;
     VRAMRegistry* registry_;
-    std::shared_ptr<SafetensorsFile> weights_;
+    std::shared_ptr<const SDXLCheckpoint> sdxl_ckpt_;
     std::shared_ptr<SafetensorsFile> vae_override_;
     std::optional<c10::ScalarType>   vae_dtype_override_;
     std::string label_;   // e.g. checkpoint short-name
 
     // Module holders. Null when unloaded; populated by get_*(). VAE no
-    // longer lives here — it's served by the global VAECache.
+    // longer lives here — it's served by the global VAECache (whether
+    // SafetensorsFile override-backed or SDXLCheckpoint embedded-backed).
     CLIPLEncoder  clip_l_{nullptr};
     CLIPGEncoder  clip_g_{nullptr};
     SDXLUNet      unet_{nullptr};

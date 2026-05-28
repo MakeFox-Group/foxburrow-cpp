@@ -1,11 +1,13 @@
 #pragma once
 
+#include "foxburrow/cache.hpp"
 #include "foxburrow/component_manager.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/file_cache.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/pipeline.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/tokenization.hpp"
 #include "foxburrow/vram_registry.hpp"
@@ -252,8 +254,8 @@ public:
     std::optional<torch::Device> find_vae_aux_device(
         torch::Device local_device,
         std::size_t predicted_bytes,
-        const SafetensorsFile* vae_file,
-        const std::string& vae_prefix) const;
+        const void* vae_identity,
+        const std::string& vae_qualifier) const;
 
     // Snapshot for /status.
     ModelRegistry& registry() { return *registry_; }
@@ -261,6 +263,8 @@ public:
     FileCache& checkpoint_cache() { return *ckpt_cache_; }
     FileCache& lora_cache() { return *lora_cache_; }
     FileCache& vae_cache()  { return *vae_cache_; }
+    Cache<SDXLCheckpoint>& sdxl_checkpoint_cache() { return *sdxl_ckpt_cache_; }
+    const Cache<SDXLCheckpoint>& sdxl_checkpoint_cache() const { return *sdxl_ckpt_cache_; }
 
     // Access the per-worker VRAMRegistry (one per CUDA device). Returns
     // nullptr if the index is out of range or the worker is not CUDA-backed.
@@ -410,6 +414,11 @@ private:
     std::unique_ptr<FileCache>     ckpt_cache_;
     std::unique_ptr<FileCache>     lora_cache_;
     std::unique_ptr<FileCache>     vae_cache_;
+    // SDXL primary checkpoints, refactored to the typed-object shape. The
+    // old `ckpt_cache_` still holds Z-Image + Flux2 primaries during the
+    // transition; SDXL routes through this one. Shares the
+    // `checkpoint_cache_bytes` budget — see Dispatcher ctor.
+    std::unique_ptr<Cache<SDXLCheckpoint>> sdxl_ckpt_cache_;
     std::vector<std::unique_ptr<Worker>> workers_;
 
     // Resolved-checkpoint cache — keeps the generation hot path OFF the

@@ -1,7 +1,9 @@
 #include "foxburrow/vae_cache.hpp"
 
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/weights.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -69,7 +71,61 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
     const c10::ScalarType vae_dtype = dtype_override.has_value()
         ? *dtype_override
         : (prefix.empty() ? standalone_dtype_ : embedded_dtype_);
-    Key k{weights.get(), prefix, device.str(), static_cast<int>(vae_dtype)};
+
+    return load_or_get_internal(
+        /*identity=*/ weights.get(),
+        /*qualifier=*/ prefix,
+        device,
+        std::move(label),
+        vae_dtype,
+        /*sft_pin=*/ weights,
+        /*ckpt_pin=*/ nullptr,
+        [&](AutoencoderKL& model, torch::Device dev, c10::ScalarType dt) {
+            return load_state_dict_with_prefix(*model, *weights, prefix, dev, dt);
+        });
+}
+
+LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ckpt,
+                                  torch::Device device,
+                                  std::string label,
+                                  std::optional<c10::ScalarType> dtype_override)
+{
+    // Embedded VAE always carries the SDXLCheckpoint's "embedded" qualifier
+    // and uses the embedded_dtype_ default (standalone_dtype_ is for
+    // override VAE files only).
+    const c10::ScalarType vae_dtype = dtype_override.has_value()
+        ? *dtype_override
+        : embedded_dtype_;
+    if (!ckpt || !ckpt->vae.has_value()) {
+        throw std::runtime_error(
+            "VAECache::get_embedded: SDXLCheckpoint has no embedded VAE "
+            "(cached without it under an override; rare-case slow path NYI)");
+    }
+    const Weights* vae_bag = &ckpt->vae.value();
+    return load_or_get_internal(
+        /*identity=*/ vae_bag,
+        /*qualifier=*/ "embedded",
+        device,
+        std::move(label),
+        vae_dtype,
+        /*sft_pin=*/ nullptr,
+        /*ckpt_pin=*/ ckpt,
+        [vae_bag](AutoencoderKL& model, torch::Device dev, c10::ScalarType dt) {
+            return vae_bag->load_into(*model, dev, dt);
+        });
+}
+
+LoadedVAE VAECache::load_or_get_internal(
+    const void* identity,
+    const std::string& qualifier,
+    torch::Device device,
+    std::string label,
+    c10::ScalarType vae_dtype,
+    std::shared_ptr<SafetensorsFile> sft_pin,
+    std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
+    const VaeLoadFn& loader)
+{
+    Key k{identity, qualifier, device.str(), static_cast<int>(vae_dtype)};
 
     // Fast path: already loaded.
     {
@@ -105,15 +161,16 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
         }
     }
 
-    spdlog::info("VAECache: loading VAE on {} prefix='{}' label='{}'",
-                 device.str(), prefix.empty() ? "<bare>" : prefix, label);
-
-    // vae_dtype resolved at the top of get() (per-request override or the
-    // configured standalone/embedded default).
-    spdlog::info("VAECache: dtype={} for label='{}' (prefix='{}')",
+    const bool is_standalone = qualifier.empty();
+    const bool is_embedded   = (qualifier == "embedded" || qualifier == "first_stage_model.");
+    const char* subkind = is_standalone ? "standalone" : (is_embedded ? "embedded" : "?");
+    spdlog::info("VAECache: loading VAE on {} subkind={} label='{}'",
+                 device.str(), subkind, label);
+    spdlog::info("VAECache: dtype={} for label='{}' subkind={}",
                  vae_dtype == c10::kFloat ? "fp32"
                    : vae_dtype == c10::kHalf ? "fp16" : "bf16",
-                 label, prefix.empty() ? "<bare>" : prefix);
+                 label, subkind);
+
     AutoencoderKL model(/*include_encoder=*/true);
     const auto before = free_vram_on(device);
     allocate_storage_on(*model, device, vae_dtype);
@@ -121,8 +178,7 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
     }
-    auto stats = load_state_dict_with_prefix(*model, *weights, prefix,
-                                             device, vae_dtype);
+    auto stats = loader(model, device, vae_dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
@@ -143,7 +199,7 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
     if (auto* reg = vram_registry_for(device)) {
         VRAMRegistry::Entry re;
         re.family  = "vae";
-        re.subkind = prefix.empty() ? "standalone" : "embedded";
+        re.subkind = subkind;
         re.label   = label;
         re.bytes   = measured;
         re.unload  = [this, k]() {
@@ -167,37 +223,38 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
         ent.model   = model;
         ent.token   = token;
         ent.label   = label;
-        ent.weights = weights;   // pin the SafetensorsFile alive
+        ent.sft_pin  = std::move(sft_pin);
+        ent.ckpt_pin = std::move(ckpt_pin);
         by_key_[k]  = std::move(ent);
     }
 
     return {model, token, device, label};
 }
 
-bool VAECache::has_entry(SafetensorsFile* file_ptr, const std::string& prefix,
+bool VAECache::has_entry(const void* identity, const std::string& qualifier,
                           torch::Device device) const
 {
-    // Match on (file, prefix, device) across any dtype variant.
+    // Match on (identity, qualifier, device) across any dtype variant.
     const std::string dev = device.str();
     std::shared_lock rl(mu_);
     for (const auto& [k, e] : by_key_) {
-        if (k.file == file_ptr && k.prefix == prefix && k.device_str == dev)
+        if (k.identity == identity && k.qualifier == qualifier && k.device_str == dev)
             return true;
     }
     return false;
 }
 
-void VAECache::drop(SafetensorsFile* file_ptr, const std::string& prefix,
+void VAECache::drop(const void* identity, const std::string& qualifier,
                     torch::Device device)
 {
-    // Drop every dtype variant of (file, prefix, device).
+    // Drop every dtype variant of (identity, qualifier, device).
     const std::string dev = device.str();
     std::vector<VRAMRegistry::Token> toks;
     std::vector<Key> dead;
     {
         std::shared_lock rl(mu_);
         for (const auto& [k, e] : by_key_) {
-            if (k.file == file_ptr && k.prefix == prefix && k.device_str == dev) {
+            if (k.identity == identity && k.qualifier == qualifier && k.device_str == dev) {
                 if (e.token != VRAMRegistry::kInvalidToken) toks.push_back(e.token);
                 else dead.push_back(k);
             }

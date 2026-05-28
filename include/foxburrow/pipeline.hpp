@@ -2,6 +2,7 @@
 
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/sdxl_checkpoint.hpp"
 
 #include <torch/torch.h>
 
@@ -250,11 +251,12 @@ public:
     // (Z-Image) the dispatcher resolves and passes all relevant SafetensorsFile
     // handles; the pipeline picks what it needs from the bundle.
     struct Bundle {
-        // SDXL: { "checkpoint": <single file> }
-        // ZImage: { "dit": <file>, "vae": <file>, "text_encoder": <file> }
-        std::shared_ptr<SafetensorsFile> primary;     // checkpoint (SDXL) or DiT (ZImage)
-        std::shared_ptr<SafetensorsFile> vae;         // ZImage only
-        std::shared_ptr<SafetensorsFile> text_encoder;// ZImage only
+        // ZImage / Flux2: { "primary"=DiT-file, "vae"=VAE-file, "text_encoder"=TE-file }
+        // SDXL          : { "sdxl_ckpt"=parsed checkpoint, "vae"=optional override file }
+        std::shared_ptr<SafetensorsFile>        primary;       // ZImage/Flux2 DiT (NOT used by SDXL)
+        std::shared_ptr<SafetensorsFile>        vae;           // ZImage/Flux2 VAE — OR — SDXL standalone override
+        std::shared_ptr<SafetensorsFile>        text_encoder;  // ZImage/Flux2 only
+        std::shared_ptr<const SDXLCheckpoint>   sdxl_ckpt;     // SDXL only; const is load-bearing
     };
     virtual void set_bundle(Bundle bundle) = 0;
 

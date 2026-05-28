@@ -453,9 +453,12 @@ int main(int argc, char** argv) {
     }
     else
     {
-        spdlog::info("pinned pools: DISABLED (pin_model_cache=false) — models stay "
-                     "in mmap (page-cache/ARC), H2D from pageable memory; no "
-                     "cudaHostAlloc page-locking, no NUMA mirrors");
+        spdlog::info("pinned pools: DISABLED (pin_model_cache=false) — SDXL "
+                     "checkpoints materialise into pageable heap (Weights bag, "
+                     "file closed after one read); legacy FileCache path "
+                     "(ZImage/Flux2/LoRA/aux) stays in mmap (page-cache/ARC). "
+                     "All H2D goes through the per-device PinnedStagingRing; "
+                     "no cudaHostAlloc on cached weights, no NUMA mirrors");
     }
 
     // -------- foxburrow event bus must outlive Dispatcher so that its

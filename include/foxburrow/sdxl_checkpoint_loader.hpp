@@ -5,6 +5,7 @@
 #include <c10/core/ScalarType.h>
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 
 namespace foxburrow {
@@ -16,6 +17,15 @@ namespace foxburrow {
 // returns. The returned checkpoint contains no fd, no mmap, no handle
 // to the source file — only malloc'd CPU tensors.
 //
+// Two-phase implementation. PHASE 1 (under loader gate, serial): open
+// the file, parse header, sequentially read all data bytes into the
+// kernel page cache via prefetch_data(). PHASE 2 (gate released,
+// parallel): per-tensor clone + dtype convert across a thread pool,
+// merging results into the Weights bags. The optional
+// `release_disk_gate` callback (provided by Cache<T>::get_or_load) is
+// invoked at the phase boundary so other cold loads aren't blocked by
+// our CPU-bound conversion.
+//
 // `want_embedded_vae` controls whether the `first_stage_model.*` keys
 // are materialised into `out.vae`. Pass `false` when the dispatcher
 // already knows a standalone VAE override will be used; the loader
@@ -26,16 +36,10 @@ namespace foxburrow {
 // archive or doesn't contain at least one tensor for each required
 // component (UNet, CLIP-L, CLIP-G). VAE is only required when
 // `want_embedded_vae` is true.
-//
-// Suitable for use as the `Cache<SDXLCheckpoint>` loader closure:
-//
-//   auto ckpt = cache.get_or_load(path, [&]{
-//       return std::make_shared<const SDXLCheckpoint>(
-//           load_sdxl_checkpoint(path, dtype, want_vae));
-//   });
 SDXLCheckpoint load_sdxl_checkpoint(
     const std::filesystem::path& path,
     c10::ScalarType target_dtype,
-    bool want_embedded_vae);
+    bool want_embedded_vae,
+    std::function<void()> release_disk_gate = {});
 
 }  // namespace foxburrow

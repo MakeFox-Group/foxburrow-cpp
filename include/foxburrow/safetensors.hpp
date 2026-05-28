@@ -64,6 +64,18 @@ public:
     // can be DMA'd to a GPU directly without staging (legacy pin_model_cache).
     bool is_pinned() const { return pinned_buffer_ != nullptr; }
 
+    // Force all data-section bytes into RAM via one sequential read pass.
+    // Default-open's MADV_WILLNEED is async (the kernel may or may not have
+    // started prefetching by the time materialize_ready hits a tensor),
+    // which makes the first cold materialise pay per-page faults serialised
+    // on the loader thread — bad when the disk-loader gate is bounding
+    // parallel cold loads. Calling prefetch_data() once under the gate
+    // guarantees every byte is resident before the gate releases, so
+    // subsequent materialise calls become pure CPU work (memcpy + dtype
+    // convert) that can safely run in parallel with other loads. Cheap when
+    // the data is already in pinned/resident_buffer mode (no-op).
+    void prefetch_data();
+
     // NUMA node this file's host data (resident buffer + post-math `ready_`
     // tensors) was first-touched on, or -1 if unknown/single-node. Captured at
     // open() from the loading (GpuRunner) thread, which is bound to its GPU's

@@ -1170,10 +1170,12 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         const auto target_dtype = config_.inference_dtype;
         bundle.sdxl_ckpt = sdxl_ckpt_cache_->get_or_load(
             entry->path,
-            [&entry, target_dtype, want_embedded_vae]() {
+            [&entry, target_dtype, want_embedded_vae](
+                Cache<SDXLCheckpoint>::GateRelease release_gate) {
                 return std::make_shared<const SDXLCheckpoint>(
                     load_sdxl_checkpoint(entry->path, target_dtype,
-                                         want_embedded_vae));
+                                         want_embedded_vae,
+                                         std::move(release_gate)));
             });
     }
     pipe->set_bundle(std::move(bundle));

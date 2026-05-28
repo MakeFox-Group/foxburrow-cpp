@@ -349,6 +349,52 @@ std::vector<std::string> SafetensorsFile::keys() const {
     return out;
 }
 
+void SafetensorsFile::prefetch_data() {
+    // When the data already lives in an owned buffer (pinned / resident
+    // pageable copy filled by pread at open), the bytes are already in RAM
+    // — nothing to do.
+    if (pinned_buffer_ || resident_buffer_) return;
+    if (!data_section_ || map_size_ <= 8) return;
+
+    // Compute data section size. data_section_ points 8+header_len bytes
+    // into the mmap, but we don't have header_len cached on `this` — derive
+    // from the offset.
+    const auto* base = static_cast<const std::byte*>(map_);
+    const std::ptrdiff_t data_off = data_section_ - base;
+    if (data_off < 0 || static_cast<std::size_t>(data_off) >= map_size_) return;
+    const std::size_t data_bytes = map_size_ - static_cast<std::size_t>(data_off);
+
+    // pread the data section linearly into a small reusable bounce buffer.
+    // This forces a sequential disk read at native bandwidth (the kernel
+    // serves it from the pool's prefetcher) and populates the page cache,
+    // so subsequent mmap reads during materialize_ready hit RAM. We discard
+    // the bounce buffer — we don't need to OWN the bytes, just need the
+    // kernel page cache hot. ~64 MiB chunks balance syscall overhead vs
+    // stack footprint.
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr std::size_t kChunk = 64ULL * 1024 * 1024;
+    std::vector<std::byte> bounce(kChunk);
+    std::size_t done = 0;
+    while (done < data_bytes) {
+        const std::size_t want = std::min(kChunk, data_bytes - done);
+        const ssize_t got = ::pread(fd_, bounce.data(), want,
+                                    static_cast<off_t>(data_off + done));
+        if (got <= 0) {
+            spdlog::warn("safetensors[{}] prefetch_data: pread stalled at {}/{} (errno={})",
+                         source_path_.filename().string(),
+                         done, data_bytes, errno);
+            break;
+        }
+        done += static_cast<std::size_t>(got);
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    const double gbps = ms > 0 ? (done / 1e9) / (ms / 1000.0) : 0.0;
+    spdlog::info("safetensors[{}] prefetch_data: {:.2f} GiB in {} ms ({:.2f} GB/s) — bytes now in page cache",
+                 source_path_.filename().string(),
+                 done / (1024.0 * 1024.0 * 1024.0), ms, gbps);
+}
+
 std::optional<TensorEntry> SafetensorsFile::get(std::string_view key) const {
     auto it = index_.find(std::string(key));
     if (it == index_.end()) return std::nullopt;

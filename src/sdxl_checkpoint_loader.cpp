@@ -5,12 +5,15 @@
 
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace foxburrow {
 
@@ -62,7 +65,8 @@ std::pair<Weights*, std::string_view> route_tensor(
 SDXLCheckpoint load_sdxl_checkpoint(
     const std::filesystem::path& path,
     c10::ScalarType target_dtype,
-    bool want_embedded_vae)
+    bool want_embedded_vae,
+    std::function<void()> release_disk_gate)
 {
     using clk = std::chrono::steady_clock;
     auto ms_since = [](clk::time_point a) {
@@ -121,65 +125,130 @@ SDXLCheckpoint load_sdxl_checkpoint(
                  stem,
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_bags_end - t_bags_begin).count());
 
-    // STAGE 4 — walk every tensor, route by prefix, materialise at
-    // target_dtype. Per-component timings + byte tallies captured so the
-    // log shows where the time goes (typically UNet dominates).
+    // STAGE 3.5 — PHASE 1 (gate-held, serial): force every data byte into
+    // the kernel page cache via one sequential pread pass. The MADV_WILLNEED
+    // hint set in SafetensorsFile::open is async — without this explicit
+    // prefetch the first materialise on each page blocks on a fault that
+    // serialises with the disk-loader gate. Doing it once here means the
+    // gate-held window covers just the disk-bound work (which DOES want to
+    // be serial on ZFS+SAS), and the CPU-bound dtype convert that follows
+    // can safely run in parallel with other cold loads.
+    const auto t_prefetch_begin = clk::now();
+    file->prefetch_data();
+    const auto t_prefetch_end = clk::now();
+    spdlog::info("sdxl_checkpoint[{}]:   stage3.5 prefetch  = {} ms (gate-held, serial disk read)",
+                 stem,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(t_prefetch_end - t_prefetch_begin).count());
+
+    // === RELEASE THE DISK-LOADER GATE ===
+    // From here on we're CPU-bound (memcpy + dtype convert from RAM); other
+    // cold loads waiting for the gate can start their disk reads in parallel
+    // with our conversions. Idempotent — safe if the caller didn't supply a
+    // callback (e.g. tests).
+    if (release_disk_gate) release_disk_gate();
+
+    // STAGE 4 — PHASE 2 (gate released, parallel CPU): walk every tensor,
+    // route by prefix, materialise at target_dtype. Pure CPU work now that
+    // the bytes are in RAM. Per-component timings + byte tallies captured
+    // so the log shows where the time goes (typically UNet dominates).
     auto component_t0 = clk::now();
-    std::size_t routed = 0;
-    std::size_t skipped_no_prefix = 0;
-    std::size_t skipped_vae = 0;
+    std::atomic<std::size_t> routed{0};
+    std::atomic<std::size_t> skipped_no_prefix{0};
+    std::atomic<std::size_t> skipped_vae{0};
     struct PerComp {
-        std::int64_t   ms = 0;
-        std::size_t    params = 0;
-        std::size_t    bytes  = 0;
+        std::atomic<std::int64_t> ms{0};
+        std::atomic<std::size_t>  params{0};
+        std::atomic<std::size_t>  bytes{0};
     };
     PerComp pc_unet, pc_clip_l, pc_clip_g, pc_vae;
     const auto t_materialise_begin = clk::now();
-    for (const auto& key : file->keys()) {
-        Weights* bucket = nullptr;
-        std::string_view stripped;
-        std::tie(bucket, stripped) = route_tensor(
-            key, out.unet, out.clip_l, out.clip_g,
-            out.vae ? &*out.vae : nullptr);
-        if (!bucket) {
-            if (!want_embedded_vae &&
-                starts_with(key, std::string_view{kPrefixVae})) {
-                ++skipped_vae;
-            } else {
-                ++skipped_no_prefix;
+
+    // Snapshot keys ONCE. file->keys() is O(n) and we need a stable index.
+    const auto keys_snapshot = file->keys();
+    const std::size_t n_keys = keys_snapshot.size();
+
+    // Per-thread output: avoids any contention on the Weights bags during
+    // the parallel phase. Merged serially at the end (microseconds — the
+    // tensor MOVE into params_ is essentially three-pointer copies).
+    struct Out { Weights* bucket; std::string stripped; torch::Tensor tensor; };
+    const unsigned n_threads = std::max(1u, std::min(
+        std::thread::hardware_concurrency(), 8u));
+    std::vector<std::vector<Out>> per_thread(n_threads);
+
+    auto worker = [&](unsigned tid) {
+        auto& my_out = per_thread[tid];
+        my_out.reserve((n_keys + n_threads - 1) / n_threads);
+        for (std::size_t i = tid; i < n_keys; i += n_threads) {
+            const std::string& key = keys_snapshot[i];
+            Weights* bucket = nullptr;
+            std::string_view stripped;
+            std::tie(bucket, stripped) = route_tensor(
+                key, out.unet, out.clip_l, out.clip_g,
+                out.vae ? &*out.vae : nullptr);
+            if (!bucket) {
+                if (!want_embedded_vae &&
+                    starts_with(key, std::string_view{kPrefixVae})) {
+                    skipped_vae.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    skipped_no_prefix.fetch_add(1, std::memory_order_relaxed);
+                }
+                continue;
             }
-            continue;
+            const auto t0 = clk::now();
+            // materialize_ready: cheap on hot bytes (already in RAM thanks
+            // to prefetch_data above). Per-tensor lock contention inside
+            // SafetensorsFile is negligible since each thread hits a
+            // different key.
+            torch::Tensor ready = file->materialize_ready(key, target_dtype);
+            const auto t1 = clk::now();
+            const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+            const std::size_t nb = static_cast<std::size_t>(ready.nbytes());
+            PerComp* pc = (bucket == &out.unet)        ? &pc_unet
+                        : (bucket == &out.clip_l)      ? &pc_clip_l
+                        : (bucket == &out.clip_g)      ? &pc_clip_g
+                                                       : &pc_vae;
+            pc->ms.fetch_add(dms, std::memory_order_relaxed);
+            pc->params.fetch_add(1, std::memory_order_relaxed);
+            pc->bytes.fetch_add(nb, std::memory_order_relaxed);
+            my_out.push_back({bucket, std::string(stripped), std::move(ready)});
+            routed.fetch_add(1, std::memory_order_relaxed);
         }
-        const auto t0 = clk::now();
-        const torch::Tensor& ready = file->materialize_ready(key, target_dtype);
-        const auto t1 = clk::now();
-        const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-        const std::size_t nb = static_cast<std::size_t>(ready.nbytes());
-        if (bucket == &out.unet)       { pc_unet.ms   += dms; ++pc_unet.params;   pc_unet.bytes   += nb; }
-        else if (bucket == &out.clip_l) { pc_clip_l.ms += dms; ++pc_clip_l.params; pc_clip_l.bytes += nb; }
-        else if (bucket == &out.clip_g) { pc_clip_g.ms += dms; ++pc_clip_g.params; pc_clip_g.bytes += nb; }
-        else                           { pc_vae.ms    += dms; ++pc_vae.params;    pc_vae.bytes    += nb; }
-        bucket->insert(std::string(stripped), ready);
-        ++routed;
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (unsigned t = 1; t < n_threads; ++t) threads.emplace_back(worker, t);
+    worker(0);
+    for (auto& th : threads) th.join();
+
+    // Merge phase: serial, microseconds. Weights::insert moves a tensor
+    // into params_; map insertion is the only real cost.
+    for (auto& vec : per_thread) {
+        for (auto& o : vec) {
+            o.bucket->insert(std::move(o.stripped), std::move(o.tensor));
+        }
     }
     const auto t_materialise_end = clk::now();
     (void)component_t0;
 
-    spdlog::info("sdxl_checkpoint[{}]:   stage4 materialise = {} ms total (routed={}, skipped_vae={}, other_top_level={})",
+    spdlog::info("sdxl_checkpoint[{}]:   stage4 materialise = {} ms total ({} threads, routed={}, skipped_vae={}, other_top_level={})",
                  stem,
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_materialise_end - t_materialise_begin).count(),
-                 routed, skipped_vae, skipped_no_prefix);
-    spdlog::info("sdxl_checkpoint[{}]:     unet   {} params, {:.1f} MiB, {} ms ({:.1f} MiB/s)",
-                 stem, pc_unet.params, pc_unet.bytes / (1024.0 * 1024.0),
-                 pc_unet.ms,
-                 pc_unet.ms > 0 ? (pc_unet.bytes / (1024.0 * 1024.0)) / (pc_unet.ms / 1000.0) : 0.0);
-    spdlog::info("sdxl_checkpoint[{}]:     clip_l {} params, {:.1f} MiB, {} ms",
-                 stem, pc_clip_l.params, pc_clip_l.bytes / (1024.0 * 1024.0), pc_clip_l.ms);
-    spdlog::info("sdxl_checkpoint[{}]:     clip_g {} params, {:.1f} MiB, {} ms",
-                 stem, pc_clip_g.params, pc_clip_g.bytes / (1024.0 * 1024.0), pc_clip_g.ms);
+                 n_threads,
+                 routed.load(), skipped_vae.load(), skipped_no_prefix.load());
+    spdlog::info("sdxl_checkpoint[{}]:     unet   {} params, {:.1f} MiB, {} ms aggregate CPU",
+                 stem, pc_unet.params.load(),
+                 pc_unet.bytes.load() / (1024.0 * 1024.0), pc_unet.ms.load());
+    spdlog::info("sdxl_checkpoint[{}]:     clip_l {} params, {:.1f} MiB, {} ms aggregate CPU",
+                 stem, pc_clip_l.params.load(),
+                 pc_clip_l.bytes.load() / (1024.0 * 1024.0), pc_clip_l.ms.load());
+    spdlog::info("sdxl_checkpoint[{}]:     clip_g {} params, {:.1f} MiB, {} ms aggregate CPU",
+                 stem, pc_clip_g.params.load(),
+                 pc_clip_g.bytes.load() / (1024.0 * 1024.0), pc_clip_g.ms.load());
     if (want_embedded_vae) {
-        spdlog::info("sdxl_checkpoint[{}]:     vae    {} params, {:.1f} MiB, {} ms",
-                     stem, pc_vae.params, pc_vae.bytes / (1024.0 * 1024.0), pc_vae.ms);
+        spdlog::info("sdxl_checkpoint[{}]:     vae    {} params, {:.1f} MiB, {} ms aggregate CPU",
+                     stem, pc_vae.params.load(),
+                     pc_vae.bytes.load() / (1024.0 * 1024.0), pc_vae.ms.load());
     } else {
         spdlog::info("sdxl_checkpoint[{}]:     vae    skipped (standalone override in use)", stem);
     }

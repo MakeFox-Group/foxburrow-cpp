@@ -50,7 +50,16 @@ template <typename T>
 class Cache {
 public:
     using OnEvict = std::function<void(const std::filesystem::path&)>;
-    using Loader  = std::function<std::shared_ptr<const T>()>;
+
+    // The loader receives an early-release callback for the disk-loader
+    // gate. Loaders whose work splits into a serial disk-read phase and a
+    // parallel CPU phase can call `release_gate()` between the two so the
+    // gate doesn't keep other cold loads waiting through the (parallel-
+    // safe) CPU phase. Idempotent — calling release_gate() multiple times
+    // or never calling it are both fine; the cache always releases at the
+    // end of the loader's scope as a safety net.
+    using GateRelease = std::function<void()>;
+    using Loader      = std::function<std::shared_ptr<const T>(GateRelease)>;
 
     explicit Cache(std::size_t max_bytes) : max_bytes_(max_bytes) {}
 
@@ -105,12 +114,18 @@ public:
         // Global disk-loader concurrency gate. At most N (default 3) cold
         // loaders run from disk system-wide; further callers park here.
         // Same-key callers are already parked on the inflight latch above,
-        // so this only bounds DIFFERENT-key concurrent loads. The token
-        // releases automatically when its scope exits (success or throw).
+        // so this only bounds DIFFERENT-key concurrent loads.
+        //
+        // The loader can call the `release_gate` callback early to release
+        // the permit after its serial-disk-read phase, so its parallel-safe
+        // CPU phase (dtype conversion, etc.) doesn't keep other cold loads
+        // waiting. The cache also releases at scope exit as a safety net
+        // (idempotent via the shared_ptr<Token>).
         const auto t_gate_begin = std::chrono::steady_clock::now();
+        auto load_token = std::make_shared<ModelLoaderGate::Token>(
+            model_loader_gate().acquire());
+        const auto t_loader_begin = std::chrono::steady_clock::now();
         {
-            auto load_token = model_loader_gate().acquire();
-            const auto t_loader_begin = std::chrono::steady_clock::now();
             const auto gate_wait_ms = std::chrono::duration_cast<
                 std::chrono::milliseconds>(t_loader_begin - t_gate_begin).count();
             if (gate_wait_ms >= 5) {
@@ -124,8 +139,19 @@ public:
                              model_loader_gate().permits(),
                              model_loader_gate().inflight());
             }
+            // Capture the shared_ptr<Token> by value so the loader can
+            // squirrel the callback away if it wants to. Token::release is
+            // idempotent (no-op after the first call), so spurious extra
+            // calls and the safety-net reset below are both fine.
+            GateRelease release_gate = [load_token,
+                                        path = path]() mutable {
+                load_token->release();
+                spdlog::info("cache: {} released gate permit early "
+                             "(parallel-safe CPU phase begins)",
+                             path.filename().string());
+            };
             try {
-                value = loader();
+                value = loader(release_gate);
             } catch (...) {
                 build_err = std::current_exception();
             }
@@ -135,6 +161,9 @@ public:
             spdlog::info("cache: {} loader returned in {} ms",
                          path.filename().string(), loader_ms);
         }
+        // Safety net — token released here regardless of whether the loader
+        // called release_gate(). Token's destructor is no-op if already released.
+        load_token.reset();
         if (!value && !build_err) {
             build_err = std::make_exception_ptr(
                 std::runtime_error("Cache: loader returned null without throwing"));

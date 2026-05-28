@@ -43,6 +43,7 @@
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <unistd.h>   // write / STDERR_FILENO for the async-signal-safe SIGINT handler
@@ -50,6 +51,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -417,36 +419,74 @@ int main(int argc, char** argv) {
     // mmap (pageable / ARC-backed).
     foxburrow::set_pin_model_cache(ini.caches.pin_model_cache);
 
-    // CUDA context overhead per device.
+    // Per-device VRAM budget anchor: free_post.
     //
-    // The runtime/context overhead is the one irreducible byte count that lives
-    // BELOW the PyTorch caching allocator — getDeviceStats() can't see it
-    // because the context exists before the allocator does. cudaMemGetInfo is
-    // not a safe probe: on Linux it returns system-wide (total − free), so when
-    // another process — even our own previous instance, mid-shutdown — is still
-    // holding VRAM, we attribute that to "our context" and the ledger ends up
-    // with negative budget.
+    // "Start CUDA, then ask the driver how much VRAM is left." We force our
+    // primary context to come up, wait for the card to go quiescent (a
+    // gracefully-restarting predecessor may still be releasing memory), then
+    // read cudaMemGetInfo.free. That number — free_post — already excludes the
+    // CUDA context AND anything another process holds, so the budget is
+    // anchored to reality instead of (total − a-guessed-overhead). Every prior
+    // negative-budget regression came from the latter: cudaMemGetInfo is
+    // system-wide on Linux, so subtracting a modeled context from total folds
+    // in foreign occupants and a constant can't track them. free_post sidesteps
+    // both. ctx is still measured, but only for telemetry.
     //
-    // Treat it as a known per-card-family constant instead. Ada (sm_89) and
-    // Blackwell (sm_120) cards land at ~250–350 MiB after cudaFree(0) on a
-    // quiescent host; we hold 384 MiB as the modeled overhead and let INI
-    // override per host if a particular driver / card combo runs hotter.
-    // Everything else (tensors, cuBLAS workspace, cuDNN workspace, every load)
-    // flows through the caching allocator and gets exact-bytes attribution
-    // from getDeviceStats() — only this one number is modeled, not measured.
-    const std::size_t default_ctx_mib = 384;
-    std::vector<std::size_t> per_device_ctx_bytes(cfg.devices.size(),
-        default_ctx_mib * 1024ULL * 1024ULL);
+    // The CONTEXT is the one byte count below the PyTorch caching allocator
+    // (getDeviceStats can't see it). free_post captures it for free; everything
+    // above the context — tensors, cuBLAS/cuDNN workspace, every load — flows
+    // through the allocator and gets exact per-allocation attribution.
+    std::vector<std::size_t> per_device_free_post(cfg.devices.size(), 0);
+    std::vector<std::size_t> per_device_ctx_bytes(cfg.devices.size(), 0);
     for (std::size_t i = 0; i < cfg.devices.size(); ++i) {
         const auto& dev = cfg.devices[i];
         if (!dev.is_cuda()) continue;
-        // Touch CUDA so the primary context exists by the time later code
-        // calls cudaSetDevice / cublas / cudnn. cudaFree(0) is the documented
-        // idiom for "wake up CUDA without allocating anything."
         cudaSetDevice(dev.index());
-        cudaFree(nullptr);
-        spdlog::info("gpu[{}] CUDA context overhead held at {} MiB (modeled, per-card constant)",
-                     i, default_ctx_mib);
+
+        std::size_t card_total = 0;
+        auto free_now = [&]() -> std::size_t {
+            std::size_t f = 0, t = 0;
+            if (cudaMemGetInfo(&f, &t) != cudaSuccess) return 0;
+            card_total = t;
+            return f;
+        };
+
+        // Quiescence wait: poll until free stops climbing (a dying predecessor
+        // releasing VRAM makes free rise read-to-read). Quiescent = two
+        // consecutive 200ms-apart reads within 64 MiB. Cap ~3s so a genuinely
+        // busy co-tenant card doesn't hang startup — we just measure what's
+        // free at that point, which is correctly conservative.
+        std::size_t prev = free_now();
+        for (int spin = 0; spin < 15; ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            const std::size_t cur = free_now();
+            const std::size_t d = (cur > prev) ? (cur - prev) : (prev - cur);
+            prev = cur;
+            if (d < 64ULL * 1024 * 1024) break;
+        }
+
+        const std::size_t free_before = free_now();
+        void* probe = nullptr;
+        const cudaError_t e = cudaMalloc(&probe, 1);   // forces primary context
+        const std::size_t free_after = free_now();
+        if (probe) cudaFree(probe);
+
+        // free_post = free with our context up. Use free_after (probe still
+        // counted) → a few-MiB-conservative anchor, which is safe.
+        (void)e;
+        per_device_free_post[i] = (free_after > 0) ? free_after : free_before;
+        // Telemetry: bytes the card is NOT giving us = context (+ any foreign
+        // occupant). On a single-tenant card this is the real CUDA context.
+        // (The cudaMalloc(1) probe delta is unreliable for this — the context
+        // is usually already up by now, so the delta reads ~0; total − free_post
+        // is the honest number.)
+        per_device_ctx_bytes[i] = (card_total > per_device_free_post[i])
+            ? (card_total - per_device_free_post[i]) : 0;
+
+        spdlog::info("gpu[{}] free_post={:.0f} MiB (CUDA context up; budget anchor); "
+                     "context+foreign held {:.0f} MiB (telemetry)",
+                     i, per_device_free_post[i] / (1024.0 * 1024.0),
+                     per_device_ctx_bytes[i] / (1024.0 * 1024.0));
     }
 
     // Pinned staging ring — the ONLY pinned host memory in the process when
@@ -554,19 +594,23 @@ int main(int argc, char** argv) {
                      ctx_bytes / (1024.0 * 1024.0));
 
         // Seed the deterministic VRAM ledger budget for this device's
-        // registry. Overhead is the CUDA context only — the cuDNN workspace is
-        // transient and reserved per-stage inside the activation hold, so
-        // folding it into the budget too would double-count it. The safety
-        // margin absorbs allocator fragmentation. After this, all admission /
-        // eviction decisions use the ledger (available_bytes), not a racy
-        // cudaMemGetInfo poll. NOTE: `cfg` was std::move'd into `dispatcher`
-        // above, so reach the registry through the dispatcher (worker index ==
-        // device index == per_device_ctx_bytes index), not via cfg.devices.
+        // registry. The budget is anchored to free_post — the real free VRAM
+        // measured right after our CUDA context came up on a quiescent card —
+        // NOT to (total − a-modeled-overhead). free_post already nets out the
+        // context and any foreign occupant, so admission can never over-promise
+        // VRAM that physically isn't there. Anything WE load after this
+        // (taggers, checkpoints, activations) is counted against the budget as
+        // resident/reserved, so it is not double-subtracted here. The safety
+        // margin absorbs caching-allocator fragmentation. NOTE: `cfg` was
+        // std::move'd into `dispatcher` above, so reach the registry through
+        // the dispatcher (worker index == device index == per_device index).
         if (auto* reg = dispatcher.vram_registry(static_cast<int>(i))) {
             const std::size_t safety_bytes =
                 static_cast<std::size_t>(ini.defaults.vram_safety_margin_mib)
                 * 1024ULL * 1024ULL;
-            reg->set_budget(ctx_bytes, safety_bytes);
+            const std::size_t free_post = (i < per_device_free_post.size())
+                ? per_device_free_post[i] : 0;
+            reg->set_budget(free_post, safety_bytes);
         }
     }
     // Preallocate the per-GPU pinned staging rings — each on its GPU's NUMA

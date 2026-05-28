@@ -266,21 +266,28 @@ public:
     //
     //     available_bytes() = budget_bytes_ − resident_bytes_ − reserved_bytes_
     //
-    //   • budget_bytes_   — usable capacity = total_vram − (CUDA context +
-    //                       cuDNN workspace + safety margin), measured once at
-    //                       startup. Set via set_budget().
+    //   • budget_bytes_   — usable capacity, anchored to the ACTUAL free VRAM
+    //                       measured once at startup right after our CUDA
+    //                       context comes up on a quiescent card (free_post).
+    //                       free_post already nets out the CUDA context AND any
+    //                       foreign occupant, so we don't estimate either — we
+    //                       ask the driver "with CUDA started, how much is
+    //                       left?" Set via set_budget().
     //   • resident_bytes_ — sum of all registered entries (measured at load).
     //   • reserved_bytes_ — transient in-flight activation reservations
     //                       (VRAMReservation handles), released at stage end.
     //
     // cudaMemGetInfo / free_vram() remain ONLY for one-time measurement
-    // (register_entry load delta, startup context probe) and status reporting.
+    // (register_entry load delta, startup free_post probe) and status reporting.
 
-    // Set the deterministic budget. `overhead_bytes` = CUDA context + cuDNN
-    // workspace (already measured at worker startup); `safety_margin_bytes`
-    // absorbs allocator fragmentation + small untracked allocs. budget =
-    // total_vram − overhead − safety. Idempotent; call once per device.
-    void set_budget(std::size_t overhead_bytes, std::size_t safety_margin_bytes);
+    // Set the deterministic budget anchored to real post-context free memory.
+    // `free_post_bytes` = cudaMemGetInfo.free measured at startup AFTER our
+    // primary CUDA context is created, on a quiescent card — it already
+    // excludes the context and any other process's resident bytes, so no
+    // overhead estimate is layered on top. `safety_margin_bytes` absorbs
+    // caching-allocator fragmentation + small untracked allocs (default 0).
+    // budget = free_post − safety. Idempotent; call once per device.
+    void set_budget(std::size_t free_post_bytes, std::size_t safety_margin_bytes);
 
     std::size_t budget_bytes() const;     // usable cap (0 = unset / non-CUDA)
     std::size_t reserved_bytes() const;   // transient in-flight reservations

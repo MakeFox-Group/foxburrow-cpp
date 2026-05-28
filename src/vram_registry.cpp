@@ -686,20 +686,29 @@ std::size_t VRAMRegistry::total_vram() const {
 
 // ---- Deterministic VRAM ledger --------------------------------------------
 
-void VRAMRegistry::set_budget(std::size_t overhead_bytes,
+void VRAMRegistry::set_budget(std::size_t free_post_bytes,
                               std::size_t safety_margin_bytes) {
     if (!device_.is_cuda()) return;
-    const std::size_t total = total_vram();   // static per device; safe one-time read
-    const std::size_t reserved = overhead_bytes + safety_margin_bytes;
+    // Anchor the budget to ACTUAL free memory after CUDA is up, NOT to
+    // total − estimated-overhead. free_post is what the driver reports free
+    // once our primary context exists on a quiescent card, so it already
+    // excludes the context and anything another process holds. Subtracting a
+    // modeled "overhead" on top of total is exactly what produced the
+    // negative-budget regressions: cudaMemGetInfo is system-wide, so an
+    // absolute total−free read folds in foreign occupants, and a hardcoded
+    // context constant can't track them. Asking "with CUDA started, how much
+    // is left?" sidesteps both.
+    const std::size_t total = total_vram();   // telemetry only
     std::unique_lock lk(mu_);
-    budget_bytes_ = (total > reserved) ? (total - reserved) : 0;
-    spdlog::info("[{}] vram-registry: budget set — total={:.0f} MiB "
-                 "− overhead={:.0f} MiB − safety={:.0f} MiB = {:.0f} MiB usable",
+    budget_bytes_ = (free_post_bytes > safety_margin_bytes)
+                  ? (free_post_bytes - safety_margin_bytes) : 0;
+    spdlog::info("[{}] vram-registry: budget set — free_post={:.0f} MiB "
+                 "− safety={:.0f} MiB = {:.0f} MiB usable (card total={:.0f} MiB)",
                  device_.str(),
-                 total / (1024.0 * 1024.0),
-                 overhead_bytes / (1024.0 * 1024.0),
+                 free_post_bytes / (1024.0 * 1024.0),
                  safety_margin_bytes / (1024.0 * 1024.0),
-                 budget_bytes_ / (1024.0 * 1024.0));
+                 budget_bytes_ / (1024.0 * 1024.0),
+                 total / (1024.0 * 1024.0));
 }
 
 std::size_t VRAMRegistry::budget_bytes() const {

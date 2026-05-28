@@ -141,6 +141,38 @@ torch::Tensor time_uniform_sigmas(int steps, const DDPMSchedule& ddpm,
     return torch::cat({sigs, zero}, 0);
 }
 
+torch::Tensor ddim_sigmas(int steps, const DDPMSchedule& ddpm,
+                          torch::Device device)
+{
+    // Mirrors A1111/Forge's `get_timesteps` exactly
+    // (modules/sd_samplers_timesteps.py::CompVisSampler.get_timesteps):
+    //   list(range(0, 1000, 1000 // steps)) + 1, clipped to [0, 999]
+    // For steps that don't divide 1000 evenly (e.g. 30 → c = 33 → 31
+    // timesteps) this returns CEIL(num_ddpm / c) entries, matching A1111's
+    // behaviour. We then REVERSE the list so the sigma trajectory is
+    // decreasing (high noise → low noise) as the rest of foxburrow's
+    // samplers expect, and look up VE sigmas at those DDPM indices from
+    // the model's standard `sigmas` table.
+    if (steps < 1) throw std::invalid_argument("ddim_sigmas: steps >= 1");
+    const int N = DDPMSchedule::num_timesteps;     // 1000
+    const int c = std::max(1, N / steps);
+    std::vector<int64_t> ts;
+    ts.reserve(N / c + 2);
+    for (int v = 0; v < N; v += c) {
+        int t = v + 1;
+        if (t > N - 1) t = N - 1;                  // clip(..., 0, 999)
+        ts.push_back(t);
+    }
+    std::reverse(ts.begin(), ts.end());
+    auto idx  = torch::tensor(ts, torch::TensorOptions().dtype(torch::kLong));
+    auto sigs = ddpm.sigmas.index_select(0, idx).to(torch::kFloat32);
+    if (device != torch::kCPU) sigs = sigs.to(device);
+    // NO trailing zero: A1111 loops `len(timesteps) - 1` times so the
+    // last update lands on alpha_prev[1] = alphas_cumprod[1] (the second
+    // DDPM index, sigma ≈ 0.029), not on alpha_cumprod[0].
+    return sigs;
+}
+
 torch::Tensor build_sigmas_for_sampler(Sampler s, SigmaScheduler sched, int steps,
                                        const DDPMSchedule& ddpm, torch::Device device)
 {
@@ -153,6 +185,13 @@ torch::Tensor build_sigmas_for_sampler(Sampler s, SigmaScheduler sched, int step
     // bright-speckle corruption. A1111 escapes this because it runs UniPC in
     // the model's native VP (alpha/sigma) space; matching that exactly is a
     // separate VP-space port. Karras gives clean, high-quality UniPC output.
+    if (s == Sampler::DDIM) {
+        // A1111/Forge DDIM ignores the scheduler dropdown — it always uses
+        // its own `range(0, 1000, 1000//steps) + 1` uniform discretization
+        // (see modules/sd_samplers_timesteps.py). Linspace / Karras here
+        // would give a different trajectory and a different image.
+        return ddim_sigmas(steps, ddpm, device);
+    }
     if (s == Sampler::UniPC) {
         // UniPC ignores the scheduler dropdown and uses its own schedule (as in
         // A1111/Forge, where UniPC is not a k-diffusion sampler). The faithful
@@ -771,6 +810,73 @@ torch::Tensor sample_unipc(
     return x;
 }
 
+// Faithful 1:1 port of A1111 / Forge / CompVis DDIM, expressed in foxburrow's
+// VE / denoise(x, sigma) → x0 interface.
+//
+// CompVis p_sample_ddim (ldm/models/diffusion/ddim.py:188-202, in VP space):
+//   pred_x0   = (x_vp - sqrt(1 - a_t) * eps) / sqrt(a_t)
+//   dir_xt    = sqrt(1 - a_prev - sigma_t^2) * eps
+//   noise     = sigma_t * randn_like(x)
+//   x_prev_vp = sqrt(a_prev) * pred_x0 + dir_xt + noise
+// with sigma_t = eta * sqrt((1 - a_prev)/(1 - a_t) * (1 - a_t/a_prev))
+// (DDIM η-schedule, util.py:69; eta = 0 → deterministic, eta = 1 → full DDPM).
+//
+// Foxburrow's denoise(x_ve, sigma_ve) returns x0 directly and the rest of
+// the pipeline expects x in VE form. Translating per-step
+// (x_ve = x_vp / sqrt(a), eps = (x_ve - x0) / sigma_ve) gives:
+//   x_prev_ve = pred_x0 + sigma_eff * eps + sigma_noise * z
+//   sigma_eff   = sqrt((1 - a_prev - sigma_t^2) / a_prev)
+//   sigma_noise = sigma_t / sqrt(a_prev)
+// At eta = 0 this collapses to the VE-Euler step (pred_x0 + sigma_prev * eps),
+// so the CompVis update with eta = 0 IS Euler at the same sigmas — but the
+// DDIM schedule (ddim_sigmas above) differs from any k-diffusion schedule, so
+// the trajectory and the produced image differ.
+//
+// Loop count matches A1111 exactly: `for i in range(len(timesteps) - 1)`
+// (sd_samplers_timesteps_impl.py:22). For a length-N sigma trajectory this
+// is N - 1 update steps; the final step lands at the smallest sigma in the
+// trajectory (ddpm.sigmas[1] ≈ 0.029, NOT zero).
+torch::Tensor sample_ddim(
+    const torch::Tensor& x_init,
+    const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator,
+    double eta)
+{
+    auto x = x_init.clone();
+    const int64_t N = sigmas.size(0) - 1;        // = number of DDIM iterations
+    for (int64_t i = 0; i < N; ++i) {
+        const double sigma_t  = sigmas[i].item<double>();
+        const double sigma_p  = sigmas[i + 1].item<double>();
+        // VE → VP alphas: a = 1 / (1 + sigma_ve^2) (same identity as vp_of).
+        const double a_t      = 1.0 / (1.0 + sigma_t * sigma_t);
+        const double a_prev   = 1.0 / (1.0 + sigma_p * sigma_p);
+        // DDIM η-schedule (CompVis util.py:69). For eta = 0 this is exactly
+        // zero — guarded so we skip the sqrt/division and the randn at the
+        // common deterministic case (and avoid float noise where 1 - a_t is
+        // tiny at the trajectory's low-sigma tail).
+        double sigma_d2 = 0.0;
+        if (eta > 0.0) {
+            const double num = (1.0 - a_prev) * (1.0 - a_t / a_prev);
+            const double den = std::max(1.0 - a_t, 1e-30);
+            sigma_d2 = (eta * eta) * (num / den);
+            if (sigma_d2 < 0.0) sigma_d2 = 0.0;  // float-rounding guard
+        }
+        auto denoised = denoise(x, sigma_t);
+        auto eps      = (x - denoised) / sigma_t;
+        const double sigma_eff_sq = std::max(
+            (1.0 - a_prev - sigma_d2) / a_prev, 0.0);
+        const double sigma_eff    = std::sqrt(sigma_eff_sq);
+        x = denoised + sigma_eff * eps;
+        if (sigma_d2 > 0.0) {
+            const double sigma_noise = std::sqrt(sigma_d2 / a_prev);
+            auto z = randn_like_gen(x, generator);
+            x = x + sigma_noise * z;
+        }
+    }
+    return x;
+}
+
 // ---------------------------------------------------------------------------
 // Dispatcher
 // ---------------------------------------------------------------------------
@@ -802,10 +908,12 @@ torch::Tensor sample(
         case Sampler::UniPC:
             return sample_unipc(x_init, sigmas, denoise, /*max_order=*/3);  // A1111 default
         case Sampler::DDIM:
-            // In sigma parameterization with eta=0, DDIM is mathematically
-            // equivalent to deterministic Euler. Alias to keep the user-
-            // facing name available.
-            return sample_euler(x_init, sigmas, denoise);
+            // Always eta = 0 (A1111's `eta_default = 0.0` for the CompVis
+            // sampler family) — overrides the dispatcher's default eta so
+            // pipeline.cpp doesn't have to special-case DDIM. If we ever
+            // plumb ddim_eta through the request, swap this for the
+            // request-supplied value.
+            return sample_ddim(x_init, sigmas, denoise, generator, /*eta=*/0.0);
     }
     throw std::runtime_error("sample: unknown sampler enum");
 }

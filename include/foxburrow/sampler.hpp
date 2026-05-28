@@ -103,8 +103,19 @@ torch::Tensor rescale_zero_terminal_snr_sigmas(const torch::Tensor& sigmas);
 //                  stochastic.
 //   UniPC        — Zhao et al. 2023. Multistep predictor-corrector with
 //                  BH2 parameterization. Stateful (history buffer).
-//   DDIM         — In sigma parameterization with eta=0, mathematically
-//                  equivalent to deterministic Euler. Aliased.
+//   DDIM         — Faithful port of A1111 / Forge / CompVis DDIM. Uses its own
+//                  uniform-discretization timestep schedule (ignoring the
+//                  scheduler dropdown, exactly as A1111 does — A1111 routes
+//                  DDIM through `sd_samplers_timesteps.py::CompVisSampler`,
+//                  not the k-diffusion path), and the canonical CompVis
+//                  per-step update (`p_sample_ddim`) with eta defaulting to
+//                  0.0 (deterministic). At eta=0 the per-step math is
+//                  mathematically equivalent to deterministic Euler at the
+//                  same sigmas, but the SCHEDULE differs (and A1111's loop
+//                  iterates len(timesteps)-1 times, ending at alpha_cumprod[1]
+//                  ≈ 0.029 not at sigma=0), so the trajectory points differ
+//                  and the produced image differs — which is the bug an
+//                  earlier "alias DDIM to Euler" shortcut introduced.
 // ---------------------------------------------------------------------------
 enum class Sampler {
     EulerA,
@@ -180,6 +191,32 @@ torch::Tensor sample_unipc(
     const torch::Tensor& x_init, const torch::Tensor& sigmas,
     const DenoiseFn& denoise,
     int order = 2);
+
+// Faithful A1111/CompVis DDIM step (canonical `p_sample_ddim`), expressed in
+// foxburrow's VE / denoise(x, sigma)→x0 interface. Iterates exactly
+// `sigmas.size(0) - 1` times — matching A1111's
+// `for i in range(len(timesteps) - 1)` — and supports the DDIM stochastic
+// schedule via `eta` (CompVis default 0.0 = deterministic, equivalent to
+// VE Euler at the same sigmas; eta == 1.0 is full-DDPM noise).
+//
+// `sigmas` MUST be the DDIM schedule (length N, no trailing zero; see
+// `ddim_sigmas`). Length N + 1 with a trailing zero would mis-iterate and
+// blow up the eps division at the terminal sigma.
+torch::Tensor sample_ddim(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator = nullptr,
+    double eta = 0.0);
+
+// A1111/CompVis DDIM timestep schedule, converted to VE sigmas. Mirrors
+//   timesteps = clip(range(0, 1000, 1000//N) + 1, 0, 999)
+// from `modules/sd_samplers_timesteps.py::CompVisSampler.get_timesteps`,
+// reversed so sigmas are decreasing (high → low noise). Returns a tensor of
+// length N (NOT N + 1 — no trailing zero), with the smallest entry equal to
+// `ddpm.sigmas[1]` ≈ 0.029 — the alpha_prev[1] = alphas_cumprod[1] landing
+// point A1111's `for i in range(len(timesteps) - 1)` loop terminates at.
+torch::Tensor ddim_sigmas(int steps, const DDPMSchedule& ddpm,
+                          torch::Device device);
 
 // Dispatcher: picks the right sample_*() for `s`. For stochastic samplers,
 // `generator` controls per-step noise; for deterministic ones it's ignored.

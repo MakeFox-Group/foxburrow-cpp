@@ -3,6 +3,7 @@
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/lora.hpp"
+#include "foxburrow/module_bytes.hpp"
 #include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
@@ -142,22 +143,6 @@ std::size_t free_vram_on(torch::Device device) {
     return free_b;
 }
 
-// Sum the byte footprint of every defined parameter + buffer in `m`. Used
-// as a measurement floor for register_load — exact for weights, doesn't
-// count workspace.
-template <typename ModuleHolder>
-std::size_t module_total_bytes(const ModuleHolder& m) {
-    if (!m) return 0;
-    std::size_t total = 0;
-    for (const auto& kv : m->named_parameters(/*recurse=*/true)) {
-        if (kv.value().defined()) total += kv.value().nbytes();
-    }
-    for (const auto& kv : m->named_buffers(/*recurse=*/true)) {
-        if (kv.value().defined()) total += kv.value().nbytes();
-    }
-    return total;
-}
-
 }  // namespace
 
 ComponentManager::ComponentManager(torch::Device device,
@@ -268,7 +253,7 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
                                                     UnloadFn&& unload_fn,
                                                     ModuleSizeFn&& module_size_fn)
 {
-    const auto before = free_vram_on(device_);
+    const auto before = allocated_bytes_on(device_);
     std::unordered_set<VRAMRegistry::Token> active;
     auto add = [&](VRAMRegistry::Token t) {
         if (t != VRAMRegistry::kInvalidToken) active.insert(t);
@@ -279,19 +264,24 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
         load_fn();
         return 0;
     });
+    if (device_.is_cuda()) {
+        c10::cuda::CUDAGuard g(device_);
+        torch::cuda::synchronize(device_.index());
+    }
 
-    const auto after = free_vram_on(device_);
+    const auto after = allocated_bytes_on(device_);
     // Two independent measurements:
-    //   delta_bytes  — change in cudaMemGetInfo's free count. Captures the
-    //                  full footprint INCLUDING any cuDNN workspace the
-    //                  loader baked in. Can UNDER-report when concurrent
-    //                  allocs from other threads happened during the load.
-    //   module_bytes — sum of all parameter + buffer tensor sizes. Exact
-    //                  measurement of the weights resident — but doesn't
-    //                  count workspace or extra cuDNN scratch.
-    // We take the MAX so the entry's `bytes` is never below either floor.
+    //   delta_bytes  — change in the caching allocator's per-process
+    //                  allocated_bytes. EXACT for our process (no system-wide
+    //                  cudaMemGetInfo race), and rises by exactly the tensor
+    //                  footprint the load handed the module. Can under-report
+    //                  only if the loader freed scratch back into the pool
+    //                  before we read (caught by the floor below).
+    //   module_bytes — distinct storage bytes of every param + buffer on this
+    //                  device (resident_module_bytes). Exact weight floor.
+    // Take the MAX so the entry's `bytes` is never below either.
     const std::size_t delta_bytes =
-        (before > after) ? (before - after) : 0;
+        (after > before) ? (after - before) : 0;
     const std::size_t module_bytes = module_size_fn();
     const std::size_t measured = std::max(delta_bytes, module_bytes);
 
@@ -326,13 +316,13 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
                     tok_clip_l_ = VRAMRegistry::kInvalidToken;
                 }
             },
-            [this]{ return module_total_bytes(clip_l_); });
+            [this]{ return resident_module_bytes(*clip_l_, device_); });
         clip_l_loaded_ = true;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
         spdlog::info("[{}] loaded CLIP-L ({}) in {} ms ({:.1f} MiB)",
                      device_.str(), label_, ms,
-                     module_total_bytes(clip_l_) / (1024.0 * 1024.0));
+                     resident_module_bytes(*clip_l_, device_) / (1024.0 * 1024.0));
     }
     if (tok_clip_l_) registry_->touch(tok_clip_l_);
     return clip_l_;
@@ -360,13 +350,13 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
                     tok_clip_g_ = VRAMRegistry::kInvalidToken;
                 }
             },
-            [this]{ return module_total_bytes(clip_g_); });
+            [this]{ return resident_module_bytes(*clip_g_, device_); });
         clip_g_loaded_ = true;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
         spdlog::info("[{}] loaded CLIP-G ({}) in {} ms ({:.1f} MiB)",
                      device_.str(), label_, ms,
-                     module_total_bytes(clip_g_) / (1024.0 * 1024.0));
+                     resident_module_bytes(*clip_g_, device_) / (1024.0 * 1024.0));
     }
     if (tok_clip_g_) registry_->touch(tok_clip_g_);
     return clip_g_;
@@ -394,13 +384,13 @@ SDXLUNet& ComponentManager::get_unet() {
                     tok_unet_ = VRAMRegistry::kInvalidToken;
                 }
             },
-            [this]{ return module_total_bytes(unet_); });
+            [this]{ return resident_module_bytes(*unet_, device_); });
         unet_loaded_ = true;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
         spdlog::info("[{}] loaded UNet ({}) in {} ms ({:.1f} MiB)",
                      device_.str(), label_, ms,
-                     module_total_bytes(unet_) / (1024.0 * 1024.0));
+                     resident_module_bytes(*unet_, device_) / (1024.0 * 1024.0));
     }
     if (tok_unet_) registry_->touch(tok_unet_);
     return unet_;

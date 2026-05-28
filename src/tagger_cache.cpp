@@ -2,6 +2,7 @@
 
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/jtp3.hpp"
+#include "foxburrow/module_bytes.hpp"
 #include "foxburrow/safetensors.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
@@ -14,13 +15,17 @@ namespace foxburrow {
 
 namespace {
 
-// Sum the byte size of all parameters in a torch::nn::Module subtree.
+// Exact resident weight footprint of an already-loaded tagger module, on
+// whatever device its parameters currently live on. The tagger runs no forward
+// during load, so its weights ARE its load footprint; the forward's transient
+// workspace is accounted separately via reserve_pinned_workspace.
 template <typename Module>
-std::size_t module_parameter_bytes(const Module& m) {
-    std::size_t b = 0;
-    for (const auto& p : m->parameters()) b += p.nbytes();
-    for (const auto& p : m->buffers())    b += p.nbytes();
-    return b;
+std::size_t loaded_module_bytes(const Module& m) {
+    torch::Device dev = torch::kCPU;
+    for (const auto& p : m->parameters()) {
+        if (p.defined()) { dev = p.device(); break; }
+    }
+    return resident_module_bytes(*m, dev);
 }
 
 }  // namespace
@@ -29,7 +34,7 @@ std::size_t module_parameter_bytes(const Module& m) {
 
 PILOT2Tagger::PILOT2Tagger(LoadedTagger&& inner)
     : model_(std::move(inner.model)), tags_(std::move(inner.tags)) {
-    bytes_ = module_parameter_bytes(model_);
+    bytes_ = loaded_module_bytes(model_);
 }
 
 torch::Tensor PILOT2Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
@@ -50,7 +55,7 @@ torch::Tensor PILOT2Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
 
 JTP3Tagger::JTP3Tagger(LoadedJTP3&& inner)
     : model_(std::move(inner.model)), tags_(std::move(inner.tags)) {
-    bytes_ = module_parameter_bytes(model_);
+    bytes_ = loaded_module_bytes(model_);
 }
 
 torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,

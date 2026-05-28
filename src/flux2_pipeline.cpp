@@ -9,6 +9,7 @@
 
 #include "foxburrow/flux2_dit.hpp"
 #include "foxburrow/flux2_vae.hpp"
+#include "foxburrow/module_bytes.hpp"
 #include "foxburrow/noise_blend.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
@@ -116,8 +117,14 @@ struct Flux2Pipeline::Impl {
         }
     }
 
+    // DECLARED footprint — sums EVERY param/buffer regardless of device,
+    // including the streamed blocks that sit CPU-resident until the sample()
+    // forward pages them in. Used as a deliberate over-reserve for the
+    // streaming Qwen3/DiT (TODO: replace with resident-head/tail +
+    // streaming-peak math like zimage's register_zimage_bytes). The
+    // fully-resident VAE uses resident_module_bytes instead.
     template <typename Module>
-    static std::size_t module_bytes(const Module& m) {
+    static std::size_t declared_module_bytes(const Module& m) {
         if (!m) return 0;
         std::size_t total = 0;
         for (const auto& kv : m->named_parameters(/*recurse=*/true)) {
@@ -232,7 +239,7 @@ struct Flux2Pipeline::Impl {
 
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        const auto bytes = module_bytes(qwen);
+        const auto bytes = declared_module_bytes(qwen);
         spdlog::info("[{}] Flux2 Qwen3-8B loaded in {} ms ({:.1f} MiB resident)",
                      device.str(), ms, bytes / (1024.0 * 1024.0));
         tok_qwen = register_flux2_bytes("qwen3_8b", "klein-9b",
@@ -285,7 +292,7 @@ struct Flux2Pipeline::Impl {
         dit_loaded = true;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        const auto bytes = module_bytes(dit);
+        const auto bytes = declared_module_bytes(dit);
         spdlog::info("[{}] Flux2 DiT loaded in {} ms ({:.1f} MiB resident, "
                      "blocks streamed)", device.str(), ms,
                      bytes / (1024.0 * 1024.0));
@@ -308,9 +315,13 @@ struct Flux2Pipeline::Impl {
             spdlog::warn("Flux2 VAE missing: {}", m);
         }
         vae_loaded = true;
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard g(device);
+            torch::cuda::synchronize(device.index());
+        }
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        const auto bytes = module_bytes(vae);
+        const auto bytes = resident_module_bytes(*vae, device);
         spdlog::info("[{}] Flux2 VAE loaded in {} ms ({:.1f} MiB)",
                      device.str(), ms, bytes / (1024.0 * 1024.0));
         tok_vae = register_flux2_bytes("flux2_vae", "klein-9b",

@@ -1,6 +1,7 @@
 #include "foxburrow/vae_cache.hpp"
 
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/module_bytes.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/weights.hpp"
@@ -15,19 +16,6 @@
 namespace foxburrow {
 
 namespace {
-
-template <typename Module>
-std::size_t module_total_bytes(const Module& m) {
-    if (!m) return 0;
-    std::size_t total = 0;
-    for (const auto& kv : m->named_parameters(/*recurse=*/true)) {
-        if (kv.value().defined()) total += kv.value().nbytes();
-    }
-    for (const auto& kv : m->named_buffers(/*recurse=*/true)) {
-        if (kv.value().defined()) total += kv.value().nbytes();
-    }
-    return total;
-}
 
 void allocate_storage_on(torch::nn::Module& m,
                          torch::Device dev,
@@ -48,14 +36,6 @@ void allocate_storage_on(torch::nn::Module& m,
         t.set_data(at::empty(t.sizes(),
                              at::TensorOptions().device(dev).dtype(target)));
     }
-}
-
-std::size_t free_vram_on(torch::Device device) {
-    if (!device.is_cuda()) return SIZE_MAX;
-    c10::cuda::CUDAGuard guard(device);
-    std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
-    return free_b;
 }
 
 }  // namespace
@@ -172,7 +152,12 @@ LoadedVAE VAECache::load_or_get_internal(
                  label, subkind);
 
     AutoencoderKL model(/*include_encoder=*/true);
-    const auto before = free_vram_on(device);
+    // Bracket the load with the caching allocator's per-process allocated_bytes
+    // counter (NOT cudaMemGetInfo, which is system-wide and races other procs).
+    // allocated_bytes RISES as the load hands tensors to the module, so the
+    // delta is after − before. Floor it with the exact storage footprint so a
+    // pool that already had free blocks (delta < real weights) can't undercount.
+    const auto before = allocated_bytes_on(device);
     allocate_storage_on(*model, device, vae_dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
@@ -183,10 +168,10 @@ LoadedVAE VAECache::load_or_get_internal(
         c10::cuda::CUDAGuard g(device);
         torch::cuda::synchronize(device.index());
     }
-    const auto after = free_vram_on(device);
+    const auto after = allocated_bytes_on(device);
 
-    const std::size_t delta_bytes  = (before > after) ? (before - after) : 0;
-    const std::size_t module_bytes = module_total_bytes(model);
+    const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
+    const std::size_t module_bytes = resident_module_bytes(*model, device);
     const std::size_t measured     = std::max(delta_bytes, module_bytes);
 
     spdlog::info("  [VAECache] loaded {} params, {} buffers ({:.1f} MiB on {}) "

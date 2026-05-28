@@ -2,6 +2,7 @@
 
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/flow_match_sampler.hpp"
+#include "foxburrow/module_bytes.hpp"
 #include "foxburrow/noise_blend.hpp"
 #include "foxburrow/flux_vae.hpp"
 #include "foxburrow/progress.hpp"
@@ -261,21 +262,6 @@ struct ZImagePipeline::Impl {
             c10::cuda::CUDACachingAllocator::emptyCache();
         }
     }
-    // Sum every defined parameter + buffer byte count in a torch::nn module.
-    template <typename Module>
-    static std::size_t module_bytes(const Module& m) {
-        if (!m) return 0;
-        std::size_t total = 0;
-        for (const auto& kv : m->named_parameters(/*recurse=*/true)) {
-            if (kv.value().defined() && kv.value().device() == kv.value().device())
-                total += kv.value().nbytes();
-        }
-        for (const auto& kv : m->named_buffers(/*recurse=*/true)) {
-            if (kv.value().defined())
-                total += kv.value().nbytes();
-        }
-        return total;
-    }
     void unload_qwen() {
         if (qwen_loaded) {
             spdlog::info("[{}] unloading Qwen3", device.str());
@@ -315,7 +301,12 @@ struct ZImagePipeline::Impl {
                                         const Module& m,
                                         std::function<void()> unload_hook)
     {
-        return register_zimage_bytes(subkind, label, module_bytes(m),
+        // Fully-resident components (flux VAE) only. Streaming components
+        // (Qwen3, S3-DiT) use register_zimage_bytes with file-byte math —
+        // resident_module_bytes would over-count their declared-but-streamed
+        // params. Exact storage footprint, deduped, on this device.
+        const std::size_t bytes = m ? resident_module_bytes(*m, device) : 0;
+        return register_zimage_bytes(subkind, label, bytes,
                                      std::move(unload_hook));
     }
 

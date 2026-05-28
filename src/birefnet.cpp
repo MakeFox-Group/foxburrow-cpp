@@ -1,10 +1,13 @@
 #include "foxburrow/birefnet.hpp"
 
 #include "foxburrow/image_io.hpp"
+#include "foxburrow/module_bytes.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 
+#include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -401,6 +404,9 @@ LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
     auto wf = SafetensorsFile::open(weights_path);
 
     auto model = BiRefNet();
+    // Bracket the on-device materialisation with the caching allocator's
+    // per-process allocated_bytes; floor with the exact storage footprint.
+    const std::size_t alloc_before = allocated_bytes_on(device);
     model->to(device, dtype);
     // libtorch's Module::to(device, dtype) converts EVERY buffer to the new
     // dtype, including integer index buffers. PyTorch's Python equivalent
@@ -435,13 +441,21 @@ LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
         }
     }
     model->eval();
-    spdlog::info("BiRefNet: loaded {} params + {} buffers ({:.1f} MiB) on {} @ {}, unused={}",
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
+    }
+    const std::size_t alloc_after = allocated_bytes_on(device);
+    const std::size_t measured = std::max(
+        (alloc_after > alloc_before) ? (alloc_after - alloc_before) : std::size_t{0},
+        resident_module_bytes(*model, device));
+    spdlog::info("BiRefNet: loaded {} params + {} buffers ({:.1f} MiB resident) on {} @ {}, unused={}",
                  stats.params_loaded, stats.buffers_loaded,
-                 stats.bytes_copied / (1024.0 * 1024.0),
+                 measured / (1024.0 * 1024.0),
                  device.str(), c10::toString(dtype), stats.unused.size());
     LoadedBiRefNet out;
     out.model = model;
-    out.bytes = stats.bytes_copied;
+    out.bytes = measured;
     return out;
 }
 

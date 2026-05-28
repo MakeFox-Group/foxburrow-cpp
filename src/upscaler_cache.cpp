@@ -1,11 +1,13 @@
 #include "foxburrow/upscaler_cache.hpp"
 
+#include "foxburrow/module_bytes.hpp"
 #include "foxburrow/realesrgan.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <set>
 
 namespace foxburrow {
@@ -25,19 +27,6 @@ bool slot_on_device(const std::string& key, torch::Device device) {
     auto suffix = "|" + device.str();
     return key.size() >= suffix.size() &&
            key.compare(key.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
-std::size_t net_bytes(const RRDBNet& net) {
-    std::size_t b = 0;
-    if (net) {
-        for (const auto& kv : net->named_parameters(/*recurse=*/true)) {
-            if (kv.value().defined()) b += kv.value().nbytes();
-        }
-        for (const auto& kv : net->named_buffers(/*recurse=*/true)) {
-            if (kv.value().defined()) b += kv.value().nbytes();
-        }
-    }
-    return b;
 }
 
 }  // namespace
@@ -126,6 +115,9 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
 
     UpscalerSlot slot;
     slot.net = build_rrdbnet_from_pth(path);
+    // Bracket the on-device materialisation with the allocator's per-process
+    // allocated_bytes counter; floor with the exact storage footprint.
+    const auto before_bytes = allocated_bytes_on(device);
     slot.net->to(device);
     slot.net->eval();
     if (device.is_cuda()) {
@@ -136,9 +128,15 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
                     kv.value().contiguous(at::MemoryFormat::ChannelsLast));
             }
         }
+        c10::cuda::CUDAGuard g(device);
+        torch::cuda::synchronize(device.index());
     }
-    spdlog::info("UpscalerCache: loaded {} on {} (fp16, channels_last)",
-                 name, device.str());
+    const auto after_bytes = allocated_bytes_on(device);
+    const std::size_t measured = std::max(
+        (after_bytes > before_bytes) ? (after_bytes - before_bytes) : std::size_t{0},
+        resident_module_bytes(*slot.net, device));
+    spdlog::info("UpscalerCache: loaded {} on {} (fp16, channels_last, {:.1f} MiB)",
+                 name, device.str(), measured / (1024.0 * 1024.0));
 
     // Register the libtorch RRDBNet with the per-device VRAMRegistry so it
     // shows up in /vram and participates in cross-cache LRU + placement.
@@ -148,7 +146,7 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
         re.family  = "upscaler";
         re.subkind = "rrdbnet";
         re.label   = name;
-        re.bytes   = net_bytes(slot.net);
+        re.bytes   = measured;
         re.pinned  = is_pinned;
         re.unload  = [this, k]() {
             std::unique_lock wl(mu_);
@@ -181,7 +179,7 @@ std::size_t UpscalerCache::bytes_on_device(torch::Device device) const {
     std::size_t total = 0;
     for (const auto& [key, slot] : by_key_) {
         if (!slot_on_device(key, device)) continue;
-        total += net_bytes(slot.net);
+        total += (slot.net ? resident_module_bytes(*slot.net, device) : std::size_t{0});
     }
     return total;
 }
@@ -194,10 +192,10 @@ std::size_t UpscalerCache::evict_from(torch::Device device) {
         if (!slot_on_device(key, device)) continue;
         const bool slot_pinned = pinned_.count(key) > 0;
         if (slot_pinned) {
-            skipped_pinned += net_bytes(slot.net);
+            skipped_pinned += (slot.net ? resident_module_bytes(*slot.net, device) : std::size_t{0});
             continue;
         }
-        freed += net_bytes(slot.net);
+        freed += (slot.net ? resident_module_bytes(*slot.net, device) : std::size_t{0});
         slot.net = RRDBNet{nullptr};
     }
     {

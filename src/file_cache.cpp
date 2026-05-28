@@ -210,6 +210,20 @@ std::size_t FileCache::entry_count() const {
     return entries_.size();
 }
 
+std::vector<FileCache::EntryInfo> FileCache::resident_entries() const {
+    std::lock_guard lock(mu_);
+    std::vector<EntryInfo> out;
+    out.reserve(entries_.size());
+    std::size_t pos = 0;
+    for (const auto& k : lru_) {
+        auto it = entries_.find(k);
+        if (it == entries_.end()) { ++pos; continue; }
+        out.push_back({it->second.path, it->second.size_bytes, pos});
+        ++pos;
+    }
+    return out;
+}
+
 std::vector<std::string> FileCache::resident_labels() const {
     std::lock_guard lock(mu_);
     std::vector<std::string> out;

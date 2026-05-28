@@ -2,6 +2,7 @@
 
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
@@ -3133,6 +3134,61 @@ go.addEventListener('click', async () => {
                     arr.push_back(std::move(j));
                 }
                 if (!write_json(arr)) break;
+                if (!req.keep_alive()) break;
+                continue;
+            }
+
+
+            // === GET /host_cache — what's currently in system RAM ===
+            // Returns each model-file cache the daemon owns: the typed
+            // Cache<SDXLCheckpoint> (the new SDXL hot path — entries are
+            // Weights bags in pageable heap, source file already closed)
+            // and the legacy FileCaches for checkpoints (Z-Image/Flux2),
+            // LoRAs, and standalone VAEs (mmap-backed). Each entry is
+            // listed in LRU order (lru_position 0 = MRU, last = next
+            // eviction victim). Also reports the global disk-loader gate
+            // (permits cap + in-flight) so operators can see whether
+            // cold loads are queueing on the storage pool.
+            if (req.method() == http::verb::get && path_only == "/host_cache") {
+                auto emit_cache_t = [](auto& cache, const char* name,
+                                       const char* kind, const char* family) {
+                    nlohmann::json j;
+                    j["name"]            = name;
+                    j["kind"]            = kind;     // "typed" | "file"
+                    j["family"]          = family;   // "sdxl" | "zimage_flux2_misc" | "lora" | "vae_standalone"
+                    j["resident_bytes"]  = cache.resident_bytes();
+                    j["max_bytes"]       = cache.max_bytes();
+                    j["entry_count"]     = cache.entry_count();
+                    nlohmann::json ents = nlohmann::json::array();
+                    for (const auto& e : cache.resident_entries()) {
+                        ents.push_back({
+                            {"path",         e.path.string()},
+                            {"label",        e.path.stem().string()},
+                            {"size_bytes",   e.size_bytes},
+                            {"lru_position", e.lru_position},
+                        });
+                    }
+                    j["entries"] = std::move(ents);
+                    return j;
+                };
+
+                nlohmann::json caches = nlohmann::json::array();
+                caches.push_back(emit_cache_t(dispatcher.sdxl_checkpoint_cache(),
+                                              "sdxl_checkpoint_cache", "typed", "sdxl"));
+                caches.push_back(emit_cache_t(dispatcher.checkpoint_cache(),
+                                              "checkpoint_cache", "file", "zimage_flux2_misc"));
+                caches.push_back(emit_cache_t(dispatcher.lora_cache(),
+                                              "lora_cache", "file", "lora"));
+                caches.push_back(emit_cache_t(dispatcher.vae_cache(),
+                                              "vae_cache", "file", "vae_standalone"));
+
+                nlohmann::json out;
+                out["caches"] = std::move(caches);
+                out["loader_gate"] = {
+                    {"permits",  foxburrow::model_loader_gate().permits()},
+                    {"inflight", foxburrow::model_loader_gate().inflight()},
+                };
+                if (!write_json(out)) break;
                 if (!req.keep_alive()) break;
                 continue;
             }

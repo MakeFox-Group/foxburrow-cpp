@@ -64,21 +64,41 @@ SDXLCheckpoint load_sdxl_checkpoint(
     c10::ScalarType target_dtype,
     bool want_embedded_vae)
 {
-    const auto t_start = std::chrono::steady_clock::now();
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](clk::time_point a) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            clk::now() - a).count();
+    };
+
+    const auto t_start = clk::now();
     const int home = numa::current_node();
     const std::string stem = path.stem().string();
 
-    // STEP 1 — open + parse the file. The SafetensorsFile destructor at
-    // the end of this function closes the fd, munmaps the data, and
-    // frees any per-tensor `ready_` entries we built. Nothing the loader
-    // returns retains a handle.
-    auto file = SafetensorsFile::open(path);
+    spdlog::info("sdxl_checkpoint[{}]: load begin (dtype={}, want_embedded_vae={}, home_node={})",
+                 stem,
+                 target_dtype == c10::kHalf  ? "fp16"
+                   : target_dtype == c10::kBFloat16 ? "bf16"
+                   : target_dtype == c10::kFloat ? "fp32" : "?",
+                 want_embedded_vae, home);
 
-    // STEP 2 — construct empty Weights bags. The optional VAE is only
+    // STAGE 1 — open + parse the file. mmap + parse_header() inside
+    // SafetensorsFile::open. The SafetensorsFile destructor at the end
+    // of this function closes the fd, munmaps the data, and frees any
+    // per-tensor `ready_` entries we built. Nothing the loader returns
+    // retains a handle.
+    const auto t_open_begin = clk::now();
+    auto file = SafetensorsFile::open(path);
+    const auto t_open_end = clk::now();
+    spdlog::info("sdxl_checkpoint[{}]:   stage1 open+parse  = {} ms ({} keys, {} MiB on disk)",
+                 stem,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(t_open_end - t_open_begin).count(),
+                 file->keys().size(),
+                 file->file_size() / (1024.0 * 1024.0));
+
+    // STAGE 2 — construct empty Weights bags. The optional VAE is only
     // materialised when the dispatcher hasn't already chosen a standalone
-    // override. Per user directive: "the cache shouldn't give two fucks
-    // about if we're using an embedded VAE or not. If there's no embedded
-    // vae, leave the VAE model null."
+    // override.
+    const auto t_bags_begin = clk::now();
     SDXLCheckpoint out{
         Weights(stem + ".unet",   kPrefixUnet,  target_dtype, home),
         Weights(stem + ".clip_l", kPrefixClipL, target_dtype, home),
@@ -92,19 +112,29 @@ SDXLCheckpoint load_sdxl_checkpoint(
         out.vae.emplace(stem + ".vae", kPrefixVae, target_dtype, home);
     }
 
-    // STEP 3 — markers + metadata (top-level, no component prefix).
+    // STAGE 3 — markers + metadata (top-level, no component prefix).
     out.v_pred   = file->get(kMarkerVPred).has_value();
     out.ztsnr    = file->get(kMarkerZtsnr).has_value();
     out.metadata = file->metadata();
+    const auto t_bags_end = clk::now();
+    spdlog::info("sdxl_checkpoint[{}]:   stage2 init bags    = {} ms",
+                 stem,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(t_bags_end - t_bags_begin).count());
 
-    // STEP 4 — walk every tensor in the file, route by prefix, materialise
-    // at target_dtype. Keys matching no component prefix (the v_pred /
-    // ztsnr markers, anything else) are skipped — markers are already
-    // captured above. Keys matching the VAE prefix are skipped when
-    // `want_embedded_vae` is false.
+    // STAGE 4 — walk every tensor, route by prefix, materialise at
+    // target_dtype. Per-component timings + byte tallies captured so the
+    // log shows where the time goes (typically UNet dominates).
+    auto component_t0 = clk::now();
     std::size_t routed = 0;
     std::size_t skipped_no_prefix = 0;
     std::size_t skipped_vae = 0;
+    struct PerComp {
+        std::int64_t   ms = 0;
+        std::size_t    params = 0;
+        std::size_t    bytes  = 0;
+    };
+    PerComp pc_unet, pc_clip_l, pc_clip_g, pc_vae;
+    const auto t_materialise_begin = clk::now();
     for (const auto& key : file->keys()) {
         Weights* bucket = nullptr;
         std::string_view stripped;
@@ -112,8 +142,6 @@ SDXLCheckpoint load_sdxl_checkpoint(
             key, out.unet, out.clip_l, out.clip_g,
             out.vae ? &*out.vae : nullptr);
         if (!bucket) {
-            // Could be a top-level marker, kohya-bolted-on, or the
-            // embedded VAE we're explicitly skipping.
             if (!want_embedded_vae &&
                 starts_with(key, std::string_view{kPrefixVae})) {
                 ++skipped_vae;
@@ -122,24 +150,50 @@ SDXLCheckpoint load_sdxl_checkpoint(
             }
             continue;
         }
-        // materialize_ready produces a malloc'd, dtype-converted,
-        // contiguous CPU tensor independent of the mmap (the
-        // implementation does raw.clone() or raw.to(dtype).contiguous()
-        // — see src/safetensors.cpp:407-409). We move it into the
-        // Weights bag; it outlives the SafetensorsFile destructor that
-        // runs when `file` goes out of scope.
+        const auto t0 = clk::now();
         const torch::Tensor& ready = file->materialize_ready(key, target_dtype);
+        const auto t1 = clk::now();
+        const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        const std::size_t nb = static_cast<std::size_t>(ready.nbytes());
+        if (bucket == &out.unet)       { pc_unet.ms   += dms; ++pc_unet.params;   pc_unet.bytes   += nb; }
+        else if (bucket == &out.clip_l) { pc_clip_l.ms += dms; ++pc_clip_l.params; pc_clip_l.bytes += nb; }
+        else if (bucket == &out.clip_g) { pc_clip_g.ms += dms; ++pc_clip_g.params; pc_clip_g.bytes += nb; }
+        else                           { pc_vae.ms    += dms; ++pc_vae.params;    pc_vae.bytes    += nb; }
         bucket->insert(std::string(stripped), ready);
         ++routed;
     }
+    const auto t_materialise_end = clk::now();
+    (void)component_t0;
 
-    // STEP 5 — finalise the bags (computes bytes_).
+    spdlog::info("sdxl_checkpoint[{}]:   stage4 materialise = {} ms total (routed={}, skipped_vae={}, other_top_level={})",
+                 stem,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(t_materialise_end - t_materialise_begin).count(),
+                 routed, skipped_vae, skipped_no_prefix);
+    spdlog::info("sdxl_checkpoint[{}]:     unet   {} params, {:.1f} MiB, {} ms ({:.1f} MiB/s)",
+                 stem, pc_unet.params, pc_unet.bytes / (1024.0 * 1024.0),
+                 pc_unet.ms,
+                 pc_unet.ms > 0 ? (pc_unet.bytes / (1024.0 * 1024.0)) / (pc_unet.ms / 1000.0) : 0.0);
+    spdlog::info("sdxl_checkpoint[{}]:     clip_l {} params, {:.1f} MiB, {} ms",
+                 stem, pc_clip_l.params, pc_clip_l.bytes / (1024.0 * 1024.0), pc_clip_l.ms);
+    spdlog::info("sdxl_checkpoint[{}]:     clip_g {} params, {:.1f} MiB, {} ms",
+                 stem, pc_clip_g.params, pc_clip_g.bytes / (1024.0 * 1024.0), pc_clip_g.ms);
+    if (want_embedded_vae) {
+        spdlog::info("sdxl_checkpoint[{}]:     vae    {} params, {:.1f} MiB, {} ms",
+                     stem, pc_vae.params, pc_vae.bytes / (1024.0 * 1024.0), pc_vae.ms);
+    } else {
+        spdlog::info("sdxl_checkpoint[{}]:     vae    skipped (standalone override in use)", stem);
+    }
+
+    // STAGE 5 — finalise the bags (computes bytes_).
+    const auto t_finalize_begin = clk::now();
     out.unet.finalize();
     out.clip_l.finalize();
     out.clip_g.finalize();
     if (out.vae) out.vae->finalize();
+    spdlog::info("sdxl_checkpoint[{}]:   stage5 finalize    = {} ms",
+                 stem, ms_since(t_finalize_begin));
 
-    // STEP 6 — sanity. If any required component came up empty, fail
+    // STAGE 6 — sanity. If any required component came up empty, fail
     // loudly; a 0-param UNet means the prefix dictionary is out of sync
     // with the file's tensor layout (e.g. someone shipped a non-SDXL
     // checkpoint to this loader).
@@ -157,23 +211,15 @@ SDXLCheckpoint load_sdxl_checkpoint(
         require_nonempty("VAE (first_stage_model.*)", *out.vae);
     }
 
-    const auto t_end = std::chrono::steady_clock::now();
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        t_end - t_start).count();
+    const auto total_ms = ms_since(t_start);
     const double total_mib = out.bytes() / (1024.0 * 1024.0);
 
     spdlog::info(
-        "sdxl_checkpoint: loaded {} ({:.1f} MiB total: unet={:.1f} clip_l={:.1f} "
-        "clip_g={:.1f} vae={:s}) in {} ms — v_pred={} ztsnr={} home_node={} "
-        "[routed={} skipped_vae={} other_top_level={}]",
-        stem, total_mib,
-        out.unet.bytes()   / (1024.0 * 1024.0),
-        out.clip_l.bytes() / (1024.0 * 1024.0),
-        out.clip_g.bytes() / (1024.0 * 1024.0),
-        out.vae ? (std::to_string(out.vae->bytes() / (1024.0 * 1024.0)) + " MiB")
-                : std::string{"(skipped — standalone override in use)"},
-        ms, out.v_pred, out.ztsnr, home,
-        routed, skipped_vae, skipped_no_prefix);
+        "sdxl_checkpoint[{}]: load done — TOTAL {} ms, {:.1f} MiB resident ({:.1f} MiB/s) "
+        "v_pred={} ztsnr={}",
+        stem, total_ms, total_mib,
+        total_ms > 0 ? total_mib / (total_ms / 1000.0) : 0.0,
+        out.v_pred, out.ztsnr);
 
     // `file` drops here — fd closed, mmap freed, ready_ map destroyed.
     // The tensors we moved into the Weights bags are self-owning, so

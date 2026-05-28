@@ -51,6 +51,17 @@ public:
     // VRAM without a disk read. Matches the checkpoint `label` convention used
     // in the /status loaded_models entries, so the bot can score warm vs cold.
     std::vector<std::string> resident_labels() const;
+
+    // Per-entry detail snapshot for /api/v1/host_cache. Shape mirrors
+    // Cache<T>::EntryInfo so the HTTP layer can format both caches the
+    // same way. LRU position 0 = most recently used.
+    struct EntryInfo {
+        std::filesystem::path path;
+        std::size_t           size_bytes;
+        std::size_t           lru_position;
+    };
+    std::vector<EntryInfo> resident_entries() const;
+
     std::size_t max_bytes() const { return max_bytes_; }
     void set_max_bytes(std::size_t b);
 

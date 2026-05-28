@@ -274,14 +274,23 @@ bool sampler_is_stochastic(Sampler s) {
 
 namespace {
 
-// k-diffusion's get_ancestral_step. Returns (sigma_down, sigma_up).
+// Faithful port of k-diffusion's `get_ancestral_step`
+// (k_diffusion/sampling.py:51-58). Returns (sigma_down, sigma_up).
 inline std::pair<double, double>
 get_ancestral_step(double sigma, double sigma_next, double eta) {
+    // k-diffusion's `if not eta: return sigma_to, 0.` — eta == 0 ⇒ pure
+    // deterministic, sigma_up == 0, sigma_down == sigma_next exactly (no
+    // sqrt round-off).
+    if (eta == 0.0) return {sigma_next, 0.0};
     if (sigma_next <= 0.0) return {0.0, 0.0};
     const double sf = sigma;
     const double st = sigma_next;
     const double up_sq = (st * st) * (sf * sf - st * st) / (sf * sf);
-    const double sigma_up = eta * std::sqrt(std::max(0.0, up_sq));
+    double sigma_up = eta * std::sqrt(std::max(0.0, up_sq));
+    // k-diffusion clamps sigma_up ≤ sigma_to (line 56) so the sigma_down sqrt
+    // can't go imaginary at eta > 1. For eta ≤ 1 this is a no-op (the
+    // unclamped value is already ≤ sigma_to by the (1 - (st/sf)²) factor).
+    if (sigma_up > st) sigma_up = st;
     const double sigma_down = std::sqrt(std::max(0.0, st * st - sigma_up * sigma_up));
     return {sigma_down, sigma_up};
 }
@@ -302,20 +311,46 @@ inline double expm1(double x) { return std::expm1(x); }
 // with last==0, and a denoise(x, sigma)→x_denoised function.
 // ---------------------------------------------------------------------------
 
-// Deterministic Euler.
+// Deterministic Euler — faithful port of k-diffusion's `sample_euler`
+// (k_diffusion/sampling.py:117-135), Algorithm 2 of Karras et al. (2022).
+// At A1111's defaults (s_churn=0) this is a pure Euler stepper; s_churn > 0
+// activates the Karras stochastic "churn" pass (inject Gaussian noise to
+// bump σ from σ_i to σ_hat = σ_i·(1+γ), then Euler from σ_hat to σ_{i+1}).
+// s_tmin / s_tmax restrict churn to a sigma window; s_noise is the noise
+// scale (A1111 calls it "sigma noise" in the UI).
 torch::Tensor sample_euler(
     const torch::Tensor& x_init,
     const torch::Tensor& sigmas,
-    const DenoiseFn& denoise)
+    const DenoiseFn& denoise,
+    at::Generator* generator,
+    double s_churn,
+    double s_tmin,
+    double s_tmax,
+    double s_noise)
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
+    const double gamma_cap = std::sqrt(2.0) - 1.0;
     for (int64_t i = 0; i < N; ++i) {
         const double sigma      = sigmas[i].item<double>();
         const double sigma_next = sigmas[i + 1].item<double>();
-        auto denoised = denoise(x, sigma);
-        auto d = (x - denoised) / sigma;
-        x = x + d * (sigma_next - sigma);
+        // Karras churn (k-diff line 123): γ = min(s_churn/(N-1), √2-1) in the
+        // [s_tmin, s_tmax] band, else 0. σ_hat = σ_i·(1+γ); the post-churn x
+        // is x + ε·√(σ_hat² - σ_i²).
+        double sigma_hat = sigma;
+        if (s_churn > 0.0 && sigma >= s_tmin && sigma <= s_tmax) {
+            const double gamma = std::min(s_churn / static_cast<double>(N),
+                                          gamma_cap);
+            sigma_hat = sigma * (1.0 + gamma);
+            if (gamma > 0.0) {
+                auto eps = randn_like_gen(x, generator);
+                const double scale = std::sqrt(sigma_hat * sigma_hat - sigma * sigma);
+                x = x + eps * (scale * s_noise);
+            }
+        }
+        auto denoised = denoise(x, sigma_hat);
+        auto d = (x - denoised) / sigma_hat;
+        x = x + d * (sigma_next - sigma_hat);
     }
     return x;
 }
@@ -346,29 +381,50 @@ torch::Tensor sample_euler_ancestral(
     return x;
 }
 
-// Heun (2nd-order deterministic). Two denoise calls per step except at the
-// terminal step which falls back to Euler.
+// Heun's method (2nd-order deterministic) — faithful port of k-diffusion's
+// `sample_heun` (k_diffusion/sampling.py:158-184), Algorithm 2 of Karras et
+// al. (2022). Two denoise calls per step except at the terminal step, which
+// falls back to Euler. The same Karras churn (s_churn/s_tmin/s_tmax/s_noise)
+// applies as in sample_euler — no-op at A1111's defaults (s_churn=0).
 torch::Tensor sample_heun(
     const torch::Tensor& x_init,
     const torch::Tensor& sigmas,
-    const DenoiseFn& denoise)
+    const DenoiseFn& denoise,
+    at::Generator* generator,
+    double s_churn,
+    double s_tmin,
+    double s_tmax,
+    double s_noise)
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
+    const double gamma_cap = std::sqrt(2.0) - 1.0;
     for (int64_t i = 0; i < N; ++i) {
         const double sigma      = sigmas[i].item<double>();
         const double sigma_next = sigmas[i + 1].item<double>();
-        auto denoised = denoise(x, sigma);
-        auto d = (x - denoised) / sigma;
-        const double dt = sigma_next - sigma;
+        double sigma_hat = sigma;
+        if (s_churn > 0.0 && sigma >= s_tmin && sigma <= s_tmax) {
+            const double gamma = std::min(s_churn / static_cast<double>(N),
+                                          gamma_cap);
+            sigma_hat = sigma * (1.0 + gamma);
+            if (gamma > 0.0) {
+                auto eps = randn_like_gen(x, generator);
+                const double scale = std::sqrt(sigma_hat * sigma_hat - sigma * sigma);
+                x = x + eps * (scale * s_noise);
+            }
+        }
+        auto denoised = denoise(x, sigma_hat);
+        auto d = (x - denoised) / sigma_hat;
+        const double dt = sigma_next - sigma_hat;
         if (sigma_next == 0.0) {
-            // Terminal: Euler step.
+            // Terminal: Euler step (k-diff line 175-176).
             x = x + d * dt;
         } else {
-            // Predict, evaluate at predicted point, average derivatives.
-            auto x_pred = x + d * dt;
-            auto denoised_2 = denoise(x_pred, sigma_next);
-            auto d_2 = (x_pred - denoised_2) / sigma_next;
+            // Heun: predict at σ_next, evaluate, average derivatives
+            // (k-diff line 178-183).
+            auto x_2 = x + d * dt;
+            auto denoised_2 = denoise(x_2, sigma_next);
+            auto d_2 = (x_2 - denoised_2) / sigma_next;
             auto d_prime = (d + d_2) * 0.5;
             x = x + d_prime * dt;
         }
@@ -427,16 +483,24 @@ torch::Tensor sample_dpmpp_2m(
 }
 
 // DPM++ 2M SDE — same multistep predictor as 2M, plus a per-step stochastic
-// noise term scaled by eta*h. Reduces to 2M when eta=0.
+// noise term scaled by eta·h. Reduces to 2M when eta=0.
 //
-// Reference: k-diffusion sample_dpmpp_2m_sde.
+// Reference: k-diffusion sample_dpmpp_2m_sde (sampling.py:610-651), solver
+// type 'midpoint' (A1111's default — line 611 / 644-645). When a
+// BrownianTreeNoiseSampler is supplied, each step's noise comes from a
+// torchsde-compatible Brownian-bridge increment normalised by √|Δσ| — the
+// SAME `noise_sampler(sigmas[i], sigmas[i+1])` call A1111 makes (line 648),
+// so the output is bit-identical at the same user seed. With `noise_sampler`
+// empty (legacy callers, no seed available) we draw independent randn —
+// algorithmically a valid SDE step, but not seed-equivalent to A1111.
 torch::Tensor sample_dpmpp_2m_sde(
     const torch::Tensor& x_init,
     const torch::Tensor& sigmas,
     const DenoiseFn& denoise,
     at::Generator* generator,
     double eta,
-    double s_noise)
+    double s_noise,
+    BrownianNoiseSampler noise_sampler)
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
@@ -468,10 +532,23 @@ torch::Tensor sample_dpmpp_2m_sde(
                 const double r = h_last / h;
                 x = x + (1.0 / (2.0 * r)) * den_coef * (denoised - old_denoised);
             }
-            // Noise injection: x += noise * sigma_next * sqrt(1 - e^{-2*eta*h})
-            auto noise = randn_like_gen(x, generator);
-            const double n_scale = sigma_next * std::sqrt(std::max(0.0, -expm1(-2.0 * eta_h)));
-            x = x + noise * (n_scale * s_noise);
+            // Noise injection: x += noise · σ_next · √(1 - e^{-2η·h})
+            // k-diffusion gates this on `if eta:` (line 647) — don't even
+            // draw a random sample at eta=0, so the RNG stream stays in
+            // step with A1111 / k-diffusion when DPM++ 2M SDE is run at
+            // eta=0 (rare but valid). At eta>0 the noise sample IS NOT
+            // a Brownian bridge — see the comment block above the loop.
+            if (eta > 0.0) {
+                // BrownianTreeNoiseSampler call (k-diff line 648):
+                // `noise_sampler(sigmas[i], sigmas[i+1]) · σ_{i+1} ·
+                //  √(1 - e^{-2η·h}) · s_noise`. Without one we fall back
+                // to independent randn at the same scale.
+                auto noise = noise_sampler
+                    ? noise_sampler(sigma, sigma_next)
+                    : randn_like_gen(x, generator);
+                const double n_scale = sigma_next * std::sqrt(std::max(0.0, -expm1(-2.0 * eta_h)));
+                x = x + noise * (n_scale * s_noise);
+            }
             h_last = h;
         }
         old_denoised = denoised;
@@ -498,7 +575,8 @@ torch::Tensor sample_dpmpp_sde(
     const DenoiseFn& denoise,
     at::Generator* generator,
     double eta,
-    double s_noise)
+    double s_noise,
+    BrownianNoiseSampler noise_sampler)
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
@@ -524,29 +602,36 @@ torch::Tensor sample_dpmpp_sde(
         const double sigma_mid = std::exp(-s);       // full midpoint σ
 
         // --- Step 1: deterministic to σ_down1, then noise back up to σ_mid.
+        // A1111's k-diff sample_dpmpp_sde (sampling.py:569-572) calls
+        // `noise_sampler(sigma_fn(t), sigma_fn(s))` for this — i.e. the
+        // Brownian-bridge increment between σ and σ_mid, normalised by
+        // √|Δσ|. We pass the SAME (σ, σ_mid) pair so the seeded sampler
+        // returns the same noise.
         auto [sd1, su1] = get_ancestral_step(sigma, sigma_mid, eta);
-        // x_2 = (sd1/σ) * x - (sd1/σ - 1) * denoised
-        //     = (sd1/σ) * (x - denoised) + denoised
         const double pre1 = sd1 / sigma;
         auto x_2 = pre1 * (x - denoised) + denoised;
         if (su1 > 0.0) {
-            auto noise1 = randn_like_gen(x, generator);
+            auto noise1 = noise_sampler
+                ? noise_sampler(sigma, sigma_mid)
+                : randn_like_gen(x, generator);
             x_2 = x_2 + noise1 * (su1 * s_noise);
         }
         // Re-denoise at the full midpoint sigma (the post-noise level).
         auto denoised_2 = denoise(x_2, sigma_mid);
 
         // --- Step 2: deterministic to σ_down2, then noise back up to σ_next.
+        // k-diff line 576: `noise_sampler(sigma_fn(t), sigma_fn(t_next))`
+        // — second Brownian-bridge increment, this one over [σ, σ_next].
         auto [sd2, su2] = get_ancestral_step(sigma, sigma_next, eta);
-        // For r=0.5: denoised_d = denoised_2 (fac=1). Kept explicit for any
-        // future r != 0.5 use.
         auto denoised_d = (fac == 1.0)
                         ? denoised_2
                         : ((1.0 - fac) * denoised + fac * denoised_2);
         const double pre2 = sd2 / sigma;
         x = pre2 * (x - denoised_d) + denoised_d;
         if (su2 > 0.0) {
-            auto noise2 = randn_like_gen(x, generator);
+            auto noise2 = noise_sampler
+                ? noise_sampler(sigma, sigma_next)
+                : randn_like_gen(x, generator);
             x = x + noise2 * (su2 * s_noise);
         }
     }
@@ -888,21 +973,55 @@ torch::Tensor sample(
     const DenoiseFn& denoise,
     at::Generator* generator,
     double eta,
-    double s_noise)
+    double s_noise,
+    double s_churn,
+    double s_tmin,
+    double s_tmax)
 {
+    // Build the BrownianTreeNoiseSampler once for the SDE samplers so each
+    // step's noise matches A1111 / k-diffusion at the same user seed. The
+    // `generator->current_seed()` is the seed the caller manual_seed'd with
+    // (the user-supplied per-image seed); BrownianTreeNoiseSampler uses
+    // exactly that integer (k-diff line 80, A1111 sd_samplers_common). When
+    // there's no generator we let the noise sampler pick a random 63-bit
+    // seed (matching k-diff line 72).
+    auto sde_noise_sampler = [&]() -> BrownianNoiseSampler {
+        if (s != Sampler::DPMPP_SDE && s != Sampler::DPMPP_2M_SDE)
+            return {};
+        // k-diff's `sigmas[sigmas > 0].min(), sigmas.max()` (lines 545/617).
+        auto pos = sigmas.masked_select(sigmas.gt(0.0));
+        const double sigma_min = pos.numel() > 0
+            ? pos.min().item<double>() : 0.0;
+        const double sigma_max = sigmas.max().item<double>();
+        std::vector<std::int64_t> seeds;
+        if (generator) {
+            std::int64_t seed = 0;
+            {
+                std::lock_guard<std::mutex> lk(generator->mutex());
+                seed = static_cast<std::int64_t>(generator->current_seed());
+            }
+            seeds.push_back(seed);
+        }
+        return make_brownian_tree_noise_sampler(x_init, sigma_min, sigma_max, seeds);
+    }();
+
     switch (s) {
         case Sampler::EulerA:
             return sample_euler_ancestral(x_init, sigmas, denoise, generator, eta, s_noise);
         case Sampler::Euler:
-            return sample_euler(x_init, sigmas, denoise);
+            return sample_euler(x_init, sigmas, denoise, generator,
+                                s_churn, s_tmin, s_tmax, s_noise);
         case Sampler::Heun:
-            return sample_heun(x_init, sigmas, denoise);
+            return sample_heun(x_init, sigmas, denoise, generator,
+                               s_churn, s_tmin, s_tmax, s_noise);
         case Sampler::DPMPP_2M:
             return sample_dpmpp_2m(x_init, sigmas, denoise);
         case Sampler::DPMPP_2M_SDE:
-            return sample_dpmpp_2m_sde(x_init, sigmas, denoise, generator, eta, s_noise);
+            return sample_dpmpp_2m_sde(x_init, sigmas, denoise, generator,
+                                       eta, s_noise, sde_noise_sampler);
         case Sampler::DPMPP_SDE:
-            return sample_dpmpp_sde(x_init, sigmas, denoise, generator, eta, s_noise);
+            return sample_dpmpp_sde(x_init, sigmas, denoise, generator,
+                                    eta, s_noise, sde_noise_sampler);
         case Sampler::DPMPP_2S_A:
             return sample_dpmpp_2s_ancestral(x_init, sigmas, denoise, generator, eta, s_noise);
         case Sampler::UniPC:

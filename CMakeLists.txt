@@ -184,6 +184,7 @@ add_library(foxburrow_core STATIC
     src/block_prefetcher.cpp
     src/fp8_native.cpp
     src/sampler.cpp
+    src/brownian_tree.cpp
     src/siglip2.cpp
     src/image_io.cpp
     src/jtp3.cpp
@@ -254,6 +255,13 @@ target_compile_options(inspect PRIVATE
 
 add_executable(test_pth src/test_pth.cpp)
 target_link_libraries(test_pth PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+add_executable(test_brownian_tree src/test_brownian_tree.cpp)
+target_link_libraries(test_brownian_tree PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads

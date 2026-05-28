@@ -1,10 +1,12 @@
 #pragma once
 
+#include "foxburrow/brownian_tree.hpp"
 #include "foxburrow/unet.hpp"
 
 #include <torch/torch.h>
 
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -151,9 +153,17 @@ using DenoiseFn = std::function<torch::Tensor(const torch::Tensor& x, double sig
 // Per-sampler functions. The dispatcher `sample(...)` below picks the right
 // one by enum, but they're exported so callers can wire test harnesses
 // directly without going through the enum.
+// Deterministic Euler (Karras et al. 2022, Algorithm 2). With s_churn > 0
+// the optional churn pass adds stochastic noise per step (k-diff line 123);
+// at A1111's defaults (s_churn=0) it's pure Euler and the generator/s_*
+// args are unused.
 torch::Tensor sample_euler(
     const torch::Tensor& x_init, const torch::Tensor& sigmas,
-    const DenoiseFn& denoise);
+    const DenoiseFn& denoise,
+    at::Generator* generator = nullptr,
+    double s_churn = 0.0, double s_tmin = 0.0,
+    double s_tmax = std::numeric_limits<double>::infinity(),
+    double s_noise = 1.0);
 
 torch::Tensor sample_euler_ancestral(
     const torch::Tensor& x_init, const torch::Tensor& sigmas,
@@ -161,25 +171,41 @@ torch::Tensor sample_euler_ancestral(
     at::Generator* generator = nullptr,
     double eta = 1.0, double s_noise = 1.0);
 
+// Heun's method (Karras et al. 2022, Algorithm 2). Same churn parameters as
+// sample_euler; no-op at A1111's defaults.
 torch::Tensor sample_heun(
     const torch::Tensor& x_init, const torch::Tensor& sigmas,
-    const DenoiseFn& denoise);
+    const DenoiseFn& denoise,
+    at::Generator* generator = nullptr,
+    double s_churn = 0.0, double s_tmin = 0.0,
+    double s_tmax = std::numeric_limits<double>::infinity(),
+    double s_noise = 1.0);
 
 torch::Tensor sample_dpmpp_2m(
     const torch::Tensor& x_init, const torch::Tensor& sigmas,
     const DenoiseFn& denoise);
 
+// DPM-Solver++(2M) SDE. Faithful to k-diffusion's sample_dpmpp_2m_sde
+// (sampling.py:610-651) with `solver_type='midpoint'` (A1111's default).
+// The per-step noise sample MUST be a BrownianTreeNoiseSampler increment for
+// byte-identical reproduction with A1111 (k-diff line 618); pass one via
+// `noise_sampler`. With `noise_sampler` empty, falls back to per-step plain
+// randn (algorithmically a valid SDE step but not seed-equivalent to A1111).
 torch::Tensor sample_dpmpp_2m_sde(
     const torch::Tensor& x_init, const torch::Tensor& sigmas,
     const DenoiseFn& denoise,
     at::Generator* generator = nullptr,
-    double eta = 1.0, double s_noise = 1.0);
+    double eta = 1.0, double s_noise = 1.0,
+    BrownianNoiseSampler noise_sampler = {});
 
+// DPM-Solver++(SDE) at r=1/2. Same BrownianTreeNoiseSampler requirement
+// (k-diff line 546) for A1111-byte-identical output.
 torch::Tensor sample_dpmpp_sde(
     const torch::Tensor& x_init, const torch::Tensor& sigmas,
     const DenoiseFn& denoise,
     at::Generator* generator = nullptr,
-    double eta = 1.0, double s_noise = 1.0);
+    double eta = 1.0, double s_noise = 1.0,
+    BrownianNoiseSampler noise_sampler = {});
 
 torch::Tensor sample_dpmpp_2s_ancestral(
     const torch::Tensor& x_init, const torch::Tensor& sigmas,
@@ -219,7 +245,10 @@ torch::Tensor ddim_sigmas(int steps, const DDPMSchedule& ddpm,
                           torch::Device device);
 
 // Dispatcher: picks the right sample_*() for `s`. For stochastic samplers,
-// `generator` controls per-step noise; for deterministic ones it's ignored.
+// `generator` controls per-step noise; for deterministic ones (and DDIM
+// with eta=0) it's ignored. `s_churn / s_tmin / s_tmax` activate the
+// Karras-2022 churn pass on Euler/Heun (k-diff line 123) — A1111 defaults
+// are 0 / 0 / +inf / 1.
 torch::Tensor sample(
     Sampler s,
     const torch::Tensor& x_init,
@@ -227,6 +256,9 @@ torch::Tensor sample(
     const DenoiseFn& denoise,
     at::Generator* generator = nullptr,
     double eta = 1.0,
-    double s_noise = 1.0);
+    double s_noise = 1.0,
+    double s_churn = 0.0,
+    double s_tmin  = 0.0,
+    double s_tmax  = std::numeric_limits<double>::infinity());
 
 }  // namespace foxburrow

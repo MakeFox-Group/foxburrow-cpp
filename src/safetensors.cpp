@@ -408,17 +408,20 @@ const torch::Tensor& SafetensorsFile::materialize_ready(std::string_view key,
         ? raw.clone()
         : raw.to(dtype).contiguous();
 
-    // The bytes now live in `ready` (our malloc'd cache). When we're serving
-    // from the transient mmap (default path — no pinned/resident buffer), drop
-    // this tensor's range from the page cache so the raw file doesn't accumulate
-    // in RAM behind the loaded tensors.
-    if (map_ && fd_ >= 0 && !pinned_buffer_ && !resident_buffer_) {
-        const auto* base = static_cast<const std::byte*>(map_);
-        if (e.data >= base && e.data < base + map_size_) {
-            ::posix_fadvise(fd_, static_cast<off_t>(e.data - base),
-                            static_cast<off_t>(e.bytes), POSIX_FADV_DONTNEED);
-        }
-    }
+    // Let the kernel keep the raw file bytes in the page cache. We used to
+    // POSIX_FADV_DONTNEED them here to avoid double-caching (the parsed
+    // tensors live in `ready_`, so the raw bytes "shouldn't" be needed
+    // again). In practice the double-cache assumption broke whenever the
+    // FileCache LRU evicted this SafetensorsFile — `ready_` died with it,
+    // the next request rebuilt a fresh SafetensorsFile, and every one of
+    // the model's ~1680 tensors faulted into an UNCACHED page from disk.
+    // Concurrent loads on multiple GPUs then serialised on that disk IO and
+    // a 2-second H2D blew up into 70-90 seconds (observed in the prod
+    // /tmp/slow.log: `loaded UNet (...) in 83203 ms` with 4 other GPUs
+    // contending for the same disk). Host RAM (300+ GB on the prod box)
+    // dwarfs the ~5 GB-per-model double-cache; the kernel's page-cache LRU
+    // already handles ageing under real memory pressure. Leaving the
+    // FADV_DONTNEED out is unambiguously the right call.
 
     std::lock_guard<std::mutex> lk(ready_mu_);
     // emplace is a no-op if another thread populated it first; references into

@@ -117,23 +117,30 @@ struct Flux2Pipeline::Impl {
         }
     }
 
-    // DECLARED footprint — sums EVERY param/buffer regardless of device,
-    // including the streamed blocks that sit CPU-resident until the sample()
-    // forward pages them in. Used as a deliberate over-reserve for the
-    // streaming Qwen3/DiT (TODO: replace with resident-head/tail +
-    // streaming-peak math like zimage's register_zimage_bytes). The
-    // fully-resident VAE uses resident_module_bytes instead.
-    template <typename Module>
-    static std::size_t declared_module_bytes(const Module& m) {
-        if (!m) return 0;
+    // Sum the on-disk (serialized) bytes of every file key starting with
+    // `prefix`. Used to size ONE streamed layer/block at its real file dtype
+    // (fp8/nvfp4/bf16) — the basis for the streaming-peak budget. Mirrors
+    // zimage's sum_file_bytes_with_prefix.
+    static std::size_t sum_file_bytes_with_prefix(const SafetensorsFile& f,
+                                                  const std::string& prefix) {
         std::size_t total = 0;
-        for (const auto& kv : m->named_parameters(/*recurse=*/true)) {
-            if (kv.value().defined()) total += kv.value().nbytes();
-        }
-        for (const auto& kv : m->named_buffers(/*recurse=*/true)) {
-            if (kv.value().defined()) total += kv.value().nbytes();
+        for (const auto& k : f.keys()) {
+            if (k.compare(0, prefix.size(), prefix) == 0) {
+                if (auto e = f.get(k)) total += e->bytes;
+            }
         }
         return total;
+    }
+
+    // Streaming footprint = resident head/tail (device-guarded, excludes the
+    // CPU-resident streamed blocks) + (prefetch_depth + 1) × one streamed
+    // block's file bytes. dit_prefetch_depth==0 means auto (BlockPrefetcher
+    // caps ≤ D); assume 2 (→ conc 3) to be defensive, matching zimage.
+    std::size_t streaming_footprint(std::size_t resident_bytes,
+                                    std::size_t one_block_file_bytes) const {
+        const int conc = (dit_prefetch_depth > 0 ? dit_prefetch_depth : 2) + 1;
+        return resident_bytes
+             + static_cast<std::size_t>(conc) * one_block_file_bytes;
     }
 
     void unload_qwen_inner() {
@@ -239,9 +246,18 @@ struct Flux2Pipeline::Impl {
 
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        const auto bytes = declared_module_bytes(qwen);
-        spdlog::info("[{}] Flux2 Qwen3-8B loaded in {} ms ({:.1f} MiB resident)",
-                     device.str(), ms, bytes / (1024.0 * 1024.0));
+        // Real footprint: GPU-resident embed/norm (device-guarded; the streamed
+        // layers sit CPU-side, excluded) + a streaming-peak window for the
+        // layers in flight. NOT the full declared 8B footprint — that would
+        // make the ledger evict Qwen3 after every encode.
+        const std::size_t resident = resident_module_bytes(*qwen, device);
+        const std::size_t layer0 = sum_file_bytes_with_prefix(
+            *bundle.text_encoder, "model.layers.0.");
+        const auto bytes = streaming_footprint(resident, layer0);
+        spdlog::info("[{}] Flux2 Qwen3-8B loaded in {} ms (resident={:.1f} MiB + "
+                     "stream-peak over {:.1f} MiB/layer = {:.1f} MiB)",
+                     device.str(), ms, resident / (1024.0 * 1024.0),
+                     layer0 / (1024.0 * 1024.0), bytes / (1024.0 * 1024.0));
         tok_qwen = register_flux2_bytes("qwen3_8b", "klein-9b",
             bytes, [this]{ unload_qwen_inner(); });
         return qwen;
@@ -292,10 +308,18 @@ struct Flux2Pipeline::Impl {
         dit_loaded = true;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        const auto bytes = declared_module_bytes(dit);
-        spdlog::info("[{}] Flux2 DiT loaded in {} ms ({:.1f} MiB resident, "
-                     "blocks streamed)", device.str(), ms,
-                     bytes / (1024.0 * 1024.0));
+        // Real footprint: GPU-resident head/tail (device-guarded; the streamed
+        // double/single blocks sit CPU-side, excluded) + a streaming-peak
+        // window sized off the LARGER of one double- vs one single-block.
+        const std::size_t resident = resident_module_bytes(*dit, device);
+        const std::size_t db0 = sum_file_bytes_with_prefix(*dit_file, "double_blocks.0.");
+        const std::size_t sb0 = sum_file_bytes_with_prefix(*dit_file, "single_blocks.0.");
+        const std::size_t block0 = std::max(db0, sb0);
+        const auto bytes = streaming_footprint(resident, block0);
+        spdlog::info("[{}] Flux2 DiT loaded in {} ms (resident={:.1f} MiB + "
+                     "stream-peak over {:.1f} MiB/block = {:.1f} MiB, blocks streamed)",
+                     device.str(), ms, resident / (1024.0 * 1024.0),
+                     block0 / (1024.0 * 1024.0), bytes / (1024.0 * 1024.0));
         tok_dit = register_flux2_bytes("flux2_dit", "klein-9b",
             bytes, [this]{ unload_dit_inner(); });
         return dit;

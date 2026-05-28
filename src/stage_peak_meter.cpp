@@ -1,7 +1,7 @@
 #include "foxburrow/stage_peak_meter.hpp"
 
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -10,13 +10,31 @@ namespace foxburrow {
 
 namespace {
 
-// Sample cudaMemGetInfo on `device`, return free bytes (or SIZE_MAX if not CUDA).
-std::size_t free_on(torch::Device device) {
-    if (!device.is_cuda()) return SIZE_MAX;
+// Framework-tracked allocated_bytes.current on `device`. This is the EXACT
+// count of bytes the caching allocator has handed to live tensors / workspaces
+// — cuBLAS workspace, cuDNN workspace, every at::empty — for OUR process.
+// No race against other processes; no contamination from caching-pool growth
+// (reserved_bytes ≠ allocated_bytes); no syscall (it's a struct read).
+std::size_t allocated_on(torch::Device device) {
+    if (!device.is_cuda()) return 0;
     c10::cuda::CUDAGuard guard(device);
-    std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
-    return free_b;
+    auto s = c10::cuda::CUDACachingAllocator::getDeviceStats(device.index());
+    return s.allocated_bytes[0].current;
+}
+
+// Peak allocated_bytes since last resetPeakStats — the high-water mark of
+// framework-tracked allocations in the window.
+std::size_t peak_on(torch::Device device) {
+    if (!device.is_cuda()) return 0;
+    c10::cuda::CUDAGuard guard(device);
+    auto s = c10::cuda::CUDACachingAllocator::getDeviceStats(device.index());
+    return s.allocated_bytes[0].peak;
+}
+
+void reset_peak_on(torch::Device device) {
+    if (!device.is_cuda()) return;
+    c10::cuda::CUDAGuard guard(device);
+    c10::cuda::CUDACachingAllocator::resetPeakStats(device.index());
 }
 
 }  // namespace
@@ -43,9 +61,10 @@ std::size_t StagePeakMeter::predicted_max(const Key& key) const {
     // Worst-case observed peak for this (stage, shape). This — not the EWMA —
     // is the authority for VRAM reservations: it is the largest real demand
     // ever measured for this exact shape, so reserving it can never sit below
-    // a peak we've already seen. The cudaMemGetInfo free-delta the Probe
-    // measures is, if anything, an OVER-estimate (a concurrent stage's alloc
-    // only lowers free → raises the measured peak), so this is conservative.
+    // a peak we've already seen. The Probe reads the allocator's exact
+    // allocated_bytes.peak — only OUR process, only framework-tracked
+    // allocations — so the value is precise (no other-process contamination,
+    // no caching-pool noise).
     std::shared_lock lk(mu_);
     auto it = samples_.find(key);
     if (it == samples_.end()) return 0;
@@ -85,28 +104,31 @@ std::vector<StagePeakMeter::SampleSnapshot> StagePeakMeter::snapshot() const {
 StagePeakMeter::Probe::Probe(StagePeakMeter& meter, Key key)
     : meter_(meter), key_(std::move(key))
 {
-    baseline_free_ = free_on(meter_.device_);
-    min_free_seen_ = baseline_free_;
+    // Baseline = framework-tracked allocated bytes RIGHT NOW. Includes any
+    // tensors still resident from prior stages (which is fine — they don't
+    // count toward THIS stage's peak as long as we reset the peak counter).
+    baseline_allocated_ = allocated_on(meter_.device_);
+    // Rebase the allocator's peak tracker. From here on, peak = max(current).
+    // We read peak in the destructor; (peak − baseline) is the worst-case
+    // transient growth during this stage.
+    reset_peak_on(meter_.device_);
 }
 
 void StagePeakMeter::Probe::sample() {
-    if (!active_) return;
-    const auto cur = free_on(meter_.device_);
-    if (cur < min_free_seen_) min_free_seen_ = cur;
+    // No-op. The allocator's peak counter is continuous and exact; manual
+    // sampling adds nothing. Kept as a callsite hook for compatibility.
 }
 
 std::size_t StagePeakMeter::Probe::consumed_since_start() const {
-    // baseline_free_ minus the lowest-free reading is the worst-case bytes
-    // taken between probe start and now. Avoid negative subtraction if the
-    // baseline was already smaller (other processes allocated externally).
-    return baseline_free_ > min_free_seen_ ? (baseline_free_ - min_free_seen_) : 0;
+    // Worst-case framework-tracked bytes added to OUR process between probe
+    // start and now. Includes activations, cuBLAS/cuDNN workspaces, every
+    // op temporary — anything that flowed through the caching allocator.
+    const std::size_t peak = peak_on(meter_.device_);
+    return peak > baseline_allocated_ ? peak - baseline_allocated_ : 0;
 }
 
 StagePeakMeter::Probe::~Probe() {
     if (!active_) return;
-    // Final sample so the destructor captures any allocation that happened
-    // between the last manual sample() and stage end.
-    sample();
     const std::size_t consumed = consumed_since_start();
     if (consumed > 0) {
         meter_.commit(key_, consumed);

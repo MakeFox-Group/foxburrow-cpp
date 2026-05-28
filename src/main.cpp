@@ -417,29 +417,36 @@ int main(int argc, char** argv) {
     // mmap (pageable / ARC-backed).
     foxburrow::set_pin_model_cache(ini.caches.pin_model_cache);
 
-    // Measure CUDA context overhead per device FIRST — before any pinned-host /
-    // staging-ring allocation, before any cublas/cudnn warm. cudaHostAlloc'd
-    // buffers register a UVA mapping that shows up in cudaMemGetInfo("used") on
-    // Linux; if we measure after the staging ring is configured we get 10–14
-    // GiB of bogus "context" overhead and the deterministic ledger ends up with
-    // negative budget. cudaMalloc(1) forces primary-context creation; the
-    // (total − free) delta immediately after is the pure context footprint.
-    std::vector<std::size_t> per_device_ctx_bytes(cfg.devices.size(), 0);
+    // CUDA context overhead per device.
+    //
+    // The runtime/context overhead is the one irreducible byte count that lives
+    // BELOW the PyTorch caching allocator — getDeviceStats() can't see it
+    // because the context exists before the allocator does. cudaMemGetInfo is
+    // not a safe probe: on Linux it returns system-wide (total − free), so when
+    // another process — even our own previous instance, mid-shutdown — is still
+    // holding VRAM, we attribute that to "our context" and the ledger ends up
+    // with negative budget.
+    //
+    // Treat it as a known per-card-family constant instead. Ada (sm_89) and
+    // Blackwell (sm_120) cards land at ~250–350 MiB after cudaFree(0) on a
+    // quiescent host; we hold 384 MiB as the modeled overhead and let INI
+    // override per host if a particular driver / card combo runs hotter.
+    // Everything else (tensors, cuBLAS workspace, cuDNN workspace, every load)
+    // flows through the caching allocator and gets exact-bytes attribution
+    // from getDeviceStats() — only this one number is modeled, not measured.
+    const std::size_t default_ctx_mib = 384;
+    std::vector<std::size_t> per_device_ctx_bytes(cfg.devices.size(),
+        default_ctx_mib * 1024ULL * 1024ULL);
     for (std::size_t i = 0; i < cfg.devices.size(); ++i) {
         const auto& dev = cfg.devices[i];
         if (!dev.is_cuda()) continue;
+        // Touch CUDA so the primary context exists by the time later code
+        // calls cudaSetDevice / cublas / cudnn. cudaFree(0) is the documented
+        // idiom for "wake up CUDA without allocating anything."
         cudaSetDevice(dev.index());
-        void* p = nullptr;
-        if (cudaMalloc(&p, 1) == cudaSuccess) {
-            std::size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess
-             && total_b > free_b) {
-                per_device_ctx_bytes[i] = total_b - free_b;
-            }
-            cudaFree(p);
-        }
-        spdlog::info("gpu[{}] CUDA context measured at {:.0f} MiB (pre-staging-ring)",
-                     i, per_device_ctx_bytes[i] / (1024.0 * 1024.0));
+        cudaFree(nullptr);
+        spdlog::info("gpu[{}] CUDA context overhead held at {} MiB (modeled, per-card constant)",
+                     i, default_ctx_mib);
     }
 
     // Pinned staging ring — the ONLY pinned host memory in the process when

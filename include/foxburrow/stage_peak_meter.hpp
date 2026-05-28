@@ -1,10 +1,14 @@
 #pragma once
 
-// StagePeakMeter — measures real cudaMemGetInfo deltas around each pipeline
-// stage and keeps an EWMA per (stage_id, shape_hash, device) of the observed
-// peak VRAM demand. Replaces hardcoded activation estimates with measured
-// reality; hardcoded constants exist only as cold-start seeds for unseen
-// (stage, shape) pairs.
+// StagePeakMeter — measures real framework-tracked peak deltas around each
+// pipeline stage and keeps an EWMA per (stage_id, shape_hash, device) of the
+// observed peak VRAM demand. Reads CUDACachingAllocator's allocated_bytes
+// peak counter, NOT cudaMemGetInfo: the framework number is exact for our
+// process (no race against other processes), exact for in-flight pool growth
+// (peak tracks max-since-reset), and exact for cuBLAS / cuDNN workspaces
+// (which flow through the caching allocator). Replaces hardcoded activation
+// estimates with measured reality; hardcoded constants exist only as
+// cold-start seeds for unseen (stage, shape) pairs.
 //
 // Usage:
 //
@@ -17,9 +21,9 @@
 //   const std::size_t want_bytes = mgr.peaks().predicted("sdxl:vae_decode", shape_hash);
 //   ...
 //
-// The meter is per-device because cudaMemGetInfo returns per-device totals;
-// each VRAMRegistry owns one. Probe objects pin to the meter's device for
-// the duration so the syscalls land on the right card from any thread.
+// The meter is per-device because the allocator's stats are per-device; each
+// VRAMRegistry owns one. Probe objects pin to the meter's device for the
+// duration so the allocator queries land on the right card from any thread.
 
 #include <torch/torch.h>
 
@@ -62,10 +66,12 @@ public:
         std::uint64_t observations    = 0;
     };
 
-    // RAII probe — samples cudaMemGetInfo at construction (baseline) and at
-    // destruction (final), and computes the peak delta. Call sample() in the
-    // middle of the stage if you suspect the peak is transient; the highest
-    // mid-stage reading is what gets committed.
+    // RAII probe — at construction, snapshots allocated_bytes.current and
+    // resets the allocator's peak counter on the device. At destruction,
+    // reads allocated_bytes.peak; the delta IS the stage's transient
+    // activation peak in framework-tracked bytes. sample() is a no-op kept
+    // for callsite compatibility — the allocator tracks peak continuously
+    // and accurately, so no manual sampling is needed.
     class Probe {
     public:
         Probe(StagePeakMeter& meter, Key key);
@@ -76,18 +82,18 @@ public:
         Probe(Probe&&) = delete;
         Probe& operator=(Probe&&) = delete;
 
-        // Sample mid-stage. Cheap (one cudaMemGetInfo) — call before/after
-        // any allocation expected to bump the high-water mark.
+        // No-op (kept for callsite compatibility; the allocator's peak
+        // counter is continuous and exact). Safe to remove from callers.
         void sample();
 
-        // Bytes consumed since probe creation, based on the latest sample.
+        // Bytes consumed since probe creation =
+        // allocator.allocated_bytes.peak − baseline_at_probe_start.
         std::size_t consumed_since_start() const;
 
     private:
         StagePeakMeter& meter_;
         Key             key_;
-        std::size_t     baseline_free_ = 0;
-        std::size_t     min_free_seen_ = 0;
+        std::size_t     baseline_allocated_ = 0;
         bool            active_ = true;
     };
 

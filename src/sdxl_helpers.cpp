@@ -109,9 +109,18 @@ torch::Tensor sdxl_vae_decode_to_image(
     const auto vae_cost = vram_cost::resolve(
         mgr.registry().peaks(), vae_key, vae_formula_seed, exact_vae_weights);
     const std::size_t predicted_vae_activations = vae_cost.transient_bytes;
+    // Placement footprint must count the SAME cuDNN workspace the reservation
+    // will hold. ensure_vram_for_stage() adds the CM's cudnn_workspace_bytes()
+    // on top of the activation peak internally, so we mirror that exact value
+    // here (NOT a hardcoded 256 MiB). Before, placement hard-coded 256 while
+    // the reservation used the config-driven cudnn_workspace_bytes(), so any
+    // host that tuned cudnn_workspace_mib made the aux-finder placement and the
+    // actual ledger hold disagree. Reservation hold = activations + workspace;
+    // placement footprint = that + weights (weights must be resident on the
+    // decode card).
+    const std::size_t vae_cudnn_workspace = mgr.cudnn_workspace_bytes();
     const std::size_t predicted_vae_bytes =
-        predicted_vae_activations + exact_vae_weights +
-        256ULL * 1024 * 1024;      // fixed cuDNN workspace reserve (not a guess)
+        predicted_vae_activations + vae_cudnn_workspace + exact_vae_weights;
 
     torch::Device decode_device = mgr.device();
     if (vae_aux_finder) {
@@ -141,6 +150,8 @@ torch::Tensor sdxl_vae_decode_to_image(
         for (auto tok : pre_evict_tokens) {
             mgr.registry().unload(tok);
         }
+        // Pass the activation peak ONLY — ensure_vram_for_stage adds the
+        // CM's cuDNN workspace itself (don't double-count it here).
         vram_hold = mgr.ensure_vram_for_stage(predicted_vae_activations,
                                   {ComponentKind::VAE});
     }

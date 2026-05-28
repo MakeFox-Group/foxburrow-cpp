@@ -110,6 +110,15 @@ struct CachesConfig {
     // one shared loader. This cap bounds DIFFERENT-key concurrent cold
     // loads.
     int max_parallel_loads = 3;
+
+    // Worker threads used for parallel tensor materialisation (dtype
+    // convert + clone) in load_sdxl_checkpoint's PHASE 2. Phase 2 runs
+    // OUTSIDE the disk-loader gate, so this can fan out aggressively to
+    // saturate CPU without hurting other concurrent disk loads. On a box
+    // with many cores, larger values cut per-load wall time at the cost
+    // of more memory bandwidth use during the convert. 0 = auto
+    // (min(8, hw_threads)). Range 1–64.
+    int materialise_threads = 0;
     // INITIAL pinned host RAM to pre-allocate at startup for the checkpoint
     // (large) slot pool. The pool warms this much fast, then grows on demand up
     // to checkpoint_gib as models load (each grow pays one slot-sized

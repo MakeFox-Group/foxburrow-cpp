@@ -82,6 +82,14 @@ vae_gib        =  4
 # latch — this knob bounds DIFFERENT-key concurrency only.
 max_parallel_loads = 3
 
+# Worker threads used during SDXL load PHASE 2 (per-tensor dtype convert +
+# clone). Phase 2 runs AFTER the disk-loader gate releases, so this can
+# fan out aggressively without hurting other concurrent disk loads. On a
+# multi-socket box with many cores, larger values cut per-load wall time
+# at the cost of memory bandwidth. 0 = auto (min(8, hw_threads)).
+# Range 1-64.
+materialise_threads = 0
+
 # INITIAL pinned RAM to pre-allocate at startup for the checkpoint pool. The
 # pool warms this much fast, then grows ON DEMAND up to checkpoint_gib as
 # models load (each grow pays one slot-sized cudaHostAlloc). Keeps startup

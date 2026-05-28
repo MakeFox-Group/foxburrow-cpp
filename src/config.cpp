@@ -454,6 +454,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);
         c.caches.staging_buffer_mib = get_or<int>(*s, "staging_buffer_mib", c.caches.staging_buffer_mib);
         c.caches.max_parallel_loads = get_or<int>(*s, "max_parallel_loads", c.caches.max_parallel_loads);
+        c.caches.materialise_threads = get_or<int>(*s, "materialise_threads", c.caches.materialise_threads);
     }
 
     if (auto* s = find_section(ini, "defaults")) {

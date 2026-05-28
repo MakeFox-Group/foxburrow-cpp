@@ -42,4 +42,11 @@ SDXLCheckpoint load_sdxl_checkpoint(
     bool want_embedded_vae,
     std::function<void()> release_disk_gate = {});
 
+// Set the worker-thread count load_sdxl_checkpoint's phase-2 fans out
+// to. Read once per load_sdxl_checkpoint call. 0 = auto (min(8,
+// hw_threads)). Wired from `[caches] materialise_threads` in
+// foxburrow.ini at startup. Range [1, 64]; out-of-range values clamp.
+void set_materialise_threads(int n);
+int  materialise_threads();
+
 }  // namespace foxburrow

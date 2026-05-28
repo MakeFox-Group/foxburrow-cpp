@@ -62,6 +62,19 @@ std::pair<Weights*, std::string_view> route_tensor(
 
 }  // namespace
 
+namespace {
+std::atomic<int> g_materialise_threads{0};
+}
+
+void set_materialise_threads(int n) {
+    if (n < 0) n = 0;
+    if (n > 64) n = 64;
+    g_materialise_threads.store(n, std::memory_order_release);
+}
+int materialise_threads() {
+    return g_materialise_threads.load(std::memory_order_acquire);
+}
+
 SDXLCheckpoint load_sdxl_checkpoint(
     const std::filesystem::path& path,
     c10::ScalarType target_dtype,
@@ -171,8 +184,17 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // the parallel phase. Merged serially at the end (microseconds — the
     // tensor MOVE into params_ is essentially three-pointer copies).
     struct Out { Weights* bucket; std::string stripped; torch::Tensor tensor; };
-    const unsigned n_threads = std::max(1u, std::min(
-        std::thread::hardware_concurrency(), 8u));
+    // Thread count is INI-tunable via [caches] materialise_threads.
+    // 0 = auto = min(8, hw_threads).
+    int cfg_threads = materialise_threads();
+    unsigned n_threads;
+    if (cfg_threads > 0) {
+        n_threads = static_cast<unsigned>(cfg_threads);
+    } else {
+        const unsigned hw = std::thread::hardware_concurrency();
+        n_threads = std::max(1u, std::min(hw, 8u));
+    }
+    if (n_threads < 1) n_threads = 1;
     std::vector<std::vector<Out>> per_thread(n_threads);
 
     auto worker = [&](unsigned tid) {

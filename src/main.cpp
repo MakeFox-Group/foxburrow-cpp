@@ -19,6 +19,7 @@
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/model_loader_gate.hpp"
+#include "foxburrow/sdxl_checkpoint_loader.hpp"
 #include "foxburrow/home_node_registry.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/fp8_native.hpp"
@@ -217,6 +218,15 @@ int main(int argc, char** argv) {
         foxburrow::model_loader_gate().set_permits(ini.caches.max_parallel_loads);
         spdlog::info("model loader gate: max {} concurrent disk loads",
                      foxburrow::model_loader_gate().permits());
+
+        // Phase-2 (parallel dtype convert) worker count for SDXL loads.
+        foxburrow::set_materialise_threads(ini.caches.materialise_threads);
+        const int eff = foxburrow::materialise_threads();
+        if (eff > 0) {
+            spdlog::info("sdxl loader: materialise phase using {} worker threads", eff);
+        } else {
+            spdlog::info("sdxl loader: materialise phase using auto (min(8, hw_threads))");
+        }
     }
 
     // Sensible defaults if no dirs given.

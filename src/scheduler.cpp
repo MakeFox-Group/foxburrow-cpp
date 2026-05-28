@@ -367,11 +367,44 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     double best_score = std::numeric_limits<double>::infinity();
     std::string last_reason = "no GPU passed gates";
 
+    // IDLE-FIRST HARD FILTER. Per direction "Weighting alone should never
+    // cause a GPU to not accept a job — the scheduler picks WHICH GPU,
+    // not WHETHER work happens": when at least one GPU is fully idle
+    // (busy=Ready, runner inbox empty, online), placement is restricted
+    // to idle GPUs. Scoring then picks WHICH idle one (residency,
+    // headroom, NUMA affinity, etc). When NO GPU is idle, all eligible
+    // GPUs compete and residency picks the best of them. This guarantees
+    // that the residency_bonus can never lock a hot model onto a busy
+    // card while empty cards sit idle — a same-model second job will
+    // cold-load on an idle card instead of queueing behind the warm
+    // one, exactly matching the user's "spread first, residency only
+    // when forced to compete" contract.
+    bool any_idle = false;
+    for (std::size_t i = 0; i < gpus.count(); ++i) {
+        const auto& g = gpus[static_cast<int>(i)];
+        if (g.power_status() != Gpu::Power::Online) continue;
+        if (g.busy_status() == Gpu::Busy::Busy) continue;
+        if (g.pending_work() > 0) continue;
+        any_idle = true;
+        break;
+    }
+
     for (std::size_t i = 0; i < gpus.count(); ++i) {
         auto& g = gpus[static_cast<int>(i)];
         if (g.power_status() != Gpu::Power::Online) {
             last_reason = "all candidates offline";
             continue;
+        }
+        if (any_idle) {
+            // Skip busy/queued GPUs entirely when an idle one exists.
+            if (g.busy_status() == Gpu::Busy::Busy) {
+                last_reason = "busy GPUs skipped (idle alternative exists)";
+                continue;
+            }
+            if (g.pending_work() > 0) {
+                last_reason = "GPUs with queued work skipped (idle alternative exists)";
+                continue;
+            }
         }
 
         // Eviction-aware placement: consult EvictionPlanner to compute

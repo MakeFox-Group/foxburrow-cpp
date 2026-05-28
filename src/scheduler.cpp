@@ -27,28 +27,10 @@ constexpr double kCrossNumaGbps     = 3.5;
 constexpr double kPerTransferFixedMs = 5.0;
 
 // PyTorch's CUDACachingAllocator holds reserved-but-unallocated blocks
-// that the driver counts as "used" — they show up in cudaMemGetInfo's
-// free as missing bytes even though `emptyCache()` would return them.
-// For placement decisions, we treat these as effectively-free: the next
-// allocation can reuse them with no driver round-trip. Otherwise a GPU
-// whose previous job left a fat caching pool looks "full" to the
-// scheduler and routes work elsewhere even though the resident model
-// we want is on it.
-std::size_t reclaimable_cache_bytes(torch::Device d) {
-    if (!d.is_cuda()) return 0;
-    try {
-        using c10::cuda::CUDACachingAllocator::getDeviceStats;
-        auto stats = getDeviceStats(static_cast<int>(d.index()));
-        const std::int64_t reserved  = stats.reserved_bytes[0].current;
-        const std::int64_t allocated = stats.allocated_bytes[0].current;
-        if (reserved > allocated) {
-            return static_cast<std::size_t>(reserved - allocated);
-        }
-    } catch (...) {
-        // libtorch sometimes throws if the device hasn't been used yet.
-    }
-    return 0;
-}
+// (reclaimable_cache_bytes removed — placement now consults
+// VRAMRegistry::reclaimable_bytes() which uses the deterministic ledger
+// instead of the cudaMemGetInfo + getDeviceStats heuristic this helper
+// was based on.)
 
 double transfer_ms(int source_gpu, int target_gpu,
                    std::size_t bytes,

@@ -337,8 +337,13 @@ EsrganResult sdxl_esrgan_upscale(
     const std::string& upscaler_name,
     int tile_batch,
     std::optional<torch::Device> aux_dev,
-    const std::set<ComponentKind>& keep_components)
+    [[maybe_unused]] const std::set<ComponentKind>& keep_components)
 {
+    // keep_components is part of the symmetric encode/decode helper API
+    // contract; the upscale path doesn't currently need to consult it
+    // because ESRGAN runs on its own card and the local components
+    // aren't touched. Kept in the signature for callers that walk both
+    // helpers via the same surface.
     const torch::Device device = mgr.device();
     const torch::Device esrgan_dev = aux_dev.value_or(device);
     const bool ran_remote = (esrgan_dev != device);

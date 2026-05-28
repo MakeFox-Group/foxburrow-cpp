@@ -557,7 +557,10 @@ torch::Device Dispatcher::pick_device_for(EndpointKind ep,
         const int r = rank(w->gpu.role);
         const bool pinned_here = !model_name.empty()
             && w->gpu.pinned_models.count(model_name) > 0;
-        const std::size_t load = w->busy.load() ? 1 : 0;
+        // Real busy + queued count from the live runner state.
+        const auto& wg = Gpus::instance()[w->index];
+        const std::size_t load =
+            (wg.busy_status() == Gpu::Busy::Busy ? 1 : 0) + wg.pending_work();
         // Picking order: pinned-for-this-model first, then preferred tier,
         // then shortest queue.
         const bool better =
@@ -649,7 +652,12 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         // Evictable bytes are only safely reclaimable if the worker is
         // currently IDLE. A busy worker has live tensors in those
         // non-pinned entries — yanking them would crash the in-flight job.
-        const bool truly_idle = !w->busy.load();
+        // Live runner state: fully idle = not running a stage AND nothing
+        // queued. A busy worker has live tensors in non-pinned residency
+        // that we MUST NOT yank — that would crash the in-flight job.
+        const auto& wg2 = Gpus::instance()[w->index];
+        const bool truly_idle =
+            (wg2.busy_status() == Gpu::Busy::Ready) && (wg2.pending_work() == 0);
         const std::size_t evictable = (w->vram && truly_idle)
             ? evictable_bytes_on(w->vram.get(), is_resident, w->device)
             : 0;
@@ -780,9 +788,14 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
         WorkerStatus s;
         s.index = w->index;
         s.device = w->device.str();
-        s.busy        = w->busy.load();
+        // Live runner state. Reads the same source as
+        // max_concurrent_main_lane and the placement scorer's load_penalty
+        // (Gpu::busy_status / Gpu::pending_work — set/cleared by
+        // GpuRunner around every work item) so the three views agree.
+        const auto& g = Gpus::instance()[w->index];
+        s.busy        = (g.busy_status() == Gpu::Busy::Busy);
+        s.queue_depth = g.pending_work();
         s.warming_up  = w->warming_up.load();
-        s.queue_depth = 0;
         s.jobs_completed = w->jobs_completed.load();
 
         // Health snapshot — see Worker::Health.
@@ -1226,15 +1239,21 @@ GeneratedImage Dispatcher::generate_direct(int worker_index, GenerateParams req)
     auto* w = workers_[worker_index].get();
     Pipeline* pipe = prepare_pipeline_for_generate(worker_index, req);
 
-    w->busy = true;
+    // Worker::busy was removed. generate_direct runs synchronously on
+    // the caller's thread, so any concurrent reader that wants to know
+    // "is this GPU busy" looks at Gpus::instance()[index].busy_status()
+    // — wrap pipe->generate with set_busy/set_ready so that view is
+    // accurate for this dead-code fallback path too.
+    auto& g = Gpus::instance()[w->index];
+    g.set_busy();
     GeneratedImage img;
     try {
         img = pipe->generate(req);
     } catch (...) {
-        w->busy = false;
+        g.set_ready();
         throw;
     }
-    w->busy = false;
+    g.set_ready();
     w->jobs_completed.fetch_add(1);
     return img;
 }

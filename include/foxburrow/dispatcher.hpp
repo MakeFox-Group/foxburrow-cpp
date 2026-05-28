@@ -316,9 +316,15 @@ private:
         // (a "tags"-capable card with no pinned tagger is dark).
         std::set<std::string> tagger_models_loaded;
 
-        // Wired by Dispatcher::generate_direct (set true around
-        // pipe->generate). Read by worker_statuses.
-        std::atomic<bool> busy{false};
+        // Worker::busy and Worker::async_busy lived here for the legacy
+        // generate_direct path. They've been removed — the live busy
+        // state is Gpu::busy_status() (set by GpuRunner around each
+        // work item) and Gpu::pending_work() (the runner inbox depth).
+        // Every consumer now reads those directly via
+        //   Gpus::instance()[w->index].busy_status()
+        //   Gpus::instance()[w->index].pending_work()
+        // so /api/v1/gpus, the placement scorer, and max_concurrent_*
+        // all see the same source of truth.
 
         // Reserved for cards that perform startup warmup work. Always
         // false today; kept because the `warming_up` flag is part of

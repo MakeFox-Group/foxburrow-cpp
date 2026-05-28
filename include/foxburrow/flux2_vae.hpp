@@ -184,8 +184,12 @@ struct Flux2VAEEncoderImpl : torch::nn::Cloneable<Flux2VAEEncoderImpl> {
     foxburrow::nn::GroupNorm conv_norm_out{nullptr};
     foxburrow::nn::Conv2d    conv_out{nullptr};
 
-    int ch_, num_res_blocks_, z_channels_;
-    std::vector<int> ch_mult_;
+    // Declaration order matches the constructor's init list so
+    // -Wreorder stays clean.
+    int                      ch_;
+    std::vector<int>         ch_mult_;
+    int                      num_res_blocks_;
+    int                      z_channels_;
 };
 TORCH_MODULE(Flux2VAEEncoder);
 
@@ -204,8 +208,12 @@ struct Flux2VAEDecoderImpl : torch::nn::Cloneable<Flux2VAEDecoderImpl> {
     foxburrow::nn::GroupNorm conv_norm_out{nullptr};
     foxburrow::nn::Conv2d    conv_out{nullptr};
 
-    int ch_, num_res_blocks_, z_channels_;
-    std::vector<int> ch_mult_;
+    // Declaration order matches the constructor's init list so
+    // -Wreorder stays clean.
+    int                      ch_;
+    std::vector<int>         ch_mult_;
+    int                      num_res_blocks_;
+    int                      z_channels_;
 };
 TORCH_MODULE(Flux2VAEDecoder);
 

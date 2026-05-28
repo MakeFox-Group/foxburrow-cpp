@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/model_loader_gate.hpp"
+
 #include <spdlog/spdlog.h>
 
 #include <condition_variable>
@@ -100,10 +102,18 @@ public:
 
         std::shared_ptr<const T> value;
         std::exception_ptr build_err;
-        try {
-            value = loader();
-        } catch (...) {
-            build_err = std::current_exception();
+        // Global disk-loader concurrency gate. At most N (default 3) cold
+        // loaders run from disk system-wide; further callers park here.
+        // Same-key callers are already parked on the inflight latch above,
+        // so this only bounds DIFFERENT-key concurrent loads. The token
+        // releases automatically when its scope exits (success or throw).
+        {
+            auto load_token = model_loader_gate().acquire();
+            try {
+                value = loader();
+            } catch (...) {
+                build_err = std::current_exception();
+            }
         }
         if (!value && !build_err) {
             build_err = std::make_exception_ptr(

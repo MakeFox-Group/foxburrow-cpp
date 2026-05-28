@@ -96,6 +96,20 @@ struct CachesConfig {
     int checkpoint_gib = 20;
     int lora_gib       =  4;
     int vae_gib        =  4;
+
+    // Maximum number of model files (checkpoints + LoRAs + VAEs + auxes)
+    // that may stream from disk concurrently across the WHOLE daemon.
+    // Bounds disk-loader fan-out so the storage pool isn't saturated by
+    // GPU workers all faulting in different checkpoints at once. ZFS-on-
+    // SAS-SSDs degrades sharply past ~3-4 parallel sequential streams
+    // (ARC churn + queue interactions); a small cap also keeps the pool
+    // responsive for mariadb/logs. Default 3. Range 1–64.
+    //
+    // This is SEPARATE from each cache's per-key single-flight latch —
+    // same-key dedup still pins concurrent same-checkpoint requests to
+    // one shared loader. This cap bounds DIFFERENT-key concurrent cold
+    // loads.
+    int max_parallel_loads = 3;
     // INITIAL pinned host RAM to pre-allocate at startup for the checkpoint
     // (large) slot pool. The pool warms this much fast, then grows on demand up
     // to checkpoint_gib as models load (each grow pays one slot-sized

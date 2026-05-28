@@ -72,6 +72,16 @@ checkpoint_gib = 20
 lora_gib       =  4
 vae_gib        =  4
 
+# Maximum number of DIFFERENT model files (checkpoints/LoRAs/VAEs/aux)
+# that may stream from disk concurrently. Caps disk-loader fan-out so
+# the storage pool isn't saturated by GPU workers all faulting in
+# different files at once. ZFS-on-SAS-SSDs degrades past ~3-4 parallel
+# streams (ARC churn + queue interactions). Default 3; range 1-64.
+# Same-key dedup (one disk read per checkpoint regardless of how many
+# GPUs want it) is enforced separately by each cache's single-flight
+# latch — this knob bounds DIFFERENT-key concurrency only.
+max_parallel_loads = 3
+
 # INITIAL pinned RAM to pre-allocate at startup for the checkpoint pool. The
 # pool warms this much fast, then grows ON DEMAND up to checkpoint_gib as
 # models load (each grow pays one slot-sized cudaHostAlloc). Keeps startup

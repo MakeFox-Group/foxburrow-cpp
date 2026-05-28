@@ -18,6 +18,7 @@
 
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/home_node_registry.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/fp8_native.hpp"
@@ -208,6 +209,14 @@ int main(int argc, char** argv) {
         vae_zimage_default = ini.vae.zimage;
         vae_standalone_dtype = ini.vae.standalone_dtype;
         vae_embedded_dtype   = ini.vae.embedded_dtype;
+
+        // Configure the global model-disk-loader concurrency gate before
+        // any caches are touched. Caps how many DIFFERENT-key cold reads
+        // can stream from disk at once (default 3); same-key dedup is
+        // handled separately by each cache's single-flight latch.
+        foxburrow::model_loader_gate().set_permits(ini.caches.max_parallel_loads);
+        spdlog::info("model loader gate: max {} concurrent disk loads",
+                     foxburrow::model_loader_gate().permits());
     }
 
     // Sensible defaults if no dirs given.

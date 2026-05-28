@@ -2,6 +2,7 @@
 
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
+#include "foxburrow/model_loader_gate.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -99,10 +100,16 @@ std::shared_ptr<SafetensorsFile> FileCache::get(const std::filesystem::path& pat
     lock.unlock();
     std::shared_ptr<SafetensorsFile> file;
     std::exception_ptr build_err;
-    try {
-        file = SafetensorsFile::open(path);
-    } catch (...) {
-        build_err = std::current_exception();
+    // Global disk-loader concurrency gate (default 3 permits). Caps total
+    // concurrent cold reads system-wide across this cache and the typed
+    // Cache<T>. Token releases on scope exit.
+    {
+        auto load_token = model_loader_gate().acquire();
+        try {
+            file = SafetensorsFile::open(path);
+        } catch (...) {
+            build_err = std::current_exception();
+        }
     }
     lock.lock();
     inflight_.erase(key);   // marker gone regardless of outcome

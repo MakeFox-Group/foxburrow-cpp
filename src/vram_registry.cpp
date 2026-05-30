@@ -871,6 +871,26 @@ VRAMReservation VRAMRegistry::reserve_activation(
     // both read the same headroom and double-commit the card.
     std::lock_guard<std::mutex> admit(admission_mu_);
 
+    // Cold-seed sanity clamp. A cold-start activation seed (used before
+    // StagePeakMeter has a measured peak) can be wildly pessimistic — a
+    // mis-tuned Flux2 VAE full-frame seed once asked for ~18 GiB on a 15.5 GiB
+    // card. A request larger than the ENTIRE budget can never be satisfied no
+    // matter how hard we evict, so honoring it pointlessly evicts the whole card
+    // then OOMs (caught only by the runner backstop). Clamp to the budget: the
+    // stage's REAL footprint is what actually allocates (the seed is only a
+    // reservation hint), and the allocator fence + backstop still guard the true
+    // allocation. Belt-and-suspenders to right-sized seeds — no single stage can
+    // demand the impossible, for any family.
+    if (room_needed > budget_bytes()) {
+        spdlog::warn("[{}] vram-registry: clamping over-budget reservation "
+                     "{:.0f} MiB → budget {:.0f} MiB (cold seed too pessimistic; "
+                     "real footprint is what allocates)",
+                     device_.str(), room_needed / (1024.0 * 1024.0),
+                     budget_bytes() / (1024.0 * 1024.0));
+        room_needed = budget_bytes();
+        if (hold_bytes > budget_bytes()) hold_bytes = budget_bytes();
+    }
+
     const std::size_t avail = available_bytes();
     if (room_needed > avail) {
         const std::size_t deficit = room_needed - avail;

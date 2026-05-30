@@ -663,7 +663,7 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
     // (the accumulator is held to end-of-decode, so the probe captures the
     // real peak and ratchets future reservations). One authority.
     const std::size_t f2_vae_seed = static_cast<std::size_t>(
-        vram_coeff::kFluxVaeDecodeSeedBpp * double(req.width) * double(req.height));
+        vram_coeff::kFlux2VaeDecodeSeedBpp * double(req.width) * double(req.height));
     const StagePeakMeter::Key vae_key{
         "flux2:vae_decode", hash_shape({req.height, req.width})};
     auto* reg = vram_registry_for(device);

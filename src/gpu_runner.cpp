@@ -6,7 +6,10 @@
 #include "foxburrow/work_queue.hpp"
 
 #include <chrono>
+#include <string>
 
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 
@@ -90,46 +93,92 @@ void GpuRunner::loop() {
         // family + every helper (ESRGAN, bgremove, tagging, ...) inherits
         // no-grad mode without each call site having to remember.
         torch::NoGradGuard no_grad;
-        try {
+
+        // Fire the start transition exactly once (NOT inside the retryable
+        // body below — re-firing on_*_started would double-count in WorkQueue).
+        if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
+            (*jp)->set_state(JobState::Running);
+            WorkQueue::instance().on_job_started((*jp)->id(), gpu_.index());
+        } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+            (*sp)->set_state(StageState::Running);
+            WorkQueue::instance().on_stage_started((*sp)->id(), gpu_.index());
+        }
+
+        // The actual run + completion. Retryable: a stage is functional
+        // (inputs → outputs), so on an OOM we can free the card and run it
+        // again from scratch.
+        auto run_and_finish = [&]() {
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 auto& job = **jp;
-                job.set_state(JobState::Running);
-                WorkQueue::instance().on_job_started(job.id(), gpu_.index());
                 job.run(gpu_);
-                // run() populates JobResult and (typically) sets state
-                // to Done. Always route through WorkQueue::on_job_complete
-                // so the JobDone event is published exactly once,
-                // regardless of whether run() pre-marked Done.
                 WorkQueue::instance().on_job_complete(
                     job.id(), JobResult{job.result()});
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 auto& stage = **sp;
-                stage.set_state(StageState::Running);
-                WorkQueue::instance().on_stage_started(stage.id(), gpu_.index());
                 const auto t0 = std::chrono::steady_clock::now();
                 stage.run(gpu_, bus_);
                 const auto t1 = std::chrono::steady_clock::now();
                 const double dur_ms =
                     std::chrono::duration<double, std::milli>(t1 - t0).count();
-                // Per-stage timing histogram (TrafficStats op_tag series)
-                // — drives /api/v1/status's per-op p50/p95/p99 breakdown
-                // (PLAN.md Step 2.L).
                 spdlog::info("[gpu-{}] stage {} done in {:.0f}ms",
                              gpu_.index(), stage.op_tag(), dur_ms);
                 global_traffic_stats().on_stage_complete(stage.op_tag(), dur_ms);
                 WorkQueue::instance().on_stage_complete(stage.id());
             }
+        };
+
+        // Is a thrown error a CUDA out-of-memory? (c10::OutOfMemoryError, or any
+        // c10::Error whose message carries the allocator's OOM text.)
+        auto is_oom = [](const std::exception& e) {
+            const std::string m = e.what();
+            return m.find("out of memory") != std::string::npos
+                || m.find("CUDA out of memory") != std::string::npos;
+        };
+
+        try {
+            run_and_finish();
         } catch (const std::exception& e) {
-            spdlog::error("[gpu-{}] runner: work failed: {}",
-                          gpu_.index(), e.what());
-            if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                WorkQueue::instance().on_job_failed(
-                    (*jp)->id(), e.what());
-            } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
-                WorkQueue::instance().on_stage_failed(
-                    (*sp)->id(), e.what());
+            // NEVER-OOM BACKSTOP. The ledger admitted this work but the card
+            // couldn't physically hold it — caching-pool churn across many
+            // models, or live bytes the ledger's resident count drifted from.
+            // EVICT AS HARD AS POSSIBLE: drop every evictable registry entry on
+            // this device + return the caching pool to the driver, then RETRY
+            // the work once on the cleared card. Evicting the (large, tracked)
+            // resident components frees plenty even when some bytes are
+            // untracked, so the retry fits. Only if the retry ALSO fails do we
+            // surface the failure.
+            bool recovered = false;
+            if (is_oom(e)) {
+                std::size_t freed = 0;
+                if (auto* reg = vram_registry_for(gpu_.device())) {
+                    freed = reg->hard_teardown({});   // evict-all + emptyCache
+                } else {
+                    c10::cuda::CUDAGuard g(gpu_.device());
+                    c10::cuda::CUDACachingAllocator::emptyCache();
+                }
+                spdlog::warn("[gpu-{}] OOM — hard-evicted everything ({:.0f} MiB) "
+                             "and retrying the work on a cleared card",
+                             gpu_.index(), freed / (1024.0 * 1024.0));
+                try {
+                    run_and_finish();
+                    recovered = true;
+                } catch (const std::exception& e2) {
+                    spdlog::error("[gpu-{}] runner: work failed even after hard "
+                                  "evict + retry: {}", gpu_.index(), e2.what());
+                }
             }
-            gpu_.record_error();
+            if (!recovered) {
+                if (!is_oom(e)) {
+                    spdlog::error("[gpu-{}] runner: work failed: {}",
+                                  gpu_.index(), e.what());
+                }
+                if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
+                    WorkQueue::instance().on_job_failed((*jp)->id(), e.what());
+                } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                    WorkQueue::instance().on_stage_failed((*sp)->id(), e.what());
+                }
+                gpu_.record_error();
+            }
         } catch (...) {
             spdlog::error("[gpu-{}] runner: work failed with unknown exception",
                           gpu_.index());

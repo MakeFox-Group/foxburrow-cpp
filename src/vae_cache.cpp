@@ -187,17 +187,30 @@ LoadedVAE VAECache::load_or_get_internal(
         re.subkind = subkind;
         re.label   = label;
         re.bytes   = measured;
-        re.unload  = [this, k]() {
-            // Drop our map entry. The torch::nn module ref-count goes to
-            // zero when no caller holds it; the parameters get freed at
-            // that point. We also call empty_cache to push freed allocator
-            // chunks back to the OS.
-            std::unique_lock wl(mu_);
-            auto it = by_key_.find(k);
-            if (it == by_key_.end()) return;
-            spdlog::info("VAECache: registry-unload VAE on {} label='{}'",
-                         k.device_str, it->second.label);
-            by_key_.erase(it);
+        re.unload  = [this, k, device]() {
+            // Registry-driven eviction. Drop our map entry so the AutoencoderKL
+            // holder releases the cache's reference. If a caller still holds a
+            // live copy (an in-flight decode), the module's tensors survive
+            // until that copy is released — Honest-Ledger step-2 verified-freed
+            // eviction already credits this correctly (it measures the real
+            // `live` delta, so a no-op free contributes 0 and the loop moves
+            // on). Then ACTUALLY return the freed blocks to the driver: the
+            // original code's comment claimed an empty_cache but never made the
+            // call, so `pool` (reserved_bytes — the step-1 admission
+            // denominator) never shrank and the freed VAE didn't widen
+            // available(). Fixed here.
+            {
+                std::unique_lock wl(mu_);
+                auto it = by_key_.find(k);
+                if (it == by_key_.end()) return;
+                spdlog::info("VAECache: registry-unload VAE on {} label='{}'",
+                             k.device_str, it->second.label);
+                by_key_.erase(it);
+            }
+            if (device.is_cuda()) {
+                c10::cuda::CUDAGuard g(device);
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
         };
         token = reg->register_entry(std::move(re));
     }
@@ -240,6 +253,18 @@ void VAECache::drop(const void* identity, const std::string& qualifier,
         std::shared_lock rl(mu_);
         for (const auto& [k, e] : by_key_) {
             if (k.identity == identity && k.qualifier == qualifier && k.device_str == dev) {
+                // use_count guard: if a live caller still holds this VAE module
+                // (an in-flight decode copy, or another ComponentManager
+                // sharing the pinned standalone VAE), DON'T drop it — unloading
+                // now would erase the cache entry + registry token while the
+                // tensors stay physically resident (held by the live copy),
+                // and the next get() would load a SECOND resident copy over
+                // PCIe (the double-resident-VAE bug). Leave it; the LRU evicts
+                // it later when it's genuinely idle (use_count == cache-only).
+                // The cache holds exactly one ref via Entry.model, so >1 means
+                // someone else is using it. Safe because step-1 pool accounting
+                // counts the still-resident bytes regardless.
+                if (e.model.ptr().use_count() > 1) continue;
                 if (e.token != VRAMRegistry::kInvalidToken) toks.push_back(e.token);
                 else dead.push_back(k);
             }
@@ -251,6 +276,14 @@ void VAECache::drop(const void* identity, const std::string& qualifier,
     if (!dead.empty()) {
         std::unique_lock wl(mu_);
         for (const auto& k : dead) by_key_.erase(k);
+    }
+    // emptyCache so the freed VAE actually returns to the driver and `pool`
+    // (the admission denominator) shrinks. Skipped when nothing was dropped.
+    if (!toks.empty() || !dead.empty()) {
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard g(device);
+            c10::cuda::CUDACachingAllocator::emptyCache();
+        }
     }
 }
 

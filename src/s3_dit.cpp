@@ -92,15 +92,52 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
         }
     }
 
-    int applied = 0;
+    auto fmt_sizes = [](c10::IntArrayRef s) {
+        std::string r = "[";
+        for (auto i = 0u; i < s.size(); ++i) {
+            if (i) r += ',';
+            r += std::to_string(s[i]);
+        }
+        return r + "]";
+    };
+
+    // ALL-OR-NOTHING (two-phase). A partially-applied LoRA — some of the 8
+    // targets bound, some skipped — leaves the block in an inconsistent state
+    // that produced exploding activations (attn_out std ~1e4-1e5) and crashed
+    // the daemon. The classic trigger is a streamed block whose param was not
+    // yet materialized at apply time → dst is empty ([]) → the per-target
+    // `continue` silently dropped just that target. So: VALIDATE every target
+    // first, mutate NOTHING; only if all that the LoRA defines for this block
+    // bind cleanly do we apply. If any defined target fails to bind, skip the
+    // WHOLE block's LoRA and run clean base (numerically stable, valid image).
+    struct PendingTarget {
+        const LoraTargetMap* tgt;
+        torch::Tensor A, B;            // CPU fp32
+        float scale;
+        torch::Tensor* dst;           // bf16-baked path
+        foxburrow::nn::LinearImpl* lin;  // fp8 at-output path (or null)
+        bool fp8;
+    };
+    std::vector<PendingTarget> pending;
+    pending.reserve(8);
+    bool ok = true;
+    std::string fail_reason;
+
     for (const auto& tgt : zimage_block_lora_targets(dim)) {
         const std::string base_key = lora_block_prefix + tgt.lora_suffix;
         auto A = lora_get_f32(lora_file, base_key + ".lora_A.weight");
-        if (!A.defined()) continue;
         auto B = lora_get_f32(lora_file, base_key + ".lora_B.weight");
-        if (!B.defined()) continue;
+        // If neither factor is present, this LoRA simply doesn't target this
+        // slot — that's fine (not every LoRA touches every projection); skip
+        // WITHOUT failing the block. But if exactly one is present, the file is
+        // malformed for this target → fail the block.
+        if (!A.defined() && !B.defined()) continue;
+        if (!A.defined() || !B.defined()) {
+            ok = false;
+            fail_reason = base_key + " (only one of lora_A/lora_B present)";
+            break;
+        }
 
-        // Scale: alpha / rank * user_scale (alpha defaults to rank → unit per-LoRA scale).
         const int64_t rank = A.size(0);  // [rank, in]
         float alpha = static_cast<float>(rank);
         if (auto alpha_e = lora_file.get(base_key + ".alpha")) {
@@ -110,9 +147,16 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
         const float scale = (alpha / static_cast<float>(rank)) * user_scale;
 
         auto it = block_params.find(tgt.block_param);
-        if (it == block_params.end()) continue;
-        torch::Tensor& dst = *it->second;
-        if (dst.device() != device) continue;  // block not on GPU yet?
+        torch::Tensor* dst = (it != block_params.end()) ? it->second : nullptr;
+        // The empty/not-yet-materialized trap: require a real 2-D resident dst.
+        if (dst == nullptr || !dst->defined() || dst->dim() != 2
+            || dst->numel() == 0 || dst->device() != device) {
+            ok = false;
+            fail_reason = std::string(tgt.block_param) + " dst="
+                + (dst ? fmt_sizes(dst->sizes()) : std::string("<missing>"))
+                + " not a resident 2-D weight on " + device.str();
+            break;
+        }
 
         // Look up the parent LinearImpl. block_param is e.g.
         // "attention.qkv.weight" → strip ".weight" → "attention.qkv".
@@ -129,87 +173,88 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
             auto lit = linears.find(parent);
             if (lit != linears.end()) lin = lit->second;
         }
-        // Use the at-output LoRA path ONLY when this Linear actually
-        // runs through the fp8 GEMM (weight_fp8 populated). Otherwise
-        // the bf16 weight is the live path and weight-baking is correct.
         const bool fp8_active = (lin != nullptr)
             && lin->weight_fp8.defined() && lin->weight_fp8.numel() > 0;
 
-        auto fmt_sizes = [](c10::IntArrayRef s) {
-            std::string r = "[";
-            for (auto i = 0u; i < s.size(); ++i) {
-                if (i) r += ',';
-                r += std::to_string(s[i]);
-            }
-            return r + "]";
-        };
+        // Shape contract check (no mutation): the baked delta is B@A =
+        // [B.size(0), A.size(1)]. For a sliced target it must be
+        // [row_size, dst.cols]; for full it must equal dst exactly.
+        const int64_t d0 = B.size(0), d1 = A.size(1);
+        bool shape_ok;
+        if (tgt.row_size > 0) {
+            shape_ok = (d0 == tgt.row_size && d1 == dst->size(1)
+                        && tgt.row_offset + tgt.row_size <= dst->size(0));
+        } else {
+            shape_ok = (d0 == dst->size(0) && d1 == dst->size(1));
+        }
+        if (!shape_ok) {
+            ok = false;
+            fail_reason = base_key + " delta=[" + std::to_string(d0) + ","
+                + std::to_string(d1) + "] vs dst=" + fmt_sizes(dst->sizes())
+                + (tgt.row_size > 0 ? " (sliced rows "
+                    + std::to_string(tgt.row_offset) + ":"
+                    + std::to_string(tgt.row_offset + tgt.row_size) + ")" : "");
+            break;
+        }
 
-        if (fp8_active) {
-            // AT-OUTPUT MODE. Cast A and B to the Linear's run dtype
-            // (bf16 for Z-Image — the `weight` Parameter's dtype is the
-            // canonical activation dtype here). Storing low-rank
-            // factors in bf16 instead of fp32 halves their VRAM
-            // footprint AND keeps the tiny matmul on tensor cores.
-            // forward() will fold them into the GEMM output.
-            const auto run_dtype = lin->weight.scalar_type();
+        pending.push_back({&tgt, std::move(A), std::move(B), scale, dst, lin, fp8_active});
+    }
+
+    if (!ok) {
+        spdlog::warn("zimage LoRA '{}' block '{}': target failed to bind ({}); "
+                     "skipping this LoRA for the block (running clean base) to "
+                     "avoid a partial-LoRA explosion",
+                     lora_name, lora_block_prefix, fail_reason);
+        return;
+    }
+
+    // Phase B: every defined target validated — apply them all.
+    int applied = 0;
+    for (auto& p : pending) {
+        const auto& tgt = *p.tgt;
+        auto& A = p.A;
+        auto& B = p.B;
+        const float scale = p.scale;
+
+        if (p.fp8) {
+            // AT-OUTPUT MODE (fp8 GEMM live). Store bf16 low-rank factors;
+            // forward() folds them into the GEMM output. Shapes already
+            // validated in phase A.
+            const auto run_dtype = p.lin->weight.scalar_type();
             foxburrow::nn::LinearImpl::LoraRec rec;
             rec.A = A.to(device).to(run_dtype);  // (r, in)
             rec.B = B.to(device).to(run_dtype);  // (out_full or row_size, r)
             rec.scale = scale;
             rec.row_offset = tgt.row_offset;
             rec.row_size   = tgt.row_size;
-            // Shape sanity: forward expects A.size(1) == in_features
-            // and B.size(0) == row_size (when sliced) or == out (full).
-            const int64_t expected_in  = lin->in_features_;
-            const int64_t expected_out = tgt.row_size > 0
-                ? tgt.row_size : lin->out_features_;
-            if (rec.A.size(1) != expected_in
-                || rec.B.size(0) != expected_out)
-            {
-                spdlog::warn("zimage LoRA '{}' {}: at-output shape mismatch "
-                             "A={} B={} (Linear in={} expected out={})",
-                             lora_name, base_key,
-                             fmt_sizes(rec.A.sizes()), fmt_sizes(rec.B.sizes()),
-                             expected_in, expected_out);
-                continue;
-            }
-            lin->loras.push_back(std::move(rec));
+            p.lin->loras.push_back(std::move(rec));
             ++applied;
             continue;
         }
 
-        // BF16 BAKED MODE (no fp8 path active on this Linear).
-        // Compute delta = scale * B @ A on GPU in fp32, cast to dst dtype, add in.
+        // BF16 BAKED MODE. delta = scale * B @ A, cast to dst dtype, add in.
+        // Shapes already validated in phase A — cannot mismatch here.
+        torch::Tensor& dst = *p.dst;
         auto A_gpu = A.to(device);
         auto B_gpu = B.to(device);
         auto delta = torch::matmul(B_gpu, A_gpu).mul_(scale).to(dst.scalar_type());
-
         if (tgt.row_size > 0) {
-            if (delta.size(0) != tgt.row_size || delta.size(1) != dst.size(1)) {
-                spdlog::warn("zimage LoRA '{}' {}: delta {} doesn't fit slice [{}:{}, :] of {} {}",
-                             lora_name, base_key, fmt_sizes(delta.sizes()),
-                             tgt.row_offset, tgt.row_offset + tgt.row_size,
-                             tgt.block_param, fmt_sizes(dst.sizes()));
-                continue;
-            }
             dst.slice(0, tgt.row_offset, tgt.row_offset + tgt.row_size).add_(delta);
         } else {
-            if (delta.sizes() != dst.sizes()) {
-                spdlog::warn("zimage LoRA '{}' {}: delta shape mismatch, dst={} delta={}",
-                             lora_name, base_key,
-                             fmt_sizes(dst.sizes()), fmt_sizes(delta.sizes()));
-                continue;
-            }
             dst.add_(delta);
         }
         ++applied;
     }
 
-    // One-time per-block per-LoRA debug log.
+    // One-time per-block per-LoRA log: how many of the (up to 8) targets bound.
+    // All-or-nothing means this is either the full count this LoRA defines for
+    // the block, or we returned early above — so a low number here that isn't 0
+    // would be surprising and worth seeing at info level once.
     static thread_local std::unordered_map<std::string, bool> logged;
     auto key = lora_name + "|" + lora_block_prefix;
     if (!logged.count(key)) {
-        spdlog::debug("zimage LoRA '{}' applied {} targets to {}", lora_name, applied, lora_block_prefix);
+        spdlog::info("zimage LoRA '{}' bound {} target(s) to block '{}'",
+                     lora_name, applied, lora_block_prefix);
         logged[key] = true;
     }
 }

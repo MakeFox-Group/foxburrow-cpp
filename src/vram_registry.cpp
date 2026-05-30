@@ -95,6 +95,21 @@ std::size_t device_pool_bytes(torch::Device dev) {
     } catch (...) { return 0; }
 }
 
+// Live bytes (allocated_bytes) the caching allocator has handed to tensors on
+// this device. Unlike pool (reserved_bytes), this drops IMMEDIATELY when a
+// tensor's last reference is released — no emptyCache required. The
+// verified-freed eviction loop uses the `live` delta to credit a victim's
+// ACTUAL logical release: a stale-holder unload that frees nothing shows a
+// zero delta and the loop moves on, so eviction self-heals reference leaks
+// instead of trusting declared Entry.bytes.
+std::size_t device_live_bytes(torch::Device dev) {
+    if (!dev.is_cuda()) return 0;
+    try {
+        auto s = c10::cuda::CUDACachingAllocator::getDeviceStats(dev.index());
+        return static_cast<std::size_t>(s.allocated_bytes[0].current);
+    } catch (...) { return 0; }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -417,71 +432,84 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
         }
     }
 
-    // Build per-tier eviction pools.
-    std::vector<const EvictCand*> phase1, phase2;
-    for (const auto& c : all) {
-        if (c.pinned || c.hard_active) continue;
-        if (c.soft_active) phase2.push_back(&c);
-        else               phase1.push_back(&c);
-    }
-
-    auto evict_and_log = [&](const std::vector<const EvictCand*>& pick,
-                             const char* phase_label) -> std::size_t {
-        std::size_t freed_local = 0;
-        std::vector<std::string> labels;
-        for (const auto* c : pick) {
-            const auto f = unload(c->token);
-            freed_local += f;
-            labels.push_back(c->label);
-        }
-        if (freed_local > 0) {
-            std::string joined;
-            for (size_t i = 0; i < labels.size(); ++i) {
-                if (i) joined += ", ";
-                joined += labels[i];
-            }
-            spdlog::info("[{}] vram-registry: phase-{} evicted {} entr{} totaling "
-                         "{:.1f} MiB: {}",
-                         device_.str(), phase_label, labels.size(),
-                         labels.size() == 1 ? "y" : "ies",
-                         freed_local / (1024.0 * 1024.0),
-                         joined);
-        }
-        return freed_local;
+    // VERIFIED-FREED eviction (Honest Ledger §3, Invariant B). Evict victims
+    // lowest-keep-score first, crediting each by the allocator's ACTUAL `live`
+    // (allocated_bytes) drop — never the declared Entry.bytes. `live` falls the
+    // instant a tensor's last reference releases (no emptyCache needed), so a
+    // stale-holder eviction that frees nothing contributes 0 and the loop moves
+    // to the next victim: eviction self-heals reference leaks. Stale (phase-1)
+    // victims go before soft-active (phase-2, same-model components) so we only
+    // pay the same-model reload penalty when stale is exhausted.
+    //
+    // Stop the moment the allocator confirms `bytes_needed` of logical release;
+    // never over-evict, never bail with a shortfall. (admit's defer/bounded-wait
+    // — step 7 — is the eventual never-OOM closure when even full eviction can't
+    // fit; for now the gpu_runner hard-evict+retry backstop catches that tail.)
+    std::vector<const EvictCand*> ordered;   // stale first, then soft; score asc within
+    for (const auto& c : all)
+        if (!c.pinned && !c.hard_active && !c.soft_active) ordered.push_back(&c);
+    bool widened = false;
+    auto widen_to_soft = [&]() {
+        if (widened) return;
+        widened = true;
+        for (const auto& c : all)
+            if (!c.pinned && !c.hard_active && c.soft_active) ordered.push_back(&c);
     };
 
-    // Phase 1: stale (other-model / non-current) entries first.
-    std::size_t freed = 0;
-    auto pick1 = pick_min_subset(phase1, bytes_needed);
-    freed += evict_and_log(pick1, "1 (stale)");
+    const std::size_t live0 = device_live_bytes(device_);
+    std::size_t freed = 0;       // allocator-confirmed logical release (live delta)
+    std::vector<std::string> evicted_stale, evicted_soft;
+    bool soft_warned = false;
 
-    // Phase 2: still short? Dip into soft_active.
-    if (freed < bytes_needed) {
-        const std::size_t still = bytes_needed - freed;
-        auto pick2 = pick_min_subset(phase2, still);
-        if (!pick2.empty()) {
-            spdlog::warn("[{}] vram-registry: phase-1 freed {:.1f} MiB but need "
-                         "{:.1f} MiB more — falling back to evict same-model "
-                         "components (next-job reload penalty incoming)",
-                         device_.str(),
-                         freed / (1024.0 * 1024.0),
-                         still / (1024.0 * 1024.0));
+    for (std::size_t idx = 0; ; ++idx) {
+        if (freed >= bytes_needed) break;
+        if (idx >= ordered.size()) {
+            if (!widened) { widen_to_soft(); }
+            if (idx >= ordered.size()) break;   // everything evictable is gone
         }
-        freed += evict_and_log(pick2, "2 (current-model)");
+        const EvictCand* c = ordered[idx];
+        if (c->soft_active && !soft_warned) {
+            soft_warned = true;
+            spdlog::warn("[{}] vram-registry: stale entries exhausted (freed {:.1f} "
+                         "of {:.1f} MiB) — now evicting same-model components "
+                         "(next-job reload penalty incoming)",
+                         device_.str(), freed / (1024.0 * 1024.0),
+                         bytes_needed / (1024.0 * 1024.0));
+        }
+        unload(c->token);                       // drops the holder → live falls
+        (c->soft_active ? evicted_soft : evicted_stale).push_back(c->label);
+        // Credit by MEASURED live delta, not declared bytes.
+        const std::size_t live_now = device_live_bytes(device_);
+        freed = (live0 > live_now) ? (live0 - live_now) : 0;
     }
 
-    if (freed > 0) {
+    // Return the freed blocks to the driver in one shot so `pool`
+    // (reserved_bytes, the admission denominator) actually shrinks. Without
+    // this, unload drops `live` but the segments stay reserved and available()
+    // wouldn't reflect the room.
+    if (!evicted_stale.empty() || !evicted_soft.empty()) {
         c10::cuda::CUDAGuard g(device_);
         c10::cuda::CUDACachingAllocator::emptyCache();
     }
-    if (freed < bytes_needed) {
-        spdlog::warn("[{}] vram-registry: reserve_for INSUFFICIENT — freed {:.1f} MiB, "
-                     "needed {:.1f} MiB (shortfall {:.1f} MiB); caller must handle OOM",
-                     device_.str(),
-                     freed / (1024.0 * 1024.0),
-                     bytes_needed / (1024.0 * 1024.0),
-                     (bytes_needed - freed) / (1024.0 * 1024.0));
-    }
+
+    auto join = [](const std::vector<std::string>& v) {
+        std::string s;
+        for (size_t i = 0; i < v.size(); ++i) { if (i) s += ", "; s += v[i]; }
+        return s;
+    };
+    if (!evicted_stale.empty())
+        spdlog::info("[{}] vram-registry: evicted {} stale entr{} ({})",
+                     device_.str(), evicted_stale.size(),
+                     evicted_stale.size() == 1 ? "y" : "ies", join(evicted_stale));
+    if (!evicted_soft.empty())
+        spdlog::info("[{}] vram-registry: evicted {} same-model entr{} ({})",
+                     device_.str(), evicted_soft.size(),
+                     evicted_soft.size() == 1 ? "y" : "ies", join(evicted_soft));
+
+    // No shortfall bail. If we couldn't free enough, everything evictable is
+    // gone and the deficit is genuinely the card's live working set; admission
+    // proceeds and the downstream backstop (and, post-step-7, admit's defer)
+    // handles it. We just report the allocator-confirmed freed amount.
     return freed;
 }
 

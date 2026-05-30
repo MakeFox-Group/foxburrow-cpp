@@ -42,6 +42,8 @@
 
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <cuda_runtime.h>
 
 #include <chrono>
 #include <csignal>
@@ -487,6 +489,22 @@ int main(int argc, char** argv) {
                      "context+foreign held {:.0f} MiB (telemetry)",
                      i, per_device_free_post[i] / (1024.0 * 1024.0),
                      per_device_ctx_bytes[i] / (1024.0 * 1024.0));
+    }
+
+    // Initialize the PyTorch caching allocator for ALL visible devices now.
+    // The per-device VRAMRegistry's set_budget() calls
+    // CUDACachingAllocator::setMemoryFraction() to fence the pool at the budget;
+    // that throws "Allocator not initialized for device" if nothing has yet
+    // allocated a tensor on the device (the allocator is lazy-initialised on
+    // first use). On a worker with an eager pinned-tagger load the load happens
+    // to initialise it first, but a box with NO taggers (e.g. the 9-GPU Maltose
+    // worker) never touches the allocator before set_budget → hard crash at
+    // startup. init() is idempotent and only sizes the per-device structures.
+    {
+        int dev_count = 0;
+        if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0) {
+            c10::cuda::CUDACachingAllocator::init(dev_count);
+        }
     }
 
     // Pinned staging ring — the ONLY pinned host memory in the process when

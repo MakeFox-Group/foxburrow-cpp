@@ -725,12 +725,25 @@ void VRAMRegistry::set_budget(std::size_t free_post_bytes,
     if (total > 0 && budget_bytes_ > 0) {
         const double fraction = static_cast<double>(budget_bytes_)
                               / static_cast<double>(total);
-        c10::cuda::CUDAGuard guard(device_);
-        c10::cuda::CUDACachingAllocator::setMemoryFraction(
-            fraction, static_cast<c10::DeviceIndex>(device_.index()));
-        spdlog::info("[{}] vram-registry: allocator memory fence set at {:.3f} "
-                     "({:.0f} MiB) — over-budget allocs throw, not driver-OOM",
-                     device_.str(), fraction, budget_bytes_ / (1024.0 * 1024.0));
+        // The fence is a BACKSTOP, never load-bearing — the ledger admission
+        // math is the primary guard. So it must NEVER take the daemon down: if
+        // the allocator can't accept the fraction here (e.g. it hasn't been
+        // initialised for this device yet — main.cpp calls
+        // CUDACachingAllocator::init() at startup to prevent that, but guard
+        // anyway), log and carry on with admission-only enforcement.
+        try {
+            c10::cuda::CUDAGuard guard(device_);
+            c10::cuda::CUDACachingAllocator::setMemoryFraction(
+                fraction, static_cast<c10::DeviceIndex>(device_.index()));
+            spdlog::info("[{}] vram-registry: allocator memory fence set at {:.3f} "
+                         "({:.0f} MiB) — over-budget allocs throw, not driver-OOM",
+                         device_.str(), fraction, budget_bytes_ / (1024.0 * 1024.0));
+        } catch (const std::exception& e) {
+            spdlog::warn("[{}] vram-registry: could not set allocator memory fence "
+                         "({}); ledger admission still enforces the {:.0f} MiB budget",
+                         device_.str(), e.what(),
+                         budget_bytes_ / (1024.0 * 1024.0));
+        }
     }
 }
 

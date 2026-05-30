@@ -114,7 +114,12 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
         const LoraTargetMap* tgt;
         torch::Tensor A, B;            // CPU fp32
         float scale;
-        torch::Tensor* dst;           // bf16-baked path
+        torch::Tensor dst;            // bf16-baked path — held BY VALUE (a
+                                      // reference to the weight's storage) so a
+                                      // concurrent set_data/free of the module
+                                      // slot can't pull the storage out from
+                                      // under the apply (no UAF → no 0-dim
+                                      // slice throw, no SIGSEGV).
         foxburrow::nn::LinearImpl* lin;  // fp8 at-output path (or null)
         bool fp8;
     };
@@ -147,13 +152,19 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
         const float scale = (alpha / static_cast<float>(rank)) * user_scale;
 
         auto it = block_params.find(tgt.block_param);
-        torch::Tensor* dst = (it != block_params.end()) ? it->second : nullptr;
+        // Capture the weight BY VALUE — `dst` is now an independent reference
+        // to the param's storage, so even if the streaming loader re-seats the
+        // module slot (set_data) or the allocator frees the old block between
+        // here and the phase-B mutate, OUR handle keeps that storage alive and
+        // valid. This is what makes the apply race-immune (the prior pointer
+        // captured the slot, not the storage, and could dangle).
+        torch::Tensor dst = (it != block_params.end()) ? *it->second : torch::Tensor{};
         // The empty/not-yet-materialized trap: require a real 2-D resident dst.
-        if (dst == nullptr || !dst->defined() || dst->dim() != 2
-            || dst->numel() == 0 || dst->device() != device) {
+        if (!dst.defined() || dst.dim() != 2
+            || dst.numel() == 0 || dst.device() != device) {
             ok = false;
             fail_reason = std::string(tgt.block_param) + " dst="
-                + (dst ? fmt_sizes(dst->sizes()) : std::string("<missing>"))
+                + (dst.defined() ? fmt_sizes(dst.sizes()) : std::string("<missing>"))
                 + " not a resident 2-D weight on " + device.str();
             break;
         }
@@ -182,22 +193,22 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
         const int64_t d0 = B.size(0), d1 = A.size(1);
         bool shape_ok;
         if (tgt.row_size > 0) {
-            shape_ok = (d0 == tgt.row_size && d1 == dst->size(1)
-                        && tgt.row_offset + tgt.row_size <= dst->size(0));
+            shape_ok = (d0 == tgt.row_size && d1 == dst.size(1)
+                        && tgt.row_offset + tgt.row_size <= dst.size(0));
         } else {
-            shape_ok = (d0 == dst->size(0) && d1 == dst->size(1));
+            shape_ok = (d0 == dst.size(0) && d1 == dst.size(1));
         }
         if (!shape_ok) {
             ok = false;
             fail_reason = base_key + " delta=[" + std::to_string(d0) + ","
-                + std::to_string(d1) + "] vs dst=" + fmt_sizes(dst->sizes())
+                + std::to_string(d1) + "] vs dst=" + fmt_sizes(dst.sizes())
                 + (tgt.row_size > 0 ? " (sliced rows "
                     + std::to_string(tgt.row_offset) + ":"
                     + std::to_string(tgt.row_offset + tgt.row_size) + ")" : "");
             break;
         }
 
-        pending.push_back({&tgt, std::move(A), std::move(B), scale, dst, lin, fp8_active});
+        pending.push_back({&tgt, std::move(A), std::move(B), scale, std::move(dst), lin, fp8_active});
     }
 
     if (!ok) {
@@ -247,7 +258,10 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
             }
 
             // BF16 BAKED MODE. delta = scale * B @ A, cast to dst dtype, add in.
-            torch::Tensor& dst = *p.dst;
+            // dst is held BY VALUE (a reference to the weight's storage), so
+            // the storage stays alive for this whole apply even if the module
+            // slot is re-seated concurrently — no UAF, no 0-dim slice.
+            torch::Tensor& dst = p.dst;
             // Re-validate at the last possible moment (closes the race window
             // against a concurrent stream reload/unload of this block).
             if (!dst.defined() || dst.dim() != 2 || dst.numel() == 0

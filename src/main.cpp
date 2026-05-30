@@ -526,6 +526,40 @@ int main(int argc, char** argv) {
         }
     }
 
+    // In-allocator OOM telemetry net (Honest Ledger §2 layer 5). These fire
+    // from inside the allocator at the exact moment it can't satisfy a malloc —
+    // BEFORE the c10::OutOfMemoryError propagates. With the allocator-true
+    // admission denominator + verified-freed eviction in place, the steady
+    // state should NEVER trip these; if one fires it is the authoritative
+    // signal of a residual cold-shape/interior-malloc undershoot, logged with
+    // the exact device + size + free so the drift dashboard (step 11) and the
+    // operator can see precisely what near-OOMed. Pure logging — no locks, so
+    // no risk of the allocator-lock ↔ registry-lock inversion the design's
+    // FreeMemoryCallback analysis warned about (that active-eviction callback
+    // is deliberately deferred; the runner hard-evict+retry backstop covers
+    // the recovery half). Registered once, globally on the allocator.
+    c10::cuda::CUDACachingAllocator::attachOutOfMemoryObserver(
+        [](int64_t device, std::size_t allocated, std::size_t device_total,
+           std::size_t device_free) {
+            spdlog::error("[cuda:{}] ALLOCATOR OOM about to throw — allocated={:.0f} "
+                          "MiB, device_total={:.0f} MiB, device_free={:.0f} MiB. "
+                          "Admission/eviction failed to keep this card under "
+                          "budget; runner backstop will hard-evict + retry.",
+                          device, allocated / (1024.0 * 1024.0),
+                          device_total / (1024.0 * 1024.0),
+                          device_free / (1024.0 * 1024.0));
+        });
+    c10::cuda::CUDACachingAllocator::attachOomRejectionObserver(
+        [](int64_t device, std::size_t alloc_size, std::size_t device_total,
+           std::size_t device_free) {
+            spdlog::warn("[cuda:{}] allocator rejected a {:.0f} MiB alloc at the "
+                         "memory fence (device_total={:.0f}, device_free={:.0f} "
+                         "MiB) — caught as c10::OutOfMemoryError, not a driver OOM",
+                         device, alloc_size / (1024.0 * 1024.0),
+                         device_total / (1024.0 * 1024.0),
+                         device_free / (1024.0 * 1024.0));
+        });
+
     // Pinned staging ring — the ONLY pinned host memory in the process when
     // pin_model_cache is off. A fixed handful of page-locked buffers allocated
     // once here; cached (pageable) models stream to the GPUs through them. Init

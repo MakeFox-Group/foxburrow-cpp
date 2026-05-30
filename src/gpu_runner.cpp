@@ -151,13 +151,31 @@ void GpuRunner::loop() {
             if (is_oom(e)) {
                 std::size_t freed = 0;
                 if (auto* reg = vram_registry_for(gpu_.device())) {
-                    freed = reg->hard_teardown({});   // evict-all + emptyCache
+                    // Active-set fix (all four design verdicts flagged the old
+                    // hard_teardown({})): protect THIS work's own model
+                    // components so the teardown doesn't evict the very tensors
+                    // the retry needs — evicting them would force a needless
+                    // PCIe reload and, worse, can't help when the model itself
+                    // is the footprint. Derive the current model's tokens from
+                    // the registry snapshot by label and keep them; evict
+                    // everything else non-pinned + emptyCache.
+                    std::unordered_set<VRAMRegistry::Token> keep;
+                    std::string cur;
+                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
+                        cur = (*sp)->model_ref().label;
+                    else if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
+                        cur = (*jp)->primary_model().label;
+                    if (!cur.empty()) {
+                        for (const auto& s : reg->snapshot())
+                            if (s.label == cur) keep.insert(s.token);
+                    }
+                    freed = reg->hard_teardown(keep);   // evict all-but-current + emptyCache
                 } else {
                     c10::cuda::CUDAGuard g(gpu_.device());
                     c10::cuda::CUDACachingAllocator::emptyCache();
                 }
-                spdlog::warn("[gpu-{}] OOM — hard-evicted everything ({:.0f} MiB) "
-                             "and retrying the work on a cleared card",
+                spdlog::warn("[gpu-{}] OOM — hard-evicted everything except the "
+                             "current model ({:.0f} MiB freed) and retrying",
                              gpu_.index(), freed / (1024.0 * 1024.0));
                 try {
                     run_and_finish();

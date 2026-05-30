@@ -73,7 +73,15 @@ inline constexpr double kVaeAccumBytesPerPx     = 12.0;   // [B,3,H,W] fp32 accu
 inline constexpr double kZImageDitSeedBpp     = 1200.0;  // pessimistic; gate uses 600
 inline constexpr double kFlux2DitSeedBpp      = 2200.0;  // pessimistic; gate uses 1100
 inline constexpr double kEsrganSeedBpp        = 4500.0;  // per OUTPUT pixel
-inline constexpr double kFluxVaeDecodeSeedBpp = 4500.0;  // Z-Image/Flux VAE, per image pixel
+inline constexpr double kFluxVaeDecodeSeedBpp = 4500.0;  // Z-Image VAE, per image pixel
+// Flux2 VAE decode seed — SEPARATE from the Z-Image constant. At full frame the
+// 4500 B/px Z-Image value yields ~18 GiB on a 2048² Flux2 output: an
+// impossible-to-satisfy cold admission that evicted the whole card on every
+// cold Flux2 job (caught only by the runner backstop → ~200 recovered OOMs on
+// the live daemon). Flux2's VAE decode tiles and its real peak is far smaller;
+// 1400 B/px is a measured-conservative seed StagePeakMeter overrides after the
+// first run. The reserve-site budget clamp is the belt-and-suspenders.
+inline constexpr double kFlux2VaeDecodeSeedBpp = 1400.0;
 
 // Capability/placement gate coefficients (steady-state).
 inline constexpr double kSdxlUnetGateBpp      = 1280.0;  // 600 MiB / (640×768)

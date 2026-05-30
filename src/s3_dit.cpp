@@ -209,41 +209,79 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
     }
 
     // Phase B: every defined target validated — apply them all.
+    //
+    // CRASH-PROOFING (prime directive: the daemon NEVER crashes). Phase A
+    // validated each dst as a resident 2-D weight, but the param tensors live
+    // inside the ZBlock module and the streaming prefetcher / stream_unload run
+    // on other threads. In the window between validate and mutate, a concurrent
+    // reload/unload of this block can re-seat dst (set_data) to a 0-dim/CPU
+    // placeholder — which made dst.slice() throw "slice() cannot be applied to
+    // a 0-dim tensor" and, because the throw propagated out of the runner, the
+    // bot's auto-resubmit turned a single failure into a service-wide crash
+    // loop (addr2line confirmed the fault was this slice). So: re-check
+    // writability immediately before each mutate AND wrap the whole apply in
+    // try/catch. On ANY failure, abandon this block's LoRA and run clean base —
+    // a valid un-LoRA'd block beats a dead daemon, and streamed blocks reload
+    // fresh next step so any residual is transient.
     int applied = 0;
-    for (auto& p : pending) {
-        const auto& tgt = *p.tgt;
-        auto& A = p.A;
-        auto& B = p.B;
-        const float scale = p.scale;
+    try {
+        for (auto& p : pending) {
+            const auto& tgt = *p.tgt;
+            auto& A = p.A;
+            auto& B = p.B;
+            const float scale = p.scale;
 
-        if (p.fp8) {
-            // AT-OUTPUT MODE (fp8 GEMM live). Store bf16 low-rank factors;
-            // forward() folds them into the GEMM output. Shapes already
-            // validated in phase A.
-            const auto run_dtype = p.lin->weight.scalar_type();
-            foxburrow::nn::LinearImpl::LoraRec rec;
-            rec.A = A.to(device).to(run_dtype);  // (r, in)
-            rec.B = B.to(device).to(run_dtype);  // (out_full or row_size, r)
-            rec.scale = scale;
-            rec.row_offset = tgt.row_offset;
-            rec.row_size   = tgt.row_size;
-            p.lin->loras.push_back(std::move(rec));
+            if (p.fp8) {
+                // AT-OUTPUT MODE (fp8 GEMM live). Store bf16 low-rank factors;
+                // forward() folds them into the GEMM output.
+                const auto run_dtype = p.lin->weight.scalar_type();
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                rec.A = A.to(device).to(run_dtype);  // (r, in)
+                rec.B = B.to(device).to(run_dtype);  // (out_full or row_size, r)
+                rec.scale = scale;
+                rec.row_offset = tgt.row_offset;
+                rec.row_size   = tgt.row_size;
+                p.lin->loras.push_back(std::move(rec));
+                ++applied;
+                continue;
+            }
+
+            // BF16 BAKED MODE. delta = scale * B @ A, cast to dst dtype, add in.
+            torch::Tensor& dst = *p.dst;
+            // Re-validate at the last possible moment (closes the race window
+            // against a concurrent stream reload/unload of this block).
+            if (!dst.defined() || dst.dim() != 2 || dst.numel() == 0
+                || dst.device() != device) {
+                throw std::runtime_error(
+                    std::string(tgt.block_param) + " became non-resident ("
+                    + (dst.defined() ? fmt_sizes(dst.sizes()) : std::string("<undef>"))
+                    + ") between validate and apply");
+            }
+            auto A_gpu = A.to(device);
+            auto B_gpu = B.to(device);
+            auto delta = torch::matmul(B_gpu, A_gpu).mul_(scale).to(dst.scalar_type());
+            if (tgt.row_size > 0) {
+                dst.slice(0, tgt.row_offset, tgt.row_offset + tgt.row_size).add_(delta);
+            } else {
+                dst.add_(delta);
+            }
             ++applied;
-            continue;
         }
-
-        // BF16 BAKED MODE. delta = scale * B @ A, cast to dst dtype, add in.
-        // Shapes already validated in phase A — cannot mismatch here.
-        torch::Tensor& dst = *p.dst;
-        auto A_gpu = A.to(device);
-        auto B_gpu = B.to(device);
-        auto delta = torch::matmul(B_gpu, A_gpu).mul_(scale).to(dst.scalar_type());
-        if (tgt.row_size > 0) {
-            dst.slice(0, tgt.row_offset, tgt.row_offset + tgt.row_size).add_(delta);
-        } else {
-            dst.add_(delta);
+    } catch (const std::exception& e) {
+        // Drop any fp8 at-output recs we pushed so the block doesn't run a
+        // partially-applied LoRA. (bf16 bakes already added in-place can't be
+        // reverted, but a partial bake only degrades the image — it does NOT
+        // crash.) Either way the daemon survives.
+        for (auto& mk : block.named_modules()) {
+            if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
+                lin->loras.clear();
+            }
         }
-        ++applied;
+        spdlog::error("zimage LoRA '{}' block '{}': apply aborted after {}/{} "
+                      "targets ({}); running clean base — daemon protected",
+                      lora_name, lora_block_prefix, applied, pending.size(),
+                      e.what());
+        return;
     }
 
     // One-time per-block per-LoRA log: how many of the (up to 8) targets bound.

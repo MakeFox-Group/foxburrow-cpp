@@ -79,6 +79,22 @@ double score_entry(const VRAMRegistry::Entry& e,
          * reload_cost_factor(e.bytes);
 }
 
+// Physical pool footprint (reserved_bytes) the caching allocator currently
+// holds from the driver on this device — the REAL bytes that any new
+// allocation must coexist with. This is the Honest-Ledger admission
+// denominator: unlike the registry's resident_bytes_ sum it includes EVERY
+// live byte (registered components, cuBLAS/cuDNN workspace, cross-stage
+// intermediates, even a leaked module's storage), so admission can never
+// over-promise VRAM that is physically gone. getDeviceStats is per-process
+// exact and index-parameterised (no current-device requirement).
+std::size_t device_pool_bytes(torch::Device dev) {
+    if (!dev.is_cuda()) return 0;
+    try {
+        auto s = c10::cuda::CUDACachingAllocator::getDeviceStats(dev.index());
+        return static_cast<std::size_t>(s.reserved_bytes[0].current);
+    } catch (...) { return 0; }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -758,24 +774,40 @@ std::size_t VRAMRegistry::reserved_bytes() const {
 }
 
 std::size_t VRAMRegistry::available_bytes() const {
+    // Honest Ledger §1.4 Invariant A: denominate admission in the allocator's
+    // REAL pool footprint, never the registry's resident_bytes_ sum (which
+    // drifts BELOW physical when live tensors aren't registered — interleaved
+    // job intermediates, workspace, a stale module ref). `pool` already
+    // contains every live byte, so admission is structurally unable to hand out
+    // VRAM that's physically gone. reserved_bytes_ = in-flight holds not yet
+    // materialised into the pool; pinned_workspace_ = off-ledger tagger forward.
+    const std::size_t pool = device_pool_bytes(device_);
     std::shared_lock lk(mu_);
     if (budget_bytes_ == 0) return SIZE_MAX;   // unset / non-CUDA → unlimited
     const std::size_t committed =
-        resident_bytes_ + reserved_bytes_ + pinned_workspace_bytes_;
+        pool + reserved_bytes_ + pinned_workspace_bytes_;
     return (budget_bytes_ > committed) ? (budget_bytes_ - committed) : 0;
 }
 
 std::size_t VRAMRegistry::reclaimable_bytes() const {
+    // Allocator-true free-now PLUS everything we could evict. free-now is the
+    // honest available (budget − pool − holds − tagger); evictable is the
+    // non-pinned REGISTERED components (evicting them drops the pool).
+    // Untracked-live (pool − resident) is implicitly NOT reclaimable because we
+    // start from `pool`, not from resident_bytes_ — so a leaked/workspace-bloated
+    // card correctly scores as un-reclaimable, never as free.
+    const std::size_t pool = device_pool_bytes(device_);
     std::shared_lock lk(mu_);
     if (budget_bytes_ == 0) return SIZE_MAX;
-    // Free right now + everything evictable. Pinned residency stays.
-    std::size_t pinned_resident = 0;
+    std::size_t evictable_resident = 0;
     for (const auto& [_, ie] : entries_) {
-        if (ie.e.pinned) pinned_resident += ie.e.bytes;
+        if (!ie.e.pinned) evictable_resident += ie.e.bytes;
     }
     const std::size_t locked =
-        pinned_resident + reserved_bytes_ + pinned_workspace_bytes_;
-    return (budget_bytes_ > locked) ? (budget_bytes_ - locked) : 0;
+        pool + reserved_bytes_ + pinned_workspace_bytes_;
+    const std::size_t free_now =
+        (budget_bytes_ > locked) ? (budget_bytes_ - locked) : 0;
+    return free_now + evictable_resident;
 }
 
 void VRAMRegistry::reserve_pinned_workspace(std::size_t bytes) {

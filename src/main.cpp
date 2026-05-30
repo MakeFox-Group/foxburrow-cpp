@@ -453,18 +453,37 @@ int main(int argc, char** argv) {
             return f;
         };
 
-        // Quiescence wait: poll until free stops climbing (a dying predecessor
-        // releasing VRAM makes free rise read-to-read). Quiescent = two
-        // consecutive 200ms-apart reads within 64 MiB. Cap ~3s so a genuinely
-        // busy co-tenant card doesn't hang startup — we just measure what's
-        // free at that point, which is correctly conservative.
+        // Quiescence wait: poll until the card is BOTH settled (free stopped
+        // climbing read-to-read) AND substantially empty. The "empty" half is
+        // load-bearing: a predecessor daemon mid-shutdown can sit momentarily
+        // flat while STILL holding ~11 GiB (its tensors freed but the CUDA
+        // context not yet torn down), and "free stopped changing" alone would
+        // then anchor the budget to a near-empty card's worth — e.g. 968 MiB on
+        // a 12 GiB card → a near-unusable daemon. Require free ≥ 85% of total
+        // before accepting; if the card never empties within the cap (a genuine
+        // long-lived co-tenant) proceed with whatever's free, which is correctly
+        // conservative, but WARN so it's diagnosable. Cap ~20s (slower drains on
+        // 9-GPU hosts) — only paid at startup.
         std::size_t prev = free_now();
-        for (int spin = 0; spin < 15; ++spin) {
+        const std::size_t empty_target =
+            static_cast<std::size_t>(static_cast<double>(card_total) * 0.85);
+        bool settled = false;
+        for (int spin = 0; spin < 100; ++spin) {   // 100 × 200ms = 20s cap
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             const std::size_t cur = free_now();
             const std::size_t d = (cur > prev) ? (cur - prev) : (prev - cur);
             prev = cur;
-            if (d < 64ULL * 1024 * 1024) break;
+            const bool stable = d < 64ULL * 1024 * 1024;
+            const bool empty  = cur >= empty_target;
+            if (stable && empty) { settled = true; break; }
+        }
+        if (!settled) {
+            spdlog::warn("gpu[{}] free never reached {:.0f} MiB within 20s "
+                         "(stuck at {:.0f} MiB free of {:.0f} MiB) — anchoring "
+                         "budget conservatively; a co-tenant or a slow-draining "
+                         "predecessor daemon is still holding VRAM",
+                         i, empty_target / (1024.0 * 1024.0),
+                         prev / (1024.0 * 1024.0), card_total / (1024.0 * 1024.0));
         }
 
         const std::size_t free_before = free_now();

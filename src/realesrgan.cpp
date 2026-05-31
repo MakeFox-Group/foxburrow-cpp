@@ -93,7 +93,30 @@ RRDBNetImpl::RRDBNetImpl(int scale, int num_in_ch, int num_out_ch,
         foxburrow::nn::Conv2d(num_feat, num_out_ch, 3, 1, 1));
 }
 
-torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x) {
+torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x_in) {
+    namespace F = torch::nn::functional;
+
+    // pixel_unshuffle (below) views the input as [b,c,H/f,f,W/f,f], which is
+    // only valid when H and W are divisible by the unshuffle factor f. An odd
+    // input dimension (e.g. a 741-px tile from a non-/2 hires/ESRGAN source)
+    // made the view fail: "shape '[1,3,370,2,522,2]' is invalid for input of
+    // size 2320812" — and that threw out of the runner. Pad the input up to a
+    // multiple of f (replicate so the border carries real edge pixels, not
+    // zeros), then crop the padded margin off the output. The network always
+    // upsamples the unshuffled feature map by 4×, so the overall upscale is
+    // 4/f (x2plus→2, the scale=1 model→1, the scale=4 model→4); the crop uses
+    // that to recover exactly orig_dim × net_scale.
+    const int unshuffle = (scale_ == 2) ? 2 : (scale_ == 1) ? 4 : 1;
+    const int net_scale = 4 / unshuffle;
+    const int64_t H0 = x_in.size(2), W0 = x_in.size(3);
+    const int64_t padH = (unshuffle - H0 % unshuffle) % unshuffle;
+    const int64_t padW = (unshuffle - W0 % unshuffle) % unshuffle;
+    torch::Tensor x = x_in;
+    if (padH || padW) {
+        x = F::pad(x, F::PadFuncOptions({0, padW, 0, padH})
+                          .mode(torch::kReplicate));
+    }
+
     torch::Tensor feat;
     if (scale_ == 2)      feat = pixel_unshuffle(x, 2);
     else if (scale_ == 1) feat = pixel_unshuffle(x, 4);
@@ -104,7 +127,6 @@ torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x) {
     feat = feat + body_feat;
 
     // Two stages of 2× nearest-neighbour upsample + 3x3 conv + LeakyReLU.
-    namespace F = torch::nn::functional;
     feat = F::interpolate(feat,
         F::InterpolateFuncOptions().scale_factor(std::vector<double>{2.0, 2.0})
             .mode(torch::kNearest));
@@ -114,6 +136,13 @@ torch::Tensor RRDBNetImpl::forward(const torch::Tensor& x) {
             .mode(torch::kNearest));
     feat = torch::leaky_relu(conv_up2->forward(feat), 0.2);
     auto out = conv_last->forward(torch::leaky_relu(conv_hr->forward(feat), 0.2));
+    // Crop the upscaled padding margin so the result is exactly the original
+    // dims × net_scale (no-op when the input was already aligned).
+    if (padH || padW) {
+        out = out.slice(2, 0, H0 * net_scale)
+                 .slice(3, 0, W0 * net_scale)
+                 .contiguous();
+    }
     return out;
 }
 

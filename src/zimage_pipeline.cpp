@@ -1,5 +1,8 @@
 #include "foxburrow/zimage_pipeline.hpp"
 
+#include <memory>
+#include <mutex>
+
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/flow_match_sampler.hpp"
 #include "foxburrow/module_bytes.hpp"
@@ -235,6 +238,21 @@ struct ZImagePipeline::Impl {
     bool             vae_loaded = false;
     VRAMRegistry::Token tok_vae = VRAMRegistry::kInvalidToken;
 
+    // Liveness guard for registry eviction hooks. The per-device
+    // VRAMRegistry stores our unload lambdas as std::function and invokes
+    // them OUTSIDE its lock (the hook re-takes that lock via forget()). A
+    // cross-thread evictor (the pinned tagger on this device) can extract
+    // a hook, release the registry lock, and call it AFTER this Impl was
+    // destroyed on a family switch — reading a freed `device`, which
+    // surfaced as "[lazy:-96]" / "Unknown device: -24" (a corrupted
+    // torch::Device) and a UAF SIGSEGV. Each hook captures this shared_ptr
+    // BY VALUE and checks alive under the mutex before touching `this`, so
+    // a dead Impl is a clean no-op. ~Impl flips alive=false under the same
+    // mutex before members destruct. The Life object outlives the Impl
+    // because the lambda holds its own shared_ptr copy.
+    struct Life { std::mutex m; bool alive = true; };
+    std::shared_ptr<Life> life_ = std::make_shared<Life>();
+
     // Set by the dispatcher from the per-GPU INI value before load_dit()
     // runs. 0 = auto-tune. See ZImagePipeline::set_dit_prefetch_depth.
     int dit_prefetch_depth = 0;
@@ -255,6 +273,17 @@ struct ZImagePipeline::Impl {
 
     Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& tok)
         : device(d), inference_dtype(dt), tokenizer(tok) {}
+
+    ~Impl() {
+        // Block any in-flight eviction hook + make future ones no-op, then
+        // drop our registry entries so no dangling hooks point at freed us.
+        { std::lock_guard<std::mutex> lk(life_->m); life_->alive = false; }
+        if (auto* reg = vram_registry_for(device)) {
+            if (tok_qwen != VRAMRegistry::kInvalidToken) reg->forget(tok_qwen);
+            if (tok_dit  != VRAMRegistry::kInvalidToken) reg->forget(tok_dit);
+            if (tok_vae  != VRAMRegistry::kInvalidToken) reg->forget(tok_vae);
+        }
+    }
 
     void empty_cache() {
         if (device.is_cuda()) {
@@ -543,7 +572,7 @@ struct ZImagePipeline::Impl {
                      layer0_bytes / (1024.0 * 1024.0),
                      total_bytes / (1024.0 * 1024.0));
         tok_qwen = register_zimage_bytes("qwen3", "zimage", total_bytes,
-            [this]{ unload_qwen(); });
+            [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_qwen(); });
         return qwen;
     }
 
@@ -648,7 +677,7 @@ struct ZImagePipeline::Impl {
                      block_bytes / (1024.0 * 1024.0),
                      dit_total_bytes / (1024.0 * 1024.0));
         tok_dit = register_zimage_bytes("s3_dit", "zimage", dit_total_bytes,
-            [this]{ unload_dit(); });
+            [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_dit(); });
         return dit;
     }
 
@@ -664,7 +693,7 @@ struct ZImagePipeline::Impl {
         load_with_mapper(vae, *bundle.vae, mapper, device, c10::kFloat, "Flux-VAE");
         vae_loaded = true;
         tok_vae = register_zimage("flux_vae", "zimage", vae,
-            [this]{ unload_vae(); });
+            [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_vae(); });
         return vae;
     }
 };

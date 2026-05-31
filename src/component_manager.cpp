@@ -1,4 +1,5 @@
 #include "foxburrow/component_manager.hpp"
+#include <mutex>
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/fp8_native.hpp"
@@ -154,8 +155,16 @@ ComponentManager::ComponentManager(torch::Device device,
 }
 
 ComponentManager::~ComponentManager() {
+    // Close the cross-thread eviction-hook use-after-free: flip alive=false
+    // under the guard FIRST (this also blocks until any hook already running
+    // on another thread finishes, since the hook holds life_->m for its whole
+    // body). Released immediately so the no-op hooks invalidate_loaded()
+    // triggers below can take the mutex without deadlock.
+    { std::lock_guard<std::mutex> lk(life_->m); life_->alive = false; }
     // Best-effort: drop everything still resident so the registry doesn't
-    // hold dangling unload-hooks pointing at us.
+    // hold dangling unload-hooks pointing at us. registry_->unload() erases
+    // each entry under the registry lock regardless of the (now no-op) hook;
+    // the GPU modules are freed by member destruction.
     invalidate_loaded();
 }
 
@@ -238,7 +247,9 @@ void ComponentManager::register_lora_residency(std::size_t bytes) {
     // On eviction the registry calls this; drop the at-output factors so the
     // decorated components revert to clean base (no reload — the weights were
     // never mutated). Clears the token so a later clear_loras_all is a no-op.
-    e.unload = [this]{
+    e.unload = [this, life = life_]{
+        std::lock_guard<std::mutex> lk(life->m);
+        if (!life->alive) return;   // ComponentManager destroyed — no-op, not UAF
         if (clip_l_loaded_) foxburrow::clear_loras(*clip_l_);
         if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
         if (unet_loaded_)   foxburrow::clear_loras(*unet_);
@@ -308,7 +319,9 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
                 load_module_from_weights(clip_l_, sdxl_ckpt_->clip_l,
                                          device_, inference_dtype_, "CLIP-L");
             },
-            [this]{
+            [this, life = life_]{
+                std::lock_guard<std::mutex> lk(life->m);
+                if (!life->alive) return;   // destroyed — no-op, not UAF
                 if (clip_l_loaded_) {
                     spdlog::info("[{}] unloading CLIP-L ({})", device_.str(), label_);
                     clip_l_ = CLIPLEncoder(nullptr);
@@ -342,7 +355,9 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
                 load_module_from_weights(clip_g_, sdxl_ckpt_->clip_g,
                                          device_, inference_dtype_, "CLIP-G");
             },
-            [this]{
+            [this, life = life_]{
+                std::lock_guard<std::mutex> lk(life->m);
+                if (!life->alive) return;   // destroyed — no-op, not UAF
                 if (clip_g_loaded_) {
                     spdlog::info("[{}] unloading CLIP-G ({})", device_.str(), label_);
                     clip_g_ = CLIPGEncoder(nullptr);
@@ -376,7 +391,9 @@ SDXLUNet& ComponentManager::get_unet() {
                 load_module_from_weights(unet_, sdxl_ckpt_->unet,
                                          device_, inference_dtype_, "UNet");
             },
-            [this]{
+            [this, life = life_]{
+                std::lock_guard<std::mutex> lk(life->m);
+                if (!life->alive) return;   // destroyed — no-op, not UAF
                 if (unet_loaded_) {
                     spdlog::info("[{}] unloading UNet ({})", device_.str(), label_);
                     unet_ = SDXLUNet(nullptr);

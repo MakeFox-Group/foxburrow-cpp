@@ -1,5 +1,8 @@
 #pragma once
 
+#include <memory>
+#include <mutex>
+
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -215,6 +218,19 @@ private:
     torch::Device device_;
     c10::ScalarType inference_dtype_;
     VRAMRegistry* registry_;
+    // Liveness guard for registry eviction hooks (same fix as
+    // ZImagePipeline::Impl). The per-device VRAMRegistry stores our unload
+    // hooks as std::function and invokes them OUTSIDE its lock; a
+    // cross-thread evictor (the pinned tagger on this device) can extract a
+    // hook, release the lock, then call it AFTER this ComponentManager is
+    // destroyed on a family switch -> use-after-free reading a freed `this`
+    // (the [lazy:-96] / Unknown-device class of crash). Each hook captures
+    // this shared_ptr BY VALUE and checks alive under the mutex before
+    // touching this; ~ComponentManager flips alive=false under the same
+    // mutex BEFORE teardown, so an in-flight hook completes on a live object
+    // (dtor blocks on the mutex) and any later hook is a clean no-op.
+    struct Life { std::mutex m; bool alive = true; };
+    std::shared_ptr<Life> life_ = std::make_shared<Life>();
     std::shared_ptr<const SDXLCheckpoint> sdxl_ckpt_;
     std::shared_ptr<SafetensorsFile> vae_override_;
     std::optional<c10::ScalarType>   vae_dtype_override_;

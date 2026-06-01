@@ -42,11 +42,20 @@ public:
     void set_extra(const std::string& filename, const std::string& key,
                    const std::string& value);
 
+    // Re-key an existing row from old_filename to new_filename within this
+    // directory (same content → same sha/size/mtime/extras), then rewrite the
+    // whole .fpcache so the stale old name leaves no row. Used by an in-place
+    // LoRA rename so a cold restart-scan hits the cache for the new name and
+    // never re-hashes byte-identical content. No-op if old_filename is absent.
+    void rename_entry(const std::string& old_filename,
+                      const std::string& new_filename);
+
     std::filesystem::path path() const { return cache_path_; }
     std::filesystem::path dir() const { return dir_; }
 
 private:
     void append_line_locked(const FpRow& row);
+    void rewrite_all_locked();
 
     std::filesystem::path dir_;
     std::filesystem::path cache_path_;

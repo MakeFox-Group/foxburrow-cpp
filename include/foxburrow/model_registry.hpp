@@ -138,6 +138,15 @@ enum class HashStatus {
     Failed,     // unreadable or bad format
 };
 
+// Result of an in-place LoRA rename (see ModelRegistry::rename_lora_by_stem).
+enum class RenameResult {
+    Ok,             // renamed + re-keyed in place
+    SourceMissing,  // no LoRA with old_stem
+    NotReady,       // entry exists but is still hashing / failed (don't touch)
+    DestExists,     // a LoRA (or on-disk file) already uses new_stem — no clobber
+    DiskError,      // std::filesystem::rename failed (e.g. EXDEV cross-device)
+};
+
 // One file in the model registry. Lookup by `name` (file basename without
 // .safetensors extension) or by `path`. Status transitions: Pending → Hashing
 // → Ready (or Failed). State is mutable behind the registry mutex.
@@ -207,6 +216,25 @@ public:
     // that, and the caller can choose to await_ready().
     std::optional<ModelEntry> find_checkpoint(std::string_view name) const;
     std::optional<ModelEntry> find_lora(std::string_view name) const;
+
+    // Configured LoRA directories (scanned + watched). The REST upload handler
+    // writes new files into the first (primary) dir. Empty if none configured.
+    const std::vector<std::filesystem::path>& lora_dirs() const { return cfg_.lora_dirs; }
+
+    // Rename a LoRA by stem (filename-only, same directory). Keeps the SAME
+    // ModelEntry identity — sha256 / arch / metadata are untouched and NO hash
+    // is enqueued (the content is byte-identical). Re-keys by_path_ +
+    // lora_by_lname_, mutates the entry's path/name, and moves the per-dir
+    // .fpcache row so a cold restart-scan still hits cache.
+    //   do_disk_rename=true  → this call performs std::filesystem::rename.
+    //   do_disk_rename=false → the file was ALREADY moved out-of-band (a manual
+    //                          mv paired by inotify cookie); just re-key.
+    // On RenameResult::Ok, a ModelRenamed is published on the bus (if attached)
+    // so the WS layer emits a `renamed` inventory_delta — fired exactly once,
+    // whether the caller is the WS command or the inotify cookie path.
+    RenameResult rename_lora_by_stem(std::string_view old_stem,
+                                     std::string_view new_stem,
+                                     bool do_disk_rename);
 
     // Lookup by content fingerprint. Matches, in order: exact full-file
     // `sha256`, exact data-section `sha256_data`, then a >=10-char `sha256`

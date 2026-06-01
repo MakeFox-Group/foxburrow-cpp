@@ -85,6 +85,49 @@ void FpCache::put(const FpRow& row) {
     append_line_locked(row);
 }
 
+void FpCache::rewrite_all_locked() {
+    std::error_code ec;
+    std::filesystem::create_directories(dir_, ec);
+    auto tmp = cache_path_;
+    tmp += ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        if (!f) {
+            spdlog::warn("fp_cache: cannot open {} for rewrite", tmp.string());
+            return;
+        }
+        for (const auto& [_, row] : rows_) {
+            nlohmann::json j;
+            j["file"] = row.file;
+            if (row.size)     j["size"] = row.size;
+            if (row.mtime_ns) j["mtime_ns"] = row.mtime_ns;
+            if (!row.sha256.empty()) j["sha256"] = row.sha256;
+            if (!row.extras.empty()) {
+                nlohmann::json e = nlohmann::json::object();
+                for (auto& [k, v] : row.extras) e[k] = v;
+                j["extras"] = e;
+            }
+            f << j.dump() << "\n";
+        }
+    }
+    std::filesystem::rename(tmp, cache_path_, ec);
+    if (ec) spdlog::warn("fp_cache: rewrite rename {} -> {} failed: {}",
+                         tmp.string(), cache_path_.string(), ec.message());
+}
+
+void FpCache::rename_entry(const std::string& old_filename,
+                           const std::string& new_filename)
+{
+    std::lock_guard lock(mu_);
+    auto it = rows_.find(old_filename);
+    if (it == rows_.end()) return;          // nothing cached under the old name
+    FpRow moved = it->second;
+    moved.file = new_filename;
+    rows_.erase(it);
+    rows_[new_filename] = std::move(moved);
+    rewrite_all_locked();
+}
+
 void FpCache::set_extra(const std::string& filename, const std::string& key,
                        const std::string& value)
 {

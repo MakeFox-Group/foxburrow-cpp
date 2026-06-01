@@ -512,6 +512,86 @@ void ModelRegistry::watch_loop() {
         }
     };
 
+    // Purge all maps for a path + publish ModelRemoved. Reused by a plain
+    // IN_DELETE, an unpaired IN_MOVED_FROM (swept), and the fallback when a
+    // paired move turns out not to be an in-place LoRA rename.
+    auto do_delete_path = [&](const std::filesystem::path& full) {
+        settling.erase(full.string());
+        std::shared_ptr<ModelEntry> e;
+        {
+            std::unique_lock lk(mu_);
+            auto it = by_path_.find(full.string());
+            if (it == by_path_.end()) return;
+            e = it->second;
+            by_path_.erase(it);
+            if (e->kind == ModelKind::LoRA)
+                lora_by_lname_.erase(to_lower(e->name));
+            else
+                ckpt_by_lname_.erase(to_lower(e->name));
+            if (!e->sha256.empty())      by_sha256_.erase(e->sha256);
+            if (!e->sha256_data.empty()) by_sha256_data_.erase(e->sha256_data);
+        }
+        if (bus_)
+            bus_->publish(ModelRemoved{std::string{}, std::string{}, e->name});
+        spdlog::info("registry: live removal '{}' ({})", e->name, full.string());
+    };
+
+    // Start (or refresh) settle-tracking for a newly-appeared .safetensors.
+    // Reused by IN_CREATE / IN_CLOSE_WRITE and an unpaired IN_MOVED_TO.
+    auto do_track_create = [&](const std::filesystem::path& full) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(full, ec)) return;
+        {
+            std::unique_lock lk(mu_);
+            auto kit = by_path_.find(full.string());
+            if (kit != by_path_.end()) {
+                // Already tracked. Retry ONLY if a prior attempt FAILED.
+                if (kit->second->status != HashStatus::Failed) return;
+                if (kit->second->kind == ModelKind::LoRA)
+                    lora_by_lname_.erase(to_lower(kit->second->name));
+                else
+                    ckpt_by_lname_.erase(to_lower(kit->second->name));
+                by_path_.erase(kit);
+                spdlog::info("registry: '{}' changed after a failed hash — "
+                             "will retry once it settles", full.stem().string());
+            }
+        }
+        const auto sz = static_cast<std::uint64_t>(
+            std::filesystem::file_size(full, ec));
+        if (ec) return;
+        auto& st = settling[full.string()];
+        if (st.size != sz) {
+            st.size = sz;
+            st.last_change = std::chrono::steady_clock::now();
+        }
+        if (!st.announced) {
+            st.announced = true;
+            spdlog::info("registry: detected '{}' — waiting for transfer "
+                         "to settle before hashing", full.stem().string());
+        }
+    };
+
+    // Paired-rename tracking. `mv a b` fires IN_MOVED_FROM(a) + IN_MOVED_TO(b)
+    // sharing one cookie. We park the FROM here and pair it with the TO so a
+    // rename re-keys in place (no re-hash, no remove+add) instead of looking
+    // like a delete+create. An unpaired FROM held past the window is a real
+    // move-out → delete.
+    struct PendingMove {
+        std::filesystem::path old_path;
+        std::chrono::steady_clock::time_point ts;
+    };
+    std::unordered_map<std::uint32_t, PendingMove> pending_moves;
+    constexpr auto kMovePairWindow = std::chrono::milliseconds(200);
+
+    auto sweep_pending_moves = [&]() {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = pending_moves.begin(); it != pending_moves.end(); ) {
+            if (now - it->second.ts < kMovePairWindow) { ++it; continue; }
+            do_delete_path(it->second.old_path);
+            it = pending_moves.erase(it);
+        }
+    };
+
     while (!stopping_.load(std::memory_order_acquire)) {
         // Poll with a 200 ms timeout so the destructor can join us promptly,
         // and so settling files are re-checked even when no events arrive.
@@ -525,9 +605,9 @@ void ModelRegistry::watch_loop() {
             if (errno == EINTR) continue;
             break;
         }
-        if (r == 0) { sweep_settled(); continue; }
+        if (r == 0) { sweep_settled(); sweep_pending_moves(); continue; }
         ssize_t n = ::read(inotify_fd_, buf, sizeof(buf));
-        if (n <= 0) { sweep_settled(); continue; }
+        if (n <= 0) { sweep_settled(); sweep_pending_moves(); continue; }
         char* p = buf;
         while (p < buf + n) {
             auto* ev = reinterpret_cast<struct inotify_event*>(p);
@@ -542,82 +622,55 @@ void ModelRegistry::watch_loop() {
             }
             std::filesystem::path full = std::filesystem::path(parent) / ev->name;
             const bool is_dir = (ev->mask & IN_ISDIR) != 0;
-            const bool is_create = (ev->mask & (IN_CREATE | IN_MOVED_TO
-                                                | IN_CLOSE_WRITE)) != 0;
-            const bool is_delete = (ev->mask & (IN_DELETE | IN_MOVED_FROM)) != 0;
 
-            if (is_dir && is_create) {
+            // Directory appeared (created or moved in) → watch it too.
+            if (is_dir && (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE))) {
                 std::lock_guard wlk(wd_mu_);
                 add_watch_locked(full);
                 continue;
             }
             if (!is_dir && full.extension() != ".safetensors") continue;
 
-            if (is_create && !is_dir) {
-                // A .safetensors appeared (created / closed-after-write /
-                // moved in). Do NOT queue it for hashing on the event —
-                // transfers fire these mid-copy. Start (or refresh) tracking
-                // it; the settle sweep queues it once its size goes quiet.
-                std::error_code ec;
-                if (!std::filesystem::is_regular_file(full, ec)) continue;
-                {
-                    std::unique_lock lk(mu_);
-                    auto kit = by_path_.find(full.string());
-                    if (kit != by_path_.end()) {
-                        // Already tracked. Retry ONLY if a prior attempt FAILED
-                        // (e.g. the file was hashed mid-transfer): the close /
-                        // move event now means it finished, so drop the stale
-                        // Failed entry and let the settle+queue below redo it.
-                        // Ready / Hashing / Pending entries are left untouched.
-                        if (kit->second->status != HashStatus::Failed) continue;
-                        if (kit->second->kind == ModelKind::LoRA)
-                            lora_by_lname_.erase(to_lower(kit->second->name));
-                        else
-                            ckpt_by_lname_.erase(to_lower(kit->second->name));
-                        by_path_.erase(kit);
-                        spdlog::info("registry: '{}' changed after a failed hash — "
-                                     "will retry once it settles", full.stem().string());
-                    }
-                }
-                const auto sz = static_cast<std::uint64_t>(
-                    std::filesystem::file_size(full, ec));
-                if (ec) continue;
-                auto& st = settling[full.string()];
-                if (st.size != sz) {
-                    st.size = sz;
-                    st.last_change = std::chrono::steady_clock::now();
-                }
-                if (!st.announced) {
-                    st.announced = true;
-                    spdlog::info("registry: detected '{}' — waiting for transfer "
-                                 "to settle before hashing", full.stem().string());
-                }
+            // --- Paired-rename handling. MOVED_FROM/MOVED_TO carry a shared
+            //     cookie; everything else routes to plain create/delete. ---
+            if (ev->mask & IN_MOVED_FROM) {
+                // Park it — do NOT purge maps yet. The paired MOVED_TO (or the
+                // sweep, if unpaired) decides rename-vs-delete.
+                pending_moves[ev->cookie] =
+                    PendingMove{full, std::chrono::steady_clock::now()};
+                continue;
             }
-            if (is_delete && !is_dir) {
-                settling.erase(full.string());   // gone before it ever settled
-                std::shared_ptr<ModelEntry> e;
-                {
-                    std::unique_lock lk(mu_);
-                    auto it = by_path_.find(full.string());
-                    if (it == by_path_.end()) continue;
-                    e = it->second;
-                    by_path_.erase(it);
-                    if (e->kind == ModelKind::LoRA) {
-                        lora_by_lname_.erase(to_lower(e->name));
-                    } else {
-                        ckpt_by_lname_.erase(to_lower(e->name));
+            if (ev->mask & IN_MOVED_TO) {
+                auto pit = pending_moves.find(ev->cookie);
+                if (pit != pending_moves.end()) {
+                    const std::filesystem::path old_path = pit->second.old_path;
+                    pending_moves.erase(pit);
+                    // Same-cookie pair → a rename. Try an in-place re-key (LoRAs
+                    // only, must be Ready); the new file is already on disk.
+                    // rename_lora_by_stem publishes ModelRenamed itself on Ok.
+                    RenameResult rr = rename_lora_by_stem(
+                        old_path.stem().string(), full.stem().string(),
+                        /*do_disk_rename=*/false);
+                    if (rr == RenameResult::Ok) {
+                        settling.erase(full.string());   // the rename wins
+                        continue;
                     }
-                    if (!e->sha256.empty())      by_sha256_.erase(e->sha256);
-                    if (!e->sha256_data.empty()) by_sha256_data_.erase(e->sha256_data);
+                    // Not an in-place LoRA rename (checkpoint, not-yet-hashed,
+                    // cross-dir, collision): fall back to delete-old + create-new.
+                    do_delete_path(old_path);
+                    do_track_create(full);
+                    continue;
                 }
-                if (bus_) {
-                    bus_->publish(ModelRemoved{
-                        /*family=*/std::string{}, /*subkind=*/std::string{},
-                        /*label=*/e->name});
-                }
-                spdlog::info("registry: live removal '{}' ({})",
-                             e->name, full.string());
+                // Unpaired move-in (from an unwatched dir) → a genuinely new file.
+                do_track_create(full);
+                continue;
             }
+
+            // Plain create (created / closed-after-write) and plain delete.
+            if (ev->mask & (IN_CREATE | IN_CLOSE_WRITE))
+                do_track_create(full);
+            if (ev->mask & IN_DELETE)
+                do_delete_path(full);
         }
     }
 }
@@ -947,6 +1000,76 @@ std::optional<ModelEntry> ModelRegistry::find_lora(std::string_view name) const 
     auto it = lora_by_lname_.find(lname);
     if (it == lora_by_lname_.end()) return std::nullopt;
     return *it->second;
+}
+
+RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
+                                                std::string_view new_stem,
+                                                bool do_disk_rename)
+{
+    const std::string lold = to_lower(std::string(old_stem));
+    const std::string lnew = to_lower(std::string(new_stem));
+
+    std::filesystem::path old_path, new_path;
+    std::string new_name, sha256;               // captured under lock, used after
+    {
+        std::unique_lock lock(mu_);                 // exclusive — re-keying maps
+
+        auto it = lora_by_lname_.find(lold);
+        if (it == lora_by_lname_.end()) return RenameResult::SourceMissing;
+        std::shared_ptr<ModelEntry> e = it->second; // SAME shared_ptr — identity kept
+
+        if (e->status != HashStatus::Ready) return RenameResult::NotReady;
+        if (lora_by_lname_.count(lnew))     return RenameResult::DestExists;
+
+        old_path = e->path;
+        new_path = old_path.parent_path() /
+                   (std::string(new_stem) + old_path.extension().string());
+
+        if (do_disk_rename) {
+            std::error_code ec;
+            if (std::filesystem::exists(new_path, ec))
+                return RenameResult::DestExists;     // no clobber
+            std::filesystem::rename(old_path, new_path, ec);
+            if (ec) {
+                spdlog::warn("registry: rename '{}' -> '{}' failed: {}",
+                             old_path.string(), new_path.string(), ec.message());
+                return RenameResult::DiskError;
+            }
+        } else {
+            // Cookie-pairing path: the file was already moved out-of-band.
+            std::error_code ec;
+            if (!std::filesystem::exists(new_path, ec))
+                return RenameResult::DiskError;
+        }
+
+        // Re-key in place. Content unchanged → sha maps + hash fields untouched,
+        // and NOTHING is enqueued for hashing.
+        by_path_.erase(old_path.string());
+        lora_by_lname_.erase(lold);
+        e->path = new_path;
+        e->name = new_path.stem().string();
+        by_path_[new_path.string()] = e;
+        lora_by_lname_[lnew] = e;
+
+        new_name = e->name;
+        sha256   = e->sha256;
+    }  // release registry lock before touching the fpcache / publishing
+
+    // Move the per-dir .fpcache row (same dir) so a cold restart-scan hits the
+    // cache for the new name and never re-hashes byte-identical content.
+    if (auto* cache = cache_for_dir(new_path.parent_path()))
+        cache->rename_entry(old_path.stem().string(), new_path.stem().string());
+
+    spdlog::info("registry: renamed LoRA '{}' -> '{}' in place (no re-hash)",
+                 old_path.stem().string(), new_name);
+
+    // Publish so the WS layer emits a `renamed` inventory_delta (a re-key, not a
+    // remove+add). Both the WS command and the inotify cookie path funnel here,
+    // so the event is published exactly once per rename.
+    if (bus_)
+        bus_->publish(ModelRenamed{std::string(old_stem), new_name, sha256, true});
+
+    return RenameResult::Ok;
 }
 
 std::optional<ModelEntry> ModelRegistry::find_by_hash(std::string_view hash) const {

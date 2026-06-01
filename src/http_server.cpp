@@ -41,6 +41,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <fstream>
 #include <regex>
 #include <thread>
 #include <unordered_map>
@@ -515,6 +516,19 @@ public:
         cv_.notify_one();
     }
 
+    // An in-place rename (filename only; same content). Emitted as a `renamed`
+    // delta the bot ingests as a re-key — NOT a remove+add. Cross-cancel any
+    // pending add/remove for BOTH names so one event never double-emits.
+    void on_renamed(const std::string& old_name, const std::string& new_name,
+                    const std::string& sha256) {
+        std::lock_guard<std::mutex> lk(mu_);
+        added_.erase(old_name);   added_.erase(new_name);
+        removed_.erase(old_name); removed_.erase(new_name);
+        renamed_[new_name] = {old_name, sha256};   // keyed by new for dedup
+        dirty_ = true;
+        cv_.notify_one();
+    }
+
     ~InventoryDeltaBroadcaster() { shutdown(); }
 
 private:
@@ -524,6 +538,7 @@ private:
         using namespace std::chrono_literals;
         for (;;) {
             std::set<std::string> added, removed;
+            std::map<std::string, std::pair<std::string, std::string>> renamed;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&] { return dirty_ || stop_; });
@@ -533,6 +548,7 @@ private:
                 if (stop_) return;
                 added.swap(added_);
                 removed.swap(removed_);
+                renamed.swap(renamed_);
                 dirty_ = false;
             }
             if (!dispatcher_) continue;
@@ -552,11 +568,22 @@ private:
             nlohmann::json rm_arr = nlohmann::json::array();
             for (const auto& name : removed) rm_arr.push_back(name);
 
-            if (add_arr.empty() && rm_arr.empty()) continue;
+            nlohmann::json renamed_arr = nlohmann::json::array();
+            for (const auto& [new_name, info] : renamed) {
+                nlohmann::json r;
+                r["old_name"] = info.first;
+                r["new_name"] = new_name;
+                r["sha256"]   = info.second;
+                r["kind"]     = "lora";
+                renamed_arr.push_back(std::move(r));
+            }
+
+            if (add_arr.empty() && rm_arr.empty() && renamed_arr.empty()) continue;
             nlohmann::json f;
             f["type"]    = "inventory_delta";
             f["added"]   = std::move(add_arr);
             f["removed"] = std::move(rm_arr);
+            f["renamed"] = std::move(renamed_arr);
             WSManager::get().broadcast({"status"}, f.dump());
         }
     }
@@ -570,6 +597,8 @@ private:
     bool running_ = false;
     std::set<std::string> added_;
     std::set<std::string> removed_;
+    // new_name → {old_name, sha256}
+    std::map<std::string, std::pair<std::string, std::string>> renamed_;
 };
 
 // ===========================================================================
@@ -1384,8 +1413,9 @@ bool constant_time_eq(std::string_view a, std::string_view b) {
 // Extract the API token from the request. Header `Authorization: Bearer
 // <token>` wins; falls back to `?apikey=<token>` query param. Returns
 // empty string if neither present.
+template <class Body>
 std::string extract_api_token(
-    const http::request<http::string_body>& req,
+    const http::request<Body>& req,
     const std::unordered_map<std::string, std::string>& query)
 {
     auto auth = req.find(http::field::authorization);
@@ -1404,9 +1434,10 @@ std::string extract_api_token(
 
 // Check auth: empty server token → allow anything (dev mode). Else require
 // constant-time match against either header or query token.
+template <class Body>
 bool auth_ok(
     const std::string& server_token,
-    const http::request<http::string_body>& req,
+    const http::request<Body>& req,
     const std::unordered_map<std::string, std::string>& query)
 {
     if (server_token.empty()) return true;
@@ -1633,6 +1664,118 @@ std::optional<std::string> validate_models_ready(
     return std::nullopt;
 }
 
+// Stream a `PUT /api/v1/loras/<name>` body straight to a temp file in the
+// primary loras dir, then atomic-rename to "<name>.safetensors" so inotify
+// picks it up and hashes + advertises it. The body is pumped in chunks
+// (buffer_body) — a multi-hundred-MB LoRA never sits fully in RAM, so this
+// route is exempt from the 64 MiB string_body cap that protects the JSON/image
+// routes. `name` is a STEM (no extension / path separators). Returns true if
+// the connection may be kept alive (body fully consumed, clean response),
+// false if the caller should close the socket.
+bool handle_lora_upload(Dispatcher& dispatcher,
+                        tcp::socket& socket,
+                        beast::flat_buffer& buf,
+                        http::request_parser<http::empty_body>&& hparser_in,
+                        const std::string& name,
+                        std::uint64_t conn_id)
+{
+    const unsigned version  = hparser_in.get().version();
+    const bool keep_alive   = hparser_in.get().keep_alive();
+    beast::error_code ec;
+
+    auto send = [&](http::status st, bool ka, const nlohmann::json& body) {
+        auto r = make_json_response<http::string_body>(version, ka, body);
+        r.result(st);
+        r.prepare_payload();
+        http::write(socket, r, ec);
+    };
+    auto err_json = [](const std::string& msg, const std::string& code) {
+        nlohmann::json j;
+        j["ok"] = false; j["error"] = msg; j["code"] = code;
+        return j;
+    };
+
+    // Validate the stem.
+    if (name.empty()
+        || name.find('/')  != std::string::npos
+        || name.find('\\') != std::string::npos
+        || name.find("..") != std::string::npos
+        || name.ends_with(".safetensors")) {
+        send(http::status::bad_request, false, err_json("bad lora name", "bad_args"));
+        return false;   // body not consumed → close
+    }
+
+    const auto& dirs = dispatcher.registry().lora_dirs();
+    if (dirs.empty()) {
+        send(http::status::internal_server_error, false,
+             err_json("no loras dir configured", "no_dir"));
+        return false;
+    }
+    const std::filesystem::path dir  = dirs.front();
+    const std::filesystem::path dest = dir / (name + ".safetensors");
+
+    std::error_code fec;
+    if (std::filesystem::exists(dest, fec)) {
+        send(http::status::conflict, false,
+             err_json("a lora with that name already exists", "dest_exists"));
+        return false;   // no clobber; body not consumed → close
+    }
+    std::filesystem::create_directories(dir, fec);
+    const std::filesystem::path tmp =
+        dir / (".upload-" + std::to_string(conn_id) + ".tmp");
+
+    // Stream the body to the temp file in chunks (no full-RAM buffering).
+    http::request_parser<http::buffer_body> fp(std::move(hparser_in));
+    fp.body_limit(16ULL * 1024 * 1024 * 1024);   // 16 GiB ceiling (abuse guard)
+
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        send(http::status::internal_server_error, false,
+             err_json("cannot open temp file", "io"));
+        return false;
+    }
+    std::vector<char> chunk(256 * 1024);
+    std::uint64_t total = 0;
+    bool io_failed = false;
+    while (!fp.is_done()) {
+        fp.get().body().data = chunk.data();
+        fp.get().body().size = chunk.size();
+        http::read_some(socket, buf, fp, ec);
+        if (ec == http::error::need_buffer) ec = {};   // buffer full, more to come
+        if (ec) break;
+        const std::size_t got = chunk.size() - fp.get().body().size;
+        out.write(chunk.data(), static_cast<std::streamsize>(got));
+        if (!out) { io_failed = true; break; }
+        total += got;
+    }
+    out.flush();
+    out.close();
+
+    if (ec || io_failed || !out) {
+        std::filesystem::remove(tmp, fec);
+        spdlog::warn("http[{}] lora upload '{}' failed mid-stream: {}",
+                     conn_id, name, ec ? ec.message() : std::string("disk write error"));
+        return false;   // socket / disk desynced → close
+    }
+
+    // Atomic publish: rename temp → <name>.safetensors. inotify sees the
+    // MOVED_TO (the .tmp MOVED_FROM is extension-filtered) → settle → hash →
+    // advertise. The body was fully consumed, so the connection stays clean.
+    std::filesystem::rename(tmp, dest, fec);
+    if (fec) {
+        std::filesystem::remove(tmp, fec);
+        send(http::status::internal_server_error, keep_alive,
+             err_json("publish rename failed", "io"));
+        return keep_alive;
+    }
+    spdlog::info("http[{}] lora upload '{}' ({:.1f} MiB) -> {} (hashing async)",
+                 conn_id, name, total / 1048576.0, dest.string());
+    nlohmann::json ok;
+    ok["ok"] = true; ok["name"] = name; ok["bytes"] = total; ok["status"] = "hashing";
+    send(http::status::accepted, keep_alive, ok);
+    return keep_alive;
+}
+
 // Translate the request target → either "/generate" handler or "/status" handler.
 //
 // Synchronous handler — each connection is handled on the io_context's thread
@@ -1654,15 +1797,53 @@ void handle_one_request(
         socket.set_option(tcp::no_delay(true));
 
         for (;;) {
-            // Use a parser with a 64 MiB body limit so POSTed images (tagger,
-            // bgremove, future img2img) aren't truncated. Default is 1 MiB.
-            // Header limit lifted from default 8KB → 1 MiB so inpaint
-            // requests carrying mask_b64 inline don't trip Beast's
-            // header-too-large check.
-            http::request_parser<http::string_body> parser;
-            parser.body_limit(64ULL * 1024 * 1024);
-            parser.header_limit(1ULL * 1024 * 1024);
+            // Read the HEADER first so we can pick a body strategy per route.
+            // Header limit lifted from default 8KB → 1 MiB so inpaint requests
+            // carrying mask_b64 inline don't trip Beast's header-too-large check.
             beast::error_code ec;
+            http::request_parser<http::empty_body> hparser;
+            hparser.header_limit(1ULL * 1024 * 1024);
+            http::read_header(socket, buf, hparser, ec);
+            if (ec == http::error::end_of_stream) {
+                spdlog::debug("http[{}]: end of stream, closing", conn_id);
+                break;
+            }
+            if (ec) {
+                spdlog::warn("http[{}] read header: {}", conn_id, ec.message());
+                break;
+            }
+
+            // LoRA upload (PUT /api/v1/loras/<name>): stream the body straight
+            // to disk in chunks instead of buffering it in RAM. This is the ONLY
+            // route exempt from the 64 MiB string_body cap below — see
+            // handle_lora_upload. Auth is enforced here on the header.
+            {
+                const std::string rt(hparser.get().target());
+                const std::string rp = rt.substr(0, rt.find('?'));
+                static const std::string kUploadPrefix = "/api/v1/loras/";
+                if (hparser.get().method() == http::verb::put
+                    && rp.rfind(kUploadPrefix, 0) == 0) {
+                    const auto q = parse_query(rt);
+                    if (!auth_ok(api_token, hparser.get(), q)) {
+                        auto r = make_error_response(hparser.get().version(), false,
+                            http::status::unauthorized,
+                            "missing or invalid API token", "unauthorized");
+                        http::write(socket, r, ec);
+                        break;   // close (body not consumed)
+                    }
+                    const std::string name = rp.substr(kUploadPrefix.size());
+                    if (!handle_lora_upload(dispatcher, socket, buf,
+                                            std::move(hparser), name, conn_id))
+                        break;
+                    continue;
+                }
+            }
+
+            // All other routes: hand the header parser off to a string_body
+            // parser and read the full body (64 MiB cap so POSTed images aren't
+            // truncated; large enough for tagger/bgremove/img2img inline data).
+            http::request_parser<http::string_body> parser(std::move(hparser));
+            parser.body_limit(64ULL * 1024 * 1024);
             http::read(socket, buf, parser, ec);
             auto& req = parser.get();
             if (ec == http::error::end_of_stream) {
@@ -1979,6 +2160,45 @@ void handle_one_request(
                                 a["job_id"] = jid;
                                 a["ok"]     = ok;
                                 if (!ok) a["reason"] = reason;
+                                session->push_json(a);
+                            } else if (type == "rename_lora") {
+                                // Filename-only LoRA rename. The daemon owns the
+                                // path: it does the on-disk rename + an in-place
+                                // registry re-key (no re-hash) and publishes a
+                                // `renamed` inventory_delta. new_name is a STEM
+                                // (no extension, no path separators).
+                                const std::string old_name = j.value("old_name", "");
+                                const std::string new_name = j.value("new_name", "");
+                                const std::string corr     = j.value("corr_id", "");
+                                bool ok = false;
+                                std::string result;
+                                auto bad = [](const std::string& s) {
+                                    return s.empty()
+                                        || s.find('/') != std::string::npos
+                                        || s.find('\\') != std::string::npos
+                                        || s.find("..") != std::string::npos
+                                        || s.ends_with(".safetensors");
+                                };
+                                if (bad(old_name) || bad(new_name)) {
+                                    result = "bad_args";
+                                } else {
+                                    switch (dispatcher.registry().rename_lora_by_stem(
+                                                old_name, new_name, /*do_disk_rename=*/true)) {
+                                        case RenameResult::Ok:            ok = true; result = "ok"; break;
+                                        case RenameResult::SourceMissing: result = "source_missing"; break;
+                                        case RenameResult::NotReady:      result = "not_ready"; break;
+                                        case RenameResult::DestExists:    result = "dest_exists"; break;
+                                        case RenameResult::DiskError:     result = "disk_error"; break;
+                                    }
+                                }
+                                nlohmann::json a;
+                                a["type"]     = "ack";
+                                a["of"]       = "rename_lora";
+                                a["corr_id"]  = corr;
+                                a["old_name"] = old_name;
+                                a["new_name"] = new_name;
+                                a["ok"]       = ok;
+                                a["result"]   = result;
                                 session->push_json(a);
                             } else if (type == "fetch_inventory") {
                                 ws_push_inventory(*session, dispatcher);
@@ -2627,6 +2847,49 @@ go.addEventListener('click', async () => {
                 if (path_only == "/loras/sd15") {
                     if (!write_json(ser(loras_of("sd15")))) break;
                     if (!req.keep_alive()) break;
+                    continue;
+                }
+                // /loras/<name>/file → stream the raw .safetensors bytes
+                // (file_body, no full-RAM buffering). General-purpose download:
+                // fleet replication + admin retrieval.
+                if (req.method() == http::verb::get
+                    && path_only.rfind("/loras/", 0) == 0
+                    && path_only.size() > std::string("/loras//file").size()
+                    && path_only.substr(path_only.size() - 5) == "/file") {
+                    const std::size_t pfx = std::string("/loras/").size();
+                    const std::string name =
+                        path_only.substr(pfx, path_only.size() - pfx - 5);
+                    std::optional<ModelEntry> entry;
+                    if (!name.empty()) entry = dispatcher.registry().find_lora(name);
+                    if (!entry) {
+                        auto r = make_error_response(req.version(), req.keep_alive(),
+                            http::status::not_found, "no such lora", "not_found");
+                        http::write(socket, r, ec);
+                        if (ec || !req.keep_alive()) break;
+                        continue;
+                    }
+                    beast::error_code oec;
+                    http::file_body::value_type fbody;
+                    fbody.open(entry->path.c_str(), beast::file_mode::scan, oec);
+                    if (oec) {
+                        auto r = make_error_response(req.version(), req.keep_alive(),
+                            http::status::internal_server_error,
+                            "cannot open lora file", "io");
+                        http::write(socket, r, ec);
+                        if (ec || !req.keep_alive()) break;
+                        continue;
+                    }
+                    http::response<http::file_body> res{std::piecewise_construct,
+                        std::make_tuple(std::move(fbody)),
+                        std::make_tuple(http::status::ok, req.version())};
+                    res.set(http::field::server, "foxburrow-cpp/0.1");
+                    res.set(http::field::content_type, "application/octet-stream");
+                    res.set(http::field::content_disposition,
+                            "attachment; filename=\"" + name + ".safetensors\"");
+                    res.keep_alive(req.keep_alive());
+                    res.prepare_payload();
+                    http::write(socket, res, ec);
+                    if (ec || !req.keep_alive()) break;
                     continue;
                 }
             }
@@ -3785,6 +4048,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     });
     bus.subscribe<ModelRemoved>([](const ModelRemoved& ev) {
         InventoryDeltaBroadcaster::get().on_removed(ev.label);
+    });
+    bus.subscribe<ModelRenamed>([](const ModelRenamed& ev) {
+        InventoryDeltaBroadcaster::get().on_renamed(ev.old_name, ev.new_name, ev.sha256);
     });
     bus.subscribe<TransferDone>([](const TransferDone& ev) {
         nlohmann::json f;

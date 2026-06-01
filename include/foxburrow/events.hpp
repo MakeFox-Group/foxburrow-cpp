@@ -304,6 +304,19 @@ struct ModelReady {
     std::string path;
 };
 
+// Published when a LoRA is renamed IN PLACE (filename-only) — either by the WS
+// `rename_lora` command or by a paired inotify MOVED_FROM/MOVED_TO (a manual
+// `mv`). The registry entry keeps its identity (same sha256 / arch / metadata);
+// only its name + on-disk path change. The WS layer turns this into a `renamed`
+// inventory_delta the bot ingests as a re-key (no re-hash, no CivitAI re-pull),
+// distinct from a ModelRemoved+ModelReady pair which would look like a delete+add.
+struct ModelRenamed {
+    std::string old_name;   // old A1111 stem
+    std::string new_name;   // new A1111 stem
+    std::string sha256;     // full-file hash (unchanged — for the bot's hash-identity ingest)
+    bool        is_lora = true;
+};
+
 // --- Config -----------------------------------------------------------------
 // foxburrow.ini reloaded — gates and quotas may have changed. Subscribers
 // re-evaluate ineligible queued work.

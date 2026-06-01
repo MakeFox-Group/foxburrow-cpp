@@ -1056,9 +1056,11 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
     }  // release registry lock before touching the fpcache / publishing
 
     // Move the per-dir .fpcache row (same dir) so a cold restart-scan hits the
-    // cache for the new name and never re-hashes byte-identical content.
+    // cache for the new name and never re-hashes byte-identical content. The
+    // cache keys rows by FULL filename (see process_entry: r.file =
+    // e->path.filename()), so pass filenames-with-extension, not stems.
     if (auto* cache = cache_for_dir(new_path.parent_path()))
-        cache->rename_entry(old_path.stem().string(), new_path.stem().string());
+        cache->rename_entry(old_path.filename().string(), new_path.filename().string());
 
     spdlog::info("registry: renamed LoRA '{}' -> '{}' in place (no re-hash)",
                  old_path.stem().string(), new_name);

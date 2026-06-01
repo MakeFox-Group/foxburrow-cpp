@@ -1803,6 +1803,11 @@ void handle_one_request(
             beast::error_code ec;
             http::request_parser<http::empty_body> hparser;
             hparser.header_limit(1ULL * 1024 * 1024);
+            // read_header checks Content-Length against body_limit during header
+            // parse, so the header parser must allow the largest body any route
+            // accepts (the upload ceiling); the per-route parsers below re-impose
+            // the real limits (64 MiB string_body for JSON/image routes).
+            hparser.body_limit(16ULL * 1024 * 1024 * 1024);
             http::read_header(socket, buf, hparser, ec);
             if (ec == http::error::end_of_stream) {
                 spdlog::debug("http[{}]: end of stream, closing", conn_id);

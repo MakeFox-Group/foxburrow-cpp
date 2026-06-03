@@ -318,8 +318,20 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             "sdxl_generate_impl: resume mode requires hires_upscale > 1.0 "
             "(nothing to do otherwise)");
     }
-    if (req.width % 8 != 0 || req.height % 8 != 0) {
-        throw std::invalid_argument("width and height must be multiples of 8");
+    // The VAE down/upsamples by 8, so the working dimensions must be multiples
+    // of 8 and the decoded image is inherently 8×(latent grid). Rather than
+    // reject a non-/8 request, round it to the nearest multiple of 8 and operate
+    // there — the daemon accepts any input size. A normal SDXL image is already
+    // /8, so this is a no-op for it.
+    {
+        auto round8 = [](int v) { return std::max(8, ((v + 4) / 8) * 8); };
+        const int rw = round8(req.width), rh = round8(req.height);
+        if (rw != req.width || rh != req.height) {
+            spdlog::info("sdxl: rounding requested {}×{} to nearest /8 {}×{}",
+                         req.width, req.height, rw, rh);
+            req.width  = rw;
+            req.height = rh;
+        }
     }
 
     const auto device = mgr.device();

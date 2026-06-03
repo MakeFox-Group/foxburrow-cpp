@@ -393,6 +393,9 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             // *(ptr) is the holder, ** is the impl (apply_lora needs Module&).
             int n = apply_lora(*(*clip_l_ptr), *lfile, "lora_te1_", lscale, &lora_bytes);
             if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
+            // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
+            int g = apply_lora(*(*clip_g_ptr), *lfile, "lora_te2_", lscale, &lora_bytes);
+            if (g > 0) spdlog::info("lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
         }
     } else {
         spdlog::info("sdxl: using upstream-encoded prompts (pos_chunks={}, neg_chunks={})",
@@ -1487,10 +1490,15 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     auto& clip_g = mgr.get_clip_g();
 
     foxburrow::clear_loras(*clip_l);  // apply exactly this batch's set
+    foxburrow::clear_loras(*clip_g);
     for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
         if (!lfile) continue;
         int n = apply_lora(*clip_l, *lfile, "lora_te1_", lscale);
         if (n > 0) spdlog::info("[batch] lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
+        // CLIP-G (text-encoder 2) — SDXL LoRAs target BOTH encoders; A1111/Forge
+        // apply lora_te2_ as well. Omitting it changed every such LoRA's result.
+        int g = apply_lora(*clip_g, *lfile, "lora_te2_", lscale);
+        if (g > 0) spdlog::info("[batch] lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
     }
 
     std::vector<EncodedSide> negs, poses;
@@ -1841,10 +1849,14 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     auto& clip_l = mgr_.get_clip_l();
     auto& clip_g = mgr_.get_clip_g();
     foxburrow::clear_loras(*clip_l);  // apply exactly this request's set
+    foxburrow::clear_loras(*clip_g);
     for (const auto& [lfile, lscale] : req.resolved_loras) {
         if (!lfile) continue;
         int n = apply_lora(*clip_l, *lfile, "lora_te1_", lscale);
         if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
+        // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
+        int g = apply_lora(*clip_g, *lfile, "lora_te2_", lscale);
+        if (g > 0) spdlog::info("lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
     }
     torch::NoGradGuard no_grad;
     auto pos = encode_prompt(clip_l, clip_g, bpe_, req.positive_prompt,

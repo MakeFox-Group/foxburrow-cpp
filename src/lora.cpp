@@ -456,7 +456,7 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
             if (has(c + ".a1.weight") && has(c + ".b1.weight")) {
                 stem = c; is_glora = true; matched_idx = ci; break;
             }
-            if (has(c + ".oft_blocks")) {
+            if (has(c + ".oft_blocks") || has(c + ".oft_diag")) {
                 stem = c; is_oft = true; matched_idx = ci; break;
             }
             if (has(c + ".diff") || has(c + ".diff_b")) {
@@ -668,34 +668,53 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                 finalize_delta(at::mm(at::mm(Wf, a1), a2) + at::mm(b1, b2), aor);
             }
         } else if (is_oft) {
-            // OFT (orthogonal fine-tuning, LyCORIS diag-OFT). Forge itself has
-            // this as a TODO (applies nothing); we implement the canonical
-            // LyCORIS math so these LoRAs work. oft_blocks: [n, m, m]; build a
-            // per-block orthogonal rotation R via Cayley (I+Q)(I−Q)⁻¹ with Q
-            // skew-symmetric and optionally COFT-constrained, then apply the
-            // block-diagonal rotation to W and store D = Wₙₑw − W.
-            auto oft = mat(stem + ".oft_blocks");   // fp32 [n,m,m]
-            if (lin && target.dim() == 2 && oft.dim() == 3 &&
-                oft.size(1) == oft.size(2) &&
-                oft.size(0) * oft.size(1) == target.size(0)) {
+            // OFT (orthogonal fine-tuning), ported 1:1 from A1111
+            // extensions-builtin/Lora/network_oft.py (Forge leaves this a TODO).
+            // Two key forms:
+            //   • `oft_diag` (old LyCORIS): the blocks ARE the rotation R (is_R).
+            //   • `oft_blocks` (kohya-ss / new LyCORIS): R = (I+Q)(I−Q)⁻¹ with
+            //     Q = blocks−blocksᵀ skew-symmetric, COFT-constrained to
+            //     constraint = alpha·out_dim.
+            // Both: blocks shape [num_blocks, block, block] with num_blocks =
+            // out/block. merged = einsum('k n m, k n d -> k m d', R, Wblocks)
+            // (= per-block Rᵀ·W), optional per-out-channel `rescale`, D = merged−W.
+            const bool is_R = !has(stem + ".oft_blocks");
+            auto oft = mat(is_R ? stem + ".oft_diag" : stem + ".oft_blocks");
+            // Conv weights flatten to 2-D [out, in·kh·kw] for the block rotation.
+            const int64_t out_dim = target.size(0);
+            if ((lin || cv) && oft.dim() == 3 && oft.size(1) == oft.size(2) &&
+                oft.size(0) * oft.size(1) == out_dim) {
                 const int64_t n = oft.size(0), m = oft.size(1);
-                auto Q = oft - oft.transpose(1, 2);          // skew-symmetric
-                if (lora.get(stem + ".alpha")) {
-                    float c = mat(stem + ".alpha").to(torch::kCPU).item<float>();
-                    float nrm = Q.norm().item<float>();
-                    if (c > 0.0f && nrm > c) Q = Q * (c / nrm);   // COFT constraint
+                torch::Tensor R;
+                if (is_R) {
+                    R = oft;                                  // blocks already orthogonal
+                } else {
+                    auto Q = oft - oft.transpose(-1, -2);     // skew-symmetric
+                    if (lora.get(stem + ".alpha")) {
+                        float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+                        float constraint = a * static_cast<float>(out_dim);
+                        float nrm = Q.norm().item<float>();
+                        if (constraint != 0.0f)
+                            Q = Q * ((std::min(nrm, constraint) + 1e-8f) / (nrm + 1e-8f));
+                    }
+                    auto I = torch::eye(m, Q.options());
+                    R = at::matmul(I + Q, at::linalg_inv(I - Q));
                 }
-                auto I = torch::eye(m, Q.options());
-                auto R = at::matmul(I + Q, at::linalg_inv(I - Q));   // [n,m,m]
                 auto Wf = target.to(torch::kFloat32);
-                auto Wb = Wf.reshape({n, m, -1});                   // [n,m,in]
-                // LyCORIS forward: einsum('k n m, k n d -> k m d') = Rᵀ·Wb.
-                auto Wnew = at::einsum("knm,knd->kmd", {R, Wb}).reshape(target.sizes());
+                auto Wb = Wf.reshape({n, m, -1});                  // [n, block, rest]
+                auto merged = at::einsum("knm,knd->kmd", {R, Wb}).reshape(target.sizes());
+                if (has(stem + ".rescale")) {                      // per-out-channel rescale
+                    auto rs = mat(stem + ".rescale").flatten();
+                    std::vector<int64_t> shp(target.dim(), 1);
+                    shp[0] = rs.size(0);
+                    merged = merged * rs.reshape(shp);
+                }
                 foxburrow::nn::LinearImpl::LoraRec rec;
-                rec.D = (Wnew - Wf).to(run_dtype);
+                rec.D = (merged - Wf).to(run_dtype);
                 rec.scale = scale;
                 lora_bytes += rec.D.numel()*rec.D.element_size();
-                lin->loras.push_back(std::move(rec));
+                if (lin) lin->loras.push_back(std::move(rec));
+                else     cv->loras.push_back(std::move(rec));
                 applied = true;
             }
         } else if (is_ia3) {

@@ -202,11 +202,17 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
         // The native form (used by OneTrainer / ComfyUI exports) mirrors the
         // model's own state-dict path and was previously unmatched entirely.
         const std::string sgm_stem = prefix + to_lora_stem(mod_name + ".weight");
-        std::array<std::string, 3> cands;
+        std::array<std::string, 4> cands;
         int ncand = 0;
         cands[ncand++] = sgm_stem;
         int diffusers_idx = -1;
         if (auto d = sgm_to_diffusers_unet_stem(sgm_stem)) {
+            // d = "lora_unet_<diffusers_underscored>". Also try the LyCORIS
+            // diffusers export, which uses the SAME path with a "lycoris_"
+            // prefix (e.g. lycoris_down_blocks_1_attentions_0_..._attn1_to_k).
+            const std::string& du = *d;
+            if (prefix == "lora_unet_" && du.compare(0, 10, "lora_unet_") == 0)
+                cands[ncand++] = "lycoris_" + du.substr(10);
             diffusers_idx = ncand; cands[ncand++] = std::move(*d);
         }
         if (prefix == "lora_unet_") cands[ncand++] = "diffusion_model." + mod_name;

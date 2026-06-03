@@ -1467,7 +1467,13 @@ http::response<http::string_body> make_error_response(
 // stripped prompt + the LoRA list. Default weight = 1.0 if omitted.
 std::pair<std::string, std::vector<LoraRequest>> extract_loras(const std::string& prompt) {
     std::vector<LoraRequest> loras;
-    static const std::regex re(R"(<lora:([^:>]+)(?::([0-9]+\.?[0-9]*))?>)",
+    // Weight is any text up to '>' — std::stof below parses the leading float.
+    // This matches A1111 (and the bot's own <lora:…> regex): the multiplier may
+    // be NEGATIVE (e.g. slider LoRAs at -5) or decimal. The old pattern only
+    // accepted [0-9]+\.?[0-9]* , so a tag like <lora:name:-5> failed to match
+    // entirely → the LoRA was silently dropped and the tag leaked into the
+    // prompt as literal text.
+    static const std::regex re(R"(<lora:([^:>]+)(?::([^>]+))?>)",
                                std::regex::optimize | std::regex::ECMAScript);
     std::string out;
     out.reserve(prompt.size());
@@ -1478,7 +1484,16 @@ std::pair<std::string, std::vector<LoraRequest>> extract_loras(const std::string
         out.append(it, it + m.position());
         LoraRequest l;
         l.name = m[1].str();
-        l.scale = (m[2].matched && !m[2].str().empty()) ? std::stof(m[2].str()) : 1.0f;
+        l.scale = 1.0f;
+        if (m[2].matched && !m[2].str().empty()) {
+            try {
+                // std::stof parses the leading float, so a multi-weight form
+                // like name:1.0:0.5 (te:unet) takes the first, as A1111 does.
+                l.scale = std::stof(m[2].str());
+            } catch (const std::exception&) {
+                l.scale = 1.0f;   // non-numeric weight → default, lenient like A1111
+            }
+        }
         loras.push_back(std::move(l));
         it += m.position() + m.length();
     }

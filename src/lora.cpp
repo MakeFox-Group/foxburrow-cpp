@@ -215,7 +215,8 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
 
         // Resolve which candidate the file carries + the module type.
         std::string stem;
-        bool is_lora = false, is_diff = false, is_loha = false, is_lokr = false;
+        bool is_lora = false, is_diff = false, is_loha = false, is_lokr = false,
+             is_glora = false, is_ia3 = false;
         int matched_idx = -1;
         for (int ci = 0; ci < ncand; ++ci) {
             const std::string& c = cands[ci];
@@ -226,8 +227,22 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
             if (has(c + ".lokr_w1") || has(c + ".lokr_w1_a")) {
                 stem = c; is_lokr = true; matched_idx = ci; break;
             }
+            if (has(c + ".a1.weight") && has(c + ".b1.weight")) {
+                stem = c; is_glora = true; matched_idx = ci; break;
+            }
             if (has(c + ".diff") || has(c + ".diff_b")) {
                 stem = c; is_diff = true; matched_idx = ci; break;
+            }
+            // IA³: a bare ".weight" scale vector (+ optional ".on_input"). Checked
+            // last so it can't shadow the structured types above.
+            if (has(c + ".on_input") || has(c + ".weight")) {
+                stem = c; is_ia3 = true; matched_idx = ci; break;
+            }
+            if (has(c + ".w_norm") || has(c + ".b_norm") || has(c + ".oft_blocks")) {
+                // Norm / OFT — recognized but not yet implemented (need norm-layer
+                // and rotation handling). Skip loudly rather than mis-apply.
+                spdlog::warn("lora: unsupported module type at '{}' (norm/oft) — skipped", c);
+                break;
             }
         }
         if (stem.empty()) continue;
@@ -240,47 +255,71 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
         bool applied = false;
 
         if (is_lora) {
-            if (has(stem + ".lora_mid.weight")) {
-                // conv cp-decomposition (LoCon cp_decomposition=True) — rare;
-                // not yet reconstructed. Skip rather than apply wrong math.
-                spdlog::debug("lora: skipping cp-decomposed module '{}' (lora_mid unsupported)", stem);
-            } else {
-                auto down = lora.materialize(stem + ".lora_down.weight").to(dev, torch::kFloat32);
-                auto up   = lora.materialize(stem + ".lora_up.weight").to(dev, torch::kFloat32);
-                // alpha / rank scaling (Forge: alpha = file_alpha / down.shape[0]).
-                float aor = 1.0f;
-                if (lora.get(stem + ".alpha")) {
-                    float a = lora.materialize(stem + ".alpha").to(torch::kCPU)
-                                  .to(torch::kFloat32).item<float>();
-                    const float rank = static_cast<float>(down.size(0));
-                    if (rank > 0.0f) aor = a / rank;
-                }
-                // Plain 2-D Linear LoRA → keep the cheap factored A/B form.
-                if (lin && down.dim() == 2 && up.dim() == 2 &&
-                    up.size(0) == target.size(0) && down.size(1) == target.size(1) &&
-                    up.size(1) == down.size(0)) {
+            auto down = mat(stem + ".lora_down.weight");
+            auto up   = mat(stem + ".lora_up.weight");
+            // alpha / rank scaling (Forge: alpha = file_alpha / down.shape[0]).
+            float aor = 1.0f;
+            if (lora.get(stem + ".alpha")) {
+                float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+                const float rank = static_cast<float>(down.size(0));
+                if (rank > 0.0f) aor = a / rank;
+            }
+            const bool has_mid = has(stem + ".lora_mid.weight");
+            const bool dora    = has(stem + ".dora_scale");
+            // DoRA: W' = (dora_scale / ||W + αΔ||) ⊙ (W + αΔ); apply (W'-W) as a
+            // full delta (Forge weight_decompose, output-axis norm). Linear only.
+            if (dora && lin && target.dim() == 2) {
+                auto UD = at::mm(up.flatten(1), down.flatten(1));
+                if (UD.numel() == target.numel()) {
+                    auto Wf  = target.to(torch::kFloat32);
+                    auto WAD = Wf + UD.reshape(target.sizes()) * aor;
+                    auto wn  = WAD.norm(2, 1, true) + 1e-6;   // per-output-row L2
+                    auto ds  = mat(stem + ".dora_scale").to(torch::kFloat32).reshape({-1, 1});
+                    auto Dm  = WAD * (ds / wn) - Wf;
                     foxburrow::nn::LinearImpl::LoraRec rec;
-                    rec.A = down.to(run_dtype);
-                    rec.B = up.to(run_dtype);
-                    rec.scale = scale * aor;
-                    lora_bytes += rec.A.numel()*rec.A.element_size()
-                                + rec.B.numel()*rec.B.element_size();
+                    rec.D = Dm.to(run_dtype);
+                    rec.scale = scale;
+                    lora_bytes += rec.D.numel()*rec.D.element_size();
                     lin->loras.push_back(std::move(rec));
                     applied = true;
-                } else {
-                    // Conv (LoCon) or shape-odd Linear → reconstruct the full
-                    // delta: (up.flatten(1) @ down.flatten(1)) reshaped to weight.
-                    // (Forge: lora_diff = mm(mat1.flatten(1), mat2.flatten(1)).)
-                    auto Dmat = at::mm(up.flatten(1), down.flatten(1));
-                    if (Dmat.numel() == target.numel()) {
-                        foxburrow::nn::LinearImpl::LoraRec rec;
-                        rec.D = Dmat.reshape(target.sizes()).to(run_dtype);
-                        rec.scale = scale * aor;
-                        lora_bytes += rec.D.numel()*rec.D.element_size();
-                        if (lin) lin->loras.push_back(std::move(rec));
-                        else     cv->loras.push_back(std::move(rec));
-                        applied = true;
-                    }
+                }
+            }
+            // Plain 2-D Linear LoRA (no conv cp-decomp) → cheap factored A/B.
+            else if (lin && !has_mid && down.dim() == 2 && up.dim() == 2 &&
+                up.size(0) == target.size(0) && down.size(1) == target.size(1) &&
+                up.size(1) == down.size(0)) {
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                rec.A = down.to(run_dtype);
+                rec.B = up.to(run_dtype);
+                rec.scale = scale * aor;
+                lora_bytes += rec.A.numel()*rec.A.element_size()
+                            + rec.B.numel()*rec.B.element_size();
+                lin->loras.push_back(std::move(rec));
+                applied = true;
+            } else {
+                // Conv/LoCon (incl. cp-decomposition via lora_mid) or shape-odd
+                // Linear → reconstruct the full delta. Forge cp-decomp:
+                //   mat2 = mm(down.T.flatten(1), mid.T.flatten(1))
+                //              .reshape([in,rank,kh,kw]).transpose(0,1)
+                //   D    = mm(up.flatten(1), mat2.flatten(1)).reshape(weight)
+                torch::Tensor mat2 = down;
+                if (has_mid) {
+                    auto mid = mat(stem + ".lora_mid.weight");
+                    std::vector<int64_t> fin = {down.size(1), down.size(0),
+                                                mid.size(2), mid.size(3)};
+                    mat2 = at::mm(down.transpose(0, 1).flatten(1),
+                                  mid.transpose(0, 1).flatten(1))
+                               .reshape(fin).transpose(0, 1);
+                }
+                auto Dmat = at::mm(up.flatten(1), mat2.flatten(1));
+                if (Dmat.numel() == target.numel()) {
+                    foxburrow::nn::LinearImpl::LoraRec rec;
+                    rec.D = Dmat.reshape(target.sizes()).to(run_dtype);
+                    rec.scale = scale * aor;
+                    lora_bytes += rec.D.numel()*rec.D.element_size();
+                    if (lin) lin->loras.push_back(std::move(rec));
+                    else     cv->loras.push_back(std::move(rec));
+                    applied = true;
                 }
             }
         } else if (is_diff) {
@@ -364,6 +403,51 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                 lora_bytes += rec.D.numel()*rec.D.element_size();
                 if (lin) lin->loras.push_back(std::move(rec));
                 else     cv->loras.push_back(std::move(rec));
+                applied = true;
+            }
+        } else if (is_glora) {
+            // GLora (new variant): D = (W @ a1 @ a2) + (b1 @ b2). Linear only.
+            if (lin && target.dim() == 2) {
+                auto a1 = mat(stem + ".a1.weight").flatten(1);
+                auto a2 = mat(stem + ".a2.weight").flatten(1);
+                auto b1 = mat(stem + ".b1.weight").flatten(1);
+                auto b2 = mat(stem + ".b2.weight").flatten(1);
+                float aor = 1.0f;
+                if (lora.get(stem + ".alpha")) {
+                    float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+                    const float r = static_cast<float>(a2.size(0));
+                    if (r > 0.0f) aor = a / r;
+                }
+                auto Wf = target.to(torch::kFloat32);
+                auto Dm = at::mm(at::mm(Wf, a1), a2) + at::mm(b1, b2);
+                if (Dm.numel() == target.numel()) {
+                    foxburrow::nn::LinearImpl::LoraRec rec;
+                    rec.D = Dm.reshape(target.sizes()).to(run_dtype);
+                    rec.scale = scale * aor;
+                    lora_bytes += rec.D.numel()*rec.D.element_size();
+                    lin->loras.push_back(std::move(rec));
+                    applied = true;
+                }
+            }
+        } else if (is_ia3) {
+            // IA³: W' = W ⊙ v. As an additive delta D = W ⊙ (v-1), with v on the
+            // input axis (on_input) or output axis. Linear only.
+            auto v = mat(stem + ".weight").flatten();
+            bool on_input = false;
+            if (has(stem + ".on_input"))
+                on_input = mat(stem + ".on_input").to(torch::kCPU).item<float>() != 0.0f;
+            if (lin && target.dim() == 2 &&
+                ((on_input  && v.size(0) == target.size(1)) ||
+                 (!on_input && v.size(0) == target.size(0)))) {
+                auto Wf  = target.to(torch::kFloat32);
+                auto vm1 = (v - 1.0).to(torch::kFloat32);
+                auto Dm  = on_input ? (Wf * vm1.reshape({1, -1}))
+                                    : (Wf * vm1.reshape({-1, 1}));
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                rec.D = Dm.to(run_dtype);
+                rec.scale = scale;
+                lora_bytes += rec.D.numel()*rec.D.element_size();
+                lin->loras.push_back(std::move(rec));
                 applied = true;
             }
         }

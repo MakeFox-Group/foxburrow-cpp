@@ -38,6 +38,16 @@ int apply_lora(torch::nn::Module& module,
                float scale,
                std::size_t* out_bytes = nullptr);
 
+// CLIP-G (text-encoder 2) LoRA: foxburrow's clip_g is OpenCLIP-structured
+// (resblocks.N.attn with a fused in_proj + out_proj, mlp.c_fc/c_proj) while
+// kohya te2 keys are HF-CLIP (encoder.layers.N.self_attn.q/k/v/out_proj,
+// mlp.fc1/fc2). This remaps the keys and folds the q/k/v deltas onto the fused
+// qkv's row-slices at-output. Returns the number of modules patched.
+int apply_lora_clip_g(torch::nn::Module& module,
+                      SafetensorsFile& lora,
+                      float scale,
+                      std::size_t* out_bytes = nullptr);
+
 // Drop all at-output LoRA factors from a module (releases their GPU memory;
 // the base weight is untouched). Returns the number of factors cleared.
 // Call before applying a new LoRA set and from the residency eviction hook.

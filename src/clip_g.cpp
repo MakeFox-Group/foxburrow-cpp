@@ -30,6 +30,23 @@ torch::Tensor CLIPGAttentionImpl::forward(const torch::Tensor& x) {
     // qkv: [B, T, 3H]
     auto qkv = torch::nn::functional::linear(x, in_proj_weight, in_proj_bias);
 
+    // At-output LoRA for the fused qkv (te2 q/k/v_proj live on row-slices).
+    for (const auto& l : qkv_loras) {
+        torch::Tensor delta;
+        if (l.A.defined() && l.B.defined())
+            delta = at::matmul(at::matmul(x, l.A.transpose(0, 1)), l.B.transpose(0, 1));
+        else if (l.D.defined())
+            delta = at::matmul(x, l.D.transpose(0, 1));
+        if (delta.defined()) {
+            if (l.scale != 1.0f) delta.mul_(l.scale);
+            if (delta.scalar_type() != qkv.scalar_type()) delta = delta.to(qkv.scalar_type());
+            if (l.row_size > 0)
+                qkv.slice(-1, l.row_offset, l.row_offset + l.row_size).add_(delta);
+            else
+                qkv.add_(delta);
+        }
+    }
+
     auto q = qkv.slice(-1, 0,    H).contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);
     auto k = qkv.slice(-1, H,  2*H).contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);
     auto v = qkv.slice(-1, 2*H, 3*H).contiguous().view({B, T, num_heads_, head_dim_}).transpose(1, 2);

@@ -1,6 +1,7 @@
 #include "foxburrow/lora.hpp"
 
 #include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/clip_g.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -214,12 +215,16 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
 
         // Resolve which candidate the file carries + the module type.
         std::string stem;
-        bool is_lora = false, is_diff = false;
+        bool is_lora = false, is_diff = false, is_loha = false, is_lokr = false;
         int matched_idx = -1;
         for (int ci = 0; ci < ncand; ++ci) {
             const std::string& c = cands[ci];
             if (has(c + ".lora_down.weight") && has(c + ".lora_up.weight")) {
                 stem = c; is_lora = true; matched_idx = ci; break;
+            }
+            if (has(c + ".hada_w1_a")) { stem = c; is_loha = true; matched_idx = ci; break; }
+            if (has(c + ".lokr_w1") || has(c + ".lokr_w1_a")) {
+                stem = c; is_lokr = true; matched_idx = ci; break;
             }
             if (has(c + ".diff") || has(c + ".diff_b")) {
                 stem = c; is_diff = true; matched_idx = ci; break;
@@ -229,6 +234,9 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
 
         const auto dev = target.device();
         const auto run_dtype = target.scalar_type();
+        auto mat = [&](const std::string& k) {
+            return lora.materialize(k).to(dev, torch::kFloat32);
+        };
         bool applied = false;
 
         if (is_lora) {
@@ -297,6 +305,67 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                 if (lin) lin->loras.push_back(std::move(rec));
                 else     cv->loras.push_back(std::move(rec));
             }
+        } else if (is_loha) {
+            // LoHa: D = (w1a@w1b) ⊙ (w2a@w2b); tucker variant via hada_t1/t2.
+            auto w1a = mat(stem + ".hada_w1_a"), w1b = mat(stem + ".hada_w1_b");
+            auto w2a = mat(stem + ".hada_w2_a"), w2b = mat(stem + ".hada_w2_b");
+            float aor = 1.0f;
+            if (lora.get(stem + ".alpha")) {
+                float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+                const float r = static_cast<float>(w1b.size(0));
+                if (r > 0.0f) aor = a / r;
+            }
+            torch::Tensor m1, m2;
+            if (has(stem + ".hada_t1") && has(stem + ".hada_t2")) {
+                m1 = at::einsum("ijkl,jr,ip->prkl", {mat(stem + ".hada_t1"), w1b, w1a});
+                m2 = at::einsum("ijkl,jr,ip->prkl", {mat(stem + ".hada_t2"), w2b, w2a});
+            } else {
+                m1 = at::mm(w1a, w1b);
+                m2 = at::mm(w2a, w2b);
+            }
+            auto Dm = m1 * m2;
+            if (Dm.numel() == target.numel()) {
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                rec.D = Dm.reshape(target.sizes()).to(run_dtype);
+                rec.scale = scale * aor;
+                lora_bytes += rec.D.numel()*rec.D.element_size();
+                if (lin) lin->loras.push_back(std::move(rec));
+                else     cv->loras.push_back(std::move(rec));
+                applied = true;
+            }
+        } else if (is_lokr) {
+            // LoKr: D = kron(w1, w2). w1/w2 may be full or low-rank (a@b); w2 may
+            // use a tucker einsum (lokr_t2). alpha = file_alpha / dim.
+            torch::Tensor w1, w2;
+            int64_t dim = 0;
+            if (has(stem + ".lokr_w1")) w1 = mat(stem + ".lokr_w1");
+            else { auto a = mat(stem + ".lokr_w1_a"), b = mat(stem + ".lokr_w1_b");
+                   dim = b.size(0); w1 = at::mm(a, b); }
+            if (has(stem + ".lokr_w2")) w2 = mat(stem + ".lokr_w2");
+            else {
+                auto a = mat(stem + ".lokr_w2_a"), b = mat(stem + ".lokr_w2_b");
+                dim = b.size(0);
+                if (has(stem + ".lokr_t2"))
+                    w2 = at::einsum("ijkl,jr,ip->prkl", {mat(stem + ".lokr_t2"), b, a});
+                else
+                    w2 = at::mm(a, b);
+            }
+            if (w2.dim() == 4) w1 = w1.unsqueeze(2).unsqueeze(2);
+            float aor = 1.0f;
+            if (lora.get(stem + ".alpha") && dim > 0) {
+                float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+                aor = a / static_cast<float>(dim);
+            }
+            auto Dm = at::kron(w1, w2);
+            if (Dm.numel() == target.numel()) {
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                rec.D = Dm.reshape(target.sizes()).to(run_dtype);
+                rec.scale = scale * aor;
+                lora_bytes += rec.D.numel()*rec.D.element_size();
+                if (lin) lin->loras.push_back(std::move(rec));
+                else     cv->loras.push_back(std::move(rec));
+                applied = true;
+            }
         }
 
         if (applied) {
@@ -310,6 +379,128 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                      "(prefix={}, scale={:.2f})",
                      patched_diffusers, patched, prefix, scale);
     }
+    return patched;
+}
+
+namespace {
+// Build the kohya te2 (CLIP-G) stem for a foxburrow clip_g submodule. foxburrow
+// uses OpenCLIP naming (resblocks.N.attn[fused in_proj + out_proj], mlp.c_fc/
+// c_proj) while kohya te2 keys are HF-CLIP (text_model.encoder.layers.N.
+// self_attn.{q,k,v,out}_proj, mlp.fc1/fc2). `attn_part` (q/k/v) selects a fused
+// in_proj slice; nullptr maps out_proj / mlp by suffix. Returns "" if not a te2
+// target.
+std::string clip_g_te2_stem(const std::string& mod_name_in, const char* attn_part) {
+    // foxburrow clip_g modules live under "transformer.resblocks.N..." (the
+    // checkpoint prefix conditioner.embedders.1.model. is stripped at load).
+    std::string mod_name = mod_name_in;
+    constexpr std::string_view kTr = "transformer.";
+    if (mod_name.compare(0, kTr.size(), kTr) == 0) mod_name = mod_name.substr(kTr.size());
+    constexpr std::string_view kRB = "resblocks.";
+    if (mod_name.compare(0, kRB.size(), kRB) != 0) return {};
+    std::size_t p = kRB.size();
+    std::string L;
+    while (p < mod_name.size() && mod_name[p] >= '0' && mod_name[p] <= '9') L += mod_name[p++];
+    if (L.empty() || p >= mod_name.size() || mod_name[p] != '.') return {};
+    const std::string rest = mod_name.substr(p + 1);
+    std::string mapped;
+    if (attn_part)                    mapped = std::string("self_attn_") + attn_part + "_proj";
+    else if (rest == "attn.out_proj") mapped = "self_attn_out_proj";
+    else if (rest == "mlp.c_fc")      mapped = "mlp_fc1";
+    else if (rest == "mlp.c_proj")    mapped = "mlp_fc2";
+    else return {};
+    return "lora_te2_text_model_encoder_layers_" + L + "_" + mapped;
+}
+}  // namespace
+
+int apply_lora_clip_g(torch::nn::Module& module, SafetensorsFile& lora,
+                      float scale, std::size_t* out_bytes)
+{
+    torch::NoGradGuard nograd;
+    int patched = 0;
+    std::size_t lora_bytes = 0;
+    auto has = [&](const std::string& k) { return static_cast<bool>(lora.get(k)); };
+    auto alpha_over_rank = [&](const std::string& stem, const torch::Tensor& down) {
+        float aor = 1.0f;
+        if (lora.get(stem + ".alpha")) {
+            float a = lora.materialize(stem + ".alpha").to(torch::kCPU)
+                          .to(torch::kFloat32).item<float>();
+            const float r = static_cast<float>(down.size(0));
+            if (r > 0.0f) aor = a / r;
+        }
+        return aor;
+    };
+
+    for (auto& kv : module.named_modules(std::string(), true)) {
+        const std::string& name = kv.key();
+
+        // Fused qkv attention: q/k/v map to row-slices of in_proj.
+        if (auto* attn = dynamic_cast<foxburrow::CLIPGAttentionImpl*>(kv.value().get())) {
+            const int H = attn->num_heads_ * attn->head_dim_;
+            const auto dev = attn->in_proj_weight.device();
+            const auto rd  = attn->in_proj_weight.scalar_type();
+            const char* parts[3] = {"q", "k", "v"};
+            for (int qi = 0; qi < 3; ++qi) {
+                const std::string stem = clip_g_te2_stem(name, parts[qi]);
+                if (stem.empty()) break;
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                rec.row_offset = qi * H;
+                rec.row_size   = H;
+                bool ok = false;
+                if (has(stem + ".lora_down.weight") && has(stem + ".lora_up.weight")) {
+                    auto down = lora.materialize(stem + ".lora_down.weight").to(dev, torch::kFloat32);
+                    auto up   = lora.materialize(stem + ".lora_up.weight").to(dev, torch::kFloat32);
+                    if (down.dim() == 2 && up.dim() == 2 && up.size(0) == H &&
+                        down.size(1) == H && up.size(1) == down.size(0)) {
+                        rec.A = down.to(rd); rec.B = up.to(rd);
+                        rec.scale = scale * alpha_over_rank(stem, down);
+                        lora_bytes += rec.A.numel()*rec.A.element_size()
+                                    + rec.B.numel()*rec.B.element_size();
+                        ok = true;
+                    }
+                } else if (has(stem + ".diff")) {
+                    auto D = lora.materialize(stem + ".diff").to(dev, torch::kFloat32);
+                    if (D.dim() == 2 && D.size(0) == H && D.size(1) == H) {
+                        rec.D = D.to(rd); rec.scale = scale;
+                        lora_bytes += rec.D.numel()*rec.D.element_size();
+                        ok = true;
+                    }
+                }
+                if (ok) { attn->qkv_loras.push_back(std::move(rec)); ++patched; }
+            }
+            continue;
+        }
+
+        // out_proj / mlp.c_fc / mlp.c_proj (plain Linear, full output).
+        if (auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get())) {
+            const std::string stem = clip_g_te2_stem(name, nullptr);
+            if (stem.empty()) continue;
+            const torch::Tensor& target = lin->weight;
+            if (!target.defined() || target.dim() != 2) continue;
+            const auto dev = target.device();
+            const auto rd  = target.scalar_type();
+            if (has(stem + ".lora_down.weight") && has(stem + ".lora_up.weight")) {
+                auto down = lora.materialize(stem + ".lora_down.weight").to(dev, torch::kFloat32);
+                auto up   = lora.materialize(stem + ".lora_up.weight").to(dev, torch::kFloat32);
+                if (down.dim() != 2 || up.dim() != 2 || up.size(0) != target.size(0) ||
+                    down.size(1) != target.size(1) || up.size(1) != down.size(0)) continue;
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                rec.A = down.to(rd); rec.B = up.to(rd);
+                rec.scale = scale * alpha_over_rank(stem, down);
+                lora_bytes += rec.A.numel()*rec.A.element_size()
+                            + rec.B.numel()*rec.B.element_size();
+                lin->loras.push_back(std::move(rec)); ++patched;
+            } else if (has(stem + ".diff")) {
+                auto D = lora.materialize(stem + ".diff").to(dev, torch::kFloat32);
+                if (D.numel() == target.numel()) {
+                    foxburrow::nn::LinearImpl::LoraRec rec;
+                    rec.D = D.reshape(target.sizes()).to(rd); rec.scale = scale;
+                    lora_bytes += rec.D.numel()*rec.D.element_size();
+                    lin->loras.push_back(std::move(rec)); ++patched;
+                }
+            }
+        }
+    }
+    if (out_bytes) *out_bytes += lora_bytes;
     return patched;
 }
 
@@ -332,6 +523,11 @@ int clear_loras(torch::nn::Module& module)
             if (!cv->loras.empty()) {
                 cleared += static_cast<int>(cv->loras.size());
                 cv->loras.clear();
+            }
+        } else if (auto* attn = dynamic_cast<foxburrow::CLIPGAttentionImpl*>(kv.value().get())) {
+            if (!attn->qkv_loras.empty()) {
+                cleared += static_cast<int>(attn->qkv_loras.size());
+                attn->qkv_loras.clear();
             }
         }
     }

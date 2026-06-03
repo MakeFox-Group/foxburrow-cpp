@@ -34,6 +34,11 @@ struct CLIPGAttentionImpl : torch::nn::Module {
     torch::Tensor in_proj_bias;
     foxburrow::nn::Linear out_proj{nullptr};
 
+    // At-output LoRA for the fused qkv (kohya te2 q/k/v_proj). Each record's
+    // row_offset/row_size selects the q ([0:H]), k ([H:2H]) or v ([2H:3H]) slice
+    // of the [.., 3H] qkv tensor. Folded in forward() exactly like LinearImpl.
+    std::vector<foxburrow::nn::LinearImpl::LoraRec> qkv_loras;
+
     int num_heads_;
     int head_dim_;
 };

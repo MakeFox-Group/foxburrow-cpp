@@ -81,8 +81,16 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // form is mathematically equivalent and adds only a tiny low-rank
     // matmul on top of the main GEMM.
     struct LoraRec {
+        // Low-rank form (plain "lora"): delta = scale * (x @ A.T) @ B.T.
         torch::Tensor A;            // (r, in)   fp16/bf16/fp32
         torch::Tensor B;            // (out_full or row_size, r)
+        // Full weight-delta form (loha / lokr / full|diff / glora): delta =
+        // scale * (x @ D.T), D shape (out_full or row_size, in). Mutually
+        // exclusive with A/B on a given record.
+        torch::Tensor D;            // (out|row_size, in)
+        // Additive bias delta (diff_b): out += scale * bias_delta. May be set
+        // on a record with or without A/B/D.
+        torch::Tensor bias_delta;   // (out_full or row_size)
         float scale = 1.0f;
         int row_offset = 0;         // 0 = full out; else slice along dim 0
         int row_size   = 0;         // 0 = full out; else this many rows
@@ -106,23 +114,34 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // path bakes LoRAs into `weight` and leaves this empty).
         if (!loras.empty()) {
             for (const auto& l : loras) {
-                if (!l.A.defined() || !l.B.defined()) continue;
-                // x: (..., in), A: (r, in), B: (row_size, r) (or full out, r)
-                // delta = (x @ A.T) @ B.T ⇒ shape (..., row_size)
-                auto delta = at::matmul(
-                    at::matmul(input, l.A.transpose(0, 1)),
-                    l.B.transpose(0, 1));
-                if (l.scale != 1.0f) delta.mul_(l.scale);
-                // Match dtype of `out` for the add (the LoRA file is
-                // usually fp32 internally; out is bf16).
-                if (delta.scalar_type() != out.scalar_type()) {
-                    delta = delta.to(out.scalar_type());
+                torch::Tensor delta;
+                if (l.A.defined() && l.B.defined()) {
+                    // Low-rank: delta = (x @ A.T) @ B.T ⇒ (..., row_size)
+                    delta = at::matmul(at::matmul(input, l.A.transpose(0, 1)),
+                                       l.B.transpose(0, 1));
+                } else if (l.D.defined()) {
+                    // Full weight delta: delta = x @ D.T ⇒ (..., row_size)
+                    delta = at::matmul(input, l.D.transpose(0, 1));
                 }
-                if (l.row_size > 0) {
-                    out.slice(-1, l.row_offset, l.row_offset + l.row_size)
-                       .add_(delta);
-                } else {
-                    out.add_(delta);
+                if (delta.defined()) {
+                    if (l.scale != 1.0f) delta.mul_(l.scale);
+                    if (delta.scalar_type() != out.scalar_type())
+                        delta = delta.to(out.scalar_type());
+                    if (l.row_size > 0)
+                        out.slice(-1, l.row_offset, l.row_offset + l.row_size).add_(delta);
+                    else
+                        out.add_(delta);
+                }
+                // Additive bias delta (broadcast over the leading dims).
+                if (l.bias_delta.defined()) {
+                    auto bd = l.bias_delta;
+                    if (l.scale != 1.0f) bd = bd * l.scale;
+                    if (bd.scalar_type() != out.scalar_type())
+                        bd = bd.to(out.scalar_type());
+                    if (l.row_size > 0)
+                        out.slice(-1, l.row_offset, l.row_offset + l.row_size).add_(bd);
+                    else
+                        out.add_(bd);
                 }
             }
         }
@@ -179,15 +198,42 @@ struct Conv2dImpl : torch::nn::Cloneable<Conv2dImpl> {
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
-        return at::conv2d(input, weight, bias,
+        torch::Tensor out = at::conv2d(input, weight, bias,
                           /*stride=*/{stride_, stride_},
                           /*padding=*/{padding_, padding_},
                           /*dilation=*/{dilation_, dilation_},
                           /*groups=*/groups_);
+        // At-output LoRA for conv (LoCon / conv full-diff). Each record's D is a
+        // conv-kernel delta with the SAME geometry as `weight`; the delta output
+        // is conv2d(input, D, …) with identical stride/pad/dilation/groups, so
+        // out += scale·conv(x, D) ≡ conv(x, weight + scale·D). bias_delta is a
+        // per-out-channel additive term (NCHW → broadcast over H,W).
+        if (!loras.empty()) {
+            for (const auto& l : loras) {
+                if (l.D.defined()) {
+                    auto delta = at::conv2d(input, l.D, /*bias=*/{},
+                                            {stride_, stride_}, {padding_, padding_},
+                                            {dilation_, dilation_}, groups_);
+                    if (l.scale != 1.0f) delta.mul_(l.scale);
+                    if (delta.scalar_type() != out.scalar_type())
+                        delta = delta.to(out.scalar_type());
+                    out.add_(delta);
+                }
+                if (l.bias_delta.defined()) {
+                    auto bd = l.bias_delta;
+                    if (l.scale != 1.0f) bd = bd * l.scale;
+                    if (bd.scalar_type() != out.scalar_type())
+                        bd = bd.to(out.scalar_type());
+                    out.add_(bd.view({1, -1, 1, 1}));
+                }
+            }
+        }
+        return out;
     }
 
     torch::Tensor weight;
     torch::Tensor bias;
+    std::vector<LinearImpl::LoraRec> loras;   // at-output conv LoRA deltas
     int64_t in_channels_, out_channels_, kernel_size_;
     int64_t stride_, padding_, dilation_, groups_;
     bool with_bias_;

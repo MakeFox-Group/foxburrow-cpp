@@ -391,7 +391,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         for (const auto& [lfile, lscale] : req.resolved_loras) {
             if (!lfile) continue;
             // *(ptr) is the holder, ** is the impl (apply_lora needs Module&).
-            int n = apply_lora(*(*clip_l_ptr), *lfile, "lora_te1_", lscale, &lora_bytes);
+            int n = apply_lora(*(*clip_l_ptr), *lfile, "lora_te1_text_model_", lscale, &lora_bytes);
             if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
             // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
             int g = apply_lora(*(*clip_g_ptr), *lfile, "lora_te2_", lscale, &lora_bytes);
@@ -1493,7 +1493,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     foxburrow::clear_loras(*clip_g);
     for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
         if (!lfile) continue;
-        int n = apply_lora(*clip_l, *lfile, "lora_te1_", lscale);
+        int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
         if (n > 0) spdlog::info("[batch] lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
         // CLIP-G (text-encoder 2) — SDXL LoRAs target BOTH encoders; A1111/Forge
         // apply lora_te2_ as well. Omitting it changed every such LoRA's result.
@@ -1852,7 +1852,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     foxburrow::clear_loras(*clip_g);
     for (const auto& [lfile, lscale] : req.resolved_loras) {
         if (!lfile) continue;
-        int n = apply_lora(*clip_l, *lfile, "lora_te1_", lscale);
+        int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
         if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
         // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
         int g = apply_lora(*clip_g, *lfile, "lora_te2_", lscale);

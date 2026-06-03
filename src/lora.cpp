@@ -188,79 +188,121 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
     for (auto& kv : module.named_modules(/*name_prefix=*/std::string(),
                                          /*recurse=*/true)) {
         auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get());
-        if (!lin) continue;
-        if (!lin->weight.defined() || lin->weight.dim() != 2) continue;
-        const auto& target = lin->weight;
+        auto* cv  = dynamic_cast<foxburrow::nn::Conv2dImpl*>(kv.value().get());
+        if (!lin && !cv) continue;
+        const torch::Tensor& target = lin ? lin->weight : cv->weight;
+        if (!target.defined()) continue;
         const std::string& mod_name = kv.key();   // e.g. input_blocks.1.0.proj_in
 
+        // Candidate file stems for this module, matching A1111/Forge key forms:
+        //   1. kohya SGM:       prefix + underscored(mod_name)
+        //   2. kohya diffusers: SGM→diffusers remap of (1)
+        //   3. native:          "diffusion_model." + dotted(mod_name)  [UNet only]
+        // The native form (used by OneTrainer / ComfyUI exports) mirrors the
+        // model's own state-dict path and was previously unmatched entirely.
         const std::string sgm_stem = prefix + to_lora_stem(mod_name + ".weight");
+        std::array<std::string, 3> cands;
+        int ncand = 0;
+        cands[ncand++] = sgm_stem;
+        int diffusers_idx = -1;
+        if (auto d = sgm_to_diffusers_unet_stem(sgm_stem)) {
+            diffusers_idx = ncand; cands[ncand++] = std::move(*d);
+        }
+        if (prefix == "lora_unet_") cands[ncand++] = "diffusion_model." + mod_name;
 
-        // Two-step lookup:
-        //   1. Try the SGM stem verbatim (kohya-default-named LoRAs hit this)
-        //   2. Try the diffusers-equivalent (civitai uploads exported from
-        //      the diffusers training stack hit this)
-        // We pick whichever variant has BOTH lora_down and lora_up present
-        // in the file. If neither, the param isn't covered by this LoRA.
-        auto file_has = [&](const std::string& stem) {
-            return lora.get(stem + ".lora_down.weight") &&
-                   lora.get(stem + ".lora_up.weight");
-        };
+        auto has = [&](const std::string& k) { return static_cast<bool>(lora.get(k)); };
+
+        // Resolve which candidate the file carries + the module type.
         std::string stem;
-        bool came_from_diffusers = false;
-        if (file_has(sgm_stem)) {
-            stem = sgm_stem;
-        } else if (auto diff = sgm_to_diffusers_unet_stem(sgm_stem);
-                   diff && file_has(*diff))
-        {
-            stem = std::move(*diff);
-            came_from_diffusers = true;
-        } else {
-            continue;
+        bool is_lora = false, is_diff = false;
+        int matched_idx = -1;
+        for (int ci = 0; ci < ncand; ++ci) {
+            const std::string& c = cands[ci];
+            if (has(c + ".lora_down.weight") && has(c + ".lora_up.weight")) {
+                stem = c; is_lora = true; matched_idx = ci; break;
+            }
+            if (has(c + ".diff") || has(c + ".diff_b")) {
+                stem = c; is_diff = true; matched_idx = ci; break;
+            }
         }
+        if (stem.empty()) continue;
 
-        const std::string k_down = stem + ".lora_down.weight";
-        const std::string k_up   = stem + ".lora_up.weight";
-
-        // Materialize on the target's device + an fp32 working type for
-        // numerical stability of the matmul.
-        auto down = lora.materialize(k_down).to(target.device(), torch::kFloat32);
-        auto up   = lora.materialize(k_up  ).to(target.device(), torch::kFloat32);
-
-        // up is [out, rank]; down is [rank, in]. Sanity check shapes match
-        // the target [out, in].
-        if (up.dim() != 2 || down.dim() != 2 ||
-            up.size(0) != target.size(0) ||
-            down.size(1) != target.size(1) ||
-            up.size(1) != down.size(0))
-        {
-            continue;
-        }
-
-        // alpha / rank scaling (defaults to 1 when there's no alpha).
-        float alpha_over_rank = 1.0f;
-        if (auto alpha_entry = lora.get(stem + ".alpha"); alpha_entry) {
-            auto alpha_t = lora.materialize(stem + ".alpha").to(torch::kCPU).to(torch::kFloat32);
-            float alpha = alpha_t.item<float>();
-            const float rank = static_cast<float>(down.size(0));
-            if (rank > 0.0f) alpha_over_rank = alpha / rank;
-        }
-
-        // Push the low-rank factors at-output (no weight mutation). Store in
-        // the weight's run dtype (bf16) — halves the resident footprint vs
-        // fp32 and keeps the fold-in matmul on tensor cores. forward()
-        // computes scale*(x@A.T)@B.T with A=down [rank,in], B=up [out,rank].
+        const auto dev = target.device();
         const auto run_dtype = target.scalar_type();
-        foxburrow::nn::LinearImpl::LoraRec rec;
-        rec.A = down.to(run_dtype);              // (rank, in)
-        rec.B = up.to(run_dtype);                // (out, rank)
-        rec.scale = scale * alpha_over_rank;
-        rec.row_offset = 0;
-        rec.row_size   = 0;                      // full-output
-        lora_bytes += rec.A.numel() * rec.A.element_size()
-                    + rec.B.numel() * rec.B.element_size();
-        lin->loras.push_back(std::move(rec));
-        ++patched;
-        if (came_from_diffusers) ++patched_diffusers;
+        bool applied = false;
+
+        if (is_lora) {
+            if (has(stem + ".lora_mid.weight")) {
+                // conv cp-decomposition (LoCon cp_decomposition=True) — rare;
+                // not yet reconstructed. Skip rather than apply wrong math.
+                spdlog::debug("lora: skipping cp-decomposed module '{}' (lora_mid unsupported)", stem);
+            } else {
+                auto down = lora.materialize(stem + ".lora_down.weight").to(dev, torch::kFloat32);
+                auto up   = lora.materialize(stem + ".lora_up.weight").to(dev, torch::kFloat32);
+                // alpha / rank scaling (Forge: alpha = file_alpha / down.shape[0]).
+                float aor = 1.0f;
+                if (lora.get(stem + ".alpha")) {
+                    float a = lora.materialize(stem + ".alpha").to(torch::kCPU)
+                                  .to(torch::kFloat32).item<float>();
+                    const float rank = static_cast<float>(down.size(0));
+                    if (rank > 0.0f) aor = a / rank;
+                }
+                // Plain 2-D Linear LoRA → keep the cheap factored A/B form.
+                if (lin && down.dim() == 2 && up.dim() == 2 &&
+                    up.size(0) == target.size(0) && down.size(1) == target.size(1) &&
+                    up.size(1) == down.size(0)) {
+                    foxburrow::nn::LinearImpl::LoraRec rec;
+                    rec.A = down.to(run_dtype);
+                    rec.B = up.to(run_dtype);
+                    rec.scale = scale * aor;
+                    lora_bytes += rec.A.numel()*rec.A.element_size()
+                                + rec.B.numel()*rec.B.element_size();
+                    lin->loras.push_back(std::move(rec));
+                    applied = true;
+                } else {
+                    // Conv (LoCon) or shape-odd Linear → reconstruct the full
+                    // delta: (up.flatten(1) @ down.flatten(1)) reshaped to weight.
+                    // (Forge: lora_diff = mm(mat1.flatten(1), mat2.flatten(1)).)
+                    auto Dmat = at::mm(up.flatten(1), down.flatten(1));
+                    if (Dmat.numel() == target.numel()) {
+                        foxburrow::nn::LinearImpl::LoraRec rec;
+                        rec.D = Dmat.reshape(target.sizes()).to(run_dtype);
+                        rec.scale = scale * aor;
+                        lora_bytes += rec.D.numel()*rec.D.element_size();
+                        if (lin) lin->loras.push_back(std::move(rec));
+                        else     cv->loras.push_back(std::move(rec));
+                        applied = true;
+                    }
+                }
+            }
+        } else if (is_diff) {
+            // "full" / diff module: weight += strength*diff, bias += strength*diff_b.
+            foxburrow::nn::LinearImpl::LoraRec rec;
+            rec.scale = scale;   // no alpha for diff (Forge)
+            if (has(stem + ".diff")) {
+                auto D = lora.materialize(stem + ".diff").to(dev, torch::kFloat32);
+                if (D.numel() == target.numel()) {
+                    rec.D = D.reshape(target.sizes()).to(run_dtype);
+                    lora_bytes += rec.D.numel()*rec.D.element_size();
+                    applied = true;
+                }
+            }
+            if (has(stem + ".diff_b")) {
+                auto b = lora.materialize(stem + ".diff_b").to(dev, torch::kFloat32).flatten();
+                rec.bias_delta = b.to(run_dtype);
+                lora_bytes += rec.bias_delta.numel()*rec.bias_delta.element_size();
+                applied = true;
+            }
+            if (applied) {
+                if (lin) lin->loras.push_back(std::move(rec));
+                else     cv->loras.push_back(std::move(rec));
+            }
+        }
+
+        if (applied) {
+            ++patched;
+            if (matched_idx == diffusers_idx && diffusers_idx >= 0) ++patched_diffusers;
+        }
     }
     if (out_bytes) *out_bytes += lora_bytes;
     if (patched_diffusers > 0) {
@@ -281,10 +323,17 @@ int clear_loras(torch::nn::Module& module)
     int cleared = 0;
     for (auto& kv : module.named_modules(/*name_prefix=*/std::string(),
                                          /*recurse=*/true)) {
-        auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get());
-        if (!lin || lin->loras.empty()) continue;
-        cleared += static_cast<int>(lin->loras.size());
-        lin->loras.clear();
+        if (auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get())) {
+            if (!lin->loras.empty()) {
+                cleared += static_cast<int>(lin->loras.size());
+                lin->loras.clear();
+            }
+        } else if (auto* cv = dynamic_cast<foxburrow::nn::Conv2dImpl*>(kv.value().get())) {
+            if (!cv->loras.empty()) {
+                cleared += static_cast<int>(cv->loras.size());
+                cv->loras.clear();
+            }
+        }
     }
     return cleared;
 }

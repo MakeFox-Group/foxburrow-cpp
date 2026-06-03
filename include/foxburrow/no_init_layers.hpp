@@ -263,12 +263,29 @@ struct LayerNormImpl : torch::nn::Cloneable<LayerNormImpl> {
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
-        return at::layer_norm(input, normalized_shape_, weight, bias, eps_,
+        if (loras.empty())
+            return at::layer_norm(input, normalized_shape_, weight, bias, eps_,
+                                  /*cudnn_enable=*/true);
+        // At-output Norm LoRA (kohya/LyCORIS w_norm/b_norm → Forge "diff" on the
+        // affine params): w' = weight + Σ scaleᵢ·Dᵢ, b' = bias + Σ scaleᵢ·bias_deltaᵢ.
+        auto w = weight, b = bias;
+        for (const auto& l : loras) {
+            if (l.D.defined()) {
+                auto d = l.scale != 1.0f ? l.D * l.scale : l.D;
+                w = w.defined() ? w + d.to(w.scalar_type()) : d;
+            }
+            if (l.bias_delta.defined()) {
+                auto bd = l.scale != 1.0f ? l.bias_delta * l.scale : l.bias_delta;
+                b = b.defined() ? b + bd.to(b.scalar_type()) : bd;
+            }
+        }
+        return at::layer_norm(input, normalized_shape_, w, b, eps_,
                               /*cudnn_enable=*/true);
     }
 
     torch::Tensor weight;
     torch::Tensor bias;
+    std::vector<LinearImpl::LoraRec> loras;   // at-output affine (w_norm/b_norm) deltas
     std::vector<int64_t> normalized_shape_;
     double eps_;
     bool affine_;
@@ -296,12 +313,28 @@ struct GroupNormImpl : torch::nn::Cloneable<GroupNormImpl> {
     }
 
     torch::Tensor forward(const torch::Tensor& input) {
-        return at::group_norm(input, num_groups_, weight, bias, eps_,
+        if (loras.empty())
+            return at::group_norm(input, num_groups_, weight, bias, eps_,
+                                  /*cudnn_enabled=*/true);
+        // At-output Norm LoRA (w_norm/b_norm → Forge "diff" on the affine params).
+        auto w = weight, b = bias;
+        for (const auto& l : loras) {
+            if (l.D.defined()) {
+                auto d = l.scale != 1.0f ? l.D * l.scale : l.D;
+                w = w.defined() ? w + d.to(w.scalar_type()) : d;
+            }
+            if (l.bias_delta.defined()) {
+                auto bd = l.scale != 1.0f ? l.bias_delta * l.scale : l.bias_delta;
+                b = b.defined() ? b + bd.to(b.scalar_type()) : bd;
+            }
+        }
+        return at::group_norm(input, num_groups_, w, b, eps_,
                               /*cudnn_enabled=*/true);
     }
 
     torch::Tensor weight;
     torch::Tensor bias;
+    std::vector<LinearImpl::LoraRec> loras;   // at-output affine (w_norm/b_norm) deltas
     int64_t num_groups_, num_channels_;
     double eps_;
     bool affine_;

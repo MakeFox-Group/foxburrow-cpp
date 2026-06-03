@@ -4,11 +4,16 @@
 #include "foxburrow/clip_g.hpp"
 
 #include <spdlog/spdlog.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace foxburrow {
 
@@ -167,6 +172,144 @@ std::optional<std::string> sgm_to_diffusers_unet_stem(const std::string& sgm_ste
     return std::nullopt;
 }
 
+// ---------------------------------------------------------------------------
+// SDXL SGM-module → diffusers-DOTTED-module map.
+//
+// Ported 1:1 from ComfyUI / Forge `unet_to_diffusers` (packages_3rdparty/
+// comfyui_lora_collection/utils.py) with SDXL's fixed UNet config baked in.
+// Forge builds map[diffusers_dotted_key] = sgm_key; we invert it to
+// map[sgm_module] = diffusers_dotted_module (both stripped of the trailing
+// ".weight"/".bias"). This is what resolves diffusers / PEFT-format LoRA keys
+// such as
+//   unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_k.lora.down.weight
+// (the dotted module path is `down_blocks.1.attentions.0.transformer_blocks.
+// 0.attn1.to_k`, which PEFT/diffusers files prefix with "unet." or nothing).
+//
+// SDXL config (from comfy supported_models.SDXL): channel_mult=[1,2,4],
+// num_res_blocks=[2,2,2], transformer_depth=[0,0,2,2,10,10] (front-popped in
+// the encoder), transformer_depth_output=[0,0,0,2,2,2,10,10,10] (back-popped
+// in the decoder), transformer_depth_middle=10.
+const std::unordered_map<std::string, std::string>& sdxl_sgm_to_diffusers_map() {
+    static const std::unordered_map<std::string, std::string> kMap = [] {
+        std::unordered_map<std::string, std::string> map;
+        auto strip = [](std::string s) {
+            if (ends_with(s, ".weight")) s.erase(s.size() - 7);
+            else if (ends_with(s, ".bias")) s.erase(s.size() - 5);
+            return s;
+        };
+        auto add = [&](const std::string& diff, const std::string& sgm) {
+            map[strip(sgm)] = strip(diff);
+        };
+        // (sgm in_layers/out_layers/... → diffusers convN/normN), Forge UNET_MAP_RESNET.
+        const std::pair<const char*, const char*> RESNET[] = {
+            {"in_layers.2.weight", "conv1.weight"},     {"in_layers.2.bias", "conv1.bias"},
+            {"emb_layers.1.weight", "time_emb_proj.weight"}, {"emb_layers.1.bias", "time_emb_proj.bias"},
+            {"out_layers.3.weight", "conv2.weight"},    {"out_layers.3.bias", "conv2.bias"},
+            {"skip_connection.weight", "conv_shortcut.weight"}, {"skip_connection.bias", "conv_shortcut.bias"},
+            {"in_layers.0.weight", "norm1.weight"},     {"in_layers.0.bias", "norm1.bias"},
+            {"out_layers.0.weight", "norm2.weight"},    {"out_layers.0.bias", "norm2.bias"},
+        };
+        const char* ATTN[] = {"proj_in.weight", "proj_in.bias", "proj_out.weight",
+                              "proj_out.bias", "norm.weight", "norm.bias"};
+        const char* TB[] = {
+            "norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias", "norm3.weight", "norm3.bias",
+            "attn1.to_q.weight", "attn1.to_k.weight", "attn1.to_v.weight",
+            "attn1.to_out.0.weight", "attn1.to_out.0.bias",
+            "attn2.to_q.weight", "attn2.to_k.weight", "attn2.to_v.weight",
+            "attn2.to_out.0.weight", "attn2.to_out.0.bias",
+            "ff.net.0.proj.weight", "ff.net.0.proj.bias", "ff.net.2.weight", "ff.net.2.bias"};
+
+        const int num_res_blocks[3] = {2, 2, 2};
+        const int num_blocks = 3;
+
+        // Encoder (down): transformer_depth front-popped.
+        const int td[6] = {0, 0, 2, 2, 10, 10};
+        int td_i = 0;
+        for (int x = 0; x < num_blocks; ++x) {
+            int n = 1 + (num_res_blocks[x] + 1) * x;
+            for (int i = 0; i < num_res_blocks[x]; ++i) {
+                for (const auto& pr : RESNET)
+                    add(fmt::format("down_blocks.{}.resnets.{}.{}", x, i, pr.second),
+                        fmt::format("input_blocks.{}.0.{}", n, pr.first));
+                int nt = td[td_i++];
+                if (nt > 0) {
+                    for (const char* b : ATTN)
+                        add(fmt::format("down_blocks.{}.attentions.{}.{}", x, i, b),
+                            fmt::format("input_blocks.{}.1.{}", n, b));
+                    for (int t = 0; t < nt; ++t)
+                        for (const char* b : TB)
+                            add(fmt::format("down_blocks.{}.attentions.{}.transformer_blocks.{}.{}", x, i, t, b),
+                                fmt::format("input_blocks.{}.1.transformer_blocks.{}.{}", n, t, b));
+                }
+                ++n;
+            }
+            for (const char* k : {"weight", "bias"})
+                add(fmt::format("down_blocks.{}.downsamplers.0.conv.{}", x, k),
+                    fmt::format("input_blocks.{}.0.op.{}", n, k));
+        }
+
+        // Middle.
+        for (const char* b : ATTN)
+            add(fmt::format("mid_block.attentions.0.{}", b),
+                fmt::format("middle_block.1.{}", b));
+        for (int t = 0; t < 10; ++t)
+            for (const char* b : TB)
+                add(fmt::format("mid_block.attentions.0.transformer_blocks.{}.{}", t, b),
+                    fmt::format("middle_block.1.transformer_blocks.{}.{}", t, b));
+        {
+            const int mid_n[2] = {0, 2};
+            for (int ii = 0; ii < 2; ++ii)
+                for (const auto& pr : RESNET)
+                    add(fmt::format("mid_block.resnets.{}.{}", ii, pr.second),
+                        fmt::format("middle_block.{}.{}", mid_n[ii], pr.first));
+        }
+
+        // Decoder (up): transformer_depth_output back-popped.
+        const int nrb_rev[3] = {2, 2, 2};   // reversed([2,2,2]) == [2,2,2]
+        const int tdo[9] = {0, 0, 0, 2, 2, 2, 10, 10, 10};
+        int tdo_end = 9;
+        for (int x = 0; x < num_blocks; ++x) {
+            int n = (nrb_rev[x] + 1) * x;
+            int l = nrb_rev[x] + 1;
+            for (int i = 0; i < l; ++i) {
+                int c = 0;
+                for (const auto& pr : RESNET)
+                    add(fmt::format("up_blocks.{}.resnets.{}.{}", x, i, pr.second),
+                        fmt::format("output_blocks.{}.0.{}", n, pr.first));
+                ++c;
+                int nt = tdo[--tdo_end];
+                if (nt > 0) {
+                    ++c;
+                    for (const char* b : ATTN)
+                        add(fmt::format("up_blocks.{}.attentions.{}.{}", x, i, b),
+                            fmt::format("output_blocks.{}.1.{}", n, b));
+                    for (int t = 0; t < nt; ++t)
+                        for (const char* b : TB)
+                            add(fmt::format("up_blocks.{}.attentions.{}.transformer_blocks.{}.{}", x, i, t, b),
+                                fmt::format("output_blocks.{}.1.transformer_blocks.{}.{}", n, t, b));
+                }
+                if (i == l - 1)
+                    for (const char* k : {"weight", "bias"})
+                        add(fmt::format("up_blocks.{}.upsamplers.0.conv.{}", x, k),
+                            fmt::format("output_blocks.{}.{}.conv.{}", n, c, k));
+                ++n;
+            }
+        }
+        return map;
+    }();
+    return kMap;
+}
+
+// Returns the diffusers-dotted module path for a foxburrow SGM UNet module
+// (e.g. "input_blocks.4.1.transformer_blocks.0.attn1.to_k" →
+// "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_k"), or nullopt.
+std::optional<std::string> diffusers_dotted_for(const std::string& sgm_module) {
+    const auto& m = sdxl_sgm_to_diffusers_map();
+    auto it = m.find(sgm_module);
+    if (it == m.end()) return std::nullopt;
+    return it->second;
+}
+
 }  // namespace
 
 int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
@@ -190,8 +333,11 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                                          /*recurse=*/true)) {
         auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get());
         auto* cv  = dynamic_cast<foxburrow::nn::Conv2dImpl*>(kv.value().get());
-        if (!lin && !cv) continue;
-        const torch::Tensor& target = lin ? lin->weight : cv->weight;
+        auto* ln  = dynamic_cast<foxburrow::nn::LayerNormImpl*>(kv.value().get());
+        auto* gn  = dynamic_cast<foxburrow::nn::GroupNormImpl*>(kv.value().get());
+        if (!lin && !cv && !ln && !gn) continue;
+        const torch::Tensor& target = lin ? lin->weight : cv ? cv->weight
+                                    : ln ? ln->weight : gn->weight;
         if (!target.defined()) continue;
         const std::string& mod_name = kv.key();   // e.g. input_blocks.1.0.proj_in
 
@@ -202,7 +348,7 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
         // The native form (used by OneTrainer / ComfyUI exports) mirrors the
         // model's own state-dict path and was previously unmatched entirely.
         const std::string sgm_stem = prefix + to_lora_stem(mod_name + ".weight");
-        std::array<std::string, 4> cands;
+        std::array<std::string, 7> cands;
         int ncand = 0;
         cands[ncand++] = sgm_stem;
         int diffusers_idx = -1;
@@ -215,18 +361,92 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                 cands[ncand++] = "lycoris_" + du.substr(10);
             diffusers_idx = ncand; cands[ncand++] = std::move(*d);
         }
-        if (prefix == "lora_unet_") cands[ncand++] = "diffusion_model." + mod_name;
+        if (prefix == "lora_unet_") {
+            cands[ncand++] = "diffusion_model." + mod_name;
+            // diffusers / PEFT dotted module path, matched as `unet.<dotted>`
+            // or bare `<dotted>` (Forge model_lora_keys_unet uses prefixes
+            // ["", "unet."]). e.g. unet.down_blocks.1.attentions.0.
+            // transformer_blocks.0.attn1.to_k.{lora.down.weight,…}.
+            if (auto dd = diffusers_dotted_for(mod_name)) {
+                cands[ncand++] = "unet." + *dd;
+                cands[ncand++] = std::move(*dd);
+            }
+        }
 
         auto has = [&](const std::string& k) { return static_cast<bool>(lora.get(k)); };
 
+        // Norm layers (LayerNorm / GroupNorm): Forge applies w_norm → "diff" on
+        // the affine weight, b_norm → "diff" on the bias (no alpha). Handled
+        // separately from Linear/Conv — there's no matmul weight to fold into.
+        if (ln || gn) {
+            for (int ci = 0; ci < ncand; ++ci) {
+                const std::string& c = cands[ci];
+                const bool hw = has(c + ".w_norm"), hb = has(c + ".b_norm");
+                if (!hw && !hb) continue;
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                rec.scale = scale;   // no alpha for diff/norm (Forge)
+                if (hw) {
+                    auto D = lora.materialize(c + ".w_norm")
+                                 .to(target.device(), torch::kFloat32);
+                    if (D.numel() == target.numel()) {
+                        rec.D = D.reshape(target.sizes()).to(target.scalar_type());
+                        lora_bytes += rec.D.numel()*rec.D.element_size();
+                    }
+                }
+                if (hb) {
+                    auto b = lora.materialize(c + ".b_norm")
+                                 .to(target.device(), torch::kFloat32).flatten();
+                    rec.bias_delta = b.to(target.scalar_type());
+                    lora_bytes += rec.bias_delta.numel()*rec.bias_delta.element_size();
+                }
+                if (rec.D.defined() || rec.bias_delta.defined()) {
+                    if (ln) ln->loras.push_back(std::move(rec));
+                    else    gn->loras.push_back(std::move(rec));
+                    ++patched;
+                    if (ci == diffusers_idx && diffusers_idx >= 0) ++patched_diffusers;
+                }
+                break;
+            }
+            continue;
+        }
+
+        // Resolve the LoRA down/up/mid/alpha/dora key names under any naming
+        // scheme Forge accepts (kohya, diffusers `.lora.{up,down}`, PEFT
+        // `.lora_{B,A}`, legacy diffusers `_lora.{up,down}`, transformers
+        // `.lora_linear_layer.{up,down}`). A=down, B=up in every scheme.
+        struct LoraKeys { std::string down, up, mid, alpha, dora; };
+        auto probe_lora = [&](const std::string& c, LoraKeys& k) -> bool {
+            struct Scheme { const char* up; const char* down; };
+            static const Scheme schemes[] = {
+                {".lora_up.weight",              ".lora_down.weight"},
+                {".lora.up.weight",             ".lora.down.weight"},
+                {".lora_B.weight",              ".lora_A.weight"},
+                {"_lora.up.weight",             "_lora.down.weight"},
+                {".lora_linear_layer.up.weight",".lora_linear_layer.down.weight"},
+            };
+            for (const auto& s : schemes)
+                if (has(c + s.up) && has(c + s.down)) {
+                    k.up = c + s.up; k.down = c + s.down; break;
+                }
+            if (k.up.empty()) return false;
+            k.mid   = has(c + ".lora_mid.weight") ? c + ".lora_mid.weight" : "";
+            k.alpha = has(c + ".alpha")           ? c + ".alpha"           : "";
+            // DoRA magnitude: comfy `.dora_scale`, PEFT `.lora_magnitude_vector`(.weight).
+            for (const char* d : {".dora_scale", ".lora_magnitude_vector",
+                                  ".lora_magnitude_vector.weight"})
+                if (has(c + d)) { k.dora = c + d; break; }
+            return true;
+        };
+
         // Resolve which candidate the file carries + the module type.
         std::string stem;
+        LoraKeys lk;
         bool is_lora = false, is_diff = false, is_loha = false, is_lokr = false,
-             is_glora = false, is_ia3 = false;
+             is_glora = false, is_ia3 = false, is_oft = false;
         int matched_idx = -1;
         for (int ci = 0; ci < ncand; ++ci) {
             const std::string& c = cands[ci];
-            if (has(c + ".lora_down.weight") && has(c + ".lora_up.weight")) {
+            if (probe_lora(c, lk)) {
                 stem = c; is_lora = true; matched_idx = ci; break;
             }
             if (has(c + ".hada_w1_a")) { stem = c; is_loha = true; matched_idx = ci; break; }
@@ -236,6 +456,9 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
             if (has(c + ".a1.weight") && has(c + ".b1.weight")) {
                 stem = c; is_glora = true; matched_idx = ci; break;
             }
+            if (has(c + ".oft_blocks")) {
+                stem = c; is_oft = true; matched_idx = ci; break;
+            }
             if (has(c + ".diff") || has(c + ".diff_b")) {
                 stem = c; is_diff = true; matched_idx = ci; break;
             }
@@ -243,12 +466,6 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
             // last so it can't shadow the structured types above.
             if (has(c + ".on_input") || has(c + ".weight")) {
                 stem = c; is_ia3 = true; matched_idx = ci; break;
-            }
-            if (has(c + ".w_norm") || has(c + ".b_norm") || has(c + ".oft_blocks")) {
-                // Norm / OFT — recognized but not yet implemented (need norm-layer
-                // and rotation handling). Skip loudly rather than mis-apply.
-                spdlog::warn("lora: unsupported module type at '{}' (norm/oft) — skipped", c);
-                break;
             }
         }
         if (stem.empty()) continue;
@@ -260,28 +477,69 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
         };
         bool applied = false;
 
+        // DoRA decomposition, ported 1:1 from Forge `weight_decompose`
+        // (backend/patcher/lora.py). `lora_diff_scaled` is α·Δ (already
+        // alpha-scaled, reshaped to W). Returns D = (m/‖·‖)·(W+αΔ) − W; the
+        // caller applies rec.scale = strength on top (Forge's strength!=1
+        // branch). On the OUTPUT axis (dora.shape[0]==out, the SDXL case) the
+        // norm is taken over the ORIGINAL weight W; on the input axis over
+        // W+αΔ. eps = finfo(float32).eps (computation dtype is fp32).
+        auto dora_delta = [&](const torch::Tensor& Wf,
+                              const torch::Tensor& lora_diff_scaled,
+                              const torch::Tensor& dora_raw) -> torch::Tensor {
+            auto WAD = Wf + lora_diff_scaled;
+            auto ds  = dora_raw.to(torch::kFloat32).flatten();
+            constexpr double eps = 1.1920929e-07;
+            if (ds.size(0) == WAD.size(0)) {                 // output axis
+                auto wn = Wf.reshape({Wf.size(0), -1}).norm(2, 1, true) + eps;
+                return WAD * (ds.reshape({-1, 1}) / wn) - Wf;
+            }
+            auto wn = WAD.transpose(0, 1).reshape({WAD.size(1), -1})
+                          .norm(2, 1, true).transpose(0, 1) + eps;
+            return WAD * (ds.reshape({1, -1}) / wn) - Wf;
+        };
+
+        // Push a reconstructed full delta `Dm` (pre-alpha, pre-strength) for the
+        // structured types (loha/lokr/glora). If the file also carries a
+        // `.dora_scale`, route through weight_decompose (Forge applies DoRA on
+        // top of every patch type); otherwise apply additively with scale*aor.
+        auto finalize_delta = [&](torch::Tensor Dm, float aor) {
+            if (Dm.numel() != target.numel()) return;
+            foxburrow::nn::LinearImpl::LoraRec rec;
+            if (has(stem + ".dora_scale") && lin && target.dim() == 2) {
+                auto Wf = target.to(torch::kFloat32);
+                rec.D = dora_delta(Wf, Dm.reshape(target.sizes()) * aor,
+                                   mat(stem + ".dora_scale")).to(run_dtype);
+                rec.scale = scale;
+            } else {
+                rec.D = Dm.reshape(target.sizes()).to(run_dtype);
+                rec.scale = scale * aor;
+            }
+            lora_bytes += rec.D.numel()*rec.D.element_size();
+            if (lin) lin->loras.push_back(std::move(rec));
+            else     cv->loras.push_back(std::move(rec));
+            applied = true;
+        };
+
         if (is_lora) {
-            auto down = mat(stem + ".lora_down.weight");
-            auto up   = mat(stem + ".lora_up.weight");
-            // alpha / rank scaling (Forge: alpha = file_alpha / down.shape[0]).
+            auto down = mat(lk.down);
+            auto up   = mat(lk.up);
+            // alpha / rank scaling (Forge: alpha = file_alpha / down.shape[0];
+            // absent alpha ⇒ 1.0, NOT divided by rank).
             float aor = 1.0f;
-            if (lora.get(stem + ".alpha")) {
-                float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+            if (!lk.alpha.empty()) {
+                float a = mat(lk.alpha).to(torch::kCPU).item<float>();
                 const float rank = static_cast<float>(down.size(0));
                 if (rank > 0.0f) aor = a / rank;
             }
-            const bool has_mid = has(stem + ".lora_mid.weight");
-            const bool dora    = has(stem + ".dora_scale");
-            // DoRA: W' = (dora_scale / ||W + αΔ||) ⊙ (W + αΔ); apply (W'-W) as a
-            // full delta (Forge weight_decompose, output-axis norm). Linear only.
-            if (dora && lin && target.dim() == 2) {
+            const bool has_mid = !lk.mid.empty();
+            // DoRA: full delta via Forge weight_decompose. Linear only.
+            if (!lk.dora.empty() && lin && target.dim() == 2) {
                 auto UD = at::mm(up.flatten(1), down.flatten(1));
                 if (UD.numel() == target.numel()) {
-                    auto Wf  = target.to(torch::kFloat32);
-                    auto WAD = Wf + UD.reshape(target.sizes()) * aor;
-                    auto wn  = WAD.norm(2, 1, true) + 1e-6;   // per-output-row L2
-                    auto ds  = mat(stem + ".dora_scale").to(torch::kFloat32).reshape({-1, 1});
-                    auto Dm  = WAD * (ds / wn) - Wf;
+                    auto Wf = target.to(torch::kFloat32);
+                    auto Dm = dora_delta(Wf, UD.reshape(target.sizes()) * aor,
+                                         mat(lk.dora));
                     foxburrow::nn::LinearImpl::LoraRec rec;
                     rec.D = Dm.to(run_dtype);
                     rec.scale = scale;
@@ -310,7 +568,7 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                 //   D    = mm(up.flatten(1), mat2.flatten(1)).reshape(weight)
                 torch::Tensor mat2 = down;
                 if (has_mid) {
-                    auto mid = mat(stem + ".lora_mid.weight");
+                    auto mid = mat(lk.mid);
                     std::vector<int64_t> fin = {down.size(1), down.size(0),
                                                 mid.size(2), mid.size(3)};
                     mat2 = at::mm(down.transpose(0, 1).flatten(1),
@@ -368,16 +626,7 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                 m1 = at::mm(w1a, w1b);
                 m2 = at::mm(w2a, w2b);
             }
-            auto Dm = m1 * m2;
-            if (Dm.numel() == target.numel()) {
-                foxburrow::nn::LinearImpl::LoraRec rec;
-                rec.D = Dm.reshape(target.sizes()).to(run_dtype);
-                rec.scale = scale * aor;
-                lora_bytes += rec.D.numel()*rec.D.element_size();
-                if (lin) lin->loras.push_back(std::move(rec));
-                else     cv->loras.push_back(std::move(rec));
-                applied = true;
-            }
+            finalize_delta(m1 * m2, aor);
         } else if (is_lokr) {
             // LoKr: D = kron(w1, w2). w1/w2 may be full or low-rank (a@b); w2 may
             // use a tucker einsum (lokr_t2). alpha = file_alpha / dim.
@@ -401,16 +650,7 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                 float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
                 aor = a / static_cast<float>(dim);
             }
-            auto Dm = at::kron(w1, w2);
-            if (Dm.numel() == target.numel()) {
-                foxburrow::nn::LinearImpl::LoraRec rec;
-                rec.D = Dm.reshape(target.sizes()).to(run_dtype);
-                rec.scale = scale * aor;
-                lora_bytes += rec.D.numel()*rec.D.element_size();
-                if (lin) lin->loras.push_back(std::move(rec));
-                else     cv->loras.push_back(std::move(rec));
-                applied = true;
-            }
+            finalize_delta(at::kron(w1, w2), aor);
         } else if (is_glora) {
             // GLora (new variant): D = (W @ a1 @ a2) + (b1 @ b2). Linear only.
             if (lin && target.dim() == 2) {
@@ -425,15 +665,38 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
                     if (r > 0.0f) aor = a / r;
                 }
                 auto Wf = target.to(torch::kFloat32);
-                auto Dm = at::mm(at::mm(Wf, a1), a2) + at::mm(b1, b2);
-                if (Dm.numel() == target.numel()) {
-                    foxburrow::nn::LinearImpl::LoraRec rec;
-                    rec.D = Dm.reshape(target.sizes()).to(run_dtype);
-                    rec.scale = scale * aor;
-                    lora_bytes += rec.D.numel()*rec.D.element_size();
-                    lin->loras.push_back(std::move(rec));
-                    applied = true;
+                finalize_delta(at::mm(at::mm(Wf, a1), a2) + at::mm(b1, b2), aor);
+            }
+        } else if (is_oft) {
+            // OFT (orthogonal fine-tuning, LyCORIS diag-OFT). Forge itself has
+            // this as a TODO (applies nothing); we implement the canonical
+            // LyCORIS math so these LoRAs work. oft_blocks: [n, m, m]; build a
+            // per-block orthogonal rotation R via Cayley (I+Q)(I−Q)⁻¹ with Q
+            // skew-symmetric and optionally COFT-constrained, then apply the
+            // block-diagonal rotation to W and store D = Wₙₑw − W.
+            auto oft = mat(stem + ".oft_blocks");   // fp32 [n,m,m]
+            if (lin && target.dim() == 2 && oft.dim() == 3 &&
+                oft.size(1) == oft.size(2) &&
+                oft.size(0) * oft.size(1) == target.size(0)) {
+                const int64_t n = oft.size(0), m = oft.size(1);
+                auto Q = oft - oft.transpose(1, 2);          // skew-symmetric
+                if (lora.get(stem + ".alpha")) {
+                    float c = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+                    float nrm = Q.norm().item<float>();
+                    if (c > 0.0f && nrm > c) Q = Q * (c / nrm);   // COFT constraint
                 }
+                auto I = torch::eye(m, Q.options());
+                auto R = at::matmul(I + Q, at::linalg_inv(I - Q));   // [n,m,m]
+                auto Wf = target.to(torch::kFloat32);
+                auto Wb = Wf.reshape({n, m, -1});                   // [n,m,in]
+                // LyCORIS forward: einsum('k n m, k n d -> k m d') = Rᵀ·Wb.
+                auto Wnew = at::einsum("knm,knd->kmd", {R, Wb}).reshape(target.sizes());
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                rec.D = (Wnew - Wf).to(run_dtype);
+                rec.scale = scale;
+                lora_bytes += rec.D.numel()*rec.D.element_size();
+                lin->loras.push_back(std::move(rec));
+                applied = true;
             }
         } else if (is_ia3) {
             // IA³: W' = W ⊙ v. As an additive delta D = W ⊙ (v-1), with v on the
@@ -618,6 +881,16 @@ int clear_loras(torch::nn::Module& module)
             if (!attn->qkv_loras.empty()) {
                 cleared += static_cast<int>(attn->qkv_loras.size());
                 attn->qkv_loras.clear();
+            }
+        } else if (auto* ln = dynamic_cast<foxburrow::nn::LayerNormImpl*>(kv.value().get())) {
+            if (!ln->loras.empty()) {
+                cleared += static_cast<int>(ln->loras.size());
+                ln->loras.clear();
+            }
+        } else if (auto* gn = dynamic_cast<foxburrow::nn::GroupNormImpl*>(kv.value().get())) {
+            if (!gn->loras.empty()) {
+                cleared += static_cast<int>(gn->loras.size());
+                gn->loras.clear();
             }
         }
     }

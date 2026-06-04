@@ -129,20 +129,20 @@ LoadedVAE VAECache::load_or_get_internal(
     }
     std::lock_guard load_guard(*lock_ptr);
 
-    // Drop the per-key load lock when this load attempt unwinds (success OR
-    // exception OR the re-check fast-return below). The Key here is a raw
-    // pointer identity, so without this load_locks_ accumulates one dead
-    // shared_ptr<mutex>+Key per evict/reload cycle forever. `lock_ptr` (and
-    // any concurrent waiter's copy) keeps the mutex object alive past the
-    // erase; once by_key_[k] is published, callers hit the fast path and
-    // never consult load_locks_ again, so the entry is pure garbage after us.
+    // Bound load_locks_ (raw-pointer Key churns a new entry per evict/reload)
+    // WITHOUT breaking per-key serialization. On the SUCCESS path the lock is
+    // erased inside the by_key_ publish critical section below, so a new
+    // entrant's fast path sees either the published entry or this lock —
+    // never neither. This guard covers only the throw / early-return paths.
+    bool load_published = false;
     struct LoadLockGuard {
-        VAECache* self; const Key& key;
+        VAECache* self; const Key& key; const bool& published;
         ~LoadLockGuard() {
+            if (published) return;   // success path already erased under mu_
             std::unique_lock wl(self->mu_);
             self->load_locks_.erase(key);
         }
-    } load_lock_guard{this, k};
+    } load_lock_guard{this, k, load_published};
 
     // Re-check under load_guard (another thread may have loaded already).
     {
@@ -239,7 +239,11 @@ LoadedVAE VAECache::load_or_get_internal(
         ent.sft_pin  = std::move(sft_pin);
         ent.ckpt_pin = std::move(ckpt_pin);
         by_key_[k]  = std::move(ent);
+        // Erase the load lock atomically with the publish: a new entrant's
+        // fast path now sees by_key_[k] and never re-creates the lock.
+        load_locks_.erase(k);
     }
+    load_published = true;
 
     return {model, token, device, label};
 }

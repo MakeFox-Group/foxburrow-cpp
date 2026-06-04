@@ -210,18 +210,21 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
     }
     std::lock_guard load_guard(*lock_ptr);
 
-    // Drop the per-key load lock on unwind (success, fast-return, OR the
-    // "tagger not found" throw for an unknown name). `name` is request-
-    // controlled and unvalidated on some HTTP paths, so without this a
-    // client sending distinct bogus ?model= values would grow load_locks_
-    // without bound. lock_ptr keeps the mutex alive past the erase.
+    // Bound load_locks_ WITHOUT breaking per-key serialization. `name` is
+    // request-controlled (unknown ?model= throws below), so the error path
+    // must erase to stay bounded; the SUCCESS path erases inside the by_key_
+    // publish critical section so a concurrent waiter / new entrant's fast
+    // path never re-creates the lock and two loads can't race. This guard
+    // covers only the throw / early-return paths.
+    bool load_published = false;
     struct LoadLockGuard {
-        TaggerCache* self; const std::string& key;
+        TaggerCache* self; const std::string& key; const bool& published;
         ~LoadLockGuard() {
+            if (published) return;
             std::unique_lock wl(self->mu_);
             self->load_locks_.erase(key);
         }
-    } load_lock_guard{this, k};
+    } load_lock_guard{this, k, load_published};
 
     {
         std::shared_lock rl(mu_);
@@ -284,6 +287,8 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
         ent.token  = token;
         ent.device = device;
         by_key_[k] = std::move(ent);
+        load_locks_.erase(k);   // erase atomically with publish
+        load_published = true;
         return tagger;
     }
 }

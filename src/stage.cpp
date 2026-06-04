@@ -40,7 +40,17 @@ void StageBus::publish(const std::string& stage_id, int slot,
 {
     {
         std::unique_lock lk(mu_);
-        auto& s = slots_[{stage_id, slot}];
+        auto it = slots_.find({stage_id, slot});
+        if (it == slots_.end()) {
+            // Slot was reaped (the job went terminal >= ttl ago and a
+            // cascade-failed sibling stage is only now finishing) or was
+            // never declared. Do NOT operator[]-resurrect an orphan Slot the
+            // reaper can never revisit — admit_stage_dag always declare()s
+            // every output before a stage can run, so a missing slot means
+            // the whole job is gone and there is no consumer to satisfy.
+            return;   // tensor frees on scope exit
+        }
+        auto& s = it->second;
         s.tensor = std::move(tensor);
         s.device = device;
         s.published = true;

@@ -379,7 +379,13 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
             const bool terminal = (st == JobState::Done
                                 || st == JobState::Failed
                                 || st == JobState::Cancelled);
-            if (!terminal || (now - job->timings().completed_at) < ttl) {
+            const auto completed = job->timings().completed_at;
+            // Skip if not terminal, not yet stamped (epoch default — terminal
+            // state seen before completed_at was published; never reap with a
+            // bogus huge age), or still within the retention window.
+            if (!terminal
+                || completed == std::chrono::steady_clock::time_point{}
+                || (now - completed) < ttl) {
                 ++it;
                 continue;
             }

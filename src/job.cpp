@@ -39,7 +39,6 @@ Job::Job(JobId id, JobKind kind, SchedulingClass sc)
 Job::~Job() = default;
 
 void Job::set_state(JobState s) {
-    state_.store(s, std::memory_order_release);
     const auto now = std::chrono::steady_clock::now();
     switch (s) {
         case JobState::Assigned:  timings_.assigned_at  = now; break;
@@ -49,6 +48,14 @@ void Job::set_state(JobState s) {
         case JobState::Cancelled: timings_.completed_at = now; break;
         default: break;
     }
+    // Release-store state_ LAST: the timing writes above must be published to
+    // any thread (the WorkQueue reaper) that reads completed_at after an
+    // acquire-load of state(). For atomic jobs set_state(Done) runs on the
+    // runner thread OUTSIDE WorkQueue::mu_, so without this ordering the
+    // reaper could observe state()==Done with a stale (epoch) completed_at,
+    // compute a huge age, and reap the job before on_job_complete publishes
+    // JobDone — losing the result and hanging the client.
+    state_.store(s, std::memory_order_release);
 }
 
 void Job::set_progress(double pct) {

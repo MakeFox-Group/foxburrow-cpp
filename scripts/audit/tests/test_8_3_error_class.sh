@@ -12,7 +12,7 @@ grep -qE 'error_class' "$REPO_ROOT/src/http_server.cpp" \
 
 # Force an OOM via hires pin to the smaller card.
 resp=$(curl -s --max-time 90 -X POST \
-    "${BASE}/jobs/generate?wait_timeout=60000&gpu=0&model=xavier_v10&width=1024&height=1024&steps=8&cfg=3.5&seed=$$&prompt=fox&hires_upscale=2&hires_steps=8&hires_denoise=0.45&hires_upscaler=RealESRGAN_x2plus" 2>/dev/null)
+    "${BASE}/jobs/generate?wait_timeout=60000&gpu=0&model=xavier_v10&width=1536&height=1536&steps=8&cfg=3.5&seed=$$&prompt=fox&hires_upscale=2&hires_steps=8&hires_denoise=0.45&hires_upscaler=RealESRGAN_x2plus" 2>/dev/null)
 ec=$(echo "$resp" | python3 -c "
 import json, sys
 try:

@@ -1014,7 +1014,8 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     nlohmann::json cap_caps;
     nlohmann::json cap_totals;
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
-                            "zimage", "zimage_hires", "upscale",
+                            "zimage", "zimage_hires",
+                            "flux2", "flux2_hires", "upscale",
                             "bgremove", "vlm"}) {
         cap_caps[cap]   = dispatcher.max_concurrent_for_capability(cap);
         cap_totals[cap] = dispatcher.total_for_capability(cap);
@@ -1968,7 +1969,8 @@ void handle_one_request(
                         tot["main_lane"] = dispatcher.total_main_lane();
                         for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
                                                 "sd15_hires", "zimage",
-                                                "zimage_hires", "upscale",
+                                                "zimage_hires",
+                                                "flux2", "flux2_hires", "upscale",
                                                 "bgremove", "vlm"}) {
                             mc[cap]  = dispatcher.max_concurrent_for_capability(cap);
                             tot[cap] = dispatcher.total_for_capability(cap);
@@ -3645,7 +3647,8 @@ go.addEventListener('click', async () => {
                 nlohmann::json cap_caps;
                 for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
                                         "sd15_hires", "zimage",
-                                        "zimage_hires", "upscale",
+                                        "zimage_hires",
+                                        "flux2", "flux2_hires", "upscale",
                                         "bgremove", "vlm"}) {
                     cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
                 }

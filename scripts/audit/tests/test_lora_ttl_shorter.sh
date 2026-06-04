@@ -54,7 +54,12 @@ SDXL_LORA=$(curl -s "${BASE}/loras/sdxl" | python3 -c "import sys,json;d=json.lo
 # Pin gpu=1 (Silver 5080) so the residency snapshot is deterministic.
 curl -s -o /dev/null -X POST "${BASE}/jobs/generate?wait_timeout=180000&model=${SDXL_MODEL}&prompt=a%20cabin%20%3Clora%3A${SDXL_LORA}%3A1%3E&width=512&height=512&steps=8&seed=1&gpu=1"
 
-RESULT=$(curl -s "${BASE}/vram" | python3 -c "
+# Read /vram with a short retry: the family=lora residency registers as the
+# stage runs, and can lag the synchronous generate's HTTP response slightly,
+# so a single read occasionally races to a spurious NOLORA.
+RESULT=""
+for attempt in 1 2 3 4 5; do
+    RESULT=$(curl -s "${BASE}/vram" | python3 -c "
 import sys,json
 d=json.load(sys.stdin)
 lora_score=None; min_other=None
@@ -68,6 +73,9 @@ if lora_score is None: print('NOLORA'); sys.exit()
 if min_other is None: print('LORA_ONLY %.4f'%lora_score); sys.exit()
 print('OK' if lora_score < min_other else 'FAIL', '%.4f'%lora_score, '%.4f'%min_other)
 ")
+    [ "$RESULT" != "NOLORA" ] && break
+    sleep 1
+done
 case "$RESULT" in
     OK*)       pass "LoRA residency (family=lora) evicts first: lora score < min SDXL-component score [$RESULT]" ;;
     LORA_ONLY*) pass "LoRA residency entry present (family=lora) with shorter-TTL evict_priority [$RESULT]" ;;

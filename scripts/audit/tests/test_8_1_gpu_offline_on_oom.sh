@@ -16,7 +16,7 @@ oom_before=$(count_grep 'OOM phase-3: HARD TEARDOWN' "$LOG")
 # We don't care if the job succeeds — we care that IF it OOMs, the
 # daemon advertises the GPU offline + starts a recovery probe.
 curl -s --max-time 90 -o /dev/null -X POST \
-    "${BASE}/jobs/generate?wait_timeout=60000&gpu=0&model=xavier_v10&width=1024&height=1024&steps=8&cfg=3.5&seed=$$&prompt=fox&hires_upscale=2&hires_steps=8&hires_denoise=0.45&hires_upscaler=RealESRGAN_x2plus" 2>/dev/null || true
+    "${BASE}/jobs/generate?wait_timeout=60000&gpu=0&model=xavier_v10&width=1536&height=1536&steps=8&cfg=3.5&seed=$$&prompt=fox&hires_upscale=2&hires_steps=8&hires_denoise=0.45&hires_upscaler=RealESRGAN_x2plus" 2>/dev/null || true
 
 oom_after=$(count_grep 'OOM phase-3: HARD TEARDOWN' "$LOG")
 delta=$((oom_after - oom_before))

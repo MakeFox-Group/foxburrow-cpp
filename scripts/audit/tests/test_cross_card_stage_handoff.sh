@@ -16,6 +16,7 @@ UPSC=RealESRGAN_x2plus
 INPUT=/tmp/qc2/xavier_640x768_plain.png
 if [ ! -f "$INPUT" ]; then
     # Generate a tiny one on cuda:1 just to have something.
+    mkdir -p "$(dirname "$INPUT")"   # curl can't create the dir; without this the -o write silently fails
     curl -s -o "$INPUT" --max-time 60 -X POST \
         "${BASE}/jobs/generate?wait_timeout=60000&gpu=1&model=${MODEL}&width=640&height=768&steps=6&cfg=3.5&seed=$$&prompt=fox" \
         2>/dev/null || skip "couldn't generate seed image for upscale"

@@ -5,7 +5,7 @@ BOT_CS="$(dirname "$REPO_ROOT")/bot/src/makefoxsrv/cs"
 [ -d "$BOT_CS" ] || skip "bot dir not present"
 grep -rqE 'GetTargetSlots' "$BOT_CS/FoxModelDemand.cs" \
     || flunk "FoxModelDemand.GetTargetSlots missing"
-grep -rqE 'SendLookaheadCoalesced|SendLookahead' "$BOT_CS/BurrowWorker.WireV2.cs" \
+grep -rqE 'SendLookaheadCoalesced|SendLookahead' "$BOT_CS/BurrowWorker.Wire.cs" \
     || flunk "BurrowWorker has no SendLookahead* method"
 grep -rqE 'SendLookaheadCoalesced' "$BOT_CS/FoxQueueScheduler.cs" \
     || flunk "FoxQueueScheduler does not call SendLookaheadCoalesced"

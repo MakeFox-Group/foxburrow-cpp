@@ -17,6 +17,7 @@ UPSC=RealESRGAN_x2plus
 # Seed image: re-use the QC plain if present, else generate small.
 INPUT=/tmp/qc2/xavier_640x768_plain.png
 if [ ! -f "$INPUT" ]; then
+    mkdir -p "$(dirname "$INPUT")"   # curl can't create the dir; without this the -o write silently fails
     curl -s -o "$INPUT" --max-time 60 -X POST \
         "${BASE}/jobs/generate?wait_timeout=60000&gpu=1&model=${MODEL}&width=640&height=768&steps=6&cfg=3.5&seed=$$&prompt=fox" \
         >/dev/null 2>&1

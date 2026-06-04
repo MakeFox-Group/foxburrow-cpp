@@ -6,4 +6,4 @@ grep -qE 'std::this_thread::sleep_for\(seconds\(1\)\)' "$REPO_ROOT/src/http_serv
     || flunk "1Hz sleep_for(seconds(1)) missing"
 grep -qE 'hb\["type"\]\s*=\s*"heartbeat"' "$REPO_ROOT/src/http_server.cpp" \
     || flunk 'heartbeat frame literal not emitted'
-pass "1Hz heartbeat thread present; bot-side 5s stale path lives in BurrowWorker.WireV2 (verified by 7.3 grep)"
+pass "1Hz heartbeat thread present; bot-side 5s stale path lives in BurrowWorker.Wire (verified by 7.3 grep)"

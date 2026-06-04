@@ -4,7 +4,7 @@ source "$(dirname "$0")/../lib_common.sh"
 
 BOT_CS="$(dirname "$REPO_ROOT")/bot/src/makefoxsrv/cs"
 [ -d "$BOT_CS" ] || skip "bot dir not present"
-for f in FoxWorker.cs A1111Worker.cs BurrowWorker.cs BurrowWorker.WireV2.cs IWorker.cs; do
+for f in FoxWorker.cs A1111Worker.cs BurrowWorker.cs BurrowWorker.Wire.cs IWorker.cs; do
     [ -f "$BOT_CS/$f" ] || flunk "missing bot file: $f"
 done
 grep -qE 'public abstract class FoxWorker' "$BOT_CS/FoxWorker.cs" \

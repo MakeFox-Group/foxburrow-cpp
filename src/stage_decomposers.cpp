@@ -365,6 +365,10 @@ public:
         declare_input(latent_ref);
         declare_output({kSlotSdxlXFinal, consumers});
     }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(std::max(0, width_))
+             * static_cast<std::size_t>(std::max(0, height_));
+    }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kSdxlUnetWeightsBytes
              + activation_bytes_for(width_, height_,
@@ -598,6 +602,10 @@ public:
     {
         declare_input(img_ref);
         declare_output({kSlotImageBytes, consumers});
+    }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(std::max(0, width_))
+             * static_cast<std::size_t>(std::max(0, height_));
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // UNet + activations at hires resolution. CLIPs are NOT counted:
@@ -945,6 +953,10 @@ public:
         declare_input(init_latent_ref);
         declare_output({kSlotXFinal, consumers});
     }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(std::max(0, width_))
+             * static_cast<std::size_t>(std::max(0, height_));
+    }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // S3-DiT streamed weights + block-streaming activations
         // (per-pixel coefficient calibrated empirically).
@@ -1150,6 +1162,10 @@ public:
         declare_input(text_ref);
         declare_input(noise_ref);
         declare_output({kSlotF2ImgLat, consumers});
+    }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(std::max(0, width_))
+             * static_cast<std::size_t>(std::max(0, height_));
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Klein-9B DiT (NVFP4-quantized) streamed weights + activations.

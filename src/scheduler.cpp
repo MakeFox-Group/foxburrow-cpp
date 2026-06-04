@@ -1,5 +1,7 @@
 #include "foxburrow/scheduler.hpp"
 
+#include "foxburrow/component_manager.hpp"   // ComponentSizes::unet_bytes
+#include "foxburrow/cost_model.hpp"          // vram_coeff::kSdxlUnetGateBpp
 #include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/home_node_registry.hpp"
@@ -309,6 +311,7 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
     if (Gpus::initialised() && Gpus::instance().count() > 0) {
         s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance()[0]);
     }
+    s.output_pixels = stage.footprint_pixels();   // 0 for non-pixel-bounded stages
     // One input per upstream OutputRef. We don't yet know which GPU
     // the producer Stage ran on (that wires when the runner records
     // each Stage's execution GPU on completion). For Step 2 assume
@@ -349,6 +352,38 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     double best_score = std::numeric_limits<double>::infinity();
     std::string last_reason = "no GPU passed gates";
 
+    // Per-card pixel ceiling — SAME basis as the submit-time wont_fit gate
+    // (Dispatcher::pixel_limits): output pixels a GPU can host after full
+    // eviction (minus pinned), keeping ONE resident UNet. Mirrored per-card so
+    // placement and admission agree — a job the submit gate accepted (it fits
+    // the biggest card) is always placeable on that card (no deadlock).
+    auto gpu_pixel_capacity = [&](int idx) -> std::size_t {
+        auto& gg = gpus[idx];
+        auto* reg = vram_registry_for(gg.device());
+        if (!reg) return SIZE_MAX;                 // unconfigured → no gate
+        const std::size_t total = reg->total_vram();
+        if (total == 0) return SIZE_MAX;
+        std::size_t unet_reserve = 0;
+        std::size_t pinned = reg->pinned_workspace_bytes();
+        for (const auto& e : reg->snapshot()) {
+            if (e.family == "sdxl" && e.subkind == "unet")
+                unet_reserve = std::max(unet_reserve, e.bytes);
+            if (e.pinned) pinned += e.bytes;
+        }
+        if (unet_reserve == 0) unet_reserve = ComponentSizes::unet_bytes;
+        const std::size_t fixed = gg.reserved_vram_bytes() + unet_reserve + pinned;
+        if (total <= fixed) return 0;
+        return static_cast<std::size_t>(
+            static_cast<double>(total - fixed) / vram_coeff::kSdxlUnetGateBpp);
+    };
+    // A pixel-bounded job is placed ONLY on a GPU big enough to host it; a
+    // too-small GPU is hard-skipped (never OOM'd). output_pixels==0 (text
+    // encode, tag, finalize) fits everywhere.
+    auto card_fits = [&](int idx) -> bool {
+        return sch.output_pixels == 0
+            || sch.output_pixels <= gpu_pixel_capacity(idx);
+    };
+
     // IDLE-FIRST HARD FILTER. Per direction "Weighting alone should never
     // cause a GPU to not accept a job — the scheduler picks WHICH GPU,
     // not WHETHER work happens": when at least one GPU is fully idle
@@ -367,6 +402,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (g.power_status() != Gpu::Power::Online) continue;
         if (g.busy_status() == Gpu::Busy::Busy) continue;
         if (g.pending_work() > 0) continue;
+        // A too-small idle GPU is NOT an "idle alternative" for THIS job —
+        // otherwise the filter would force a too-large job onto it and OOM.
+        if (!card_fits(static_cast<int>(i))) continue;
         any_idle = true;
         break;
     }
@@ -375,6 +413,14 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         auto& g = gpus[static_cast<int>(i)];
         if (g.power_status() != Gpu::Power::Online) {
             last_reason = "all candidates offline";
+            continue;
+        }
+        // Per-card fit gate: never place a pixel-bounded job on a GPU too
+        // small to hold it (it would OOM). When no idle GPU fits, the job
+        // falls through to a busy FITTING GPU below and queues behind it.
+        if (!card_fits(static_cast<int>(i))) {
+            last_reason = "won't fit on cuda:" + std::to_string(i)
+                        + " (resolution too large for this GPU)";
             continue;
         }
         if (any_idle) {

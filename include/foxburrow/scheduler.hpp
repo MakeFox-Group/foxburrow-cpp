@@ -36,6 +36,11 @@ struct Schedulable {
     ModelRef        model_ref;
     SchedulingClass sched_class = SchedulingClass::Generate;
     std::size_t     expected_vram_cost = 0;
+    // Output pixels of this work's resolution (width*height at the stage's
+    // working res; for hires the upscaled res). Drives the per-card fit gate
+    // so a generate is never forced onto a GPU too small to hold it. 0 = not a
+    // pixel-bounded op (no fit gate — e.g. text encode, tag, tiny stages).
+    std::size_t     output_pixels = 0;
     std::optional<int> pinned_gpu;
     // Inputs: one entry per upstream source. For atomic Jobs, this
     // is the external submit (source_gpu = -1, bytes_pcie = image

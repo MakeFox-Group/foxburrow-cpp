@@ -84,6 +84,12 @@ public:
     virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;
     std::size_t         current_vram_cost() const { return current_bytes_.load(); }
 
+    // Output pixels at this stage's working resolution (width*height). Used by
+    // the scheduler's per-card fit gate so a pixel-bounded stage (denoise /
+    // VAE decode) is never placed on a GPU too small to hold it. Default 0 =
+    // not pixel-bounded (text encode, finalize, tiny stages) → no fit gate.
+    virtual std::size_t footprint_pixels() const { return 0; }
+
     // State
     StageState  state()         const { return state_.load(std::memory_order_acquire); }
     void        set_state(StageState s);

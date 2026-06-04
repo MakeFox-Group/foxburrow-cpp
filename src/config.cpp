@@ -154,15 +154,18 @@ void compute_derived_caps(GpuConfig& g) {
     if (allows({"clip_l_encode", "clip_g_encode", "unet_sample", "vae_decode"})) {
         g.capabilities_derived.insert("sdxl");
         g.capabilities_derived.insert("zimage");
+        // Z-Image hires is a single-pass generate at the upscaled target
+        // resolution (no separate ESRGAN+re-denoise pass), so it needs no
+        // ops beyond the base Z-Image set — derive it alongside "zimage".
+        // Advertised so the bot routes hires jobs here and deny_capabilities
+        // can gate it per-card.
+        g.capabilities_derived.insert("zimage_hires");
         // Flux2 shares the same op-set as Z-Image (text_encode, dit_sample,
         // vae_decode). A worker that runs Z-Image runs Flux2 by default —
         // operators can still deny it explicitly per-GPU.
         g.capabilities_derived.insert("flux2");
         if (allows({"vae_encode", "esrgan", "bicubic"})) {
             g.capabilities_derived.insert("sdxl_hires");
-            // zimage_hires was removed 2026-05-22 — Z-Image handles
-            // larger resolutions in the normal generate path, no hires
-            // pass exists.
             g.capabilities_derived.insert("flux2_hires");
         }
     }
@@ -194,7 +197,7 @@ const std::set<std::string>& known_capabilities() {
     static const std::set<std::string> caps = {
         "sdxl", "sdxl_hires",
         "sd15", "sd15_hires",
-        "zimage",
+        "zimage", "zimage_hires",
         "flux2", "flux2_hires",
         "upscale", "tag", "tags", "bgremove", "vlm",
     };
@@ -539,7 +542,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                 throw std::runtime_error(
                     "[" + name + "]: deny_capabilities contains unknown capability '"
                     + cap + "'. Known: sdxl, sdxl_hires, sd15, sd15_hires, "
-                    "zimage, flux2, flux2_hires, upscale, tag, "
+                    "zimage, zimage_hires, flux2, flux2_hires, upscale, tag, "
                     "bgremove, vlm");
             }
             g.deny_capabilities.insert(cap);

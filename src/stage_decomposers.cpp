@@ -1043,6 +1043,9 @@ ZImageStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) 
         return ModelRef{ModelFamily::ZImage, sk, label};
     };
 
+    // Z-Image hires dims are applied once at GenerateJob construction
+    // (params.width/height already hold the upscaled, /16-rounded target),
+    // so the stages — and the run() path that reads params — stay consistent.
     const int w = g.params().width;
     const int h = g.params().height;
     auto te  = std::make_shared<ZImageTextEncodeStage>(

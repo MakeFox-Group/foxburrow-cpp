@@ -690,7 +690,7 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // be in flight no matter how many main_lane slots are free,
     // because only one card is big enough to do the hires denoise.
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
-                            "zimage",
+                            "zimage", "zimage_hires",
                             "flux2", "flux2_hires", "upscale",
                             "bgremove", "vlm"})
     {
@@ -923,19 +923,10 @@ void ws_handle_submit(WSSession& session,
                 .find_checkpoint(p.model)) {
                 family = family_of(entry->kind);
             }
-            // Z-Image has no hires pass — large resolutions go through
-            // the normal generate path. Refuse hires params instead of
-            // silently dropping them (the prior behavior produced a
-            // 1024² output for a hires_upscale=2 request).
-            if (family == foxburrow::ModelFamily::ZImage
-                && (p.hires_upscale > 1.0001f
-                    || p.hires_steps > 0
-                    || !p.hires_upscaler.empty()))
-            {
-                return err("bad_params",
-                    "Z-Image does not support hires_* params; set "
-                    "width/height directly for larger outputs");
-            }
+            // Z-Image hires = single-pass generate at the upscaled target
+            // resolution (hires_upscale scales the dims in the Z-Image
+            // decomposer). No separate hires denoise pass exists, so the
+            // pass-only params hires_steps / hires_upscaler are ignored.
             job = std::make_shared<foxburrow::GenerateJob>(
                 id_stem + "-gen",
                 family, std::move(p));
@@ -1023,7 +1014,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     nlohmann::json cap_caps;
     nlohmann::json cap_totals;
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
-                            "zimage", "upscale",
+                            "zimage", "zimage_hires", "upscale",
                             "bgremove", "vlm"}) {
         cap_caps[cap]   = dispatcher.max_concurrent_for_capability(cap);
         cap_totals[cap] = dispatcher.total_for_capability(cap);
@@ -1977,7 +1968,7 @@ void handle_one_request(
                         tot["main_lane"] = dispatcher.total_main_lane();
                         for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
                                                 "sd15_hires", "zimage",
-                                                "upscale",
+                                                "zimage_hires", "upscale",
                                                 "bgremove", "vlm"}) {
                             mc[cap]  = dispatcher.max_concurrent_for_capability(cap);
                             tot[cap] = dispatcher.total_for_capability(cap);
@@ -3108,20 +3099,11 @@ go.addEventListener('click', async () => {
                                 .find_checkpoint(p.model)) {
                                 family = family_of(entry->kind);
                             }
-                            if (family == foxburrow::ModelFamily::ZImage
-                                && (p.hires_upscale > 1.0001f
-                                    || p.hires_steps > 0
-                                    || !p.hires_upscaler.empty()))
-                            {
-                                http::response<http::string_body> r{
-                                    http::status::bad_request, req.version()};
-                                r.set(http::field::content_type, "application/json");
-                                r.body() = R"({"error":"Z-Image does not support hires_* params; set width/height directly"})";
-                                r.prepare_payload();
-                                http::write(socket, r, ec);
-                                if (ec || !req.keep_alive()) break;
-                                continue;
-                            }
+                            // Z-Image hires = single-pass generate at the
+                            // upscaled target resolution (hires_upscale scales
+                            // the dims in the Z-Image decomposer). No separate
+                            // hires denoise pass exists, so the pass-only params
+                            // hires_steps / hires_upscaler are ignored.
                             rest_job = std::make_shared<foxburrow::GenerateJob>(
                                 "rest-gen-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()
@@ -3663,7 +3645,7 @@ go.addEventListener('click', async () => {
                 nlohmann::json cap_caps;
                 for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
                                         "sd15_hires", "zimage",
-                                        "upscale",
+                                        "zimage_hires", "upscale",
                                         "bgremove", "vlm"}) {
                     cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
                 }

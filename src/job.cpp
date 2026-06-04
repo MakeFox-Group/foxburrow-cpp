@@ -249,7 +249,23 @@ GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
     : Job(std::move(id), JobKind::Generate,
           (params.hires_upscale > 1.0 ? SchedulingClass::GenerateHires
                                       : SchedulingClass::Generate)),
-      family_(family), params_(std::move(params)) {}
+      family_(family), params_(std::move(params)) {
+    // Z-Image "hires" = a single generate pass at the upscaled target
+    // resolution (capability + direct large-gen; no separate ESRGAN +
+    // re-denoise pass). Bake the upscale into width/height ONCE here so the
+    // decomposer, the per-stage cost, and the run() path (which reads params)
+    // all agree. Round to a multiple of 16 — the exact divisibility Z-Image
+    // requires (zimage_pipeline.cpp:861). Other families keep their own hires
+    // pass and are untouched. SchedulingClass above already saw hires_upscale.
+    if (family_ == ModelFamily::ZImage && params_.hires_upscale > 1.001) {
+        auto round16 = [](int d, double up) {
+            const int s = static_cast<int>(d * up + 0.5);
+            return std::max(16, (s / 16) * 16);
+        };
+        params_.width  = round16(params_.width,  params_.hires_upscale);
+        params_.height = round16(params_.height, params_.hires_upscale);
+    }
+}
 
 ModelRef GenerateJob::primary_model() const {
     ModelSubkind sk;

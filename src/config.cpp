@@ -187,6 +187,15 @@ void compute_derived_caps(GpuConfig& g) {
     for (const auto& cap : g.deny_capabilities) {
         g.capabilities_derived.erase(cap);
     }
+    // A "<fam>_hires" capability is meaningless without its base family — if
+    // the base is absent (never derived, or removed by deny_capabilities),
+    // drop the hires variant too. Without this, deny_capabilities=zimage left
+    // zimage_hires advertised (zimage:0 / zimage_hires:N), and the same latent
+    // inconsistency existed for sdxl/flux2.
+    for (const char* fam : {"sdxl", "sd15", "zimage", "flux2"}) {
+        if (!g.capabilities_derived.count(fam))
+            g.capabilities_derived.erase(std::string(fam) + "_hires");
+    }
 }
 
 bool gpu_has_capability(const GpuConfig& g, const std::string& cap) {

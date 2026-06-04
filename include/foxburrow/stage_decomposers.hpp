@@ -46,4 +46,11 @@ public:
 
 void register_all_stage_decomposers();
 
+// Release the per-job SDXL base context (CPU latents + hires host RGB)
+// held by the SDXL decomposer's process-lifetime registry. The happy path
+// frees it at FinalizeStage; the terminal JobFailed/JobCancelled handlers
+// call this so OOM / error / cancel paths free it too (else it leaks one
+// context per failed SDXL job). No-op for unknown / already-freed ids.
+void sdxl_release_base_context(const JobId& jid);
+
 }  // namespace foxburrow

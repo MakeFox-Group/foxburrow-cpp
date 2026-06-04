@@ -12,8 +12,9 @@
 
 namespace foxburrow {
 
-SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus)
-    : events_(events), bus_(bus)
+SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
+                                 std::chrono::seconds reap_ttl)
+    : events_(events), bus_(bus), reap_ttl_(reap_ttl)
 {
     if (Gpus::initialised()) {
         for (std::size_t i = 0; i < Gpus::instance().count(); ++i) {
@@ -55,10 +56,13 @@ void SchedulerDriver::wake() {
 }
 
 void SchedulerDriver::loop() {
+    // Wake at least this often even with no events so reap_terminal() runs
+    // on a steady cadence; real work still wakes us immediately via wake().
+    constexpr std::chrono::seconds kReapInterval{5};
     while (!stop_.load(std::memory_order_acquire)) {
         {
             std::unique_lock lk(mu_);
-            cv_.wait(lk, [this] {
+            cv_.wait_for(lk, kReapInterval, [this] {
                 return wake_pending_.exchange(false, std::memory_order_acq_rel)
                     || stop_.load(std::memory_order_acquire);
             });
@@ -145,6 +149,10 @@ void SchedulerDriver::loop() {
                 wq.on_stage_failed(s->id(), r->text);
             }
         }
+
+        // Reclaim terminal jobs + their stages + StageBus slots once they
+        // have aged past the metadata TTL (bounds jobs_/stages_/slots_).
+        wq.reap_terminal(reap_ttl_);
     }
     spdlog::info("scheduler driver: stopped");
 }

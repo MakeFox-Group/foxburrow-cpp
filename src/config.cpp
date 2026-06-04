@@ -484,6 +484,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.scheduler.w_load     = get_or<double>(*s, "w_load",     c.scheduler.w_load);
         c.scheduler.w_node_affinity =
             get_or<double>(*s, "w_node_affinity", c.scheduler.w_node_affinity);
+        c.scheduler.metadata_ttl_seconds =
+            get_or<int>(*s, "metadata_ttl_seconds", c.scheduler.metadata_ttl_seconds);
     }
 
     for (auto [name, sptr] : find_sections_with_prefix(ini, "GPU-")) {

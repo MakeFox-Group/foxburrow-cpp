@@ -11,6 +11,7 @@
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage.hpp"
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -106,6 +107,15 @@ public:
     // so polling /jobs/<id> still works). Idempotent. Returns true iff
     // the job existed.
     bool release_result(const JobId& id);
+
+    // Reclaim terminal jobs (Done/Failed/Cancelled) whose completion is
+    // older than `ttl`: erase the Job + its Stage bookkeeping from all
+    // three maps and drain the matching StageBus slots. A job terminal for
+    // >= ttl has no Stage still executing, so this is race-free. Driven
+    // periodically by the SchedulerDriver. Returns the number of jobs
+    // reaped. ttl <= 0 disables reaping (no-op). Without this the maps grow
+    // once per request for the process lifetime.
+    std::size_t reap_terminal(std::chrono::seconds ttl);
 
     // Stats (for /api/v1/status).
     std::size_t job_count() const;

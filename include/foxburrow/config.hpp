@@ -254,6 +254,13 @@ struct SchedulerConfig {
     double w_thermal  =  10.0;
     double w_load     =   8.0;
     double w_node_affinity = 1.0;  // model→home-NUMA-node affinity (penalty is ms-scaled)
+
+    // Terminal jobs (Done/Failed/Cancelled) and their Stages stay resident
+    // in the WorkQueue for this long after completion so late /jobs/<id>
+    // result polls still resolve; afterwards the SchedulerDriver reaper
+    // reclaims the Job, its Stage bookkeeping, and its StageBus slots.
+    // 0 disables reaping (NOT recommended — the maps then grow unbounded).
+    int metadata_ttl_seconds = 120;
 };
 
 // What this card primarily serves. Drives the endpoint-aware router.

@@ -17,6 +17,7 @@
 #include "foxburrow/scheduler.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -29,8 +30,10 @@ namespace foxburrow {
 class SchedulerDriver {
 public:
     // Constructs a runner per Gpu. `bus` is the shared StageBus used
-    // by every runner.
-    SchedulerDriver(EventBus& events, foxburrow::StageBus& bus);
+    // by every runner. `reap_ttl` is how long a terminal Job's metadata
+    // is retained before the loop reaps it from the WorkQueue (0 = never).
+    SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
+                    std::chrono::seconds reap_ttl = std::chrono::seconds(120));
     ~SchedulerDriver();
 
     SchedulerDriver(const SchedulerDriver&) = delete;
@@ -47,6 +50,7 @@ private:
 
     EventBus&                events_;
     foxburrow::StageBus&     bus_;
+    std::chrono::seconds     reap_ttl_;
     Scheduler                scheduler_;
     std::vector<std::unique_ptr<GpuRunner>> runners_;
 

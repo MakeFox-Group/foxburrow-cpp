@@ -364,6 +364,43 @@ bool WorkQueue::release_result(const JobId& id) {
     return existed;
 }
 
+std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
+    if (ttl <= std::chrono::seconds::zero()) return 0;
+    std::vector<std::vector<StageId>> drained;   // stage ids per reaped job
+    foxburrow::StageBus* sb = nullptr;
+    std::size_t reaped = 0;
+    {
+        std::lock_guard lk(mu_);
+        sb = stage_bus_;
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = jobs_.begin(); it != jobs_.end(); ) {
+            const auto& job = it->second;
+            const JobState st = job->state();
+            const bool terminal = (st == JobState::Done
+                                || st == JobState::Failed
+                                || st == JobState::Cancelled);
+            if (!terminal || (now - job->timings().completed_at) < ttl) {
+                ++it;
+                continue;
+            }
+            auto sit = stages_by_job_.find(it->first);
+            if (sit != stages_by_job_.end()) {
+                for (const auto& sid : sit->second) stages_.erase(sid);
+                drained.push_back(std::move(sit->second));
+                stages_by_job_.erase(sit);
+            }
+            it = jobs_.erase(it);
+            ++reaped;
+        }
+    }
+    // Drain the shared StageBus outside our lock (StageBus has its own).
+    // Safe: a job terminal for >= ttl has no Stage still publishing/taking.
+    if (sb) {
+        for (const auto& sids : drained) sb->clear_stages(sids);
+    }
+    return reaped;
+}
+
 std::size_t WorkQueue::job_count() const {
     std::lock_guard lk(mu_);
     return jobs_.size();

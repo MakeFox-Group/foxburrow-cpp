@@ -741,10 +741,22 @@ int main(int argc, char** argv) {
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).
     foxburrow::StageBus stage_bus;
     foxburrow::WorkQueue::instance().attach_stage_bus(stage_bus);
+    // SDXL per-job base context (CPU latents + hires host RGB) is freed by
+    // FinalizeStage on success; subscribe the terminal failure/cancel paths
+    // so OOM / error / cancel free it too (else one context leaks per failed
+    // SDXL job). release() no-ops for non-SDXL / already-freed ids.
+    bus.subscribe<foxburrow::JobFailed>([](const foxburrow::JobFailed& ev) {
+        foxburrow::sdxl_release_base_context(ev.job_id);
+    });
+    bus.subscribe<foxburrow::JobCancelled>([](const foxburrow::JobCancelled& ev) {
+        foxburrow::sdxl_release_base_context(ev.job_id);
+    });
     // Wire StageBus to the event bus so cross-GPU handoffs publish
     // TransferDone (events.hpp).
     foxburrow::set_stage_bus_event_bus(&bus);
-    foxburrow::SchedulerDriver driver(bus, stage_bus);
+    foxburrow::SchedulerDriver driver(
+        bus, stage_bus,
+        std::chrono::seconds(ini.scheduler.metadata_ttl_seconds));
     auto sw = ini.scheduler;
     foxburrow::ScoringWeights wts;
     wts.w_transfer = sw.w_transfer; wts.w_evict    = sw.w_evict;

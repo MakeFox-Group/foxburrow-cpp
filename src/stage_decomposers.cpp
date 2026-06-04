@@ -1273,4 +1273,11 @@ void register_all_stage_decomposers() {
     reg.register_pipeline(std::make_shared<Flux2StageDecomposer>());
 }
 
+void sdxl_release_base_context(const JobId& jid) {
+    // SdxlBaseContextRegistry has internal linkage (anon namespace above)
+    // but is visible here in the same TU. release() no-ops on missing ids,
+    // so calling this on every terminal path (incl. non-SDXL jobs) is safe.
+    SdxlBaseContextRegistry::instance().release(jid);
+}
+
 }  // namespace foxburrow

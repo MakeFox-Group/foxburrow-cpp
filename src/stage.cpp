@@ -7,6 +7,8 @@
 
 #include <mutex>
 #include <stdexcept>
+#include <unordered_set>
+#include <vector>
 
 namespace foxburrow {
 
@@ -111,6 +113,18 @@ void StageBus::clear()
 {
     std::unique_lock lk(mu_);
     slots_.clear();
+}
+
+void StageBus::clear_stages(const std::vector<std::string>& stage_ids)
+{
+    if (stage_ids.empty()) return;
+    std::unordered_set<std::string> ids(stage_ids.begin(), stage_ids.end());
+    std::unique_lock lk(mu_);
+    for (auto it = slots_.begin(); it != slots_.end(); ) {
+        // Erasing the Slot drops its held tensor (host + any CUDA storage).
+        if (ids.count(it->first.first)) it = slots_.erase(it);
+        else                            ++it;
+    }
 }
 
 }  // namespace foxburrow

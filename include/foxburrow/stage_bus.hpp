@@ -15,6 +15,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace foxburrow {
 
@@ -51,6 +52,13 @@ public:
     // Releases all storage. Called when a Job completes so partial
     // intermediates don't leak.
     void clear();
+
+    // Releases every slot whose producer stage id is in `stage_ids`
+    // (i.e. all slots belonging to one Job's stages). Called by the
+    // WorkQueue reaper when a terminal job is reclaimed so published-
+    // but-untaken intermediates — including live CUDA tensors left by a
+    // failed/cancelled job — are freed rather than pinned for process life.
+    void clear_stages(const std::vector<std::string>& stage_ids);
 
 private:
     struct Slot {

@@ -1424,8 +1424,16 @@ std::size_t Dispatcher::max_job_capacity_for_kind(std::string_view kind) const {
         if (!reg) continue;
         const std::size_t budget = reg->budget_bytes();
         if (budget == 0) continue;   // unconfigured (non-CUDA) — gate is skipped
-        const std::size_t pinned_ws = reg->pinned_workspace_bytes();
-        const std::size_t cap = (budget > pinned_ws) ? (budget - pinned_ws) : 0;
+        // Subtract BOTH the off-ledger pinned workspace AND the pinned
+        // resident weights (e.g. the JTP-3 tagger, ~1 GiB) — eviction never
+        // frees pinned entries, so the job can only use what's left after
+        // them. Omitting the pinned weights over-promised by ~1 GiB and let a
+        // job through that then OOM'd on a tagger-co-resident card.
+        std::size_t reserved_pinned = reg->pinned_workspace_bytes();
+        for (const auto& e : reg->snapshot())
+            if (e.pinned) reserved_pinned += e.bytes;
+        const std::size_t cap = (budget > reserved_pinned)
+                                ? (budget - reserved_pinned) : 0;
         best = std::max(best, cap);
     }
     return best;
@@ -1670,12 +1678,21 @@ Dispatcher::PixelLimits Dispatcher::pixel_limits() const
             // else the documented header-fallback constant (ComponentSizes) —
             // NOT a fresh 5.2 GiB magic number.
             std::size_t unet_reserve = 0;
+            std::size_t pinned_reserve = w->vram->pinned_workspace_bytes();
             for (const auto& e : w->vram->snapshot()) {
                 if (e.family == "sdxl" && e.subkind == "unet")
                     unet_reserve = std::max(unet_reserve, e.bytes);
+                // Pinned models (e.g. the JTP-3 tagger) are never evictable,
+                // so their resident weights are permanently unavailable to a
+                // generate.
+                if (e.pinned) pinned_reserve += e.bytes;
             }
             if (unet_reserve == 0) unet_reserve = ComponentSizes::unet_bytes;
-            const std::size_t fixed = overhead + unet_reserve;
+            // Subtract the pinned reservation too so this advertised limit
+            // AGREES with the wont_fit admission gate (max_job_capacity_for_
+            // kind) — otherwise the bot routes a job here that the gate then
+            // rejects, and it ping-pongs between burrows.
+            const std::size_t fixed = overhead + unet_reserve + pinned_reserve;
             if (total <= fixed) continue;   // card too small to host SDXL at all
             const std::size_t activation_budget = total - fixed;
             const std::size_t pixels = std::min<std::size_t>(

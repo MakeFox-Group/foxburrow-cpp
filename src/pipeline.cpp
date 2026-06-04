@@ -26,10 +26,41 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <random>
 #include <stdexcept>
 
 namespace foxburrow {
+
+// Canonical signature of a LoRA stack: sorted "name:scale" joined by '|'.
+// Order-independent (additive LoRA merge commutes), 4-dp scale. Empty → "".
+std::string canonical_stack_sig(const std::vector<LoraRequest>& loras) {
+    if (loras.empty()) return {};
+    std::vector<std::string> parts;
+    parts.reserve(loras.size());
+    for (const auto& l : loras) {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), ":%.4f", l.scale);
+        parts.push_back(l.name + buf);
+    }
+    std::sort(parts.begin(), parts.end());
+    std::string sig;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i) sig += '|';
+        sig += parts[i];
+    }
+    return sig;
+}
+
+std::string baked_label(const std::string& stem, bool bake, const std::string& sig) {
+    if (!bake || sig.empty()) return stem;
+    std::uint32_t h = 2166136261u;            // FNV-1a (stable across runs)
+    for (unsigned char c : sig) { h ^= c; h *= 16777619u; }
+    char hx[20];
+    std::snprintf(hx, sizeof(hx), "#bake=%08x", h);
+    return stem + hx;
+}
 
 namespace {
 

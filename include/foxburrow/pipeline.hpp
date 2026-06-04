@@ -26,6 +26,16 @@ struct LoraRequest {
     float scale = 1.0f;
 };
 
+// Canonical signature of a LoRA stack: sorted "name:scale" entries joined by
+// '|' (deterministic, order-independent — additive LoRA merge commutes). Empty
+// stack → "". Keys baked checkpoint variants + their residency labels.
+std::string canonical_stack_sig(const std::vector<LoraRequest>& loras);
+
+// Residency/cache label for a checkpoint stem + (optional) baked stack:
+//   !bake or empty sig → stem                     (clean; byte-identical today)
+//   else               → stem#bake=<8 hex of hash(sig)>
+std::string baked_label(const std::string& stem, bool bake, const std::string& sig);
+
 // The single canonical request struct for a Generate job. Owned by
 // GenerateJob (see job.hpp). Populated by the HTTP/WS layer
 // (parse_generate_query) from the wire request, then enriched in-place
@@ -56,6 +66,14 @@ struct GenerateParams {
     // ignored by Z-Image. Names are resolved by the dispatcher before pipeline.
     std::vector<LoraRequest> loras;
     std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> resolved_loras;
+
+    // Baked-LoRA decision (hybrid), computed ONCE at job creation as the single
+    // source of truth read by the dispatcher (cache key + bake) AND the
+    // decomposer (residency label) so they never disagree. bake_loras=true →
+    // SDXL bakes the stack into a cached checkpoint variant; baked_sig = the
+    // canonical "name:scale|…" of the stack (empty unless baking).
+    bool bake_loras = false;
+    std::string baked_sig;
 
     int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
     int height = 1024;

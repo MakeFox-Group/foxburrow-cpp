@@ -97,6 +97,22 @@ struct CachesConfig {
     int lora_gib       =  4;
     int vae_gib        =  4;
 
+    // ---- Baked-LoRA (SDXL) — hybrid at-output/bake; see lora_bake.cpp. ----
+    // Bake the LoRA stack into a cached checkpoint variant (vs at-output) when an
+    // SDXL request has MORE than this many LoRAs. ≤ threshold stays at-output
+    // (cheap, no clone, checkpoint stays pristine). Default 2 → 3+ bakes.
+    int sdxl_lora_bake_threshold = 2;
+
+    // Also bake (even at/under the count threshold) when the predicted at-output
+    // VRAM footprint would exceed this fraction of the SMALLEST SDXL-capable
+    // card's headroom — the "would OOM" override. Default 0.95.
+    double sdxl_lora_bake_safety = 0.95;
+
+    // Evict priority of a resident BAKED checkpoint variant (clean = 1.0). Lower
+    // = evicted first; baked variants are single-user/single-prompt, low reuse
+    // value. Default 0.10.
+    double sdxl_baked_evict_priority = 0.10;
+
     // Maximum number of model files (checkpoints + LoRAs + VAEs + auxes)
     // that may stream from disk concurrently across the WHOLE daemon.
     // Bounds disk-loader fan-out so the storage pool isn't saturated by

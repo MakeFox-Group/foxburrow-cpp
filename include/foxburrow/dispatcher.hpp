@@ -104,6 +104,11 @@ public:
         std::vector<GpuConfig> per_gpu;
         DefaultsConfig defaults;
         c10::ScalarType inference_dtype = c10::kHalf;
+
+        // Baked-LoRA (SDXL) hybrid knobs — mirrored from CachesConfig.
+        int    sdxl_lora_bake_threshold  = 2;     // bake when stack > this
+        double sdxl_lora_bake_safety     = 0.95;  // at-output-would-OOM fraction
+        double sdxl_baked_evict_priority = 0.10;  // baked variant evict priority
         std::filesystem::path tokenizer_vocab;
         std::filesystem::path tokenizer_merges;
         // Z-Image (Qwen3) tokenizer file. Optional — only required when
@@ -379,6 +384,15 @@ public:
     // on a dedicated pool concurrently with whatever the GpuRunner is doing,
     // covered by the pinned workspace reservation.
     std::optional<torch::Device> tagger_device(const std::string& model) const;
+
+    // Decide ONCE (at job creation) whether this SDXL request's LoRA stack
+    // should be BAKED (vs at-output) and set p.bake_loras + p.baked_sig — the
+    // single source of truth read later by both the cache key/loader and the
+    // stage residency label. Bakes when the stack exceeds
+    // caches.sdxl_lora_bake_threshold (or, later, when at-output would OOM the
+    // smallest card). No-op for non-SDXL / empty stacks. Best-effort: never
+    // throws (an unknown checkpoint is surfaced later by the run path).
+    void decide_sdxl_bake(GenerateParams& p) const;
 
     // ---- Live capacity, used by /api/v1/status and the WS status_update
     // broadcaster. The bot consumes this to load-balance across burrows;

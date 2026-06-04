@@ -55,6 +55,14 @@ struct SDXLCheckpoint {
     // The path the loader was given. Used for diagnostics + the cache key.
     std::filesystem::path source_path;
 
+    // Non-empty iff this is a BAKED variant: the canonical LoRA-stack signature
+    // (sorted "name:scale|…") merged into unet/clip_l/clip_g by
+    // bake_loras_into_weights. Clean checkpoints leave this empty. The pipeline
+    // reads it to skip the at-output apply (the deltas are already in the
+    // weights), and the label/eviction machinery uses it to tag the variant
+    // distinctly. NOT part of bytes() (a short string).
+    std::string baked_lora_sig{};
+
     // Total bytes held in RAM by this checkpoint's `Weights`. Required by
     // the generic `Cache<SDXLCheckpoint>` for budget tracking — the
     // template invokes this via `T::bytes()`.

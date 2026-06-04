@@ -203,6 +203,12 @@ public:
     void set_label(std::string label);
     const std::string& label() const { return label_; }
 
+    // Evict priority applied to this CM's resident components when the bound
+    // checkpoint is a BAKED LoRA variant (lower = evicted first; clean = 1.0).
+    // Single-user/single-prompt baked variants are low reuse value. Set from
+    // caches.sdxl_baked_evict_priority by the dispatcher.
+    void set_baked_evict_priority(double p) { baked_evict_priority_ = p; }
+
 private:
     // Measure cudaMemGetInfo deltas around `load_fn`, register the freshly-
     // loaded component with the registry, return the assigned token.
@@ -235,6 +241,7 @@ private:
     std::shared_ptr<SafetensorsFile> vae_override_;
     std::optional<c10::ScalarType>   vae_dtype_override_;
     std::string label_;   // e.g. checkpoint short-name
+    double baked_evict_priority_ = 1.0;   // <1.0 → baked variants evict first
 
     // Module holders. Null when unloaded; populated by get_*(). VAE no
     // longer lives here — it's served by the global VAECache (whether

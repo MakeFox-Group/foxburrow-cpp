@@ -2,6 +2,7 @@
 
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/cost_model.hpp"
+#include "foxburrow/lora_bake.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/image_ops.hpp"
@@ -883,6 +884,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                           const ClipBPE* bpe,
                           const Qwen3Tokenizer* qwen_tok,
                           std::size_t cudnn_workspace_bytes,
+                          double baked_evict_priority = 1.0,
                           AuxDeviceFinder aux_finder = {})
 {
     // Cross-family pipeline eviction (regardless of which branch
@@ -960,6 +962,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
             auto p = std::make_unique<SDXLPipeline>(w->device, dtype, *bpe, w->vram.get());
             p->manager().set_cudnn_workspace_bytes(cudnn_workspace_bytes);
             p->manager().set_label(checkpoint_label);
+            p->manager().set_baked_evict_priority(baked_evict_priority);
             if (aux_finder) p->set_aux_finder(std::move(aux_finder));
             // Cross-GPU VAE handoff: route via Dispatcher's smart picker
             // (prefers siblings with the VAE already cached, falls back to
@@ -1114,7 +1117,49 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     Pipeline* pipe = ensure_pipeline(w, family, entry->name,
                                      config_.inference_dtype,
                                      bpe_.get(), qwen_tok_.get(),
-                                     cudnn_ws_bytes, std::move(aux));
+                                     cudnn_ws_bytes,
+                                     config_.sdxl_baked_evict_priority,
+                                     std::move(aux));
+
+    // LoRA resolve — done BEFORE building the bundle so the SDXL baked-variant
+    // cache key + bake loader can use the resolved files. Sets req.resolved_loras
+    // (consumed at-output by the pipeline for the non-baked path + fp8 families;
+    // CLEARED below for the SDXL baked path since the deltas are pre-merged).
+    const std::string want_arch =
+        (family == ModelFamily::ZImage) ? "zimage"
+      : (family == ModelFamily::Flux2)  ? "flux2"
+      : "sdxl";
+    {
+        std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> loras_resolved;
+        std::vector<LoraRequest> loras_kept;
+        for (const auto& lreq : req.loras) {
+            auto le = registry_->find_lora(lreq.name);
+            if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
+            if (le->status == HashStatus::Pending ||
+                le->status == HashStatus::Hashing) {
+                registry_->prioritize(le->path);
+                auto le2 = registry_->await_ready(le->path, std::chrono::minutes(2));
+                if (le2) le = std::move(le2);
+                if (le->status == HashStatus::Pending ||
+                    le->status == HashStatus::Hashing) {
+                    throw std::runtime_error(
+                        "timed out waiting for lora '" + lreq.name + "' (2 min)");
+                }
+            }
+            if (le->status == HashStatus::Failed) {
+                throw std::runtime_error("lora failed: " + lreq.name);
+            }
+            if (!le->lora_arch.empty() && le->lora_arch != want_arch) {
+                throw std::runtime_error("lora '" + lreq.name +
+                    "' arch=" + le->lora_arch + " doesn't match " + want_arch);
+            }
+            auto lsft = lora_cache_->get(le->path);
+            loras_resolved.emplace_back(std::move(lsft), lreq.scale);
+            loras_kept.push_back(lreq);
+        }
+        req.loras          = std::move(loras_kept);
+        req.resolved_loras = std::move(loras_resolved);
+    }
 
     Pipeline::Bundle bundle;
     if (family == ModelFamily::ZImage) {
@@ -1168,52 +1213,49 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         // — first load fixes whether the embedded VAE is materialised;
         // a later mismatch is handled inside ComponentManager.
         const auto target_dtype = config_.inference_dtype;
-        bundle.sdxl_ckpt = sdxl_ckpt_cache_->get_or_load(
-            entry->path,
-            [&entry, target_dtype, want_embedded_vae](
+        auto* ckpt_cache = sdxl_ckpt_cache_.get();
+        const std::filesystem::path base_path = entry->path;
+        // Clean (unbaked) checkpoint loader — reused directly and as the source
+        // for a baked variant. Captures by value (outlives this call's scope).
+        Cache<SDXLCheckpoint>::Loader clean_loader =
+            [base_path, target_dtype, want_embedded_vae](
                 Cache<SDXLCheckpoint>::GateRelease release_gate) {
                 return std::make_shared<const SDXLCheckpoint>(
-                    load_sdxl_checkpoint(entry->path, target_dtype,
+                    load_sdxl_checkpoint(base_path, target_dtype,
                                          want_embedded_vae,
                                          std::move(release_gate)));
-            });
+            };
+        if (req.bake_loras && !req.resolved_loras.empty()) {
+            // Hybrid baked path (decided at job creation). Composite cache key
+            // encodes the stack as a synthetic parent-dir component so
+            // key.stem() stays the real checkpoint stem (on_evict mapping). The
+            // loader fetches the clean checkpoint (same cache, bare-path key →
+            // separate single-flight latch, no re-entrancy), then host-bakes.
+            const std::string stem = base_path.stem().string();
+            const std::string lbl  = baked_label(stem, true, req.baked_sig);
+            const std::string tag  = lbl.substr(stem.size());   // "#bake=xxxxxxxx"
+            const std::filesystem::path key_path =
+                base_path.parent_path() / tag / base_path.filename();
+            auto stack = req.resolved_loras;       // by value for the loader
+            const std::string sig = req.baked_sig;
+            const torch::Device bake_dev = w->device;   // bake matmuls run on this GPU
+            bundle.sdxl_ckpt = ckpt_cache->get_or_load(
+                key_path,
+                [ckpt_cache, base_path, clean_loader, stack, sig, bake_dev](
+                        Cache<SDXLCheckpoint>::GateRelease release_gate) {
+                    release_gate();    // nested clean load takes its own gate
+                    auto clean = ckpt_cache->get_or_load(base_path, clean_loader);
+                    return std::make_shared<const SDXLCheckpoint>(
+                        bake_loras_into_weights(*clean, stack, sig, bake_dev));
+                });
+            // Deltas are pre-merged into this variant → the pipeline must NOT
+            // re-apply them at-output.
+            req.resolved_loras.clear();
+        } else {
+            bundle.sdxl_ckpt = ckpt_cache->get_or_load(base_path, clean_loader);
+        }
     }
     pipe->set_bundle(std::move(bundle));
-
-    // LoRA resolve.
-    const std::string want_arch =
-        (family == ModelFamily::ZImage) ? "zimage"
-      : (family == ModelFamily::Flux2)  ? "flux2"
-      : "sdxl";
-    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> loras_resolved;
-    std::vector<LoraRequest> loras_kept;
-    for (const auto& lreq : req.loras) {
-        auto le = registry_->find_lora(lreq.name);
-        if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
-        if (le->status == HashStatus::Pending ||
-            le->status == HashStatus::Hashing) {
-            registry_->prioritize(le->path);
-            auto le2 = registry_->await_ready(le->path, std::chrono::minutes(2));
-            if (le2) le = std::move(le2);
-            if (le->status == HashStatus::Pending ||
-                le->status == HashStatus::Hashing) {
-                throw std::runtime_error(
-                    "timed out waiting for lora '" + lreq.name + "' (2 min)");
-            }
-        }
-        if (le->status == HashStatus::Failed) {
-            throw std::runtime_error("lora failed: " + lreq.name);
-        }
-        if (!le->lora_arch.empty() && le->lora_arch != want_arch) {
-            throw std::runtime_error("lora '" + lreq.name +
-                "' arch=" + le->lora_arch + " doesn't match " + want_arch);
-        }
-        auto lsft = lora_cache_->get(le->path);
-        loras_resolved.emplace_back(std::move(lsft), lreq.scale);
-        loras_kept.push_back(lreq);
-    }
-    req.loras          = std::move(loras_kept);
-    req.resolved_loras = std::move(loras_resolved);
 
     // Per-card defaults.
     const int eff_tile_batch = w->gpu.vae_tile_batch.value_or(
@@ -1345,6 +1387,20 @@ std::optional<torch::Device> Dispatcher::tagger_device(const std::string& model)
     const std::size_t i =
         tagger_rr_.fetch_add(1, std::memory_order_relaxed) % devs.size();
     return devs[i];
+}
+
+void Dispatcher::decide_sdxl_bake(GenerateParams& p) const {
+    p.bake_loras = false;
+    p.baked_sig.clear();
+    if (p.loras.empty()) return;
+    auto entry = registry_->find_checkpoint(p.model);
+    if (!entry || family_of(entry->kind) != ModelFamily::SDXL) return;
+    // Primary trigger: stack larger than the configured threshold. (The
+    // at-output-would-OOM footprint override is added on top of this.)
+    if (static_cast<int>(p.loras.size()) > config_.sdxl_lora_bake_threshold) {
+        p.bake_loras = true;
+        p.baked_sig  = canonical_stack_sig(p.loras);
+    }
 }
 
 std::size_t Dispatcher::max_concurrent(std::string_view kind) const {

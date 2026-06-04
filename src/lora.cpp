@@ -1,14 +1,20 @@
 #include "foxburrow/lora.hpp"
+#include "foxburrow/lora_bake.hpp"
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/clip_g.hpp"
 
+#include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
 #include <optional>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -19,7 +25,7 @@ namespace foxburrow {
 
 namespace {
 
-bool ends_with(const std::string& s, const std::string& suffix) {
+bool suffix_eq(const std::string& s, const std::string& suffix) {
     if (suffix.size() > s.size()) return false;
     return std::equal(suffix.rbegin(), suffix.rend(), s.rbegin());
 }
@@ -27,7 +33,7 @@ bool ends_with(const std::string& s, const std::string& suffix) {
 std::string to_lora_stem(const std::string& module_param_name) {
     // Strip the trailing ".weight" and replace '.' with '_'.
     std::string s = module_param_name;
-    if (ends_with(s, ".weight")) s.erase(s.size() - 7);
+    if (suffix_eq(s, ".weight")) s.erase(s.size() - 7);
     std::replace(s.begin(), s.end(), '.', '_');
     return s;
 }
@@ -193,8 +199,8 @@ const std::unordered_map<std::string, std::string>& sdxl_sgm_to_diffusers_map() 
     static const std::unordered_map<std::string, std::string> kMap = [] {
         std::unordered_map<std::string, std::string> map;
         auto strip = [](std::string s) {
-            if (ends_with(s, ".weight")) s.erase(s.size() - 7);
-            else if (ends_with(s, ".bias")) s.erase(s.size() - 5);
+            if (suffix_eq(s, ".weight")) s.erase(s.size() - 7);
+            else if (suffix_eq(s, ".bias")) s.erase(s.size() - 5);
             return s;
         };
         auto add = [&](const std::string& diff, const std::string& sgm) {
@@ -580,6 +586,35 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
     return false;
 }
 
+// Build the candidate LoRA file stems for module `mod_name` under `prefix`
+// (kohya SGM, kohya→diffusers remap, lycoris, native diffusion_model./unet./
+// bare diffusers, CLIP-L text_encoder). SHARED by apply_lora (at-output) and
+// bake_loras_into_weights so the two key conventions never drift. Returns the
+// candidate count; sets `diffusers_idx` to the SGM→diffusers remap index (-1 if none).
+int build_module_cands(const std::string& prefix, const std::string& mod_name,
+                       std::array<std::string, 7>& cands, int& diffusers_idx) {
+    const std::string sgm_stem = prefix + to_lora_stem(mod_name + ".weight");
+    int ncand = 0;
+    cands[ncand++] = sgm_stem;
+    diffusers_idx = -1;
+    if (auto d = sgm_to_diffusers_unet_stem(sgm_stem)) {
+        const std::string& du = *d;
+        if (prefix == "lora_unet_" && du.compare(0, 10, "lora_unet_") == 0)
+            cands[ncand++] = "lycoris_" + du.substr(10);
+        diffusers_idx = ncand; cands[ncand++] = std::move(*d);
+    }
+    if (prefix == "lora_unet_") {
+        cands[ncand++] = "diffusion_model." + mod_name;
+        if (auto dd = diffusers_dotted_for(mod_name)) {
+            cands[ncand++] = "unet." + *dd;
+            cands[ncand++] = std::move(*dd);
+        }
+    } else if (prefix.rfind("lora_te1", 0) == 0) {
+        cands[ncand++] = "text_encoder.text_model." + mod_name;
+    }
+    return ncand;
+}
+
 }  // namespace
 
 int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
@@ -617,36 +652,9 @@ int apply_lora(torch::nn::Module& module, SafetensorsFile& lora,
         //   3. native:          "diffusion_model." + dotted(mod_name)  [UNet only]
         // The native form (used by OneTrainer / ComfyUI exports) mirrors the
         // model's own state-dict path and was previously unmatched entirely.
-        const std::string sgm_stem = prefix + to_lora_stem(mod_name + ".weight");
         std::array<std::string, 7> cands;
-        int ncand = 0;
-        cands[ncand++] = sgm_stem;
         int diffusers_idx = -1;
-        if (auto d = sgm_to_diffusers_unet_stem(sgm_stem)) {
-            // d = "lora_unet_<diffusers_underscored>". Also try the LyCORIS
-            // diffusers export, which uses the SAME path with a "lycoris_"
-            // prefix (e.g. lycoris_down_blocks_1_attentions_0_..._attn1_to_k).
-            const std::string& du = *d;
-            if (prefix == "lora_unet_" && du.compare(0, 10, "lora_unet_") == 0)
-                cands[ncand++] = "lycoris_" + du.substr(10);
-            diffusers_idx = ncand; cands[ncand++] = std::move(*d);
-        }
-        if (prefix == "lora_unet_") {
-            cands[ncand++] = "diffusion_model." + mod_name;
-            // diffusers / PEFT dotted module path, matched as `unet.<dotted>`
-            // or bare `<dotted>` (Forge model_lora_keys_unet uses prefixes
-            // ["", "unet."]). e.g. unet.down_blocks.1.attentions.0.
-            // transformer_blocks.0.attn1.to_k.{lora.down.weight,…}.
-            if (auto dd = diffusers_dotted_for(mod_name)) {
-                cands[ncand++] = "unet." + *dd;
-                cands[ncand++] = std::move(*dd);
-            }
-        } else if (prefix.rfind("lora_te1", 0) == 0) {
-            // diffusers / PEFT CLIP-L keys (Forge model_lora_keys_clip):
-            // text_encoder.text_model.encoder.layers.N.<part>.{lora.down.weight,…}.
-            // mod_name is already "encoder.layers.N.<part>".
-            cands[ncand++] = "text_encoder.text_model." + mod_name;
-        }
+        const int ncand = build_module_cands(prefix, mod_name, cands, diffusers_idx);
 
         auto has = [&](const std::string& k) { return static_cast<bool>(lora.get(k)); };
 
@@ -877,6 +885,299 @@ int clear_loras(torch::nn::Module& module)
         }
     }
     return cleared;
+}
+
+// ===========================================================================
+// LoRA BAKING (A1111-style W += scale·Δ, into a COPY of the host Weights).
+// Reuses build_module_cands + reconstruct_lora (above) so the key conventions
+// and per-module-type math never diverge from at-output apply_lora. CPU-only.
+// ===========================================================================
+
+// CPU threads for the parallel CPU-fallback bake (across modules).
+static unsigned bake_threads() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    return std::max(1u, std::min(hw ? hw : 4u, 16u));
+}
+
+// Fast path for the COMMON plain low-rank LoRA on a 2-D weight: fuse
+// W += (scale·alpha/rank)·(up @ down) via addmm_ — NO full-weight delta is
+// materialised (the big alloc the generic reconstruct path pays per module).
+// Returns false (→ caller falls back to reconstruct_lora) for any non-plain
+// case: DoRA, lora_mid (conv cp-decomp), 4-D weights, odd shapes, LoHa/LoKr/
+// OFT/diff/IA3, or a missing up/down pair. Mirrors reconstruct_lora's plain
+// scheme list + alpha handling exactly.
+static bool try_plain_addmm(torch::Tensor& running, SafetensorsFile& lora,
+                            const std::string& stem, float scale) {
+    if (running.dim() != 2) return false;
+    auto has = [&](const std::string& k) { return static_cast<bool>(lora.get(k)); };
+    if (has(stem + ".dora_scale") || has(stem + ".lora_magnitude_vector") ||
+        has(stem + ".lora_magnitude_vector.weight") || has(stem + ".lora_mid.weight"))
+        return false;
+    static const std::pair<const char*, const char*> schemes[] = {
+        {".lora_up.weight", ".lora_down.weight"},
+        {".lora.up.weight", ".lora.down.weight"},
+        {".lora_B.weight",  ".lora_A.weight"},
+        {"_lora.up.weight", "_lora.down.weight"},
+        {".lora_linear_layer.up.weight", ".lora_linear_layer.down.weight"},
+    };
+    std::string up_k, down_k;
+    for (const auto& s : schemes)
+        if (has(stem + s.first) && has(stem + s.second)) {
+            up_k = stem + s.first; down_k = stem + s.second; break;
+        }
+    if (up_k.empty()) return false;
+    auto up   = lora.materialize(up_k).to(running.device(), running.scalar_type());
+    auto down = lora.materialize(down_k).to(running.device(), running.scalar_type());
+    if (up.dim() != 2 || down.dim() != 2) return false;
+    if (up.size(0) != running.size(0) || down.size(1) != running.size(1) ||
+        up.size(1) != down.size(0)) return false;
+    float aor = 1.0f;
+    if (has(stem + ".alpha")) {
+        float a = lora.materialize(stem + ".alpha").to(torch::kCPU).item<float>();
+        const float r = static_cast<float>(down.size(0));
+        if (r > 0.0f) aor = a / r;
+    }
+    running.addmm_(up, down, /*beta=*/1.0, /*alpha=*/static_cast<double>(scale * aor));
+    return true;
+}
+
+// Merge the LoRA `stack` for ONE module, in place, into the pre-staged `running`
+// weight (the caller stages `running = t0.to(device)` first — GPU bf16 for the
+// bulk path, CPU f32 for the fallback). LoRAs applied SEQUENTIALLY against the
+// running weight (correct for W-dependent DoRA/OFT/IA3/GLora). Returns true if
+// anything merged. Reused by both paths so the math never diverges.
+static bool bake_module_into(
+    torch::Tensor& running, const std::string& key, const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
+    bool is_wt, bool is_normw, std::size_t& scratch)
+{
+    const bool is_b = !is_wt && !is_normw;
+    const std::string mod = key.substr(0, key.size() - (is_b ? 5 : 7));
+    std::array<std::string, 7> cands; int didx = -1;
+    const int nc = build_module_cands(prefix, mod, cands, didx);
+    const std::int64_t numel = running.numel();
+    bool touched = false;
+    for (const auto& [lf, ls] : stack) {
+        if (!lf) continue;
+        if (is_wt) {
+            for (int ci = 0; ci < nc; ++ci) {
+                // Plain-lora fast path (no full-delta alloc); else generic delta.
+                if (try_plain_addmm(running, *lf, cands[ci], ls)) { touched = true; break; }
+                foxburrow::nn::LinearImpl::LoraRec rec;
+                if (reconstruct_lora(*lf, cands[ci], running, ls,
+                                     /*allow_factored=*/false, rec, scratch)) {
+                    if (rec.D.defined()) {
+                        running.add_(rec.D.to(running.scalar_type()), rec.scale);
+                        touched = true;
+                    }
+                    break;
+                }
+            }
+        } else if (is_normw) {
+            for (int ci = 0; ci < nc; ++ci) {
+                if (lf->get(cands[ci] + ".w_norm")) {
+                    auto D = lf->materialize(cands[ci] + ".w_norm").to(running.device(), running.scalar_type());
+                    if (D.numel() == numel) { running.add_(D.reshape(running.sizes()), ls); touched = true; }
+                    break;
+                }
+            }
+        } else {  // is_b
+            for (int ci = 0; ci < nc; ++ci) {
+                if (lf->get(cands[ci] + ".b_norm")) {
+                    auto b = lf->materialize(cands[ci] + ".b_norm").to(running.device(), running.scalar_type()).flatten();
+                    if (b.numel() == numel) { running.add_(b, ls); touched = true; }
+                    break;
+                }
+            }
+        }
+    }
+    return touched;
+}
+
+// CPU-parallel fallback (used if the GPU bulk bake OOMs).
+static Weights bake_component_cpu(
+    const Weights& clean, const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack)
+{
+    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
+    const std::vector<std::string> keys = clean.keys();
+    std::vector<torch::Tensor> out(keys.size());
+    std::atomic<std::size_t> next{0};
+    auto worker = [&]() {
+        torch::NoGradGuard nograd;
+        std::size_t scratch = 0;
+        for (std::size_t i = next.fetch_add(1); i < keys.size(); i = next.fetch_add(1)) {
+            const std::string& key = keys[i];
+            const torch::Tensor* tp = clean.get(key);
+            if (!tp || !tp->defined()) { if (tp) out[i] = *tp; continue; }
+            const torch::Tensor& t0 = *tp;
+            const bool is_w = suffix_eq(key, ".weight");
+            const bool is_b = suffix_eq(key, ".bias");
+            const bool is_wt = is_w && (t0.dim() == 2 || t0.dim() == 4);
+            const bool is_nw = is_w && t0.dim() == 1;
+            if (!is_wt && !is_nw && !is_b) { out[i] = t0; continue; }
+            torch::Tensor running = t0.to(torch::kFloat32);
+            const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch);
+            out[i] = touched ? running.to(t0.scalar_type()).contiguous() : t0;
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < bake_threads(); ++t) pool.emplace_back(worker);
+    for (auto& th : pool) th.join();
+    for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
+    baked.finalize();
+    return baked;
+}
+
+// Bake `stack` into one UNet/CLIP-L component. The bottleneck is the per-module
+// CPU dispatch (materialising + reconstructing ~thousands of LoRA deltas), NOT
+// the matmul — so GPU offload (per-module, chunked, and bulk were all measured)
+// is slower than parallel CPU, which spreads the dispatch across cores. `device`
+// is accepted for API symmetry but the bake runs on CPU.
+static Weights bake_component(
+    const Weights& clean, const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
+    torch::Device /*device*/)
+{
+    return bake_component_cpu(clean, prefix, stack);
+}
+
+// Bake `stack` into CLIP-G (OpenCLIP fused-qkv), CPU + parallel across modules:
+// mirrors apply_lora_clip_g but adds the reconstructed delta into the weight
+// (q/k/v onto in_proj row-slices). Untouched tensors shared; touched cloned.
+static Weights bake_clip_g_component(
+    const Weights& clean,
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack)
+{
+    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
+    const std::vector<std::string> keys = clean.keys();
+    std::vector<torch::Tensor> out(keys.size());
+    std::atomic<std::size_t> next{0};
+    const char* qkv[3] = {"q", "k", "v"};
+    auto worker = [&]() {
+        torch::NoGradGuard nograd;
+        std::size_t scratch = 0;
+        for (std::size_t i = next.fetch_add(1); i < keys.size(); i = next.fetch_add(1)) {
+            const std::string& key = keys[i];
+            const torch::Tensor* tp = clean.get(key);
+            if (!tp || !tp->defined()) { if (tp) out[i] = *tp; continue; }
+            const torch::Tensor& t0 = *tp;
+            const bool inproj = suffix_eq(key, ".attn.in_proj_weight") &&
+                                t0.dim() == 2 && t0.size(0) == 3 * t0.size(1);
+            const bool lin    = (suffix_eq(key, ".out_proj.weight") ||
+                                 suffix_eq(key, ".mlp.c_fc.weight") ||
+                                 suffix_eq(key, ".mlp.c_proj.weight")) && t0.dim() == 2;
+            const bool lnw    = (suffix_eq(key, ".ln_1.weight") || suffix_eq(key, ".ln_2.weight")) && t0.dim() == 1;
+            const bool lnb    = (suffix_eq(key, ".ln_1.bias")   || suffix_eq(key, ".ln_2.bias"))   && t0.dim() == 1;
+            if (!inproj && !lin && !lnw && !lnb) { out[i] = t0; continue; }
+
+            torch::Tensor running;   // f32 accumulator; undefined => untouched (shared)
+            auto ensure = [&]() { if (!running.defined()) running = t0.to(torch::kFloat32); };
+            if (inproj) {
+                const std::string mod = key.substr(0, key.size() - std::strlen(".in_proj_weight"));
+                const int64_t H = t0.size(1);
+                for (int qi = 0; qi < 3; ++qi) {
+                    const std::string infix = clip_g_te2_infix(mod, qkv[qi]);
+                    if (infix.empty()) break;
+                    for (const auto& [lf, ls] : stack) {
+                        if (!lf) continue;
+                        for (const auto& c : clip_g_te2_cands(infix)) {
+                            foxburrow::nn::LinearImpl::LoraRec rec;
+                            auto slice = (running.defined() ? running : t0)
+                                             .slice(0, qi * H, qi * H + H).contiguous();
+                            if (reconstruct_lora(*lf, c, slice, ls, /*allow_factored=*/false, rec, scratch)) {
+                                if (rec.D.defined()) {
+                                    ensure();
+                                    running.slice(0, qi * H, qi * H + H) += rec.scale * rec.D.to(torch::kFloat32);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (lin) {
+                const std::string mod = key.substr(0, key.size() - std::strlen(".weight"));
+                const std::string infix = clip_g_te2_infix(mod, nullptr);
+                if (!infix.empty())
+                    for (const auto& [lf, ls] : stack) {
+                        if (!lf) continue;
+                        for (const auto& c : clip_g_te2_cands(infix)) {
+                            foxburrow::nn::LinearImpl::LoraRec rec;
+                            if (reconstruct_lora(*lf, c, running.defined() ? running : t0, ls,
+                                                 /*allow_factored=*/false, rec, scratch)) {
+                                if (rec.D.defined()) { ensure(); running += rec.scale * rec.D.to(torch::kFloat32); }
+                                break;
+                            }
+                        }
+                    }
+            } else if (lnw) {
+                const std::string mod = key.substr(0, key.size() - std::strlen(".weight"));
+                const std::string infix = clip_g_te2_infix(mod, nullptr);
+                if (!infix.empty())
+                    for (const auto& [lf, ls] : stack) {
+                        if (!lf) continue;
+                        for (const auto& c : clip_g_te2_cands(infix)) {
+                            if (lf->get(c + ".w_norm")) {
+                                auto D = lf->materialize(c + ".w_norm").to(torch::kFloat32);
+                                if (D.numel() == t0.numel()) { ensure(); running += ls * D.reshape(t0.sizes()); }
+                                break;
+                            }
+                        }
+                    }
+            } else {  // lnb
+                const std::string mod = key.substr(0, key.size() - std::strlen(".bias"));
+                const std::string infix = clip_g_te2_infix(mod, nullptr);
+                if (!infix.empty())
+                    for (const auto& [lf, ls] : stack) {
+                        if (!lf) continue;
+                        for (const auto& c : clip_g_te2_cands(infix)) {
+                            if (lf->get(c + ".b_norm")) {
+                                auto b = lf->materialize(c + ".b_norm").to(torch::kFloat32).flatten();
+                                if (b.numel() == t0.numel()) { ensure(); running += ls * b; }
+                                break;
+                            }
+                        }
+                    }
+            }
+            out[i] = running.defined() ? running.to(t0.scalar_type()).contiguous() : t0;
+        }
+    };
+    std::vector<std::thread> pool;
+    const unsigned nthreads = bake_threads();
+    for (unsigned t = 0; t < nthreads; ++t) pool.emplace_back(worker);
+    for (auto& th : pool) th.join();
+    for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
+    baked.finalize();
+    return baked;
+}
+
+SDXLCheckpoint bake_loras_into_weights(
+    const SDXLCheckpoint& clean,
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
+    const std::string& stack_signature,
+    torch::Device device)
+{
+    torch::NoGradGuard nograd;
+    c10::cuda::OptionalCUDAGuard guard;
+    if (device.is_cuda()) guard.set_device(device);
+    const auto t0 = std::chrono::steady_clock::now();
+    // CLIP-G is small and baked on CPU in parallel; force torch's intra-op pool
+    // to 1 for that so our inter-op worker threads don't each spawn an intra-op
+    // pool (N×N thrash). Restored before returning. (UNet/CLIP-L bake on the GPU.)
+    const int prev_intraop = at::get_num_threads();
+    at::set_num_threads(1);
+    SDXLCheckpoint baked = clean;   // copies Weights (shares tensors) + metadata/flags
+    baked.unet   = bake_component(clean.unet,   "lora_unet_",            stack, device);
+    baked.clip_l = bake_component(clean.clip_l, "lora_te1_text_model_",  stack, device);
+    baked.clip_g = bake_clip_g_component(clean.clip_g, stack);
+    at::set_num_threads(prev_intraop);
+    // VAE + metadata/flags/sha256/home_node/source_path: shared/copied verbatim.
+    baked.baked_lora_sig = stack_signature;
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    spdlog::info("lora-bake: baked {} LoRA(s) into '{}' on {} in {:.0f}ms (sig={})",
+                 stack.size(), clean.unet.label(), device.str(), ms, stack_signature);
+    return baked;
 }
 
 }  // namespace foxburrow

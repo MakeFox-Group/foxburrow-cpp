@@ -726,7 +726,10 @@ std::vector<std::shared_ptr<Stage>>
 SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const auto& g  = as_generate(job);
     const auto& jid = ctx.job_id;
-    const auto& label = g.params().model;
+    // Baked-LoRA variants get a stack-encoded label so the scheduler's residency
+    // bonus / evict-protect only match same-stack jobs (clean → bare stem).
+    const std::string label =
+        baked_label(g.params().model, g.params().bake_loras, g.params().baked_sig);
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::SDXL, sk, label};
     };

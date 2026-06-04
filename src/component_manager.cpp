@@ -6,6 +6,7 @@
 #include "foxburrow/lora.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/oom_recovery.hpp"
+#include "foxburrow/pipeline.hpp"   // baked_label
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/vae_cache.hpp"
@@ -302,6 +303,13 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
     e.label   = label_;
     e.bytes   = measured;
     e.unload  = std::move(unload_fn);
+    // BAKED variant: tag the residency with the stack-encoded label (so the
+    // scheduler's residency bonus only rewards same-stack jobs) and a lower
+    // evict priority (evicted before clean checkpoints — low reuse value).
+    if (sdxl_ckpt_ && !sdxl_ckpt_->baked_lora_sig.empty()) {
+        e.label          = baked_label(label_, true, sdxl_ckpt_->baked_lora_sig);
+        e.evict_priority = baked_evict_priority_;
+    }
     return registry_->register_entry(std::move(e));
 }
 

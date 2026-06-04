@@ -62,7 +62,6 @@ torch::Tensor NaFlexEmbedsImpl::forward(const torch::Tensor& patches,
     }
     auto x = proj->forward(patches);   // [B, S, 1152]
     const auto B = x.size(0);
-    const auto S = x.size(1);
 
     // Compute grid sizes (Hp, Wp) per batch — max coord + 1. For padding
     // entries the coord is (0, 0); they don't influence the max as long as

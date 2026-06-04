@@ -204,8 +204,6 @@ std::string JoyCaption::caption_from_tensor(
         throw std::runtime_error("JoyCaption: image token id 128077 not in prompt");
     }
 
-    const int64_t num_image_tokens = image_features.size(1);  // 729
-
     // ---- Build prefill input embeddings ----
     // Replace the single image token at image_pos with num_image_tokens
     // image embeddings. Final length = prompt_ids.size() - 1 + 729.

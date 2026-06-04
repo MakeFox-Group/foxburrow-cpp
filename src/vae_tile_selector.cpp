@@ -281,14 +281,6 @@ VAETileChoice pick_generic(
         evict_total_bytes     += c.bytes;
         evict_total_reload_ms += c.reload_ms;
     }
-    const std::size_t budget_with_full_evict = free_vram + evict_total_bytes;
-
-    // 10% safety margin so the predicted peak doesn't equal the budget
-    // (which would deadlock against cuDNN scratch + fragmentation).
-    auto fits = [](std::size_t need, std::size_t budget) {
-        return need + (budget / 10) < budget;
-    };
-
     // For each candidate tile_size, find (min_evict_bytes, choice).
     struct Option {
         int tile_size, tile_batch;

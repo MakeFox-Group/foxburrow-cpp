@@ -413,8 +413,16 @@ void Gpu::start_nvml_probe() {
             unsigned int temp = 0;
             unsigned long long throttle_reasons = 0;
             unsigned int power_mw = 0;
+            // These two are deprecated in newer NVML headers in favor of the
+            // *V / *EventReasons variants, which aren't uniformly available
+            // across the driver versions the fleet runs. The legacy calls work
+            // identically; suppress the deprecation locally rather than change
+            // telemetry behavior across the fleet.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
             nvmlDeviceGetTemperature(dev, NVML_TEMPERATURE_GPU, &temp);
             nvmlDeviceGetCurrentClocksThrottleReasons(dev, &throttle_reasons);
+#pragma GCC diagnostic pop
             nvmlDeviceGetPowerUsage(dev, &power_mw);
             // The "non-throttling" mask: GpuIdle + Applications Clocks
             // Setting. Anything else is a real throttle reason.

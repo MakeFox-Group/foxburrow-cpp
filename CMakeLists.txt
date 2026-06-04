@@ -231,7 +231,7 @@ set_property(TARGET foxburrow_core APPEND PROPERTY
         "-Wl,-rpath,${NVSHMEM_LIB_DIR}"
         "-Wl,--disable-new-dtags")
 target_compile_options(foxburrow_core PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(smoke src/smoke.cpp)
@@ -242,7 +242,7 @@ target_link_libraries(smoke PRIVATE
     Threads::Threads
 )
 target_compile_options(smoke PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(inspect src/inspect.cpp)
@@ -252,7 +252,7 @@ target_link_libraries(inspect PRIVATE
     Threads::Threads
 )
 target_compile_options(inspect PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_pth src/test_pth.cpp)
@@ -341,7 +341,7 @@ target_link_libraries(test_clip_l PRIVATE
     Threads::Threads
 )
 target_compile_options(test_clip_l PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_generate src/test_generate.cpp)
@@ -351,7 +351,7 @@ target_link_libraries(test_generate PRIVATE
     Threads::Threads
 )
 target_compile_options(test_generate PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(foxburrowd src/main.cpp src/jemalloc_conf.cpp)
@@ -369,7 +369,7 @@ target_link_libraries(test_event_bus PRIVATE
     Threads::Threads
 )
 target_compile_options(test_event_bus PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_gpu src/test_gpu.cpp)
@@ -379,7 +379,7 @@ target_link_libraries(test_gpu PRIVATE
     Threads::Threads
 )
 target_compile_options(test_gpu PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_cost_model src/test_cost_model.cpp)
@@ -389,7 +389,7 @@ target_link_libraries(test_cost_model PRIVATE
     Threads::Threads
 )
 target_compile_options(test_cost_model PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_numa src/test_numa.cpp)
@@ -399,7 +399,7 @@ target_link_libraries(test_numa PRIVATE
     Threads::Threads
 )
 target_compile_options(test_numa PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_pinned_pool_numa src/test_pinned_pool_numa.cpp)
@@ -409,7 +409,7 @@ target_link_libraries(test_pinned_pool_numa PRIVATE
     Threads::Threads
 )
 target_compile_options(test_pinned_pool_numa PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_eviction_planner src/test_eviction_planner.cpp)
@@ -419,7 +419,7 @@ target_link_libraries(test_eviction_planner PRIVATE
     Threads::Threads
 )
 target_compile_options(test_eviction_planner PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_models src/test_models.cpp)
@@ -429,7 +429,7 @@ target_link_libraries(test_models PRIVATE
     Threads::Threads
 )
 target_compile_options(test_models PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_work_queue src/test_work_queue.cpp)
@@ -439,7 +439,7 @@ target_link_libraries(test_work_queue PRIVATE
     Threads::Threads
 )
 target_compile_options(test_work_queue PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_demand_and_mirror src/test_demand_and_mirror.cpp)
@@ -449,7 +449,7 @@ target_link_libraries(test_demand_and_mirror PRIVATE
     Threads::Threads
 )
 target_compile_options(test_demand_and_mirror PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_scheduler src/test_scheduler.cpp)
@@ -459,7 +459,7 @@ target_link_libraries(test_scheduler PRIVATE
     Threads::Threads
 )
 target_compile_options(test_scheduler PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_stage_decomposers src/test_stage_decomposers.cpp)
@@ -469,7 +469,7 @@ target_link_libraries(test_stage_decomposers PRIVATE
     Threads::Threads
 )
 target_compile_options(test_stage_decomposers PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(test_stage_e2e_tag src/test_stage_e2e_tag.cpp)
@@ -479,7 +479,7 @@ target_link_libraries(test_stage_e2e_tag PRIVATE
     Threads::Threads
 )
 target_compile_options(test_stage_e2e_tag PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
 
 add_executable(bw_bench src/bw_bench.cpp)
@@ -490,5 +490,5 @@ target_link_libraries(bw_bench PRIVATE
     ${TORCH_CUPTI_LIBRARY}
 )
 target_compile_options(foxburrowd PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-Wall -Wextra -Wpedantic>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )

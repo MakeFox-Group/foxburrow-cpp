@@ -28,6 +28,8 @@
 #include <cmath>
 #include <random>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <utility>
 
 namespace foxburrow {
@@ -107,8 +109,32 @@ struct Flux2Pipeline::Impl {
 
     int dit_prefetch_depth = 0;
 
+    // Liveness guard for registry eviction hooks — identical rationale to
+    // ZImagePipeline::Impl. The per-device VRAMRegistry stores our unload
+    // lambdas and invokes them OUTSIDE its lock; a cross-thread evictor can
+    // extract a hook and call it AFTER this Impl was destroyed on a family
+    // switch (dispatcher erases the pipeline), reading a freed `device` —
+    // a UAF. Each hook captures this shared_ptr by value and checks alive
+    // under the mutex before touching `this`, so a dead Impl is a clean
+    // no-op. ~Impl flips alive=false then forgets the tokens.
+    struct Life { std::mutex m; bool alive = true; };
+    std::shared_ptr<Life> life_ = std::make_shared<Life>();
+
     Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& tok)
         : device(d), inference_dtype(dt), tokenizer(tok) {}
+
+    ~Impl() {
+        // Block any in-flight eviction hook + make future ones no-op, then
+        // forget our registry entries so the ledger's resident_bytes_ is
+        // decremented (else each family switch leaks admission capacity)
+        // and no dangling hook points at freed members.
+        { std::lock_guard<std::mutex> lk(life_->m); life_->alive = false; }
+        if (auto* reg = vram_registry_for(device)) {
+            if (tok_qwen != VRAMRegistry::kInvalidToken) reg->forget(tok_qwen);
+            if (tok_dit  != VRAMRegistry::kInvalidToken) reg->forget(tok_dit);
+            if (tok_vae  != VRAMRegistry::kInvalidToken) reg->forget(tok_vae);
+        }
+    }
 
     void empty_cache() {
         if (device.is_cuda()) {
@@ -259,7 +285,7 @@ struct Flux2Pipeline::Impl {
                      device.str(), ms, resident / (1024.0 * 1024.0),
                      layer0 / (1024.0 * 1024.0), bytes / (1024.0 * 1024.0));
         tok_qwen = register_flux2_bytes("qwen3_8b", "klein-9b",
-            bytes, [this]{ unload_qwen_inner(); });
+            bytes, [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_qwen_inner(); });
         return qwen;
     }
 
@@ -321,7 +347,7 @@ struct Flux2Pipeline::Impl {
                      device.str(), ms, resident / (1024.0 * 1024.0),
                      block0 / (1024.0 * 1024.0), bytes / (1024.0 * 1024.0));
         tok_dit = register_flux2_bytes("flux2_dit", "klein-9b",
-            bytes, [this]{ unload_dit_inner(); });
+            bytes, [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_dit_inner(); });
         return dit;
     }
 
@@ -349,7 +375,7 @@ struct Flux2Pipeline::Impl {
         spdlog::info("[{}] Flux2 VAE loaded in {} ms ({:.1f} MiB)",
                      device.str(), ms, bytes / (1024.0 * 1024.0));
         tok_vae = register_flux2_bytes("flux2_vae", "klein-9b",
-            bytes, [this]{ unload_vae_inner(); });
+            bytes, [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_vae_inner(); });
         return vae;
     }
 

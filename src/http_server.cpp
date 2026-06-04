@@ -938,14 +938,39 @@ void ws_handle_submit(WSSession& session,
         return err("unknown_kind", "unrecognized submit kind: " + kind_str);
     }
 
+    const std::string admit_kind =
+        (kind_str == "img2img") ? "generate" : kind_str;
+
+    // Capacity hard reject — never ACCEPT work that physically cannot fit on
+    // this burrow's biggest capable GPU. The runtime evicts everything
+    // non-pinned to fit what CAN fit; a job whose peak footprint exceeds even
+    // that is rejected as "wont_fit" so the bot re-routes it to a burrow with
+    // a larger GPU, instead of us accepting it and OOMing mid-stage. Footprint
+    // is the job's peak single-stage VRAM (weights + activations); capacity is
+    // the biggest capable card's budget minus its pinned (tagger) workspace.
+    if (foxburrow::Gpus::initialised()
+        && foxburrow::Gpus::instance().count() > 0) {
+        const std::size_t cap = dispatcher.max_job_capacity_for_kind(admit_kind);
+        if (cap > 0) {
+            const std::size_t footprint =
+                job->expected_vram_cost(foxburrow::Gpus::instance()[0]);
+            if (footprint > cap) {
+                err("wont_fit",
+                    "job needs ~" + std::to_string(footprint / (1024 * 1024))
+                    + " MiB but the largest capable GPU here hosts ~"
+                    + std::to_string(cap / (1024 * 1024))
+                    + " MiB — route to a burrow with a bigger GPU");
+                return;
+            }
+        }
+    }
+
     // Honest-capacity hard reject — see the matching block on the REST
     // POST /jobs/<kind> path. Direction: "Job comes in, job gets a GPU.
     // PERIOD. If it cannot get a GPU IMMEDIATELY, it MUST BE HARD
     // REJECTED." Bot's retry path re-submits when max_concurrent flips
     // above 0; daemon's GpuReady-triggered status_update tells it when.
     {
-        const std::string admit_kind =
-            (kind_str == "img2img") ? "generate" : kind_str;
         if (dispatcher.max_concurrent(admit_kind) == 0) {
             err("no_idle_gpu", "no GPU immediately available — retry when status_update.endpoints['" + admit_kind + "'].max_concurrent > 0");
             return;
@@ -2963,6 +2988,31 @@ go.addEventListener('click', async () => {
                             // pool; others are kind-specific.
                             const std::string admit_kind =
                                 (kind_str == "img2img") ? "generate" : kind_str;
+                            // Capacity hard reject (mirror of the WS submit path):
+                            // never accept a job whose peak footprint exceeds the
+                            // biggest capable GPU's job capacity — reject so the
+                            // caller routes to a burrow with a bigger GPU.
+                            if (foxburrow::Gpus::initialised()
+                                && foxburrow::Gpus::instance().count() > 0) {
+                                const std::size_t cap =
+                                    dispatcher.max_job_capacity_for_kind(admit_kind);
+                                if (cap > 0
+                                    && j->expected_vram_cost(foxburrow::Gpus::instance()[0]) > cap) {
+                                    http::response<http::string_body> r{
+                                        http::status::service_unavailable, req.version()};
+                                    r.set(http::field::content_type, "application/json");
+                                    r.set(http::field::server, "foxburrow-cpp");
+                                    r.set("X-Foxburrow-Reject", "wont-fit");
+                                    nlohmann::json e;
+                                    e["status"]      = "rejected";
+                                    e["error"]       = "job too large for any GPU on this burrow";
+                                    e["error_class"] = "wont_fit";
+                                    r.body() = e.dump();
+                                    r.prepare_payload();
+                                    http::write(socket, r, ec);
+                                    return;
+                                }
+                            }
                             if (dispatcher.max_concurrent(admit_kind) == 0) {
                                 http::response<http::string_body> r{
                                     http::status::service_unavailable, req.version()};

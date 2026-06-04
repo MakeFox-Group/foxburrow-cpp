@@ -426,6 +426,18 @@ public:
     // first one frees the sdxl_hires-capable worker.
     std::size_t max_concurrent_for_capability(const std::string& cap) const;
 
+    // Largest single-job VRAM (bytes) a CAPABLE, online worker can dedicate
+    // to ONE job: its deterministic budget minus the off-ledger pinned
+    // workspace (e.g. the tagger forward reservation) — i.e. what is freeable
+    // for a job after evicting everything non-pinned (the GpuRunner serializes
+    // one stage at a time per card). The submit path rejects a job whose
+    // predicted footprint exceeds this on EVERY capable card ("wont_fit") so
+    // the bot re-routes to a burrow with a bigger GPU instead of accepting work
+    // that can only OOM here. `kind` selects which workers count as capable
+    // (generate / img2img / upscale / bgremove / caption). Returns 0 if no
+    // capable worker has a configured budget (then the caller skips the gate).
+    std::size_t max_job_capacity_for_kind(std::string_view kind) const;
+
     // Union of all enabled workers' capability sets. Used on `welcome`
     // and in `status_update` so the bot can immediately filter out
     // burrows that simply can't do a given kind (e.g. routing a

@@ -1404,6 +1404,33 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
     return n;
 }
 
+std::size_t Dispatcher::max_job_capacity_for_kind(std::string_view kind) const {
+    std::size_t best = 0;
+    for (const auto& w : workers_) {
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        std::shared_lock lk(w->gpu_mu);
+        const auto& caps = w->gpu.capabilities_derived;
+        bool capable = false;
+        if (kind == "generate" || kind == "img2img")
+            capable = caps.count("sdxl") || caps.count("zimage") || caps.count("flux2");
+        else if (kind == "upscale")  capable = caps.count("upscale") > 0;
+        else if (kind == "bgremove") capable = caps.count("bgremove") > 0;
+        else if (kind == "caption")  capable = caps.count("vlm") > 0;
+        else if (kind == "tag")      capable = !w->tagger_models_loaded.empty();
+        if (!capable) continue;
+        if (w->index < 0 || w->index >= static_cast<int>(Gpus::instance().count())) continue;
+        auto* reg = vram_registry_for(Gpus::instance()[w->index].device());
+        if (!reg) continue;
+        const std::size_t budget = reg->budget_bytes();
+        if (budget == 0) continue;   // unconfigured (non-CUDA) — gate is skipped
+        const std::size_t pinned_ws = reg->pinned_workspace_bytes();
+        const std::size_t cap = (budget > pinned_ws) ? (budget - pinned_ws) : 0;
+        best = std::max(best, cap);
+    }
+    return best;
+}
+
 std::size_t Dispatcher::total_main_lane() const {
     // Static-capacity counterpart to max_concurrent_main_lane: counts every
     // healthy capable worker regardless of busy/queued state. Bot uses this

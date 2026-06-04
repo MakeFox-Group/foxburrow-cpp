@@ -1334,6 +1334,19 @@ bool Dispatcher::tagging_available() const {
     return false;
 }
 
+std::optional<torch::Device> Dispatcher::tagger_device(const std::string& model) const {
+    std::vector<torch::Device> devs;
+    for (const auto& w : workers_) {
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        if (worker_has_tagger(w.get(), model)) devs.push_back(w->device);
+    }
+    if (devs.empty()) return std::nullopt;
+    const std::size_t i =
+        tagger_rr_.fetch_add(1, std::memory_order_relaxed) % devs.size();
+    return devs[i];
+}
+
 std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
     // Count workers that can IMMEDIATELY accept a `kind` job. For
     // main-lane work (generate / img2img / upscale / bgremove / caption)
@@ -1402,41 +1415,6 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
         if (w->gpu.capabilities_derived.count(cap)) ++n;
     }
     return n;
-}
-
-std::size_t Dispatcher::max_job_capacity_for_kind(std::string_view kind) const {
-    std::size_t best = 0;
-    for (const auto& w : workers_) {
-        if (w->warming_up.load(std::memory_order_relaxed)) continue;
-        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
-        std::shared_lock lk(w->gpu_mu);
-        const auto& caps = w->gpu.capabilities_derived;
-        bool capable = false;
-        if (kind == "generate" || kind == "img2img")
-            capable = caps.count("sdxl") || caps.count("zimage") || caps.count("flux2");
-        else if (kind == "upscale")  capable = caps.count("upscale") > 0;
-        else if (kind == "bgremove") capable = caps.count("bgremove") > 0;
-        else if (kind == "caption")  capable = caps.count("vlm") > 0;
-        else if (kind == "tag")      capable = !w->tagger_models_loaded.empty();
-        if (!capable) continue;
-        if (w->index < 0 || w->index >= static_cast<int>(Gpus::instance().count())) continue;
-        auto* reg = vram_registry_for(Gpus::instance()[w->index].device());
-        if (!reg) continue;
-        const std::size_t budget = reg->budget_bytes();
-        if (budget == 0) continue;   // unconfigured (non-CUDA) — gate is skipped
-        // Subtract BOTH the off-ledger pinned workspace AND the pinned
-        // resident weights (e.g. the JTP-3 tagger, ~1 GiB) — eviction never
-        // frees pinned entries, so the job can only use what's left after
-        // them. Omitting the pinned weights over-promised by ~1 GiB and let a
-        // job through that then OOM'd on a tagger-co-resident card.
-        std::size_t reserved_pinned = reg->pinned_workspace_bytes();
-        for (const auto& e : reg->snapshot())
-            if (e.pinned) reserved_pinned += e.bytes;
-        const std::size_t cap = (budget > reserved_pinned)
-                                ? (budget - reserved_pinned) : 0;
-        best = std::max(best, cap);
-    }
-    return best;
 }
 
 std::size_t Dispatcher::total_main_lane() const {

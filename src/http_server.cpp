@@ -812,11 +812,23 @@ void ws_push_result_ready(WSSession& session,
     }
 }
 
+// Dedicated executor for direct tagger forwards. Tagging is its own thing:
+// it runs HERE, in parallel with whatever the GpuRunner is doing on the GPU
+// (covered by the tagger's pinned-workspace reservation), and NEVER queues
+// behind generate/upscale work. Small fixed pool — JTP-3 forwards are light
+// (~1 GiB, sub-second) and serialize per-GPU on the device stream anyway; the
+// pool just bounds total in-flight tag forwards so a burst can't spawn
+// unbounded threads.
+static asio::thread_pool& tagger_pool() {
+    static asio::thread_pool pool(8);
+    return pool;
+}
+
 // Centralised submit path. Builds a Job from (kind, params, image_bytes),
 // inserts into JobStore, registers the WS session as the submitter so the
-// eventual result_ready lands point-to-point. Tag jobs additionally go
-// onto the dispatcher's central tagger queue. Errors return early with
-// a `submit_error` frame; success emits `submitted`.
+// eventual result_ready lands point-to-point. Tag requests are handled
+// inline above (direct, parallel) and never reach the queue. Errors return
+// early with a `submit_error` frame; success emits `submitted`.
 void ws_handle_submit(WSSession& session,
                       Dispatcher& dispatcher,
                       const std::string& req_id,
@@ -839,29 +851,72 @@ void ws_handle_submit(WSSession& session,
         std::to_string(std::chrono::steady_clock::now()
                        .time_since_epoch().count());
 
+    // ---- Tagging is its own thing ----
+    // Run the tagger DIRECTLY on the dedicated tagger pool, in parallel with
+    // the GpuRunner (the tagger's pinned workspace guarantees room), and NEVER
+    // queue it behind generate/upscale work. Bypasses the WorkQueue entirely;
+    // result_ready is delivered inline keyed on req_id when the forward
+    // finishes. No idle-GPU gate — a tag never needs an idle runner.
+    if (kind_str == "tag") {
+        if (image_bytes.empty())
+            return err("missing_payload", "tag: expected binary attachment");
+        if (!dispatcher.tagging_available())
+            return err("tagging_unavailable",
+                "no GPU has a tagger model pinned in foxburrow.ini");
+        const std::string requested = get_or<std::string>(q, "model", "");
+        const std::string resolved  = dispatcher.resolve_pinned_tagger(requested);
+        if (!dispatcher.tagger_model_available(resolved))
+            return err("tagger_unavailable",
+                "requested tagger '" + resolved + "' is not pinned on any GPU");
+        auto dev = dispatcher.tagger_device(resolved);
+        if (!dev)
+            return err("tagger_unavailable",
+                "tagger '" + resolved + "' not loaded on any GPU");
+        auto tagjob = std::make_shared<foxburrow::TagJob>(
+            id_stem + "-tag",
+            foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                foxburrow::ModelSubkind::Tagger, resolved},
+            std::move(image_bytes),
+            get_or<float>(q, "threshold", 0.2f),
+            std::max(1, get_or<int>(q, "top_k", 250)));
+        std::weak_ptr<WSSession> wsess =
+            std::const_pointer_cast<WSSession>(session.shared_from_this());
+        const int dev_index = dev->index();
+        const std::string rq = req_id;
+        asio::post(tagger_pool().get_executor(),
+            [wsess, tagjob, dev_index, rq]() {
+                std::string error;
+                try {
+                    // Gpus is a process-lifetime singleton — the ref is stable.
+                    tagjob->run(foxburrow::Gpus::instance()[dev_index]);
+                } catch (const std::exception& e) { error = e.what(); }
+                catch (...) { error = "tagger forward failed"; }
+                auto s = wsess.lock();
+                if (!s) return;   // client disconnected; drop quietly
+                nlohmann::json meta;
+                meta["type"]   = "result_ready";
+                meta["req_id"] = rq;
+                meta["kind"]   = "tag";
+                if (error.empty()) {
+                    meta["ok"]           = true;
+                    meta["content_type"] = "application/json";
+                    const auto& b = tagjob->result().bytes;
+                    try {
+                        meta["result"] = nlohmann::json::parse(
+                            std::string(b.begin(), b.end()));
+                    } catch (...) { meta["result"] = nullptr; }
+                } else {
+                    meta["ok"]    = false;
+                    meta["error"] = error;
+                }
+                s->push_json(meta);
+            });
+        return;
+    }
+
     std::shared_ptr<foxburrow::Job> job;
     try {
-        if (kind_str == "tag") {
-            if (image_bytes.empty())
-                return err("missing_payload", "tag: expected binary attachment");
-            if (!dispatcher.tagging_available())
-                return err("tagging_unavailable",
-                    "no GPU has a tagger model pinned in foxburrow.ini");
-            const std::string requested =
-                get_or<std::string>(q, "model", "");
-            const std::string resolved =
-                dispatcher.resolve_pinned_tagger(requested);
-            if (!dispatcher.tagger_model_available(resolved))
-                return err("tagger_unavailable",
-                    "requested tagger '" + resolved + "' is not pinned on any GPU");
-            job = std::make_shared<foxburrow::TagJob>(
-                id_stem + "-tag",
-                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
-                    foxburrow::ModelSubkind::Tagger, resolved},
-                std::move(image_bytes),
-                get_or<float>(q, "threshold", 0.2f),
-                std::max(1, get_or<int>(q, "top_k", 250)));
-        } else if (kind_str == "upscale") {
+        if (kind_str == "upscale") {
             if (image_bytes.empty())
                 return err("missing_payload", "upscale: expected binary attachment");
             job = std::make_shared<foxburrow::UpscaleJob>(
@@ -941,27 +996,28 @@ void ws_handle_submit(WSSession& session,
     const std::string admit_kind =
         (kind_str == "img2img") ? "generate" : kind_str;
 
-    // Capacity hard reject — never ACCEPT work that physically cannot fit on
-    // this burrow's biggest capable GPU. The runtime evicts everything
-    // non-pinned to fit what CAN fit; a job whose peak footprint exceeds even
-    // that is rejected as "wont_fit" so the bot re-routes it to a burrow with
-    // a larger GPU, instead of us accepting it and OOMing mid-stage. Footprint
-    // is the job's peak single-stage VRAM (weights + activations); capacity is
-    // the biggest capable card's budget minus its pinned (tagger) workspace.
-    if (foxburrow::Gpus::initialised()
-        && foxburrow::Gpus::instance().count() > 0) {
-        const std::size_t cap = dispatcher.max_job_capacity_for_kind(admit_kind);
-        if (cap > 0) {
-            const std::size_t footprint =
-                job->expected_vram_cost(foxburrow::Gpus::instance()[0]);
-            if (footprint > cap) {
-                err("wont_fit",
-                    "job needs ~" + std::to_string(footprint / (1024 * 1024))
-                    + " MiB but the largest capable GPU here hosts ~"
-                    + std::to_string(cap / (1024 * 1024))
-                    + " MiB — route to a burrow with a bigger GPU");
-                return;
-            }
+    // Capacity hard reject — never ACCEPT a generate whose output resolution
+    // exceeds what the biggest capable GPU here can host. Gate on PIXELS vs the
+    // honest, pinned-aware per-card pixel limit (the SAME metric the bot routes
+    // on) — NOT expected_vram_cost, which is the pessimistic activation seed the
+    // runtime clamps and would falsely reject jobs that actually fit. Reject
+    // "wont_fit" so the bot re-routes to a burrow with a bigger GPU.
+    if (admit_kind == "generate") {
+        const auto pl = dispatcher.pixel_limits();
+        const double up = std::max(1.0, static_cast<double>(
+            get_or<float>(q, "hires_upscale", 1.0f)));
+        const long w = std::lround(get_or<int>(q, "width",  1024) * up);
+        const long h = std::lround(get_or<int>(q, "height", 1024) * up);
+        const std::size_t want_px = (w > 0 && h > 0)
+            ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
+        const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels
+                                             : pl.generate_pixels;
+        if (limit > 0 && want_px > limit) {
+            err("wont_fit",
+                "requested " + std::to_string(want_px) + " px exceeds the "
+                "largest GPU's " + std::to_string(limit) + " px generate limit "
+                "— route to a burrow with a bigger GPU");
+            return;
         }
     }
 
@@ -2989,15 +3045,22 @@ go.addEventListener('click', async () => {
                             const std::string admit_kind =
                                 (kind_str == "img2img") ? "generate" : kind_str;
                             // Capacity hard reject (mirror of the WS submit path):
-                            // never accept a job whose peak footprint exceeds the
-                            // biggest capable GPU's job capacity — reject so the
-                            // caller routes to a burrow with a bigger GPU.
-                            if (foxburrow::Gpus::initialised()
-                                && foxburrow::Gpus::instance().count() > 0) {
-                                const std::size_t cap =
-                                    dispatcher.max_job_capacity_for_kind(admit_kind);
-                                if (cap > 0
-                                    && j->expected_vram_cost(foxburrow::Gpus::instance()[0]) > cap) {
+                            // reject "wont_fit" only if the generate's output
+                            // resolution exceeds the biggest GPU's honest pixel
+                            // limit — i.e. it cannot fit even after FULL eviction
+                            // (minus pinned). Pixels vs the gate-coefficient limit,
+                            // never the pessimistic activation seed.
+                            if (admit_kind == "generate") {
+                                const auto pl = dispatcher.pixel_limits();
+                                const double up = std::max(1.0, static_cast<double>(
+                                    get_or<float>(q, "hires_upscale", 1.0f)));
+                                const long w = std::lround(get_or<int>(q, "width",  1024) * up);
+                                const long h = std::lround(get_or<int>(q, "height", 1024) * up);
+                                const std::size_t want_px = (w > 0 && h > 0)
+                                    ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
+                                const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels
+                                                                     : pl.generate_pixels;
+                                if (limit > 0 && want_px > limit) {
                                     http::response<http::string_body> r{
                                         http::status::service_unavailable, req.version()};
                                     r.set(http::field::content_type, "application/json");
@@ -3005,7 +3068,7 @@ go.addEventListener('click', async () => {
                                     r.set("X-Foxburrow-Reject", "wont-fit");
                                     nlohmann::json e;
                                     e["status"]      = "rejected";
-                                    e["error"]       = "job too large for any GPU on this burrow";
+                                    e["error"]       = "image too large for any GPU on this burrow";
                                     e["error_class"] = "wont_fit";
                                     r.body() = e.dump();
                                     r.prepare_payload();

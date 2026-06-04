@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 
 namespace foxburrow {
@@ -20,17 +21,19 @@ torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
 {
     int W = 0, H = 0, C_in = 0;
     const int desired = prefer_rgba ? 4 : 0;   // 0 = use source channels
-    unsigned char* pixels = stbi_load_from_memory(
+    unsigned char* raw = stbi_load_from_memory(
         data, static_cast<int>(len), &W, &H, &C_in, desired);
-    if (!pixels) {
+    if (!raw) {
         throw std::runtime_error(std::string("image_io: stbi_load failed: ") +
                                  stbi_failure_reason());
     }
+    // RAII the stb buffer so torch::empty (which can throw on CPU OOM) and
+    // the memcpy can't leak the decoded H*W*C image on the exception path.
+    std::unique_ptr<unsigned char, void(*)(void*)> pixels(raw, stbi_image_free);
     const int C_out = (desired > 0) ? desired : C_in;
     auto t = torch::empty({H, W, C_out}, torch::TensorOptions().dtype(torch::kByte));
-    std::memcpy(t.data_ptr<std::uint8_t>(), pixels,
+    std::memcpy(t.data_ptr<std::uint8_t>(), pixels.get(),
                 static_cast<std::size_t>(H) * W * C_out);
-    stbi_image_free(pixels);
     return t;
 }
 

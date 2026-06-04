@@ -129,6 +129,21 @@ LoadedVAE VAECache::load_or_get_internal(
     }
     std::lock_guard load_guard(*lock_ptr);
 
+    // Drop the per-key load lock when this load attempt unwinds (success OR
+    // exception OR the re-check fast-return below). The Key here is a raw
+    // pointer identity, so without this load_locks_ accumulates one dead
+    // shared_ptr<mutex>+Key per evict/reload cycle forever. `lock_ptr` (and
+    // any concurrent waiter's copy) keeps the mutex object alive past the
+    // erase; once by_key_[k] is published, callers hit the fast path and
+    // never consult load_locks_ again, so the entry is pure garbage after us.
+    struct LoadLockGuard {
+        VAECache* self; const Key& key;
+        ~LoadLockGuard() {
+            std::unique_lock wl(self->mu_);
+            self->load_locks_.erase(key);
+        }
+    } load_lock_guard{this, k};
+
     // Re-check under load_guard (another thread may have loaded already).
     {
         std::shared_lock rl(mu_);

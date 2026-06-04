@@ -45,7 +45,23 @@ void DemandTracker::detach() {
 void DemandTracker::record_request(const std::string& label) {
     if (label.empty()) return;
     std::lock_guard lk(mu_);
-    q_[label].push_back(std::chrono::steady_clock::now());
+    auto& q = q_[label];
+    q.push_back(std::chrono::steady_clock::now());
+    // Trim expired front entries here so a hot label that is recorded but
+    // never queried via demand() can't grow its deque without bound (the
+    // only other prune path is demand(), which non-mirrored labels never
+    // hit). We just pushed, so q is non-empty and the entry is not erased.
+    prune_locked(label, q);
+}
+
+void DemandTracker::prune_all() {
+    std::lock_guard lk(mu_);
+    const auto cutoff = std::chrono::steady_clock::now() - kDemandWindow;
+    for (auto it = q_.begin(); it != q_.end(); ) {
+        auto& q = it->second;
+        while (!q.empty() && q.front() < cutoff) q.pop_front();
+        it = q.empty() ? q_.erase(it) : std::next(it);
+    }
 }
 
 void DemandTracker::prune_locked(

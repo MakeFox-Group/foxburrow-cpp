@@ -209,6 +209,20 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
         lock_ptr = slot;
     }
     std::lock_guard load_guard(*lock_ptr);
+
+    // Drop the per-key load lock on unwind (success, fast-return, OR the
+    // "tagger not found" throw for an unknown name). `name` is request-
+    // controlled and unvalidated on some HTTP paths, so without this a
+    // client sending distinct bogus ?model= values would grow load_locks_
+    // without bound. lock_ptr keeps the mutex alive past the erase.
+    struct LoadLockGuard {
+        TaggerCache* self; const std::string& key;
+        ~LoadLockGuard() {
+            std::unique_lock wl(self->mu_);
+            self->load_locks_.erase(key);
+        }
+    } load_lock_guard{this, k};
+
     {
         std::shared_lock rl(mu_);
         auto it = by_key_.find(k);

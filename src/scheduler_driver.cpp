@@ -1,5 +1,6 @@
 #include "foxburrow/scheduler_driver.hpp"
 
+#include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/job.hpp"
@@ -153,6 +154,8 @@ void SchedulerDriver::loop() {
         // Reclaim terminal jobs + their stages + StageBus slots once they
         // have aged past the metadata TTL (bounds jobs_/stages_/slots_).
         wq.reap_terminal(reap_ttl_);
+        // Drop demand labels whose window has fully expired (bounds q_).
+        DemandTracker::instance().prune_all();
     }
     spdlog::info("scheduler driver: stopped");
 }

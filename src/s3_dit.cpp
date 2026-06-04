@@ -13,6 +13,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace foxburrow {
 
@@ -302,12 +303,16 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
     // All-or-nothing means this is either the full count this LoRA defines for
     // the block, or we returned early above — so a low number here that isn't 0
     // would be surprising and worth seeing at info level once.
-    static thread_local std::unordered_map<std::string, bool> logged;
+    static thread_local std::unordered_set<std::string> logged;
     auto key = lora_name + "|" + lora_block_prefix;
-    if (!logged.count(key)) {
+    if (logged.find(key) == logged.end()) {
+        // Bound the dedup set: lora_name is request-controlled, so over a
+        // long daemon lifetime distinct names would grow it without limit.
+        // Clearing on overflow just re-logs once after a reset — harmless.
+        if (logged.size() >= 4096) logged.clear();
         spdlog::info("zimage LoRA '{}' bound {} target(s) to block '{}'",
                      lora_name, applied, lora_block_prefix);
-        logged[key] = true;
+        logged.insert(std::move(key));
     }
 }
 

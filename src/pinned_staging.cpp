@@ -45,7 +45,13 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
                     spdlog::error("PinnedStagingRing[dev {}]: cudaHostAlloc({:.0f} MiB) buffer {} "
                                   "failed: {} — H2D on this device falls back to pageable copies",
                                   dev, buf_bytes_ / (1024.0 * 1024.0), i, cudaGetErrorString(err));
-                    for (std::size_t j = 0; j < i; ++j) cudaFreeHost(dr->bufs[j].ptr);
+                    // Free BOTH resources of every already-initialized buffer:
+                    // each prior buffer also created an event at line below, so
+                    // freeing only ptr would leak count_per_device_-1 events.
+                    for (std::size_t j = 0; j < i; ++j) {
+                        if (dr->bufs[j].ev)  cudaEventDestroy(dr->bufs[j].ev);
+                        if (dr->bufs[j].ptr) cudaFreeHost(dr->bufs[j].ptr);
+                    }
                     dr->bufs.clear();
                     dr->alloc_failed = true;
                     break;

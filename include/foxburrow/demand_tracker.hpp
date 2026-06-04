@@ -53,6 +53,12 @@ public:
     // PinnedHostCache mirror policy and for /api/v1/status surfaces.
     std::vector<std::pair<std::string, double>> top(std::size_t n) const;
 
+    // Drop every label whose entire timestamp window has expired. Bounds
+    // q_ for labels that were recorded but never re-queried via demand()
+    // (the only other prune path). Cheap; driven periodically by the
+    // SchedulerDriver maintenance tick.
+    void                  prune_all();
+
     // Test introspection.
     std::size_t           tracked_label_count() const;
 

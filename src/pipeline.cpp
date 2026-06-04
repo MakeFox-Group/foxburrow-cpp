@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <spdlog/spdlog.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <chrono>
@@ -377,9 +378,39 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // entirely. Hydrate pos/neg EncodedSides from the CPU tensors via
     // .to(device, dtype). Saves 0.5-1s of CLIP work on the denoise
     // card AND keeps CLIPs off the denoise card's VRAM.
+    // ---- A1111/Forge prompt editing: parse upfront (no CLIP needed) so the
+    // pre-encode fast path can be disabled when advanced conditioning is needed.
+    // scheduling [a:b:N] / alternation [a|b] / composable AND (+ per-sub weight).
+    struct CondEntry { int end_at_step; EncodedSide side; };
+    struct ComposableCond { float weight; std::vector<CondEntry> sched; };
+    std::vector<ComposableCond> adv_pos, adv_pos_hr;     // positive (base / hires)
+    std::vector<CondEntry>      adv_neg, adv_neg_hr;      // negative (base / hires)
+    EncodedSide pos;
+    EncodedSide neg;
+    const int base_sched_steps = std::max(1, req.steps);
+    const int hr_sched_steps   = (req.hires_steps > 0) ? req.hires_steps : req.steps;
+
+    const bool prompt_is_regional = detect_regional_keywords(req.positive_prompt);
+    auto pos_subs   = parse_composable(req.positive_prompt);
+    auto neg_sched0 = parse_prompt_schedule(req.negative_prompt, base_sched_steps);
+    std::vector<std::vector<ScheduledPrompt>> pos_sched0;
+    pos_sched0.reserve(pos_subs.size());
+    for (auto& s : pos_subs)
+        pos_sched0.push_back(parse_prompt_schedule(s.text, base_sched_steps));
+    bool advanced_cond = false;
+    if (!prompt_is_regional) {
+        bool any_pos_multi = false;
+        for (auto& ps : pos_sched0) if (ps.size() > 1) any_pos_multi = true;
+        bool any_weight = false;
+        for (auto& s : pos_subs) if (std::abs(s.weight - 1.0f) > 1e-6f) any_weight = true;
+        advanced_cond = (pos_subs.size() > 1) || any_pos_multi || any_weight
+                      || (neg_sched0.size() > 1);
+    }
+
     const bool can_use_pre = pre && pre->valid()
         && !detect_regional_keywords(req.positive_prompt)
-        && req.resolved_loras.empty();
+        && req.resolved_loras.empty()
+        && !advanced_cond;
     CLIPLEncoder* clip_l_ptr = nullptr;
     CLIPGEncoder* clip_g_ptr = nullptr;
     if (!can_use_pre) {
@@ -444,19 +475,76 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     }
     const bool regional_active = regional_attn || regional_latent;
 
-    EncodedSide pos;
-    EncodedSide neg;
-    if (can_use_pre) {
-        pos.sequence   = pre->pos_sequence.to(device, dtype);
-        pos.pooled     = pre->pos_pooled.to(device, dtype);
-        pos.num_chunks = pre->pos_chunks;
-        neg.sequence   = pre->neg_sequence.to(device, dtype);
-        neg.pooled     = pre->neg_pooled.to(device, dtype);
-        neg.num_chunks = pre->neg_chunks;
-    } else {
-        pos = encode_prompt(clip_l, clip_g, bpe, req.positive_prompt, device);
-        neg = encode_prompt(clip_l, clip_g, bpe, req.negative_prompt, device);
-        align_chunk_counts(pos, neg, clip_l, clip_g, bpe, device);
+    // ---- Build advanced conditioning (scheduling / alternation / composable AND) ----
+    // Parsed above; CLIP is loaded here because can_use_pre is forced false
+    // whenever advanced_cond is true. Encodes one conditioning per (composable
+    // subprompt × schedule step), with the base and hires reschedules sharing
+    // one encode cache.
+    if (advanced_cond) {
+        // Hires reschedule (Forge offsets: int=base_steps, flt=1.0).
+        auto neg_hr = parse_prompt_schedule(req.negative_prompt, hr_sched_steps,
+                                            base_sched_steps, 1.0);
+        std::vector<std::vector<ScheduledPrompt>> pos_hr;
+        pos_hr.reserve(pos_subs.size());
+        for (auto& s : pos_subs)
+            pos_hr.push_back(parse_prompt_schedule(s.text, hr_sched_steps,
+                                                   base_sched_steps, 1.0));
+
+        // Encode every distinct text once (base + hires share the cache).
+        std::unordered_map<std::string, EncodedSide> cache;
+        auto touch = [&](const std::string& t) {
+            if (!cache.count(t)) cache.emplace(t, encode_prompt(clip_l, clip_g, bpe, t, device));
+        };
+        for (auto& e : neg_sched0) touch(e.text);
+        for (auto& ps : pos_sched0) for (auto& e : ps) touch(e.text);
+        for (auto& e : neg_hr) touch(e.text);
+        for (auto& ps : pos_hr) for (auto& e : ps) touch(e.text);
+
+        // Pad all to a common chunk count BEFORE wiring (so copies are padded).
+        int target = 0;
+        for (auto& kv : cache) target = std::max(target, kv.second.num_chunks);
+        for (auto& kv : cache) pad_encoded_to(kv.second, target, clip_l, clip_g, bpe, device);
+
+        auto build_neg = [&](std::vector<ScheduledPrompt>& sch, std::vector<CondEntry>& out) {
+            for (auto& e : sch) out.push_back({e.end_at_step, cache.at(e.text)});
+        };
+        auto build_pos = [&](std::vector<std::vector<ScheduledPrompt>>& schs,
+                             std::vector<ComposableCond>& out) {
+            for (std::size_t k = 0; k < pos_subs.size(); ++k) {
+                ComposableCond cc; cc.weight = pos_subs[k].weight;
+                for (auto& e : schs[k]) cc.sched.push_back({e.end_at_step, cache.at(e.text)});
+                out.push_back(std::move(cc));
+            }
+        };
+        build_neg(neg_sched0, adv_neg); build_pos(pos_sched0, adv_pos);
+        build_neg(neg_hr, adv_neg_hr);  build_pos(pos_hr, adv_pos_hr);
+
+        pos = adv_pos[0].sched.back().side;   // for any downstream pos/neg reads
+        neg = adv_neg.back().side;
+
+        std::string wlog;
+        for (auto& s : pos_subs) wlog += fmt::format("{:.2f} ", s.weight);
+        spdlog::info("prompt: advanced conditioning — {} composable subprompt(s) "
+                     "(weights {}), neg base sched {} / pos base sched up to {} entries; "
+                     "chunks={}",
+                     adv_pos.size(), wlog, adv_neg.size(),
+                     [&]{ std::size_t m=0; for(auto&c:adv_pos) m=std::max(m,c.sched.size()); return m; }(),
+                     target);
+    }
+
+    if (!advanced_cond) {
+        if (can_use_pre) {
+            pos.sequence   = pre->pos_sequence.to(device, dtype);
+            pos.pooled     = pre->pos_pooled.to(device, dtype);
+            pos.num_chunks = pre->pos_chunks;
+            neg.sequence   = pre->neg_sequence.to(device, dtype);
+            neg.pooled     = pre->neg_pooled.to(device, dtype);
+            neg.num_chunks = pre->neg_chunks;
+        } else {
+            pos = encode_prompt(clip_l, clip_g, bpe, req.positive_prompt, device);
+            neg = encode_prompt(clip_l, clip_g, bpe, req.negative_prompt, device);
+            align_chunk_counts(pos, neg, clip_l, clip_g, bpe, device);
+        }
     }
     // Don't unload here — keep CLIPs warm for the next request. ensure_vram_for
     // in the next stage will evict if (and only if) VRAM is tight.
@@ -811,9 +899,13 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // steps. Latent mode calls the UNet with a different conditioning each
     // region within a step, so the cache is invalid by construction — force
     // it off there. (User-set cache_interval would otherwise corrupt outputs.)
-    deepcache.interval  = regional_latent ? 1 : std::max(1, req.cache_interval);
+    // Advanced conditioning swaps cross-attn context across steps / batches the
+    // CFG over K+1 conds, so cached deep features would be stale — force off.
+    deepcache.interval  = (regional_latent || advanced_cond) ? 1 : std::max(1, req.cache_interval);
     deepcache.branch_id = std::clamp(req.cache_branch_id, 0, 2);
-    if (regional_latent && req.cache_interval > 1) {
+    if (advanced_cond && req.cache_interval > 1) {
+        spdlog::info("DeepCache: forced off (advanced prompt conditioning)");
+    } else if (regional_latent && req.cache_interval > 1) {
         spdlog::info("DeepCache: forced off (regional latent mode)");
     } else if (deepcache.interval > 1) {
         spdlog::info("DeepCache: enabled (interval={}, branch_id={})",
@@ -834,6 +926,23 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // polling.
     int progress_step = 0;
     const int progress_total = static_cast<int>(sigmas.size(0)) - 1;
+
+    // Active conditioning selection for the advanced (scheduling/AND) path.
+    // Re-pointed for the hires pass. `active_sigmas` maps a sampler sigma to a
+    // 0-based current_step (A1111 reconstruct_*_batch); `active_total` is the
+    // step domain of the schedule entries for this pass.
+    const std::vector<ComposableCond>* active_pos = &adv_pos;
+    const std::vector<CondEntry>*      active_neg = &adv_neg;
+    int active_cond_h = req.height, active_cond_w = req.width;
+    std::vector<float> active_sigmas;
+    int active_total = base_sched_steps;
+    auto load_active_sigmas = [&](const torch::Tensor& sg) {
+        auto sc = sg.to(torch::kCPU, torch::kFloat32).contiguous();
+        active_sigmas.assign(sc.data_ptr<float>(), sc.data_ptr<float>() + sc.numel());
+        active_total = std::max(1, static_cast<int>(sc.numel()) - 1);
+    };
+    if (advanced_cond) load_active_sigmas(sigmas);
+
     // Inpaint blend applied to x_denoised at every step. Binary blend
     // (Forge default) when soft_inpainting=false; soft path uses the
     // magnitude-preserving latent_blend from operators.cpp.
@@ -940,6 +1049,51 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                 composite = composite + xden_i * mask_i;
             }
             return apply_inpaint_blend(composite, sigma);
+        }
+
+        // ---- Advanced conditioning (scheduling / alternation / composable AND) ----
+        // A1111 reconstruct_multicond_batch + combine_denoised: select each
+        // composable cond's scheduled tensor for the current step, batch
+        // [uncond, cond_0…cond_{K-1}], then
+        //   out = uncond + Σ_k weight_k · cfg · (cond_k − uncond).
+        if (advanced_cond) {
+            int cnt = 0;
+            for (int i = 0; i < active_total && i < static_cast<int>(active_sigmas.size()); ++i)
+                if (active_sigmas[i] >= sigma) ++cnt;
+            const int cur = std::clamp(cnt - 1, 0, active_total - 1);
+            auto pick = [&](const std::vector<CondEntry>& sch) -> const EncodedSide& {
+                for (auto& e : sch) if (cur <= e.end_at_step) return e.side;
+                return sch.back().side;
+            };
+            auto added_of = [&](const EncodedSide& s) {
+                return make_added_cond(s.pooled, active_cond_h, active_cond_w,
+                                       0, 0, active_cond_h, active_cond_w).to(device);
+            };
+            const EncodedSide& un = pick(*active_neg);
+            std::vector<torch::Tensor> ctx_pieces{un.sequence};
+            std::vector<torch::Tensor> add_pieces{added_of(un)};
+            std::vector<float> weights;
+            for (auto& cc : *active_pos) {
+                const EncodedSide& cs = pick(cc.sched);
+                ctx_pieces.push_back(cs.sequence);
+                add_pieces.push_back(added_of(cs));
+                weights.push_back(cc.weight);
+            }
+            const int B = static_cast<int>(ctx_pieces.size());   // K + 1
+            auto ctx  = torch::cat(ctx_pieces, /*dim=*/0).to(dtype);
+            auto addc = torch::cat(add_pieces, /*dim=*/0).to(dtype);
+            auto x_b  = x_scaled.repeat({B, 1, 1, 1});
+            auto t_b  = torch::full({B}, t, torch::TensorOptions().dtype(torch::kLong).device(device));
+            auto mo = with_oom_recovery(
+                mgr.device(), mgr.registry(),
+                std::unordered_set<VRAMRegistry::Token>{mgr.token_unet()},
+                [&]{ return unet->forward(x_b, t_b, ctx, addc, /*cache=*/&deepcache); });
+            auto ch = mo.chunk(B, /*dim=*/0);
+            auto out_un = ch[0];
+            auto out = out_un.clone();
+            for (int k = 0; k < B - 1; ++k)
+                out = out + (ch[k + 1] - out_un) * (weights[k] * req.cfg_scale);
+            return apply_inpaint_blend(calc_denoised(out.to(x_in.dtype())), sigma);
         }
 
         // ---- Default / attention-mode path: single batched UNet pass ----
@@ -1368,6 +1522,18 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         if (deepcache.interval > 1) {
             spdlog::info("DeepCache (hires): interval={}, branch_id={}",
                          deepcache.interval, deepcache.branch_id);
+        }
+
+        // Swap the advanced-conditioning selection to the hires reschedule
+        // (Forge get_learned_conditioning(hires_steps)): hires dims for the size
+        // cond, hires sigma schedule for current_step (relative to the hires run,
+        // matching A1111's CFGDenoiser step reset).
+        if (advanced_cond) {
+            active_pos = &adv_pos_hr;
+            active_neg = &adv_neg_hr;
+            active_cond_h = hr_height;
+            active_cond_w = hr_width;
+            load_active_sigmas(sigmas_hr);
         }
 
         // 6) Re-sample from the noised hires latent through the truncated schedule.

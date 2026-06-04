@@ -429,6 +429,266 @@ std::vector<PromptFragment> parse_attention(std::string_view prompt) {
     return merged;
 }
 
+// -------- A1111/Forge prompt scheduling + alternation + composable (AND) --------
+//
+// Reimplements modules/prompt_parser.py's lark schedule grammar via recursive
+// descent: get_learned_conditioning_prompt_schedules (collect_steps + at_step),
+// parse_prompt_attention's sibling. Only `[...]` carries scheduling/alternation;
+// `(...)` and emphasis `[...]` are preserved literally (parse_attention resolves
+// them later). Malformed brackets degrade to literal text (lark's start-rule
+// fallback), and any hard failure returns a single {steps, prompt} entry
+// (A1111's `except LarkError`).
+
+namespace {
+
+std::string sched_trim(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+// SIGNED_NUMBER: [+-]?(\d+\.?|\d*\.\d+). Sets has_dot when a '.' is present.
+bool sched_is_number(const std::string& t, bool& has_dot) {
+    if (t.empty()) return false;
+    size_t i = 0;
+    if (t[0] == '+' || t[0] == '-') ++i;
+    bool digit = false, dot = false;
+    for (; i < t.size(); ++i) {
+        char c = t[i];
+        if (std::isdigit(static_cast<unsigned char>(c))) digit = true;
+        else if (c == '.') { if (dot) return false; dot = true; }
+        else return false;
+    }
+    has_dot = dot;
+    return digit;
+}
+
+// Index of the close bracket matching the opener at `open_pos`, respecting
+// nested () and [] and skipping escaped chars; npos if unbalanced/mismatched.
+std::size_t sched_find_matching(const std::string& s, std::size_t open_pos) {
+    const char close = (s[open_pos] == '(') ? ')' : ']';
+    int depth = 0;
+    for (std::size_t i = open_pos; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '\\') { ++i; continue; }
+        if (c == '(' || c == '[') ++depth;
+        else if (c == ')' || c == ']') {
+            if (--depth == 0) return (c == close) ? i : std::string::npos;
+            if (depth < 0) return std::string::npos;
+        }
+    }
+    return std::string::npos;
+}
+
+// Split on a separator that appears at bracket-depth 0 (escapes skipped).
+std::vector<std::string> sched_split_toplevel(const std::string& s, char sep) {
+    std::vector<std::string> parts;
+    std::string cur;
+    int depth = 0;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '\\' && i + 1 < s.size()) { cur += c; cur += s[i + 1]; ++i; continue; }
+        if (c == '(' || c == '[') ++depth;
+        else if (c == ')' || c == ']') { if (depth > 0) --depth; }
+        if (depth == 0 && c == sep) { parts.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    parts.push_back(cur);
+    return parts;
+}
+
+struct SNode {
+    enum Kind { Plain, Sched, Alt, Emph } kind = Plain;
+    std::string text;                                  // Plain
+    std::vector<SNode> before, after;                  // Sched
+    int when = 0;                                      // Sched
+    std::vector<std::vector<SNode>> opts;              // Alt
+    std::string eo, ec;                                // Emph open/close
+    std::vector<SNode> inner, inner2;                  // Emph
+    bool has_mid = false;                              // Emph (a:b)
+};
+using SSeq = std::vector<SNode>;
+
+// Scheduling context: total steps + the int/float offsets Forge applies for
+// the hires reschedule (base: 0/0; hires: base_steps/1.0). collected gathers
+// the step boundaries.
+struct SchedCtx {
+    int steps;
+    int int_offset;
+    double flt_offset;
+    std::set<int> collected;
+};
+
+SSeq sched_parse_seq(const std::string& s, SchedCtx& ctx);
+
+SNode sched_analyze_bracket(const std::string& content, SchedCtx& ctx) {
+    SNode n;
+    // alternate: [a|b|c] (at least one top-level '|')
+    if (sched_split_toplevel(content, '|').size() > 1) {
+        n.kind = SNode::Alt;
+        for (auto& part : sched_split_toplevel(content, '|'))
+            n.opts.push_back(sched_parse_seq(part, ctx));
+        for (int t = 1; t <= ctx.steps; ++t) ctx.collected.insert(t);
+        return n;
+    }
+    // scheduled: [a:b:N] / [b:N] / [a::N] (last colon-segment is a NUMBER)
+    auto segs = sched_split_toplevel(content, ':');
+    if (segs.size() == 2 || segs.size() == 3) {
+        std::string num = sched_trim(segs.back());
+        bool has_dot = false;
+        if (sched_is_number(num, has_dot)) {
+            n.kind = SNode::Sched;
+            double v = std::stod(num);
+            // Forge get_learned_conditioning_prompt_schedules conversion:
+            //   has '.': (v - flt_offset) * steps    int: (v - int_offset)
+            if (has_dot) v = (v - ctx.flt_offset) * static_cast<double>(ctx.steps);
+            else         v = (v - static_cast<double>(ctx.int_offset));
+            int when = std::min(ctx.steps, static_cast<int>(v));
+            n.when = when;
+            if (when >= 1) ctx.collected.insert(when);
+            if (segs.size() == 3) {
+                n.before = sched_parse_seq(segs[0], ctx);
+                n.after  = sched_parse_seq(segs[1], ctx);
+            } else {
+                n.after  = sched_parse_seq(segs[0], ctx);  // before empty
+            }
+            return n;
+        }
+    }
+    // emphasized [content] — literal passthrough (parse_attention deemphasises later)
+    n.kind = SNode::Emph; n.eo = "["; n.ec = "]";
+    n.inner = sched_parse_seq(content, ctx);
+    return n;
+}
+
+SSeq sched_parse_seq(const std::string& s, SchedCtx& ctx) {
+    SSeq out;
+    std::string buf;
+    auto flush = [&]() {
+        if (!buf.empty()) { SNode p; p.kind = SNode::Plain; p.text = buf; out.push_back(std::move(p)); buf.clear(); }
+    };
+    std::size_t i = 0;
+    while (i < s.size()) {
+        char c = s[i];
+        if (c == '\\' && i + 1 < s.size()) { buf += c; buf += s[i + 1]; i += 2; continue; }
+        if (c == '(') {
+            std::size_t j = sched_find_matching(s, i);
+            if (j == std::string::npos) { buf += '('; ++i; continue; }
+            flush();
+            std::string inner = s.substr(i + 1, j - i - 1);
+            SNode n; n.kind = SNode::Emph; n.eo = "("; n.ec = ")";
+            auto cp = sched_split_toplevel(inner, ':');
+            if (cp.size() >= 2) {   // (a:b) form — only the first colon splits
+                n.has_mid = true;
+                n.inner = sched_parse_seq(cp[0], ctx);
+                std::string rest;
+                for (std::size_t k = 1; k < cp.size(); ++k) { if (k > 1) rest += ':'; rest += cp[k]; }
+                n.inner2 = sched_parse_seq(rest, ctx);
+            } else {
+                n.inner = sched_parse_seq(inner, ctx);
+            }
+            out.push_back(std::move(n)); i = j + 1; continue;
+        }
+        if (c == '[') {
+            std::size_t j = sched_find_matching(s, i);
+            if (j == std::string::npos) { buf += '['; ++i; continue; }
+            flush();
+            out.push_back(sched_analyze_bracket(s.substr(i + 1, j - i - 1), ctx));
+            i = j + 1; continue;
+        }
+        buf += c; ++i;
+    }
+    flush();
+    return out;
+}
+
+void sched_render(const SSeq& seq, int step, std::string& out);
+void sched_render_node(const SNode& n, int step, std::string& out) {
+    switch (n.kind) {
+        case SNode::Plain: out += n.text; break;
+        case SNode::Sched: sched_render(step <= n.when ? n.before : n.after, step, out); break;
+        case SNode::Alt: {
+            if (n.opts.empty()) break;
+            int m = static_cast<int>(n.opts.size());
+            int idx = ((step - 1) % m + m) % m;
+            sched_render(n.opts[idx], step, out);
+            break;
+        }
+        case SNode::Emph:
+            out += n.eo;
+            sched_render(n.inner, step, out);
+            if (n.has_mid) { out += ':'; sched_render(n.inner2, step, out); }
+            out += n.ec;
+            break;
+    }
+}
+void sched_render(const SSeq& seq, int step, std::string& out) {
+    for (const auto& n : seq) sched_render_node(n, step, out);
+}
+
+}  // namespace
+
+std::vector<ScheduledPrompt> parse_prompt_schedule(std::string_view prompt, int steps,
+                                                   int int_offset, double flt_offset) {
+    if (steps < 1) steps = 1;
+    const std::string p(prompt);
+    try {
+        SchedCtx ctx{steps, int_offset, flt_offset, {}};
+        SSeq root = sched_parse_seq(p, ctx);
+        ctx.collected.insert(steps);
+        std::vector<ScheduledPrompt> res;
+        for (int t : ctx.collected) {
+            if (t < 1 || t > steps) continue;
+            std::string txt;
+            sched_render(root, t, txt);
+            res.push_back({t, std::move(txt)});
+        }
+        if (res.empty()) res.push_back({steps, p});
+        return res;
+    } catch (...) {
+        return {{steps, p}};
+    }
+}
+
+std::vector<ComposableSubprompt> parse_composable(std::string_view prompt) {
+    const std::string p(prompt);
+    // Split on the AND keyword (\bAND\b).
+    std::vector<std::string> subs;
+    std::size_t start = 0, pos = 0;
+    while (true) {
+        std::size_t a = p.find("AND", pos);
+        if (a == std::string::npos) break;
+        bool lb = (a == 0) || !std::isalnum(static_cast<unsigned char>(p[a - 1]));
+        bool rb = (a + 3 >= p.size()) || !std::isalnum(static_cast<unsigned char>(p[a + 3]));
+        if (lb && rb) { subs.push_back(p.substr(start, a - start)); start = a + 3; pos = a + 3; }
+        else pos = a + 3;
+    }
+    subs.push_back(p.substr(start));
+
+    std::vector<ComposableSubprompt> res;
+    for (const auto& sub : subs) {
+        // A1111 re_weight: ^(.*?)(?:\s*:\s*NUMBER)?\s*$ — trailing ":weight".
+        std::string tr = sub;
+        std::size_t e = tr.size();
+        while (e > 0 && std::isspace(static_cast<unsigned char>(tr[e - 1]))) --e;
+        tr.resize(e);
+        std::size_t colon = tr.rfind(':');
+        if (colon != std::string::npos) {
+            std::string num = sched_trim(tr.substr(colon + 1));
+            bool has_dot = false;
+            if (sched_is_number(num, has_dot)) {
+                std::size_t te = colon;
+                while (te > 0 && std::isspace(static_cast<unsigned char>(tr[te - 1]))) --te;
+                res.push_back({tr.substr(0, te), std::stof(num)});
+                continue;
+            }
+        }
+        res.push_back({sub, 1.0f});
+    }
+    return res;
+}
+
 std::vector<PromptChunk> build_chunks(
     const std::vector<PromptFragment>& fragments,
     const ClipBPE& bpe,

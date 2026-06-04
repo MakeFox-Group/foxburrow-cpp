@@ -63,6 +63,43 @@ struct PromptFragment {
 //   BREAK          -> forces chunk boundary (sentinel emitted)
 std::vector<PromptFragment> parse_attention(std::string_view prompt);
 
+// ---- A1111/Forge prompt editing: scheduling, alternation, composable (AND) ----
+
+// One entry of a prompt schedule: the resolved prompt text in effect for all
+// sampler steps up to and including `end_at_step` (1-based). Mirrors A1111's
+// ScheduledPromptConditioning / get_learned_conditioning_prompt_schedules.
+struct ScheduledPrompt {
+    int         end_at_step;
+    std::string text;
+};
+
+// Parse A1111 prompt-editing syntax into a per-step schedule for `steps` total
+// sampler steps. Handles:
+//   [a:b:N]   -> a until step N, then b   (N int = step, N float = fraction)
+//   [b:N]     -> nothing until N, then b
+//   [a::N]    -> a until N, then nothing
+//   [a|b|c]   -> alternate a,b,c each step (cycles)
+// Nested scheduling/alternation and attention parens/brackets are preserved as
+// literal text (resolved later by parse_attention). Malformed input falls back
+// to a single {steps, prompt} entry (A1111 LarkError behavior). steps >= 1.
+//
+// int_offset/flt_offset implement Forge's hires reschedule: base pass uses
+// (0, 0.0); hires pass uses (base_steps, 1.0) with steps = hires_steps so that
+// `[a:b:N]` boundaries carry over correctly into the hires sampling steps.
+std::vector<ScheduledPrompt> parse_prompt_schedule(std::string_view prompt, int steps,
+                                                   int int_offset = 0, double flt_offset = 0.0);
+
+// One composable-diffusion subprompt (split on the AND keyword) + its weight.
+struct ComposableSubprompt {
+    std::string text;     // still contains scheduling/attention syntax
+    float       weight;   // trailing ":w" on the subprompt, else 1.0
+};
+
+// Split a prompt on the AND keyword (composable diffusion) and extract each
+// subprompt's trailing ":weight". Mirrors A1111 get_multicond_prompt_list.
+// No AND -> one subprompt (with any trailing ":weight" still applied, as A1111).
+std::vector<ComposableSubprompt> parse_composable(std::string_view prompt);
+
 // One 77-token chunk: BOS + up to 75 content tokens + EOS, padded to 77.
 // `weights` is parallel; BOS/EOS/pad slots are 1.0.
 struct PromptChunk {

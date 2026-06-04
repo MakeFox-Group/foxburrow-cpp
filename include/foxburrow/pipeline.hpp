@@ -74,6 +74,11 @@ struct GenerateParams {
     // canonical "name:scale|…" of the stack (empty unless baking).
     bool bake_loras = false;
     std::string baked_sig;
+    // Σ LoRA file bytes (registry sizes). For the AT-OUTPUT path (not baked) this
+    // is the extra GPU residency the factors add on top of the UNet+activations,
+    // which the scheduler folds into the per-GPU placement fit check so it never
+    // picks a GPU too small to hold the whole job. 0 if no LoRAs / baked.
+    std::size_t lora_resident_bytes = 0;
 
     int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
     int height = 1024;

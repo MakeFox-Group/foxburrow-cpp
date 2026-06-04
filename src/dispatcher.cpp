@@ -1392,11 +1392,17 @@ std::optional<torch::Device> Dispatcher::tagger_device(const std::string& model)
 void Dispatcher::decide_sdxl_bake(GenerateParams& p) const {
     p.bake_loras = false;
     p.baked_sig.clear();
+    p.lora_resident_bytes = 0;
     if (p.loras.empty()) return;
     auto entry = registry_->find_checkpoint(p.model);
     if (!entry || family_of(entry->kind) != ModelFamily::SDXL) return;
-    // Primary trigger: stack larger than the configured threshold. (The
-    // at-output-would-OOM footprint override is added on top of this.)
+    // Σ LoRA file bytes (registry sizes) — the scheduler folds this into the
+    // at-output placement fit check (extra GPU residency on top of the UNet).
+    for (const auto& l : p.loras)
+        if (auto le = registry_->find_lora(l.name)) p.lora_resident_bytes += le->size_bytes;
+    // Bake when the stack exceeds the threshold (baked variant has NO extra
+    // residency — merged into the same-size UNet — so the at-output lora_resident
+    // cost above is only charged to the at-output path by the scheduler).
     if (static_cast<int>(p.loras.size()) > config_.sdxl_lora_bake_threshold) {
         p.bake_loras = true;
         p.baked_sig  = canonical_stack_sig(p.loras);

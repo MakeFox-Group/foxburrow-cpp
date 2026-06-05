@@ -1225,19 +1225,19 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                                          want_embedded_vae,
                                          std::move(release_gate)));
             };
-        if (req.bake_loras && !req.resolved_loras.empty()) {
-            // Hybrid baked path (decided at job creation). Composite cache key
-            // encodes the stack as a synthetic parent-dir component so
-            // key.stem() stays the real checkpoint stem (on_evict mapping). The
-            // loader fetches the clean checkpoint (same cache, bare-path key →
-            // separate single-flight latch, no re-entrancy), then host-bakes.
+        if (!req.resolved_loras.empty()) {
+            // Baked path. Composite cache key encodes the stack as a synthetic
+            // parent-dir component so key.stem() stays the real checkpoint stem
+            // (on_evict mapping). The loader fetches the clean checkpoint (same
+            // cache, bare-path key → separate single-flight latch, no
+            // re-entrancy), then host-bakes.
+            const std::string sig  = canonical_stack_sig(req.loras);
             const std::string stem = base_path.stem().string();
-            const std::string lbl  = baked_label(stem, true, req.baked_sig);
+            const std::string lbl  = baked_label(stem, sig);
             const std::string tag  = lbl.substr(stem.size());   // "#bake=xxxxxxxx"
             const std::filesystem::path key_path =
                 base_path.parent_path() / tag / base_path.filename();
             auto stack = req.resolved_loras;       // by value for the loader
-            const std::string sig = req.baked_sig;
             const torch::Device bake_dev = w->device;   // bake matmuls run on this GPU
             bundle.sdxl_ckpt = ckpt_cache->get_or_load(
                 key_path,
@@ -1247,7 +1247,8 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                     auto clean = ckpt_cache->get_or_load(base_path, clean_loader);
                     return std::make_shared<const SDXLCheckpoint>(
                         bake_loras_into_weights(*clean, stack, sig, bake_dev));
-                });
+                },
+                /*ephemeral=*/true);   // baked variants evict before clean checkpoints
             // Deltas are pre-merged into this variant → the pipeline must NOT
             // re-apply them at-output.
             req.resolved_loras.clear();
@@ -1387,26 +1388,6 @@ std::optional<torch::Device> Dispatcher::tagger_device(const std::string& model)
     const std::size_t i =
         tagger_rr_.fetch_add(1, std::memory_order_relaxed) % devs.size();
     return devs[i];
-}
-
-void Dispatcher::decide_sdxl_bake(GenerateParams& p) const {
-    p.bake_loras = false;
-    p.baked_sig.clear();
-    p.lora_resident_bytes = 0;
-    if (p.loras.empty()) return;
-    auto entry = registry_->find_checkpoint(p.model);
-    if (!entry || family_of(entry->kind) != ModelFamily::SDXL) return;
-    // Σ LoRA file bytes (registry sizes) — the scheduler folds this into the
-    // at-output placement fit check (extra GPU residency on top of the UNet).
-    for (const auto& l : p.loras)
-        if (auto le = registry_->find_lora(l.name)) p.lora_resident_bytes += le->size_bytes;
-    // Bake when the stack exceeds the threshold (baked variant has NO extra
-    // residency — merged into the same-size UNet — so the at-output lora_resident
-    // cost above is only charged to the at-output path by the scheduler).
-    if (static_cast<int>(p.loras.size()) > config_.sdxl_lora_bake_threshold) {
-        p.bake_loras = true;
-        p.baked_sig  = canonical_stack_sig(p.loras);
-    }
 }
 
 std::size_t Dispatcher::max_concurrent(std::string_view kind) const {

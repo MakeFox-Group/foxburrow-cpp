@@ -53,8 +53,8 @@ std::string canonical_stack_sig(const std::vector<LoraRequest>& loras) {
     return sig;
 }
 
-std::string baked_label(const std::string& stem, bool bake, const std::string& sig) {
-    if (!bake || sig.empty()) return stem;
+std::string baked_label(const std::string& stem, const std::string& sig) {
+    if (sig.empty()) return stem;
     std::uint32_t h = 2166136261u;            // FNV-1a (stable across runs)
     for (unsigned char c : sig) { h ^= c; h *= 16777619u; }
     char hx[20];
@@ -382,22 +382,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         spdlog::info("auto-detected ztsnr from checkpoint state_dict marker");
     }
 
-    // LoRAs patch weights in place. If LoRAs were applied last time or are
-    // applied this time, invalidate any currently-warm components so that
-    // get_*() reloads pristine base weights from the pinned safetensors,
-    // ready to receive (possibly different) LoRA deltas this request.
-    // At-output LoRA (EXPECTATIONS §3): the base weights are NEVER mutated,
-    // so switching LoRA sets no longer needs a checkpoint reload — we just
-    // drop the previous set's at-output factors (and its residency entry).
-    // Cheap no-op when neither this nor the previous job used LoRAs.
-    static thread_local bool last_request_had_loras = false;
-    if (!req.resolved_loras.empty() || last_request_had_loras) {
-        mgr.clear_loras_all();
-    }
-    last_request_had_loras = !req.resolved_loras.empty();
-    // Sum of at-output factor bytes applied this job → registered as the
-    // (shorter-TTL, evict-first) LoRA residency entry after the UNet apply.
-    std::size_t lora_bytes = 0;
+    // SDXL LoRAs are baked into the checkpoint weights (resolved_loras is always
+    // empty here) — no at-output apply, no per-request weight invalidation.
 
     torch::NoGradGuard no_grad;
 
@@ -450,15 +436,6 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
         clip_l_ptr = &mgr.get_clip_l();
         clip_g_ptr = &mgr.get_clip_g();
-        for (const auto& [lfile, lscale] : req.resolved_loras) {
-            if (!lfile) continue;
-            // *(ptr) is the holder, ** is the impl (apply_lora needs Module&).
-            int n = apply_lora(*(*clip_l_ptr), *lfile, "lora_te1_text_model_", lscale, &lora_bytes);
-            if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
-            // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
-            int g = apply_lora_clip_g(*(*clip_g_ptr), *lfile, lscale, &lora_bytes);
-            if (g > 0) spdlog::info("lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
-        }
     } else {
         spdlog::info("sdxl: using upstream-encoded prompts (pos_chunks={}, neg_chunks={})",
                      pre->pos_chunks, pre->neg_chunks);
@@ -910,15 +887,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         {ComponentKind::UNet});
     auto& unet = mgr.get_unet();
 
-    // Apply UNet LoRAs (lora_unet_*) — the heart of where SDXL LoRAs land.
-    for (const auto& [lfile, lscale] : req.resolved_loras) {
-        if (!lfile) continue;
-        int n = apply_lora(*unet, *lfile, "lora_unet_", lscale, &lora_bytes);
-        spdlog::info("lora: applied {} UNet params (scale={:.2f})", n, lscale);
-    }
-    // Publish the at-output LoRA factors as a single shorter-TTL residency
-    // entry (evicted before the checkpoint under pressure, EXPECTATIONS §3).
-    mgr.register_lora_residency(lora_bytes);
+    // SDXL LoRAs are baked into the checkpoint weights — no at-output apply.
 
     const bool v_pred = (req.prediction == PredictionType::VPrediction);
 

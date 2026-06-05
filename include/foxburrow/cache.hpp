@@ -78,7 +78,8 @@ public:
     // exactly ONE loader invocation; everyone else returns the cached
     // value.
     std::shared_ptr<const T> get_or_load(
-        const std::filesystem::path& path, const Loader& loader)
+        const std::filesystem::path& path, const Loader& loader,
+        bool ephemeral = false)
     {
         const auto key = std::filesystem::weakly_canonical(path).string();
 
@@ -186,17 +187,19 @@ public:
         // so it can re-enter the cache or take other locks.
         std::vector<std::filesystem::path> evicted;
         while (resident_bytes_ + size > max_bytes_ && !lru_.empty()) {
-            const std::string victim_key = lru_.back();
-            auto vit = entries_.find(victim_key);
-            if (vit == entries_.end()) { lru_.pop_back(); continue; }
-            spdlog::info("cache: pre-evicting {} ({:.2f} MiB) to make room for {} ({:.2f} MiB)",
+            auto victim_it = pick_evict_victim_();          // baked (ephemeral) first
+            if (victim_it == lru_.end()) break;
+            auto vit = entries_.find(*victim_it);
+            if (vit == entries_.end()) { lru_.erase(victim_it); continue; }
+            spdlog::info("cache: pre-evicting {} ({:.2f} MiB)[{}] to make room for {} ({:.2f} MiB)",
                          vit->second.path.filename().string(),
                          vit->second.size_bytes / (1024.0 * 1024.0),
+                         vit->second.ephemeral ? "baked" : "clean",
                          path.filename().string(),
                          size / (1024.0 * 1024.0));
             evicted.push_back(vit->second.path);
             resident_bytes_ -= vit->second.size_bytes;
-            lru_.pop_back();
+            lru_.erase(victim_it);
             entries_.erase(vit);
         }
 
@@ -207,6 +210,7 @@ public:
             e.value      = value;
             e.size_bytes = size;
             e.lru_it     = lru_.begin();
+            e.ephemeral  = ephemeral;
             entries_[key] = std::move(e);
             resident_bytes_ += size;
         } catch (...) {
@@ -251,12 +255,13 @@ public:
         {
             std::lock_guard lock(mu_);
             while (resident_bytes_ > max_bytes_ && !lru_.empty()) {
-                const std::string victim_key = lru_.back();
-                auto vit = entries_.find(victim_key);
-                if (vit == entries_.end()) { lru_.pop_back(); continue; }
+                auto victim_it = pick_evict_victim_();       // baked (ephemeral) first
+                if (victim_it == lru_.end()) break;
+                auto vit = entries_.find(*victim_it);
+                if (vit == entries_.end()) { lru_.erase(victim_it); continue; }
                 evicted.push_back(vit->second.path);
                 resident_bytes_ -= vit->second.size_bytes;
-                lru_.pop_back();
+                lru_.erase(victim_it);
                 entries_.erase(vit);
             }
         }
@@ -328,6 +333,11 @@ private:
         std::shared_ptr<const T>               value;
         std::size_t                            size_bytes;
         typename std::list<std::string>::iterator lru_it;
+        // EPHEMERAL entries (baked LoRA checkpoint variants — single-user/
+        // single-prompt, low reuse value) are evicted BEFORE any non-ephemeral
+        // (clean checkpoint), regardless of LRU age. VITAL: a baked variant must
+        // never out-survive a clean checkpoint in the host cache.
+        bool                                   ephemeral = false;
     };
 
     struct InFlight {
@@ -337,6 +347,21 @@ private:
         std::shared_ptr<const T>  value;
         std::exception_ptr        error;
     };
+
+    // Next eviction victim (caller holds mu_): the OLDEST ephemeral entry if any
+    // exists (baked variants always go before clean checkpoints), else the oldest
+    // entry overall. lru_ is front=MRU … back=LRU, so scanning front→back the last
+    // ephemeral seen is the one closest to the LRU tail. Returns lru_.end() only
+    // when lru_ is empty.
+    typename std::list<std::string>::iterator pick_evict_victim_() {
+        auto victim = lru_.end();
+        for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+            auto e = entries_.find(*it);
+            if (e != entries_.end() && e->second.ephemeral) victim = it;
+        }
+        if (victim == lru_.end() && !lru_.empty()) victim = std::prev(lru_.end());
+        return victim;
+    }
 
     void fire_on_evict_out_of_lock(const std::vector<std::filesystem::path>& evicted) {
         OnEvict cb;

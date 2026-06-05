@@ -311,18 +311,6 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
         s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance()[0]);
     }
     s.output_pixels = stage.footprint_pixels();   // 0 for non-pixel-bounded stages
-    // At-output LoRA factors add GPU residency on top of UNet+activations; fold
-    // it into the fit footprint (pixel-equiv via the gate bpp) so the per-GPU
-    // fit gate never picks a card too small for the WHOLE job. Baked variants
-    // merge into the same-size UNet → no extra (already counted by the UNet).
-    if (s.output_pixels > 0) {
-        if (auto* gj = dynamic_cast<const GenerateJob*>(job.get())) {
-            const auto& gp = gj->params();
-            if (!gp.bake_loras && gp.lora_resident_bytes > 0)
-                s.output_pixels += static_cast<std::size_t>(
-                    static_cast<double>(gp.lora_resident_bytes) / vram_coeff::kSdxlUnetGateBpp);
-        }
-    }
     // One input per upstream OutputRef. We don't yet know which GPU
     // the producer Stage ran on (that wires when the runner records
     // each Stage's execution GPU on completion). For Step 2 assume

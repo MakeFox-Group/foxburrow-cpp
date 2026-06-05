@@ -380,8 +380,6 @@ int main(int argc, char** argv) {
     cfg.checkpoint_cache_bytes = static_cast<std::size_t>(ckpt_cache_gib) * 1024 * 1024 * 1024ULL;
     cfg.lora_cache_bytes       = static_cast<std::size_t>(lora_cache_gib) * 1024 * 1024 * 1024ULL;
     cfg.vae_cache_bytes        = static_cast<std::size_t>(vae_cache_gib)  * 1024 * 1024 * 1024ULL;
-    cfg.sdxl_lora_bake_threshold  = ini.caches.sdxl_lora_bake_threshold;
-    cfg.sdxl_lora_bake_safety     = ini.caches.sdxl_lora_bake_safety;
     cfg.sdxl_baked_evict_priority = ini.caches.sdxl_baked_evict_priority;
     if (!vaes_dir.empty()) cfg.vaes_dir = vaes_dir;
     cfg.vae_sdxl_default   = vae_sdxl_default;

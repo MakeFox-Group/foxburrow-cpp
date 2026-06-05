@@ -729,7 +729,10 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // Baked-LoRA variants get a stack-encoded label so the scheduler's residency
     // bonus / evict-protect only match same-stack jobs (clean → bare stem).
     const std::string label =
-        baked_label(g.params().model, g.params().bake_loras, g.params().baked_sig);
+        baked_label(g.params().model,
+                    g.params().loras.empty()
+                        ? std::string{}
+                        : canonical_stack_sig(g.params().loras));
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::SDXL, sk, label};
     };

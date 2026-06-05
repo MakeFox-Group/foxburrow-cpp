@@ -455,10 +455,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.checkpoint_gib = get_or<int>(*s, "checkpoint_gib", c.caches.checkpoint_gib);
         c.caches.lora_gib       = get_or<int>(*s, "lora_gib",       c.caches.lora_gib);
         c.caches.vae_gib        = get_or<int>(*s, "vae_gib",        c.caches.vae_gib);
-        c.caches.sdxl_lora_bake_threshold =
-            get_or<int>(*s, "sdxl_lora_bake_threshold", c.caches.sdxl_lora_bake_threshold);
-        c.caches.sdxl_lora_bake_safety =
-            get_or<double>(*s, "sdxl_lora_bake_safety", c.caches.sdxl_lora_bake_safety);
         c.caches.sdxl_baked_evict_priority =
             get_or<double>(*s, "sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
         c.caches.pinned_warm_gib = get_or<int>(*s, "pinned_warm_gib", c.caches.pinned_warm_gib);

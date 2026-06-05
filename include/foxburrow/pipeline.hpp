@@ -32,9 +32,9 @@ struct LoraRequest {
 std::string canonical_stack_sig(const std::vector<LoraRequest>& loras);
 
 // Residency/cache label for a checkpoint stem + (optional) baked stack:
-//   !bake or empty sig → stem                     (clean; byte-identical today)
-//   else               → stem#bake=<8 hex of hash(sig)>
-std::string baked_label(const std::string& stem, bool bake, const std::string& sig);
+//   empty sig → stem                     (clean; byte-identical today)
+//   else      → stem#bake=<8 hex of hash(sig)>
+std::string baked_label(const std::string& stem, const std::string& sig);
 
 // The single canonical request struct for a Generate job. Owned by
 // GenerateJob (see job.hpp). Populated by the HTTP/WS layer
@@ -66,19 +66,6 @@ struct GenerateParams {
     // ignored by Z-Image. Names are resolved by the dispatcher before pipeline.
     std::vector<LoraRequest> loras;
     std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> resolved_loras;
-
-    // Baked-LoRA decision (hybrid), computed ONCE at job creation as the single
-    // source of truth read by the dispatcher (cache key + bake) AND the
-    // decomposer (residency label) so they never disagree. bake_loras=true →
-    // SDXL bakes the stack into a cached checkpoint variant; baked_sig = the
-    // canonical "name:scale|…" of the stack (empty unless baking).
-    bool bake_loras = false;
-    std::string baked_sig;
-    // Σ LoRA file bytes (registry sizes). For the AT-OUTPUT path (not baked) this
-    // is the extra GPU residency the factors add on top of the UNet+activations,
-    // which the scheduler folds into the per-GPU placement fit check so it never
-    // picks a GPU too small to hold the whole job. 0 if no LoRAs / baked.
-    std::size_t lora_resident_bytes = 0;
 
     int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
     int height = 1024;

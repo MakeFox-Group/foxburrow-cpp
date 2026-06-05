@@ -982,9 +982,6 @@ void ws_handle_submit(WSSession& session,
             // resolution (hires_upscale scales the dims in the Z-Image
             // decomposer). No separate hires denoise pass exists, so the
             // pass-only params hires_steps / hires_upscaler are ignored.
-            // Hybrid baked-LoRA decision — set ONCE here so the cache key and
-            // the stage residency label (decomposer) agree.
-            dispatcher.decide_sdxl_bake(p);
             job = std::make_shared<foxburrow::GenerateJob>(
                 id_stem + "-gen",
                 family, std::move(p));
@@ -3222,9 +3219,6 @@ go.addEventListener('click', async () => {
                             // the dims in the Z-Image decomposer). No separate
                             // hires denoise pass exists, so the pass-only params
                             // hires_steps / hires_upscaler are ignored.
-                            // Hybrid baked-LoRA decision — set ONCE here so the
-                            // cache key and stage residency label agree.
-                            dispatcher.decide_sdxl_bake(p);
                             rest_job = std::make_shared<foxburrow::GenerateJob>(
                                 "rest-gen-" + std::to_string(::getpid()) + "-"
                                 + std::to_string(std::chrono::steady_clock::now()

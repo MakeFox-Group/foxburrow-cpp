@@ -307,7 +307,7 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
     // scheduler's residency bonus only rewards same-stack jobs) and a lower
     // evict priority (evicted before clean checkpoints — low reuse value).
     if (sdxl_ckpt_ && !sdxl_ckpt_->baked_lora_sig.empty()) {
-        e.label          = baked_label(label_, true, sdxl_ckpt_->baked_lora_sig);
+        e.label          = baked_label(label_, sdxl_ckpt_->baked_lora_sig);
         e.evict_priority = baked_evict_priority_;
     }
     return registry_->register_entry(std::move(e));

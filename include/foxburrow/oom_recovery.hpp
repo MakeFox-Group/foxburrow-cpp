@@ -70,11 +70,21 @@ inline void drain_cache(torch::Device device) {
 
 }  // namespace detail
 
+// `allow_eviction` (default true) controls whether phases 2/3 may evict
+// registry entries. Pass false when running recovery against a FOREIGN
+// device's registry from a thread that does not own that device's runner
+// (e.g. cross-GPU aux VAE decode / ESRGAN upscale): evicting that device's
+// in-flight UNet/CLIP/VAE from another thread is a data race / UAF on the
+// owning runner's live modules. With allow_eviction=false, on OOM the body
+// only drains the caching allocator (phase 1) and then propagates the OOM —
+// the caller is expected to fall back to a local (same-device) path where
+// eviction under the owning thread is safe.
 template <typename F>
 auto with_oom_recovery(torch::Device device,
                        VRAMRegistry& registry,
                        const std::unordered_set<VRAMRegistry::Token>& active,
-                       F&& body) -> decltype(body())
+                       F&& body,
+                       bool allow_eviction = true) -> decltype(body())
 {
     // Bound on individual recovery loops. The OUTER loop walks through
     // the escalation phases; the INNER loop bounds the per-entry
@@ -103,7 +113,8 @@ auto with_oom_recovery(torch::Device device,
             detail::drain_cache(device);
             return;
         }
-        if (registry.has_evictable(active)
+        if (allow_eviction
+            && registry.has_evictable(active)
             && per_entry_attempts < kPerEntryEvictionCap)
         {
             ++per_entry_attempts;
@@ -122,7 +133,7 @@ auto with_oom_recovery(torch::Device device,
                 return;
             }
         }
-        if (!teardown_once) {
+        if (allow_eviction && !teardown_once) {
             teardown_once = true;
             phase = 3;
             spdlog::error("[{}] OOM phase-3: HARD TEARDOWN — dropping all "

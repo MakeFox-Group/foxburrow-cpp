@@ -368,7 +368,7 @@ struct Interpreter {
                     marks_.push_back(stack_.size());
                     break;
 
-                case Op::BININT1:  push(c10::IValue(int64_t(*p_++))); break;
+                case Op::BININT1:  need(1); push(c10::IValue(int64_t(*p_++))); break;
                 case Op::BININT2: {
                     need(2);
                     uint16_t v;
@@ -549,6 +549,12 @@ struct Interpreter {
                     if (marks_.empty()) die("SETITEMS without MARK");
                     size_t mark = marks_.back();
                     marks_.pop_back();
+                    // Guard both the low side (mark==0 → mark-1 wraps to
+                    // SIZE_MAX → wild OOB read) and the high side (a stale
+                    // mark left above the current stack depth by an
+                    // intervening pop).
+                    if (mark < 1 || mark > stack_.size())
+                        die("SETITEMS with invalid mark");
                     auto& dict = stack_[mark - 1];
                     if (!std::holds_alternative<c10::IValue>(dict))
                         die("SETITEMS target not an IValue");
@@ -576,6 +582,12 @@ struct Interpreter {
                     if (marks_.empty()) die("APPENDS without MARK");
                     size_t mark = marks_.back();
                     marks_.pop_back();
+                    // Guard both the low side (mark==0 → mark-1 wraps to
+                    // SIZE_MAX → wild OOB read) and the high side (a stale
+                    // mark left above the current stack depth by an
+                    // intervening pop).
+                    if (mark < 1 || mark > stack_.size())
+                        die("APPENDS with invalid mark");
                     auto& lst = stack_[mark - 1];
                     if (!std::holds_alternative<c10::IValue>(lst))
                         die("APPENDS target not IValue");

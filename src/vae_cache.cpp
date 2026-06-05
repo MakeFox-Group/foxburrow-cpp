@@ -214,15 +214,26 @@ LoadedVAE VAECache::load_or_get_internal(
             // call, so `pool` (reserved_bytes — the step-1 admission
             // denominator) never shrank and the freed VAE didn't widen
             // available(). Fixed here.
+            bool erased = false;
             {
                 std::unique_lock wl(mu_);
                 auto it = by_key_.find(k);
                 if (it == by_key_.end()) return;
+                // Recheck under the lock: if a live caller adopted this module
+                // after the registry picked it as a victim (TOCTOU between the
+                // candidate-collection and this hook firing), DON'T erase — the
+                // module's tensors stay physically resident held by the live
+                // copy, so leaving the cache entry lets the next get() hit the
+                // still-resident module instead of reloading a second copy over
+                // PCIe. The verified-freed eviction loop credits 0 bytes for
+                // this no-op free, so the registry just moves on.
+                if (it->second.model.ptr().use_count() > 1) return;
                 spdlog::info("VAECache: registry-unload VAE on {} label='{}'",
                              k.device_str, it->second.label);
                 by_key_.erase(it);
+                erased = true;
             }
-            if (device.is_cuda()) {
+            if (erased && device.is_cuda()) {
                 c10::cuda::CUDAGuard g(device);
                 c10::cuda::CUDACachingAllocator::emptyCache();
             }
@@ -272,18 +283,14 @@ void VAECache::drop(const void* identity, const std::string& qualifier,
         std::shared_lock rl(mu_);
         for (const auto& [k, e] : by_key_) {
             if (k.identity == identity && k.qualifier == qualifier && k.device_str == dev) {
-                // use_count guard: if a live caller still holds this VAE module
-                // (an in-flight decode copy, or another ComponentManager
-                // sharing the pinned standalone VAE), DON'T drop it — unloading
-                // now would erase the cache entry + registry token while the
-                // tensors stay physically resident (held by the live copy),
-                // and the next get() would load a SECOND resident copy over
-                // PCIe (the double-resident-VAE bug). Leave it; the LRU evicts
-                // it later when it's genuinely idle (use_count == cache-only).
-                // The cache holds exactly one ref via Entry.model, so >1 means
-                // someone else is using it. Safe because step-1 pool accounting
-                // counts the still-resident bytes regardless.
-                if (e.model.ptr().use_count() > 1) continue;
+                // The authoritative use_count recheck happens INSIDE the
+                // registry-unload hook, under the same mu_ lock that erases the
+                // entry — that closes the TOCTOU window for both this drop()
+                // path and registry-driven eviction. Don't pre-check here under
+                // the shared lock (that window can race a concurrent get() that
+                // adopts the module after the check). Just route every matching
+                // entry to its unload hook (or erase directly if it has no
+                // token), and let the hook decide atomically whether to erase.
                 if (e.token != VRAMRegistry::kInvalidToken) toks.push_back(e.token);
                 else dead.push_back(k);
             }

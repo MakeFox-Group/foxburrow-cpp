@@ -173,7 +173,13 @@ torch::Tensor sdxl_vae_decode_to_image(
     report_active_stage(decode_device, PipelineStage::Decoding);
 
     torch::Tensor img;
-    if (decode_device == mgr.device()) {
+    // Local (same-device) VAE decode. Runs on mgr's own runner thread, so its
+    // OOM recovery (which may evict this device's registry entries) is safe.
+    // Used both for the direct local path AND as the fallback when a cross-GPU
+    // aux decode OOMs — cross-GPU recovery must NOT evict the sibling's
+    // in-flight modules from a foreign thread (data race / UAF), so it degrades
+    // to this local path instead.
+    auto do_local_decode = [&]() {
         auto vae_ref = mgr.get_vae();
         auto z_for_vae = (x_latent.to(torch::kFloat32) / kSDXLScalingFactor);
         spdlog::info("z_for_vae: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
@@ -239,6 +245,10 @@ torch::Tensor sdxl_vae_decode_to_image(
         }
         sdxl_tile_size = cur_T;       // for the "VAE decode: ..." log below
         sdxl_tile_batch = cur_B;
+    };
+
+    if (decode_device == mgr.device()) {
+        do_local_decode();
     } else {
         const auto t_xfer_start = std::chrono::steady_clock::now();
         auto x_latent_aux = x_latent.to(decode_device, /*non_blocking=*/true);
@@ -275,35 +285,70 @@ torch::Tensor sdxl_vae_decode_to_image(
             aux_registry->peaks(),
             StagePeakMeter::Key{"sdxl:vae_decode",
                                 hash_shape({sdxl_tile_size, aux_tile_batch})});
-        img = with_oom_recovery(
-            decode_device, *aux_registry,
-            std::unordered_set<VRAMRegistry::Token>{handle.token},
-            [&]{
-                return tiled_vae_decode(handle.model, z_for_vae,
-                                         sdxl_tile_size,
-                                         tile_overlap, aux_tile_batch);
-            });
-        if (decode_device.is_cuda()) {
-            c10::cuda::CUDAGuard g(decode_device);
-            torch::cuda::synchronize(decode_device.index());
+        bool aux_ok = false;
+        try {
+            // allow_eviction=false: this runs on mgr's runner thread but
+            // targets the SIBLING device's registry. Evicting that device's
+            // in-flight UNet/CLIP/VAE from this foreign thread is a data race /
+            // UAF on the sibling runner's live modules. So aux recovery only
+            // drains the caching allocator; on a real OOM it propagates and we
+            // fall back to a LOCAL decode (eviction under the owning thread is
+            // safe).
+            img = with_oom_recovery(
+                decode_device, *aux_registry,
+                std::unordered_set<VRAMRegistry::Token>{handle.token},
+                [&]{
+                    return tiled_vae_decode(handle.model, z_for_vae,
+                                             sdxl_tile_size,
+                                             tile_overlap, aux_tile_batch);
+                },
+                /*allow_eviction=*/false);
+            if (decode_device.is_cuda()) {
+                c10::cuda::CUDAGuard g(decode_device);
+                torch::cuda::synchronize(decode_device.index());
+            }
+            probe.sample();
+            aux_ok = true;
+        } catch (const std::exception& e) {
+            if (!is_cuda_oom(e)) throw;
+            spdlog::warn("vae-aux: decode OOM on sibling {} — falling back to "
+                         "LOCAL decode on {} (cross-GPU recovery must not evict "
+                         "the sibling's in-flight modules)",
+                         decode_device.str(), mgr.device().str());
+            if (decode_device.is_cuda()) {
+                c10::cuda::CUDAGuard g(decode_device);
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
         }
-        probe.sample();
 
-        // Transfer image back to the original device. Sync via the
-        // explicit device index — bare cudaDeviceSynchronize() targets
-        // the calling thread's current device which may not be the
-        // intended one in a multi-GPU process.
-        const auto t_back_start = std::chrono::steady_clock::now();
-        img = img.to(mgr.device(), /*non_blocking=*/true);
-        if (mgr.device().is_cuda()) {
-            c10::cuda::CUDAGuard g(mgr.device());
-            torch::cuda::synchronize(mgr.device().index());
+        if (aux_ok) {
+            // Transfer image back to the original device. Sync via the
+            // explicit device index — bare cudaDeviceSynchronize() targets
+            // the calling thread's current device which may not be the
+            // intended one in a multi-GPU process.
+            const auto t_back_start = std::chrono::steady_clock::now();
+            img = img.to(mgr.device(), /*non_blocking=*/true);
+            if (mgr.device().is_cuda()) {
+                c10::cuda::CUDAGuard g(mgr.device());
+                torch::cuda::synchronize(mgr.device().index());
+            }
+            const auto ms_back = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_back_start).count();
+            spdlog::info("vae-aux: image {:.1f} MiB transferred {} → {} in {:.1f} ms",
+                         (img.numel() * img.element_size()) / (1024.0 * 1024.0),
+                         decode_device.str(), mgr.device().str(), ms_back);
+        } else {
+            // Local fallback: pre-evict this device's components and reserve
+            // VRAM for the VAE activations on mgr's own thread (safe), then
+            // run the local decode which produces `img` already on mgr.device().
+            decode_device = mgr.device();
+            for (auto tok : pre_evict_tokens) {
+                mgr.registry().unload(tok);
+            }
+            vram_hold = mgr.ensure_vram_for_stage(predicted_vae_activations,
+                                                  {ComponentKind::VAE});
+            do_local_decode();
         }
-        const auto ms_back = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_back_start).count();
-        spdlog::info("vae-aux: image {:.1f} MiB transferred {} → {} in {:.1f} ms",
-                     (img.numel() * img.element_size()) / (1024.0 * 1024.0),
-                     decode_device.str(), mgr.device().str(), ms_back);
     }
     auto vae_t1 = std::chrono::steady_clock::now();
     spdlog::info("VAE decode: {} ms (tile={}lat={}px, overlap={}, tile_batch={})",

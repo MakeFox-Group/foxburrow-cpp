@@ -37,7 +37,13 @@ void DemandTracker::attach(EventBus& bus) {
 }
 
 void DemandTracker::detach() {
-    if (bus_ && sub_) bus_->unsubscribe(sub_);
+    if (bus_ && sub_) {
+        bus_->unsubscribe(sub_);
+        // Drain any dispatch already queued with our [this] callback so it
+        // cannot run after detach (queued lambdas snapshot the callback
+        // before unsubscribe and run regardless of later detach).
+        bus_->flush();
+    }
     bus_ = nullptr;
     sub_ = 0;
 }

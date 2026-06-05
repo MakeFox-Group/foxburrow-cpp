@@ -68,9 +68,9 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
         // PERSISTENT workspace reservation so generation admission leaves this
         // much physically free on this card. After the first tag job the
         // reservation guarantees no further tagger OOM; the first job is
-        // covered by with_oom_recovery (the backstop below). No guessed
-        // constant — the tagger's fixed-size input makes the measured peak
-        // stable. (Concurrency only inflates the reading → still safe.)
+        // covered by the drain-only retry below. No guessed constant — the
+        // tagger's fixed-size input makes the measured peak stable.
+        // (Concurrency only inflates the reading → still safe.)
         namespace cca = c10::cuda::CUDACachingAllocator;
         const int didx = device.index();
         std::size_t before = 0;
@@ -79,9 +79,32 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
             before = cca::getDeviceStats(didx).allocated_bytes[0].current;
             cca::resetPeakStats(didx);
         }
-        probs = with_oom_recovery(device, *reg, /*active=*/{}, [&] {
+        // The WS tag path runs this forward on the tagger thread-pool, NOT the
+        // device's GpuRunner — concurrently with whatever generation is running
+        // on the same card. So OOM recovery here must NEVER evict registry
+        // entries: those belong to a concurrent generation on the owning runner
+        // thread, and tearing down its in-flight UNet/CLIP/VAE from this foreign
+        // thread is a cross-thread data race / UAF on the live torch modules.
+        // Instead, on OOM only drain THIS forward's own caching-allocator
+        // blocks and retry once; if it still OOMs, the tag fails cleanly (never
+        // dragging down an in-flight generation). The pinned-workspace
+        // reservation below keeps generation admission leaving room so this
+        // drain-only path essentially never has to fail.
+        auto tag_body = [&] {
             return tagger->forward_image(img_hwc, device, c10::kHalf);
-        });
+        };
+        try {
+            probs = tag_body();
+        } catch (const c10::OutOfMemoryError&) {
+            { c10::cuda::CUDAGuard g(device);
+              cca::emptyCache(); }
+            probs = tag_body();   // one retry after drain; propagate if it OOMs again
+        } catch (const c10::Error& e) {
+            if (!is_cuda_oom(e)) throw;
+            { c10::cuda::CUDAGuard g(device);
+              cca::emptyCache(); }
+            probs = tag_body();
+        }
         {
             c10::cuda::CUDAGuard g(device);
             torch::cuda::synchronize(didx);

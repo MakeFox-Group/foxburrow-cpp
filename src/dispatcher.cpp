@@ -451,8 +451,30 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                         torch::cuda::synchronize(w->device.index());
                         auto dummy = torch::zeros({64, 64, 4},
                             torch::TensorOptions().dtype(at::kByte).device(torch::kCPU));
+                        // Measure the tagger forward's transient peak HERE, at
+                        // startup on an empty card, and reserve it as pinned
+                        // workspace so generation admission leaves room from the
+                        // very first WS tag request. Without this, the FIRST tag
+                        // on a busy card had no carved-out headroom; run_tag's
+                        // recovery is now drain-only (never evicts a peer's live
+                        // modules — that was a cross-thread UAF), so leaving room
+                        // up front is what keeps the drain-only path from failing.
+                        // JTP-3 pads its sequence to a constant max_seq_len, so
+                        // even a 64×64 dummy exercises the constant transformer
+                        // peak. image_ops.cpp ratchets this further upward later.
+                        namespace cca = c10::cuda::CUDACachingAllocator;
+                        const int didx = w->device.index();
+                        const std::size_t before =
+                            cca::getDeviceStats(didx).allocated_bytes[0].current;
+                        cca::resetPeakStats(didx);
                         (void)tagger->forward_image(dummy, w->device, c10::kHalf);
                         torch::cuda::synchronize(w->device.index());
+                        const std::size_t peak =
+                            cca::getDeviceStats(didx).allocated_bytes[0].peak;
+                        if (peak > before && w->vram) {
+                            const std::size_t ws = peak - before;
+                            w->vram->reserve_pinned_workspace(ws + ws / 10);
+                        }
                     }
                     w->tagger_models_loaded.insert(m);
                     spdlog::info("dispatcher: tagger '{}' ready on {} (warmup done)",

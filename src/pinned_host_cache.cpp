@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace foxburrow {
 
@@ -55,9 +56,22 @@ void PinnedHostCache::attach(EventBus& bus, DemandTracker* tracker) {
     sub_demand_ = bus.subscribe<DemandUpdated>(
         [this](const DemandUpdated&) {
             std::lock_guard lk(mu_);
-            for (auto& [_, p] : primaries_) {
+            // Snapshot the source_ids of unmirrored primaries FIRST, then
+            // process them by key. maybe_install_mirror_locked releases mu_
+            // mid-call (should_mirror takes mu_ itself), during which a
+            // concurrent register_primary (insert → rehash) or
+            // unregister_primary (erase) on a loader/destructor thread can
+            // invalidate any live primaries_ iterator/reference. A snapshot
+            // of keys + an O(1) re-find inside the callee avoids holding an
+            // iterator or reference across the unlock window.
+            std::vector<const void*> ids;
+            ids.reserve(primaries_.size());
+            for (const auto& [id, p] : primaries_) {
                 if (p.mirror.ptr) continue;     // already mirrored
-                maybe_install_mirror_locked(p);
+                ids.push_back(id);
+            }
+            for (const void* id : ids) {
+                maybe_install_mirror_locked(id);
             }
         });
     sub_added_ = bus.subscribe<PinnedMirrorAdded>(
@@ -116,6 +130,10 @@ void PinnedHostCache::detach() {
         if (sub_evicted_)  bus_->unsubscribe(sub_evicted_);
         if (sub_pressure_) bus_->unsubscribe(sub_pressure_);
         if (sub_demand_)   bus_->unsubscribe(sub_demand_);
+        // Drain any dispatch already queued with our [this] callbacks so none
+        // can run after detach (queued lambdas snapshot the callback before
+        // unsubscribe and run regardless of later detach).
+        bus_->flush();
     }
     sub_added_ = sub_evicted_ = sub_pressure_ = sub_demand_ = 0;
     bus_     = nullptr;
@@ -282,25 +300,35 @@ void PinnedHostCache::release_mirror(const std::string& label,
                  label, b / (1024.0 * 1024.0), node);
 }
 
-bool PinnedHostCache::maybe_install_mirror_locked(Primary& p) {
+bool PinnedHostCache::maybe_install_mirror_locked(const void* source_id) {
     // mu_ already held. Returns true if a mirror was installed.
-    if (!p.pool || !p.primary_ptr || p.bytes == 0 || p.label.empty()) {
+    //
+    // Keyed by source_id (the primaries_ map key) so that NO reference or
+    // iterator into primaries_ is held across the mu_.unlock() window
+    // below. The element is re-found by key (O(1), unaffected by rehash)
+    // after the lock is reacquired; if a concurrent unregister_primary
+    // erased it in the meantime, the re-find simply misses and we bail.
+    auto it0 = primaries_.find(source_id);
+    if (it0 == primaries_.end()) return false;
+    const Primary& p0 = it0->second;
+    if (!p0.pool || !p0.primary_ptr || p0.bytes == 0 || p0.label.empty()) {
         return false;
     }
-    if (p.mirror.ptr) return false;
+    if (p0.mirror.ptr) return false;
 
     int other_node = -1;
     for (int n : numa::active_nodes()) {
-        if (n != p.current_node) { other_node = n; break; }
+        if (n != p0.current_node) { other_node = n; break; }
     }
     if (other_node < 0) return false;
 
     // Demand threshold check — release mu_ briefly because
-    // should_mirror takes mu_ itself. Use a local copy of the relevant
-    // fields and reacquire.
-    const std::string label_copy = p.label;
-    const int   current_copy = p.current_node;
-    const std::size_t bytes_copy = p.bytes;
+    // should_mirror takes mu_ itself. Snapshot the relevant fields by
+    // value first (it0/p0 will be dangling after the unlock) and
+    // reacquire. Nothing below this point may touch it0/p0.
+    const std::string label_copy   = p0.label;
+    const int         current_copy = p0.current_node;
+    const std::size_t bytes_copy   = p0.bytes;
     mu_.unlock();
     bool ok;
     try {
@@ -309,16 +337,9 @@ bool PinnedHostCache::maybe_install_mirror_locked(Primary& p) {
     mu_.lock();
     if (!ok) return false;
 
-    // p reference may have been invalidated under the released lock if
-    // another thread erased it — re-find by primary_ptr (the source_id
-    // map key isn't visible here; iterate over primaries_ to re-match).
-    auto fresh = primaries_.end();
-    for (auto it = primaries_.begin(); it != primaries_.end(); ++it) {
-        if (it->second.primary_ptr == p.primary_ptr
-         && it->second.label       == p.label) {
-            fresh = it; break;
-        }
-    }
+    // The element may have been invalidated/erased under the released
+    // lock. Re-find by the stable map key (NOT by a stale reference).
+    auto fresh = primaries_.find(source_id);
     if (fresh == primaries_.end()) return false;
     if (fresh->second.mirror.ptr) return false;   // raced
 
@@ -360,8 +381,10 @@ void PinnedHostCache::register_primary(const std::string& label,
     p.pool         = pool;   // may be nullptr → mirror install will skip
     primaries_[source_id] = p;
     // Immediate-mirror path: if demand is already high AND pool present,
-    // install now. maybe_install_mirror_locked guards on pool itself.
-    maybe_install_mirror_locked(primaries_[source_id]);
+    // install now. maybe_install_mirror_locked guards on pool itself and
+    // re-finds by source_id after its internal unlock window (so it is
+    // safe even if another thread mutates primaries_ meanwhile).
+    maybe_install_mirror_locked(source_id);
 }
 
 void PinnedHostCache::unregister_primary(const std::string& label,

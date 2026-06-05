@@ -47,6 +47,10 @@ void SchedulerDriver::stop() {
     if (sub_stage_ready_)   events_.unsubscribe(sub_stage_ready_);
     if (sub_gpu_ready_)     events_.unsubscribe(sub_gpu_ready_);
     if (sub_gpu_online_)    events_.unsubscribe(sub_gpu_online_);
+    // Drain any dispatch already queued with our [this] wake callback so it
+    // cannot run after `this` is destroyed (queued lambdas snapshot the
+    // callback before unsubscribe and run regardless of later detach).
+    events_.flush();
     sub_job_submitted_ = sub_stage_ready_ = sub_gpu_ready_ = sub_gpu_online_ = 0;
     runners_.clear();   // joins each runner thread
 }

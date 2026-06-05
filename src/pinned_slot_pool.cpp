@@ -183,6 +183,21 @@ void PinnedSlotPool::warm_fn_() {
     int current_node = -1;
     for (std::size_t i = 0; i < warm_n; ++i) {
         const int target_node = node_for[i];
+        // CLAIM the slot (allocating=true) under mu_ BEFORE the slow
+        // cudaHostAlloc, mirroring the grow path (acquire) and the
+        // maintainer. Without this, a concurrent acquire() grow scan
+        // (which tests !allocated && !allocating) could pick this same
+        // reserved slot during the multi-second alloc window, alloc a
+        // SECOND buffer for it, and then warm would clobber the pool
+        // entry's ptr — orphaning (permanently leaking) one pinned-host
+        // buffer. Skip if acquire() already backed/claimed this index in
+        // a reverse interleave so we never double-alloc or clobber it.
+        {
+            std::lock_guard lg(mu_);
+            if (slots_[i].allocated || slots_[i].allocating) continue;
+            slots_[i].allocating = true;
+        }
+
         if (target_node != current_node) {
             // Rebind thread to the target NUMA node so first-touch lands
             // the cudaHostAlloc pages on that node's memory controller.
@@ -196,26 +211,26 @@ void PinnedSlotPool::warm_fn_() {
 
         void* p = nullptr;
         const auto ti = std::chrono::steady_clock::now();
-        if (auto err = cudaHostAlloc(&p, slot_bytes_, cudaHostAllocPortable);
-            err != cudaSuccess)
-        {
-            spdlog::warn("pinned_pool[{}]: cudaHostAlloc slot {} (node {}) failed: {} — "
-                         "stopping initial warm with {} of {} initial slots done "
-                         "(acquire will grow lazily / fall back to ad-hoc)",
-                         name_, i, target_node, cudaGetErrorString(err),
-                         i, warm_n);
-            warm_complete_.store(true, std::memory_order_release);
-            cv_.notify_all();
-            foxburrow::numa::unbind_thread();
-            return;
-        }
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - ti).count();
+        auto err = cudaHostAlloc(&p, slot_bytes_, cudaHostAllocPortable);
         {
             std::lock_guard lg(mu_);
+            slots_[i].allocating = false;
+            if (err != cudaSuccess) {
+                spdlog::warn("pinned_pool[{}]: cudaHostAlloc slot {} (node {}) failed: {} — "
+                             "stopping initial warm with {} of {} initial slots done "
+                             "(acquire will grow lazily / fall back to ad-hoc)",
+                             name_, i, target_node, cudaGetErrorString(err),
+                             i, warm_n);
+                warm_complete_.store(true, std::memory_order_release);
+                cv_.notify_all();
+                foxburrow::numa::unbind_thread();
+                return;
+            }
             slots_[i].ptr = p;
             slots_[i].allocated = true;
         }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - ti).count();
         cv_.notify_all();
         spdlog::info("pinned_pool[{}]: slot {} (node {}) ready ({:.2f} GiB in {} ms)",
                      name_, i, target_node, gib_per_slot, ms);

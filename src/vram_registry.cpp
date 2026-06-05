@@ -456,7 +456,6 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
             if (!c.pinned && !c.hard_active && c.soft_active) ordered.push_back(&c);
     };
 
-    const std::size_t live0 = device_live_bytes(device_);
     std::size_t freed = 0;       // allocator-confirmed logical release (live delta)
     std::vector<std::string> evicted_stale, evicted_soft;
     bool soft_warned = false;
@@ -476,11 +475,27 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
                          device_.str(), freed / (1024.0 * 1024.0),
                          bytes_needed / (1024.0 * 1024.0));
         }
+        // Credit by the MEASURED per-victim live delta, not declared bytes —
+        // but bound that delta to THIS victim's own window AND clamp it to
+        // [0, declared bytes]. `allocated_bytes` is a process-global per-device
+        // counter; the cross-GPU VAE/upscaler aux handoff and the scheduler's
+        // placement reserve_for both alloc/free on this device WITHOUT holding
+        // admission_mu_, so a single global before/after snapshot would be
+        // polluted by sibling activity: a concurrent free inflates the delta
+        // (loop stops early → under-eviction → later OOM), a concurrent alloc
+        // sinks it negative-clamped (loop over-evicts the whole card). Measuring
+        // around each unload and clamping to the victim's own declared bytes
+        // bounds both: a foreign free can't credit more than this victim owned
+        // (clamp high), a foreign alloc can't drive the credit below zero (clamp
+        // low), and the self-heal still works — a stale-holder unload that frees
+        // nothing shows a ~0 delta and the loop moves to the next victim.
+        const std::size_t live_before = device_live_bytes(device_);
         unload(c->token);                       // drops the holder → live falls
         (c->soft_active ? evicted_soft : evicted_stale).push_back(c->label);
-        // Credit by MEASURED live delta, not declared bytes.
-        const std::size_t live_now = device_live_bytes(device_);
-        freed = (live0 > live_now) ? (live0 - live_now) : 0;
+        const std::size_t live_after = device_live_bytes(device_);
+        const std::size_t delta = (live_before > live_after)
+                                      ? (live_before - live_after) : 0;
+        freed += std::min(delta, c->bytes);     // bounded, monotonic accumulate
     }
 
     // Return the freed blocks to the driver in one shot so `pool`

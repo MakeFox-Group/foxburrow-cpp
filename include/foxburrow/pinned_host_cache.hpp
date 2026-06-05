@@ -161,8 +161,14 @@ private:
     std::unordered_map<const void*, Primary> primaries_;
 
     // Internal: call should_mirror + acquire + copy + publish under mu_
-    // already held. Returns true if a mirror was installed.
-    bool maybe_install_mirror_locked(Primary& p);
+    // already held. Keyed by the primaries_ map key (source_id) rather
+    // than a Primary& so that no reference/iterator into primaries_ is
+    // held across the mu_ unlock window inside (should_mirror reacquires
+    // mu_, during which a concurrent register_/unregister_primary on a
+    // loader/destructor thread can rehash/erase the map). The element is
+    // re-found by key after the lock is reacquired. Returns true if a
+    // mirror was installed.
+    bool maybe_install_mirror_locked(const void* source_id);
 };
 
 }  // namespace foxburrow

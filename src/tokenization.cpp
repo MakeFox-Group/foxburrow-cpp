@@ -744,13 +744,17 @@ std::vector<PromptChunk> build_chunks(
                         if (cur_tokens[j] == comma_id) { back_idx = j; break; }
                     }
                 }
-                // A1111 only backtracks to the last comma when the tail after
-                // it is within opts.comma_padding_backtrack (default 20) tokens;
-                // a comma further back than that is left split at the chunk
-                // boundary. Match that so multi-chunk prompts break identically.
+                // A1111/Forge only backtracks to the last comma when the tail
+                // after it is within opts.comma_padding_backtrack (default 20)
+                // tokens; a comma further back is left split at the boundary.
+                // Forge's predicate is `len(chunk.tokens) - last_comma <= 20`
+                // (sd_hijack_clip.py), where last_comma is the comma's index and
+                // len == chunk_length (75) at overflow — i.e. NO `-1`. Match it
+                // exactly so multi-chunk prompts break identically (foxburrow had
+                // an off-by-one: it fired for a comma at index >=54 vs Forge >=55).
                 constexpr int kCommaPaddingBacktrack = 20;
                 if (back_idx >= 0 && back_idx + 1 < static_cast<int>(cur_tokens.size())
-                    && (static_cast<int>(cur_tokens.size()) - 1 - back_idx) <= kCommaPaddingBacktrack) {
+                    && (static_cast<int>(cur_tokens.size()) - back_idx) <= kCommaPaddingBacktrack) {
                     // Split: keep [0..back_idx] in current chunk, move rest to next.
                     std::vector<int32_t> spill_t(cur_tokens.begin() + back_idx + 1, cur_tokens.end());
                     std::vector<float>   spill_w(cur_weights.begin() + back_idx + 1, cur_weights.end());

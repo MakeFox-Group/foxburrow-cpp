@@ -232,11 +232,14 @@ RegionalPromptResult parse_regional_prompt(const std::string& positive,
         add_region(body, 0.0f, 0.0f, 1.0f, 1.0f);
     }
 
-    // Append the ADDCOMM common text to every region.
+    // Prepend the ADDCOMM common text to every region — matches Forge's
+    // sd-webui-regional-prompter (comadder: ppl[i] = ppl[0] + ", " + ppl[i]).
+    // Common-first keeps it from truncating past 77 tokens and gives it the
+    // leading-token weight, exactly as the old Forge worker did.
     if (!common.empty()) {
         for (auto& r : out.regions) {
             if (trim(r.prompt).empty()) r.prompt = common;
-            else                        r.prompt = r.prompt + ", " + common;
+            else                        r.prompt = common + ", " + r.prompt;
         }
     }
 

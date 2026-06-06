@@ -343,6 +343,14 @@ private:
         Dispatcher* parent;
     };
 
+    // Static SDXL activation-budget pixel ceiling for ONE worker, gated on the
+    // given op tag. Shared by pixel_limits() (max across cards) and
+    // worker_generate_pixels() (one card) so there's one coefficient home +
+    // one budget formula. Caller must hold w.gpu_mu (shared). Returns 0 if the
+    // card can't host SDXL or denies the op.
+    static std::size_t worker_pixel_ceiling_locked(const Worker& w,
+                                                   const char* op_tag);
+
 public:
     // Install a callback fired whenever something happens that
     // would warrant a status_update push (worker quarantined,
@@ -532,6 +540,15 @@ public:
         std::size_t generate_hires_pixels = 0;
     };
     PixelLimits pixel_limits() const;
+
+    // Per-card SDXL generate pixel ceiling — the same static activation-budget
+    // math pixel_limits() maximises across cards, but for ONE worker (by
+    // POSITION in worker_statuses()/worker order, i.e. workers_[i]). Used to
+    // enrich the per-GPU snapshot entry with an honest per-card max_pixels
+    // (a routing hint), instead of advertising the fleet-wide maximum on every
+    // card. Returns 0 if the card can't host SDXL at all, the op is denied, or
+    // the index is out of range / the card is warming up.
+    std::size_t worker_generate_pixels(int worker_index) const;
 
     // ----- Model residency tracker (phase 4 of the operator-level
     // scheduler rewrite). The placement engine (phase 5) calls

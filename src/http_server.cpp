@@ -59,6 +59,167 @@ using tcp = asio::ip::tcp;
 namespace {
 
 // ===========================================================================
+// Lane admission occupancy (slot accounting).
+//
+// A job consumes a lane slot the instant it is ADMITTED (after the capacity
+// check passes at either submit path) and releases it at its terminal. The
+// SAME key set used to admit is stored here keyed by job id so release can't
+// drift even if the job's derived caps would change. Keys are:
+//   - ["tag"]                         for tag jobs (own lane, tagger thread)
+//   - ["main_lane", "<cap>"]          for everything else, where <cap> is the
+//     family/kind capability ("sdxl", "zimage", "flux2", "sd15", "upscale",
+//     "bgremove", "vlm") plus its "_hires" variant when the job is hires.
+//
+// busy = lane_occupancy(key); the WS slot snapshot reports total − busy.
+// Tag (WS) runs off the EventBus entirely, so it admits/releases inline; every
+// other path releases from the JobDone/JobFailed/JobCancelled handlers.
+
+std::mutex                                                  g_lane_keys_mu;
+std::unordered_map<std::string, std::vector<std::string>>  g_lane_keys_by_job;
+
+// Side map: job id → the set of GPU indices any of its work (the atomic Job or
+// any of its composite Stages) has executed on. Populated from the JobAssigned
+// (atomic placement) and StageStarted (composite stage begins on its GPU)
+// events and cleared at the job's terminal. Used by the GpuOffline handler to
+// fail EVERY job touching a downed GPU — composite Generate jobs aren't
+// pinned_gpu()-pinned, so pinned_gpu() alone misses their stages and would leak
+// the admission slot when the card faults mid-job.
+std::mutex                                                  g_job_gpus_mu;
+std::unordered_map<std::string, std::unordered_set<int>>   g_job_gpus;
+
+// Record that `job_id` has work assigned to `gpu_index`.
+void note_job_gpu(const std::string& job_id, int gpu_index) {
+    if (gpu_index < 0) return;
+    std::lock_guard<std::mutex> lk(g_job_gpus_mu);
+    g_job_gpus[job_id].insert(gpu_index);
+}
+
+// Drop the GPU-assignment record for `job_id` (called at every terminal).
+void forget_job_gpu(const std::string& job_id) {
+    std::lock_guard<std::mutex> lk(g_job_gpus_mu);
+    g_job_gpus.erase(job_id);
+}
+
+// Jobs (Assigned/Running) that have any work on `gpu_index`.
+std::vector<std::string> jobs_on_gpu(int gpu_index) {
+    std::vector<std::string> ids;
+    std::lock_guard<std::mutex> lk(g_job_gpus_mu);
+    for (const auto& [id, gpus] : g_job_gpus) {
+        if (gpus.count(gpu_index)) ids.push_back(id);
+    }
+    return ids;
+}
+
+// Derive the lane keys for a job from its kind (+ family/hires for generate).
+// `admit_kind` is the kind with img2img folded into "generate".
+std::vector<std::string> lane_keys_for_job(const std::string& admit_kind,
+                                           const foxburrow::Job* job) {
+    if (admit_kind == "tag") return {"tag"};
+
+    std::string cap;
+    bool hires = false;
+    if (admit_kind == "generate") {
+        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(job)) {
+            cap   = std::string(foxburrow::family_to_string(gj->family()));
+            hires = gj->params().hires_upscale > 1.0f;
+        }
+    } else if (admit_kind == "upscale") {
+        cap = "upscale";
+    } else if (admit_kind == "bgremove") {
+        cap = "bgremove";
+    } else if (admit_kind == "caption") {
+        cap = "vlm";
+    }
+
+    std::vector<std::string> keys;
+    keys.push_back("main_lane");
+    if (!cap.empty()) {
+        keys.push_back(cap);
+        if (hires) keys.push_back(cap + "_hires");
+    }
+    return keys;
+}
+
+// Admit: consume the lane slots and remember the keys under this job id.
+void lane_admit_job(const std::string& job_id,
+                    std::vector<std::string> keys) {
+    foxburrow::global_traffic_stats().lane_admit(keys);
+    std::lock_guard<std::mutex> lk(g_lane_keys_mu);
+    g_lane_keys_by_job[job_id] = std::move(keys);
+}
+
+// Release: pop the stored keys for this job id and release the slots. A
+// no-op if the job never admitted (e.g. tag jobs, which release inline).
+// Always drops the GPU-assignment record too, so a terminal can never leave a
+// stale entry the GpuOffline path would re-fail.
+void lane_release_job(const std::string& job_id) {
+    forget_job_gpu(job_id);
+    std::vector<std::string> keys;
+    {
+        std::lock_guard<std::mutex> lk(g_lane_keys_mu);
+        auto it = g_lane_keys_by_job.find(job_id);
+        if (it == g_lane_keys_by_job.end()) return;
+        keys = std::move(it->second);
+        g_lane_keys_by_job.erase(it);
+    }
+    foxburrow::global_traffic_stats().lane_release(keys);
+}
+
+// Total slots for a lane key: "main_lane" / "tag" map to the main-lane count
+// (Tag is its own serialised lane, one per worker carrying the cap); every
+// other key is a per-capability count. Mirrors build_slots_json's `total`
+// derivation so the admission gate and the snapshot agree on capacity.
+std::size_t lane_total_for_key(foxburrow::Dispatcher& dispatcher,
+                               const std::string& key) {
+    if (key == "main_lane") return dispatcher.total_main_lane();
+    return dispatcher.total_for_capability(key);
+}
+
+// Admission slot gate: given the lane keys a job WOULD consume, return the
+// first key whose lane is full (free = total − busy <= 0), or empty if every
+// lane has a free slot. busy is the live admission occupancy; the same key set
+// is consumed on admit, so checking it here is the exact pre-admit free test.
+std::string lane_full_key(foxburrow::Dispatcher& dispatcher,
+                          const std::vector<std::string>& keys) {
+    auto& stats = foxburrow::global_traffic_stats();
+    for (const auto& key : keys) {
+        const std::size_t total = lane_total_for_key(dispatcher, key);
+        const std::size_t busy  = stats.lane_occupancy(key);
+        if (busy >= total) return key;
+    }
+    return {};
+}
+
+// Build the per-lane slot snapshot: {total, busy, free} for "main_lane" and
+// each per-capability lane. total comes from the Dispatcher (healthy capable
+// workers, ignoring busy state); busy is the live admission occupancy; free is
+// total − busy clamped at 0. This is the authoritative slot table the bot
+// mirrors — emitted in both the welcome frame and every status_update, plus
+// the /api/v1/status REST snapshot. The cap set MUST stay consistent with the
+// lane keys minted in lane_keys_for_job (family_to_string caps + "_hires").
+nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
+    auto& stats = foxburrow::global_traffic_stats();
+    auto entry = [&](const std::string& key, std::size_t total) {
+        const std::size_t busy = stats.lane_occupancy(key);
+        nlohmann::json e;
+        e["total"] = total;
+        e["busy"]  = busy;
+        e["free"]  = (total > busy) ? (total - busy) : std::size_t{0};
+        return e;
+    };
+    nlohmann::json slots;
+    slots["main_lane"] = entry("main_lane", dispatcher.total_main_lane());
+    // Same cap set as max_concurrent_caps/total_caps in status_snapshot_json.
+    for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
+                            "zimage", "zimage_hires",
+                            "flux2", "flux2_hires", "upscale",
+                            "bgremove", "vlm"}) {
+        slots[cap] = entry(cap, dispatcher.total_for_capability(cap));
+    }
+    return slots;
+}
+
+// ===========================================================================
 // WebSocket support.
 //
 // Protocol (server ↔ client, JSON text frames):
@@ -362,9 +523,9 @@ private:
 // StatusBroadcaster — pushes the canonical capacity snapshot to all sessions
 // subscribed to the `status` topic. Two trigger sources:
 //   1. dirty-flag (notify_dirty()), fired on every state transition that
-//      affects in_flight / max_concurrent / residency; debounced to a
-//      minimum 100ms inter-push interval so a flurry of state changes
-//      coalesces to a single frame.
+//      affects in_flight / max_concurrent / residency; pushed IMMEDIATELY
+//      (no debounce) — the snapshot is the bot's authoritative slot table,
+//      so any coalescing delay would let occupancy go stale across the WS.
 //   2. heartbeat (every 5s), so a freshly-connected client always sees a
 //      recent snapshot regardless of activity.
 //
@@ -407,8 +568,8 @@ public:
         running_ = false;
     }
 
-    // Wake the loop for an immediate (debounced) push. Cheap; safe to call
-    // from any thread including the JobStore event callback path.
+    // Wake the loop for an immediate push. Cheap; safe to call from any
+    // thread including the JobStore event callback path.
     void notify_dirty() {
         std::lock_guard<std::mutex> lk(mu_);
         dirty_ = true;
@@ -883,6 +1044,12 @@ void ws_handle_submit(WSSession& session,
             std::const_pointer_cast<WSSession>(session.shared_from_this());
         const int dev_index = dev->index();
         const std::string rq = req_id;
+        // WS tag runs off the tagger pool, not the WorkQueue/EventBus — so it
+        // admits + releases its own "tag" lane slot inline (the EventBus
+        // terminal handlers never fire for it). Release sits right after run()
+        // so a client disconnect (the wsess.lock() early-return below) can't
+        // leak the slot.
+        global_traffic_stats().lane_admit({"tag"});
         asio::post(tagger_pool().get_executor(),
             [wsess, tagjob, dev_index, rq]() {
                 std::string error;
@@ -891,6 +1058,7 @@ void ws_handle_submit(WSSession& session,
                     tagjob->run(foxburrow::Gpus::instance()[dev_index]);
                 } catch (const std::exception& e) { error = e.what(); }
                 catch (...) { error = "tagger forward failed"; }
+                global_traffic_stats().lane_release({"tag"});
                 auto s = wsess.lock();
                 if (!s) return;   // client disconnected; drop quietly
                 nlohmann::json meta;
@@ -1033,7 +1201,30 @@ void ws_handle_submit(WSSession& session,
         }
     }
 
+    // Slot-occupancy hard reject — the authoritative real-time gate. Reject if
+    // ANY lane this job would consume (main_lane and/or its cap/_hires lane) is
+    // already full per the live admission occupancy. Kept ALONGSIDE the
+    // no_idle_gpu check above during the bot transition (the bot understands
+    // no_idle_gpu today; no_free_slots is the new signal). The keys are computed
+    // once here and reused verbatim for the admit below so the gate and the
+    // consume can't drift.
+    const std::vector<std::string> lane_keys =
+        lane_keys_for_job(admit_kind, job.get());
+    if (const std::string full = lane_full_key(dispatcher, lane_keys);
+        !full.empty()) {
+        err("no_free_slots",
+            "no free slot for lane '" + full + "' — every "
+            + std::to_string(lane_total_for_key(dispatcher, full))
+            + " slot(s) busy; retry when status_update.slots['" + full
+            + "'].free > 0");
+        return;
+    }
+
     const std::string id = job->id();
+    // Capacity check passed → the job is admitted. Consume its lane slots
+    // (released at the terminal in the JobDone/JobFailed/JobCancelled
+    // handlers). Same keys the gate above tested.
+    lane_admit_job(id, lane_keys);
     // Register THIS session as the submitter so result_ready routes
     // back point-to-point.
     WSManager::get().register_submitter(
@@ -1103,6 +1294,10 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     }
     out["max_concurrent_caps"] = std::move(cap_caps);
     out["total_caps"]          = std::move(cap_totals);
+
+    // Authoritative per-lane slot table {total, busy, free}. busy = live
+    // admission occupancy; this is the hard admission gate the bot mirrors.
+    out["slots"] = build_slots_json(dispatcher);
 
     nlohmann::json caps = nlohmann::json::array();
     for (const auto& c : dispatcher.capabilities_union()) caps.push_back(c);
@@ -1191,9 +1386,14 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     }
 
     // Per-GPU snapshot — names, free/used VRAM, the resident model set.
+    // Indexed loop: worker_statuses() iterates workers_ in order, so position
+    // `wi` maps to gpu_config(wi)/worker_generate_pixels(wi) for the per-card
+    // caps + pixel ceiling (those take a worker POSITION, not a device index).
     nlohmann::json gpus = nlohmann::json::array();
     std::unordered_set<std::string> resident;
-    for (const auto& wst : dispatcher.worker_statuses()) {
+    const auto worker_status_list = dispatcher.worker_statuses();
+    for (int wi = 0; wi < static_cast<int>(worker_status_list.size()); ++wi) {
+        const auto& wst = worker_status_list[wi];
         nlohmann::json g;
         g["device"]     = wst.device;          // "cuda:0"
         g["name"]       = wst.device_name;
@@ -1220,6 +1420,13 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         // emitting bare label strings here (the prior behaviour) both
         // violated §15 and broke the bot's family detection.
         nlohmann::json loaded = nlohmann::json::array();
+        // Component-level residency hint: "subkind:label" per resident
+        // component (unet/clip_l/clip_g/vae/…). foxburrow loads + evicts at the
+        // COMPONENT level and VAE/CLIPs are shared across checkpoints, so the
+        // bot scheduler keys UNet affinity on this rather than a single
+        // "checkpoint loaded" name. Straight from the VRAMRegistry entries
+        // (same source as loaded_models, at component granularity).
+        nlohmann::json resident_components = nlohmann::json::array();
         for (const auto& r : wst.loaded_models) {
             loaded.push_back({
                 {"family",  r.family},
@@ -1230,8 +1437,22 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
                 {"pinned",  r.pinned},
             });
             resident.insert(r.label);
+            resident_components.push_back(r.subkind + ":" + r.label);
         }
         g["loaded_models"] = std::move(loaded);
+        g["resident"]      = std::move(resident_components);
+        // Per-card capability set (model families + upscale/tag/bgremove/vlm)
+        // and the honest per-card SDXL generate pixel ceiling — routing hints
+        // (the aggregate slots[] table stays the hard admission gate). caps
+        // come from this worker's derived capability set; max_pixels from the
+        // same static activation-budget math pixel_limits() uses, per card.
+        nlohmann::json gcaps = nlohmann::json::array();
+        try {
+            for (const auto& c : dispatcher.gpu_config(wi).capabilities_derived)
+                gcaps.push_back(c);
+        } catch (const std::exception&) { /* index race during shutdown */ }
+        g["caps"]       = std::move(gcaps);
+        g["max_pixels"] = dispatcher.worker_generate_pixels(wi);
         // Active-model signal: the label the GPU's current unit of work is on
         // (empty when idle) and how long it's been running. The bot reads
         // `active_model` + cross-references `loaded_models`: present-and-active
@@ -1266,32 +1487,21 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
 }
 
 void StatusBroadcaster::loop() {
-    // Debounce so a flurry of state changes coalesces. The bot is
-    // tolerant of slightly-stale state (it does its own optimistic slot
-    // accounting), but we still want the first push within ~50 ms of
-    // anything actually changing.
-    constexpr auto kDebounce  = std::chrono::milliseconds(100);
+    // The snapshot is now the authoritative real-time slot table: the bot
+    // mirrors `slots` verbatim and does NO local capacity accumulation, so a
+    // debounce would let occupancy go stale across the WS — exactly the
+    // under-saturation / stuck-slot bug this design fixes. Each push carries
+    // the complete truth, so we push IMMEDIATELY on every dirty wake (no
+    // coalescing delay) and keep the 5 s heartbeat as a freshness floor for
+    // newly-connected clients.
     constexpr auto kHeartbeat = std::chrono::seconds(5);
 
     while (true) {
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait_for(lk, kHeartbeat, [this]{ return stop_ || dirty_; });
         if (stop_) return;
-        const bool was_dirty = dirty_;
         dirty_ = false;
         lk.unlock();
-
-        // If we got dirty very recently, sleep the debounce remainder.
-        if (was_dirty) {
-            auto since = std::chrono::steady_clock::now() - last_push_;
-            if (since < kDebounce) {
-                std::this_thread::sleep_for(kDebounce - since);
-                lk.lock();
-                // Coalesce any extra dirty flags that arrived in the meantime.
-                dirty_ = false;
-                lk.unlock();
-            }
-        }
 
         if (!dispatcher_) continue;
         nlohmann::json snap = build_snapshot();
@@ -2062,6 +2272,11 @@ void handle_one_request(
                         // (total - in_flight - local) doesn't race with status
                         // push timing.
                         welcome["total_capacity"] = std::move(tot);
+                        // Authoritative per-lane slot table {total, busy, free}
+                        // so the bot can mirror it immediately on connect,
+                        // without waiting for the first status_update tick.
+                        // Same shape as status_update's slots.
+                        welcome["slots"] = build_slots_json(dispatcher);
                         // Error-class catalog advertisement per PLAN.md
                         // §8 Q3 — bot asserts its hand-maintained
                         // ErrorClass.cs matches this list at startup;
@@ -3091,10 +3306,41 @@ go.addEventListener('click', async () => {
                                 http::write(socket, r, ec);
                                 return;
                             }
+                            // Slot-occupancy hard reject — mirror of the WS
+                            // submit path. Reject if ANY lane this job would
+                            // consume is full per the live admission occupancy.
+                            // Kept ALONGSIDE no_idle_gpu during the bot
+                            // transition. Keys computed once and reused for the
+                            // admit below so the gate and consume can't drift.
+                            const std::vector<std::string> lane_keys =
+                                lane_keys_for_job(admit_kind, j.get());
+                            if (const std::string full =
+                                    lane_full_key(dispatcher, lane_keys);
+                                !full.empty()) {
+                                http::response<http::string_body> r{
+                                    http::status::service_unavailable, req.version()};
+                                r.set(http::field::content_type, "application/json");
+                                r.set(http::field::server, "foxburrow-cpp");
+                                r.set("X-Foxburrow-Reject", "no-free-slots");
+                                nlohmann::json e;
+                                e["status"]      = "rejected";
+                                e["error"]       = "no free slot for lane '"
+                                    + full + "'";
+                                e["error_class"] = "no_free_slots";
+                                r.body() = e.dump();
+                                r.prepare_payload();
+                                http::write(socket, r, ec);
+                                return;
+                            }
                             const auto deadline =
                                 std::chrono::steady_clock::now()
                                 + std::chrono::milliseconds(
                                     std::max(1, get_or<int>(q, "wait_timeout", 60000)));
+                            // Capacity check passed → admit. This REST path
+                            // goes through the WorkQueue, so its terminal fires
+                            // the EventBus JobDone/JobFailed/JobCancelled
+                            // handlers, which release the lane slot by job id.
+                            lane_admit_job(j->id(), lane_keys);
                             foxburrow::WorkQueue::instance().submit(j);
                             while (std::chrono::steady_clock::now() < deadline) {
                                 const auto s = j->state();
@@ -3734,6 +3980,10 @@ go.addEventListener('click', async () => {
                     gpus.push_back(std::move(g));
                 }
                 out["gpus"] = std::move(gpus);
+                // Plan item #6: REST parity — expose the authoritative slot
+                // snapshot (same builder the WS status_update uses) so /status
+                // is honest and verifiable, not just the WS path.
+                out["slots"] = build_slots_json(dispatcher);
                 // Per-kind capacity.
                 auto snap = global_traffic_stats().snapshot();
                 static const std::array<const char*, 5> kinds =
@@ -3986,6 +4236,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobAssigned>([frame_for](const JobAssigned& ev) {
+        // Record the GPU this (atomic) job landed on so GpuOffline can fail it.
+        note_job_gpu(ev.job_id, ev.gpu_index);
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -4000,6 +4252,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // progress bar without per-denoise-step plumbing. `stage_id` is
     // "<job_id>.<op>"; we surface the op tag as the stage label.
     bus.subscribe<StageStarted>([frame_for, stage_progress_pct](const StageStarted& ev) {
+        // Record the GPU this composite job's stage runs on. Composite jobs are
+        // not pinned_gpu()-pinned, so this is how GpuOffline learns a Generate
+        // job touches the downed card and must be failed (else its slot leaks).
+        note_job_gpu(ev.job_id, ev.gpu_index);
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -4012,6 +4268,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobDone>([frame_for](const JobDone& ev) {
+        // Terminal → release the job's admitted lane slot(s). No-op for jobs
+        // that never admitted (e.g. WS tag, which releases inline).
+        lane_release_job(ev.job_id);
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -4025,6 +4284,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobFailed>([](const JobFailed& ev) {
+        // Terminal → release the job's admitted lane slot(s).
+        lane_release_job(ev.job_id);
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -4048,6 +4309,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         StatusBroadcaster::get().notify_dirty();
     });
     bus.subscribe<JobCancelled>([frame_for](const JobCancelled& ev) {
+        // Terminal → release the job's admitted lane slot(s).
+        lane_release_job(ev.job_id);
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -4080,24 +4343,51 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     });
 
     bus.subscribe<GpuOffline>([](const GpuOffline& ev) {
-        std::vector<std::string> affected;
-        for (const auto& j :
-             foxburrow::WorkQueue::instance().list_jobs())
-        {
+        // Fail EVERY job with work on the downed GPU, not just pinned_gpu()
+        // ones: a composite Generate job isn't pinned but its Stages run on
+        // real cards (tracked in g_job_gpus). Without this, a card faulting
+        // mid-job leaves the runner thread unable to emit a terminal, so the
+        // admission slot leaks forever (the "stuck Maltose 0%" symptom). Each
+        // failed job emits exactly one JobFailed → lane_release_job. on_job_failed
+        // is state-guarded (idempotent), so racing the runner's own terminal is
+        // safe — whichever fires first wins, the other no-ops.
+        auto& wq = foxburrow::WorkQueue::instance();
+        std::unordered_set<std::string> affected_set;
+        // (a) explicitly pinned jobs (?gpu=N atomic jobs).
+        for (const auto& j : wq.list_jobs()) {
             if (auto p = j->pinned_gpu(); p && *p == ev.index) {
                 if (j->state() == foxburrow::JobState::Assigned
-                 || j->state() == foxburrow::JobState::Running)
-                {
-                    affected.push_back(j->id());
+                 || j->state() == foxburrow::JobState::Running) {
+                    affected_set.insert(j->id());
                 }
             }
         }
+        // (b) jobs whose atomic placement or composite stages landed on this
+        //     GPU (side map populated from JobAssigned / StageStarted).
+        for (const auto& id : jobs_on_gpu(ev.index)) {
+            auto j = wq.get_job(id);
+            if (!j) continue;
+            if (j->state() == foxburrow::JobState::Assigned
+             || j->state() == foxburrow::JobState::Running) {
+                affected_set.insert(id);
+            }
+        }
+        std::vector<std::string> affected(affected_set.begin(), affected_set.end());
+
         nlohmann::json f;
         f["type"]      = "gpu_offline";
         f["gpu_index"] = ev.index;
         f["reason"]    = ev.reason;
         f["in_flight"] = affected;
         WSManager::get().broadcast({"gpus", "status"}, f.dump());
+
+        // Fail them AFTER broadcasting the offline frame — each on_job_failed
+        // publishes JobFailed (terminal) which releases the lane slot and lets
+        // the bot re-queue the job onto another GPU / burrow.
+        for (const auto& id : affected) {
+            wq.on_job_failed(id, "gpu " + std::to_string(ev.index)
+                                  + " went offline: " + ev.reason);
+        }
     });
     bus.subscribe<GpuOnline>([](const GpuOnline& ev) {
         nlohmann::json f;

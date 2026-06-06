@@ -1658,91 +1658,75 @@ Dispatcher::residency_of(const std::string& model_id) const
 }
 
 
-Dispatcher::PixelLimits Dispatcher::pixel_limits() const
-{
-    // EXPECTATIONS implicit §17: pixel limit must derive from the
-    // activation memory model, not hardcoded constants.
-    //
-    // max_pixels = (free_vram - reserved - model_resident) / bytes_per_pixel
-    //
-    // - free_vram          : cudaMemGetInfo (Gpu::free_vram_bytes)
-    // - reserved           : cuDNN workspace + CUDA context (Gpu::reserved_vram_bytes)
-    // - model_resident     : sum of every VRAMRegistry entry (Gpu::resident_model_bytes)
-    // - bytes_per_pixel    : cost_formulas::sdxl_unet_activation_bytes(...)
-    //                        divided by pixel count — gives the per-pixel
-    //                        coefficient the cost model uses internally.
+// Static SDXL activation-budget pixel ceiling for ONE worker, gated on the
+// given op tag. Shared by pixel_limits() (max across cards) and
+// worker_generate_pixels() (one card) so there is exactly one coefficient home
+// + one budget formula. Returns 0 if the card can't host SDXL or denies the
+// op. Caller holds the worker's gpu_mu shared lock.
+std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
+                                                    const char* op_tag) {
+    // EXPECTATIONS implicit §17: pixel limit must derive from the activation
+    // memory model, not hardcoded constants.
     //
     // SDXL UNet activations stay sub-linear past ~2.5 GiB (attention/conv
-    // intermediates get reused step-to-step under inference_mode), so the
-    // raw activation_budget / bytes_per_pixel underestimates how much
-    // resolution actually fits on a high-VRAM card. Cap at 8 M px
-    // (~2828²) as a sanity ceiling — anything above that is bounded by
-    // VAE decode tiling, not UNet activations.
-    constexpr int          kReferenceEdge       = 1024;
-    constexpr std::size_t  kSdxlPixelCeiling    = 8ULL * 1024 * 1024;
+    // intermediates get reused step-to-step under inference_mode); cap at
+    // 8 M px (~2828²) as a sanity ceiling — above that VAE-decode tiling, not
+    // UNet activations, is the binding constraint.
+    constexpr std::size_t kSdxlPixelCeiling = 8ULL * 1024 * 1024;
     // bytes_per_pixel is the capability GATE coefficient (steady-state), from
-    // the one coefficient home. It MUST be the gate value, not the pessimistic
-    // reservation seed: the gate answers "can this card ever host it?" (real
-    // safety is enforced at run time by the ledger reservation + eviction,
-    // which use the *_seed_bpp). Using the seed here under-promised by ~2× and
-    // wrongly rejected hires the card runs fine.
-    (void)kReferenceEdge;
+    // the one coefficient home — NOT the pessimistic reservation seed (real
+    // safety is enforced at run time by the ledger reservation + eviction).
     constexpr double bytes_per_pixel = vram_coeff::kSdxlUnetGateBpp;   // 1280
 
+    if (!w.vram) return 0;
+    if (!gpu_allows_op(w.gpu, op_tag)) return 0;
+
+    // STATIC capability ceiling derived from TOTAL VRAM (not live free VRAM):
+    // a generate is allowed to CAUSE eviction, so the budget assumes maximal
+    // eviction — everything gone except the FIXED reserved overhead (cuDNN ws
+    // + CUDA ctx) and ONE resident SDXL UNet (kept during denoise).
+    const std::size_t total = w.vram->total_vram();
+    std::size_t overhead = 0;
+    if (w.device.is_cuda() && foxburrow::Gpus::initialised()) {
+        try {
+            overhead = foxburrow::Gpus::instance()[w.device.index()]
+                .reserved_vram_bytes();
+        } catch (...) { /* singleton race during shutdown */ }
+    }
+    // Reserve one resident SDXL UNet out of the budget. Use the REAL largest
+    // resident SDXL UNet bytes when present; else the header-fallback constant.
+    std::size_t unet_reserve = 0;
+    std::size_t pinned_reserve = w.vram->pinned_workspace_bytes();
+    for (const auto& e : w.vram->snapshot()) {
+        if (e.family == "sdxl" && e.subkind == "unet")
+            unet_reserve = std::max(unet_reserve, e.bytes);
+        // Pinned models (e.g. the JTP-3 tagger) are never evictable, so their
+        // resident weights are permanently unavailable to a generate.
+        if (e.pinned) pinned_reserve += e.bytes;
+    }
+    if (unet_reserve == 0) unet_reserve = ComponentSizes::unet_bytes;
+    // Subtract the pinned reservation too so this advertised limit AGREES with
+    // the wont_fit admission gate — otherwise the bot routes a job here that
+    // the gate then rejects, and it ping-pongs between burrows.
+    const std::size_t fixed = overhead + unet_reserve + pinned_reserve;
+    if (total <= fixed) return 0;   // card too small to host SDXL at all
+    const std::size_t activation_budget = total - fixed;
+    return std::min<std::size_t>(
+        static_cast<std::size_t>(
+            static_cast<double>(activation_budget) / bytes_per_pixel),
+        kSdxlPixelCeiling);
+}
+
+Dispatcher::PixelLimits Dispatcher::pixel_limits() const
+{
+    // Returns the maximum across all workers that allow the op tag — i.e.
+    // "any single card can fit a job up to N pixels".
     auto max_pixels_for_kind = [&](const char* op_tag) -> std::size_t {
         std::size_t best = 0;
         for (const auto& w : workers_) {
-            if (!w->vram) continue;
             if (w->warming_up.load()) continue;
             std::shared_lock lk(w->gpu_mu);
-            if (!gpu_allows_op(w->gpu, op_tag)) continue;
-
-            // STATIC capability ceiling derived from TOTAL VRAM (not live
-            // free VRAM): a generate is allowed to CAUSE eviction, so the
-            // budget assumes maximal eviction — everything gone except the
-            // FIXED reserved overhead (cuDNN ws + CUDA ctx) and ONE resident
-            // SDXL UNet (kept during denoise). This must NOT over-promise:
-            // budget / bytes_per_pixel is self-consistent with the activation
-            // predictor (linear ~2800 B/px), so a job AT the advertised limit
-            // predicts activations that exactly fit instead of OOMing. (The
-            // old code added the model's weights back as free headroom via a
-            // sub-linear-cap shortcut that claimed 8 M px on a 12 GiB card —
-            // which needs ~27 GiB — and OOM-looped.)
-            const std::size_t total = w->vram->total_vram();
-            std::size_t overhead = 0;
-            if (w->device.is_cuda() && foxburrow::Gpus::initialised()) {
-                try {
-                    overhead = foxburrow::Gpus::instance()[w->device.index()]
-                        .reserved_vram_bytes();
-                } catch (...) { /* singleton race during shutdown */ }
-            }
-            // Reserve one resident SDXL UNet out of the budget. Use the REAL
-            // largest resident SDXL UNet bytes (measured at load) when present;
-            // else the documented header-fallback constant (ComponentSizes) —
-            // NOT a fresh 5.2 GiB magic number.
-            std::size_t unet_reserve = 0;
-            std::size_t pinned_reserve = w->vram->pinned_workspace_bytes();
-            for (const auto& e : w->vram->snapshot()) {
-                if (e.family == "sdxl" && e.subkind == "unet")
-                    unet_reserve = std::max(unet_reserve, e.bytes);
-                // Pinned models (e.g. the JTP-3 tagger) are never evictable,
-                // so their resident weights are permanently unavailable to a
-                // generate.
-                if (e.pinned) pinned_reserve += e.bytes;
-            }
-            if (unet_reserve == 0) unet_reserve = ComponentSizes::unet_bytes;
-            // Subtract the pinned reservation too so this advertised limit
-            // AGREES with the wont_fit admission gate (max_job_capacity_for_
-            // kind) — otherwise the bot routes a job here that the gate then
-            // rejects, and it ping-pongs between burrows.
-            const std::size_t fixed = overhead + unet_reserve + pinned_reserve;
-            if (total <= fixed) continue;   // card too small to host SDXL at all
-            const std::size_t activation_budget = total - fixed;
-            const std::size_t pixels = std::min<std::size_t>(
-                static_cast<std::size_t>(
-                    static_cast<double>(activation_budget) / bytes_per_pixel),
-                kSdxlPixelCeiling);
-            best = std::max(best, pixels);
+            best = std::max(best, worker_pixel_ceiling_locked(*w, op_tag));
         }
         return best;
     };
@@ -1754,6 +1738,16 @@ Dispatcher::PixelLimits Dispatcher::pixel_limits() const
     // applies to whichever pixel count is bigger at runtime.
     out.generate_hires_pixels = out.generate_pixels;
     return out;
+}
+
+std::size_t Dispatcher::worker_generate_pixels(int worker_index) const
+{
+    if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size()))
+        return 0;
+    const auto& w = workers_[worker_index];
+    if (w->warming_up.load()) return 0;
+    std::shared_lock lk(w->gpu_mu);
+    return worker_pixel_ceiling_locked(*w, "unet_sample");
 }
 
 Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const

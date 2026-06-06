@@ -33,6 +33,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -120,6 +121,19 @@ public:
     std::size_t in_flight(TrafficKind k) const;
     std::size_t queued(TrafficKind k) const;
 
+    // ---- Admission occupancy (slot accounting) --------------------------
+    // Authoritative per-lane "busy" used by the WS slot snapshot. A lane key
+    // is "main_lane" (one slot per worker — the async thread serialises all
+    // non-tag work) or a capability ("sdxl", "sdxl_hires", "bgremove", "tag",
+    // "upscale", …). A job consumes a slot the instant it is ADMITTED and
+    // releases it at its terminal — so snapshot busy = lane_occupancy(key) and
+    // free = Dispatcher::total_*(key) − busy reflects admit immediately (not the
+    // deferred GPU busy-flip). Counters never go negative. The caller passes the
+    // SAME key set to admit + release (store it on the job) so it can't drift.
+    void        lane_admit(const std::vector<std::string>& lane_keys);
+    void        lane_release(const std::vector<std::string>& lane_keys);
+    std::size_t lane_occupancy(const std::string& lane_key) const;
+
 private:
     static constexpr std::size_t kKindCount = 5;
     static std::size_t kind_index(TrafficKind k) { return static_cast<std::size_t>(k); }
@@ -132,6 +146,11 @@ private:
     std::array<std::atomic<std::size_t>, kKindCount> in_flight_{};
     std::array<std::atomic<std::size_t>, kKindCount> queued_{};
     std::array<std::atomic<std::size_t>, kKindCount> completed_lifetime_{};
+
+    // Per-lane admission occupancy (slot accounting). Keyed by lane string
+    // ("main_lane" or a capability). Low write rate; a plain mutex is fine.
+    mutable std::mutex                           lane_mu_;
+    std::unordered_map<std::string, std::size_t> lane_occ_;
 
     mutable std::shared_mutex mu_;
     std::unordered_map<std::string, std::deque<double>> series_;

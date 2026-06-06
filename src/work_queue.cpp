@@ -323,13 +323,14 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
         if (it == jobs_.end()) return;
-        // Terminal-idempotent at BOTH the state set AND the publish: only
-        // record the result + flip Done, and only emit JobDone, if this call
-        // actually performed the transition. A job already terminal (a racing
-        // GpuOffline cancel/fail, or a duplicate completion) must not be
-        // overwritten and must not re-publish a second terminal frame.
-        if (it->second->state() != JobState::Done
-            && it->second->state() != JobState::Failed
+        // Idempotent only against a RACING terminal (a GpuOffline cancel/fail
+        // that already marked this job Failed/Cancelled) — do NOT skip on Done.
+        // Atomic jobs (upscale/bgremove/tag/caption — job.cpp run()) SELF-FINALISE
+        // to Done inside run() before the runner calls on_job_complete, so a
+        // "skip if already Done" guard would suppress the JobDone publish and the
+        // result would never reach the client (the ops ran but hung). Done here is
+        // the normal completion and MUST publish; set_state is idempotent.
+        if (it->second->state() != JobState::Failed
             && it->second->state() != JobState::Cancelled) {
             it->second->set_result(std::move(result));
             it->second->set_state(JobState::Done);

@@ -1493,6 +1493,7 @@ std::size_t Dispatcher::total_main_lane() const {
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
         if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")
+         || caps.count("sd15")
          || caps.count("upscale") || caps.count("bgremove")
          || caps.count("vlm")) {
             ++n;

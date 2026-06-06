@@ -134,6 +134,13 @@ public:
     void        lane_release(const std::vector<std::string>& lane_keys);
     std::size_t lane_occupancy(const std::string& lane_key) const;
 
+    // Atomic check-and-admit: under one lane_mu_ hold, verify every key's
+    // occupancy is below its paired total, and increment ALL only if ALL have
+    // headroom. Returns the first full key (admit NOT performed) or empty
+    // string on success. keys[i] is gated by totals[i]; sizes must match.
+    std::string try_lane_admit(const std::vector<std::string>& keys,
+                               const std::vector<std::size_t>& totals);
+
 private:
     static constexpr std::size_t kKindCount = 5;
     static std::size_t kind_index(TrafficKind k) { return static_cast<std::size_t>(k); }

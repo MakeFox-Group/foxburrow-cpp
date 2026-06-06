@@ -287,10 +287,19 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
         }
         auto j = jobs_.find(job_id);
         if (j != jobs_.end()) {
-            j->second->set_error("stage " + id + " failed: " + error);
-            j->second->set_state(JobState::Failed);
-            err_copy = j->second->error_message();
-            job_now_failed = true;
+            // Terminal-idempotent at the JOB level: only flip the job Failed
+            // and publish JobFailed if it is not already terminal. A composite
+            // job can reach terminal via GpuOffline's cancel()/on_job_failed
+            // racing this runner-side stage failure; without this guard both
+            // would emit a JobFailed (and a Cancelled job would be flipped).
+            const JobState jst = j->second->state();
+            if (jst != JobState::Failed && jst != JobState::Done
+                                        && jst != JobState::Cancelled) {
+                j->second->set_error("stage " + id + " failed: " + error);
+                j->second->set_state(JobState::Failed);
+                err_copy = j->second->error_message();
+                job_now_failed = true;
+            }
         }
         bus = bus_;
     }
@@ -309,37 +318,53 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
 void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
     std::size_t result_bytes = 0;
     EventBus* bus = nullptr;
+    bool became_done = false;
     {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
         if (it == jobs_.end()) return;
-        // run() may have already populated result + state; treat
-        // this as idempotent confirmation, not overwrite.
-        if (it->second->state() != JobState::Done) {
+        // Terminal-idempotent at BOTH the state set AND the publish: only
+        // record the result + flip Done, and only emit JobDone, if this call
+        // actually performed the transition. A job already terminal (a racing
+        // GpuOffline cancel/fail, or a duplicate completion) must not be
+        // overwritten and must not re-publish a second terminal frame.
+        if (it->second->state() != JobState::Done
+            && it->second->state() != JobState::Failed
+            && it->second->state() != JobState::Cancelled) {
             it->second->set_result(std::move(result));
             it->second->set_state(JobState::Done);
+            became_done = true;
         }
         result_bytes = it->second->result().bytes.size();
         bus = bus_;
     }
-    if (bus) bus->publish(JobDone{id, result_bytes});
+    if (bus && became_done) bus->publish(JobDone{id, result_bytes});
 }
 
 void WorkQueue::on_job_failed(const JobId& id, std::string error) {
     std::string err_copy;
     EventBus* bus = nullptr;
+    bool became_failed = false;
     {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
         if (it == jobs_.end()) return;
-        if (it->second->state() != JobState::Failed) {
+        // Terminal-idempotent at BOTH the state set AND the publish: do not
+        // overwrite an already-terminal job (a late GpuOffline must not flip a
+        // completed/cancelled job to Failed) and only publish JobFailed when
+        // this call performed the transition, so the loser of a terminal race
+        // is a true no-op.
+        if (it->second->state() != JobState::Failed
+            && it->second->state() != JobState::Done
+            && it->second->state() != JobState::Cancelled) {
             it->second->set_error(error);
             it->second->set_state(JobState::Failed);
+            became_failed = true;
         }
         err_copy = it->second->error_message();
         bus = bus_;
     }
-    if (bus) {
+    if (bus && became_failed) {
         const ErrorClass ec = classify_error(err_copy);
         bus->publish(JobFailed{id, std::move(err_copy), ec});
     }

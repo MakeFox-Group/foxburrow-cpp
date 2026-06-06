@@ -201,6 +201,19 @@ void TrafficStats::lane_admit(const std::vector<std::string>& lane_keys) {
     for (const auto& key : lane_keys) ++lane_occ_[key];
 }
 
+std::string TrafficStats::try_lane_admit(const std::vector<std::string>& keys,
+                                         const std::vector<std::size_t>& totals) {
+    std::lock_guard<std::mutex> lk(lane_mu_);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        std::size_t busy = 0;
+        auto it = lane_occ_.find(keys[i]);
+        if (it != lane_occ_.end()) busy = it->second;
+        if (busy >= totals[i]) return keys[i];   // full -> reject, no mutation
+    }
+    for (const auto& key : keys) ++lane_occ_[key];
+    return {};
+}
+
 void TrafficStats::lane_release(const std::vector<std::string>& lane_keys) {
     std::lock_guard<std::mutex> lk(lane_mu_);
     for (const auto& key : lane_keys) {

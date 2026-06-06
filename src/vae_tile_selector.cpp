@@ -42,6 +42,14 @@ constexpr double kReloadFixedMs = 25.0;       // dispatch + small-copy fixed cos
 // stops gratuitous tiling of images that comfortably decode whole.
 constexpr double kTileSetupMs = 35.0;
 
+// Hard cap on VAE tile size (latent units; 128 latent = 1024 px image). The
+// selector never runs a tile larger than this: for images above 1024 px the
+// untiled (T=0) and oversized candidates are skipped, so the VAE tiles into
+// <=1024 px tiles. Bounds the per-tile peak (~1.15 GiB at T=128) so a hires
+// pass fits WITHOUT evicting the resident gen model — keeping models in VRAM is
+// worth more than an untiled VAE. (Tunable; promote to an INI knob if wanted.)
+constexpr int kMaxVaeTileLatent = 128;
+
 double reload_cost_ms(std::size_t bytes) {
     const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
     return kReloadFixedMs + gb * 1000.0 / kReloadGbps;
@@ -297,6 +305,14 @@ VAETileChoice pick_generic(
 
     std::set<std::pair<int,int>> seen_rects;   // dedupe identical clamped tiles
     for (int T : candidate_tile_sizes()) {
+        // Max-tile cap: never exceed kMaxVaeTileLatent (1024 px). Skips untiled
+        // (T=0) and oversized tiles for images above the cap → forces <=1024 px
+        // tiling that fits without evicting the resident model on hires passes.
+        {
+            const int eff_h = (T <= 0) ? latent_h : std::min(T, latent_h);
+            const int eff_w = (T <= 0) ? latent_w : std::min(T, latent_w);
+            if (eff_h > kMaxVaeTileLatent || eff_w > kMaxVaeTileLatent) continue;
+        }
         // A tile that clamps to ≥ BOTH axes covers the whole image — that's
         // the no-tile case (T=0), so skip the redundant candidate. Otherwise
         // dedupe candidates that clamp to the same rectangle (e.g. T=256 and

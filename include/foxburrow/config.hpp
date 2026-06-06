@@ -195,7 +195,8 @@ struct DefaultsConfig {
     // and tiled_vae_encode_mean. A request can still override per-call via
     // ?tile_batch=N (decode) or ?enc_tile_batch=N (encode-only, mainly for
     // benchmarking).
-    int vae_tile_batch        = 1;
+    int vae_tile_batch        = 2;   // bench: tb=2 optimal on both 4070S+5080;
+                                     // tb=4 ~3x slower @2048 tiling, tb=8 OOMs.
     // Tile-batched RealESRGAN upscaler (rrdbnet_tiled_forward). Same idea
     // as vae_tile_batch — pack N tiles into one net->forward(). Cards with
     // small L2 / few SMs benefit most because per-launch overhead dominates.

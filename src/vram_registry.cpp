@@ -824,11 +824,22 @@ std::size_t VRAMRegistry::available_bytes() const {
     // contains every live byte, so admission is structurally unable to hand out
     // VRAM that's physically gone. reserved_bytes_ = in-flight holds not yet
     // materialised into the pool; pinned_workspace_ = off-ledger tagger forward.
-    const std::size_t pool = device_pool_bytes(device_);
+    // Use LIVE (allocated) bytes, NOT the reserved pool. The caching allocator
+    // retains freed activation blocks as cached-free, and the next stage's
+    // allocation reuses those WITHOUT eviction. Subtracting the reserved pool
+    // here made available() undershoot by the cached-free amount, so a stage
+    // would evict resident weights (UNet/CLIP) to fit activations the pool could
+    // already serve — the per-gen reload churn. allocated_bytes is the allocator's
+    // true in-use total (it captures untracked-live too, so it does NOT share
+    // resident_bytes_'s under-count drift). The memory fence + OOM-recovery
+    // backstop any cached-free block that turns out unreusable (fragmentation),
+    // so the only behavioural change is: don't evict when reusable free pool
+    // exists — exactly the "only evict when you absolutely must" contract.
+    const std::size_t live = device_live_bytes(device_);
     std::shared_lock lk(mu_);
     if (budget_bytes_ == 0) return SIZE_MAX;   // unset / non-CUDA → unlimited
     const std::size_t committed =
-        pool + reserved_bytes_ + pinned_workspace_bytes_;
+        live + reserved_bytes_ + pinned_workspace_bytes_;
     return (budget_bytes_ > committed) ? (budget_bytes_ - committed) : 0;
 }
 

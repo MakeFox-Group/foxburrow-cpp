@@ -216,6 +216,14 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
                             "bgremove", "vlm"}) {
         slots[cap] = entry(cap, dispatcher.total_for_capability(cap));
     }
+    // Tag is its own serialised lane (tagger thread, off main_lane) and IS
+    // admitted/released via lane_admit({"tag"}). The bot derives HasActiveTagger
+    // + the tag free-slot count solely from slots["tag"], so it MUST be present
+    // or all tagging silently dies. Total = the WARM-tagger count
+    // (total_for_kind, model-loaded) — matches welcome.total_capacity["tag"] and
+    // the bot's "tagger pinned and warm" contract — NOT total_for_capability
+    // (config-allowed), which would advertise a tagger before its model loads.
+    slots["tag"] = entry("tag", dispatcher.total_for_kind("tag"));
     return slots;
 }
 

@@ -1482,6 +1482,87 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
     return n;
 }
 
+bool Dispatcher::unet_resident_anywhere(ModelFamily fam,
+                                        const std::string& checkpoint) const {
+    // The EXPENSIVE-component residency check (see header). Walk each
+    // healthy card's VRAMRegistry snapshot under the same gpu_mu shared
+    // lock max_concurrent_* takes; mirror shared_component_bonus's
+    // family/subkind string conventions.
+    const std::string fam_str(family_to_string(fam));
+    if (fam_str.empty() || fam_str == "unknown") return false;
+    const bool composite = (fam == ModelFamily::SDXL || fam == ModelFamily::SD15);
+    for (const auto& w : workers_) {
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        if (w->health.load(std::memory_order_relaxed)
+            == Worker::Health::Quarantined) continue;
+        std::shared_lock lk(w->gpu_mu);
+        if (!w->vram) continue;
+        for (const auto& e : w->vram->snapshot()) {
+            if (composite) {
+                // SDXL/SD15: per-checkpoint UNet (cheap CLIP/VAE resident does
+                // NOT count). Registry UNet entries carry family=="sdxl" for both
+                // SDXL and SD15; the per-checkpoint label is the model-specific key.
+                if (e.subkind == "unet" && e.label == checkpoint) return true;
+            } else {
+                // Z-Image/Flux2: the DiT lives under a fixed label, so match
+                // family + the DiT subkind ("s3_dit"/"flux2_dit"). One DiT per
+                // family → DiT-subkind family membership is the residency verdict.
+                if (e.family == fam_str
+                    && e.subkind.size() >= 3
+                    && e.subkind.compare(e.subkind.size() - 3, 3, "dit") == 0)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
+                                                  bool resident) const {
+    if (cap.empty()) return 0;
+    std::size_t budget = 0;
+    for (const auto& w : workers_) {
+        if (w->warming_up.load(std::memory_order_relaxed)) continue;
+        if (w->health.load(std::memory_order_relaxed)
+            == Worker::Health::Quarantined) continue;
+        std::shared_lock lk(w->gpu_mu);
+        const auto& caps = w->gpu.capabilities_derived;
+        // main_lane is synthetic (no literal "main_lane" capability) — a card
+        // counts toward it iff it has ANY main-lane cap (matches total_main_lane
+        // / max_concurrent_main_lane). Without this the binding main_lane budget
+        // is 0 and the overprovision never applies (the gate rejects on main_lane
+        // before the cap lane's budget is even consulted).
+        const bool capable = (cap == "main_lane")
+            ? (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")
+               || caps.count("sd15") || caps.count("upscale")
+               || caps.count("bgremove") || caps.count("vlm"))
+            : (caps.count(cap) > 0);
+        if (!capable) continue;
+        const int v = resident
+            ? eff_overprovision_resident(w->gpu, config_.defaults)
+            : eff_overprovision_cold(w->gpu, config_.defaults);
+        if (v > 0) budget += static_cast<std::size_t>(v);
+    }
+    // Hard-cap at gpu_count/2 (2 GPUs → 1) so a parallel-root DAG can
+    // never over-provision past half the fleet.
+    const std::size_t cap_half = worker_count() / 2;
+    return std::min(budget, cap_half);
+}
+
+std::size_t Dispatcher::lane_queued(const std::string& cap) const {
+    // The admitted-but-not-running backlog for this lane = occupancy beyond the
+    // lane's GPU count. Over-provisioned jobs wait in the WorkQueue (pre-
+    // placement), NOT the GpuRunner inbox, so pending_work would read ~0 and
+    // miss them; occupancy − total is the real backlog the Y gate compares to
+    // the lane's overprovision budget. (Cross-GPU under-counts vs running-jobs,
+    // but the idle term + the total+ovp occupancy backstop bound it correctly.)
+    if (cap.empty()) return 0;
+    const std::size_t total = (cap == "main_lane") ? total_main_lane()
+                                                   : total_for_capability(cap);
+    const std::size_t occ = global_traffic_stats().lane_occupancy(cap);
+    return (occ > total) ? (occ - total) : 0;
+}
+
 std::size_t Dispatcher::total_main_lane() const {
     // Static-capacity counterpart to max_concurrent_main_lane: counts every
     // healthy capable worker regardless of busy/queued state. Bot uses this

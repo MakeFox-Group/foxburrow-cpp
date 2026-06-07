@@ -244,6 +244,22 @@ struct DefaultsConfig {
     // debugging — not for production tuning.
     int prefetch_depth        = 2;
 
+    // Model-aware admission overprovision (burrow-slot RTT-bubble fill).
+    // The daemon's per-lane admission ceiling is min(total, idle + ovp),
+    // where ovp picks between these two depending on whether the queued
+    // job's EXPENSIVE component (per-checkpoint SDXL/SD15 UNet, fixed-label
+    // Z-Image/Flux2 DiT) is already resident on some healthy card.
+    //   overprovision_resident — extra queued jobs allowed when the UNet/DiT
+    //     IS resident; they run instantly on GPU-free, paying no reload, so
+    //     we let a few queue on the GpuRunner inbox to hide the dispatch RTT.
+    //   overprovision_cold — same when the UNet/DiT is NOT resident; default
+    //     0 keeps cold jobs off a busy GPU so they never queue behind a
+    //     multi-second PCIe reload (preserves the eviction-rewrite, no thrash).
+    // Both are summed over the capable healthy cards in a lane and then
+    // hard-capped at gpu_count/2 (2 GPUs → cap 1).
+    int overprovision_resident = 2;
+    int overprovision_cold     = 0;
+
     // (sdxl_unet_fp8 was removed in Step 1.J — the custom fp8 weight-only
     //  kernel never worked properly. Per docs/redesign/PLAN.md §8 Q10.)
 };
@@ -334,6 +350,8 @@ struct GpuConfig {
     std::optional<int> max_input_edge;
     std::optional<int> max_output_edge;
     std::optional<int> prefetch_depth;
+    std::optional<int> overprovision_resident;
+    std::optional<int> overprovision_cold;
 };
 
 // Per-family default VAE overrides. Each entry is either a bare stem
@@ -460,6 +478,12 @@ inline int eff_max_input_edge(const GpuConfig& g, const DefaultsConfig& d) {
 }
 inline int eff_max_output_edge(const GpuConfig& g, const DefaultsConfig& d) {
     return g.max_output_edge.value_or(d.max_output_edge);
+}
+inline int eff_overprovision_resident(const GpuConfig& g, const DefaultsConfig& d) {
+    return g.overprovision_resident.value_or(d.overprovision_resident);
+}
+inline int eff_overprovision_cold(const GpuConfig& g, const DefaultsConfig& d) {
+    return g.overprovision_cold.value_or(d.overprovision_cold);
 }
 
 // CUDA UUID discovery — for an active CUDA device index, returns the canonical

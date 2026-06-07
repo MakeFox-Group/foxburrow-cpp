@@ -204,6 +204,26 @@ cache_interval       = 1
 cache_branch_id      = 1
 hires_cache_interval = 5
 
+# Model-aware admission overprovision. The daemon admits a job onto a lane
+# only while occupancy < min(total, idle + ovp). `ovp` is chosen per-job by
+# whether the job's EXPENSIVE component is already resident on some healthy
+# card — the per-checkpoint UNet for SDXL/SD1.5, the fixed-label DiT for
+# Z-Image/Flux2. (A resident cheap CLIP/VAE does NOT count.)
+#
+#   overprovision_resident  Extra queued jobs allowed when the UNet/DiT IS
+#                           resident. These run instantly on GPU-free with no
+#                           reload, so a few queue on the GpuRunner inbox to
+#                           hide the dispatch round-trip. Default 2.
+#   overprovision_cold      Same when the UNet/DiT is NOT resident. Default 0
+#                           keeps cold jobs off a busy GPU so they never queue
+#                           behind a multi-second PCIe reload (no eviction
+#                           thrash); they route to a truly idle card instead.
+#
+# Both are summed over the capable healthy cards in a lane and hard-capped at
+# gpu_count/2 (2 GPUs → cap 1). Per-GPU overrides of the same names are honored.
+overprovision_resident = 2
+overprovision_cold     = 0
+
 # -----------------------------------------------------------------------------
 # Per-GPU policy: allow_ops / deny_ops / allow_models / deny_models.
 #

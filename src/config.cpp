@@ -486,6 +486,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.cache_interval        = get_or<int>(*s, "cache_interval",        c.defaults.cache_interval);
         c.defaults.cache_branch_id       = get_or<int>(*s, "cache_branch_id",       c.defaults.cache_branch_id);
         c.defaults.hires_cache_interval  = get_or<int>(*s, "hires_cache_interval",  c.defaults.hires_cache_interval);
+        c.defaults.overprovision_resident = get_or<int>(*s, "overprovision_resident", c.defaults.overprovision_resident);
+        c.defaults.overprovision_cold    = get_or<int>(*s, "overprovision_cold",    c.defaults.overprovision_cold);
     }
 
     if (auto* s = find_section(ini, "scheduler")) {
@@ -577,6 +579,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         g.prefetch_depth        = get_opt_int(s, "prefetch_depth");
         g.max_input_edge        = get_opt_int(s, "max_input_edge");
         g.max_output_edge       = get_opt_int(s, "max_output_edge");
+        g.overprovision_resident = get_opt_int(s, "overprovision_resident");
+        g.overprovision_cold    = get_opt_int(s, "overprovision_cold");
         c.gpus.push_back(std::move(g));
     }
 

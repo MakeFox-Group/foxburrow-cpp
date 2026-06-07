@@ -445,6 +445,40 @@ public:
     // first one frees the sdxl_hires-capable worker.
     std::size_t max_concurrent_for_capability(const std::string& cap) const;
 
+    // True if the job's EXPENSIVE component — the UNet (DiT for
+    // Z-Image/Flux2) — is already VRAM-resident on ANY healthy
+    // (non-warming/non-quarantined) card. This is the resident/cold
+    // verdict that drives the model-aware overprovision budget: a
+    // resident expensive component means a queued job runs instantly
+    // (no slow PCIe-Gen3 reload, no eviction risk); a resident cheap
+    // CLIP/VAE does NOT count. Per-family predicate mirrors
+    // shared_component_bonus's registry walk:
+    //   - SDXL / SD15: UNet is per-checkpoint → match
+    //     subkind=="unet" && label==checkpoint.
+    //   - Z-Image / Flux2: the DiT is one shared model under a fixed
+    //     label → match family + the DiT subkind ("s3_dit"/"flux2_dit").
+    bool unet_resident_anywhere(ModelFamily fam,
+                                const std::string& checkpoint) const;
+
+    // Per-lane overprovision budget for capability `cap`: sum of the
+    // effective per-card overprovision knob (resident vs cold) over the
+    // healthy capable cards, hard-capped at worker_count()/2 (2 GPUs →
+    // 1) so a parallel-root DAG can never over-provision past half the
+    // fleet. The snapshot's advertised ovp_* call this so advertised ==
+    // applied.
+    std::size_t lane_overprovision_budget(const std::string& cap,
+                                          bool resident) const;
+
+    // Per-lane queued depth for capability `cap`: sum of Gpu::pending_work()
+    // (the GpuRunner inbox backlog — admitted-but-not-yet-running items) over
+    // the lane's healthy capable cards. Mirrors lane_overprovision_budget's
+    // capable-card loop (main_lane = the synthetic main-lane cap set; any other
+    // cap = capabilities_derived.count(cap); skip warming/quarantined; gpu_mu
+    // shared lock). This is the over-provision backlog the Y admission gate
+    // compares against the lane's overprovision budget: a lane with no idle GPU
+    // may still admit iff its queued depth is below the ovp budget.
+    std::size_t lane_queued(const std::string& cap) const;
+
     // Union of all enabled workers' capability sets. Used on `welcome`
     // and in `status_update` so the bot can immediately filter out
     // burrows that simply can't do a given kind (e.g. routing a

@@ -188,6 +188,19 @@ std::size_t lane_total_for_key(foxburrow::Dispatcher& dispatcher,
     return dispatcher.total_for_capability(key);
 }
 
+// Idle slots for a lane key — the gate's REAL admission term (cards that can
+// take work NOW). "main_lane" maps to max_concurrent_main_lane(); per-cap lanes
+// to max_concurrent_for_capability(key). "tag" runs off the main lane on the
+// tagger thread, so it is treated as idle==total (off-lane, unchanged): its
+// budget then collapses to total exactly as before. Mirrors build_slots_json's
+// `idle` derivation so the admission gate and the snapshot agree.
+std::size_t lane_idle_for_key(foxburrow::Dispatcher& dispatcher,
+                              const std::string& key) {
+    if (key == "main_lane") return dispatcher.max_concurrent_main_lane();
+    if (key == "tag")       return lane_total_for_key(dispatcher, key);
+    return dispatcher.max_concurrent_for_capability(key);
+}
+
 // Build the per-lane slot snapshot: {total, busy, free} for "main_lane" and
 // each per-capability lane. total comes from the Dispatcher (healthy capable
 // workers, ignoring busy state); busy is the live admission occupancy; free is
@@ -197,22 +210,46 @@ std::size_t lane_total_for_key(foxburrow::Dispatcher& dispatcher,
 // lane keys minted in lane_keys_for_job (family_to_string caps + "_hires").
 nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
     auto& stats = foxburrow::global_traffic_stats();
-    auto entry = [&](const std::string& key, std::size_t total) {
+    // `idle` is the gate's real admission term (idle GPUs that can take work
+    // now); `free` is redefined to min(total-busy, idle) so the bot's mirror
+    // tracks REAL admittability, not occupancy. ovp_resident/ovp_cold are the
+    // already-capped per-lane overprovision budgets the admission gate adds on
+    // top of idle (resident = the job's EXPENSIVE component is loaded).
+    auto entry = [&](const std::string& key, std::size_t total,
+                     std::size_t idle, std::size_t ovp_resident,
+                     std::size_t ovp_cold, std::size_t queued) {
         const std::size_t busy = stats.lane_occupancy(key);
+        const std::size_t occ_free = (total > busy) ? (total - busy)
+                                                    : std::size_t{0};
         nlohmann::json e;
-        e["total"] = total;
-        e["busy"]  = busy;
-        e["free"]  = (total > busy) ? (total - busy) : std::size_t{0};
+        e["total"]        = total;
+        e["busy"]         = busy;
+        e["idle"]         = idle;
+        e["free"]         = std::min(occ_free, idle);
+        e["ovp_resident"] = ovp_resident;
+        e["ovp_cold"]     = ovp_cold;
+        // The GpuRunner inbox backlog over this lane's capable cards — the Y
+        // over-provision backlog the bot's free-slot math reconciles against
+        // the ovp budget. Tag is off-lane → 0.
+        e["queued"]       = queued;
         return e;
     };
     nlohmann::json slots;
-    slots["main_lane"] = entry("main_lane", dispatcher.total_main_lane());
+    slots["main_lane"] = entry("main_lane", dispatcher.total_main_lane(),
+                               dispatcher.max_concurrent_main_lane(),
+                               dispatcher.lane_overprovision_budget("main_lane", true),
+                               dispatcher.lane_overprovision_budget("main_lane", false),
+                               dispatcher.lane_queued("main_lane"));
     // Same cap set as max_concurrent_caps/total_caps in status_snapshot_json.
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "zimage_hires",
                             "flux2", "flux2_hires", "upscale",
                             "bgremove", "vlm"}) {
-        slots[cap] = entry(cap, dispatcher.total_for_capability(cap));
+        slots[cap] = entry(cap, dispatcher.total_for_capability(cap),
+                           dispatcher.max_concurrent_for_capability(cap),
+                           dispatcher.lane_overprovision_budget(cap, true),
+                           dispatcher.lane_overprovision_budget(cap, false),
+                           dispatcher.lane_queued(cap));
     }
     // Tag is its own serialised lane (tagger thread, off main_lane) and IS
     // admitted/released via lane_admit({"tag"}). The bot derives HasActiveTagger
@@ -221,7 +258,12 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
     // (total_for_kind, model-loaded) — matches welcome.total_capacity["tag"] and
     // the bot's "tagger pinned and warm" contract — NOT total_for_capability
     // (config-allowed), which would advertise a tagger before its model loads.
-    slots["tag"] = entry("tag", dispatcher.total_for_kind("tag"));
+    // tag runs off the main lane, so idle=total and ovp_*=0 → free stays
+    // total-busy (off-lane, unchanged from legacy semantics).
+    {
+        const std::size_t tag_total = dispatcher.total_for_kind("tag");
+        slots["tag"] = entry("tag", tag_total, tag_total, 0, 0, 0);
+    }
     return slots;
 }
 
@@ -1195,39 +1237,59 @@ void ws_handle_submit(WSSession& session,
         }
     }
 
-    // Honest-capacity hard reject — see the matching block on the REST
-    // POST /jobs/<kind> path. Direction: "Job comes in, job gets a GPU.
-    // PERIOD. If it cannot get a GPU IMMEDIATELY, it MUST BE HARD
-    // REJECTED." Bot's retry path re-submits when max_concurrent flips
-    // above 0; daemon's GpuReady-triggered status_update tells it when.
-    {
-        if (dispatcher.max_concurrent(admit_kind) == 0) {
-            err("no_idle_gpu", "no GPU immediately available — retry when status_update.endpoints['" + admit_kind + "'].max_concurrent > 0");
-            return;
-        }
-    }
-
-    // Slot-occupancy hard reject — the authoritative real-time gate. Reject if
-    // ANY lane this job would consume (main_lane and/or its cap/_hires lane) is
-    // already full per the live admission occupancy. Kept ALONGSIDE the
-    // no_idle_gpu check above during the bot transition (the bot understands
-    // no_idle_gpu today; no_free_slots is the new signal). The keys are computed
-    // once here and reused verbatim for the admit below so the gate and the
-    // consume can't drift.
+    // Per-lane budget admission gate — the authoritative real-time gate. For
+    // each lane this job consumes the budget is min(total, idle + ovp(resident))
+    // where idle is the gate's REAL admittability term (idle GPUs that can take
+    // work now) and ovp is the model-aware overprovision (already gpu/2-capped).
+    // `resident` = whether the job's EXPENSIVE component (per-checkpoint UNet for
+    // SDXL/SD15, fixed-label DiT for Z-Image/Flux2) is already loaded ANYWHERE:
+    // resident jobs run instantly (no slow reload), so we let a few queue on the
+    // runner inbox to fill the dispatch-RTT bubble (ovp_resident); cold jobs get
+    // ovp_cold (default 0) → admit only on a truly idle GPU. Non-generate kinds
+    // have no model affinity → resident=false (cold). The keys are computed once
+    // here and reused verbatim for the consume below so the gate and the consume
+    // can't drift. Direction: "Job comes in, job gets a GPU. PERIOD. If it
+    // cannot get a GPU IMMEDIATELY, it MUST BE HARD REJECTED." — the bot reads
+    // the faithful free and reroutes off a full lane rather than re-flooding.
     const std::vector<std::string> lane_keys =
         lane_keys_for_job(admit_kind, job.get());
-    std::vector<std::size_t> lane_totals;
-    lane_totals.reserve(lane_keys.size());
-    for (const auto& k : lane_keys)
-        lane_totals.push_back(lane_total_for_key(dispatcher, k));
+    bool resident = false;
+    if (admit_kind == "generate") {
+        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(job.get()))
+            resident = dispatcher.unet_resident_anywhere(gj->family(),
+                                                         gj->params().model);
+    }
+    // Y MODEL — GPU-truth admission. For each consumed lane: admit iff there is
+    // a truly idle capable GPU (lane_idle_for_key > 0) OR the lane's GpuRunner
+    // backlog is still under the model-aware overprovision budget
+    // (lane_queued < ovp). The first term is the GPU-truth ceiling; the second
+    // lets a resident-model job slip a few items onto the runner inbox to fill
+    // the dispatch-RTT bubble (ovp_resident) while a cold job (ovp_cold=0)
+    // admits only on a genuinely idle GPU. If ANY consumed lane fails, hard
+    // reject. The atomic occupancy backstop (try_lane_admit) still runs below
+    // with budget = total + ovp — it handles multi-client races and the
+    // busy/release bookkeeping; it no longer collapses below occupancy under
+    // saturation the way the old min(total, idle+ovp) budget did.
+    std::vector<std::size_t> lane_budgets;
+    lane_budgets.reserve(lane_keys.size());
+    for (const auto& k : lane_keys) {
+        const std::size_t ovp = dispatcher.lane_overprovision_budget(k, resident);
+        const bool y_ok = (lane_idle_for_key(dispatcher, k) > 0)
+                          || (dispatcher.lane_queued(k) < ovp);
+        if (!y_ok) {
+            err("no_idle_gpu",
+                "no GPU immediately available for lane '" + k
+                + "' — retry when status_update.slots['" + k + "'].free > 0");
+            return;
+        }
+        lane_budgets.push_back(lane_total_for_key(dispatcher, k) + ovp);
+    }
     if (const std::string full =
-            global_traffic_stats().try_lane_admit(lane_keys, lane_totals);
+            global_traffic_stats().try_lane_admit(lane_keys, lane_budgets);
         !full.empty()) {
         err("no_free_slots",
-            "no free slot for lane '" + full + "' — every "
-            + std::to_string(lane_total_for_key(dispatcher, full))
-            + " slot(s) busy; retry when status_update.slots['" + full
-            + "'].free > 0");
+            "no GPU immediately available for lane '" + full
+            + "' — retry when status_update.slots['" + full + "'].free > 0");
         return;
     }
 
@@ -1267,6 +1329,98 @@ void ws_handle_submit(WSSession& session,
     ok["kind"]          = kind_str;
     ok["submitted_at"]  = nlohmann::json(nullptr);
     session.push_json(ok);
+}
+
+// Per-GPU snapshot array — names, free/used VRAM, the resident model set,
+// per-card caps, health, and the dedicated `idle` admittability bool.
+// Factored out of status_snapshot_json so the welcome frame can carry gpus[]
+// too (the bot needs model-aware residency present on (re)connect, not just on
+// the next status_update).
+nlohmann::json build_gpus_json(Dispatcher& dispatcher) {
+    // Per-GPU snapshot — names, free/used VRAM, the resident model set.
+    // Indexed loop: worker_statuses() iterates workers_ in order, so position
+    // `wi` maps to gpu_config(wi)/worker_generate_pixels(wi) for the per-card
+    // caps + pixel ceiling (those take a worker POSITION, not a device index).
+    nlohmann::json gpus = nlohmann::json::array();
+    const auto worker_status_list = dispatcher.worker_statuses();
+    for (int wi = 0; wi < static_cast<int>(worker_status_list.size()); ++wi) {
+        const auto& wst = worker_status_list[wi];
+        nlohmann::json g;
+        g["device"]     = wst.device;          // "cuda:0"
+        g["name"]       = wst.device_name;
+        g["index"]      = wst.index;
+        g["busy"]       = wst.busy;
+        // Real admittability bool: a card can take work NOW only if it is not
+        // warming, not quarantined, not busy, and has an empty runner inbox
+        // (queue_depth == Gpu::pending_work()). The bare `busy` field above
+        // omits pending_work/warming, so the bot can't derive this — hence a
+        // dedicated bool. This mirrors max_concurrent_main_lane's per-card term.
+        g["idle"]       = !wst.warming_up && wst.health != "quarantined"
+                          && !wst.busy && wst.queue_depth == 0;
+        g["online"]     = wst.online;
+        g["queue"]      = wst.queue_depth;
+        g["jobs_done"]  = wst.jobs_completed;
+        g["total_mib"]  = wst.total_vram_bytes / (1024 * 1024);
+        g["free_mib"]   = wst.free_vram_bytes  / (1024 * 1024);
+        // Worker health. The bot reads `health == "quarantined"` and
+        // treats this card as offline — zero slots, no routing. The
+        // dispatcher already excludes quarantined workers from
+        // max_concurrent_* and ops_available, so a bot that doesn't
+        // know about `health` still sees the lowered capacity. New
+        // bot clients can additionally surface the reason to operators.
+        g["health"]                  = wst.health;
+        g["health_reason"]           = wst.health_reason;
+        g["health_quarantined_at"]   = wst.health_quarantined_at_ms;
+        // EXPECTATIONS §15: each loaded model is a STRUCTURED object
+        // (family/subkind/label/bytes/idle_s/pinned) — identical to the
+        // /api/v1/gpus REST shape. The bot reads `family` for per-GPU
+        // family-affinity scoring (§6.3 #8) and `label` for LoadedSDXLSources;
+        // emitting bare label strings here (the prior behaviour) both
+        // violated §15 and broke the bot's family detection.
+        nlohmann::json loaded = nlohmann::json::array();
+        // Component-level residency hint: "subkind:label" per resident
+        // component (unet/clip_l/clip_g/vae/…). foxburrow loads + evicts at the
+        // COMPONENT level and VAE/CLIPs are shared across checkpoints, so the
+        // bot scheduler keys UNet affinity on this rather than a single
+        // "checkpoint loaded" name. Straight from the VRAMRegistry entries
+        // (same source as loaded_models, at component granularity).
+        nlohmann::json resident_components = nlohmann::json::array();
+        for (const auto& r : wst.loaded_models) {
+            loaded.push_back({
+                {"family",  r.family},
+                {"subkind", r.subkind},
+                {"label",   r.label},
+                {"bytes",   r.bytes},
+                {"idle_s",  r.idle_s},
+                {"pinned",  r.pinned},
+            });
+            resident_components.push_back(r.subkind + ":" + r.label);
+        }
+        g["loaded_models"] = std::move(loaded);
+        g["resident"]      = std::move(resident_components);
+        // Per-card capability set (model families + upscale/tag/bgremove/vlm)
+        // and the honest per-card SDXL generate pixel ceiling — routing hints
+        // (the aggregate slots[] table stays the hard admission gate). caps
+        // come from this worker's derived capability set; max_pixels from the
+        // same static activation-budget math pixel_limits() uses, per card.
+        nlohmann::json gcaps = nlohmann::json::array();
+        try {
+            for (const auto& c : dispatcher.gpu_config(wi).capabilities_derived)
+                gcaps.push_back(c);
+        } catch (const std::exception&) { /* index race during shutdown */ }
+        g["caps"]       = std::move(gcaps);
+        g["max_pixels"] = dispatcher.worker_generate_pixels(wi);
+        // Active-model signal: the label the GPU's current unit of work is on
+        // (empty when idle) and how long it's been running. The bot reads
+        // `active_model` + cross-references `loaded_models`: present-and-active
+        // == warm hit, active-but-not-resident == an in-flight COLD LOAD. The
+        // latter lets FoxQueueScheduler count loads actually underway (vs. its
+        // dispatch-rate estimate) and bias new same-model work elsewhere.
+        g["active_model"]       = wst.active_model;
+        g["active_model_age_s"] = wst.active_model_age_s;
+        gpus.push_back(std::move(g));
+    }
+    return gpus;
 }
 
 // Build the status_update snapshot. Pulled out of StatusBroadcaster::loop
@@ -1411,86 +1565,18 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         out["pixel_limits"] = std::move(pl);
     }
 
-    // Per-GPU snapshot — names, free/used VRAM, the resident model set.
-    // Indexed loop: worker_statuses() iterates workers_ in order, so position
-    // `wi` maps to gpu_config(wi)/worker_generate_pixels(wi) for the per-card
-    // caps + pixel ceiling (those take a worker POSITION, not a device index).
-    nlohmann::json gpus = nlohmann::json::array();
-    std::unordered_set<std::string> resident;
-    const auto worker_status_list = dispatcher.worker_statuses();
-    for (int wi = 0; wi < static_cast<int>(worker_status_list.size()); ++wi) {
-        const auto& wst = worker_status_list[wi];
-        nlohmann::json g;
-        g["device"]     = wst.device;          // "cuda:0"
-        g["name"]       = wst.device_name;
-        g["index"]      = wst.index;
-        g["busy"]       = wst.busy;
-        g["online"]     = wst.online;
-        g["queue"]      = wst.queue_depth;
-        g["jobs_done"]  = wst.jobs_completed;
-        g["total_mib"]  = wst.total_vram_bytes / (1024 * 1024);
-        g["free_mib"]   = wst.free_vram_bytes  / (1024 * 1024);
-        // Worker health. The bot reads `health == "quarantined"` and
-        // treats this card as offline — zero slots, no routing. The
-        // dispatcher already excludes quarantined workers from
-        // max_concurrent_* and ops_available, so a bot that doesn't
-        // know about `health` still sees the lowered capacity. New
-        // bot clients can additionally surface the reason to operators.
-        g["health"]                  = wst.health;
-        g["health_reason"]           = wst.health_reason;
-        g["health_quarantined_at"]   = wst.health_quarantined_at_ms;
-        // EXPECTATIONS §15: each loaded model is a STRUCTURED object
-        // (family/subkind/label/bytes/idle_s/pinned) — identical to the
-        // /api/v1/gpus REST shape. The bot reads `family` for per-GPU
-        // family-affinity scoring (§6.3 #8) and `label` for LoadedSDXLSources;
-        // emitting bare label strings here (the prior behaviour) both
-        // violated §15 and broke the bot's family detection.
-        nlohmann::json loaded = nlohmann::json::array();
-        // Component-level residency hint: "subkind:label" per resident
-        // component (unet/clip_l/clip_g/vae/…). foxburrow loads + evicts at the
-        // COMPONENT level and VAE/CLIPs are shared across checkpoints, so the
-        // bot scheduler keys UNet affinity on this rather than a single
-        // "checkpoint loaded" name. Straight from the VRAMRegistry entries
-        // (same source as loaded_models, at component granularity).
-        nlohmann::json resident_components = nlohmann::json::array();
-        for (const auto& r : wst.loaded_models) {
-            loaded.push_back({
-                {"family",  r.family},
-                {"subkind", r.subkind},
-                {"label",   r.label},
-                {"bytes",   r.bytes},
-                {"idle_s",  r.idle_s},
-                {"pinned",  r.pinned},
-            });
-            resident.insert(r.label);
-            resident_components.push_back(r.subkind + ":" + r.label);
-        }
-        g["loaded_models"] = std::move(loaded);
-        g["resident"]      = std::move(resident_components);
-        // Per-card capability set (model families + upscale/tag/bgremove/vlm)
-        // and the honest per-card SDXL generate pixel ceiling — routing hints
-        // (the aggregate slots[] table stays the hard admission gate). caps
-        // come from this worker's derived capability set; max_pixels from the
-        // same static activation-budget math pixel_limits() uses, per card.
-        nlohmann::json gcaps = nlohmann::json::array();
-        try {
-            for (const auto& c : dispatcher.gpu_config(wi).capabilities_derived)
-                gcaps.push_back(c);
-        } catch (const std::exception&) { /* index race during shutdown */ }
-        g["caps"]       = std::move(gcaps);
-        g["max_pixels"] = dispatcher.worker_generate_pixels(wi);
-        // Active-model signal: the label the GPU's current unit of work is on
-        // (empty when idle) and how long it's been running. The bot reads
-        // `active_model` + cross-references `loaded_models`: present-and-active
-        // == warm hit, active-but-not-resident == an in-flight COLD LOAD. The
-        // latter lets FoxQueueScheduler count loads actually underway (vs. its
-        // dispatch-rate estimate) and bias new same-model work elsewhere.
-        g["active_model"]       = wst.active_model;
-        g["active_model_age_s"] = wst.active_model_age_s;
-        gpus.push_back(std::move(g));
-    }
-    out["gpus"] = std::move(gpus);
+    // Per-GPU snapshot — names, free/used VRAM, the resident model set, the
+    // per-card caps + the dedicated `idle` admittability bool. Factored into
+    // build_gpus_json so the welcome frame carries the same gpus[] shape.
+    out["gpus"] = build_gpus_json(dispatcher);
 
+    // Daemon-wide resident-checkpoint set (label union across all cards) for
+    // models_resident. Re-derived from worker_statuses() here rather than
+    // threaded out of build_gpus_json so that helper stays a pure gpus[] view.
+    std::unordered_set<std::string> resident;
+    for (const auto& wst : dispatcher.worker_statuses())
+        for (const auto& r : wst.loaded_models)
+            resident.insert(r.label);
     nlohmann::json mr = nlohmann::json::array();
     for (const auto& s : resident) mr.push_back(s);
     out["models_resident"] = std::move(mr);
@@ -2303,6 +2389,11 @@ void handle_one_request(
                         // without waiting for the first status_update tick.
                         // Same shape as status_update's slots.
                         welcome["slots"] = build_slots_json(dispatcher);
+                        // Per-GPU snapshot (incl. `idle` + resident model set)
+                        // on connect too — the bot needs model-aware residency
+                        // immediately, not just on the next status_update.
+                        // Same shape as status_update's gpus[].
+                        welcome["gpus"] = build_gpus_json(dispatcher);
                         // Error-class catalog advertisement per PLAN.md
                         // §8 Q3 — bot asserts its hand-maintained
                         // ErrorClass.cs matches this list at startup;
@@ -3317,7 +3408,33 @@ go.addEventListener('click', async () => {
                                     return;
                                 }
                             }
-                            if (dispatcher.max_concurrent(admit_kind) == 0) {
+                            // Y MODEL — GPU-truth admission. Mirror of the WS
+                            // submit path. For each consumed lane: admit iff a
+                            // capable GPU is truly idle (lane_idle_for_key > 0)
+                            // OR the lane's GpuRunner backlog is under the
+                            // model-aware overprovision budget (lane_queued <
+                            // ovp). resident = the job's EXPENSIVE component
+                            // (per-checkpoint UNet / fixed-label DiT) is loaded
+                            // anywhere → ovp_resident; cold → ovp_cold (default
+                            // 0 → idle-only). If ANY consumed lane fails, hard
+                            // reject. The atomic occupancy backstop
+                            // (try_lane_admit) then runs with budget = total +
+                            // ovp for multi-client races + busy/release
+                            // bookkeeping; it no longer collapses below
+                            // occupancy under saturation. Keys computed once and
+                            // reused for the admit below so the gate and consume
+                            // can't drift.
+                            const std::vector<std::string> lane_keys =
+                                lane_keys_for_job(admit_kind, j.get());
+                            bool resident = false;
+                            if (admit_kind == "generate") {
+                                if (const auto* gj =
+                                        dynamic_cast<const foxburrow::GenerateJob*>(
+                                            j.get()))
+                                    resident = dispatcher.unet_resident_anywhere(
+                                        gj->family(), gj->params().model);
+                            }
+                            auto reject_no_gpu = [&](const std::string& lane) {
                                 http::response<http::string_body> r{
                                     http::status::service_unavailable, req.version()};
                                 r.set(http::field::content_type, "application/json");
@@ -3325,43 +3442,37 @@ go.addEventListener('click', async () => {
                                 r.set("X-Foxburrow-Reject", "no-idle-gpu");
                                 nlohmann::json e;
                                 e["status"]      = "rejected";
-                                e["error"]       = "no GPU immediately available";
+                                e["error"]       = "no GPU immediately available "
+                                    "for lane '" + lane + "'";
                                 e["error_class"] = "retryable";
                                 r.body() = e.dump();
                                 r.prepare_payload();
                                 http::write(socket, r, ec);
-                                return;
+                            };
+                            std::vector<std::size_t> lane_budgets;
+                            lane_budgets.reserve(lane_keys.size());
+                            bool y_rejected = false;
+                            for (const auto& k : lane_keys) {
+                                const std::size_t ovp =
+                                    dispatcher.lane_overprovision_budget(
+                                        k, resident);
+                                const bool y_ok =
+                                    (lane_idle_for_key(dispatcher, k) > 0)
+                                    || (dispatcher.lane_queued(k) < ovp);
+                                if (!y_ok) {
+                                    reject_no_gpu(k);
+                                    y_rejected = true;
+                                    break;
+                                }
+                                lane_budgets.push_back(
+                                    lane_total_for_key(dispatcher, k) + ovp);
                             }
-                            // Slot-occupancy hard reject — mirror of the WS
-                            // submit path. Reject if ANY lane this job would
-                            // consume is full per the live admission occupancy.
-                            // Kept ALONGSIDE no_idle_gpu during the bot
-                            // transition. Keys computed once and reused for the
-                            // admit below so the gate and consume can't drift.
-                            const std::vector<std::string> lane_keys =
-                                lane_keys_for_job(admit_kind, j.get());
-                            std::vector<std::size_t> lane_totals;
-                            lane_totals.reserve(lane_keys.size());
-                            for (const auto& k : lane_keys)
-                                lane_totals.push_back(
-                                    lane_total_for_key(dispatcher, k));
+                            if (y_rejected) return;
                             if (const std::string full =
                                     global_traffic_stats().try_lane_admit(
-                                        lane_keys, lane_totals);
+                                        lane_keys, lane_budgets);
                                 !full.empty()) {
-                                http::response<http::string_body> r{
-                                    http::status::service_unavailable, req.version()};
-                                r.set(http::field::content_type, "application/json");
-                                r.set(http::field::server, "foxburrow-cpp");
-                                r.set("X-Foxburrow-Reject", "no-free-slots");
-                                nlohmann::json e;
-                                e["status"]      = "rejected";
-                                e["error"]       = "no free slot for lane '"
-                                    + full + "'";
-                                e["error_class"] = "no_free_slots";
-                                r.body() = e.dump();
-                                r.prepare_payload();
-                                http::write(socket, r, ec);
+                                reject_no_gpu(full);
                                 return;
                             }
                             const auto deadline =

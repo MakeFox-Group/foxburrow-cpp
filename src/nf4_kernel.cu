@@ -66,6 +66,23 @@ constexpr int kVecK     = 4;     // K elements processed per thread per iter
 constexpr int kMaxBatch = 4;     // max M for the fused kernel
 constexpr int kMaxSmemBytes = 96 * 1024;  // dynamic shared mem opt-in cap
 
+// Blackwell-tuned variant gate. The original sm_120 IMA was NOT this kernel's
+// math — it was a SHARED bug: nf4_gemv_cuda launched the raw kernel without a
+// CUDAGuard, so it ran on the AMBIENT current device while using x's-device
+// stream (a cross-device launch → illegal memory access). The libtorch fallback
+// masked it because at::* ops set their own per-tensor device guards. Fixed at
+// the launch site (see CUDAGuard below). This variant ALSO had a latent
+// shared-memory race (qmap_smem reused as warp_sums with no barrier), now fixed
+// with a __syncthreads. With both fixed the sm120 path is correct AND faster on
+// Blackwell (fused warp-shuffle reduction, half the reduction smem of CUB).
+constexpr bool kEnableSm120Kernel = true;
+
+// Master gate for the fused dequant+GEMV kernel. (Kept as a single switch so the
+// whole fused path can be flipped to the libtorch dequant+linear fallback if a
+// regression is ever suspected.) Enabled: the fused kernel is ~20× faster per
+// decode token than the fallback and is now correct on both arches.
+constexpr bool kEnableFusedNf4 = true;
+
 __global__ __launch_bounds__(kThreads)
 void nf4_gemv_kernel(
     const __nv_bfloat16* __restrict__ x,          // [M, K] row-major
@@ -296,6 +313,12 @@ void nf4_gemv_kernel_sm120(
     // qmap is no longer needed past the inner loop, and we only need
     // kWarpCount × kMaxBatch (= 4 × 4 = 16) floats — exactly the size
     // of the original qmap slot.
+    // Barrier: every thread must finish READING qmap_smem in the inner K-loop
+    // before any warp overwrites it as warp_sums. Without this a warp that
+    // finished the K-loop early races a slower warp's final qmap_smem read
+    // (corrupt codebook → wrong output; the generic kernel avoids this by
+    // keeping CUB's reduce scratch in a SEPARATE static smem region).
+    __syncthreads();
     float* warp_sums = qmap_smem;   // alias — 16 floats, perfectly sized
 
     #pragma unroll
@@ -447,7 +470,7 @@ Tensor nf4_gemv_cuda(
     // Pick the Blackwell-tuned kernel on sm_120+ GPUs (RTX 50-series and
     // anything compute-cap 12.0 newer), the generic one elsewhere. The
     // per-device cache makes this a single atomic-load on the hot path.
-    const bool use_sm120 = device_is_sm120(x.device().index());
+    const bool use_sm120 = kEnableSm120Kernel && device_is_sm120(x.device().index());
     auto launch_args = std::make_tuple(
         reinterpret_cast<const __nv_bfloat16*>(x_contig.data_ptr()),
         reinterpret_cast<const uint8_t*>(packed.data_ptr()),
@@ -476,6 +499,13 @@ Tensor nf4_gemv_cuda(
                          use_sm120 ? "sm120 (Blackwell)" : "generic");
         }
     }
+    // CRITICAL: the raw <<<>>> launch goes to the AMBIENT current device, but the
+    // stream above is x's device's stream. If the caller's current device differs
+    // from x.device() (the VLM/caption path does not set a device guard around the
+    // nf4 linears — it relies on at::* ops' own per-tensor guards, which the raw
+    // launch lacks), the launch lands on the wrong device → illegal memory access.
+    // Guard the entire launch so current-device == x.device() == the stream's device.
+    c10::cuda::CUDAGuard launch_guard(x.device());
     if (use_sm120) {
         nf4_gemv_kernel_sm120<<<grid, block, smem_bytes, stream.stream()>>>(
             std::get<0>(launch_args),  std::get<1>(launch_args),
@@ -503,6 +533,7 @@ Tensor nf4_gemv_cuda(
 
 // Decision helper: when can the fused kernel handle this matmul?
 bool nf4_gemv_eligible(const Tensor& x, int64_t K) {
+    if (!kEnableFusedNf4)                       return false;  // route to libtorch fallback
     if (!x.is_cuda())                          return false;
     if (x.scalar_type() != at::kBFloat16)      return false;
     if (K % 64 != 0)                           return false;

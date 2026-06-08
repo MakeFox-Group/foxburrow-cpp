@@ -3641,6 +3641,27 @@ go.addEventListener('click', async () => {
                                     get_or<std::string>(q, "model", "RMBG-2.0")},
                                 std::move(body_bytes),
                                 get_or<std::string>(q, "format", "rgba"));
+                        } else if (kind_str == "caption") {
+                            // VLM caption (JoyCaption). Image = POST body; the
+                            // prompts/decoding knobs come from the query. Mirrors
+                            // the WS caption submit so REST and WS are at parity.
+                            std::string sys_p, usr_p;
+                            if (auto it = q.find("system_prompt"); it != q.end()) sys_p = it->second;
+                            if (auto it = q.find("user_prompt");   it != q.end()) usr_p = it->second;
+                            rest_job = std::make_shared<foxburrow::CaptionJob>(
+                                "rest-caption-" + std::to_string(::getpid()) + "-"
+                                + std::to_string(std::chrono::steady_clock::now()
+                                    .time_since_epoch().count()),
+                                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                                    foxburrow::ModelSubkind::JoyCapLlama3,
+                                    get_or<std::string>(q, "model", "JoyCaption")},
+                                std::move(body_bytes),
+                                std::move(sys_p), std::move(usr_p),
+                                std::max(1, get_or<int>(q, "max_new_tokens", 256)),
+                                get_or<double>(q, "temperature", 0.6),
+                                get_or<double>(q, "top_p", 0.9),
+                                static_cast<std::uint64_t>(
+                                    get_or<std::int64_t>(q, "seed", -1)));
                         }
                         if (rest_job) {
                             // ?gpu=N hard-pins the job to a specific GPU

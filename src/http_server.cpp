@@ -45,6 +45,7 @@
 #include <regex>
 #include <thread>
 #include <unordered_map>
+#include "foxburrow/config.hpp"   // gpu_allows_op (Finding 3: pin must respect deny_ops)
 #include <unordered_set>
 #include <vector>
 
@@ -3673,7 +3674,37 @@ go.addEventListener('click', async () => {
                             if (auto it = q.find("gpu"); it != q.end()) {
                                 try { gpu_pin = std::stoi(it->second); } catch (...) {}
                             }
-                            if (gpu_pin >= 0) rest_job->set_pinned_gpu(gpu_pin);
+                            if (gpu_pin >= 0) {
+                                // Finding 3: a ?gpu=N pin must NOT override the
+                                // card's deny_ops — e.g. tag pinned to a card with
+                                // deny_ops=tag must REJECT (and never load JTP-3
+                                // there), not silently run the denied op.
+                                static const std::unordered_map<std::string, std::string> kKindOp = {
+                                    {"tag", "tag"}, {"caption", "vlm_caption"},
+                                    {"upscale", "esrgan"}, {"bgremove", "bgremove"},
+                                    {"generate", "unet_sample"}, {"img2img", "unet_sample"}};
+                                bool op_denied = false;
+                                if (auto oit = kKindOp.find(kind_str); oit != kKindOp.end()) {
+                                    try {
+                                        op_denied = !foxburrow::gpu_allows_op(
+                                            dispatcher.gpu_config(gpu_pin), oit->second);
+                                    } catch (const std::exception&) { op_denied = false; }
+                                }
+                                if (op_denied) {
+                                    http::response<http::string_body> r{
+                                        http::status::service_unavailable, req.version()};
+                                    r.set(http::field::content_type, "application/json");
+                                    r.body() = nlohmann::json{
+                                        {"error", "pinned GPU denies this op (deny_ops)"},
+                                        {"error_class", "op_denied"},
+                                        {"status", "rejected"}}.dump();
+                                    r.prepare_payload();
+                                    http::write(socket, r, ec);
+                                    if (ec || !req.keep_alive()) break;
+                                    continue;
+                                }
+                                rest_job->set_pinned_gpu(gpu_pin);
+                            }
                             write_result(rest_job);
                             if (ec || !req.keep_alive()) break;
                             continue;

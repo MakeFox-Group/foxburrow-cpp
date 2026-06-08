@@ -1223,6 +1223,52 @@ VRAMReservation VRAMRegistry::reserve_activation(
     return std::move(r.reservation);
 }
 
+VRAMReservation VRAMRegistry::reserve_aux(
+    std::size_t bytes, const std::unordered_set<Token>& keep)
+{
+    // Admission for aux ops that bypass admit_activation (cross-GPU ESRGAN/VAE
+    // decode, upscaler tiles). EVICTS-before-alloc so the op's FIRST malloc fits
+    // (the OOM observer fires pre-throw, so reactive recovery alone can't keep
+    // the "zero ALLOCATOR OOM throw" guarantee). reserve_for is pinned-safe — it
+    // never evicts the JTP-3 tagger or any pinned entry; `keep` protects the aux
+    // op's OWN resident weights.
+    if (!device_.is_cuda() || budget_bytes() == 0 || bytes == 0) {
+        return VRAMReservation(this, 0);
+    }
+    std::lock_guard<std::mutex> admit(admission_mu_);
+    if (bytes > budget_bytes()) bytes = budget_bytes();   // can't hold more than the card
+
+    refresh_drv_free_();
+    std::size_t avail = available_bytes();
+    if (bytes > avail) {
+        // Reclaim our own cached-free first (single-occupant), then evict.
+        if (inflight_.load(std::memory_order_relaxed) == 0) {
+            const std::size_t pool = device_pool_bytes(device_);
+            const std::size_t live = device_live_bytes(device_);
+            const std::size_t cached_free = (pool > live) ? (pool - live) : 0;
+            if (cached_free >= g_emptycache_min_reclaim.load(std::memory_order_relaxed)) {
+                c10::cuda::CUDAGuard g(device_);
+                c10::cuda::CUDACachingAllocator::emptyCache();
+                refresh_drv_free_();
+                avail = available_bytes();
+            }
+        }
+        if (bytes > avail) {
+            spdlog::info("[{}] vram-registry: reserve_aux needs {:.1f} MiB, physical "
+                         "floor {:.1f} MiB; evicting {:.1f} MiB (pinned-safe)",
+                         device_.str(), bytes / (1024.0 * 1024.0),
+                         avail / (1024.0 * 1024.0), (bytes - avail) / (1024.0 * 1024.0));
+            reserve_for(bytes - avail, keep, {});
+        }
+    }
+    {
+        std::unique_lock lk(mu_);
+        reserved_bytes_ += bytes;
+    }
+    inflight_.fetch_add(1, std::memory_order_relaxed);
+    return VRAMReservation(this, bytes);
+}
+
 void VRAMRegistry::release_reservation(std::size_t bytes) {
     if (bytes == 0) return;   // no-op reservations never bumped inflight_
     inflight_.fetch_sub(1, std::memory_order_relaxed);   // pairs the hold_bytes>0 bump

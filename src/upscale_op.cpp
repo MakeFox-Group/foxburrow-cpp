@@ -79,24 +79,30 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     if (tile_size == 0) {
         std::size_t budget = SIZE_MAX;
         auto* reg = device.is_cuda() ? vram_registry_for(device) : nullptr;
+        // EVICT-BEFORE-SIZE (Blocker 2): the old budget = (avail+evictable)*0.90
+        // sized the first tile for a near-empty card, then allocated it on a FULL
+        // card → first tile malloc failed → the pre-throw OOM observer fired
+        // (these were the /upscale-x4 throws). Instead free + HOLD the room up
+        // front via reserve_aux (pinned-safe — never evicts JTP-3 / the upscaler),
+        // then size the first tile against the room we now own. aux_resv lives
+        // through the forward so a concurrent stage can't re-fill the card.
+        VRAMReservation aux_resv;
         if (reg) {
-            // Deterministic tile budget from the ledger — NOT a cudaMemGetInfo
-            // poll. The upscale forward runs under with_oom_recovery, which
-            // evicts the co-resident generation models on demand, so the
-            // budget is the ledger free PLUS everything evictable (non-pinned,
-            // excluding the upscaler's own resident weights). 0.90 trims a
-            // sliver for allocator slack on top of the budget's safety margin.
             std::size_t evictable = 0;
             for (const auto& e : reg->snapshot()) {
                 if (e.pinned) continue;
                 if (e.token == slot.registry_token) continue;
                 evictable += e.bytes;
             }
-            const std::size_t avail = reg->available_bytes();
-            if (avail == SIZE_MAX) {
+            const std::size_t avail0 = reg->available_bytes();
+            if (avail0 == SIZE_MAX) {
                 budget = SIZE_MAX;   // ledger unconfigured → no tiling cap
             } else {
-                budget = static_cast<std::size_t>(double(avail + evictable) * 0.90);
+                budget = static_cast<std::size_t>(double(avail0 + evictable) * 0.90);
+                std::unordered_set<VRAMRegistry::Token> keep;
+                if (slot.registry_token != VRAMRegistry::kInvalidToken)
+                    keep.insert(slot.registry_token);
+                aux_resv = reg->reserve_aux(budget, keep);   // evicts now + holds the room
             }
         } else if (device.is_cuda()) {
             // No registry (shouldn't happen on a configured worker) — last

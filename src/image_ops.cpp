@@ -230,8 +230,23 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device) {
     opts.top_p          = params.top_p;
     opts.seed           = params.seed;
 
-    auto caption = jc->caption(params.input, params.system_prompt,
-                               params.user_prompt, opts);
+    // Aux admission (Finding 1): the JoyCaption forward (SigLIP vision + KV-cache
+    // slab + prefill dequant + lm_head logits) allocs several GiB. Evict the
+    // co-resident generation models up FRONT — keeping the resident VLM — so the
+    // first alloc fits. The pre-throw OOM observer means reactive recovery alone
+    // can't keep "0 ALLOCATOR-OOM throws"; the with_oom_recovery wrap is residual.
+    auto run = [&]{ return jc->caption(params.input, params.system_prompt,
+                                       params.user_prompt, opts); };
+    std::string caption;
+    if (auto* reg = vram_registry_for(device)) {
+        std::unordered_set<VRAMRegistry::Token> keep;
+        for (const auto& e : reg->snapshot())
+            if (e.family == "vlm") keep.insert(e.token);
+        VRAMReservation cap_resv = reg->reserve_aux(std::size_t{3} << 30, keep);
+        caption = with_oom_recovery(device, *reg, keep, run);
+    } else {
+        caption = run();
+    }
     auto t1 = std::chrono::steady_clock::now();
     auto ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 

@@ -478,6 +478,19 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.upscale_tile_batch    = get_or<int>(*s, "upscale_tile_batch",    c.defaults.upscale_tile_batch);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
         c.defaults.vram_safety_margin_mib = get_or<int>(*s, "vram_safety_margin_mib", c.defaults.vram_safety_margin_mib);
+        c.defaults.vram_prewarm     = get_or<bool>(*s, "vram_prewarm",     c.defaults.vram_prewarm);
+        c.defaults.vram_prewarm_fp8 = get_or<bool>(*s, "vram_prewarm_fp8", c.defaults.vram_prewarm_fp8);
+        c.defaults.vram_fence_floor_mib = get_or<int>(*s, "vram_fence_floor_mib", c.defaults.vram_fence_floor_mib);
+        c.defaults.vram_emptycache_min_reclaim_mib = get_or<int>(*s, "vram_emptycache_min_reclaim_mib", c.defaults.vram_emptycache_min_reclaim_mib);
+        c.defaults.vram_admission_mode = get_or<std::string>(*s, "vram_admission_mode", c.defaults.vram_admission_mode);
+        if (c.defaults.vram_admission_mode != "physical" && c.defaults.vram_admission_mode != "reuse")
+            throw std::runtime_error("vram_admission_mode must be 'physical' or 'reuse'");
+        c.defaults.vram_admission_reject = get_or<bool>(*s, "vram_admission_reject", c.defaults.vram_admission_reject);
+        c.defaults.vram_admission_defer  = get_or<bool>(*s, "vram_admission_defer",  c.defaults.vram_admission_defer);
+        c.defaults.vram_max_defers = get_or<int>(*s, "vram_max_defers", c.defaults.vram_max_defers);
+        c.defaults.vram_prefetch_reserve_mib = get_or<int>(*s, "vram_prefetch_reserve_mib", c.defaults.vram_prefetch_reserve_mib);
+        c.defaults.vram_reanchor_period_s = get_or<int>(*s, "vram_reanchor_period_s", c.defaults.vram_reanchor_period_s);
+        c.defaults.vram_offpool_shim = get_or<bool>(*s, "vram_offpool_shim", c.defaults.vram_offpool_shim);
         c.defaults.defrag_fragmentation_threshold =
             get_or<double>(*s, "defrag_fragmentation_threshold", c.defaults.defrag_fragmentation_threshold);
         c.defaults.prefetch_depth        = get_or<int>(*s, "prefetch_depth",        c.defaults.prefetch_depth);

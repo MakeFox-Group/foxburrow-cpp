@@ -487,6 +487,50 @@ int main(int argc, char** argv) {
                          prev / (1024.0 * 1024.0), card_total / (1024.0 * 1024.0));
         }
 
+        // VRAM pre-warm: create the one-time, OFF-POOL cuBLAS/cuDNN HANDLE
+        // scratch NOW — on a settled card, with the current device already
+        // selected by cudaSetDevice above — so it folds into the free_post
+        // anchor below. The first inference GEMM would otherwise allocate it
+        // lazily, and on a card filled to the fence that fails at cublasCreate
+        // (CUBLAS_STATUS_ALLOC_FAILED). The transient warm tensors are
+        // emptyCache'd; only the handle scratch survives in the anchor. The
+        // runtime physical-floor ledger catches any later off-pool growth.
+        if (ini.defaults.vram_prewarm) {
+            try {
+                auto opt = torch::TensorOptions().dtype(torch::kHalf)
+                               .device(torch::kCUDA, dev.index());
+                auto a = torch::randn({256, 256}, opt);
+                auto b = torch::randn({256, 256}, opt);
+                auto c = torch::mm(a, b);                      // cuBLAS-Lt handle (addmm path)
+                auto x = torch::randn({1, 8, 64, 64}, opt);
+                auto w = torch::randn({8, 8, 3, 3}, opt);
+                auto y = torch::conv2d(x, w, /*bias=*/{}, /*stride=*/1, /*pad=*/1);  // cuDNN handle
+                c.sum().item<float>();
+                y.sum().item<float>();                         // sync so the handle allocs happen
+                if (ini.defaults.vram_prewarm_fp8) {
+                    try {
+                        auto fa = torch::randn({64, 64}, opt).to(torch::kFloat8_e4m3fn);
+                        auto fb = torch::randn({64, 64}, opt).to(torch::kFloat8_e4m3fn);
+                        auto sc = torch::ones({1}, torch::TensorOptions()
+                                      .dtype(torch::kFloat32).device(torch::kCUDA, dev.index()));
+                        auto fc = at::_scaled_mm(fa, fb.t(), sc, sc,
+                                                 /*bias=*/std::nullopt,
+                                                 /*scale_result=*/std::nullopt,
+                                                 /*out_dtype=*/torch::kBFloat16,
+                                                 /*use_fast_accum=*/false);
+                        fc.sum().item<float>();
+                    } catch (const std::exception& fe) {
+                        spdlog::warn("gpu[{}] fp8 pre-warm skipped: {}", i, fe.what());
+                    }
+                }
+                c10::cuda::CUDACachingAllocator::emptyCache();  // pooled warm → driver; handle scratch survives
+                spdlog::info("gpu[{}] VRAM pre-warm done (cuBLAS/cuDNN{} handle scratch folded into anchor)",
+                             i, ini.defaults.vram_prewarm_fp8 ? "+fp8" : "");
+            } catch (const std::exception& we) {
+                spdlog::warn("gpu[{}] VRAM pre-warm failed (non-fatal): {}", i, we.what());
+            }
+        }
+
         const std::size_t free_before = free_now();
         void* probe = nullptr;
         const cudaError_t e = cudaMalloc(&probe, 1);   // forces primary context
@@ -682,7 +726,16 @@ int main(int argc, char** argv) {
                 * 1024ULL * 1024ULL;
             const std::size_t free_post = (i < per_device_free_post.size())
                 ? per_device_free_post[i] : 0;
+            // Off-pool constant = card_total − free_post (post-warm) = CUDA
+            // context + warmed cuBLAS/cuDNN handle scratch. This is exactly
+            // per_device_ctx_bytes[i]. Record it BEFORE set_budget so the
+            // physical-floor math has ctx_const.
+            const std::size_t offpool = (i < per_device_ctx_bytes.size())
+                ? per_device_ctx_bytes[i] : 0;
+            reg->set_offpool_constant(offpool);
             reg->set_budget(free_post, safety_bytes);
+            reg->set_fence_floor(
+                static_cast<std::size_t>(ini.defaults.vram_fence_floor_mib) << 20);
         }
     }
     // Preallocate the per-GPU pinned staging rings — each on its GPU's NUMA
@@ -737,6 +790,14 @@ int main(int argc, char** argv) {
     foxburrow::set_vram_event_bus(&bus);
     // Proactive per-job-boundary defrag threshold (see DefaultsConfig).
     foxburrow::set_defrag_fragmentation_threshold(ini.defaults.defrag_fragmentation_threshold);
+    foxburrow::set_vram_emptycache_min_reclaim(
+        static_cast<std::size_t>(ini.defaults.vram_emptycache_min_reclaim_mib) << 20);
+    foxburrow::set_vram_prefetch_reserve_bytes(
+        static_cast<std::size_t>(ini.defaults.vram_prefetch_reserve_mib) << 20);
+    foxburrow::set_vram_admission_flags(
+        ini.defaults.vram_admission_reject, ini.defaults.vram_admission_defer,
+        static_cast<unsigned>(ini.defaults.vram_max_defers),
+        ini.defaults.vram_admission_mode == "physical");
     foxburrow::set_dispatcher_for_generate(&dispatcher);
     // Shared StageBus for stage handoffs (uses the existing
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).

@@ -121,10 +121,10 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& sample_block,
         return;
     }
 
-    // Activation + cuDNN reserve — sized for 1024² Z-Image (matches bench).
-    // Larger images would need a bigger reserve; conservative is fine here
-    // because we err toward LESS prefetch, not too much.
-    constexpr std::size_t kReserveBytes = 1536ULL * 1024 * 1024;
+    // Activation + cuDNN reserve. available_bytes() is now foreign/off-pool
+    // aware (Honest-Floor), so the old static 1536 MiB pad is no longer
+    // load-bearing — default 512 MiB, tunable via [defaults] vram_prefetch_reserve_mib.
+    const std::size_t kReserveBytes = foxburrow::vram_prefetch_reserve_bytes();
     auto* reg = vram_registry_for(device_);
     // Prefetch into the DETERMINISTIC ledger free, not a cudaMemGetInfo poll:
     // available_bytes() already subtracts the in-flight stage's activation

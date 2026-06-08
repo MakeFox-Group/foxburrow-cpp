@@ -212,6 +212,45 @@ struct DefaultsConfig {
     // fragmentation pad is no longer load-bearing. Raise only when debugging
     // a specific fragmentation issue on a particular card.
     int vram_safety_margin_mib = 0;
+    // Startup VRAM pre-warm. Before the budget anchor is measured, run a tiny
+    // mm + conv2d per device so the one-time, off-pool cuBLAS/cuDNN HANDLE
+    // scratch (which a direct cudaMalloc inside the library reserves, invisible
+    // to the caching allocator) is created and folded into free_post. Without
+    // this, the first GEMM on a card already filled to the fence fails with
+    // CUBLAS_STATUS_ALLOC_FAILED at cublasCreate. The transient warm tensors are
+    // emptyCache'd away; only the handle scratch survives in the anchor. Cheap
+    // (one-time, ms). Per-GPU override available.
+    bool vram_prewarm = true;
+    // Also warm an fp8 _scaled_mm when an fp8-using family (Z-Image / Flux2) is
+    // enabled, so that handle family's off-pool scratch is folded in too.
+    bool vram_prewarm_fp8 = true;
+    // --- Honest-Floor admission knobs (see ARCHITECTURE / ledger spec) -------
+    // Off-pool cushion per concurrent admitter, scaled ×max(1,inflight) at use:
+    // covers cuBLAS/cuDNN handle scratch a just-admitted stage allocates before
+    // the next admission can observe it.
+    int  vram_fence_floor_mib = 192;
+    // STEP-1 self-reclaim gate: skip emptyCache when cached-free is below this
+    // (anti-churn — don't churn the allocator for a trivial reclaim).
+    int  vram_emptycache_min_reclaim_mib = 64;
+    // Master A/B: "physical" = the Honest-Floor gate; "reuse" = legacy LIVE
+    // commit-and-pray (rollback only). Validated at parse.
+    std::string vram_admission_mode = "physical";
+    // Enable REJECT (structural: a stage that cannot fit even on a fully idle
+    // card → the scheduler reroutes the job). false = best-effort commit.
+    bool vram_admission_reject = true;
+    // Enable DEFER (transient contention: re-queue the stage at placement time,
+    // woken by a ReservationReleased event). false = best-effort commit.
+    bool vram_admission_defer  = true;
+    // Defer attempts before a deferred stage escalates to REJECT (livelock bound).
+    int  vram_max_defers = 3;
+    // Headroom the Z-Image DiT block-prefetcher leaves free (replaces the old
+    // hardcoded 1536 MiB; available_bytes() is now foreign-aware so 512 suffices).
+    int  vram_prefetch_reserve_mib = 512;
+    // >0 = periodically re-anchor each card's budget to live cudaMemGetInfo
+    // (reclaims a departed foreign tenant / tightens for an arrived one). 0=off.
+    int  vram_reanchor_period_s = 0;
+    // OFF-by-default diagnostic: log off-pool drift; never gates admission.
+    bool vram_offpool_shim = false;
     // Proactive defrag: at each job boundary the runner probes the caching
     // allocator's inactive-split ratio (free fragments / total reserved); when
     // it reaches this, the allocator's "reserved but unallocated" blocks are

@@ -83,6 +83,19 @@ private:
     std::size_t   bytes_ = 0;
 };
 
+// Result of an admission attempt (Honest-Floor ladder). Move-only (holds the
+// move-only VRAMReservation). Admitted → reservation is live; Deferred →
+// transient contention, the scheduler re-queues the stage (inputs untouched) and
+// retries when VRAM frees; Rejected → structural (won't fit even on an idle
+// card), the scheduler reroutes the job to another worker. `shortfall` = bytes
+// still missing on a Rejected.
+enum class AdmissionStatus { Admitted, Deferred, Rejected };
+struct AdmissionResult {
+    AdmissionStatus status = AdmissionStatus::Admitted;
+    VRAMReservation reservation;
+    std::size_t     shortfall = 0;
+};
+
 class VRAMRegistry {
 public:
     using Token = std::uint64_t;
@@ -258,27 +271,34 @@ public:
     std::size_t resident_bytes_for(const std::string& family,
                                    const std::string& label) const;
 
-    // ---- Deterministic VRAM ledger (EXPECTATIONS §2) ----------------------
+    // ---- Honest-Floor VRAM ledger (physical truth) ------------------------
     //
-    // The ledger is the SINGLE source of truth for admission/eviction
-    // decisions. It is pure math — no cudaMemGetInfo poll, which races with
-    // concurrent stages on this device and is polluted by the caching pool:
+    // The ledger is the SINGLE source of truth for admission/eviction. The
+    // structured per-component registry (entries_ + scores + unload hooks) is
+    // the authority for WHAT to evict; getDeviceStats (pool/live) is exact for
+    // OUR allocator; and a FRESH cudaMemGetInfo on the admission gate is the
+    // only complete view of physical truth (it alone sees the CUDA context,
+    // cuBLAS/cuDNN handle scratch, and foreign processes). The admission
+    // denominator (available_bytes(), see its doc) is a PHYSICAL FLOOR:
     //
-    //     available_bytes() = budget_bytes_ − resident_bytes_ − reserved_bytes_
+    //     off_ledger    = max(0, (card_total_ − drv_free) − pool)   // off-pool+ctx+foreign
+    //     phys_resident = live + off_ledger                          // ≡ truth − our cached_free
+    //     promised      = reserved_bytes_ + pinned_workspace_ + offpool0_
+    //     available     = budget_bytes_ − max(phys_resident, promised)
     //
-    //   • budget_bytes_   — usable capacity, anchored to the ACTUAL free VRAM
-    //                       measured once at startup right after our CUDA
-    //                       context comes up on a quiescent card (free_post).
-    //                       free_post already nets out the CUDA context AND any
-    //                       foreign occupant, so we don't estimate either — we
-    //                       ask the driver "with CUDA started, how much is
-    //                       left?" Set via set_budget().
-    //   • resident_bytes_ — sum of all registered entries (measured at load).
+    //   • budget_bytes_   — usable cap, anchored to free_post measured once at
+    //                       startup AFTER our context + handle pre-warm, on a
+    //                       quiescent card. Set via set_budget().
+    //   • resident_bytes_ — sum of registered entries (eviction targeting only;
+    //                       NOT the admission denominator — it under-counts
+    //                       physical, which is exactly the old OOM blind spot).
     //   • reserved_bytes_ — transient in-flight activation reservations
     //                       (VRAMReservation handles), released at stage end.
+    //   • offpool0_       — measured ctx + warmed handle scratch (set_offpool_constant).
     //
-    // cudaMemGetInfo / free_vram() remain ONLY for one-time measurement
-    // (register_entry load delta, startup free_post probe) and status reporting.
+    // cudaMemGetInfo is now consulted on EVERY admission (10-30 µs vs multi-
+    // second stages) — never cached for the gate. free_vram() and the cached
+    // drv_free remain for one-time measurement + telemetry/scheduler ranking only.
 
     // Set the deterministic budget anchored to real post-context free memory.
     // `free_post_bytes` = cudaMemGetInfo.free measured at startup AFTER our
@@ -288,6 +308,18 @@ public:
     // caching-allocator fragmentation + small untracked allocs (default 0).
     // budget = free_post − safety. Idempotent; call once per device.
     void set_budget(std::size_t free_post_bytes, std::size_t safety_margin_bytes);
+
+    // Record the measured off-pool constant (CUDA context + warmed cuBLAS/cuDNN
+    // handle scratch) = card_total − free_post AFTER the startup pre-warm. Used
+    // as ctx_const in the physical-floor math (available_bytes / capacity). Also
+    // caches card_total_. Call once per device at startup, BEFORE set_budget.
+    void set_offpool_constant(std::size_t offpool_bytes);
+
+    // Re-run the startup quiescence read + set_budget at runtime. The fence is
+    // foreign-blind; only admission's off_ledger catches foreign processes. This
+    // reclaims a departed-foreign card's bytes and tightens an arrived-foreign
+    // card's budget. Callable via the control API and an optional INI period.
+    void reanchor_budget();
 
     std::size_t budget_bytes() const;     // usable cap (0 = unset / non-CUDA)
     std::size_t reserved_bytes() const;   // transient in-flight reservations
@@ -312,10 +344,24 @@ public:
     void reserve_pinned_workspace(std::size_t bytes);
     std::size_t pinned_workspace_bytes() const;
 
-    // Deterministic free-for-new-work. budget − resident − reserved, clamped
-    // at 0. Returns SIZE_MAX when no budget is set (non-CUDA / unconfigured),
-    // so callers degrade to "unlimited" rather than "nothing fits".
+    // PHYSICAL-FLOOR free-for-new-work — THE admission denominator and the
+    // scheduler placement number. Reads a FRESH cudaMemGetInfo.free and folds
+    // the off-ledger gap (CUDA context + cuBLAS/cuDNN handle scratch + foreign
+    // processes) into committed, while still crediting our OWN reusable
+    // cached-free pool, so a weight is never evicted for an activation the pool
+    // could already serve. Counted via max(phys_resident, promised) so an
+    // in-flight hold is counted exactly once across its materialization. See
+    // the .cpp for the full off_ledger / max() derivation. Returns SIZE_MAX
+    // when no budget is set (non-CUDA / unconfigured) → callers treat as
+    // unlimited.
     std::size_t available_bytes() const;
+
+    // OPTIMISTIC reuse value: budget − live − reserved − pinned_ws (byte-
+    // identical to the LEGACY available_bytes()). It is FOREIGN-BLIND (no
+    // off_ledger term) and therefore FORBIDDEN as an admission/placement gate —
+    // it is retained ONLY for sizing sites that are themselves OOM-backstopped
+    // (with_oom_recovery) and want the anti-churn optimistic number.
+    std::size_t available_reuse() const;
 
     // Admission + reservation, atomic w.r.t. concurrent reserve_activation on
     // this device. Evicts (two-tier, deterministic) until `room_needed` bytes
@@ -338,6 +384,40 @@ public:
         std::size_t room_needed, std::size_t hold_bytes,
         const std::unordered_set<Token>& hard_active,
         const std::unordered_set<Token>& soft_active);
+
+    // Honest-Floor admission with reject/defer (the full ladder). reserve_activation
+    // above is the LEGACY wrapper (last_resort=true → never Deferred/Rejected →
+    // byte-identical best-effort). New callers use this and act on the status:
+    //   • own_weights_bytes — about-to-be-resident weights this stage will load
+    //     (drives capacity_if_idle, so a structurally-too-big stage Rejects up front).
+    //   • last_resort       — sole-eligible card: never Reject/Defer (best-effort).
+    //   • defer_count       — escalates to Reject after vram_max_defers.
+    AdmissionResult admit_activation(
+        std::size_t room_needed, std::size_t hold_bytes,
+        const std::unordered_set<Token>& hard_active,
+        const std::unordered_set<Token>& soft_active,
+        std::size_t own_weights_bytes = 0,
+        bool last_resort = false,
+        unsigned defer_count = 0);
+
+    // Aux admission for ops that bypass admit_activation (cross-GPU ESRGAN/VAE,
+    // upscaler tiles): EVICTS (via reserve_for, pinned-safe) to make room, then
+    // holds `bytes`. `keep` protects the aux op's own resident weights.
+    VRAMReservation reserve_aux(std::size_t bytes, const std::unordered_set<Token>& keep);
+
+    // Like available_bytes() but uses the CACHED drv_free (no cudaMemGetInfo
+    // syscall) — for the scheduler's per-candidate first-pass ranking + the
+    // placement-time DEFER pre-check. The winning card is re-checked fresh.
+    std::size_t cached_available_bytes() const;
+
+    // Bytes a stage could get if this card were IDLE except for its own keep set:
+    // budget − pinned_ws − offpool0 − own_weights − Σ(hard_active resident). Drives
+    // the STRUCTURAL reject vs TRANSIENT defer split (never evicts to compute it).
+    std::size_t capacity_if_idle(std::size_t own_weights_bytes,
+                                 const std::unordered_set<Token>& hard_active) const;
+
+    // Off-pool cushion (cuBLAS/cuDNN handle scratch); set once per device at startup.
+    void set_fence_floor(std::size_t bytes);
 
     // Called by ~VRAMReservation. Public so the RAII handle can reach it.
     void release_reservation(std::size_t bytes);
@@ -371,6 +451,28 @@ private:
     std::size_t     reserved_bytes_ = 0;
     // Persistent off-ledger workspace headroom (tagger). See reserve_pinned_workspace.
     std::size_t     pinned_workspace_bytes_ = 0;
+    // --- Physical-truth accounting (Honest-Floor ledger) -------------------
+    // The admission denominator is a PHYSICAL floor that folds in everything
+    // the caching allocator cannot see (CUDA context, cuBLAS/cuDNN handle
+    // scratch, foreign processes) via a fresh cudaMemGetInfo on the gate. See
+    // available_bytes() in the .cpp for the off_ledger fold + max() form.
+    std::size_t     card_total_ = 0;   // physical card size; cached once at startup
+    std::size_t     offpool0_   = 0;   // ctx + warmed handle scratch, measured at startup
+    std::size_t     safety_margin_bytes_ = 0;  // remembered so reanchor_budget() can recompute
+    std::size_t     fence_floor_bytes_ = std::size_t{192} << 20;  // off-pool cushion (set_fence_floor)
+    // Telemetry/scheduler-scan cache of cudaMemGetInfo.free. NEVER the gate
+    // value (the gate always re-reads fresh) — only the high-frequency /vram
+    // status read and the scheduler's first-pass ranking consult this.
+    mutable std::atomic<std::size_t>  drv_free_cached_bytes_{0};
+    mutable std::atomic<std::int64_t> drv_free_stamp_ns_{0};
+    // Admitted-but-not-released stage count on this device (Y-overprovision
+    // occupancy). Gates every emptyCache so a co-located sibling's
+    // about-to-be-reused cached-free pool is never stolen out from under it.
+    std::atomic<int>          inflight_{0};
+    // Fresh cudaMemGetInfo.free under CUDAGuard; refreshes the telemetry cache
+    // as a side effect. Takes NEITHER mu_ NOR admission_mu_ (only CUDAGuard) —
+    // the deadlock-safety cornerstone. const so available_bytes() can call it.
+    std::size_t refresh_drv_free_() const;
     // Serializes reserve_activation so the available-check + eviction +
     // reservation-commit form one atomic admission step against concurrent
     // stages on this device.
@@ -402,5 +504,19 @@ void set_vram_event_bus(EventBus* bus);
 // memory to the driver) so the next job starts unfragmented. 0 disables. Set
 // once at startup from [defaults] defrag_fragmentation_threshold.
 void set_defrag_fragmentation_threshold(double threshold);
+
+// Admission-ladder STEP-1 self-reclaim gate (bytes of cached-free below which
+// emptyCache is skipped). Set once at startup from [defaults].
+void set_vram_emptycache_min_reclaim(std::size_t bytes);
+
+// Z-Image DiT prefetcher headroom. Setter (startup) + getter (block_prefetcher,
+// a separate TU, cannot see the anon-ns atom — the getter is mandatory).
+void set_vram_prefetch_reserve_bytes(std::size_t bytes);
+std::size_t vram_prefetch_reserve_bytes();
+
+// Admission policy (process-global; set once at startup from [defaults]).
+// physical=true → Honest-Floor gate with reject/defer; false → legacy reuse
+// (commit-and-pray, rollback only).
+void set_vram_admission_flags(bool reject, bool defer, unsigned max_defers, bool physical);
 
 }  // namespace foxburrow

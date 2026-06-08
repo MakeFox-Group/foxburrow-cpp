@@ -143,6 +143,47 @@ upscale_tile_batch = 1
 # for that, it's a real number per GPU.)
 cudnn_workspace_mib = 256
 
+# VRAM ledger / Honest-Floor admission.
+#
+# The admission denominator reads a FRESH cudaMemGetInfo on every gate, so the
+# CUDA context, cuBLAS/cuDNN handle scratch, and any foreign process are all
+# counted — admission evicts or rejects rather than letting an allocation
+# driver-OOM. Because that physical reconciliation is now load-bearing, the
+# static safety pad below defaults to 0 (raise only to debug a specific card).
+# vram_safety_margin_mib = 0
+#
+# Startup pre-warm: before the per-card budget is anchored, run a tiny mm +
+# conv2d (and an fp8 _scaled_mm when an fp8 family is enabled) so the one-time,
+# OFF-POOL cuBLAS/cuDNN handle scratch is created and folded into the anchor.
+# Without it the first GEMM on a card filled to the fence fails with
+# CUBLAS_STATUS_ALLOC_FAILED at cublasCreate. Cheap, one-time. Leave on.
+vram_prewarm     = true
+vram_prewarm_fp8 = true
+#
+# Honest-Floor admission policy. The admission gate denominates on physical
+# truth (fresh cudaMemGetInfo) and EVICTS-or-REJECTS rather than letting an
+# allocation reach the driver and OOM.
+#   vram_admission_mode    physical (default) | reuse (legacy commit-and-pray, rollback only)
+#   vram_admission_reject  true: a stage that can't fit even on a fully idle card is
+#                          rejected so the scheduler reroutes the job to another worker.
+#   vram_admission_defer   true: a stage blocked only by transient contention is re-queued
+#                          at placement time and woken when VRAM frees (no input loss).
+#   vram_max_defers        defer attempts before escalating to reject (livelock bound).
+#   vram_fence_floor_mib   off-pool cushion per concurrent admitter (cuBLAS/cuDNN handle scratch).
+#   vram_emptycache_min_reclaim_mib  skip the self-reclaim emptyCache below this cached-free.
+#   vram_prefetch_reserve_mib        Z-Image DiT prefetcher headroom (was a hardcoded 1536).
+#   vram_reanchor_period_s 0=off; >0 = periodically re-anchor budget to live free VRAM (foreign tenants).
+#   vram_offpool_shim      diagnostic off-pool drift logger; never gates admission.
+vram_admission_mode            = physical
+vram_admission_reject          = true
+vram_admission_defer           = true
+vram_max_defers                = 3
+vram_fence_floor_mib           = 192
+vram_emptycache_min_reclaim_mib = 64
+vram_prefetch_reserve_mib      = 512
+vram_reanchor_period_s         = 0
+vram_offpool_shim              = false
+
 # Z-Image S3-DiT block-streaming prefetch depth. The DiT's 34 transformer
 # blocks are too big to keep all resident at once (11.5 GiB at bf16), so
 # each block's weights are streamed H→D right before its forward. With

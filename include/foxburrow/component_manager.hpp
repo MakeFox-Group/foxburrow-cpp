@@ -163,6 +163,16 @@ public:
     [[nodiscard]] VRAMReservation ensure_vram_for_stage(
         std::size_t activation_bytes, const std::set<ComponentKind>& keep);
 
+    // Reject/defer-aware admission (Honest-Floor). Returns AdmissionResult:
+    // Rejected (structural — won't fit even idle; caller throws AdmissionRejected
+    // to reroute the job), Deferred (transient — caller falls back to best-effort
+    // since a mid-run stage can't re-queue), or Admitted. own_weights is derived
+    // from the unloaded keep components. ensure_vram_for_stage above is the
+    // last_resort=true wrapper of this.
+    [[nodiscard]] AdmissionResult ensure_vram_for_stage_adm(
+        std::size_t activation_bytes, const std::set<ComponentKind>& keep,
+        bool last_resort = false, unsigned defer_count = 0);
+
     // Bytes available for activations IF only the components in `keep` were
     // resident on this device. Used by the pipeline to decide whether a
     // "keep UNet through VAE" strategy is feasible.

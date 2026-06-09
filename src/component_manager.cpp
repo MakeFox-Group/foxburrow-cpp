@@ -537,10 +537,11 @@ std::size_t ComponentManager::real_size_for(ComponentKind k) {
     return cached;
 }
 
-VRAMReservation ComponentManager::ensure_vram_for_stage(
-    std::size_t activation_bytes, const std::set<ComponentKind>& keep)
+AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
+    std::size_t activation_bytes, const std::set<ComponentKind>& keep,
+    bool last_resort, unsigned defer_count)
 {
-    if (!device_.is_cuda()) return {};
+    if (!device_.is_cuda()) return {AdmissionStatus::Admitted, {}, 0};
 
     // Components in `keep` that are NOT YET LOADED need cleared room NOW —
     // they'll register as resident immediately after this returns. Already-
@@ -608,7 +609,18 @@ VRAMReservation ComponentManager::ensure_vram_for_stage(
                  unloaded_keep_bytes / (1024.0 * 1024.0),
                  registry_->available_bytes() / (1024.0 * 1024.0));
 
-    return registry_->reserve_activation(room, hold, hard_active, soft_active);
+    return registry_->admit_activation(room, hold, hard_active, soft_active,
+                                       unloaded_keep_bytes, last_resort, defer_count);
+}
+
+VRAMReservation ComponentManager::ensure_vram_for_stage(
+    std::size_t activation_bytes, const std::set<ComponentKind>& keep)
+{
+    // Legacy best-effort wrapper (last_resort=true ⇒ never Rejected/Deferred ⇒
+    // byte-identical). The SDXL base/hires path uses this; Z-Image/Flux2 use the
+    // _adm overload to act on reject/defer.
+    return ensure_vram_for_stage_adm(activation_bytes, keep, /*last_resort=*/true,
+                                     /*defer_count=*/0).reservation;
 }
 
 std::size_t ComponentManager::available_for_activations(

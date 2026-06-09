@@ -53,8 +53,19 @@ torch::Tensor inpaint_gauss_blur(const torch::Tensor& m, double sigma) {
                  .size(std::vector<int64_t>{H / ds, W / ds})
                  .mode(torch::kArea));
     }
-    const int k = 2 * static_cast<int>(2.5 * s + 0.5) + 1;
-    const int r = k / 2;
+    // reflect-pad requires r < dim; clamp the radius to the (downsampled) extent
+    // so a large radius on a small/narrow tensor can't crash reflection_pad2d
+    // (was: HTTP 500 on a 640-wide fill=0 inpaint).
+    const int64_t Hd = mf.size(2), Wd = mf.size(3);
+    int r = static_cast<int>(2.5 * s + 0.5);
+    r = std::min<int>(r, static_cast<int>(std::min(Hd, Wd)) - 1);
+    if (r < 1) {   // too small to blur — return (upsampled) as-is
+        if (ds > 1)
+            mf = F::interpolate(mf, F::InterpolateFuncOptions()
+                     .size(std::vector<int64_t>{H, W}).mode(torch::kBilinear).align_corners(false));
+        return mf.to(m.dtype());
+    }
+    const int k = 2 * r + 1;
     auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(m.device());
     auto idx = torch::arange(-r, r + 1, opt);
     auto g = torch::exp(-(idx * idx) / (2.0 * s * s));
@@ -123,31 +134,45 @@ void inpaint_expand_region(int& x1, int& y1, int& x2, int& y2,
     }
 }
 
-// Port of masking.fill — bleed surrounding colors into the masked region via a
-// premultiplied-alpha Gaussian ladder. img01 [1,3,H,W] in [0,1]; mask01 [1,1,H,W]
-// 1=repaint. (masking.py:80-95)
+// Fill the masked (repaint) region by propagating surrounding colors inward —
+// Forge masking.fill's intent (bleed the surroundings via blur so the init isn't
+// anchored to the original masked content; processing.py:1782). Normalized
+// coarse-to-fine push: a large weighted blur of the KNOWN (keep) pixels reaches
+// the hole centre, then progressively finer blurs of the filled image (always
+// restoring the known pixels) refine toward the edges. Robust at every size —
+// the literal PIL premult-ladder port degenerated to a flat hard-edged slab at
+// 1024 and crashed at 640 (PIL's box-blur approximation isn't byte-reproducible
+// anyway, so this is the visual equivalent). img01 [1,3,H,W] [0,1]; mask01 1=repaint.
 torch::Tensor inpaint_masking_fill(const torch::Tensor& img01,
                                    const torch::Tensor& mask01) {
-    auto keep_a  = (1.0 - mask01).clamp(0.0, 1.0).to(torch::kFloat32);  // 1=keep
-    auto img     = img01.to(torch::kFloat32);
-    auto premult = img * keep_a;            // 'RGBa' premultiplied source
-    auto mod_rgb = torch::zeros_like(img);
-    auto mod_a   = torch::zeros_like(keep_a);
+    namespace F = torch::nn::functional;
+    auto img   = img01.to(torch::kFloat32);
+    auto known = (1.0 - mask01).clamp(0.0, 1.0).to(torch::kFloat32);  // 1=keep
     const double eps = 1e-6;
-    const std::pair<double,int> ladder[] =
-        {{256,1},{64,1},{16,2},{4,4},{2,2},{0,1}};
-    for (const auto& [radius, repeats] : ladder) {
-        auto bpre = inpaint_gauss_blur(premult, radius);
-        auto ba   = inpaint_gauss_blur(keep_a, radius);
-        auto srgb = bpre / (ba + eps);                 // un-premultiply → straight
-        auto sa   = ba.clamp(0.0, 1.0);
-        for (int i = 0; i < repeats; ++i) {            // alpha-composite src over mod
-            auto out_a = sa + mod_a * (1.0 - sa);
-            mod_rgb = (srgb * sa + mod_rgb * mod_a * (1.0 - sa)) / (out_a + eps);
-            mod_a = out_a;
-        }
+    // Push-pull pyramid: 2x2-avg-pool the premultiplied image + coverage weight
+    // until the hole is a few pixels (so the coarsest level is fully known —
+    // GUARANTEES the centre of a large hole is filled, never left black), then
+    // pull back up blending each finer level's known pixels over the coarser
+    // estimate. Robust at every size (only avg-pool + bilinear — no >dim kernel).
+    std::vector<torch::Tensor> pim{ img * known }, pw{ known };
+    // Pool down to ~1px so the coarsest level is fully covered even for a large
+    // centred hole (stopping early left the hole centre at zero coverage → black).
+    while (pim.back().size(2) > 1 && pim.back().size(3) > 1) {
+        auto opt = F::AvgPool2dFuncOptions(2).stride(2);
+        pim.push_back(F::avg_pool2d(pim.back(), opt));
+        pw.push_back(F::avg_pool2d(pw.back(), opt));
     }
-    return mod_rgb.clamp(0.0, 1.0).to(img01.dtype());
+    torch::Tensor up = pim.back() / (pw.back() + eps);          // coarsest normalized estimate
+    for (int i = static_cast<int>(pim.size()) - 2; i >= 0; --i) {
+        up = F::interpolate(up, F::InterpolateFuncOptions()
+                 .size(std::vector<int64_t>{pim[i].size(2), pim[i].size(3)})
+                 .mode(torch::kBilinear).align_corners(false));
+        auto w    = pw[i].clamp(0.0, 1.0);
+        auto fine = pim[i] / (pw[i] + eps);
+        up = fine * w + up * (1.0 - w);                         // known where covered, else coarser
+    }
+    auto filled = img * known + up * (1.0 - known);             // restore exact known pixels
+    return filled.clamp(0.0, 1.0).to(img01.dtype());
 }
 
 // Single source of the Forge inpaint pixel prep, shared by the encode path

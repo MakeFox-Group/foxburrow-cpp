@@ -798,6 +798,17 @@ int main(int argc, char** argv) {
         ini.defaults.vram_admission_reject, ini.defaults.vram_admission_defer,
         static_cast<unsigned>(ini.defaults.vram_max_defers),
         ini.defaults.vram_admission_mode == "physical");
+    // Scheduler deny_ops enforcement (auto-route + pin): map atomic-job kinds to
+    // their op tag (stage op_tags pass through), then consult per-card gpu_allows_op.
+    foxburrow::install_gpu_op_allowed([&dispatcher](int idx, const std::string& op) -> bool {
+        static const std::unordered_map<std::string, std::string> kindop = {
+            {"tag", "tag"}, {"caption", "vlm_caption"}, {"upscale", "esrgan"},
+            {"bgremove", "bgremove"}, {"generate", "unet_sample"}, {"img2img", "unet_sample"}};
+        auto it = kindop.find(op);
+        const std::string tag = (it != kindop.end()) ? it->second : op;
+        try { return foxburrow::gpu_allows_op(dispatcher.gpu_config(idx), tag); }
+        catch (...) { return true; }
+    });
     foxburrow::set_dispatcher_for_generate(&dispatcher);
     // Shared StageBus for stage handoffs (uses the existing
     // foxburrow::StageBus type from include/foxburrow/stage.hpp).

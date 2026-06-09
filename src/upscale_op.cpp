@@ -75,6 +75,11 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     auto& net = slot.net;
     out.model_scale = net->scale_;
 
+    // aux_resv must outlive the tile-sizing block — it holds the evicted room
+    // THROUGH the ESRGAN forward below. (Bug fix: it was declared inside the
+    // if-block, so its destructor released the room before the forward, reopening
+    // the re-fill window the evict-before-size was meant to close.)
+    VRAMReservation aux_resv;
     int tile_size = params.tile_size_override;
     if (tile_size == 0) {
         std::size_t budget = SIZE_MAX;
@@ -84,9 +89,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
         // card → first tile malloc failed → the pre-throw OOM observer fired
         // (these were the /upscale-x4 throws). Instead free + HOLD the room up
         // front via reserve_aux (pinned-safe — never evicts JTP-3 / the upscaler),
-        // then size the first tile against the room we now own. aux_resv lives
-        // through the forward so a concurrent stage can't re-fill the card.
-        VRAMReservation aux_resv;
+        // then size the first tile against the room we now own.
         if (reg) {
             std::size_t evictable = 0;
             for (const auto& e : reg->snapshot()) {

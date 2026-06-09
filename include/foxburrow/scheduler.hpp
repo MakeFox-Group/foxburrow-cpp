@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <functional>
+#include <string>
+
 #include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/model.hpp"
@@ -88,6 +91,13 @@ struct RejectReason {
 };
 
 using PlacementDecision = std::variant<Placement, RejectReason>;
+
+// Per-card op-access predicate (deny_ops / allow_ops enforcement). Installed by
+// the Dispatcher (which owns the GpuConfigs); the scheduler consults it so a
+// denied op (e.g. `tag` on a card with deny_ops=tag) is never auto-routed there.
+// Returns true (permissive) when no predicate is installed (tests / pre-wire).
+void install_gpu_op_allowed(std::function<bool(int gpu_index, const std::string& op_tag)> fn);
+bool gpu_op_allowed(int gpu_index, const std::string& op_tag);
 
 class Scheduler {
 public:

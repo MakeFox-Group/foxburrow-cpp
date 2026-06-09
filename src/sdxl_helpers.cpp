@@ -424,10 +424,11 @@ EsrganResult sdxl_esrgan_upscale(
     auto slot = global_upscaler_cache().get_slot(upscaler_name, esrgan_dev);
     auto& net = slot.net;
 
-    // CONSERVATIVE budget — this in-pipeline ESRGAN forward is NOT wrapped in
-    // with_oom_recovery (unlike the standalone /upscale op), and it runs with
-    // the generation components (UNet/CLIP/VAE) still resident for the hires
-    // denoise that follows. So the tile selector must size against what is
+    // CONSERVATIVE budget — this in-pipeline ESRGAN forward runs with the
+    // generation components (UNet/CLIP/VAE) still resident for the hires denoise
+    // that follows, so the FIRST attempt is sized to avoid eviction (the forward
+    // IS now backstopped by with_oom_recovery below, keeping the SDXL components).
+    // The tile selector must size against what is
     // ACTUALLY free RIGHT NOW — the ledger's available_bytes (budget −
     // resident − reserved) — NOT the optimistic "if everything were evicted"
     // available_for_activations, and NOT a cudaMemGetInfo poll. Over-promising
@@ -461,7 +462,22 @@ EsrganResult sdxl_esrgan_upscale(
     torch::Tensor up;
     {
         std::lock_guard<std::mutex> fwd_lock(*slot.mu);
-        up = rrdbnet_tiled_forward(net, img01_for_esrgan, up_opts).clamp(0.0f, 1.0f);
+        // Backstop: pick_rrdbnet_tile_size can fall back to tile=128 even when that
+        // won't fit, so guard the forward. keep = the upscaler + the resident SDXL
+        // components on THIS card, so a backstop OOM evicts only OTHER (stale)
+        // models and never the gen components this hires denoise still needs.
+        if (esrgan_reg && esrgan_dev.is_cuda()) {
+            std::unordered_set<VRAMRegistry::Token> keep;
+            if (slot.registry_token != VRAMRegistry::kInvalidToken)
+                keep.insert(slot.registry_token);
+            for (const auto& e : esrgan_reg->snapshot())
+                if (e.family == "sdxl") keep.insert(e.token);
+            up = with_oom_recovery(esrgan_dev, *esrgan_reg, keep, [&] {
+                return rrdbnet_tiled_forward(net, img01_for_esrgan, up_opts).clamp(0.0f, 1.0f);
+            });
+        } else {
+            up = rrdbnet_tiled_forward(net, img01_for_esrgan, up_opts).clamp(0.0f, 1.0f);
+        }
     }
     spdlog::info("hires-fix ESRGAN: '{}' upscaled to [{}, {}] on {}",
                  upscaler_name, up.size(2), up.size(3), esrgan_dev.str());

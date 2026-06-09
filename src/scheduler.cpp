@@ -19,6 +19,18 @@
 
 namespace foxburrow {
 
+// Per-card op-access predicate (deny_ops/allow_ops). Installed by the Dispatcher
+// at startup; permissive (true) until then so tests / pre-wire never block work.
+namespace {
+std::function<bool(int, const std::string&)> g_gpu_op_allowed;
+}
+void install_gpu_op_allowed(std::function<bool(int, const std::string&)> fn) {
+    g_gpu_op_allowed = std::move(fn);
+}
+bool gpu_op_allowed(int gpu_index, const std::string& op_tag) {
+    return g_gpu_op_allowed ? g_gpu_op_allowed(gpu_index, op_tag) : true;
+}
+
 namespace {
 
 // Approximate PCIe Gen3 x8 effective: 5.7 GB/s. Cross-NUMA inter-
@@ -341,6 +353,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (g.power_status() != Gpu::Power::Online) {
             return RejectReason{"pinned_gpu offline"};
         }
+        // A pin must NOT override the card's deny_ops (defense-in-depth alongside
+        // the HTTP gate): tag pinned to a deny_ops=tag card is rejected, never run.
+        if (!gpu_op_allowed(idx, sch.op_tag)) {
+            return RejectReason{"pinned_gpu denies op " + sch.op_tag};
+        }
         Placement p;
         p.gpu_index = idx;
         return p;
@@ -404,6 +421,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // A too-small idle GPU is NOT an "idle alternative" for THIS job —
         // otherwise the filter would force a too-large job onto it and OOM.
         if (!card_fits(static_cast<int>(i))) continue;
+        if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag)) continue;  // deny_ops
         any_idle = true;
         break;
     }
@@ -420,6 +438,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (!card_fits(static_cast<int>(i))) {
             last_reason = "won't fit on cuda:" + std::to_string(i)
                         + " (resolution too large for this GPU)";
+            continue;
+        }
+        // deny_ops: never auto-route a denied op here (e.g. tag → a deny_ops=tag
+        // card). This is the auto-route counterpart to the pinned-branch + HTTP gate.
+        if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag)) {
+            last_reason = "cuda:" + std::to_string(i) + " denies op " + sch.op_tag;
             continue;
         }
         if (any_idle) {

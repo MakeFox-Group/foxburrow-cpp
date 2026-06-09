@@ -222,6 +222,24 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device) {
     }
 
     auto t0 = std::chrono::steady_clock::now();
+
+    // Aux admission (Finding 1) — the reservation MUST precede the VLM LOAD, not
+    // just the forward: global_vlm_cache().get() cold-loads the ~6 GiB JoyCaption
+    // weights, so evict the co-resident generation models BEFORE get() (held
+    // across both load and forward) or the weight load itself OOMs on a busy
+    // card. ~9 GiB covers the 6 GiB weights + the vision/KV/prefill transient.
+    // On a cold load nothing VLM is resident yet (keep empty); on a warm load the
+    // resident VLM is protected. The pre-throw OOM observer means reactive
+    // recovery alone can't keep "0 throws"; the with_oom_recovery wrap is residual.
+    auto* reg = vram_registry_for(device);
+    VRAMReservation cap_resv;
+    if (reg) {
+        std::unordered_set<VRAMRegistry::Token> keep;
+        for (const auto& e : reg->snapshot())
+            if (e.family == "vlm") keep.insert(e.token);
+        cap_resv = reg->reserve_aux(std::size_t{9} << 30, keep);
+    }
+
     auto jc = global_vlm_cache().get(device);
 
     JoyCaptionOptions opts;
@@ -230,19 +248,13 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device) {
     opts.top_p          = params.top_p;
     opts.seed           = params.seed;
 
-    // Aux admission (Finding 1): the JoyCaption forward (SigLIP vision + KV-cache
-    // slab + prefill dequant + lm_head logits) allocs several GiB. Evict the
-    // co-resident generation models up FRONT — keeping the resident VLM — so the
-    // first alloc fits. The pre-throw OOM observer means reactive recovery alone
-    // can't keep "0 ALLOCATOR-OOM throws"; the with_oom_recovery wrap is residual.
     auto run = [&]{ return jc->caption(params.input, params.system_prompt,
                                        params.user_prompt, opts); };
     std::string caption;
-    if (auto* reg = vram_registry_for(device)) {
-        std::unordered_set<VRAMRegistry::Token> keep;
+    if (reg) {
+        std::unordered_set<VRAMRegistry::Token> keep;   // VLM now resident → protect it
         for (const auto& e : reg->snapshot())
             if (e.family == "vlm") keep.insert(e.token);
-        VRAMReservation cap_resv = reg->reserve_aux(std::size_t{3} << 30, keep);
         caption = with_oom_recovery(device, *reg, keep, run);
     } else {
         caption = run();

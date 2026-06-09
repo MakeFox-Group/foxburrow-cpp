@@ -945,6 +945,7 @@ std::size_t VRAMRegistry::available_bytes() const {
     const std::size_t drv_free = refresh_drv_free_();
     const std::size_t pool     = device_pool_bytes(device_);
     const std::size_t live     = device_live_bytes(device_);
+    const int inflight = inflight_.load(std::memory_order_relaxed);
 
     std::shared_lock lk(mu_);
     if (budget_bytes_ == 0) return SIZE_MAX;   // unset / non-CUDA → unlimited
@@ -953,17 +954,29 @@ std::size_t VRAMRegistry::available_bytes() const {
     if (drv_free > 0 && card_total_ > 0) {
         const std::size_t phys_used = (card_total_ > drv_free)
                                     ? (card_total_ - drv_free) : 0;
-        const std::size_t off_ledger = (phys_used > pool) ? (phys_used - pool) : 0;
+        // off_ledger = FOREIGN / GROWN off-pool only. Subtract offpool0_ (startup
+        // context + warmed handle scratch) — it is ALREADY excluded from budget
+        // (free_post = card_total − offpool0_), so counting it here too
+        // double-subtracted the context (~259-433 MiB under-promise).
+        const std::size_t off_pool_now = (phys_used > pool) ? (phys_used - pool) : 0;
+        const std::size_t off_ledger = (off_pool_now > offpool0_)
+                                     ? (off_pool_now - offpool0_) : 0;
         phys_resident = live + off_ledger;
     } else {
         // cudaMemGetInfo unavailable → safe fallback to the pool view: pool ≥ live
         // and counts cached-free, so we never over-promise on a bad read.
         phys_resident = pool;
     }
-    const std::size_t promised =
-        reserved_bytes_ + pinned_workspace_bytes_ + offpool0_;
+    const std::size_t promised = reserved_bytes_ + pinned_workspace_bytes_;
     const std::size_t committed = std::max(phys_resident, promised);
-    return (budget_bytes_ > committed) ? (budget_bytes_ - committed) : 0;
+    // INTENTIONAL physical cushion (replaces the accidental double-counted-context
+    // cushion removed above): off-pool growth in the admission→alloc window
+    // (cuBLAS/cuDNN workspace) + contiguity headroom for a fragmented pool, scaled
+    // by concurrent admitters.
+    const std::size_t cushion =
+        fence_floor_bytes_ * static_cast<std::size_t>(inflight > 0 ? inflight : 1);
+    const std::size_t total = committed + cushion;
+    return (budget_bytes_ > total) ? (budget_bytes_ - total) : 0;
 }
 
 std::size_t VRAMRegistry::available_reuse() const {
@@ -988,32 +1001,38 @@ std::size_t VRAMRegistry::cached_available_bytes() const {
     const std::size_t live = device_live_bytes(device_);
     std::shared_lock lk(mu_);
     if (budget_bytes_ == 0) return SIZE_MAX;
+    const int inflight = inflight_.load(std::memory_order_relaxed);
     std::size_t phys_resident;
     if (drv_free > 0 && card_total_ > 0) {
         const std::size_t phys_used = (card_total_ > drv_free) ? (card_total_ - drv_free) : 0;
-        const std::size_t off_ledger = (phys_used > pool) ? (phys_used - pool) : 0;
+        const std::size_t off_pool_now = (phys_used > pool) ? (phys_used - pool) : 0;
+        const std::size_t off_ledger = (off_pool_now > offpool0_) ? (off_pool_now - offpool0_) : 0;
         phys_resident = live + off_ledger;
     } else {
         phys_resident = pool;
     }
-    const std::size_t promised = reserved_bytes_ + pinned_workspace_bytes_ + offpool0_;
+    const std::size_t promised = reserved_bytes_ + pinned_workspace_bytes_;
     const std::size_t committed = std::max(phys_resident, promised);
-    return (budget_bytes_ > committed) ? (budget_bytes_ - committed) : 0;
+    const std::size_t cushion =
+        fence_floor_bytes_ * static_cast<std::size_t>(inflight > 0 ? inflight : 1);
+    const std::size_t total = committed + cushion;
+    return (budget_bytes_ > total) ? (budget_bytes_ - total) : 0;
 }
 
 std::size_t VRAMRegistry::capacity_if_idle(
     std::size_t own_weights_bytes,
     const std::unordered_set<Token>& hard_active) const {
     // What a stage could get if this card were IDLE except for its own keep set:
-    // budget − pinned_ws − offpool0 − own_weights(not-yet-resident) − Σ(hard
-    // resident). No eviction; drives the STRUCTURAL-reject vs TRANSIENT-defer split.
+    // budget − pinned_ws − own_weights(not-yet-resident) − Σ(hard resident). NOT
+    // minus offpool0 — budget (free_post) already excludes the context. No
+    // eviction; drives the STRUCTURAL-reject vs TRANSIENT-defer split.
     std::shared_lock lk(mu_);
     if (budget_bytes_ == 0) return SIZE_MAX;
     std::size_t hard = 0;
     for (const auto& [tok, ie] : entries_)
         if (hard_active.count(tok)) hard += ie.e.bytes;
     const std::size_t floor =
-        pinned_workspace_bytes_ + offpool0_ + own_weights_bytes + hard;
+        pinned_workspace_bytes_ + own_weights_bytes + hard;
     return (budget_bytes_ > floor) ? (budget_bytes_ - floor) : 0;
 }
 
@@ -1161,16 +1180,19 @@ AdmissionResult VRAMRegistry::admit_activation(
             // STEP 3 — capacity_if_idle BEFORE any soft eviction.
             if (room_needed > avail) {
                 const std::size_t cap = capacity_if_idle(own_weights_bytes, hard_active);
-                if (room_needed > cap) {
+                // capacity_if_idle already reserves own_weights, so compare the
+                // ACTIVATION hold against it — comparing room_needed (=hold+own)
+                // would double-count own_weights and wrongly reject fitting stages.
+                if (hold_bytes > cap) {
                     // STRUCTURAL: won't fit even on a fully idle card → REJECT
                     // (reroute the job). Never evict soft for a doomed stage.
                     if (g_admission_reject.load(std::memory_order_relaxed) && !last_resort) {
-                        spdlog::warn("[{}] vram-registry: REJECT — needs {:.1f} MiB > "
+                        spdlog::warn("[{}] vram-registry: REJECT — activation {:.1f} MiB > "
                                      "capacity_if_idle {:.1f} MiB (structural)",
-                                     device_.str(), room_needed/(1024.0*1024.0),
+                                     device_.str(), hold_bytes/(1024.0*1024.0),
                                      cap/(1024.0*1024.0));
                         return {AdmissionStatus::Rejected, VRAMReservation(),
-                                room_needed - cap};
+                                hold_bytes - cap};
                     }
                     // else best-effort (sole-eligible card / reject disabled).
                 } else {
@@ -1190,6 +1212,36 @@ AdmissionResult VRAMRegistry::admit_activation(
                         return {AdmissionStatus::Rejected, VRAMReservation(),
                                 room_needed - avail};
                     }
+                }
+            }
+        }
+
+        // STEP 3.5 — PHYSICAL defrag guard. Eviction frees `live`, but under
+        // inflight>0 the freed segments stay POOLED (the trailing emptyCache is
+        // skipped to protect a co-located sibling), so a CONTIGUOUS allocation can
+        // still fail even though `avail` (which credits cached-free) looks fine —
+        // this was the VAE-decode-under-churn throw class. If driver-visible free
+        // is short of the room, return the pool to the driver now. It steals a
+        // sibling's about-to-be-reused cached-free (it re-mallocs, ~ms), far
+        // cheaper than the contiguous OOM + the backstop hard-teardown it prevents.
+        {
+            const std::size_t drv = refresh_drv_free_();
+            std::size_t held;
+            { std::shared_lock lk(mu_); held = reserved_bytes_ + pinned_workspace_bytes_; }
+            const std::size_t phys_room = (drv > held) ? (drv - held) : 0;
+            if (room_needed > phys_room) {
+                const std::size_t pool = device_pool_bytes(device_);
+                const std::size_t live = device_live_bytes(device_);
+                if (pool > live && (pool - live) >= kEmptyCacheMinReclaim) {
+                    spdlog::info("[{}] vram-registry: defrag — physical {:.1f} MiB < "
+                                 "needed {:.1f} MiB; returning {:.1f} MiB cached-free "
+                                 "to the driver", device_.str(),
+                                 phys_room / (1024.0 * 1024.0),
+                                 room_needed / (1024.0 * 1024.0),
+                                 (pool - live) / (1024.0 * 1024.0));
+                    c10::cuda::CUDAGuard g(device_);
+                    c10::cuda::CUDACachingAllocator::emptyCache();
+                    refresh_drv_free_();
                 }
             }
         }

@@ -78,6 +78,135 @@ torch::Tensor inpaint_gauss_blur(const torch::Tensor& m, double sigma) {
     }
     return by.to(m.dtype());
 }
+
+// PIL Image.getbbox() + pad clamp on a [1,1,H,W] float mask (1=repaint). thr
+// matches uint8 non-zero (round(v*255) >= 1). x2/y2 EXCLUSIVE (PIL). Returns
+// false on an all-black mask. (masking.py get_crop_region_v2)
+bool inpaint_crop_region(const torch::Tensor& mask, int pad, int W, int H,
+                         int& x1, int& y1, int& x2, int& y2) {
+    auto nz = (mask.squeeze().to(torch::kCPU) > (0.5f / 255.0f));   // [H,W]
+    auto rows = nz.any(/*dim=*/1);
+    auto cols = nz.any(/*dim=*/0);
+    auto rnz = torch::nonzero(rows);
+    auto cnz = torch::nonzero(cols);
+    if (rnz.size(0) == 0 || cnz.size(0) == 0) return false;
+    y1 = rnz[0].item<int>();  y2 = rnz[rnz.size(0) - 1].item<int>() + 1;
+    x1 = cnz[0].item<int>();  x2 = cnz[cnz.size(0) - 1].item<int>() + 1;
+    if (pad > 0) {
+        x1 = std::max(x1 - pad, 0); y1 = std::max(y1 - pad, 0);
+        x2 = std::min(x2 + pad, W); y2 = std::min(y2 + pad, H);
+    }
+    return true;
+}
+
+// Port of masking.expand_crop_region — grow the crop box to the processing
+// aspect ratio (verbatim integer logic; diff>0 in the taken branch so C++ trunc
+// == Python //). (masking.py:39-77)
+void inpaint_expand_region(int& x1, int& y1, int& x2, int& y2,
+                           int proc_w, int proc_h, int img_w, int img_h) {
+    const double ratio_crop = double(x2 - x1) / double(y2 - y1);
+    const double ratio_proc = double(proc_w) / double(proc_h);
+    if (ratio_crop > ratio_proc) {
+        const int diff = static_cast<int>(double(x2 - x1) / ratio_proc - (y2 - y1));
+        y1 -= diff / 2;
+        y2 += diff - diff / 2;
+        if (y2 >= img_h) { int d = y2 - img_h; y2 -= d; y1 -= d; }
+        if (y1 < 0) { y2 -= y1; y1 = 0; }
+        if (y2 >= img_h) y2 = img_h;
+    } else {
+        const int diff = static_cast<int>(double(y2 - y1) * ratio_proc - (x2 - x1));
+        x1 -= diff / 2;
+        x2 += diff - diff / 2;
+        if (x2 >= img_w) { int d = x2 - img_w; x2 -= d; x1 -= d; }
+        if (x1 < 0) { x2 -= x1; x1 = 0; }
+        if (x2 >= img_w) x2 = img_w;
+    }
+}
+
+// Port of masking.fill — bleed surrounding colors into the masked region via a
+// premultiplied-alpha Gaussian ladder. img01 [1,3,H,W] in [0,1]; mask01 [1,1,H,W]
+// 1=repaint. (masking.py:80-95)
+torch::Tensor inpaint_masking_fill(const torch::Tensor& img01,
+                                   const torch::Tensor& mask01) {
+    auto keep_a  = (1.0 - mask01).clamp(0.0, 1.0).to(torch::kFloat32);  // 1=keep
+    auto img     = img01.to(torch::kFloat32);
+    auto premult = img * keep_a;            // 'RGBa' premultiplied source
+    auto mod_rgb = torch::zeros_like(img);
+    auto mod_a   = torch::zeros_like(keep_a);
+    const double eps = 1e-6;
+    const std::pair<double,int> ladder[] =
+        {{256,1},{64,1},{16,2},{4,4},{2,2},{0,1}};
+    for (const auto& [radius, repeats] : ladder) {
+        auto bpre = inpaint_gauss_blur(premult, radius);
+        auto ba   = inpaint_gauss_blur(keep_a, radius);
+        auto srgb = bpre / (ba + eps);                 // un-premultiply → straight
+        auto sa   = ba.clamp(0.0, 1.0);
+        for (int i = 0; i < repeats; ++i) {            // alpha-composite src over mod
+            auto out_a = sa + mod_a * (1.0 - sa);
+            mod_rgb = (srgb * sa + mod_rgb * mod_a * (1.0 - sa)) / (out_a + eps);
+            mod_a = out_a;
+        }
+    }
+    return mod_rgb.clamp(0.0, 1.0).to(img01.dtype());
+}
+
+// Single source of the Forge inpaint pixel prep, shared by the encode path
+// (sdxl_generate_impl init block) and the decode/paste-back path
+// (vae_decode_x_final) so both agree on the crop box deterministically. Decodes
+// the init image + mask at processing res, applies invert + Gaussian feather,
+// and (for inpaint_full_res) computes the padded/aspect-expanded crop box.
+struct InpaintPrep {
+    bool active = false;       // image + mask both present
+    bool full_res = false;     // "Only masked" crop active
+    int  x1 = 0, y1 = 0, x2 = 0, y2 = 0;   // crop box (processing res)
+    torch::Tensor orig_img;     // [1,3,Hp,Wp] f32 [0,1] — clean original (paste-back base)
+    torch::Tensor overlay_mask; // [1,1,Hp,Wp] f32, 1=repaint (feathered, mask_for_overlay)
+    torch::Tensor img_proc_hwc; // [Hp,Wp,3] u8 — cropped+resized (or whole) → VAE encode
+    torch::Tensor mask_proc;    // [1,1,Hp,Wp] f32, 1=repaint — cropped (or whole) → fill+latmask
+};
+
+InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
+    InpaintPrep p;
+    if (req.init_image.empty() || req.init_mask.empty()) return p;
+    const int W = req.width, H = req.height;
+    auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
+    if (img_hwc.size(2) == 4)      img_hwc = img_hwc.slice(2, 0, 3).contiguous();
+    else if (img_hwc.size(2) == 1) img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
+    if (img_hwc.size(0) != H || img_hwc.size(1) != W) img_hwc = lanczos_resize_u8(img_hwc, H, W);
+
+    auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
+    if (mh.size(2) >= 3) mh = mh.slice(2, 0, 1).contiguous();
+    if (mh.size(0) != H || mh.size(1) != W)
+        mh = lanczos_resize_u8(mh.expand({mh.size(0), mh.size(1), 3}).contiguous(), H, W)
+                 .slice(2, 0, 1).contiguous();
+    auto m = mh.to(at::kFloat).div_(255.0f).permute({2, 0, 1}).contiguous()
+               .unsqueeze(0).to(device, torch::kFloat32);   // 1 = repaint
+    if (req.mask_invert) m = (1.0 - m);
+    m = inpaint_gauss_blur(m, static_cast<double>(req.mask_blur));
+
+    p.active       = true;
+    p.orig_img     = img_hwc.to(at::kFloat).div(255.0f).permute({2, 0, 1})
+                            .contiguous().unsqueeze(0).to(device, torch::kFloat32);
+    p.img_proc_hwc = img_hwc;
+    p.mask_proc    = m;
+    if (req.inpaint_full_res) {
+        int x1, y1, x2, y2;
+        if (inpaint_crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) {
+            inpaint_expand_region(x1, y1, x2, y2, W, H, W, H);
+            p.full_res = true; p.x1 = x1; p.y1 = y1; p.x2 = x2; p.y2 = y2;
+            p.overlay_mask = m.clone();
+            auto ic = img_hwc.slice(0, y1, y2).slice(1, x1, x2).contiguous();
+            p.img_proc_hwc = lanczos_resize_u8(ic, H, W);
+            auto mc = m.slice(2, y1, y2).slice(3, x1, x2);
+            p.mask_proc = torch::nn::functional::interpolate(
+                              mc, torch::nn::functional::InterpolateFuncOptions()
+                                  .size(std::vector<int64_t>{H, W})
+                                  .mode(torch::kBilinear).align_corners(false)).clamp(0.0f, 1.0f);
+        }
+    }
+    if (!p.full_res) p.overlay_mask = (m * 2.0).clamp(0.0f, 1.0f);   // processing.py:1741
+    return p;
+}
 }  // namespace
 
 // Canonical signature of a LoRA stack: sorted "name:scale" joined by '|'.
@@ -765,44 +894,112 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // would consume init_latent. The hires-fix block populates img01 from
     // resume_base_image directly.
     torch::Tensor init_latent;          // defined only when img2img
+
+    // Inpaint paste-back state (Forge apply_overlay, processing.py:68-91): the
+    // processing-resolution source + a feathered pixel mask (mask_for_overlay,
+    // 1=repaint) + the only-masked crop box, carried to the final decode so the
+    // unmasked region is restored exactly and a full-res crop is pasted back.
+    torch::Tensor inpaint_overlay_img;   // [1,3,Hp,Wp] f32 [0,1]
+    torch::Tensor inpaint_overlay_mask;  // [1,1,Hp,Wp] f32, 1=repaint (feathered)
+    bool inpaint_full_res_active = false;
+    int  inpaint_cx1 = 0, inpaint_cy1 = 0, inpaint_cx2 = 0, inpaint_cy2 = 0;
+
+    // Inpaint blend params (consumed in the denoise loop below).
+    torch::Tensor inpaint_nmask;        // [1, 1, Hlat, Wlat], 1.0 = keep original
+    bool          inpaint_active = false;
+    bool          inpaint_soft   = false;
+    double        soft_power     = 1.0;
+    double        soft_scale     = 0.5;
+    double        soft_detail    = 4.0;
+
     if (!resume_mode && !req.init_image.empty()) {
         spdlog::info("img2img: init_image={} bytes, denoising_strength={:.3f}, target {}×{}",
                      req.init_image.size(), req.denoising_strength,
                      req.width, req.height);
 
-        // 1. Decode bytes → HWC uint8, Lanczos-resize to target W×H.
+        // 1. Decode init image → HWC u8, 3ch, Lanczos to the processing W×H. The
+        //    bot uploads at gen res, so this is Forge's "original" for apply_overlay.
         auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-        // Drop alpha if present (VAE expects 3 channels).
-        if (img_hwc.size(2) == 4) {
+        if (img_hwc.size(2) == 4)
             img_hwc = img_hwc.slice(2, 0, 3).contiguous();
-        } else if (img_hwc.size(2) == 1) {
+        else if (img_hwc.size(2) == 1)
             img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
-        }
-        if (img_hwc.size(0) != req.height || img_hwc.size(1) != req.width) {
+        if (img_hwc.size(0) != req.height || img_hwc.size(1) != req.width)
             img_hwc = lanczos_resize_u8(img_hwc, req.height, req.width);
+
+        // 2. Mask PIXEL prep BEFORE encode (Forge order: invert → separable
+        //    Gaussian feather → [full-res crop] → fill → encode). m: 1=repaint.
+        torch::Tensor mask_px;
+        const bool have_mask = !req.init_mask.empty();
+        if (have_mask) {
+            auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
+            if (mh.size(2) >= 3) mh = mh.slice(2, 0, 1).contiguous();
+            if (mh.size(0) != req.height || mh.size(1) != req.width)
+                mh = lanczos_resize_u8(
+                         mh.expand({mh.size(0), mh.size(1), 3}).contiguous(),
+                         req.height, req.width).slice(2, 0, 1).contiguous();
+            auto m = mh.to(at::kFloat).div_(255.0f)
+                       .permute({2, 0, 1}).contiguous().unsqueeze(0)
+                       .to(device, torch::kFloat32);          // 1 = repaint
+            if (req.mask_invert) m = (1.0 - m);
+            m = inpaint_gauss_blur(m, static_cast<double>(req.mask_blur));
+            mask_px = m;
+            inpaint_overlay_img = img_hwc.to(at::kFloat).div(255.0f)
+                                    .permute({2, 0, 1}).contiguous().unsqueeze(0)
+                                    .to(device, torch::kFloat32);
         }
 
-        // 2. To fp [0,1] NCHW on device — sdxl_vae_encode_to_latent does the
-        //    [0,1]→[-1,1] flip + the scaling-factor multiply internally.
-        auto img01 = img_hwc.to(at::kFloat).div_(255.0f)
-                            .permute({2, 0, 1}).contiguous()
-                            .unsqueeze(0)
-                            .to(device, dtype);
+        // 3. inpaint_full_res ("Only masked"): crop the padded+aspect-expanded
+        //    masked bbox, upscale it to the processing size, generate, paste back.
+        //    (processing.py:1718-1737 + masking.get_crop_region_v2/expand_crop_region)
+        torch::Tensor img_proc_hwc = img_hwc;   // [Hp,Wp,3] u8 → encode
+        torch::Tensor mask_proc    = mask_px;   // [1,1,Hp,Wp] → fill + latmask
+        if (have_mask) {
+            if (req.inpaint_full_res) {
+                int x1, y1, x2, y2;
+                if (inpaint_crop_region(mask_px, req.inpaint_full_res_padding,
+                                        req.width, req.height, x1, y1, x2, y2)) {
+                    inpaint_expand_region(x1, y1, x2, y2, req.width, req.height,
+                                          req.width, req.height);
+                    inpaint_cx1 = x1; inpaint_cy1 = y1;
+                    inpaint_cx2 = x2; inpaint_cy2 = y2;
+                    inpaint_full_res_active = true;
+                    inpaint_overlay_mask = mask_px.clone();     // feathered, full res
+                    auto img_crop = img_hwc.slice(0, y1, y2).slice(1, x1, x2).contiguous();
+                    img_proc_hwc  = lanczos_resize_u8(img_crop, req.height, req.width);
+                    auto mcrop = mask_px.slice(2, y1, y2).slice(3, x1, x2);
+                    mask_proc  = torch::nn::functional::interpolate(
+                                     mcrop, torch::nn::functional::InterpolateFuncOptions()
+                                         .size(std::vector<int64_t>{req.height, req.width})
+                                         .mode(torch::kBilinear).align_corners(false))
+                                     .clamp(0.0f, 1.0f);
+                    spdlog::info("inpaint full-res: crop [{},{}→{},{}] {}×{} → {}×{}",
+                                 x1, y1, x2, y2, x2 - x1, y2 - y1, req.width, req.height);
+                } else {
+                    spdlog::info("inpaint full-res: mask blank — whole-image fallback");
+                }
+            }
+            if (!inpaint_full_res_active)
+                inpaint_overlay_mask = (mask_px * 2.0).clamp(0.0f, 1.0f);  // clip(*2)
+        }
 
-        // 3. VAE encode through the SAME VRAM-aware tiled path the hires-fix
-        //    encode uses. tile_size=0 runs the encode tile SELECTOR
-        //    (pick_vae_tile_encode), which auto-tiles by free VRAM. This is
-        //    REQUIRED at 2048²+: a full-frame encode's attention bmm needs
-        //    >8 GiB and OOMs. The old code called tiled_vae_encode_mean with
-        //    req.vae_tile_size (== 0, the bot never sets it) → NO tiling →
-        //    high-res img2img/Enhance OOM-looped.
+        // 4. To fp [0,1] NCHW. masking.fill mode 0 (default) bleeds surroundings
+        //    into the masked region before encode so the init isn't anchored to it.
+        //    Mode 1 = Original (no-op); modes 2/3 act in latent space after encode.
+        auto img01 = img_proc_hwc.to(at::kFloat).div_(255.0f)
+                            .permute({2, 0, 1}).contiguous()
+                            .unsqueeze(0).to(device, dtype);
+        if (have_mask && req.inpaint_fill == 0)
+            img01 = inpaint_masking_fill(img01, mask_proc.to(device, img01.dtype()));
+
+        // 5. VAE encode (VRAM-aware tiled; tile_size=0 → selector auto-tiles).
         const int enc_tile_batch = (req.vae_enc_tile_batch > 0)
                                  ? req.vae_enc_tile_batch
                                  : std::max(1, req.vae_tile_batch);
         auto t_enc0 = std::chrono::steady_clock::now();
         init_latent = sdxl_vae_encode_to_latent(
             mgr, img01, device, dtype,
-            /*tile_size=*/req.vae_tile_size,   // 0 → selector auto-tiles
+            /*tile_size=*/req.vae_tile_size,
             req.vae_tile_overlap, enc_tile_batch,
             {ComponentKind::VAE});
         auto t_enc1 = std::chrono::steady_clock::now();
@@ -811,23 +1008,13 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                      init_latent.size(0), init_latent.size(1),
                      init_latent.size(2), init_latent.size(3));
 
-        // 4. Truncate the sigma schedule. karras_sigmas returns
-        //    [sigma_max, ..., sigma_min, 0] (length N+1, decreasing). For
-        //    img2img we keep the tail [start_idx : N+1].
-        //    Build from the NON-zSNR schedule so denoising_strength maps to a
-        //    sane start sigma on v-pred/zSNR models (see schedule_natural note).
-        //    For eps models this is identical to the base `sigmas`.
+        // 6. Truncate the sigma schedule (Forge img2img t_enc math).
         sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,
                                           req.steps, schedule_natural, device)
                      .to(torch::kFloat32);
         const float strength = std::clamp(req.denoising_strength, 0.0f, 1.0f);
         const int total = static_cast<int>(sigmas.size(0));
         const int steps_n = total - 1;
-        // Forge img2img step math (sd_samplers_common.setup_img2img_steps +
-        // sd_samplers_kdiffusion.sample_img2img): t_enc = int(min(strength,0.999)
-        // * steps); the run schedule = full_schedule[steps - t_enc - 1 :]. Use
-        // TRUNCATION (not round) and the -1 offset — both were wrong before
-        // (round + missing -1 → started one schedule step too low, changing less).
         const int t_enc = static_cast<int>(std::min(strength, 0.999f)
                                            * static_cast<float>(steps_n));
         const int start_idx = std::clamp(steps_n - t_enc - 1, 0, total - 1);
@@ -836,69 +1023,30 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                      "sigma_start={:.3f}",
                      start_idx, total - 1, sigmas.size(0), sigmas.size(0) - 1,
                      sigmas[0].item<double>());
-    }
 
-    // ---------- Inpaint mask (Forge-exact semantics; soft_inpainting opt-in) ----------
-    //
-    // EXPECTATIONS.md §9 + PLAN.md Q11. When req.init_mask is non-empty:
-    //   - decode mask bytes → [H, W] uint8 (255 = keep original, 0 = inpaint)
-    //   - resize to latent dims (H/8 × W/8)
-    //   - in the denoise lambda, blend x_denoised toward init_latent per
-    //     pixel via the mask. Binary blend by default; soft blend when
-    //     req.soft_inpainting is true (per-step latent_blend with
-    //     magnitude preservation, matching Forge's soft_inpainting.py).
-    torch::Tensor inpaint_nmask;        // [1, 1, Hlat, Wlat], 1.0 = keep original
-    bool          inpaint_active = false;
-    bool          inpaint_soft   = false;
-    double        soft_power     = 1.0;
-    double        soft_scale     = 0.5;
-    double        soft_detail    = 4.0;
-    if (!resume_mode && init_latent.defined() && !req.init_mask.empty()) {
-        // Decode mask. Bot sends grayscale PNG; 255 means "keep this
-        // pixel from init_image"; 0 means "rewrite via diffusion".
-        auto mask_hwc = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-        if (mask_hwc.size(2) >= 3) {
-            // Take channel 0 (assume mask is greyscale-replicated).
-            mask_hwc = mask_hwc.slice(2, 0, 1).contiguous();
+        // 7. Latent mask (Forge latmask): BICUBIC to the latent grid, HARD round
+        //    in binary mode (fractional for soft). nmask = 1 - latmask (1 = keep).
+        if (have_mask) {
+            auto latmask = torch::nn::functional::interpolate(
+                               mask_proc.to(device, torch::kFloat32),
+                               torch::nn::functional::InterpolateFuncOptions()
+                                   .size(std::vector<int64_t>{H_latent, W_latent})
+                                   .mode(torch::kBicubic).align_corners(false))
+                               .clamp(0.0f, 1.0f);
+            if (!req.soft_inpainting) latmask = latmask.round();
+            inpaint_nmask  = (1.0 - latmask).to(device, dtype).contiguous();
+            inpaint_active = true;
+            inpaint_soft   = req.soft_inpainting;
+            soft_power     = std::max(0.0, static_cast<double>(req.soft_mask_blend_power));
+            soft_scale     = std::max(0.0, static_cast<double>(req.soft_mask_blend_scale));
+            soft_detail    = std::max(0.01,
+                static_cast<double>(req.soft_inpaint_detail_preservation));
+            spdlog::info("inpaint: mask→latent {}×{}, mode={} fill={} full_res={} "
+                         "(soft.power={:.2f} scale={:.2f} detail={:.2f})",
+                         H_latent, W_latent, inpaint_soft ? "soft" : "binary",
+                         req.inpaint_fill, inpaint_full_res_active,
+                         soft_power, soft_scale, soft_detail);
         }
-        if (mask_hwc.size(0) != req.height || mask_hwc.size(1) != req.width) {
-            mask_hwc = lanczos_resize_u8(
-                mask_hwc.expand({mask_hwc.size(0), mask_hwc.size(1), 3}).contiguous(),
-                req.height, req.width);
-            mask_hwc = mask_hwc.slice(2, 0, 1).contiguous();
-        }
-        // [H, W, 1] uint8 → [1, 1, H, W] float in [0, 1]. Forge/A1111 convention:
-        // white (1.0) = REPAINT, black (0.0) = keep.
-        auto m = mask_hwc.to(at::kFloat).div_(255.0f);
-        m = m.permute({2, 0, 1}).contiguous().unsqueeze(0).to(device, torch::kFloat32);
-        // Forge mask prep (processing.py:1699-1713): invert, then a separable
-        // Gaussian feather (sigma = mask_blur) in PIXEL space — both were dropped
-        // before (mask_invert and mask_blur were parsed but never applied).
-        if (req.mask_invert) m = (1.0 - m);
-        m = inpaint_gauss_blur(m, static_cast<double>(req.mask_blur));
-        // Resize to the latent grid with BICUBIC (Forge latmask resize is PIL
-        // bicubic, not area-average), then HARD-round in binary (non-soft) mode
-        // (Forge mask_round defaults True); keep fractional for soft inpainting.
-        auto latmask = torch::nn::functional::interpolate(
-                           m, torch::nn::functional::InterpolateFuncOptions()
-                                  .size(std::vector<int64_t>{H_latent, W_latent})
-                                  .mode(torch::kBicubic).align_corners(false))
-                           .clamp(0.0f, 1.0f);
-        if (!req.soft_inpainting) latmask = latmask.round();
-        inpaint_nmask = (1.0 - latmask).to(device, dtype).contiguous();  // 1.0 = keep
-        inpaint_active = true;
-        inpaint_soft   = req.soft_inpainting;
-        // Forge allows power/scale == 0 exactly (clamping to 0.01 changed output
-        // at the slider floor). detail keeps a >0 floor for the 1/detail pow.
-        soft_power     = std::max(0.0, static_cast<double>(req.soft_mask_blend_power));
-        soft_scale     = std::max(0.0, static_cast<double>(req.soft_mask_blend_scale));
-        soft_detail    = std::max(0.01,
-            static_cast<double>(req.soft_inpaint_detail_preservation));
-        spdlog::info("inpaint: mask={}×{} → latent {}×{}, mode={} "
-                     "(soft.power={:.2f} scale={:.2f} detail={:.2f})",
-                     req.height, req.width, H_latent, W_latent,
-                     inpaint_soft ? "soft" : "binary",
-                     soft_power, soft_scale, soft_detail);
     }
 
     // Seed RNG (process-global). For the single-threaded prototype this is fine;
@@ -1667,8 +1815,45 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         req.vae_tile_batch,
         vae_aux_finder_);
 
-    // [-1, 1] → [0, 1] → uint8 RGB row-major
+    // [-1, 1] → [0, 1]
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);                 // [1, 3, H, W]
+
+    // Inpaint paste-back (Forge apply_overlay, processing.py:78-91): composite the
+    // generated result over the ORIGINAL through the feathered pixel mask so the
+    // unmasked region is byte-exact original; for full-res, uncrop the generated
+    // patch back into the (output-scaled) crop box first.
+    if (inpaint_active && inpaint_overlay_img.defined()
+                       && inpaint_overlay_mask.defined()) {
+        namespace F = torch::nn::functional;
+        const int64_t Hout = img_01.size(2), Wout = img_01.size(3);
+        auto to_out = [&](const torch::Tensor& t) {
+            if (t.size(2) == Hout && t.size(3) == Wout) return t;
+            return F::interpolate(t, F::InterpolateFuncOptions()
+                .size(std::vector<int64_t>{Hout, Wout})
+                .mode(torch::kBilinear).align_corners(false));
+        };
+        auto orig_o = to_out(inpaint_overlay_img).to(img_01.dtype());
+        auto mask_o = to_out(inpaint_overlay_mask).clamp(0.0f, 1.0f).to(img_01.dtype());
+        torch::Tensor decoded_full;
+        if (inpaint_full_res_active) {
+            const double sx = double(Wout) / double(req.width);
+            const double sy = double(Hout) / double(req.height);
+            int ox1 = std::clamp((int)(inpaint_cx1 * sx), 0, (int)Wout - 1);
+            int oy1 = std::clamp((int)(inpaint_cy1 * sy), 0, (int)Hout - 1);
+            int ox2 = std::clamp((int)(inpaint_cx2 * sx), ox1 + 1, (int)Wout);
+            int oy2 = std::clamp((int)(inpaint_cy2 * sy), oy1 + 1, (int)Hout);
+            auto patch = F::interpolate(img_01, F::InterpolateFuncOptions()
+                .size(std::vector<int64_t>{oy2 - oy1, ox2 - ox1})
+                .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(img_01.dtype());
+            decoded_full = orig_o.clone();
+            decoded_full.slice(2, oy1, oy2).slice(3, ox1, ox2).copy_(patch);
+        } else {
+            decoded_full = to_out(img_01).to(img_01.dtype());
+        }
+        img_01 = (orig_o * (1.0 - mask_o) + decoded_full * mask_o).clamp(0.0f, 1.0f);
+    }
+
+    // [0, 1] → uint8 RGB row-major
     auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();
     auto img_chw = img_u8.squeeze(0).contiguous();                          // [3, H, W]
     auto img_hwc = img_chw.permute({1, 2, 0}).contiguous();                 // [H, W, 3]
@@ -2176,6 +2361,45 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
         /*vae_aux_finder=*/nullptr);
     // Identical post-VAE conversion to sdxl_generate_impl: [-1,1] → uint8 HWC.
     auto img_01 = ((img + 1.0f) * 0.5f).clamp(0.0f, 1.0f);
+
+    // Inpaint paste-back (Forge apply_overlay). The DAG runs this decode in a
+    // separate stage from init/denoise, so the overlay state can't be carried in
+    // locals — recompute it deterministically from req (same blurred mask → same
+    // crop the encode used). Restores unmasked pixels exactly and uncrops the
+    // full-res patch back into the (output-scaled) crop box.
+    {
+        InpaintPrep ip = prepare_inpaint(req, mgr_.device());
+        if (ip.active && ip.orig_img.defined() && ip.overlay_mask.defined()) {
+            namespace F = torch::nn::functional;
+            const int64_t Hout = img_01.size(2), Wout = img_01.size(3);
+            auto to_out = [&](const torch::Tensor& t) {
+                if (t.size(2) == Hout && t.size(3) == Wout) return t;
+                return F::interpolate(t, F::InterpolateFuncOptions()
+                    .size(std::vector<int64_t>{Hout, Wout})
+                    .mode(torch::kBilinear).align_corners(false));
+            };
+            auto orig_o = to_out(ip.orig_img).to(img_01.dtype());
+            auto mask_o = to_out(ip.overlay_mask).clamp(0.0f, 1.0f).to(img_01.dtype());
+            torch::Tensor decoded_full;
+            if (ip.full_res) {
+                const double sx = double(Wout) / double(req.width);
+                const double sy = double(Hout) / double(req.height);
+                int ox1 = std::clamp((int)(ip.x1 * sx), 0, (int)Wout - 1);
+                int oy1 = std::clamp((int)(ip.y1 * sy), 0, (int)Hout - 1);
+                int ox2 = std::clamp((int)(ip.x2 * sx), ox1 + 1, (int)Wout);
+                int oy2 = std::clamp((int)(ip.y2 * sy), oy1 + 1, (int)Hout);
+                auto patch = F::interpolate(img_01, F::InterpolateFuncOptions()
+                    .size(std::vector<int64_t>{oy2 - oy1, ox2 - ox1})
+                    .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(img_01.dtype());
+                decoded_full = orig_o.clone();
+                decoded_full.slice(2, oy1, oy2).slice(3, ox1, ox2).copy_(patch);
+            } else {
+                decoded_full = to_out(img_01).to(img_01.dtype());
+            }
+            img_01 = (orig_o * (1.0 - mask_o) + decoded_full * mask_o).clamp(0.0f, 1.0f);
+        }
+    }
+
     auto img_u8 = (img_01 * 255.0f).round().to(torch::kUInt8).cpu();
     auto img_chw = img_u8.squeeze(0).contiguous();
     auto img_hwc = img_chw.permute({1, 2, 0}).contiguous();

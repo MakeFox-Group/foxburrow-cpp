@@ -980,7 +980,13 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         torch::Tensor img_proc_hwc = img_hwc;   // [Hp,Wp,3] u8 → encode
         torch::Tensor mask_proc    = mask_px;   // [1,1,Hp,Wp] → fill + latmask
         if (have_mask) {
-            if (req.inpaint_full_res) {
+            // Full-res ("only masked") crop is incompatible with hires/Enhance:
+            // the whole frame gets ESRGAN+hires-refined, so cropping to the mask
+            // (and pasting back) would leave the rest un-enhanced + can duplicate
+            // the subject when the crop overlaps it. When hires is active, inpaint
+            // the WHOLE frame (the latent per-step composite still preserves the
+            // unmasked region) and let hires enhance everything.
+            if (req.inpaint_full_res && req.hires_upscale <= 1.001f) {
                 int x1, y1, x2, y2;
                 if (inpaint_crop_region(mask_px, req.inpaint_full_res_padding,
                                         req.width, req.height, x1, y1, x2, y2)) {
@@ -1846,9 +1852,13 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // Inpaint paste-back (Forge apply_overlay, processing.py:78-91): composite the
     // generated result over the ORIGINAL through the feathered pixel mask so the
     // unmasked region is byte-exact original; for full-res, uncrop the generated
-    // patch back into the (output-scaled) crop box first.
+    // patch back into the (output-scaled) crop box first. SKIPPED when hires is
+    // active: there the whole-frame latent composite + hires refine already give
+    // masked=inpaint + unmasked=original-content-enhanced, and pasting the raw
+    // (bilinear-upscaled) original back would un-enhance the unmasked region.
     if (inpaint_active && inpaint_overlay_img.defined()
-                       && inpaint_overlay_mask.defined()) {
+                       && inpaint_overlay_mask.defined()
+                       && req.hires_upscale <= 1.001f) {
         namespace F = torch::nn::functional;
         const int64_t Hout = img_01.size(2), Wout = img_01.size(3);
         auto to_out = [&](const torch::Tensor& t) {
@@ -2391,8 +2401,11 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     // separate stage from init/denoise, so the overlay state can't be carried in
     // locals — recompute it deterministically from req (same blurred mask → same
     // crop the encode used). Restores unmasked pixels exactly and uncrops the
-    // full-res patch back into the (output-scaled) crop box.
-    {
+    // full-res patch back into the (output-scaled) crop box. SKIPPED when hires is
+    // active (Enhance): the whole-frame base composite + hires refine already
+    // yield masked=inpaint + unmasked=original-enhanced; pasting the raw
+    // (bilinear-upscaled) original back would un-enhance the unmasked region.
+    if (req.hires_upscale <= 1.001f) {
         InpaintPrep ip = prepare_inpaint(req, mgr_.device());
         if (ip.active && ip.orig_img.defined() && ip.overlay_mask.defined()) {
             namespace F = torch::nn::functional;

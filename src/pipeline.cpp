@@ -775,9 +775,15 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                      .to(torch::kFloat32);
         const float strength = std::clamp(req.denoising_strength, 0.0f, 1.0f);
         const int total = static_cast<int>(sigmas.size(0));
-        const int start_idx = std::clamp(
-            static_cast<int>(std::round((1.0f - strength) * (total - 1))),
-            0, total - 1);
+        const int steps_n = total - 1;
+        // Forge img2img step math (sd_samplers_common.setup_img2img_steps +
+        // sd_samplers_kdiffusion.sample_img2img): t_enc = int(min(strength,0.999)
+        // * steps); the run schedule = full_schedule[steps - t_enc - 1 :]. Use
+        // TRUNCATION (not round) and the -1 offset — both were wrong before
+        // (round + missing -1 → started one schedule step too low, changing less).
+        const int t_enc = static_cast<int>(std::min(strength, 0.999f)
+                                           * static_cast<float>(steps_n));
+        const int start_idx = std::clamp(steps_n - t_enc - 1, 0, total - 1);
         sigmas = sigmas.slice(0, start_idx, total).contiguous();
         spdlog::info("img2img: sigma start_idx={}/{} → {} sigmas, {} denoise steps, "
                      "sigma_start={:.3f}",
@@ -830,8 +836,10 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         inpaint_nmask = (1.0 - m_lat).to(device, dtype).contiguous();
         inpaint_active = true;
         inpaint_soft   = req.soft_inpainting;
-        soft_power     = std::max(0.01, static_cast<double>(req.soft_mask_blend_power));
-        soft_scale     = std::max(0.01, static_cast<double>(req.soft_mask_blend_scale));
+        // Forge allows power/scale == 0 exactly (clamping to 0.01 changed output
+        // at the slider floor). detail keeps a >0 floor for the 1/detail pow.
+        soft_power     = std::max(0.0, static_cast<double>(req.soft_mask_blend_power));
+        soft_scale     = std::max(0.0, static_cast<double>(req.soft_mask_blend_scale));
         soft_detail    = std::max(0.01,
             static_cast<double>(req.soft_inpaint_detail_preservation));
         spdlog::info("inpaint: mask={}×{} → latent {}×{}, mode={} "
@@ -958,30 +966,30 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             // proportionally.
             return denoised * (1.0 - nmask) + init_l * nmask;
         }
-        // Soft blend (Forge's soft_inpainting.py per-step latent_blend
-        // with magnitude preservation):
-        //   modified_nmask = nmask ^ (sigma^power * scale)
-        //   image_interp   = init * mn + denoised * (1 - mn)
-        //   then magnitude-preserving rescale to keep detail.
+        // Soft blend — Forge soft_inpainting.py latent_blend(a=init, b=denoised,
+        // t=modified_nmask) where modified_nmask = REPAINT_mask ^ (sigma^power *
+        // scale). Forge's self.nmask is the REPAINT mask (=latmask); foxburrow's
+        // inpaint_nmask is the KEEP mask, so repaint = 1 - nmask. The bug was
+        // exponentiating KEEP (giving init-weight (1-p)^e instead of Forge's
+        // 1-p^e). latent_blend: blended = a*(1-t) + b*t, then magnitude-preserve.
         const double exponent =
             std::pow(std::max(sigma, 0.0), soft_power) * soft_scale;
-        auto modified_nmask = nmask.pow(exponent);
-        auto one_minus_mn = 1.0 - modified_nmask;
-        auto image_interp = init_l * modified_nmask
-                          + denoised * one_minus_mn;
-        // Per-pixel magnitude rescale across channels.
+        auto t       = (1.0 - nmask).pow(exponent);   // modified_nmask = repaint^e
+        auto one_t   = 1.0 - t;
+        auto image_interp = init_l * one_t + denoised * t;   // a*(1-t) + b*t
+        // Per-pixel magnitude rescale across channels (detail preservation).
         auto a_f64 = init_l.to(torch::kFloat64);
         auto b_f64 = denoised.to(torch::kFloat64);
-        auto mn_64 = modified_nmask.to(torch::kFloat64);
-        auto one_mn_64 = 1.0 - mn_64;
+        auto t_64     = t.to(torch::kFloat64);
+        auto one_t_64 = 1.0 - t_64;
         auto eps_t = torch::tensor(1.0e-5, a_f64.options());
         auto current_mag = image_interp.to(torch::kFloat64)
                               .norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
                               .add(eps_t);
         auto a_mag = a_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
-                          .pow(soft_detail) * mn_64;
+                          .pow(soft_detail) * one_t_64;   // init weight = 1-t
         auto b_mag = b_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
-                          .pow(soft_detail) * one_mn_64;
+                          .pow(soft_detail) * t_64;        // denoised weight = t
         auto desired_mag = (a_mag + b_mag).pow(1.0 / soft_detail);
         auto scale_t = (desired_mag / current_mag).to(image_interp.dtype());
         return image_interp * scale_t;
@@ -990,10 +998,23 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
         report_step(progress_step, progress_total);
         ++progress_step;
+        // Forge CFGDenoiser pre-model re-injection (sd_samplers_cfg_denoiser.py:178-181,
+        // UNCONDITIONAL in this Forge fork): noise the CLEAN init to the current sigma
+        // and paste it into the KEPT region BEFORE the UNet, so the model always sees
+        // a correctly-noised original around the mask instead of a freely-drifted
+        // latent. init + randn*sigma == predictor.noise_scaling(max_denoise=False).
+        torch::Tensor x_eff = x_in;
+        if (inpaint_active && !regional_latent && init_latent.defined()) {
+            auto init_l = init_latent.to(x_in.device(), x_in.dtype());
+            auto keep   = inpaint_nmask.to(x_in.device(), x_in.dtype());
+            auto noised = init_l
+                + at::randn(init_l.sizes(), gen, init_l.options()) * sigma;
+            x_eff = x_in * (1.0 - keep) + noised * keep;
+        }
         // Same preconditioning for both eps and v-pred: scale x by 1/sqrt(σ²+1)
         // before the UNet (sigma_data = 1).
         const double c_in = 1.0 / std::sqrt(sigma * sigma + 1.0);
-        auto x_scaled = x_in * c_in;
+        auto x_scaled = x_eff * c_in;
 
         // sigma -> continuous t via DDPM schedule.
         auto sigma_t = torch::tensor({sigma}, torch::kFloat32);
@@ -1007,9 +1028,9 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             if (v_pred) {
                 const double c_skip = 1.0 / (sigma * sigma + 1.0);
                 const double c_out  = -sigma / std::sqrt(sigma * sigma + 1.0);
-                return x_in * c_skip + out * c_out;
+                return x_eff * c_skip + out * c_out;
             }
-            return x_in - sigma * out;
+            return x_eff - sigma * out;
         };
 
         // ---- Latent regional mode: per-region UNet pass + mask composite ----

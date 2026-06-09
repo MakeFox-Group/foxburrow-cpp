@@ -33,6 +33,53 @@
 
 namespace foxburrow {
 
+namespace {
+// Separable Gaussian blur of a [1,C,H,W] float mask/image, matching Forge's
+// cv2.GaussianBlur (processing.py:1703-1713): kernel = 2*int(2.5*sigma+0.5)+1,
+// true normalized Gaussian, reflect-101 edges (== PyTorch 'reflect'). For very
+// large sigma (masking.fill's 256/64 radii) downsample first so the kernel stays
+// small — PIL's GaussianBlur is itself a box approximation, so this is visually
+// equivalent and avoids a >1000-tap convolution.
+torch::Tensor inpaint_gauss_blur(const torch::Tensor& m, double sigma) {
+    if (sigma <= 0.0) return m;
+    namespace F = torch::nn::functional;
+    const int64_t H = m.size(2), W = m.size(3), C = m.size(1);
+    int ds = 1;
+    double s = sigma;
+    while (s > 16.0 && (H / (ds * 2)) >= 8 && (W / (ds * 2)) >= 8) { ds *= 2; s /= 2.0; }
+    auto mf = m.to(torch::kFloat32);
+    if (ds > 1) {
+        mf = F::interpolate(mf, F::InterpolateFuncOptions()
+                 .size(std::vector<int64_t>{H / ds, W / ds})
+                 .mode(torch::kArea));
+    }
+    const int k = 2 * static_cast<int>(2.5 * s + 0.5) + 1;
+    const int r = k / 2;
+    auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(m.device());
+    auto idx = torch::arange(-r, r + 1, opt);
+    auto g = torch::exp(-(idx * idx) / (2.0 * s * s));
+    g = g / g.sum();
+    auto wx = g.view({1, 1, 1, k}).expand({C, 1, 1, k}).contiguous();
+    auto wy = g.view({1, 1, k, 1}).expand({C, 1, k, 1}).contiguous();
+    auto xpad = F::pad(mf, F::PadFuncOptions({r, r, 0, 0}).mode(torch::kReflect));
+    auto bx = torch::conv2d(xpad, wx, /*bias=*/torch::Tensor{},
+                            /*stride=*/at::IntArrayRef{1, 1},
+                            /*padding=*/at::IntArrayRef{0, 0},
+                            /*dilation=*/at::IntArrayRef{1, 1}, /*groups=*/C);
+    auto ypad = F::pad(bx, F::PadFuncOptions({0, 0, r, r}).mode(torch::kReflect));
+    auto by = torch::conv2d(ypad, wy, /*bias=*/torch::Tensor{},
+                            /*stride=*/at::IntArrayRef{1, 1},
+                            /*padding=*/at::IntArrayRef{0, 0},
+                            /*dilation=*/at::IntArrayRef{1, 1}, /*groups=*/C);
+    if (ds > 1) {
+        by = F::interpolate(by, F::InterpolateFuncOptions()
+                 .size(std::vector<int64_t>{H, W})
+                 .mode(torch::kBilinear).align_corners(false));
+    }
+    return by.to(m.dtype());
+}
+}  // namespace
+
 // Canonical signature of a LoRA stack: sorted "name:scale" joined by '|'.
 // Order-independent (additive LoRA merge commutes), 4-dp scale. Empty → "".
 std::string canonical_stack_sig(const std::vector<LoraRequest>& loras) {
@@ -820,20 +867,25 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                 req.height, req.width);
             mask_hwc = mask_hwc.slice(2, 0, 1).contiguous();
         }
-        // [H, W, 1] uint8 → [1, 1, H, W] float in [0, 1].
+        // [H, W, 1] uint8 → [1, 1, H, W] float in [0, 1]. Forge/A1111 convention:
+        // white (1.0) = REPAINT, black (0.0) = keep.
         auto m = mask_hwc.to(at::kFloat).div_(255.0f);
-        m = m.permute({2, 0, 1}).contiguous().unsqueeze(0).to(device, dtype);
-        // Downsample to latent grid with area-average pooling so partial
-        // mask coverage at the edges blends smoothly. Latent grid is
-        // exactly 1/8 the image grid.
-        //
-        // Convention: Forge / A1111 mask is white=rewrite, black=keep.
-        // Our blend works in terms of nmask where 1.0 = keep init, 0.0
-        // = use denoised. Invert here once so the per-step blend math
-        // stays simple.
-        auto m_lat = at::adaptive_avg_pool2d(m, {H_latent, W_latent})
-                       .to(device, dtype);
-        inpaint_nmask = (1.0 - m_lat).to(device, dtype).contiguous();
+        m = m.permute({2, 0, 1}).contiguous().unsqueeze(0).to(device, torch::kFloat32);
+        // Forge mask prep (processing.py:1699-1713): invert, then a separable
+        // Gaussian feather (sigma = mask_blur) in PIXEL space — both were dropped
+        // before (mask_invert and mask_blur were parsed but never applied).
+        if (req.mask_invert) m = (1.0 - m);
+        m = inpaint_gauss_blur(m, static_cast<double>(req.mask_blur));
+        // Resize to the latent grid with BICUBIC (Forge latmask resize is PIL
+        // bicubic, not area-average), then HARD-round in binary (non-soft) mode
+        // (Forge mask_round defaults True); keep fractional for soft inpainting.
+        auto latmask = torch::nn::functional::interpolate(
+                           m, torch::nn::functional::InterpolateFuncOptions()
+                                  .size(std::vector<int64_t>{H_latent, W_latent})
+                                  .mode(torch::kBicubic).align_corners(false))
+                           .clamp(0.0f, 1.0f);
+        if (!req.soft_inpainting) latmask = latmask.round();
+        inpaint_nmask = (1.0 - latmask).to(device, dtype).contiguous();  // 1.0 = keep
         inpaint_active = true;
         inpaint_soft   = req.soft_inpainting;
         // Forge allows power/scale == 0 exactly (clamping to 0.01 changed output
@@ -866,6 +918,22 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // for any libtorch path that still consults the global RNG.
     torch::manual_seed(static_cast<uint64_t>(seed));
     auto gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(seed));
+
+    // Forge inpainting_fill latent modes (processing.py:1834-1840): mode 2 (latent
+    // noise) overwrites the masked latent with fresh seeded noise; mode 3 (latent
+    // nothing) zeroes it. Applied to init_latent BEFORE x_init + the per-step
+    // composite so every reference sees the same init. Modes 0/1 act in pixel space.
+    if (inpaint_active && init_latent.defined()
+        && (req.inpaint_fill == 2 || req.inpaint_fill == 3)) {
+        auto keep    = inpaint_nmask.to(init_latent.device(), init_latent.dtype());
+        auto repaint = (1.0 - keep);
+        if (req.inpaint_fill == 2) {
+            auto n = at::randn(init_latent.sizes(), gen, init_latent.options());
+            init_latent = init_latent * keep + n * repaint;
+        } else {  // mode 3 — latent nothing
+            init_latent = init_latent * keep;
+        }
+    }
 
     torch::Tensor x;
     if (resume_mode) {

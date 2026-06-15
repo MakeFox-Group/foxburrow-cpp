@@ -1055,8 +1055,23 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                      start_idx, total - 1, sigmas.size(0), sigmas.size(0) - 1,
                      sigmas[0].item<double>());
 
-        // 7. Latent mask (Forge latmask): BICUBIC to the latent grid, HARD round
-        //    in binary mode (fractional for soft). nmask = 1 - latmask (1 = keep).
+        // 7. Latent mask (Forge latmask): BICUBIC to the latent grid, clamped to
+        //    [0,1]. nmask = 1 - latmask (1 = keep, 0 = repaint).
+        //
+        //    A1111/Forge binary inpaint additionally rounds latmask to 0/1, which
+        //    snaps the keep/repaint boundary to the 8-px latent grid; the per-step
+        //    composite (binary blend below) then HARD-switches there, producing an
+        //    8-px staircase along the mask edge. On the normal path the feathered
+        //    pixel paste-back (Forge apply_overlay) hides it, but on the hires/
+        //    Enhance path paste-back is skipped, so the staircase survives into the
+        //    final image — the reported square/block artifact at the mask edge.
+        //
+        //    We keep the fractional clamped-bicubic mask in BOTH modes. Bicubic of a
+        //    {0,1} pixel mask is still exactly 0/1 deep inside the keep/repaint
+        //    regions (freeze guarantee preserved) and only ramps across a ~1-latent
+        //    transition band — which the binary blend below already handles
+        //    proportionally. This removes the staircase without widening the masked
+        //    region. The soft path was already fractional; this aligns binary to it.
         if (have_mask) {
             auto latmask = torch::nn::functional::interpolate(
                                mask_proc.to(device, torch::kFloat32),
@@ -1064,7 +1079,6 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                    .size(std::vector<int64_t>{H_latent, W_latent})
                                    .mode(torch::kBicubic).align_corners(false))
                                .clamp(0.0f, 1.0f);
-            if (!req.soft_inpainting) latmask = latmask.round();
             inpaint_nmask  = (1.0 - latmask).to(device, dtype).contiguous();
             inpaint_active = true;
             inpaint_soft   = req.soft_inpainting;
@@ -1651,12 +1665,13 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
             // 4) Encode → latent mean → scale. Tile at large resolutions —
             //    a single-shot encode of a 2048² image needs >5 GiB of fp32
-            //    activations. 512-pixel tiles (= 64 latent units) match the
-            //    decoder tile size and give seam-free reconstruction. Encode
-            //    runs wherever ESRGAN landed (coordinated placement keeps
-            //    the big image off PCIe; only the latent crosses back).
-            const int enc_tile = (hr_width > 1024 || hr_height > 1024) ? 512 : 0;
-            const int enc_overlap = 64;
+            //    activations. tile_size/overlap are in LATENT units (the same
+            //    contract as tiled_vae_decode): 64 latent == 512 px tiles,
+            //    matching the decoder tile size for seam-free reconstruction.
+            //    Encode runs wherever ESRGAN landed (coordinated placement
+            //    keeps the big image off PCIe; only the latent crosses back).
+            const int enc_tile = (hr_width > 1024 || hr_height > 1024) ? 64 : 0;  // latent (== 512 px tile)
+            const int enc_overlap = 8;   // latent (== 64 px)
             const int enc_tile_batch =
                 req.vae_enc_tile_batch > 0 ? req.vae_enc_tile_batch
                                            : std::max(1, req.vae_tile_batch);

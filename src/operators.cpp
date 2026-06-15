@@ -321,33 +321,6 @@ torch::Tensor op_unet_sample(
 }
 
 // ---------------------------------------------------------------------------
-// op_vae_decode / op_vae_encode — facades, model-handle versions.
-// ---------------------------------------------------------------------------
-torch::Tensor op_vae_decode(
-    AutoencoderKL& vae,
-    const torch::Tensor& x_latent_scaled,
-    int tile_size,
-    int tile_overlap,
-    int tile_batch)
-{
-    auto z = x_latent_scaled.to(torch::kFloat32) / kSDXLScalingFactor;
-    return tiled_vae_decode(vae, z, tile_size, tile_overlap, std::max(1, tile_batch));
-}
-
-torch::Tensor op_vae_encode(
-    AutoencoderKL& vae,
-    const torch::Tensor& img_pm1,
-    torch::Dtype out_dtype,
-    int tile_size,
-    int tile_overlap,
-    int tile_batch)
-{
-    auto z = tiled_vae_encode_mean(vae, img_pm1, tile_size, tile_overlap,
-                                    std::max(1, tile_batch));
-    return (z * kSDXLScalingFactor).to(out_dtype);
-}
-
-// ---------------------------------------------------------------------------
 // op_esrgan / op_bicubic
 // ---------------------------------------------------------------------------
 torch::Tensor op_esrgan(

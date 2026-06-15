@@ -192,20 +192,31 @@ torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img
         throw std::invalid_argument("tiled_vae_encode_mean: image dims must be multiples of 8");
     }
 
-    // No tiling — single encode.
-    if (tile_size <= 0 || (tile_size >= Hi && tile_size >= Wi)) {
+    // tile_size / overlap arrive in LATENT units — the SAME contract as
+    // tiled_vae_decode (and what the VAE tile selector emits: choice.tile_size
+    // is a latent edge, so 64 means a 512 px tile). This function historically
+    // misread the value as image PIXELS, so a 64-latent selector pick ran as a
+    // 64-PIXEL (8-latent) tile — 8× too small — shattering a 1024²+ encode into
+    // hundreds of micro-tiles whose feather couldn't hide the seams. That
+    // asymmetry (decode=latent, encode=pixels) was the inpaint square-grid
+    // artifact. Compare against the LATENT extent, then convert to pixels for
+    // the pixel-space slicing below.
+
+    // No tiling — a tile spanning the whole latent ⇒ single encode.
+    if (tile_size <= 0 || (tile_size >= Hi / 8 && tile_size >= Wi / 8)) {
         return vae->encode_mean(x);
     }
 
-    // Snap tile_size/overlap to multiples of 8 so the latent space lines up.
-    auto round_down_to_8 = [](int v) { return (v / 8) * 8; };
-    tile_size = std::max(64, round_down_to_8(tile_size));
-    overlap   = std::max(0,  round_down_to_8(overlap));
+    // Latent → pixels. A latent edge is always a clean multiple of 8 px, so no
+    // rounding is needed; floor at 8 latent (64 px) — the smallest sane tile,
+    // matching the decode path.
+    tile_size = std::max(8, tile_size) * 8;
+    overlap   = std::max(0, overlap) * 8;
 
-    // Non-square clamp, in IMAGE pixels (Hi/Wi are already multiples of 8,
-    // so min() with a multiple-of-8 tile stays aligned). A short axis gets
-    // a single full-extent tile; the long axis tiles. The feather is built
-    // from the actual per-axis tile size so it matches the encoded latent.
+    // Non-square clamp, in IMAGE pixels (Hi/Wi and tile_size are multiples of 8,
+    // so min() stays latent-aligned). A short axis gets a single full-extent
+    // tile; the long axis tiles. The feather is built from the actual per-axis
+    // tile size so it matches the encoded latent.
     int tile_h = std::min(tile_size, Hi);
     int tile_w = std::min(tile_size, Wi);
     const int min_tile_axis = std::min(tile_h, tile_w);

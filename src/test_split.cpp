@@ -308,9 +308,9 @@ int main(int argc, char** argv) {
 
     // (D) VAE encode (tiled) on cuda:1.
     t = clk::now();
-    const int enc_tile = (hr_W > 1024 || hr_H > 1024) ? 512 : 0;
+    const int enc_tile = (hr_W > 1024 || hr_H > 1024) ? 64 : 0;  // latent units (64 == 512 px tile)
     auto z_hr_d1 = foxburrow::tiled_vae_encode_mean(vae, img_pm1_d1,
-        enc_tile, /*overlap=*/64, /*tile_batch=*/1);
+        enc_tile, /*overlap=*/8, /*tile_batch=*/1);
     sync(d1);
     const double t_vae_enc = ms(t, clk::now());
     auto x_hr_d1 = (z_hr_d1 * kSDXLScalingFactor).to(c10::kHalf);

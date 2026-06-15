@@ -528,8 +528,9 @@ torch::Tensor sdxl_vae_encode_to_latent(
     // Mirror of the decode path. When the caller passes tile_size <= 0
     // (== "auto"), invoke the selector to pick (tile_size, tile_batch)
     // that minimizes total cost = decode_time + reload_cost_for_evicted.
-    // The hires-fix encode path explicitly passes tile_size=512 to keep
-    // peak memory bounded; the txt2img-img2img path passes 0 → selector.
+    // The hires-fix encode path explicitly passes tile_size=64 (latent units,
+    // == 512 px tiles) to keep peak memory bounded; the txt2img-img2img path
+    // passes 0 → selector. tile_size is LATENT throughout (matches decode).
     std::vector<VRAMRegistry::Token> pre_evict_tokens;
     std::size_t selector_peak_bytes = 0;
     if (sdxl_tile_size <= 0 && encode_dev.is_cuda() && encode_dev == mgr.device()) {

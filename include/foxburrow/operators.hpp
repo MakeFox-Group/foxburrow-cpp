@@ -172,35 +172,6 @@ torch::Tensor op_unet_sample(
     at::Generator* generator = nullptr);
 
 // ===========================================================================
-// VAE ops — facades around the existing leaf helpers in sdxl_helpers.
-//
-// op_vae_encode / op_vae_decode here are the standalone, model-handle
-// versions (no ComponentManager). The legacy mgr-based versions stay
-// for back-compat with code that hasn't migrated.
-// ===========================================================================
-
-// Decode a single SDXL latent → image. Tiled VAE decode; the caller
-// computes tile params upstream and predicts activation bytes for
-// placement. Output is [1, 3, H_pix, W_pix] float in [-1, 1] on the
-// VAE's device.
-torch::Tensor op_vae_decode(
-    AutoencoderKL& vae,
-    const torch::Tensor& x_latent_scaled,   // already × kSDXLScalingFactor (will be divided here)
-    int tile_size,
-    int tile_overlap,
-    int tile_batch);
-
-// Encode an image (in [-1, 1], any dims) → latent (× kSDXLScalingFactor,
-// in out_dtype). Tiled. Output is [1, 4, H/8, W/8] on the VAE's device.
-torch::Tensor op_vae_encode(
-    AutoencoderKL& vae,
-    const torch::Tensor& img_pm1,
-    torch::Dtype out_dtype,
-    int tile_size,
-    int tile_overlap,
-    int tile_batch);
-
-// ===========================================================================
 // Pixel-space ops
 // ===========================================================================
 

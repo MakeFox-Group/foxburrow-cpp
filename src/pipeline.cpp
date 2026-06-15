@@ -1771,6 +1771,44 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             neg.pooled, req.height, req.width, 0, 0, hr_height, hr_width).to(device);
         added_cond_batch = torch::cat({added_cond_neg_hr, added_cond_pos_hr}, /*dim=*/0).to(dtype);
 
+        // 4b) Regional conditioning must follow into the hires pass. Without
+        //     this, ATTENTION mode loses its scope (hires refines with the
+        //     global prompt → regions wash out) and LATENT mode slices
+        //     base-resolution masks against the hires latent (shape mismatch /
+        //     crash). Region TEXT embeddings are resolution-invariant, so only
+        //     the masks (and the SDXL size-cond pooled) need rebuilding at the
+        //     hires latent resolution. The hires sample() below is wrapped in a
+        //     fresh RegionalScope so the attention hook stays active.
+        if (regional_attn) {
+            rstate.region_masks =
+                build_region_masks(rp_parsed.regions, H_lat_hr, W_lat_hr, device, dtype);
+            // Match the base pass: cond pooled = first region's, uncond = shared neg.
+            auto ap = make_added_cond(region_pos_sides[0].pooled,
+                                      req.height, req.width, 0, 0, hr_height, hr_width).to(device);
+            auto an = make_added_cond(neg.pooled,
+                                      req.height, req.width, 0, 0, hr_height, hr_width).to(device);
+            added_cond_batch = torch::cat({an, ap}, /*dim=*/0).to(dtype);
+            spdlog::info("regional/attn: hires masks rebuilt at {}x{} latent", H_lat_hr, W_lat_hr);
+        }
+        if (regional_latent) {
+            // Force the denoise lambda to rebuild latent_masks at the hires
+            // latent dims (it keys off `!latent_masks.defined()`).
+            latent_masks = torch::Tensor();
+            // Rebuild each region's [uncond,cond] size-cond at the hires target.
+            for (std::size_t i = 0; i < rp_parsed.regions.size(); ++i) {
+                const auto& uncond_side = rp_parsed.has_per_region_neg
+                                        ? region_neg_sides[i] : neg;
+                const auto& cond_side = region_pos_sides[i];
+                auto ap = make_added_cond(cond_side.pooled,
+                                          req.height, req.width, 0, 0, hr_height, hr_width).to(device);
+                auto an = make_added_cond(uncond_side.pooled,
+                                          req.height, req.width, 0, 0, hr_height, hr_width).to(device);
+                latent_added_cond_batches[i] = torch::cat({an, ap}, /*dim=*/0).to(dtype);
+            }
+            spdlog::info("regional/latent: hires size-cond rebuilt; masks rebuild at {}x{} latent",
+                         H_lat_hr, W_lat_hr);
+        }
+
         // 5) Ensure activation budget at the new resolution, and free the VAE
         //    (we just used it for the encode and won't need it again until the
         //    final decode after this block). Then reload UNet — the ESRGAN
@@ -1821,9 +1859,14 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
         // 6) Re-sample from the noised hires latent through the truncated schedule.
         //    Hires-fix uses the same sampler the user picked for the base pass.
+        //    Regional attention must stay scoped here too (masks rebuilt above)
+        //    or the hires pass refines without the per-region cross-attention.
         // Hires denoise runs on the local card (UNet was just reloaded above).
-        x_final = sample(sampler_choice, x_hr, sigmas_hr, denoise,
-                         /*generator=*/&gen_hr, /*eta=*/1.0, /*s_noise=*/1.0);
+        {
+            RegionalScope rscope_hr(regional_attn ? &rstate : nullptr);
+            x_final = sample(sampler_choice, x_hr, sigmas_hr, denoise,
+                             /*generator=*/&gen_hr, /*eta=*/1.0, /*s_noise=*/1.0);
+        }
         out_width  = hr_width;
         out_height = hr_height;
 

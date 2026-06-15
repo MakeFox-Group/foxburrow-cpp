@@ -11,7 +11,7 @@ namespace foxburrow {
 
 // SDXL UNet (SGM "model.diffusion_model.*"). Single-resolution forward pass:
 //   x:       [B, 4, h, w]   (noisy latents)
-//   timesteps: [B]          (long; diffusion step indices)
+//   timesteps: [B]          (fractional float; continuous sigma_to_t step value)
 //   context: [B, T, 2048]   (CLIP-L 768 || CLIP-G 1280 penultimate, concat on -1)
 //   y:       [B, 2816]      (pooled CLIP-G 1280 || size_sincos 1536)
 // Returns:

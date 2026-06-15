@@ -233,7 +233,7 @@ torch::Tensor op_unet_sample(
         // [2N] timesteps. The old hard-coded {2} length crashed for N>1.
         const int64_t batched_B = x_in.size(0) * 2;
         auto t_batched = torch::full({batched_B}, t,
-            torch::TensorOptions().dtype(torch::kLong).device(device));
+            torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
 
         auto calc_denoised = [&](const torch::Tensor& out) {
             if (v_pred) {

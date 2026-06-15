@@ -1280,7 +1280,11 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // sigma -> continuous t via DDPM schedule.
         auto sigma_t = torch::tensor({sigma}, torch::kFloat32);
         auto t = schedule.sigma_to_t(sigma_t).item<float>();
-        auto t_batched = torch::full({2}, t, torch::TensorOptions().dtype(torch::kLong).device(device));
+        // FRACTIONAL timestep (k-diffusion/Forge): sigma_to_t interpolates in
+        // log-sigma space, so t carries a fractional part. timestep_embedding
+        // floats it anyway; truncating to kLong here dropped the interpolation
+        // (e.g. 543.7 -> 543), perturbing the conditioning every step. Keep fp32.
+        auto t_batched = torch::full({2}, t, torch::TensorOptions().dtype(torch::kFloat32).device(device));
 
         // calculate_denoised (forge's parameterisation, sigma_data = 1):
         //   eps:   x_denoised = x_in - sigma * out
@@ -1365,7 +1369,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             auto ctx  = torch::cat(ctx_pieces, /*dim=*/0).to(dtype);
             auto addc = torch::cat(add_pieces, /*dim=*/0).to(dtype);
             auto x_b  = x_scaled.repeat({B, 1, 1, 1});
-            auto t_b  = torch::full({B}, t, torch::TensorOptions().dtype(torch::kLong).device(device));
+            auto t_b  = torch::full({B}, t, torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
             auto mo = with_oom_recovery(
                 mgr.device(), mgr.registry(),
                 std::unordered_set<VRAMRegistry::Token>{mgr.token_unet()},
@@ -2174,7 +2178,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         auto sigma_t = torch::tensor({sigma}, torch::kFloat32);
         auto t = schedule.sigma_to_t(sigma_t).item<float>();
         auto t_batched = torch::full({2 * N}, t,
-                                     torch::TensorOptions().dtype(torch::kLong).device(device));
+                                     torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
 
         auto model_out = unet->forward(x_batched, t_batched, context_batch, added_cond_batch);
         auto chunks = model_out.chunk(2, /*dim=*/0);

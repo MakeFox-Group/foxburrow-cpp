@@ -606,11 +606,22 @@ BrownianNoiseSampler make_brownian_tree_noise_sampler(
     // `sigma_min` is the smallest POSITIVE sigma (sigmas[sigmas>0].min()),
     // and `sigma_max` is the trajectory max. Both must already be > 0;
     // the caller computes them via sigmas[sigmas>0].min(), sigmas.max().
-    auto tree = std::make_shared<BatchedBrownianTree>(x, sigma_min, sigma_max, seeds);
-    return [tree](double a, double b) -> torch::Tensor {
+    // Build the tree in fp32 regardless of the latent dtype. The Brownian-
+    // bridge recursion (mean + sqrt(var)·noise, then W_parent − left_W) is
+    // numerically unstable in bf16/fp16 at zSNR sigma ranges (sigma_max ~4518
+    // for v-pred zero-terminal-SNR models): it produces NaN, which poisons the
+    // SDE re-noise term and renders a fully black image. euler doesn't use the
+    // tree (so it stays correct on the same schedule), and at normal sigma
+    // (~14.6) bf16 happens to survive — which is why only SDE×zSNR broke.
+    // fp32 here is also closer to the k-diffusion/torchsde reference numerics;
+    // we cast the unit-variance result back to the caller's latent dtype.
+    const auto out_dtype = x.scalar_type();
+    auto x32 = x.to(torch::kFloat32);
+    auto tree = std::make_shared<BatchedBrownianTree>(x32, sigma_min, sigma_max, seeds);
+    return [tree, out_dtype](double a, double b) -> torch::Tensor {
         auto w = (*tree)(a, b);
         const double scale = 1.0 / std::sqrt(std::abs(a - b));
-        return w * scale;
+        return (w * scale).to(out_dtype);
     };
 }
 

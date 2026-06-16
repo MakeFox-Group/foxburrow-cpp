@@ -967,8 +967,18 @@ std::size_t VRAMRegistry::available_bytes() const {
         // and counts cached-free, so we never over-promise on a bad read.
         phys_resident = pool;
     }
-    const std::size_t promised = reserved_bytes_ + pinned_workspace_bytes_;
-    const std::size_t committed = std::max(phys_resident, promised);
+    // pinned_workspace_bytes_ is headroom for an OFF-LEDGER consumer (the tagger
+    // forward) that is NOT in phys_resident or reserved_bytes_ until it is actively
+    // running, so it must be reserved ADDITIVELY (on top), NOT folded into the max.
+    // The old `max(phys_resident, reserved_bytes_ + pinned_ws)` made pinned_ws
+    // contribute ZERO the instant any model weight was resident (phys_resident
+    // dominates) — silently disabling the entire tagger reservation and letting
+    // generation admission re-lend the tagger's bytes (the live tagger OOM).
+    // reserved_bytes_ stays INSIDE the max: it materializes into live/phys_resident,
+    // so max() correctly dedupes it. (available_reuse/capacity_if_idle/reclaimable
+    // already compute pinned_ws additively — this aligns available_bytes with them.)
+    const std::size_t committed =
+        std::max(phys_resident, reserved_bytes_) + pinned_workspace_bytes_;
     // INTENTIONAL physical cushion (replaces the accidental double-counted-context
     // cushion removed above): off-pool growth in the admission→alloc window
     // (cuBLAS/cuDNN workspace) + contiguity headroom for a fragmented pool, scaled
@@ -1011,8 +1021,9 @@ std::size_t VRAMRegistry::cached_available_bytes() const {
     } else {
         phys_resident = pool;
     }
-    const std::size_t promised = reserved_bytes_ + pinned_workspace_bytes_;
-    const std::size_t committed = std::max(phys_resident, promised);
+    // Additive pinned_ws — see available_bytes() above (mirror).
+    const std::size_t committed =
+        std::max(phys_resident, reserved_bytes_) + pinned_workspace_bytes_;
     const std::size_t cushion =
         fence_floor_bytes_ * static_cast<std::size_t>(inflight > 0 ? inflight : 1);
     const std::size_t total = committed + cushion;

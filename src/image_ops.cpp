@@ -17,6 +17,10 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <mutex>
+#include <map>
+#include <memory>
+#include <atomic>
 
 namespace foxburrow {
 
@@ -62,57 +66,74 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
     // AFTER placement.
     torch::Tensor probs;
     if (auto* reg = vram_registry_for(device); reg && device.is_cuda()) {
-        // MEASURE the tagger forward's true transient peak via the caching
-        // allocator's peak stat (captures the mid-forward peak even though it's
-        // freed by return — a free-delta probe would miss it), then set a
-        // PERSISTENT workspace reservation so generation admission leaves this
-        // much physically free on this card. After the first tag job the
-        // reservation guarantees no further tagger OOM; the first job is
-        // covered by the drain-only retry below. No guessed constant — the
-        // tagger's fixed-size input makes the measured peak stable.
-        // (Concurrency only inflates the reading → still safe.)
         namespace cca = c10::cuda::CUDACachingAllocator;
         const int didx = device.index();
-        std::size_t before = 0;
+
+        // A2 — SERIALIZE tag forwards per device. The WS tag path runs on an
+        // 8-thread asio pool (REST adds more), all landing on the one tagger-capable
+        // card. Without this, N concurrent forwards stack their transient peaks
+        // against the SINGLE workspace reservation and the 2nd..Nth OOM in
+        // silu/swiglu — the live tagger OOM. Serializing makes the single reserved
+        // peak (now actually held, via the additive available_bytes fix) sufficient.
+        //
+        // A3 — measure the workspace ONCE on a generation-uncontaminated window,
+        // reserve, then FREEZE. The tagger input is fixed-size so the transient peak
+        // is constant; the old code re-measured every call off a device-GLOBAL stat
+        // and ratcheted the reservation UP from concurrent-generation contamination,
+        // over-reserving and starving generation. (Startup also pre-reserves on a
+        // clean empty card; this is the lazy-load fallback.)
+        struct TagDevState { std::mutex fwd_mu; std::atomic<bool> ws_set{false}; };
+        static std::mutex states_guard;
+        static std::map<int, std::unique_ptr<TagDevState>> states;
+        TagDevState* ds;
         {
+            std::lock_guard<std::mutex> g(states_guard);
+            auto& s = states[didx];
+            if (!s) s = std::make_unique<TagDevState>();
+            ds = s.get();
+        }
+        std::lock_guard<std::mutex> tag_lock(ds->fwd_mu);
+
+        const bool want_measure = !ds->ws_set.load(std::memory_order_relaxed);
+        std::size_t before = 0;
+        if (want_measure) {
             c10::cuda::CUDAGuard g(device);
             before = cca::getDeviceStats(didx).allocated_bytes[0].current;
             cca::resetPeakStats(didx);
         }
-        // The WS tag path runs this forward on the tagger thread-pool, NOT the
-        // device's GpuRunner — concurrently with whatever generation is running
-        // on the same card. So OOM recovery here must NEVER evict registry
-        // entries: those belong to a concurrent generation on the owning runner
-        // thread, and tearing down its in-flight UNet/CLIP/VAE from this foreign
-        // thread is a cross-thread data race / UAF on the live torch modules.
-        // Instead, on OOM only drain THIS forward's own caching-allocator
-        // blocks and retry once; if it still OOMs, the tag fails cleanly (never
-        // dragging down an in-flight generation). The pinned-workspace
-        // reservation below keeps generation admission leaving room so this
-        // drain-only path essentially never has to fail.
+
+        // On OOM, only drain THIS forward's own caching blocks and retry once —
+        // NEVER evict registry entries: a concurrent generation owns them on the
+        // runner thread, and tearing its live UNet/CLIP/VAE down from this foreign
+        // thread is a cross-thread UAF. The reservation keeps generation leaving
+        // room, so this drain-only path essentially never has to fire.
         auto tag_body = [&] {
             return tagger->forward_image(img_hwc, device, c10::kHalf);
         };
         try {
             probs = tag_body();
         } catch (const c10::OutOfMemoryError&) {
-            { c10::cuda::CUDAGuard g(device);
-              cca::emptyCache(); }
+            { c10::cuda::CUDAGuard g(device); cca::emptyCache(); }
             probs = tag_body();   // one retry after drain; propagate if it OOMs again
         } catch (const c10::Error& e) {
             if (!is_cuda_oom(e)) throw;
-            { c10::cuda::CUDAGuard g(device);
-              cca::emptyCache(); }
+            { c10::cuda::CUDAGuard g(device); cca::emptyCache(); }
             probs = tag_body();
         }
-        {
+
+        if (want_measure) {
             c10::cuda::CUDAGuard g(device);
             torch::cuda::synchronize(didx);
-            const std::size_t peak = cca::getDeviceStats(didx).allocated_bytes[0].peak;
-            const std::size_t workspace = (peak > before) ? (peak - before) : 0;
-            if (workspace > 0) {
-                // +10% headroom over the measured peak for run-to-run variance.
-                reg->reserve_pinned_workspace(workspace + workspace / 10);
+            const std::size_t peak  = cca::getDeviceStats(didx).allocated_bytes[0].peak;
+            const std::size_t after = cca::getDeviceStats(didx).allocated_bytes[0].current;
+            // Trust the window only if net allocation returned to baseline — i.e. no
+            // concurrent generation grew the device-global counter during it (the
+            // forward itself is serialized above, so no other tag perturbs it). One
+            // clean reading suffices (fixed input ⇒ constant peak); then freeze.
+            if (after == before && peak > before) {
+                const std::size_t workspace = peak - before;
+                reg->reserve_pinned_workspace(workspace + workspace / 10);  // +10% slack
+                ds->ws_set.store(true, std::memory_order_relaxed);
             }
         }
     } else {

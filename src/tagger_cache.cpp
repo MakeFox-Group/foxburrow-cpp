@@ -7,9 +7,14 @@
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <ATen/cuda/MemPool.h>
 #include <spdlog/spdlog.h>
 
 #include <set>
+#include <map>
+#include <mutex>
+#include <memory>
+#include <thread>
 
 namespace foxburrow {
 
@@ -30,6 +35,65 @@ std::size_t loaded_module_bytes(const Module& m) {
 
 }  // namespace
 
+// ---------- Tagger workspace: physically-pinned private VRAM pool ----------
+// The tagger forward's transient activations (silu/swiglu/attention) were
+// allocated fresh from the GLOBAL caching pool every call, so under concurrent
+// generation the pool fragmented and the forward OOM'd even though the ledger
+// "reserved" bytes for it — a reservation is just a number; fragmentation is
+// physical. Fix: give each tagger-capable device a RETAINED private MemPool.
+// The first forward grows it to the (fixed input ⇒ constant) peak; the pool is
+// held for process lifetime so its segments persist, and every later forward
+// reuses those exact physical segments — immune to global fragmentation and to
+// anything generation does to the global pool. The pool's reserved size is
+// reported to the ledger via reserve_pinned_workspace so generation admission
+// excludes it (the ledger treats cached-free segments as reusable, which they
+// are NOT across the private-pool boundary — that would over-admit and OOM the
+// generate). Default allocator ⇒ the caching allocator manages reuse WITHIN the
+// pool (handles arbitrary-order intra-forward frees correctly — no bump/freelist).
+namespace {
+
+std::mutex g_tagger_pool_mu;
+std::map<int, std::shared_ptr<at::cuda::MemPool>> g_tagger_pools;
+
+at::cuda::MemPool* tagger_pool_for(torch::Device device) {
+    if (!device.is_cuda()) return nullptr;
+    std::lock_guard<std::mutex> lk(g_tagger_pool_mu);
+    auto& p = g_tagger_pools[device.index()];
+    if (!p) {
+        c10::cuda::CUDAGuard g(device);
+        p = std::make_shared<at::cuda::MemPool>(nullptr, /*is_user_created=*/true);
+    }
+    return p.get();
+}
+
+// RAII: route THIS thread's CUDA allocations into `pool` for the scope. Keyed on
+// the calling thread id (NOT the stream): the tagger forward shares the device
+// default stream with any concurrent generation on the runner thread, so a
+// stream filter would wrongly capture generation's allocations too. The forward
+// is fully synchronous on this one thread (ends in cuda::synchronize), so a
+// thread filter captures exactly its allocations and nothing else.
+struct ScopedTaggerPool {
+    c10::DeviceIndex dev{};
+    c10::cuda::MempoolId_t id{};
+    bool active = false;
+    ScopedTaggerPool(torch::Device device, at::cuda::MemPool* pool) {
+        if (!pool || !device.is_cuda()) return;
+        dev = static_cast<c10::DeviceIndex>(device.index());
+        id  = pool->id();
+        const auto tid = std::this_thread::get_id();
+        c10::cuda::CUDACachingAllocator::beginAllocateToPool(
+            dev, id, [tid](cudaStream_t) { return std::this_thread::get_id() == tid; });
+        active = true;
+    }
+    ~ScopedTaggerPool() {
+        if (active) c10::cuda::CUDACachingAllocator::endAllocateToPool(dev, id);
+    }
+    ScopedTaggerPool(const ScopedTaggerPool&) = delete;
+    ScopedTaggerPool& operator=(const ScopedTaggerPool&) = delete;
+};
+
+}  // namespace
+
 // ---------- PILOT2 wrapper ----------
 
 PILOT2Tagger::PILOT2Tagger(LoadedTagger&& inner)
@@ -41,6 +105,11 @@ torch::Tensor PILOT2Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
                                           torch::Device device,
                                           c10::ScalarType dtype)
 {
+    // See JTP3Tagger::forward_image — route this forward's device allocations
+    // into the device's retained private pool (fixed-size input ⇒ constant peak,
+    // reused every call, immune to global fragmentation). Result is on the CPU.
+    ScopedTaggerPool pool_scope(device, tagger_pool_for(device));
+
     auto x = jtp_preprocess(rgba_u8_hwc, device, dtype);
     torch::Tensor probs;
     {
@@ -62,6 +131,13 @@ torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
                                         torch::Device device,
                                         c10::ScalarType /*requested_dtype*/)
 {
+    // Route every device allocation of this forward (input transfer +
+    // activations) into the device's RETAINED private pool, so they reuse the
+    // same physical segments every call and cannot OOM from global pool
+    // fragmentation. The returned tensor is on the CPU, so nothing pool-allocated
+    // escapes the scope — the pool is fully reusable on the next forward.
+    ScopedTaggerPool pool_scope(device, tagger_pool_for(device));
+
     // JTP-3 weights live in bf16. Force the input to match — ignore the
     // caller's requested dtype (which may have been chosen for PILOT2).
     auto p = jtp3_preprocess(rgba_u8_hwc, device, c10::kBFloat16);

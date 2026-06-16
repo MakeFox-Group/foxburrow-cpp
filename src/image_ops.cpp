@@ -95,11 +95,11 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
         std::lock_guard<std::mutex> tag_lock(ds->fwd_mu);
 
         const bool want_measure = !ds->ws_set.load(std::memory_order_relaxed);
-        std::size_t before = 0;
+        std::size_t resv_before = 0, alloc_before = 0;
         if (want_measure) {
             c10::cuda::CUDAGuard g(device);
-            before = cca::getDeviceStats(didx).allocated_bytes[0].current;
-            cca::resetPeakStats(didx);
+            resv_before  = cca::getDeviceStats(didx).reserved_bytes[0].current;
+            alloc_before = cca::getDeviceStats(didx).allocated_bytes[0].current;
         }
 
         // On OOM, only drain THIS forward's own caching blocks and retry once —
@@ -124,15 +124,18 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
         if (want_measure) {
             c10::cuda::CUDAGuard g(device);
             torch::cuda::synchronize(didx);
-            const std::size_t peak  = cca::getDeviceStats(didx).allocated_bytes[0].peak;
-            const std::size_t after = cca::getDeviceStats(didx).allocated_bytes[0].current;
-            // Trust the window only if net allocation returned to baseline — i.e. no
-            // concurrent generation grew the device-global counter during it (the
-            // forward itself is serialized above, so no other tag perturbs it). One
-            // clean reading suffices (fixed input ⇒ constant peak); then freeze.
-            if (after == before && peak > before) {
-                const std::size_t workspace = peak - before;
-                reg->reserve_pinned_workspace(workspace + workspace / 10);  // +10% slack
+            const std::size_t resv_after  = cca::getDeviceStats(didx).reserved_bytes[0].current;
+            const std::size_t alloc_after = cca::getDeviceStats(didx).allocated_bytes[0].current;
+            // forward_image routed into the retained private pool; the RESERVED-bytes
+            // growth this call is the pool's physical size — reserve exactly that so
+            // generation admission excludes the pool's (cached-free, walled-off)
+            // bytes. Trust only an uncontaminated window: net allocation returned to
+            // baseline (no concurrent generation segment folded into the delta; the
+            // forward is serialized above so no other tag perturbs it). Eager-loaded
+            // taggers are already sized at startup — this is the lazy-load fallback,
+            // so keep retrying until a clean window, then freeze.
+            if (alloc_after == alloc_before && resv_after > resv_before) {
+                reg->reserve_pinned_workspace(resv_after - resv_before);
                 ds->ws_set.store(true, std::memory_order_relaxed);
             }
         }

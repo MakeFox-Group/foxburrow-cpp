@@ -464,17 +464,36 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                         // peak. image_ops.cpp ratchets this further upward later.
                         namespace cca = c10::cuda::CUDACachingAllocator;
                         const int didx = w->device.index();
-                        const std::size_t before =
-                            cca::getDeviceStats(didx).allocated_bytes[0].current;
+                        // The forward (tagger_cache.cpp) routes into the device's
+                        // RETAINED private MemPool, whose segments persist for
+                        // process lifetime and are REUSED by every subsequent tag.
+                        // Size the pinned-workspace reservation by the PHYSICAL bytes
+                        // the pool holds resident after the forward frees its
+                        // tensors (cudaMemGetInfo free-delta) — the ground truth that
+                        // is invariant to which caching-allocator stat bucket the
+                        // private pool lands in. We also take the reserved-bytes
+                        // delta and reserve max(of the two) for robustness. This is
+                        // measured here on an EMPTY card (uncontaminated) so the
+                        // figure is the pool's true single-forward peak.
+                        const std::size_t resv_before = cca::getDeviceStats(didx).reserved_bytes[0].current;
                         cca::resetPeakStats(didx);
+                        std::size_t free_before = 0, total_b = 0;
+                        cudaMemGetInfo(&free_before, &total_b);
                         (void)tagger->forward_image(dummy, w->device, c10::kHalf);
                         torch::cuda::synchronize(w->device.index());
-                        const std::size_t peak =
-                            cca::getDeviceStats(didx).allocated_bytes[0].peak;
-                        if (peak > before && w->vram) {
-                            const std::size_t ws = peak - before;
-                            w->vram->reserve_pinned_workspace(ws + ws / 10);
-                        }
+                        const std::size_t resv_after = cca::getDeviceStats(didx).reserved_bytes[0].current;
+                        std::size_t free_after = 0;
+                        cudaMemGetInfo(&free_after, &total_b);
+                        const double MB = 1024.0 * 1024.0;
+                        const std::size_t phys_held = (free_before > free_after) ? (free_before - free_after) : 0;
+                        const std::size_t resv_delta = (resv_after > resv_before) ? (resv_after - resv_before) : 0;
+                        const std::size_t pool_bytes = std::max(phys_held, resv_delta);
+                        if (w->vram && pool_bytes > 0)
+                            w->vram->reserve_pinned_workspace(pool_bytes);
+                        spdlog::info("dispatcher: tagger '{}' on {} — pinned workspace pool "
+                                     "{:.1f} MiB held resident (reused per tag, excluded "
+                                     "from generation admission)",
+                                     m, w->device.str(), pool_bytes / MB);
                     }
                     w->tagger_models_loaded.insert(m);
                     spdlog::info("dispatcher: tagger '{}' ready on {} (warmup done)",

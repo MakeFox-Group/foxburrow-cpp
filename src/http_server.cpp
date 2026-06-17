@@ -3344,16 +3344,40 @@ go.addEventListener('click', async () => {
             //     pressure (metadata is retained the full TTL).
             //   - Polling /result after eviction returns 410 Gone with a header
             //     X-Result-Evicted: 1.
+            // Bare sync endpoints (/generate, /img2img, /upscale, /bgremove,
+            // /caption) are first-class aliases for /jobs/<kind>: they build the
+            // SAME typed Job and block on it through the WorkQueue + GpuRunner,
+            // exactly like POST /jobs/<kind> — NO separate inline execution path.
+            // The tagger is the ONLY op that runs off-queue (its pinned pool). The
+            // bare endpoints were dropped in the WorkQueue rewrite; restored here so
+            // the sync surface is uniformly job-based. kind_of() strips either the
+            // "/jobs/" prefix or a bare leading "/".
+            auto kind_of = [](const std::string& p) -> std::string {
+                if (p.rfind("/jobs/", 0) == 0) return p.substr(6);
+                if (!p.empty() && p.front() == '/') return p.substr(1);
+                return p;
+            };
+            const std::string job_kind = kind_of(path_only);
+            const bool is_sync_kind =
+                (job_kind == "generate" || job_kind == "img2img"
+                 || job_kind == "upscale" || job_kind == "bgremove"
+                 || job_kind == "caption");
+            // A bare "/<kind>" path (NOT under /jobs/): POST for all; GET for
+            // generate (mirrors GET /jobs/generate — the no-body sync case).
+            const bool is_bare_sync = is_sync_kind && (path_only == "/" + job_kind)
+                && (req.method() == http::verb::post
+                    || (req.method() == http::verb::get && job_kind == "generate"));
             const bool is_jobs_post = ((req.method() == http::verb::post) &&
                                         path_only.rfind("/jobs/", 0) == 0)
                                     || ((req.method() == http::verb::get) &&
-                                        path_only == "/jobs/generate");
+                                        path_only == "/jobs/generate")
+                                    || is_bare_sync;
             const bool is_jobs_get  = (req.method() == http::verb::get) &&
                                        (path_only == "/jobs" || path_only.rfind("/jobs/", 0) == 0);
             const bool is_jobs_del  = (req.method() == http::verb::delete_) &&
                                        (path_only.rfind("/jobs/", 0) == 0);
             if (is_jobs_post) {
-                const std::string kind_str = path_only.substr(6);
+                const std::string kind_str = job_kind;
 
                 // All POST /jobs go through the foxburrow-cpp architecture
                 // (WorkQueue + SchedulerDriver + per-Gpu GpuRunner). Each

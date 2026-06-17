@@ -493,6 +493,12 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.vram_offpool_shim = get_or<bool>(*s, "vram_offpool_shim", c.defaults.vram_offpool_shim);
         c.defaults.defrag_fragmentation_threshold =
             get_or<double>(*s, "defrag_fragmentation_threshold", c.defaults.defrag_fragmentation_threshold);
+        c.defaults.frag_enabled =
+            get_or<bool>(*s, "frag_enabled", c.defaults.frag_enabled);
+        c.defaults.frag_min_inactive_mib =
+            get_or<int>(*s, "frag_min_inactive_mib", c.defaults.frag_min_inactive_mib);
+        c.defaults.frag_min_teardown_interval_s =
+            get_or<double>(*s, "frag_min_teardown_interval_s", c.defaults.frag_min_teardown_interval_s);
         c.defaults.prefetch_depth        = get_or<int>(*s, "prefetch_depth",        c.defaults.prefetch_depth);
         c.defaults.max_input_edge        = get_or<int>(*s, "max_input_edge",        c.defaults.max_input_edge);
         c.defaults.max_output_edge       = get_or<int>(*s, "max_output_edge",       c.defaults.max_output_edge);
@@ -513,6 +519,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.scheduler.w_load     = get_or<double>(*s, "w_load",     c.scheduler.w_load);
         c.scheduler.w_node_affinity =
             get_or<double>(*s, "w_node_affinity", c.scheduler.w_node_affinity);
+        c.scheduler.w_frag = get_or<double>(*s, "w_frag", c.scheduler.w_frag);
         c.scheduler.metadata_ttl_seconds =
             get_or<int>(*s, "metadata_ttl_seconds", c.scheduler.metadata_ttl_seconds);
     }

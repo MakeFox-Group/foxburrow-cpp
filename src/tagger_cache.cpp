@@ -10,6 +10,7 @@
 #include <ATen/cuda/MemPool.h>
 #include <spdlog/spdlog.h>
 
+#include <cassert>
 #include <set>
 #include <map>
 #include <mutex>
@@ -52,6 +53,16 @@ std::size_t loaded_module_bytes(const Module& m) {
 // pool (handles arbitrary-order intra-forward frees correctly — no bump/freelist).
 namespace {
 
+// INVARIANT (defrag-design §2): the tagger is the ONLY op in foxburrow that gets
+// a retained private MemPool. The fragmentation detector (vram_registry.cpp
+// sample_fragmentation) scopes its ratio + largest-free-run to the DEFAULT pool
+// ({0,0}) PRECISELY so this one private pool cannot trip a phantom teardown, and
+// the proactive/teardown emptyCache({0,0}) deliberately cannot reach it. Adding a
+// second private pool for another op would (a) blind the default-pool detector to
+// that op's fragmentation and (b) wall off VRAM that emptyCache can't reclaim —
+// both break the never-OOM guarantees. If you think another op needs a private
+// pool, it doesn't: share the global pool and free promptly (see image_ops.cpp's
+// per-call emptyCache for the variable-input aux ops).
 std::mutex g_tagger_pool_mu;
 std::map<int, std::shared_ptr<at::cuda::MemPool>> g_tagger_pools;
 
@@ -62,6 +73,13 @@ at::cuda::MemPool* tagger_pool_for(torch::Device device) {
     if (!p) {
         c10::cuda::CUDAGuard g(device);
         p = std::make_shared<at::cuda::MemPool>(nullptr, /*is_user_created=*/true);
+        // The detector filters private pools by owner_private_pool_id != {0,0};
+        // a private pool that aliased the default id would silently defeat that
+        // (and the emptyCache scoping). Assert the allocator never hands one back.
+        const auto pid = p->id();
+        assert((pid.first != 0 || pid.second != 0) &&
+               "tagger private MemPool must NOT alias the default pool {0,0}");
+        (void)pid;
     }
     return p.get();
 }

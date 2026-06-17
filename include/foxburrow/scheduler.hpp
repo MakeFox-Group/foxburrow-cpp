@@ -78,6 +78,10 @@ struct ScoringWeights {
     // still picks the best of them.
     double w_load     = 100.0;   // queue depth + in-flight remaining ms
     double w_node_affinity = 1.0; // model→home-node affinity (penalty is ms-scaled)
+    // Fragmentation-minimizing nudge: scales fragmentation_penalty(g), which is
+    // bounded (≤200 score units at ratio 1.0). Small by design — biases large
+    // work toward cleaner cards without ever gating a card out. 0 disables.
+    double w_frag     =  15.0;
 };
 
 struct Placement {

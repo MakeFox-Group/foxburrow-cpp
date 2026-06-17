@@ -216,6 +216,24 @@ double teardown_penalty(const Gpu& g) {
     return std::exp(-age / 20.0) * 200.0;
 }
 
+// Fragmentation-minimizing placement signal (defrag-design §5A). Reads the
+// cached default-pool fragmentation ratio the owning runner wrote at its last
+// job boundary (lock-free atomic — NO allocator syscall on the hot path) and
+// nudges large work toward less-fragmented cards. Only above the same ratio
+// threshold the teardown controller uses; bounded and small (never gates a card
+// out — feasibility stays a hard byte test elsewhere). It is DELIBERATELY a
+// separate additive term, NOT a discount on reclaimable_b: discounting
+// reclaimable re-introduces the Maltose stale-residency deadlock (see the
+// reclaimable_b comment below). Weight scaled by ScoringWeights::w_frag.
+double fragmentation_penalty(const Gpu& g) {
+    const double fr  = g.frag_ratio_cached();
+    const double thr = frag_ratio_threshold();   // same threshold the controller uses
+    if (thr <= 0.0 || fr <= thr) return 0.0;
+    // Linear above threshold; caps at +200 ms at ratio 1.0 (comparable to
+    // teardown_penalty), before the w_frag scaling in the score sum.
+    return (fr - thr) / (1.0 - thr) * 200.0;
+}
+
 // EXPECTATIONS §7 — exclusive-GPU soft reservation. When the bot has
 // asked us to dedicate a GPU to a long-running campaign (e.g. a
 // training run), the scheduler still picks that GPU if nothing else
@@ -416,6 +434,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     for (std::size_t i = 0; i < gpus.count(); ++i) {
         const auto& g = gpus[static_cast<int>(i)];
         if (g.power_status() != Gpu::Power::Online) continue;
+        if (g.defragging()) continue;   // healthy teardown in progress — not a candidate
         if (g.busy_status() == Gpu::Busy::Busy) continue;
         if (g.pending_work() > 0) continue;
         // A too-small idle GPU is NOT an "idle alternative" for THIS job —
@@ -430,6 +449,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         auto& g = gpus[static_cast<int>(i)];
         if (g.power_status() != Gpu::Power::Online) {
             last_reason = "all candidates offline";
+            continue;
+        }
+        if (g.defragging()) {
+            last_reason = "cuda:" + std::to_string(i) + " defragging (transient)";
             continue;
         }
         // Per-card fit gate: never place a pixel-bounded job on a GPU too
@@ -556,6 +579,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const double tp     = thermal_penalty(g);
         const double lp     = load_penalty(g);
         const double td     = teardown_penalty(g);
+        const double fr     = fragmentation_penalty(g);
         const double rp     = reservation_penalty(g);
 
         // Headroom safety: penalty proportional to "how tight will this
@@ -610,6 +634,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             + w_.w_thermal   * tp
             + w_.w_load      * lp
             + w_.w_health    * td   // quarantine bias rides on health-weight knob
+            + w_.w_frag      * fr   // fragmentation nudge (bounded; never gates a card out)
             + w_.w_node_affinity * node_aff
             + rp                    // reservation is its own unweighted dimension (always 0 or 2000)
             + headroom_bias

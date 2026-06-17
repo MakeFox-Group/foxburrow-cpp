@@ -94,6 +94,14 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
         }
         std::lock_guard<std::mutex> tag_lock(ds->fwd_mu);
 
+        // Block a concurrent full-card defrag teardown for the duration of this
+        // forward. The WS tagger runs on the asio pool — foreign to the GpuRunner
+        // thread that drives teardown — so without this the controller could free
+        // modules under a live forward (cross-thread UAF). Shared-locks the
+        // registry's frag_quiesce_mu + bumps foreign_aux_inflight; the controller
+        // takes the exclusive lock and checks the counter before tearing down.
+        VRAMRegistry::ForeignAuxScope aux_scope(reg);
+
         const bool want_measure = !ds->ws_set.load(std::memory_order_relaxed);
         std::size_t resv_before = 0, alloc_before = 0;
         if (want_measure) {

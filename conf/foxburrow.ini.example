@@ -184,6 +184,22 @@ vram_prefetch_reserve_mib      = 512
 vram_reanchor_period_s         = 0
 vram_offpool_shim              = false
 
+# Fragmentation handling (detect-then-rebuild). The per-job-boundary probe walks
+# the DEFAULT caching pool (the retained tagger MemPool is filtered out so it
+# can't trip a phantom teardown). When the inactive-split ratio crosses
+# defrag_fragmentation_threshold AND the absolute floor below, it confirms a real
+# contiguity wall (largest free run < largest resident weight); if the cheap
+# proactive emptyCache can't clear it, the owning runner takes the card offline,
+# tears it down (keeping the in-flight model) + rebuilds lazily.
+# The detector is ENABLED BY DEFAULT — these keys are OPTIONAL and shown only to
+# document the defaults; omitting them (or the whole [defaults] section) leaves
+# the detector fully ON. Set frag_enabled=false for cheap proactive-emptyCache
+# only (no teardown).
+# defrag_fragmentation_threshold = 0.6   # inactive/reserved ratio gate (0 disables defrag)
+# frag_enabled                   = true
+# frag_min_inactive_mib          = 512   # absolute "worthwhile reclaim" floor (C2)
+# frag_min_teardown_interval_s   = 90    # per-card anti-thrash minimum
+
 # Z-Image S3-DiT block-streaming prefetch depth. The DiT's 34 transformer
 # blocks are too big to keep all resident at once (11.5 GiB at bf16), so
 # each block's weights are streamed H→D right before its forward. With
@@ -218,6 +234,11 @@ prefetch_depth = 2
 # w_health   =  15.0
 # w_thermal  =  10.0
 # w_load     =   8.0
+# w_node_affinity = 1.0
+# Fragmentation-minimizing placement nudge. Reads each card's cached default-pool
+# fragmentation ratio (no allocator syscall) and biases large work toward cleaner
+# cards. Bounded (≤200 score units) — never gates a card out. 0 disables.
+# w_frag     =  15.0
 
 # Maximum image edge (in pixels) the daemon will accept / produce.
 max_input_edge  = 4096

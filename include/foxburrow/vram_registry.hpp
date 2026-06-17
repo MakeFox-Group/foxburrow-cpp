@@ -239,16 +239,75 @@ public:
     // breaks accumulation of cached intermediates across /upscale runs.
     std::size_t hard_teardown(const std::unordered_set<Token>& active);
 
+    // Result of sample_fragmentation(): the default-pool-scoped fragmentation
+    // picture + the teardown recommendation. All byte figures are DEFAULT-POOL
+    // ONLY (the per-device aggregate getDeviceStats folds in private pools — the
+    // retained tagger MemPool — which emptyCache({0,0}) cannot release, so the
+    // aggregate ratio reports phantom fragmentation; we scope to {0,0}).
+    struct FragSample {
+        double      ratio_default       = 0.0;  // inactive_default / reserved_default
+        std::size_t inactive_default    = 0;    // trapped free bytes in split default segments
+        std::size_t reserved_default    = 0;
+        std::size_t largest_free_default = 0;   // largest contiguous free run (min'd with cacheInfo)
+        std::size_t expected_next_large = 0;    // largest resident weight = the contiguity demand proxy
+        bool        defrag_recommended  = false;// C1 ∧ C2 ∧ real wall ∧ wall-survives-emptyCache
+    };
+
     // Allocator-fragmentation probe (EXPECTATIONS §4 / events.hpp::
-    // AllocatorFragmented). Reads c10::cuda::CUDACachingAllocator
-    // DeviceStats for this device; if `inactive_split_bytes /
-    // reserved_bytes` crosses the configured threshold (default 0.5),
-    // publishes AllocatorFragmented with the current ratio so a
-    // subscriber can schedule a hard_teardown at the next safe point.
-    // Returns the observed ratio (0.0 = perfectly packed, 1.0 = worst).
-    // Safe to call after each major op; cheap (one allocator stats
-    // read).
-    double check_and_publish_fragmentation(double threshold = 0.5);
+    // AllocatorFragmented). Walks the DEFAULT-pool segments via
+    // CUDACachingAllocator::snapshot({0,0}, include_traces=false) to compute the
+    // inactive-split ratio and the largest contiguous free run (private pools,
+    // i.e. the tagger MemPool, are filtered out so they can't trip a phantom
+    // teardown). Publishes AllocatorFragmented on a high ratio. When the ratio
+    // AND the absolute inactive floor are both crossed, confirms a REAL
+    // contiguity wall (largest free run < largest resident weight) via the
+    // purpose-built cacheInfo() cross-check, runs the cheap proactive
+    // emptyCache, re-samples, and only sets defrag_recommended if the wall
+    // SURVIVES the cheap path. The caller (GpuRunner, at a job boundary) applies
+    // the inflight/quiesce/interval gates before escalating to hard_teardown.
+    FragSample sample_fragmentation();
+
+    // --- Fragmentation-teardown quiescence -----------------------------------
+    // A full-card teardown frees modules; if a foreign thread (the WS tagger on
+    // the asio pool, http_server.cpp) is mid-forward on this device, that is a
+    // cross-thread UAF. The defrag controller takes frag_quiesce_mu EXCLUSIVELY
+    // (try) before a teardown; foreign device ops take it SHARED (+bump the
+    // counter) for the duration of their forward. A live forward → the
+    // controller's try-exclusive fails OR the counter is non-zero → teardown
+    // defers to the next boundary. (Generation + cross-GPU aux already gate via
+    // inflight_, which reserve_aux/admit_activation bump; this covers the tagger
+    // path, which bypasses both.)
+    std::shared_mutex& frag_quiesce_mu() { return frag_quiesce_mu_; }
+    int foreign_aux_inflight() const {
+        return foreign_aux_inflight_.load(std::memory_order_acquire);
+    }
+    int inflight() const { return inflight_.load(std::memory_order_relaxed); }
+
+    // RAII scope a foreign-thread device op (tagger forward) wraps around its
+    // CUDA work: shared-locks frag_quiesce_mu + bumps foreign_aux_inflight, so a
+    // concurrent teardown can neither start under it nor miss it.
+    class ForeignAuxScope {
+    public:
+        explicit ForeignAuxScope(VRAMRegistry* reg)
+            : reg_(reg),
+              lk_(reg ? std::shared_lock<std::shared_mutex>(reg->frag_quiesce_mu_)
+                      : std::shared_lock<std::shared_mutex>()) {
+            if (reg_) reg_->foreign_aux_inflight_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~ForeignAuxScope() {
+            if (reg_) reg_->foreign_aux_inflight_.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        ForeignAuxScope(const ForeignAuxScope&) = delete;
+        ForeignAuxScope& operator=(const ForeignAuxScope&) = delete;
+    private:
+        VRAMRegistry* reg_ = nullptr;
+        std::shared_lock<std::shared_mutex> lk_;
+    };
+
+    // Anti-thrash: record a completed teardown / check the per-card minimum
+    // interval (g_frag_min_teardown_interval_s) has elapsed since the last one.
+    void record_nuke();
+    bool teardown_interval_elapsed() const;
 
     // Current resident-byte total (sum of all entries on this device).
     std::size_t bytes_resident() const;
@@ -469,6 +528,14 @@ private:
     // occupancy). Gates every emptyCache so a co-located sibling's
     // about-to-be-reused cached-free pool is never stolen out from under it.
     std::atomic<int>          inflight_{0};
+    // Fragmentation-teardown quiescence (see frag_quiesce_mu / ForeignAuxScope):
+    // foreign device ops (tagger forward) shared-lock this + bump the counter;
+    // the defrag controller takes it exclusive before a teardown.
+    std::shared_mutex         frag_quiesce_mu_;
+    std::atomic<int>          foreign_aux_inflight_{0};
+    // steady_clock ns of the last hard_teardown driven by sample_fragmentation;
+    // gates the per-card anti-thrash interval. 0 = never torn down.
+    std::atomic<std::int64_t> last_nuke_ns_{0};
     // Fresh cudaMemGetInfo.free under CUDAGuard; refreshes the telemetry cache
     // as a side effect. Takes NEITHER mu_ NOR admission_mu_ (only CUDAGuard) —
     // the deadlock-safety cornerstone. const so available_bytes() can call it.
@@ -504,6 +571,19 @@ void set_vram_event_bus(EventBus* bus);
 // memory to the driver) so the next job starts unfragmented. 0 disables. Set
 // once at startup from [defaults] defrag_fragmentation_threshold.
 void set_defrag_fragmentation_threshold(double threshold);
+
+// Fragmentation teardown-escalation knobs (sample_fragmentation / the GpuRunner
+// defrag controller). Master enable (false → cheap proactive-emptyCache only, no
+// teardown); the absolute "worthwhile inactive" floor (C2); and the per-card
+// minimum interval between full teardowns (anti-thrash). Runtime-settable.
+void set_frag_enabled(bool on);
+void set_frag_min_inactive_bytes(std::size_t bytes);
+void set_frag_min_teardown_interval_s(double seconds);
+
+// Current default-pool fragmentation ratio threshold (the value last set via
+// set_defrag_fragmentation_threshold). The scheduler reads it for the
+// fragmentation_penalty so its engage-point matches the teardown controller's.
+double frag_ratio_threshold();
 
 // Admission-ladder STEP-1 self-reclaim gate (bytes of cached-free below which
 // emptyCache is skipped). Set once at startup from [defaults].

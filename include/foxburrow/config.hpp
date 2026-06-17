@@ -260,6 +260,18 @@ struct DefaultsConfig {
     // reactive OOM-recovery emptyCache). Default 0.6 = defrag once ≥60% of the
     // pool is stranded in free fragments (and ≥512 MiB is reclaimable).
     double defrag_fragmentation_threshold = 0.6;
+    // Fragmentation handling (detect-then-rebuild). The per-job-boundary probe
+    // walks the DEFAULT caching pool (the retained tagger MemPool is filtered
+    // out so it can't trip a phantom teardown). When the inactive-split ratio
+    // crosses defrag_fragmentation_threshold AND the absolute floor below, it
+    // confirms a real contiguity wall (largest free run < largest resident
+    // weight); if the cheap proactive emptyCache can't clear it, the owning
+    // runner tears the whole card down (keeping the in-flight model) and lets it
+    // rebuild lazily. ENABLED BY DEFAULT; frag_enabled=false = proactive
+    // emptyCache only, no teardown.
+    bool frag_enabled                  = true;
+    int  frag_min_inactive_mib         = 512;   // C2 floor (worthwhile reclaim)
+    double frag_min_teardown_interval_s = 90.0; // per-card anti-thrash minimum
     int max_input_edge        = 4096;
     int max_output_edge       = 4096;
     // DeepCache (SDXL UNet block-level feature caching). interval ≤ 1
@@ -316,6 +328,7 @@ struct SchedulerConfig {
     double w_thermal  =  10.0;
     double w_load     =   8.0;
     double w_node_affinity = 1.0;  // model→home-NUMA-node affinity (penalty is ms-scaled)
+    double w_frag     =  15.0;     // fragmentation-penalty weight (bounded nudge; 0 disables)
 
     // Terminal jobs (Done/Failed/Cancelled) and their Stages stay resident
     // in the WorkQueue for this long after completion so late /jobs/<id>

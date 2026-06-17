@@ -790,6 +790,11 @@ int main(int argc, char** argv) {
     foxburrow::set_vram_event_bus(&bus);
     // Proactive per-job-boundary defrag threshold (see DefaultsConfig).
     foxburrow::set_defrag_fragmentation_threshold(ini.defaults.defrag_fragmentation_threshold);
+    // Fragmentation teardown-escalation knobs (detect-then-rebuild controller).
+    foxburrow::set_frag_enabled(ini.defaults.frag_enabled);
+    foxburrow::set_frag_min_inactive_bytes(
+        static_cast<std::size_t>(ini.defaults.frag_min_inactive_mib) << 20);
+    foxburrow::set_frag_min_teardown_interval_s(ini.defaults.frag_min_teardown_interval_s);
     foxburrow::set_vram_emptycache_min_reclaim(
         static_cast<std::size_t>(ini.defaults.vram_emptycache_min_reclaim_mib) << 20);
     foxburrow::set_vram_prefetch_reserve_bytes(
@@ -836,6 +841,7 @@ int main(int argc, char** argv) {
     wts.w_resident = sw.w_resident; wts.w_shared   = sw.w_shared;
     wts.w_health   = sw.w_health;   wts.w_thermal  = sw.w_thermal;
     wts.w_load     = sw.w_load;     wts.w_node_affinity = sw.w_node_affinity;
+    wts.w_frag     = sw.w_frag;
     driver.scheduler().set_weights(wts);
     driver.start();
     spdlog::info("WorkQueue + SchedulerDriver wired");
@@ -876,6 +882,7 @@ int main(int argc, char** argv) {
                 wts.w_thermal  = new_ini.scheduler.w_thermal;
                 wts.w_load     = new_ini.scheduler.w_load;
                 wts.w_node_affinity = new_ini.scheduler.w_node_affinity;
+                wts.w_frag     = new_ini.scheduler.w_frag;
                 driver.scheduler().set_weights(wts);
                 applied.push_back("scheduler.w_transfer");
                 applied.push_back("scheduler.w_evict");
@@ -884,6 +891,19 @@ int main(int argc, char** argv) {
                 applied.push_back("scheduler.w_health");
                 applied.push_back("scheduler.w_thermal");
                 applied.push_back("scheduler.w_load");
+                applied.push_back("scheduler.w_frag");
+                // Fragmentation teardown-escalation knobs (runtime-safe).
+                foxburrow::set_defrag_fragmentation_threshold(
+                    new_ini.defaults.defrag_fragmentation_threshold);
+                foxburrow::set_frag_enabled(new_ini.defaults.frag_enabled);
+                foxburrow::set_frag_min_inactive_bytes(
+                    static_cast<std::size_t>(new_ini.defaults.frag_min_inactive_mib) << 20);
+                foxburrow::set_frag_min_teardown_interval_s(
+                    new_ini.defaults.frag_min_teardown_interval_s);
+                applied.push_back("defaults.defrag_fragmentation_threshold");
+                applied.push_back("defaults.frag_enabled");
+                applied.push_back("defaults.frag_min_inactive_mib");
+                applied.push_back("defaults.frag_min_teardown_interval_s");
                 spdlog::info("config reload from '{}': {} key(s) applied",
                              ini_path, applied.size());
             } catch (const std::exception& e) {

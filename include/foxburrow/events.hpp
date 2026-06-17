@@ -331,6 +331,9 @@ struct ConfigReloaded {
 struct AllocatorFragmented {
     int          gpu_index;
     double       fragmentation_ratio;   // 0.0 = perfectly packed, 1.0 = worst
+    // Default-pool-scoped detail (operator telemetry; default 0 for back-compat).
+    std::size_t  inactive_bytes     = 0; // trapped free bytes in split default-pool segments
+    std::size_t  largest_free_bytes = 0; // largest contiguous free run in the default pool
 };
 
 // --- Transfer (StageBus handoff) -------------------------------------------

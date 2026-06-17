@@ -143,6 +143,14 @@ std::mutex g_vram_event_bus_mu;
 // NEXT job starts unfragmented. 0 disables. See set_defrag_fragmentation_threshold.
 std::atomic<double> g_defrag_frag_threshold{0.6};
 
+// Fragmentation teardown-escalation knobs (sample_fragmentation / the GpuRunner
+// defrag controller). Master enable; the absolute "worthwhile inactive" floor
+// (C2, promoted from a hard-coded 512<<20); and the per-card anti-thrash minimum
+// interval between full teardowns. All runtime-settable (INI + /admin/reload_config).
+std::atomic<bool>        g_frag_enabled{true};
+std::atomic<std::size_t> g_frag_min_inactive{std::size_t{512} << 20};
+std::atomic<double>      g_frag_min_teardown_interval_s{90.0};
+
 // STEP-1 self-reclaim gate (admission ladder). Skip emptyCache when reclaimable
 // cached-free is below this. Default 64 MiB; overridden from [defaults]
 // vram_emptycache_min_reclaim_mib. See set_vram_emptycache_min_reclaim.
@@ -167,6 +175,22 @@ void set_vram_event_bus(EventBus* bus) {
 
 void set_defrag_fragmentation_threshold(double t) {
     g_defrag_frag_threshold.store(t, std::memory_order_relaxed);
+}
+
+void set_frag_enabled(bool on) {
+    g_frag_enabled.store(on, std::memory_order_relaxed);
+}
+
+void set_frag_min_inactive_bytes(std::size_t bytes) {
+    g_frag_min_inactive.store(bytes, std::memory_order_relaxed);
+}
+
+void set_frag_min_teardown_interval_s(double seconds) {
+    g_frag_min_teardown_interval_s.store(seconds, std::memory_order_relaxed);
+}
+
+double frag_ratio_threshold() {
+    return g_defrag_frag_threshold.load(std::memory_order_relaxed);
 }
 
 void set_vram_emptycache_min_reclaim(std::size_t bytes) {
@@ -608,68 +632,141 @@ std::size_t VRAMRegistry::recover_one_oom(const std::unordered_set<Token>& activ
     return freed;
 }
 
-double VRAMRegistry::check_and_publish_fragmentation(double threshold) {
-    if (!device_.is_cuda()) return 0.0;
+VRAMRegistry::FragSample VRAMRegistry::sample_fragmentation() {
+    FragSample fs;
+    if (!device_.is_cuda()) return fs;
+    namespace cca = c10::cuda::CUDACachingAllocator;
+    const c10::DeviceIndex didx = static_cast<c10::DeviceIndex>(device_.index());
 
-    // c10's caching allocator carries DeviceStats per-device. We read
-    // `inactive_split_bytes` (free memory locked inside split blocks
-    // that aren't large enough to satisfy a typical request) over
-    // `reserved_bytes` (total memory the allocator holds from the
-    // driver). A high ratio means the pool has lots of small free
-    // fragments — the kind of state where the next big allocation
-    // forces a driver round-trip even though the byte count was
-    // available.
-    using c10::cuda::CUDACachingAllocator::getDeviceStats;
-    using c10::cuda::CUDACachingAllocator::DeviceStats;
-    DeviceStats stats;
-    try {
-        stats = getDeviceStats(static_cast<int>(device_.index()));
-    } catch (const std::exception& e) {
-        spdlog::debug("[{}] vram-registry: fragmentation probe skipped — {}",
-                      device_.str(), e.what());
-        return 0.0;
+    // Walk the DEFAULT pool ({0,0}) ONLY. The per-device aggregate getDeviceStats
+    // folds in private pools (the retained tagger MemPool), whose inactive-split
+    // emptyCache({0,0}) cannot release — counting it would trip a phantom
+    // teardown that frees nothing. snapshot() + an explicit owner_private_pool_id
+    // filter is the only pool-correct read (no per-pool getDeviceStats exists).
+    // include_traces=false skips the heavy per-block stack-trace serialization.
+    auto walk = [&](std::size_t& reserved, std::size_t& inactive,
+                    std::size_t& largest_free) {
+        reserved = inactive = largest_free = 0;
+        cca::SnapshotInfo snap;
+        try {
+            snap = cca::snapshot(/*mempool_id=*/{0, 0}, /*include_traces=*/false);
+        } catch (const std::exception& e) {
+            spdlog::debug("[{}] vram-registry: frag snapshot skipped — {}",
+                          device_.str(), e.what());
+            return;
+        }
+        for (const auto& seg : snap.segments) {
+            if (seg.device != didx) continue;
+            if (seg.owner_private_pool_id.first != 0 ||
+                seg.owner_private_pool_id.second != 0) continue;  // default pool only
+            if (seg.is_expandable) continue;
+            reserved += seg.total_size;
+            // A partially-allocated segment cannot be returned to the driver; its
+            // free remainder is trapped inactive-split. A fully-free segment is
+            // returnable (emptyCache reclaims it) and is NOT counted here.
+            if (seg.allocated_size > 0 && seg.allocated_size < seg.total_size)
+                inactive += (seg.total_size - seg.allocated_size);
+            // Largest contiguous run of free blocks within this segment.
+            if (seg.blocks.empty()) {
+                if (seg.allocated_size == 0 && seg.total_size > largest_free)
+                    largest_free = seg.total_size;
+            } else {
+                std::size_t run = 0;
+                for (const auto& b : seg.blocks) {
+                    if (b.allocated) { run = 0; continue; }
+                    run += b.size;
+                    if (run > largest_free) largest_free = run;
+                }
+            }
+        }
+    };
+
+    walk(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
+    if (fs.reserved_default == 0) return fs;
+    fs.ratio_default = static_cast<double>(fs.inactive_default)
+                     / static_cast<double>(fs.reserved_default);
+
+    const double thr = g_defrag_frag_threshold.load(std::memory_order_relaxed);
+
+    // Telemetry: publish on a high ratio so the /vram health line / operators see
+    // the pressure even when it does not escalate to a teardown.
+    if (thr > 0.0 && fs.ratio_default >= thr) {
+        EventBus* bus = nullptr;
+        { std::lock_guard lk2(g_vram_event_bus_mu); bus = g_vram_event_bus; }
+        if (bus) {
+            bus->publish(AllocatorFragmented{
+                static_cast<int>(didx), fs.ratio_default,
+                fs.inactive_default, fs.largest_free_default});
+        }
     }
 
-    const std::int64_t reserved = stats.reserved_bytes[0].current;
-    const std::int64_t inactive = stats.inactive_split_bytes[0].current;
-    if (reserved <= 0) return 0.0;
+    // C1 (ratio) ∧ C2 (absolute inactive floor) ∧ master-enable — escalation candidate.
+    const bool enabled = g_frag_enabled.load(std::memory_order_relaxed);
+    const std::size_t min_inactive = g_frag_min_inactive.load(std::memory_order_relaxed);
+    if (!(enabled && thr > 0.0 && fs.ratio_default >= thr
+          && fs.inactive_default >= min_inactive))
+        return fs;
 
-    const double ratio = static_cast<double>(inactive)
-                       / static_cast<double>(reserved);
-
-    if (ratio < threshold) return ratio;
-
-    EventBus* bus = nullptr;
+    // Contiguity wall — the REAL OOM predicate is "largest contiguous free run <
+    // the next big contiguous demand". Proxy that demand with the largest single
+    // resident weight (UNet/DiT dominates). cacheInfo() is the purpose-built
+    // largest-block query but is pool-aggregated (upper bound), so min() it with
+    // the exact default-pool run — the result is never fooled high by the tagger
+    // pool's free blocks.
     {
-        std::lock_guard lk2(g_vram_event_bus_mu);
-        bus = g_vram_event_bus;
+        std::shared_lock lk(mu_);
+        for (const auto& [tok, ie] : entries_)
+            fs.expected_next_large = std::max(fs.expected_next_large, ie.e.bytes);
     }
-    if (bus) {
-        bus->publish(AllocatorFragmented{
-            device_.is_cuda() ? device_.index() : -1, ratio});
-    }
+    auto wall = [&](std::size_t run) -> std::size_t {
+        std::size_t cinfo = 0;
+        try { c10::cuda::CUDAGuard g(device_); cca::cacheInfo(didx, &cinfo); }
+        catch (...) { cinfo = 0; }
+        return cinfo > 0 ? std::min(run, cinfo) : run;
+    };
+    if (wall(fs.largest_free_default) >= fs.expected_next_large)
+        return fs;   // a big-enough hole still exists — no real wall
 
-    // Proactive defrag. This runs at a job boundary (the GpuRunner is the only
-    // thread touching this device, and it's between work units), so it's a safe
-    // point to return the inactive split blocks to the driver. Jobs that fit the
-    // ledger WITHOUT eviction never hit reserve_for's emptyCache, so without this
-    // they inherit the previous job's fragmentation — which under load grows into
-    // the "reserved but unallocated" wall that fails small allocations (and eats
-    // the safety margin) even though the byte budget said there was room. We only
-    // bother when there's a worthwhile amount of reclaimable fragmentation
-    // (≥512 MiB) so a healthy, well-packed pool is never needlessly emptied.
-    const double defrag_t = g_defrag_frag_threshold.load(std::memory_order_relaxed);
-    if (defrag_t > 0.0 && ratio >= defrag_t && inactive >= (std::int64_t{512} << 20)) {
+    // The cheap fix FIRST: return the default pool's fully-free segments to the
+    // driver, then RE-SAMPLE. Only escalate to a full teardown if the wall
+    // SURVIVES — i.e. the trapped free is pinned behind LIVE resident weights,
+    // which only an evict-all can release. Gate the emptyCache on inflight==0 so
+    // a co-located sibling's about-to-be-reused cached-free is never stolen.
+    if (inflight_.load(std::memory_order_relaxed) == 0) {
         c10::cuda::CUDAGuard g(device_);
-        c10::cuda::CUDACachingAllocator::emptyCache();
-        spdlog::info("[{}] vram-registry: proactive defrag — returned ~{:.0f} MiB "
-                     "fragmented cache to the driver (inactive {:.0f} / reserved "
-                     "{:.0f} MiB, ratio {:.2f} ≥ {:.2f})",
-                     device_.str(), inactive / (1024.0 * 1024.0),
-                     inactive / (1024.0 * 1024.0), reserved / (1024.0 * 1024.0),
-                     ratio, defrag_t);
+        cca::emptyCache();
     }
-    return ratio;
+    walk(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
+    if (fs.reserved_default > 0)
+        fs.ratio_default = static_cast<double>(fs.inactive_default)
+                         / static_cast<double>(fs.reserved_default);
+    fs.defrag_recommended = wall(fs.largest_free_default) < fs.expected_next_large;
+    if (fs.defrag_recommended) {
+        spdlog::warn("[{}] vram-registry: fragmentation wall survives emptyCache — "
+                     "largest free {:.0f} MiB < next weight {:.0f} MiB (inactive "
+                     "{:.0f} MiB, ratio {:.2f}); recommending full teardown",
+                     device_.str(),
+                     fs.largest_free_default / (1024.0 * 1024.0),
+                     fs.expected_next_large / (1024.0 * 1024.0),
+                     fs.inactive_default / (1024.0 * 1024.0), fs.ratio_default);
+    }
+    return fs;
+}
+
+void VRAMRegistry::record_nuke() {
+    last_nuke_ns_.store(
+        std::chrono::steady_clock::now().time_since_epoch().count(),
+        std::memory_order_relaxed);
+}
+
+bool VRAMRegistry::teardown_interval_elapsed() const {
+    const std::int64_t last = last_nuke_ns_.load(std::memory_order_relaxed);
+    if (last == 0) return true;   // never torn down by the defrag controller
+    const double min_s =
+        g_frag_min_teardown_interval_s.load(std::memory_order_relaxed);
+    const std::int64_t now =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    return (now - last) >= static_cast<std::int64_t>(min_s * 1e9);
 }
 
 std::size_t VRAMRegistry::hard_teardown(const std::unordered_set<Token>& active) {

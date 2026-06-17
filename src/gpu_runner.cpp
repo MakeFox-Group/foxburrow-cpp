@@ -222,16 +222,69 @@ void GpuRunner::loop() {
             }
             gpu_.record_error();
         }
-        // After each unit of work, probe the caching allocator for
-        // accumulated fragmentation. This is the producer for the
-        // AllocatorFragmented event (events.hpp). The probe is cheap
-        // (one DeviceStats read); only publishes when the ratio crosses
-        // the threshold. Subscribers in http_server forward to the
-        // gpus/status WS topics for operator visibility; the actual
-        // hard_teardown reaction is already handled lazily by the
-        // existing with_oom_recovery path next time pressure is felt.
+        // Fragmentation control (introspect-detect + teardown-rebuild). At this
+        // job boundary the GPU is still Busy (set_ready is the last line below),
+        // so the scheduler already routes new work to an idle card while we work.
+        // sample_fragmentation walks the DEFAULT pool (filtering out the tagger
+        // private pool that the aggregate stat would fold in), publishes
+        // AllocatorFragmented on a high ratio, runs the CHEAP proactive emptyCache,
+        // and only RECOMMENDS a full teardown when a real contiguity wall survives
+        // that cheap path. We cache the ratio for the scheduler's placement signal
+        // and, if a teardown is recommended, escalate under hard safety gates.
         if (auto* reg = vram_registry_for(gpu_.device())) {
-            reg->check_and_publish_fragmentation();
+            const auto fs = reg->sample_fragmentation();
+            gpu_.set_frag_ratio(fs.ratio_default);
+            if (fs.defrag_recommended) {
+                // UAF-safe escalation. Take the quiesce lock EXCLUSIVELY (try) so
+                // no foreign tagger forward (asio pool, http_server) is mid-flight
+                // under the teardown; require zero in-flight stages (generation +
+                // cross-GPU aux gate via inflight_) and zero foreign aux (tagger);
+                // honor the per-card anti-thrash interval. A contended boundary
+                // just defers the non-urgent teardown to the next one.
+                std::unique_lock<std::shared_mutex> ql(reg->frag_quiesce_mu(),
+                                                       std::try_to_lock);
+                if (ql.owns_lock() && reg->inflight() == 0
+                    && reg->foreign_aux_inflight() == 0
+                    && reg->teardown_interval_elapsed()) {
+                    // Keep THIS work's own model resident so the teardown never
+                    // forces a PCIe reload of the in-flight job's weights (the same
+                    // label-derived keep set the never-OOM backstop above uses).
+                    std::unordered_set<VRAMRegistry::Token> keep;
+                    std::string cur;
+                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
+                        cur = (*sp)->model_ref().label;
+                    else if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
+                        cur = (*jp)->primary_model().label;
+                    if (!cur.empty())
+                        for (const auto& s : reg->snapshot())
+                            if (s.label == cur) keep.insert(s.token);
+                    // Take the card OUT of placement for the teardown (healthy
+                    // transient — NOT go_offline, which is a fault). The scheduler
+                    // routes incoming work to other cards instead of letting a job
+                    // wait on this card's teardown; we clear it the instant the card
+                    // is clean again (rebuild is lazy — the next job cold-loads
+                    // normally). Cleared on every path so a throw can't strand the
+                    // card out of rotation.
+                    gpu_.set_defragging(true);
+                    std::size_t freed = 0;
+                    try {
+                        freed = reg->hard_teardown(keep);
+                    } catch (const std::exception& e) {
+                        spdlog::error("[gpu-{}] defrag teardown threw: {}",
+                                      gpu_.index(), e.what());
+                    } catch (...) {
+                        spdlog::error("[gpu-{}] defrag teardown threw (unknown)",
+                                      gpu_.index());
+                    }
+                    reg->record_nuke();
+                    gpu_.set_defragging(false);
+                    spdlog::warn("[gpu-{}] defrag teardown — card was taken offline, "
+                                 "returned {:.0f} MiB to the driver, back online; "
+                                 "rebuilds lazily (kept current model '{}')",
+                                 gpu_.index(), freed / (1024.0 * 1024.0),
+                                 cur.empty() ? "<none>" : cur.c_str());
+                }
+            }
         }
         gpu_.clear_active_model();
         gpu_.set_ready();

@@ -97,6 +97,22 @@ public:
     std::chrono::steady_clock::time_point last_teardown_at() const;
     void                record_teardown();
 
+    // Cached default-pool fragmentation ratio, written by the owning GpuRunner's
+    // job-boundary probe (sample_fragmentation). The scheduler reads it lock-free
+    // for the fragmentation_penalty placement term — NO allocator syscall on the
+    // hot path. 0.0 = perfectly packed.
+    double              frag_ratio_cached() const { return frag_ratio_.load(std::memory_order_relaxed); }
+    void                set_frag_ratio(double r) { frag_ratio_.store(r, std::memory_order_relaxed); }
+
+    // HEALTHY transient unavailability for a fragmentation teardown+rebuild.
+    // Distinct from go_offline (which is a FAULT: it bumps error_count + emits
+    // GpuOffline to the bot). While set, the scheduler excludes this card from
+    // auto-routed placement so work moves elsewhere instead of waiting on the
+    // teardown — but it is NOT an error and needs no bot round-trip (the local
+    // scheduler reroutes; the window is sub-second + anti-thrash-bounded).
+    bool                defragging() const { return defragging_.load(std::memory_order_acquire); }
+    void                set_defragging(bool on) { defragging_.store(on, std::memory_order_release); }
+
     // Exclusive-GPU hint (EXPECTATIONS §7). Soft reservation: the
     // scheduler's reservation_penalty consults `reserved_until()` and
     // adds a strong placement penalty while the timestamp is in the
@@ -205,6 +221,8 @@ private:
     std::atomic<int>    power_draw_w_{0};
     std::atomic<std::size_t> cudnn_ws_bytes_{0};
     std::atomic<std::size_t> cuda_ctx_bytes_{0};
+    std::atomic<double> frag_ratio_{0.0};   // default-pool frag ratio (scheduler signal)
+    std::atomic<bool>   defragging_{false}; // healthy transient: out of placement for a teardown
     std::atomic<bool>   nvml_stop_{false};
     std::thread         nvml_probe_thread_;
     std::atomic<bool>   recovery_probe_running_{false};

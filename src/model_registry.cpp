@@ -331,6 +331,23 @@ FpCache* ModelRegistry::cache_for_dir(const std::filesystem::path& dir) {
     return raw;
 }
 
+std::optional<std::string> ModelRegistry::file_extra(
+    const std::filesystem::path& file, const std::string& key) {
+    FpCache* c = cache_for_dir(file.parent_path());
+    if (!c) return std::nullopt;
+    auto row = c->get(file.filename().string());
+    if (!row) return std::nullopt;
+    auto it = row->extras.find(key);
+    if (it == row->extras.end()) return std::nullopt;
+    return it->second;
+}
+
+void ModelRegistry::set_file_extra(const std::filesystem::path& file,
+                                   const std::string& key, const std::string& value) {
+    if (FpCache* c = cache_for_dir(file.parent_path()))
+        c->set_extra(file.filename().string(), key, value);
+}
+
 ModelRegistry::~ModelRegistry() {
     stopping_ = true;
     q_cv_.notify_all();

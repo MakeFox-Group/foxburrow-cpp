@@ -78,12 +78,15 @@ void GpuRunner::loop() {
         // expose "GPU is loading model M" (active_model + not-yet-resident) to
         // the bot's cold-load scheduler. Cleared in finally below.
         {
-            std::string m;
+            std::string m, op;
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
                 m = (*jp)->primary_model().label;
-            else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
+            else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 m = (*sp)->model_ref().label;
+                op = std::string((*sp)->op_tag());   // §S.3.1 predicted_free_ms key
+            }
             gpu_.set_active_model(std::move(m));
+            gpu_.set_current_op(std::move(op));
         }
         // Inference-only — every Job/Stage runs without autograd. Z-Image
         // and Flux2 paths added NoGradGuard internally; SDXL did not, and

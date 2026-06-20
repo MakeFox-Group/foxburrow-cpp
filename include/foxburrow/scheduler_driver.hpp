@@ -15,6 +15,10 @@
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/gpu_runner.hpp"
 #include "foxburrow/scheduler.hpp"
+#include "foxburrow/ready_pool.hpp"
+#include "foxburrow/accept_gate.hpp"
+#include "foxburrow/tail_drain.hpp"
+#include "foxburrow/progress_bond.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -27,13 +31,18 @@
 
 namespace foxburrow {
 
+class WorkQueue;
+
 class SchedulerDriver {
 public:
     // Constructs a runner per Gpu. `bus` is the shared StageBus used
     // by every runner. `reap_ttl` is how long a terminal Job's metadata
     // is retained before the loop reaps it from the WorkQueue (0 = never).
+    // `stall_deadline` is the wall-clock watchdog for non-terminal jobs
+    // (WorkQueue::reap_stalled); 0 disables it.
     SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
-                    std::chrono::seconds reap_ttl = std::chrono::seconds(120));
+                    std::chrono::seconds reap_ttl = std::chrono::seconds(120),
+                    std::chrono::seconds stall_deadline = std::chrono::seconds(300));
     ~SchedulerDriver();
 
     SchedulerDriver(const SchedulerDriver&) = delete;
@@ -44,15 +53,30 @@ public:
 
     Scheduler& scheduler() { return scheduler_; }
 
+    ReadyPool& ready_pool() { return ready_pool_; }   // §S.6 demand bridge for the credit-grant builder
+
 private:
     void loop();
+    void run_stage_pool_tick(WorkQueue& wq);   // §S.2 ACCEPT + ReadyPool + TailDrain tick
     void wake();
 
     EventBus&                events_;
     foxburrow::StageBus&     bus_;
     std::chrono::seconds     reap_ttl_;
+    std::chrono::seconds     stall_deadline_;
     Scheduler                scheduler_;
     std::vector<std::unique_ptr<GpuRunner>> runners_;
+
+    ReadyPool                ready_pool_;
+    // §B2 per-GPU count of jobs ACCEPTED (home pinned) but not yet firmed (first CLAIM). Folded into
+    // gpu_load so a burst of VRAM-heavy jobs spreads instead of piling: the pooled-denoise signal lags
+    // (a denoise isn't pooled until its head completes), but this is bumped at ACCEPT itself — no gap.
+    // Driver-loop-only access (ACCEPT / CLAIM / terminal-reconcile / gpu_load all run on that thread).
+    std::vector<int>         accept_pins_;
+    BondLedger               bond_ledger_;
+    TailDrainGrouper         tail_grouper_;
+    std::unique_ptr<FeasibilityPredicate> feasibility_;
+    std::unique_ptr<DagAcceptGate>        accept_gate_;
 
     mutable std::mutex       mu_;
     std::condition_variable  cv_;
@@ -66,5 +90,10 @@ private:
     SubscriberId sub_gpu_ready_     = 0;
     SubscriberId sub_gpu_online_    = 0;
 };
+
+// §S.6.2 process-lifetime accessor so the credit-grant builder (StatusBroadcaster) can read
+// the ReadyPool resident-demand without threading the driver through http_server.
+void set_scheduler_driver_instance(SchedulerDriver* d);
+SchedulerDriver* scheduler_driver_instance();
 
 }  // namespace foxburrow

@@ -63,13 +63,30 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
                              torch::Device want_device)
 {
     std::unique_lock lk(mu_);
-    cv_.wait(lk, [&]{
+    // Wake on EITHER the producer publishing OR the slot being removed
+    // (clear()/clear_stages() now notify_all). A removed slot means the owning
+    // job was reaped/force-failed by the stall watchdog while this consumer
+    // waited — abort instead of blocking forever. The wait_for deadline is a
+    // final backstop for the pathological "never published, never cleared"
+    // case so one wedged cross-GPU handoff can't park a GPU runner thread for
+    // the life of the process.
+    constexpr auto kTakeBackstop = std::chrono::minutes(10);
+    cv_.wait_for(lk, kTakeBackstop, [&]{
         auto it = slots_.find({stage_id, slot});
-        return it != slots_.end() && it->second.published;
+        return it == slots_.end() || it->second.published;
     });
     auto it = slots_.find({stage_id, slot});
-    if (it == slots_.end() || !it->second.published) {
-        throw std::runtime_error("StageBus::take: slot vanished after wait");
+    if (it == slots_.end()) {
+        // Reaped out from under us — the owning job went terminal. Throwing
+        // routes through the GpuRunner catch → on_stage_failed (idempotent if
+        // the watchdog already failed the job) and frees this runner thread.
+        throw std::runtime_error(
+            "StageBus::take: slot " + stage_id + " reaped (job aborted)");
+    }
+    if (!it->second.published) {
+        throw std::runtime_error(
+            "StageBus::take: slot " + stage_id +
+            " timed out waiting for producer");
     }
     Slot& s = it->second;
     torch::Tensor t;
@@ -121,20 +138,32 @@ bool StageBus::published(const std::string& stage_id, int slot) const
 
 void StageBus::clear()
 {
-    std::unique_lock lk(mu_);
-    slots_.clear();
+    {
+        std::unique_lock lk(mu_);
+        slots_.clear();
+    }
+    // Wake any consumer parked in take(): its slot is gone now, so it will
+    // re-check the predicate, find the slot absent, and throw (abort) rather
+    // than sleep forever.
+    cv_.notify_all();
 }
 
 void StageBus::clear_stages(const std::vector<std::string>& stage_ids)
 {
     if (stage_ids.empty()) return;
     std::unordered_set<std::string> ids(stage_ids.begin(), stage_ids.end());
-    std::unique_lock lk(mu_);
-    for (auto it = slots_.begin(); it != slots_.end(); ) {
-        // Erasing the Slot drops its held tensor (host + any CUDA storage).
-        if (ids.count(it->first.first)) it = slots_.erase(it);
-        else                            ++it;
+    {
+        std::unique_lock lk(mu_);
+        for (auto it = slots_.begin(); it != slots_.end(); ) {
+            // Erasing the Slot drops its held tensor (host + any CUDA storage).
+            if (ids.count(it->first.first)) it = slots_.erase(it);
+            else                            ++it;
+        }
     }
+    // Wake any consumer parked in take() on one of the erased slots so it
+    // throws (abort) instead of blocking forever — the path that frees a GPU
+    // runner thread wedged behind a force-failed job.
+    cv_.notify_all();
 }
 
 }  // namespace foxburrow

@@ -2,8 +2,8 @@
 
 #include "foxburrow/cache.hpp"
 #include "foxburrow/component_manager.hpp"
+#include "foxburrow/cached_safetensors.hpp"
 #include "foxburrow/config.hpp"
-#include "foxburrow/file_cache.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/pipeline.hpp"
@@ -126,6 +126,10 @@ public:
     // to do: model resolve, pipeline ensure, bundle resolve, LoRA resolve,
     // per-card defaults applied, then invokes pipe->generate(req).
     GeneratedImage generate_direct(int worker_index, GenerateParams req);
+
+    // §7.10.7 micro-batch: N same-signature requests in one batched UNet+VAE pass.
+    std::vector<GeneratedImage>
+    generate_batch_direct(int worker_index, const std::vector<GenerateParams>& reqs);
 
     // Setup half of generate_direct, exposed for the Stage hierarchy.
     // Resolves the checkpoint, ensures the per-GPU pipeline exists with
@@ -263,9 +267,9 @@ public:
     // Snapshot for /status.
     ModelRegistry& registry() { return *registry_; }
     const ModelRegistry& registry() const { return *registry_; }
-    FileCache& checkpoint_cache() { return *ckpt_cache_; }
-    FileCache& lora_cache() { return *lora_cache_; }
-    FileCache& vae_cache()  { return *vae_cache_; }
+    Cache<CachedSafetensors>& checkpoint_cache() { return *ckpt_cache_; }
+    Cache<CachedSafetensors>& lora_cache() { return *lora_cache_; }
+    Cache<CachedSafetensors>& vae_cache()  { return *vae_cache_; }
     Cache<SDXLCheckpoint>& sdxl_checkpoint_cache() { return *sdxl_ckpt_cache_; }
     const Cache<SDXLCheckpoint>& sdxl_checkpoint_cache() const { return *sdxl_ckpt_cache_; }
 
@@ -490,9 +494,9 @@ private:
     std::unique_ptr<ClipBPE> bpe_;
     std::unique_ptr<struct Qwen3Tokenizer> qwen_tok_;
     std::unique_ptr<ModelRegistry> registry_;
-    std::unique_ptr<FileCache>     ckpt_cache_;
-    std::unique_ptr<FileCache>     lora_cache_;
-    std::unique_ptr<FileCache>     vae_cache_;
+    std::unique_ptr<Cache<CachedSafetensors>> ckpt_cache_;
+    std::unique_ptr<Cache<CachedSafetensors>> lora_cache_;
+    std::unique_ptr<Cache<CachedSafetensors>> vae_cache_;
     // SDXL primary checkpoints, refactored to the typed-object shape. The
     // old `ckpt_cache_` still holds Z-Image + Flux2 primaries during the
     // transition; SDXL routes through this one. Shares the

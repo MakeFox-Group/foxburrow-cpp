@@ -1171,6 +1171,15 @@ SDXLCheckpoint bake_loras_into_weights(
     baked.clip_l = bake_component(clean.clip_l, "lora_te1_text_model_",  stack, device);
     baked.clip_g = bake_clip_g_component(clean.clip_g, stack);
     at::set_num_threads(prev_intraop);
+    // §7.6.2 the baked components have DIFFERENT bytes than the clean checkpoint, so
+    // their content payloads MUST be recomputed here — `baked = clean` copied the
+    // CLEAN hashes, and leaving them would let the content-addressed component reuse
+    // (and the scheduler's cross-checkpoint residency credit) FALSE-MATCH the baked
+    // module to the clean one (serving the wrong weights / mis-crediting VRAM). The
+    // VAE is unbaked, so baked.vae_payload stays valid as copied.
+    baked.unet_payload   = sampled_payload(baked.unet);
+    baked.clip_l_payload = sampled_payload(baked.clip_l);
+    baked.clip_g_payload = sampled_payload(baked.clip_g);
     // VAE + metadata/flags/sha256/home_node/source_path: shared/copied verbatim.
     baked.baked_lora_sig = stack_signature;
     const double ms = std::chrono::duration<double, std::milli>(

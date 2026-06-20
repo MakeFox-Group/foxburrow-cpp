@@ -117,6 +117,20 @@ public:
     // once per request for the process lifetime.
     std::size_t reap_terminal(std::chrono::seconds ttl);
 
+    // Wall-clock watchdog for jobs wedged in Assigned/Running. A stage that
+    // hangs without throwing (a stalled CUDA op, or a consumer parked in
+    // StageBus::take() because a sibling was reaped) never reaches the finalize
+    // stage that emits the job terminal, so the job's admitted main_lane slot
+    // leaks for process life and makefoxsrv waits forever. For every non-
+    // terminal job whose effective start (started_at, else assigned_at, else
+    // submitted_at) is older than `deadline`, this force-fails it: cascade-
+    // cancels its Stages, marks the Job Failed, clear_stages() its DAG (waking
+    // any parked take() so the runner unwinds), and publishes JobFailed +
+    // StageCancelled — releasing the lane and telling the bot to re-queue.
+    // Driven on the SchedulerDriver cadence. Returns the number reaped.
+    // deadline <= 0 disables the watchdog (no-op).
+    std::size_t reap_stalled(std::chrono::seconds deadline);
+
     // Stats (for /api/v1/status).
     std::size_t job_count() const;
     std::size_t stage_count() const;

@@ -260,15 +260,12 @@ struct DefaultsConfig {
     // reactive OOM-recovery emptyCache). Default 0.6 = defrag once ≥60% of the
     // pool is stranded in free fragments (and ≥512 MiB is reclaimable).
     double defrag_fragmentation_threshold = 0.6;
-    // Fragmentation handling (detect-then-rebuild). The per-job-boundary probe
-    // walks the DEFAULT caching pool (the retained tagger MemPool is filtered
-    // out so it can't trip a phantom teardown). When the inactive-split ratio
-    // crosses defrag_fragmentation_threshold AND the absolute floor below, it
-    // confirms a real contiguity wall (largest free run < largest resident
-    // weight); if the cheap proactive emptyCache can't clear it, the owning
-    // runner tears the whole card down (keeping the in-flight model) and lets it
-    // rebuild lazily. ENABLED BY DEFAULT; frag_enabled=false = proactive
-    // emptyCache only, no teardown.
+    // Fragmentation teardown-escalation (defrag-design: detect-then-rebuild).
+    // When the default-pool fragmentation crosses the threshold above AND the
+    // absolute inactive floor below, the probe confirms a real contiguity wall;
+    // if it survives the cheap proactive emptyCache, the owning runner tears the
+    // whole card down (keeping the in-flight model) and lets it rebuild lazily.
+    // frag_enabled=false → cheap proactive-emptyCache only (no teardown).
     bool frag_enabled                  = true;
     int  frag_min_inactive_mib         = 512;   // C2 floor (worthwhile reclaim)
     double frag_min_teardown_interval_s = 90.0; // per-card anti-thrash minimum
@@ -317,25 +314,38 @@ struct DefaultsConfig {
 
 // Scheduler weights — INI knobs surfacing the Scheduler scoring
 // formula's coefficients (per ARCHITECTURE.md §4 + COMPONENTS.md §K).
-// Defaults match ScoringWeights; per-deployment tuning lives in
-// `[scheduler]` section of foxburrow.ini.
+// `[scheduler]` section of foxburrow.ini. (The legacy Σweight scoring knobs are
+// gone — placement is now the value()-argmax signed-ms ranker; §7.10.3.)
 struct SchedulerConfig {
-    double w_transfer = 100.0;
-    double w_evict    =  80.0;
-    double w_resident =  60.0;
-    double w_shared   =  40.0;
-    double w_health   =  15.0;
-    double w_thermal  =  10.0;
-    double w_load     =   8.0;
-    double w_node_affinity = 1.0;  // model→home-NUMA-node affinity (penalty is ms-scaled)
-    double w_frag     =  15.0;     // fragmentation-penalty weight (bounded nudge; 0 disables)
-
     // Terminal jobs (Done/Failed/Cancelled) and their Stages stay resident
     // in the WorkQueue for this long after completion so late /jobs/<id>
     // result polls still resolve; afterwards the SchedulerDriver reaper
     // reclaims the Job, its Stage bookkeeping, and its StageBus slots.
     // 0 disables reaping (NOT recommended — the maps then grow unbounded).
     int metadata_ttl_seconds = 120;
+
+    // Wall-clock watchdog for jobs wedged in Assigned/Running. A stage that
+    // hangs without throwing (a stalled CUDA op, or a consumer parked in
+    // StageBus::take() because a sibling stage was reaped) never reaches the
+    // finalize stage that emits the job terminal — so the job's admitted
+    // main_lane slot leaks for the life of the process and makefoxsrv waits
+    // forever ("stuck Maltose 0%"). When a job has been non-terminal for this
+    // long, the SchedulerDriver force-fails it (publishes JobFailed → releases
+    // the lane + tells the bot to re-queue) and clear_stages() its DAG so any
+    // runner parked in take() wakes and unwinds. Must comfortably exceed the
+    // slowest legitimate single job (hires+Enhance on the smallest card).
+    // 0 disables the watchdog (NOT recommended).
+    int job_stall_deadline_seconds = 300;
+
+    // §S.3.1 use predicted_free_ms (real per-GPU remaining = expected op runtime − ms run) for
+    // busy-card pricing in value(), instead of the flat 1500 ms guess. DEFAULT FALSE; its benefit
+    // (and the look-ahead deferral built on it) is measured on the 8-10 GPU / 8-12 GB fleet.
+    bool use_predicted_free_ms = false;
+
+    // §S.3.1 imminent_free look-ahead window (ms, 0 = OFF). When >0, a stage whose best FREE card would
+    // evict-to-load its model defers if a BUSY card holds that model and predicted_free_ms < this window
+    // — waiting for the warm card instead of evicting. Needs use_predicted_free_ms data; tuned on the fleet.
+    double imminent_free_wait_ms = 0.0;
 };
 
 // What this card primarily serves. Drives the endpoint-aware router.

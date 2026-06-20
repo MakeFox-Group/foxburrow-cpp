@@ -1,9 +1,11 @@
 #pragma once
 
+#include "foxburrow/component_id.hpp"        // §7.6.2 ComponentPayloadHash
 #include "foxburrow/state_dict_loader.hpp"   // LoadStats
 
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -104,5 +106,43 @@ private:
     std::size_t                                    bytes_ = 0;
     std::unordered_map<std::string, torch::Tensor> params_;
 };
+
+// §7.6.2 content payload hash of a component's (host-side) Weights: a deterministic
+// fingerprint over a bounded-per-tensor sample of EVERY tensor — each tensor's
+// (stripped key, dtype, shape) plus a few bytes of its data — so two byte-identical
+// components hash EQUAL without hashing GBs (the stock CLIP shared across SDXL
+// checkpoints is the case this exists for), while an fp8-vs-bf16 variant of the same
+// logical component hashes APART (its dtype + raw sample bytes differ). The
+// checkpoint label is DELIBERATELY not folded in — the hash is content-only, so a
+// different checkpoint's identical stock component collides on purpose.
+//
+// We sample EVERY tensor (not a first-N subset): a UNet/CLIP LoRA bake only modifies
+// the ATTENTION projections (to_q/k/v/out, proj_in/out), which a first-32-sorted-keys
+// sample misses entirely (those are pre-attention ResBlocks) — so a sampled subset
+// would let a baked component FALSE-MATCH its clean parent (#12). The Weights are
+// host-side, so reading a 64-element head of each tensor is cheap (~ms at load).
+inline ComponentPayloadHash sampled_payload(const Weights& w) {
+    auto keys = w.keys();
+    std::sort(keys.begin(), keys.end());            // determinism across loads
+    std::string fp;
+    fp.reserve(keys.size() * 64 + 64);
+    fp += std::to_string(static_cast<int>(w.dtype()));
+    fp += ';';
+    for (const auto& k : keys) {
+        const torch::Tensor* t = w.get(k);
+        if (!t) continue;
+        fp += k; fp += ':';
+        fp += std::to_string(static_cast<int>(t->scalar_type())); fp += ':';
+        for (auto d : t->sizes()) { fp += std::to_string(d); fp += ','; }
+        fp += ';';
+        if (t->defined() && t->numel() > 0) {
+            auto head = t->flatten().slice(0, 0, std::min<int64_t>(t->numel(), 64))
+                            .contiguous();
+            fp.append(reinterpret_cast<const char*>(head.data_ptr()),
+                      static_cast<std::size_t>(head.numel() * head.element_size()));
+        }
+    }
+    return payload_hash_of(fp);
+}
 
 }  // namespace foxburrow

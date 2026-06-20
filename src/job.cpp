@@ -9,6 +9,8 @@
 #include "foxburrow/upscale_op.hpp"  // legacy UpscaleParams + run_upscale
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/stage.hpp"
+#include "foxburrow/work_queue.hpp"   // FusedGenerateJob delivers members via on_job_complete
+#include "foxburrow/cost_model.hpp"   // §7.8.6 kSdxlUnetSeedBpp for N-wide fused VRAM cost
 
 #include <algorithm>
 
@@ -319,7 +321,9 @@ GenerateJob::decompose(const StageDecomposerCtx& ctx) {
             std::string("GenerateJob::decompose: no StageDecomposer registered for family ")
             + std::string(family_to_string(family_)));
     }
-    return pipe->decompose(*this, ctx);
+    auto stages = pipe->decompose(*this, ctx);
+    for (auto& s : stages) s->set_service_tier(service_tier());   // §U.7 stamp tier onto every stage
+    return stages;
 }
 
 bool GenerateJob::decomposes() const {
@@ -363,5 +367,71 @@ foxburrow::Dispatcher* g_disp_for_gen = nullptr;
 }
 void set_dispatcher_for_generate(foxburrow::Dispatcher* d) { g_disp_for_gen = d; }
 foxburrow::Dispatcher* dispatcher_for_generate()           { return g_disp_for_gen; }
+
+// ---- FusedGenerateJob (§7.10.7 micro-batch) --------------------------------
+FusedGenerateJob::FusedGenerateJob(JobId id, ModelFamily family,
+                                   std::vector<std::shared_ptr<GenerateJob>> members)
+    : Job(std::move(id), JobKind::Generate,
+          members.empty() ? SchedulingClass::Generate : members[0]->sched_class()),
+      family_(family), members_(std::move(members)) {
+    // §U.7 the fused wrapper takes the most-urgent member tier: Free ONLY if EVERY
+    // member is free, else Premium (default) — never starve the batch below its hottest member.
+    bool all_free = !members_.empty();
+    for (const auto& m : members_)
+        if (m->service_tier() != ServiceTier::Free) { all_free = false; break; }
+    if (all_free) set_service_tier(ServiceTier::Free);
+}
+
+ModelRef FusedGenerateJob::primary_model() const {
+    return members_.empty() ? ModelRef{} : members_[0]->primary_model();
+}
+
+std::size_t FusedGenerateJob::expected_vram_cost(const Gpu& g) const {
+    if (members_.empty()) return 0;
+    // §7.8.6 N-WIDE demand: the UNet/VAE weights load ONCE (already in member[0]'s
+    // cost), but the UNet activation scales with the fused width. member[0]'s cost
+    // is weights + ONE sample's activation; add the (N-1) MARGINAL per-sample
+    // activations (≈ bytes-per-pixel × pixels, the same kSdxlUnetSeedBpp the
+    // per-stage reservation uses) so admission counts the REAL batched footprint
+    // and a fused formation can't under-admit and OOM. Only SDXL fuses (v1).
+    const std::size_t base = members_[0]->expected_vram_cost(g);
+    const auto& p = members_[0]->params();
+    const std::size_t per_sample = static_cast<std::size_t>(p.width) *
+        static_cast<std::size_t>(p.height) *
+        static_cast<std::size_t>(vram_coeff::kSdxlUnetSeedBpp);
+    return base + (members_.size() - 1) * per_sample;
+}
+
+void FusedGenerateJob::run(Gpu& g) {
+    auto* disp = dispatcher_for_generate();
+    if (!disp) {
+        for (auto& m : members_)
+            WorkQueue::instance().on_job_failed(m->id(), "FusedGenerateJob: no Dispatcher set");
+        set_state(JobState::Done);
+        return;
+    }
+    std::vector<GenerateParams> reqs;
+    reqs.reserve(members_.size());
+    for (auto& m : members_) reqs.push_back(m->params());
+
+    // ONE batched UNet+VAE pass for the whole same-signature group.
+    auto imgs = disp->generate_batch_direct(g.index(), reqs);
+
+    // Deliver each member's image to its own WS submitter (on_job_complete sets
+    // the result + publishes JobDone → result_ready).
+    for (std::size_t i = 0; i < members_.size(); ++i) {
+        if (i < imgs.size()) {
+            JobResult r;
+            r.content_type = "image/png";
+            r.bytes = foxburrow::encode_png_rgb(imgs[i].width, imgs[i].height,
+                std::span<const std::uint8_t>(imgs[i].rgb.data(), imgs[i].rgb.size()));
+            WorkQueue::instance().on_job_complete(members_[i]->id(), std::move(r));
+        } else {
+            WorkQueue::instance().on_job_failed(members_[i]->id(),
+                "fused batch produced fewer images than members");
+        }
+    }
+    set_state(JobState::Done);
+}
 
 }  // namespace foxburrow

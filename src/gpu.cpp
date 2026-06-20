@@ -257,6 +257,7 @@ void Gpu::set_active_model(std::string label) {
 void Gpu::clear_active_model() {
     std::lock_guard<std::mutex> lk(active_mu_);
     active_model_.clear();
+    current_op_.clear();
     active_since_ = {};
 }
 
@@ -269,6 +270,23 @@ double Gpu::active_model_age_s() const {
     std::lock_guard<std::mutex> lk(active_mu_);
     if (active_model_.empty()) return 0.0;
     return std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - active_since_).count();
+}
+
+void Gpu::set_current_op(std::string op) {
+    std::lock_guard<std::mutex> lk(active_mu_);
+    current_op_ = std::move(op);
+}
+
+std::string Gpu::current_op() const {
+    std::lock_guard<std::mutex> lk(active_mu_);
+    return current_op_;
+}
+
+double Gpu::current_op_running_ms() const {   // §S.3.1 wall-ms the running stage has consumed
+    std::lock_guard<std::mutex> lk(active_mu_);
+    if (current_op_.empty() || active_since_.time_since_epoch().count() == 0) return 0.0;
+    return std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - active_since_).count();
 }
 

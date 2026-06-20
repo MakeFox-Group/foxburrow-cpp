@@ -148,13 +148,14 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
         re.label   = name;
         re.bytes   = measured;
         re.pinned  = is_pinned;
-        re.unload  = [this, k]() {
+        re.unload  = [this, k]() -> bool {   // single-owner: always frees
             std::unique_lock wl(mu_);
             auto it = by_key_.find(k);
-            if (it == by_key_.end()) return;
+            if (it == by_key_.end()) return true;
             spdlog::info("UpscalerCache: registry-unload '{}'",
                          k.substr(0, k.find('|')));
             by_key_.erase(it);
+            return true;
         };
         slot.registry_token = reg->register_entry(std::move(re));
     }

@@ -28,6 +28,7 @@
 // Concurrency: thread-safe. Held by Dispatcher::Worker (one per CUDA worker),
 // looked up via Dispatcher::vram_registry(device) for cross-thread loaders.
 
+#include "foxburrow/component_id.hpp"   // §7.6.2 ComponentPayloadHash (content residency)
 #include "foxburrow/stage_peak_meter.hpp"
 
 #include <torch/torch.h>
@@ -107,6 +108,11 @@ public:
         std::string family;             // "sdxl", "zimage", "upscaler", "tagger", "bgremover", "vae_override"
         std::string subkind;            // for sdxl: "clip_l"/"clip_g"/"unet"/"vae"
         std::string label;              // human-readable id (e.g. "xavier_v10", "RealESRGAN_x2plus")
+        // §7.6.2 content-residency identity: a (sampled) content hash of this
+        // component's bytes. Two checkpoints' CLIP-L share a payload iff byte-
+        // identical (the stock CLIP case), so a switch only transfers the
+        // components whose payload isn't already resident. Zero = not computed.
+        ComponentPayloadHash payload{};
         std::size_t bytes = 0;          // measured at register
         std::chrono::steady_clock::time_point loaded_at;
         std::chrono::steady_clock::time_point last_used;
@@ -120,7 +126,12 @@ public:
         // (most jobs use no LoRA), so a rarely-reused LoRA must not keep
         // a hot UNet's neighbour resident.
         double evict_priority = 1.0;
-        std::function<void()> unload;   // called by registry on eviction
+        // Called by the registry on eviction/unload. RETURNS true iff it physically
+        // released the storage (safe for the registry to erase the entry + debit
+        // resident_bytes_); false iff a still-shared content-addressed module declined
+        // to free (the registry must KEEP the entry tracked). Simple single-owner hooks
+        // always return true.
+        std::function<bool()> unload;
     };
 
     // Snapshot used by /vram and /gpus.
@@ -129,6 +140,7 @@ public:
         std::string   family;
         std::string   subkind;
         std::string   label;
+        ComponentPayloadHash payload;   // §7.6.2 content-residency identity
         std::size_t   bytes;
         double        age_s;
         double        idle_s;
@@ -311,18 +323,6 @@ public:
 
     // Current resident-byte total (sum of all entries on this device).
     std::size_t bytes_resident() const;
-
-    // Bytes of resident state that an incoming request for `checkpoint_label`
-    // could reuse (zero PCIe reload). Counts:
-    //   - any SDXL component whose label matches checkpoint_label
-    //     (CLIP-L, CLIP-G, UNet, embedded VAE for this exact checkpoint)
-    //   - any standalone VAE (family="vae", subkind="standalone") — these
-    //     are operator-configured overrides shared across all SDXL
-    //     checkpoints, so they help every SDXL request regardless of
-    //     which checkpoint first loaded them
-    // This is the "byte-weighted locality score" the Scheduler uses to
-    // pick a worker. Higher = more PCIe transactions avoided.
-    std::size_t resident_bytes_for_sdxl(const std::string& checkpoint_label) const;
 
     // Generic single-cache locality: bytes of an entry matching the given
     // (family, label) — used for upscalers/taggers/bgremovers where each

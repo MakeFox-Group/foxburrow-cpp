@@ -5,17 +5,59 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage_decomposer.hpp"
+#include "foxburrow/pipeline.hpp"        // §7.10.7 generate_params_can_batch (fusion predicate)
+#include "foxburrow/dispatcher.hpp"      // per-GPU batch_max (INI fuse-width cap)
+#include "foxburrow/cost_model.hpp"      // §7.8.6 kSdxlUnetSeedBpp (per-sample activation)
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/broker.hpp"          // §7.10 speculation pre-warm decision
+#include "foxburrow/vram_registry.hpp"   // per-GPU residency for the prewarm tick
+#include "foxburrow/ready_pool.hpp"      // §7.2.1 shared-pool vs local stage policy
+#include "foxburrow/tail_drain.hpp"      // §7.8.2.2 tail component-group drains
 
 #include <spdlog/spdlog.h>
 
+#include <chrono>
+#include <unordered_map>
+#include <unordered_set>
 #include <variant>
 
 namespace foxburrow {
 
+namespace {
+// §S.2.2 FeasibilityPredicate for the stage-pool-exec DagAcceptGate (LIVE — run_stage_pool_tick is
+// the only execution path post all-stage-mobility cutover). Checks the
+// REAL admission constraints: per-card op-deny (gpu_op_allowed) + quarantine (online / not
+// defragging) + byte-fit-after-eviction (footprint <= reclaimable). Per-D evictable tiers are a
+// switch-cost-residency refinement; this uses the full reclaimable as the admission denominator.
+struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
+    // §S.2.2 real feasibility: capability (deny_ops) + quarantine (online / not defragging) +
+    // byte-fit-after-eviction (the stage's VRAM footprint <= the GPU's reclaimable bytes =
+    // available + non-pinned resident). Per-D evictable tiers are a switch-cost-residency
+    // refinement; this uses the full reclaimable as the admission denominator. Replaces the
+    // op-deny-only stub so the whole-DAG ACCEPT pins to a GPU that actually FITS and rejects
+    // a job too large for any card (cold_infeasible).
+    bool stage_feasible_at_D(const foxburrow::Stage& s, int gpu_index, int /*D*/) const override {
+        if (!foxburrow::gpu_op_allowed(gpu_index, std::string(s.op_tag()))) return false;
+        if (!foxburrow::Gpus::initialised()
+            || gpu_index < 0
+            || gpu_index >= static_cast<int>(foxburrow::Gpus::instance().count())) return false;
+        auto& g = foxburrow::Gpus::instance()[gpu_index];
+        if (g.power_status() != foxburrow::Gpu::Power::Online) return false;
+        if (g.defragging()) return false;
+        if (auto* reg = foxburrow::vram_registry_for(g.device())) {
+            const std::size_t cost = s.expected_vram_cost(g);
+            if (cost > 0 && cost > reg->reclaimable_bytes()) return false;
+        }
+        return true;
+    }
+};
+}  // namespace
+
 SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
-                                 std::chrono::seconds reap_ttl)
-    : events_(events), bus_(bus), reap_ttl_(reap_ttl)
+                                 std::chrono::seconds reap_ttl,
+                                 std::chrono::seconds stall_deadline)
+    : events_(events), bus_(bus), reap_ttl_(reap_ttl),
+      stall_deadline_(stall_deadline)
 {
     if (Gpus::initialised()) {
         for (std::size_t i = 0; i < Gpus::instance().count(); ++i) {
@@ -23,6 +65,42 @@ SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
                 Gpus::instance()[static_cast<int>(i)], bus_));
         }
     }
+    accept_pins_.assign(runners_.size(), 0);   // §B2 per-GPU accept-counter (driver-loop-only access)
+    // §S.2 stage-pool-exec: the whole-DAG ACCEPT gate over the real feasibility predicate.
+    // num_gpus = runner count; stages_of returns the job's WHOLE DAG.
+    // The old F2 re-float bond is subsumed by the per-tick place()-over-all_claimable() residency
+    // re-evaluation + the urgency forced-ladder, so progress_bond.hpp is unwired. F3 soft-pin = the
+    // provisional reservation whose firm_pin marks the soft->hard boundary at CLAIM.
+    feasibility_ = std::make_unique<DriverFeasibilityPredicate>();
+    accept_gate_ = std::make_unique<DagAcceptGate>(
+        *feasibility_, static_cast<int>(runners_.size()),
+        [](const JobId& jid) {
+            // §S.2.2 the WHOLE DAG (all stages of the job), so the home-GPU pin is chosen on
+            // the feasibility of EVERY stage incl. the expensive denoise — not just the cheap
+            // head stage that happens to be ready first.
+            return WorkQueue::instance().stages_of(jid);
+        },
+        [this](int g) -> std::size_t {   // §S.2.1 / §B2-VRAM per-GPU VRAM PRESSURE -> least-pressured home
+            if (!(foxburrow::Gpus::initialised()
+                  && g >= 0 && g < static_cast<int>(foxburrow::Gpus::instance().count())))
+                return 0;
+            auto& gpu = foxburrow::Gpus::instance()[g];
+            // LOADED pressure: VRAM already committed (running + resident). available_bytes() is the
+            // honest floor (fresh cudaMemGetInfo), so a GPU running ONE heavy 1024^2 denoise reads as
+            // heavily loaded even though its stage COUNT is 1 — the count-blind load piled jobs onto a
+            // filling GPU and deadlocked it (B2). used = ceil - available so the most-free GPU wins.
+            std::size_t used = 0;
+            if (auto* reg = foxburrow::vram_registry_for(gpu.device())) {
+                const std::size_t avail = reg->available_bytes();
+                constexpr std::size_t CEIL = static_cast<std::size_t>(64) << 30;   // 64 GiB > any card
+                used = (avail != SIZE_MAX && CEIL > avail) ? (CEIL - avail) : 0;
+            }
+            // ACCEPTED-but-not-yet-resident pressure: a just-accepted job's model isn't loaded yet, so
+            // `used` can't see it — estimate each as ~6 GiB so two heavy accepts don't both pick one home.
+            const std::size_t accepted = (g < static_cast<int>(accept_pins_.size()) && accept_pins_[g] > 0)
+                ? static_cast<std::size_t>(accept_pins_[g]) * (static_cast<std::size_t>(6) << 30) : 0;
+            return used + accepted;
+        });
 }
 
 SchedulerDriver::~SchedulerDriver() {
@@ -64,17 +142,127 @@ void SchedulerDriver::loop() {
     // Wake at least this often even with no events so reap_terminal() runs
     // on a steady cadence; real work still wakes us immediately via wake().
     constexpr std::chrono::seconds kReapInterval{5};
+    bool fusion_pending = false;   // a sub-cap fusion group is accumulating peers
     while (!stop_.load(std::memory_order_acquire)) {
         {
             std::unique_lock lk(mu_);
-            cv_.wait_for(lk, kReapInterval, [this] {
+            // While a fusion group is inside its batch_window_ms, re-check every
+            // 20ms so it fires promptly once the window elapses; else steady cadence.
+            const auto timeout = fusion_pending
+                ? std::chrono::milliseconds(20)
+                : std::chrono::duration_cast<std::chrono::milliseconds>(kReapInterval);
+            cv_.wait_for(lk, timeout, [this] {
                 return wake_pending_.exchange(false, std::memory_order_acq_rel)
                     || stop_.load(std::memory_order_acquire);
             });
             if (stop_.load(std::memory_order_acquire)) break;
         }
+        fusion_pending = false;
 
         auto& wq = WorkQueue::instance();
+        // §7.10.7 batch window: hold a generate job for up to batch_window_ms so
+        // compatible peers can arrive and fuse with it (operator-tunable in
+        // [defaults]/[GPU-<uuid>]; 0 = no wait, fusion is then opportunistic-only).
+        auto* g_disp = foxburrow::dispatcher_for_generate();
+        const int window_ms = g_disp ? g_disp->defaults().batch_window_ms : 0;
+        auto job_wait_ms = [](const std::shared_ptr<Job>& j) -> double {
+            auto sa = j->timings().submitted_at;
+            if (sa.time_since_epoch().count() == 0) return 1e9;   // unknown → already "old"
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - sa).count();
+        };
+
+        // §7.10.7 MICRO-BATCH COALESCING: group pending generates into FUSABLE sets
+        // and run each set through ONE batched UNet+VAE pass (FusedGenerateJob), so
+        // the fused members never decompose into N separate Stage DAGs. Grouping uses
+        // the AUTHORITATIVE generate_params_can_batch() predicate — the exact same
+        // §7.10.7 rules the executor's batched forward enforces (model/dims/steps/
+        // sampler/scheduler/prediction/zsnr/vae-tiles/lora-stack/vae-override must all
+        // match; per-sample seed/prompt/cfg may differ) — NOT a loose string. Only
+        // SDXL fuses in v1. Members placed into a fused set are set Running so they
+        // leave jobs_needing_decomposition; singletons fall through to normal stages.
+        if (broker_instance().config().fusion_enabled) {
+            std::vector<std::vector<std::shared_ptr<GenerateJob>>> groups;
+            for (auto& j : wq.jobs_needing_decomposition()) {
+                auto gj = std::dynamic_pointer_cast<GenerateJob>(j);
+                if (!gj) continue;
+                bool placed = false;
+                for (auto& grp : groups) {
+                    if (grp[0]->family() == gj->family() &&
+                        grp[0]->pinned_gpu() == gj->pinned_gpu() &&   // can't fuse across pins
+                        foxburrow::generate_params_can_batch(
+                            gj->family(), grp[0]->params(), gj->params())) {
+                        grp.push_back(gj);
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) groups.push_back({gj});
+            }
+            for (auto& members : groups) {
+                if (members.size() < 2) continue;             // nothing to fuse
+
+                // §7.8.6 the fuse width is VRAM-bounded on the TARGET card, so choose
+                // that card first: honor a pin, else probe-place a single member.
+                int gpu = members[0]->pinned_gpu().value_or(-1);
+                if (gpu < 0) {
+                    auto probe = scheduler_.place(*members[0]);
+                    auto* ppl = std::get_if<Placement>(&probe);
+                    if (!ppl || ppl->gpu_index < 0) continue;  // can't place even one
+                    gpu = ppl->gpu_index;
+                }
+                if (gpu < 0 || gpu >= static_cast<int>(runners_.size())) continue;
+
+                // §7.10.7 + §7.8.6 fuse width on THIS card, bounded by BOTH:
+                //   • the PER-GPU operator cap — INI batch_max (default 1 = fusion off
+                //     until an operator opts in; per-[GPU-<uuid>] override honored),
+                //   • the REAL free VRAM ÷ REAL per-sample activation (so a fused
+                //     formation is admitted only at a width the card can hold),
+                //   • the kMaxFusedWidth hard ceiling.
+                int op_cap = 1;
+                if (g_disp) op_cap = g_disp->gpu_config(gpu).batch_max.value_or(g_disp->defaults().batch_max);
+
+                // §7.10.7 BATCH WINDOW: if this group could still grow (below the
+                // per-GPU cap) and its oldest member is still inside batch_window_ms,
+                // DEFER — give compatible peers time to arrive and join one batch
+                // rather than dispatching a narrow batch now.
+                if (window_ms > 0 && static_cast<int>(members.size()) < op_cap) {
+                    double oldest = 0.0;
+                    for (auto& m : members) oldest = std::max(oldest, job_wait_ms(m));
+                    if (oldest < window_ms) { fusion_pending = true; continue; }
+                }
+                // Candidate width: group size capped by the per-GPU operator cap +
+                // the hard ceiling. The REAL VRAM bound is then enforced by place()
+                // below — FusedGenerateJob::expected_vram_cost is N-wide (weights once
+                // + N marginal activations), so the VRAM ledger admits only a width
+                // that actually fits; we shrink to the widest that places.
+                std::size_t Wmax = std::min<std::size_t>({ members.size(),
+                    static_cast<std::size_t>(std::max(1, op_cap)),
+                    static_cast<std::size_t>(foxburrow::kMaxFusedWidth) });
+
+                std::shared_ptr<FusedGenerateJob> fused;
+                int placed_gpu = -1;
+                for (std::size_t W = Wmax; W >= 2; --W) {
+                    std::vector<std::shared_ptr<GenerateJob>> sub(
+                        members.begin(), members.begin() + static_cast<long>(W));
+                    auto cand = std::make_shared<FusedGenerateJob>(
+                        "fused-" + sub[0]->id(), sub[0]->family(), sub);
+                    cand->set_pinned_gpu(gpu);
+                    auto decision = scheduler_.place(*cand);
+                    if (auto* pl = std::get_if<Placement>(&decision);
+                        pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size())) {
+                        fused = cand; placed_gpu = pl->gpu_index; members.resize(W); break;
+                    }
+                }
+                if (!fused) continue;   // even width-2 won't fit → no fusion, decompose normally
+
+                for (auto& m : members) m->set_state(JobState::Running);  // leave decomposition
+                fused->set_state(JobState::Assigned);
+                spdlog::info("[batch] fusing {} can_batch generates on cuda:{} (op_cap={})",
+                             members.size(), placed_gpu, op_cap);
+                runners_[placed_gpu]->push(std::move(fused));
+            }
+        }
 
         // Composite Jobs that need decomposition into a Stage DAG.
         // Per ARCHITECTURE.md §1.7 + §1.8: when a Generate (composite)
@@ -85,6 +273,14 @@ void SchedulerDriver::loop() {
         for (auto& j : wq.jobs_needing_decomposition()) {
             std::shared_ptr<StageDecomposer> pipe;
             auto* gj = dynamic_cast<GenerateJob*>(j.get());
+            // §7.10.7 batch window: hold a generate job for batch_window_ms before
+            // decomposing it solo, so compatible peers can still arrive and fuse
+            // with it instead of it dispatching as a width-1 batch.
+            if (gj && window_ms > 0 && broker_instance().config().fusion_enabled
+                && job_wait_ms(j) < window_ms) {
+                fusion_pending = true;
+                continue;
+            }
             if (gj) {
                 pipe = StageDecomposerRegistry::instance().for_family(gj->family());
             }
@@ -108,7 +304,19 @@ void SchedulerDriver::loop() {
         }
 
         // Atomic Jobs that need placement.
-        for (auto& j : wq.jobs_needing_placement()) {
+        // §7.3 per-tick solve: place in cross-job priority order — forced-first,
+        // then two-phase-urgency descending — under one T_tick, so under GPU
+        // contention the most-urgent (premium-tier) job claims the scarce idle
+        // card first. Per-GPU value() argmax (residency/speed/spill) stays in place().
+        auto atomic_pending = wq.jobs_needing_placement();
+        std::stable_sort(atomic_pending.begin(), atomic_pending.end(),
+            [&](const std::shared_ptr<Job>& a, const std::shared_ptr<Job>& b) {
+                const auto ua = broker_instance().urgency(job_wait_ms(a), a->service_tier());
+                const auto ub = broker_instance().urgency(job_wait_ms(b), b->service_tier());
+                if (ua.force != ub.force) return ua.force;   // forced classes first
+                return ua.bonus_ms > ub.bonus_ms;            // then urgency descending
+            });
+        for (auto& j : atomic_pending) {
             auto decision = scheduler_.place(*j);
             if (auto* p = std::get_if<Placement>(&decision)) {
                 j->set_state(JobState::Assigned);
@@ -121,6 +329,13 @@ void SchedulerDriver::loop() {
                         "no runner for gpu " + std::to_string(p->gpu_index));
                 }
             } else if (auto* r = std::get_if<RejectReason>(&decision)) {
+                if (r->transient) {
+                    // One-task-per-GPU: no free card right now. Leave the job
+                    // needing placement and retry on the next GpuReady/tick — do
+                    // NOT fail it out (it's placeable, just not this instant).
+                    spdlog::debug("scheduler: job {} deferred: {}", j->id(), r->text);
+                    continue;
+                }
                 // Not placeable on this burrow. FAIL it immediately (no
                 // delay, no silent drop) so makefoxsrv is told and can
                 // re-route to a different burrow. on_job_failed publishes
@@ -131,37 +346,187 @@ void SchedulerDriver::loop() {
             }
         }
 
-        // Stages whose inputs are satisfied.
-        for (auto& s : wq.ready_stages()) {
-            auto decision = scheduler_.place(*s);
-            if (auto* p = std::get_if<Placement>(&decision)) {
-                s->set_state(StageState::Assigned);
-                events_.publish(StageAssigned{
-                    s->id(), s->job_id(), p->gpu_index});
-                if (p->gpu_index >= 0
-                    && p->gpu_index < static_cast<int>(runners_.size())) {
-                    runners_[p->gpu_index]->push(s);
-                } else {
-                    wq.on_stage_failed(s->id(),
-                        "no runner for gpu " + std::to_string(p->gpu_index));
-                }
-            } else if (auto* r = std::get_if<RejectReason>(&decision)) {
-                // Not placeable on this burrow. Fail the stage immediately;
-                // on_stage_failed cascades to JobFailed so makefoxsrv re-routes
-                // the whole job to a different burrow (no delay, no hang).
-                spdlog::warn("scheduler driver: stage {} not placeable: {}",
-                              s->id(), r->text);
-                wq.on_stage_failed(s->id(), r->text);
-            }
+        // §S.2 stage-pool-exec is the ONLY stage-execution path: lazy whole-DAG ACCEPT,
+        // the per-burrow ReadyPool (ALL stage types — head/denoise/tail), residency-aware
+        // CLAIM-drain, and TailDrain. The legacy push-style ready-stage loop and its opt-in
+        // flag were removed 2026-06-20 (all-stage intra-burrow mobility pivot, §S.1.6).
+        run_stage_pool_tick(wq);
+
+        // §7.10 SPECULATION pre-warm EXECUTION lives in the status tick
+        // (http_server StatusBroadcaster::loop), which has the dispatcher/registry
+        // needed to resolve the model family and submit the synthetic warm job.
+
+        // §7.2.2 ACCEPT/CLAIM gate cleanup: release the accept-gate entry for every
+        // terminal job so states_ can't grow unbounded (the audit's gate-leak fix).
+        // Bounded — terminal jobs live only until reap_terminal() below removes them;
+        // release() is an idempotent erase, so re-visiting an already-freed key no-ops.
+        {
+            auto& gate = broker_instance().accept_gate();
+            for (auto st : {JobState::Done, JobState::Failed, JobState::Cancelled})
+                for (auto& j : wq.list_jobs(st))
+                    gate.release(std::hash<std::string>{}(j->id()));
         }
 
         // Reclaim terminal jobs + their stages + StageBus slots once they
         // have aged past the metadata TTL (bounds jobs_/stages_/slots_).
         wq.reap_terminal(reap_ttl_);
+        // Force-fail jobs wedged in Assigned/Running past the deadline so a
+        // hung stage can't leak its main_lane slot for process life (the
+        // "stuck Maltose 0%" symptom). Logged so the recovery is visible.
+        if (const std::size_t reaped = wq.reap_stalled(stall_deadline_)) {
+            spdlog::warn("scheduler driver: stall watchdog force-failed {} "
+                         "wedged job(s) (deadline {}s) — lane(s) released",
+                         reaped, stall_deadline_.count());
+        }
         // Drop demand labels whose window has fully expired (bounds q_).
         DemandTracker::instance().prune_all();
     }
     spdlog::info("scheduler driver: stopped");
 }
+
+
+// §S.2 stage-pool-exec tick — the LIVE, only execution path (the all-stage-mobility cutover removed
+// the push loop). Lazy whole-DAG ACCEPT per a ready stage's parent job (-> one home GPU pin for
+// latent-locality), role-partition (Head + Denoise -> ReadyPool [all-stage mobile, placed residency-
+// aware by the CLAIM-drain below], TailDrain -> TailDrainGrouper [component-grouped, residency-placed],
+// Atomic -> local-staple on home), CLAIM-drain each GPU (epoch-guarded CAS), then flush tail buckets.
+// The ACCEPT FeasibilityPredicate does op-deny + quarantine + byte-fit-after-eviction (full reclaimable
+// as the denominator; the §7.4.1 per-D evictable tiers are the switch-cost-residency refinement, still
+// deferred). attempt_epoch = enqueued_epoch is an intra-burrow arbitration counter (which GPU pulls a
+// pooled stage); the bot's cross-host exactly-once / double-denoise fence is g_claim_fence (full
+// Epoch{gen,seq}). soft VRAM reservation: firm_pin marks the boundary.
+void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
+    // §S.2 withdraw-on-terminal: a job that went Done/Failed/Cancelled (or was reaped) must not
+    // leave orphaned pooled denoise stages / tail buckets / a stale home pin behind (pool leak).
+    for (const auto& jid : ready_pool_.pooled_jobs()) {
+        auto pj = wq.get_job(jid);
+        if (!pj || pj->state() == JobState::Done || pj->state() == JobState::Failed
+                || pj->state() == JobState::Cancelled) {
+            for (const auto& sid : ready_pool_.withdraw_job(jid))
+                events_.publish(StageWithdrawn{sid, jid});
+            tail_grouper_.drop_job(jid);
+            if (pj) {
+                const int h = pj->home_gpu();
+                if (h >= 0 && !pj->pin_firmed() && h < static_cast<int>(accept_pins_.size()))
+                    accept_pins_[h]--;   // §B2 accepted but never firmed -> undo the accept bump
+                pj->release_pin();
+            }
+        }
+    }
+
+    for (auto& s : wq.ready_stages()) {
+        // §S.2 Finding-4: ready_stages() is a snapshot taken this tick; an ACCEPT failure below cascade-
+        // fails the WHOLE job, so a later sibling in this same snapshot may already be non-Ready / its job
+        // terminal. Skip it, else we re-ACCEPT a dead job and churn admit/withdraw + spurious StageFailed.
+        if (s->state() != StageState::Ready) continue;
+        auto pj = wq.get_job(s->job_id());
+        if (!pj || pj->state() == JobState::Failed || pj->state() == JobState::Cancelled
+                || pj->state() == JobState::Done) continue;
+        if (pj->home_gpu() < 0) {                       // §S.2.2 ACCEPT whole DAG -> one home GPU
+            auto dec = accept_gate_->try_accept(pj->id(), /*demotion_D=*/0);
+            if (dec.accepted) {
+                pj->set_home_gpu(dec.home_gpu);
+                if (dec.home_gpu >= 0 && dec.home_gpu < static_cast<int>(accept_pins_.size()))
+                    ++accept_pins_[dec.home_gpu];   // §B2 immediate accept bump (no head->denoise gap)
+                events_.publish(JobAssigned{pj->id(), dec.home_gpu});
+                events_.publish(JobAccepted{pj->id(), dec.home_gpu});
+            } else {
+                wq.on_stage_failed(s->id(), "accept: " + dec.reject_cause);
+                continue;
+            }
+        }
+        const int home = pj->home_gpu();
+        const auto cg  = component_group(s->model_ref().label);
+        switch (classify_stage(s->op_tag())) {
+            case StageRole::Head:        // §S.1.6 all-stage mobility: head joins the pool (residency-placed)
+            case StageRole::Denoise:
+                ready_pool_.admit(s, s->job_id(), cg, home);
+                break;
+            case StageRole::TailDrain:
+                // §S.2.4 mark Assigned so this stage leaves ready_stages() immediately. Otherwise it
+                // re-appears every tick and is enqueued into the grouper bucket repeatedly, and the
+                // flush then runs the SAME tail stage N times (the 2nd+ run hits the freed latent →
+                // "Expected a proper Tensor but got None"). Head/Atomic already do this on push.
+                s->set_state(StageState::Assigned);
+                tail_grouper_.enqueue(s, cg);
+                break;
+            default:                                    // Atomic (single-stage whole-job): local-staple on home
+                if (home >= 0 && home < static_cast<int>(runners_.size())) {
+                    s->set_state(StageState::Assigned);
+                    runners_[home]->push(s);
+                } else {                                // §S.2 Finding-5: unroutable home (gpu-count drift) ->
+                    wq.on_stage_failed(s->id(),         // fail it, don't silently re-loop until the 300s watchdog.
+                                       "stage-pool: unroutable home gpu " + std::to_string(home));
+                }
+                break;
+        }
+    }
+
+    // §S.2.3 residency-aware CLAIM-drain: place EACH pooled stage (head + denoise; tails drain
+    // residency-aware in the tail-flush below, not via the pool) on its value()-argmax FREE feasible
+    // GPU (scheduler_.place prices warm-model affinity, transfer, and eviction), then the burrow-local
+    // epoch CAS commits it. A transient reject (best GPU busy) leaves the stage Pooled; place()
+    // re-evaluates next tick so it tracks the current best free card.
+    for (auto& ps : ready_pool_.all_claimable()) {
+        if (!ps.stage) continue;
+        auto decision = scheduler_.place(*ps.stage);
+        auto* pl = std::get_if<Placement>(&decision);
+        if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) continue;
+        const int g = pl->gpu_index;
+        if (ready_pool_.try_claim(ps.stage->id(), ps.enqueued_epoch, g)) {
+            if (auto cj = wq.get_job(ps.job_id)) {                      // soft -> hard at first CLAIM
+                const int h = cj->home_gpu();
+                if (cj->firm_pin() && h >= 0 && h < static_cast<int>(accept_pins_.size()))
+                    --accept_pins_[h];   // §B2 first CLAIM firms the pin -> undo the accept bump
+            }
+            ps.stage->set_state(StageState::Assigned);
+            runners_[g]->push(ps.stage);
+            events_.publish(StageAssigned{ps.stage->id(), ps.job_id, g});
+            events_.publish(StageClaimed{ps.stage->id(), ps.job_id, g, ps.enqueued_epoch});
+            ready_pool_.withdraw(ps.stage->id());
+        }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+
+    for (auto& bucket : tail_grouper_.drainable(now)) {                      // §S.2.4 tail-flush (GPU-agnostic)
+        // §S.2.4 all-stage mobility: PLACE the grouped tail drain residency-aware (onto the GPU that
+        // already holds the tail component — a VAE-warm sibling), NOT the denoise home. The small-VRAM
+        // VAE-evict fix: don't reload/evict a UNet to decode locally when a peer has the VAE warm.
+        Stage* lead = nullptr;
+        for (auto& s : bucket) {
+            if (!s) continue;
+            const auto st = s->state();
+            if (st == StageState::Done || st == StageState::Failed || st == StageState::Cancelled) continue;
+            lead = s.get(); break;
+        }
+        if (!lead) continue;
+        int dst = -1;
+        auto decision = scheduler_.place(*lead);
+        if (auto* pl = std::get_if<Placement>(&decision);
+            pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size()))
+            dst = pl->gpu_index;
+        if (dst < 0) {   // all cards busy -> queue the bucket on the lead job's home (always a valid card)
+            auto lj = wq.get_job(lead->job_id());
+            dst = (lj && lj->home_gpu() >= 0 && lj->home_gpu() < static_cast<int>(runners_.size()))
+                ? lj->home_gpu() : 0;
+        }
+        events_.publish(TailDrainReady{component_group(lead->model_ref().label), dst});
+        for (auto& s : bucket) {
+            if (!s) continue;
+            // §S.2 Finding-1: the job may have gone terminal (WS/REST cancel, GpuOffline) DURING the
+            // coalesce window. A terminal stage left in this bucket must NOT run — its latent may be
+            // freed -> "Expected a proper Tensor but got None" (same crash class as the tail-dup bug).
+            const auto st = s->state();
+            if (st == StageState::Done || st == StageState::Failed || st == StageState::Cancelled) continue;
+            s->set_state(StageState::Assigned);
+            runners_[dst]->push(s);
+        }
+    }
+}
+
+namespace { SchedulerDriver* g_sched_driver = nullptr; }
+void set_scheduler_driver_instance(SchedulerDriver* d) { g_sched_driver = d; }
+SchedulerDriver* scheduler_driver_instance() { return g_sched_driver; }
 
 }  // namespace foxburrow

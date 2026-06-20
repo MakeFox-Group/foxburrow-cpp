@@ -433,6 +433,79 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
     return reaped;
 }
 
+std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
+    if (deadline <= std::chrono::seconds::zero()) return 0;
+    struct Reaped {
+        JobId                id;
+        std::string          error;
+        std::vector<StageId> stages;     // ids to clear_stages + StageCancel
+    };
+    std::vector<Reaped> reaped;
+    EventBus*           bus = nullptr;
+    foxburrow::StageBus* sb = nullptr;
+    {
+        std::lock_guard lk(mu_);
+        bus = bus_;
+        sb  = stage_bus_;
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& [id, job] : jobs_) {
+            const JobState st = job->state();
+            // Only jobs the runner currently "owns" can stall mid-execution.
+            if (st != JobState::Running && st != JobState::Assigned) continue;
+            const auto& t = job->timings();
+            // Effective start: prefer the moment work actually began; fall
+            // back to assignment, then submission, so a job wedged before its
+            // first stage ran (started_at still epoch) is still caught.
+            auto start = t.started_at;
+            if (start == std::chrono::steady_clock::time_point{}) start = t.assigned_at;
+            if (start == std::chrono::steady_clock::time_point{}) start = t.submitted_at;
+            if (start == std::chrono::steady_clock::time_point{}) continue;  // unstamped
+            if ((now - start) < deadline) continue;
+
+            Reaped r;
+            r.id    = id;
+            r.error = "stall watchdog: job non-terminal for > "
+                    + std::to_string(deadline.count())
+                    + "s (no stage emitted a terminal)";
+            // Cascade-cancel its not-yet-terminal Stages (mirrors cancel()).
+            auto sit = stages_by_job_.find(id);
+            if (sit != stages_by_job_.end()) {
+                for (const auto& sid : sit->second) {
+                    auto s = stages_.find(sid);
+                    if (s == stages_.end()) continue;
+                    const auto sst = s->second.stage->state();
+                    if (sst != StageState::Done
+                        && sst != StageState::Failed
+                        && sst != StageState::Cancelled) {
+                        s->second.stage->set_state(StageState::Cancelled);
+                    }
+                }
+                r.stages = sit->second;   // copy: needed after we drop the lock
+            }
+            job->set_error(r.error);
+            job->set_state(JobState::Failed);     // stamps completed_at → reap_terminal cleans it later
+            reaped.push_back(std::move(r));
+        }
+    }
+    // Outside the lock (StageBus + EventBus both take their own): wake any
+    // runner parked in take() on a reaped slot, then publish the terminals.
+    // Order matters — clear_stages first so the parked consumer is already
+    // unwinding by the time downstream JobFailed handlers run.
+    if (sb) {
+        for (const auto& r : reaped) sb->clear_stages(r.stages);
+    }
+    if (bus) {
+        for (auto& r : reaped) {
+            const ErrorClass ec = classify_error(r.error);
+            bus->publish(JobFailed{r.id, r.error, ec});
+            for (const auto& sid : r.stages) {
+                bus->publish(StageCancelled{sid, r.id});
+            }
+        }
+    }
+    return reaped.size();
+}
+
 std::size_t WorkQueue::job_count() const {
     std::lock_guard lk(mu_);
     return jobs_.size();

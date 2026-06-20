@@ -243,6 +243,15 @@ public:
     // the on-demand metadata detail endpoint.
     std::optional<ModelEntry> find_by_hash(std::string_view hash) const;
 
+    // Read / write an arbitrary persisted extra for a file in its per-directory
+    // .fpcache (the same store sha256 / predict live in). Used to persist the
+    // §7.6.2 per-component payload hashes so a cold reload / restart reads them
+    // instead of recomputing. Keyed by basename within the file's directory.
+    std::optional<std::string> file_extra(const std::filesystem::path& file,
+                                          const std::string& key);
+    void set_file_extra(const std::filesystem::path& file,
+                        const std::string& key, const std::string& value);
+
     // Block until the entry at `path` is Ready or Failed, or `timeout` elapses.
     // If the entry isn't in the registry, returns nullopt.
     std::optional<ModelEntry> await_ready(const std::filesystem::path& path,

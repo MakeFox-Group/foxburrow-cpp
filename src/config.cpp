@@ -169,12 +169,17 @@ void compute_derived_caps(GpuConfig& g) {
             g.capabilities_derived.insert("flux2_hires");
         }
     }
-    if (allows({"clip_l_encode", "unet_sample", "vae_decode"})) {
-        g.capabilities_derived.insert("sd15");
-        if (allows({"vae_encode", "esrgan", "bicubic"})) {
-            g.capabilities_derived.insert("sd15_hires");
-        }
-    }
+    // SD15 is a documented PLACEHOLDER — no SD15Pipeline ships (the dispatcher pipeline factory has only
+    // SDXL/ZImage/Flux2; model.hpp: SD15 "not hosted on burrows today"). Deriving the sd15 cap from the
+    // op-set advertised a family the daemon can't run, so the bot routed SD15 jobs (e.g. EasyFluffV11.2)
+    // here and they failed at the runner with "no pipeline for family sd15". Don't advertise what we
+    // can't execute. RE-ENABLE this block when SD15Pipeline lands in the dispatcher factory.
+    // if (allows({"clip_l_encode", "unet_sample", "vae_decode"})) {
+    //     g.capabilities_derived.insert("sd15");
+    //     if (allows({"vae_encode", "esrgan", "bicubic"})) {
+    //         g.capabilities_derived.insert("sd15_hires");
+    //     }
+    // }
     if (gpu_allows_op(g, "esrgan"))      g.capabilities_derived.insert("upscale");
     if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tag");
     if (gpu_allows_op(g, "tag"))         g.capabilities_derived.insert("tags"); // legacy plural
@@ -510,18 +515,18 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     }
 
     if (auto* s = find_section(ini, "scheduler")) {
-        c.scheduler.w_transfer = get_or<double>(*s, "w_transfer", c.scheduler.w_transfer);
-        c.scheduler.w_evict    = get_or<double>(*s, "w_evict",    c.scheduler.w_evict);
-        c.scheduler.w_resident = get_or<double>(*s, "w_resident", c.scheduler.w_resident);
-        c.scheduler.w_shared   = get_or<double>(*s, "w_shared",   c.scheduler.w_shared);
-        c.scheduler.w_health   = get_or<double>(*s, "w_health",   c.scheduler.w_health);
-        c.scheduler.w_thermal  = get_or<double>(*s, "w_thermal",  c.scheduler.w_thermal);
-        c.scheduler.w_load     = get_or<double>(*s, "w_load",     c.scheduler.w_load);
-        c.scheduler.w_node_affinity =
-            get_or<double>(*s, "w_node_affinity", c.scheduler.w_node_affinity);
-        c.scheduler.w_frag = get_or<double>(*s, "w_frag", c.scheduler.w_frag);
+        // (legacy Σweight scoring knobs removed — placement is value()-argmax now)
         c.scheduler.metadata_ttl_seconds =
             get_or<int>(*s, "metadata_ttl_seconds", c.scheduler.metadata_ttl_seconds);
+        c.scheduler.job_stall_deadline_seconds =
+            get_or<int>(*s, "job_stall_deadline_seconds",
+                        c.scheduler.job_stall_deadline_seconds);
+        {
+            auto v = get_or<std::string>(*s, "use_predicted_free_ms", "false");
+            c.scheduler.use_predicted_free_ms = (v == "true" || v == "1" || v == "on" || v == "yes");
+        }
+        c.scheduler.imminent_free_wait_ms =
+            get_or<double>(*s, "imminent_free_wait_ms", c.scheduler.imminent_free_wait_ms);
     }
 
     for (auto [name, sptr] : find_sections_with_prefix(ini, "GPU-")) {

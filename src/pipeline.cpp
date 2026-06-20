@@ -256,10 +256,14 @@ std::string canonical_stack_sig(const std::vector<LoraRequest>& loras) {
 
 std::string baked_label(const std::string& stem, const std::string& sig) {
     if (sig.empty()) return stem;
-    std::uint32_t h = 2166136261u;            // FNV-1a (stable across runs)
-    for (unsigned char c : sig) { h ^= c; h *= 16777619u; }
-    char hx[20];
-    std::snprintf(hx, sizeof(hx), "#bake=%08x", h);
+    // FNV-1a 64-bit (stable across runs). 64 bits, not 32 (#20): a 32-bit digest
+    // birthday-collides at ~65k distinct stacks → two different LoRA stacks could alias
+    // to one baked cache entry and serve the WRONG baked checkpoint. 64 bits makes that
+    // astronomically unlikely for any realistic number of distinct stacks.
+    std::uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : sig) { h ^= c; h *= 1099511628211ull; }
+    char hx[28];
+    std::snprintf(hx, sizeof(hx), "#bake=%016llx", static_cast<unsigned long long>(h));
     return stem + hx;
 }
 
@@ -2697,7 +2701,14 @@ SDXLPipeline::generate_batch(const std::vector<GenerateParams>& reqs) {
                                      upscaler_aux_finder_, reqs);
 }
 
-bool SDXLPipeline::can_batch(const GenerateParams& a, const GenerateParams& b) const {
+// §7.10.7 authoritative batch-compatibility predicate — pipeline-instance-free so
+// the SCHEDULER coalescer groups by the EXACT same rules the executor's batched
+// forward enforces (no parallel/looser signature can let incompatible reqs fuse
+// and get silently coerced onto reqs[0]'s settings). Only SDXL batches in v1; other
+// families never fuse. Per-sample seed / prompt / negative_prompt / cfg_scale are
+// intentionally NOT compared (the batched mix handles them per-row).
+bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const GenerateParams& b) {
+    if (fam != ModelFamily::SDXL)     return false;
     if (a.model      != b.model)      return false;
     if (a.width      != b.width)      return false;
     if (a.height     != b.height)     return false;
@@ -2708,7 +2719,6 @@ bool SDXLPipeline::can_batch(const GenerateParams& a, const GenerateParams& b) c
     // per-step update math → batching would silently coerce one of them.
     if (parse_sampler(a.sampler)   != parse_sampler(b.sampler))   return false;
     if (parse_scheduler(a.scheduler) != parse_scheduler(b.scheduler)) return false;
-    // Per-sample CFG scales differ — handled in the batched mix.
     // Hires fix in v1: refuse to batch (different reqs may hit different paths).
     if (a.hires_upscale > 1.001f || b.hires_upscale > 1.001f) return false;
     if (a.vae_tile_size    != b.vae_tile_size)    return false;
@@ -2718,6 +2728,10 @@ bool SDXLPipeline::can_batch(const GenerateParams& a, const GenerateParams& b) c
     // so different overrides can't be served together.
     if (a.vae_override != b.vae_override) return false;
     return true;
+}
+
+bool SDXLPipeline::can_batch(const GenerateParams& a, const GenerateParams& b) const {
+    return generate_params_can_batch(ModelFamily::SDXL, a, b);
 }
 
 SDXLMarkers detect_sdxl_markers(SafetensorsFile& f) {

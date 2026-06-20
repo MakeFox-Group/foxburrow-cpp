@@ -1,7 +1,9 @@
 #include "foxburrow/vae_cache.hpp"
 
 #include "foxburrow/dtype.hpp"
+#include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
 #include "foxburrow/module_bytes.hpp"
+#include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/weights.hpp"
@@ -172,6 +174,7 @@ LoadedVAE VAECache::load_or_get_internal(
     // allocated_bytes RISES as the load hands tensors to the module, so the
     // delta is after − before. Floor it with the exact storage footprint so a
     // pool that already had free blocks (delta < real weights) can't undercount.
+    const auto t0_load = std::chrono::steady_clock::now();
     const auto before = allocated_bytes_on(device);
     allocate_storage_on(*model, device, vae_dtype);
     if (device.is_cuda()) {
@@ -189,6 +192,20 @@ LoadedVAE VAECache::load_or_get_internal(
     const std::size_t module_bytes = resident_module_bytes(*model, device);
     const std::size_t measured     = std::max(delta_bytes, module_bytes);
 
+    // §7.6.4 bandwidth-ledger feed — the VAE's H2D load is a real upstream-PCIe
+    // throughput sample, exactly like the UNet/CLIP loads (component_manager).
+    // Closes the "only 3 components feed the ledger" gap so VAE-card switches
+    // calibrate the link too. Fed under the broker lock (add_switch_sample).
+    if (device.is_cuda() && measured > 0) {
+        const double load_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0_load).count();
+        if (load_ms > 0.5) {   // ignore sub-ms loads (timer noise dominates)
+            const int sw = PcieTopology::instance().switch_of(device.index());
+            broker_instance().add_switch_sample(
+                sw, static_cast<double>(measured) / load_ms, /*dirty=*/false);
+        }
+    }
+
     spdlog::info("  [VAECache] loaded {} params, {} buffers ({:.1f} MiB on {}) "
                  "missing={} mismatched={}",
                  stats.params_loaded, stats.buffers_loaded,
@@ -202,8 +219,15 @@ LoadedVAE VAECache::load_or_get_internal(
         re.subkind = subkind;
         re.label   = label;
         re.bytes   = measured;
-        re.unload  = [this, k, device]() {
-            // Registry-driven eviction. Drop our map entry so the AutoencoderKL
+        // §7.6.2 stamp the EMBEDDED VAE's content payload (from the bound checkpoint)
+        // so a resident embedded VAE is cross-checkpoint content-creditable by the
+        // scheduler. The standalone-override VAE (sft_pin set, ckpt_pin null) is
+        // already shared by file pointer across checkpoints, so it is left unstamped.
+        if (ckpt_pin && ckpt_pin->vae_payload.valid()) re.payload = ckpt_pin->vae_payload;
+        re.unload  = [this, k, device]() -> bool {
+            // Returns true iff physically freed; false iff a live caller still holds it
+            // (the registry then KEEPS the entry tracked — #1/#2). Registry-driven
+            // eviction. Drop our map entry so the AutoencoderKL
             // holder releases the cache's reference. If a caller still holds a
             // live copy (an in-flight decode), the module's tensors survive
             // until that copy is released — Honest-Ledger step-2 verified-freed
@@ -214,11 +238,10 @@ LoadedVAE VAECache::load_or_get_internal(
             // call, so `pool` (reserved_bytes — the step-1 admission
             // denominator) never shrank and the freed VAE didn't widen
             // available(). Fixed here.
-            bool erased = false;
             {
                 std::unique_lock wl(mu_);
                 auto it = by_key_.find(k);
-                if (it == by_key_.end()) return;
+                if (it == by_key_.end()) return true;   // already gone — safe to erase
                 // Recheck under the lock: if a live caller adopted this module
                 // after the registry picked it as a victim (TOCTOU between the
                 // candidate-collection and this hook firing), DON'T erase — the
@@ -227,16 +250,16 @@ LoadedVAE VAECache::load_or_get_internal(
                 // still-resident module instead of reloading a second copy over
                 // PCIe. The verified-freed eviction loop credits 0 bytes for
                 // this no-op free, so the registry just moves on.
-                if (it->second.model.ptr().use_count() > 1) return;
+                if (it->second.model.ptr().use_count() > 1) return false;  // still shared — keep
                 spdlog::info("VAECache: registry-unload VAE on {} label='{}'",
                              k.device_str, it->second.label);
                 by_key_.erase(it);
-                erased = true;
             }
-            if (erased && device.is_cuda()) {
+            if (device.is_cuda()) {
                 c10::cuda::CUDAGuard g(device);
                 c10::cuda::CUDACachingAllocator::emptyCache();
             }
+            return true;
         };
         token = reg->register_entry(std::move(re));
     }

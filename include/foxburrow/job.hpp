@@ -19,6 +19,7 @@
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model.hpp"          // ModelRef + ResidencyToken
 #include "foxburrow/pipeline.hpp"       // GenerateParams (canonical request struct)
+#include "foxburrow/urgency.hpp"       // ServiceTier (premium/free) for the urgency quad
 
 #include <atomic>
 #include <chrono>
@@ -106,6 +107,11 @@ public:
     JobKind          kind()         const { return kind_; }
     SchedulingClass  sched_class()  const { return sched_class_; }
 
+    // §U.7 service tier (premium/free) — drives the urgency coupled-quad (premium
+    // forces @30s, free @300s). Bot sets it from the user access level on submit;
+    // defaults Premium (in-memory, no DB). Orthogonal to kind, so settable like pinned_gpu.
+    ServiceTier      service_tier() const { return service_tier_; }
+
     // The "primary model" the scheduler uses for routing / residency
     // scoring. Atomic jobs return their single model; composite jobs
     // return the family's hero model (e.g. SDXL UNet).
@@ -123,6 +129,19 @@ public:
     void             set_error(std::string msg);
     std::optional<int> pinned_gpu() const { return pinned_gpu_; }
     void             set_pinned_gpu(int gpu_index);
+    void             set_service_tier(ServiceTier t) { service_tier_ = t; }
+
+    // §S.2.1 stage-pool-exec ACCEPT state: the home GPU the whole DAG is pinned to
+    // (latent-locality; -1 = unpinned), the provisional-pin firm flag (soft at ACCEPT
+    // -> hard at CLAIM, §7.2.2), and the arm-gen that keys the one-shot progress bond
+    // (bumped on each re-float so a pre-switch reclaim rolls the un-consumed bond back).
+    int              home_gpu()    const { return home_gpu_; }
+    void             set_home_gpu(int g) { home_gpu_ = g; }
+    bool             pin_firmed()  const { return pin_firmed_; }
+    bool             firm_pin()          { bool was = pin_firmed_; pin_firmed_ = true; return !was; }   // §B2: true on accept->firm transition
+    void             release_pin()       { home_gpu_ = -1; pin_firmed_ = false; }
+    std::uint64_t    arm_gen()     const { return arm_gen_; }
+    void             bump_arm_gen()      { ++arm_gen_; }
     const JobTimings& timings()      const { return timings_; }
 
     // Result accessor (for HTTP/WS handler to ship to the client).
@@ -143,6 +162,10 @@ private:
     std::atomic<JobState> state_{JobState::Queued};
     std::atomic<double>   progress_{0.0};
     std::optional<int>    pinned_gpu_;
+    ServiceTier           service_tier_ = ServiceTier::Premium;
+    int                   home_gpu_ = -1;
+    bool                  pin_firmed_ = false;
+    std::uint64_t         arm_gen_ = 0;
     JobTimings            timings_{};
     std::string           error_;
     JobResult             result_;
@@ -270,6 +293,29 @@ public:
 private:
     ModelFamily      family_;
     GenerateParams   params_;
+};
+
+// §7.10.7 micro-batch: a FUSED group of same-signature GenerateJobs run in ONE
+// batched UNet+VAE pass. Atomic (decomposes()==false); run() calls
+// Dispatcher::generate_batch_direct and delivers each member's image via
+// WorkQueue::on_job_complete (each member keeps its own WS submitter). The fused
+// wrapper itself is transient (not registered in the WorkQueue jobs_ map).
+class FusedGenerateJob : public Job {
+public:
+    FusedGenerateJob(JobId id, ModelFamily family,
+                     std::vector<std::shared_ptr<GenerateJob>> members);
+
+    ModelFamily family() const { return family_; }
+    std::size_t size()   const { return members_.size(); }
+
+    ModelRef primary_model() const override;
+    std::size_t expected_vram_cost(const Gpu& g) const override;
+    bool decomposes() const override { return false; }
+    void run(Gpu& g) override;
+
+private:
+    ModelFamily family_;
+    std::vector<std::shared_ptr<GenerateJob>> members_;
 };
 
 }  // namespace foxburrow

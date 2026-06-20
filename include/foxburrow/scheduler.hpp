@@ -38,7 +38,13 @@ struct Schedulable {
     OpTag           op_tag;
     ModelRef        model_ref;
     SchedulingClass sched_class = SchedulingClass::Generate;
+    ServiceTier     tier = ServiceTier::Premium;   // §U.7 premium/free → urgency coupled-quad
     std::size_t     expected_vram_cost = 0;
+    // How long this work has waited since submit (ms). Drives two-phase urgency:
+    // once it crosses the forcing threshold the placement MUST NOT reject if any
+    // GPU is feasible (§ forcing constraint), and picks the argmin-externality
+    // feasible card via the forced ladder.
+    double          wait_ms = 0.0;
     // Output pixels of this work's resolution (width*height at the stage's
     // working res; for hires the upscaled res). Drives the per-card fit gate
     // so a generate is never forced onto a GPU too small to hold it. 0 = not a
@@ -56,34 +62,6 @@ struct Schedulable {
     std::vector<Input> inputs;
 };
 
-// Scoring weights — INI-tunable per Step 5.K (defaults shown).
-struct ScoringWeights {
-    double w_transfer = 100.0;   // PCIe + cross-NUMA H2D ms
-    double w_evict    =  80.0;   // reload_cost_ms of victims
-    double w_resident =  60.0;   // bonus for already-resident model
-    double w_shared   =  40.0;   // shared-component bias (e.g. SDXL VAE)
-    double w_health   =  15.0;   // recent-error penalty
-    double w_thermal  =  10.0;   // throttle penalty
-    // w_load was 8.0 — calibrated when the scheduler's job was minimising
-    // TOTAL placement cost. That math let residency_bonus (~70 000 score
-    // units for a 6 GB resident UNet) dwarf load_penalty (12 000 units per
-    // busy stage), so 5+ jobs of the same model stacked on the warm GPU
-    // while empty GPUs sat idle waiting. Per direction "Weighting alone
-    // should never cause a GPU to not accept a job — the scheduler picks
-    // WHICH, not WHETHER" — bumped to 100 (matching w_transfer) so a
-    // single busy/queued stage costs ~150 000-250 000 units, larger than
-    // any residency saving plus PCIe reload combined. Idle cards now win
-    // over warm-but-busy ones (forcing cold-load on an empty card before
-    // stacking on a hot one); when EVERY card is busy the residency term
-    // still picks the best of them.
-    double w_load     = 100.0;   // queue depth + in-flight remaining ms
-    double w_node_affinity = 1.0; // model→home-node affinity (penalty is ms-scaled)
-    // Fragmentation-minimizing nudge: scales fragmentation_penalty(g), which is
-    // bounded (≤200 score units at ratio 1.0). Small by design — biases large
-    // work toward cleaner cards without ever gating a card out. 0 disables.
-    double w_frag     =  15.0;
-};
-
 struct Placement {
     int                     gpu_index = -1;
     foxburrow::eviction::PlanResult eviction_plan;
@@ -92,6 +70,11 @@ struct Placement {
 
 struct RejectReason {
     std::string text;
+    // transient=true → "can't place RIGHT NOW, but will be placeable soon"
+    // (e.g. one-task-per-GPU: every capable card is busy). The driver leaves the
+    // job/stage Ready and retries on the next GpuReady/tick instead of failing it
+    // out to the bot. transient=false (default) → structural reject → fail+reroute.
+    bool        transient = false;
 };
 
 using PlacementDecision = std::variant<Placement, RejectReason>;
@@ -107,9 +90,6 @@ class Scheduler {
 public:
     Scheduler();
 
-    void set_weights(ScoringWeights w);
-    ScoringWeights weights() const;
-
     // Two placement paths. Both construct a Schedulable internally
     // and delegate to score_and_pick (the shared scoring core).
     // Returns RejectReason if no GPU is eligible (all gates failed
@@ -120,9 +100,12 @@ public:
     // The shared scoring core. Public for tests; in production
     // called only by the two place() methods.
     PlacementDecision score_and_pick(const Schedulable& s) const;
-
-private:
-    ScoringWeights w_{};
 };
+
+// §S.3.1 toggle predicted_free_ms busy-pricing (default off). Set at startup from
+// [scheduler] use_predicted_free_ms; its benefit is measured on the 8-10 GPU fleet.
+void set_use_predicted_free_ms(bool on);
+// §S.3.1 look-ahead deferral window in ms (0 = off). Set from [scheduler] imminent_free_wait_ms.
+void set_imminent_free_wait_ms(double ms);
 
 }  // namespace foxburrow

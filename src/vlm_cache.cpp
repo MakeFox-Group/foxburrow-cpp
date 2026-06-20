@@ -60,8 +60,9 @@ std::shared_ptr<JoyCaption> VLMCache::get(torch::Device device) {
             re.label   = kModelName;
             re.bytes   = total_bytes;
             re.pinned  = is_pinned;
-            re.unload  = [this, device]() {
+            re.unload  = [this, device]() -> bool {   // single-owner: always frees
                 this->evict_from(device);
+                return true;
             };
             reg->register_entry(std::move(re));
         }

@@ -36,11 +36,17 @@ namespace foxburrow {
 // archive or doesn't contain at least one tensor for each required
 // component (UNet, CLIP-L, CLIP-G). VAE is only required when
 // `want_embedded_vae` is true.
+// `cached_payloads` (optional) lets the caller supply the per-component content
+// payloads read from the .fpcache so the loader skips recomputing them. When
+// null/incomplete the loader computes them from the materialised Weights (the
+// caller then persists them). Either way the returned checkpoint's *_payload
+// fields are populated.
 SDXLCheckpoint load_sdxl_checkpoint(
     const std::filesystem::path& path,
     c10::ScalarType target_dtype,
     bool want_embedded_vae,
-    std::function<void()> release_disk_gate = {});
+    std::function<void()> release_disk_gate = {},
+    const SDXLCheckpointPayloads* cached_payloads = nullptr);
 
 // Set the worker-thread count load_sdxl_checkpoint's phase-2 fans out
 // to. Read once per load_sdxl_checkpoint call. 0 = auto (min(8,

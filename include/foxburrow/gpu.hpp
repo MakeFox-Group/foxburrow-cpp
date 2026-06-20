@@ -188,6 +188,14 @@ public:
     std::string         active_model() const;
     double              active_model_age_s() const;  // 0 when idle
 
+    // §S.3.1 look-ahead foundation: the op_tag of the stage currently executing ("" idle), and how
+    // long it has been running. predicted_free_ms(expected) = max(0, expected − running_ms): the
+    // scheduler passes TrafficStats::predicted_op_runtime_ms(current_op()) as `expected`. Default-off
+    // until wired into value() by the [scheduler] use_predicted_free_ms knob.
+    std::string         current_op() const;
+    void                set_current_op(std::string op);
+    double              current_op_running_ms() const;   // 0 when idle
+
     // ------- Lifecycle (publishes events) -------
     void                go_offline(std::string reason);
     void                go_online();
@@ -210,6 +218,7 @@ private:
 
     mutable std::mutex  active_mu_;
     std::string         active_model_;                 // current job's checkpoint label ("" idle)
+    std::string         current_op_;                   // §S.3.1 op_tag of the running stage ("" idle)
     std::chrono::steady_clock::time_point active_since_{};
 
     std::atomic<Power>  power_{Power::Online};

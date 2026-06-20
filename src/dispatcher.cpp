@@ -53,15 +53,13 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             Qwen3Tokenizer::load(config_.qwen3_tokenizer_json));
     }
 
-    ckpt_cache_ = std::make_unique<FileCache>(config_.checkpoint_cache_bytes);
-    lora_cache_ = std::make_unique<FileCache>(config_.lora_cache_bytes);
-    vae_cache_  = std::make_unique<FileCache>(config_.vae_cache_bytes);
-    // New SDXL-primary cache. Holds parsed SDXLCheckpoint values (UNet +
-    // CLIPs + optional VAE as Weights bags), file already closed at load
-    // time. Shares the budget knob with `ckpt_cache_` during the transition
-    // — once Z-Image and Flux2 also move off `ckpt_cache_`, the file-cache
-    // shrinks naturally and the budget knob means "checkpoint RAM total"
-    // across both caches.
+    // All file-backed caches are now the typed Cache<T>. The non-SDXL families
+    // (Z-Image / Flux2) + LoRA + VAE-override hold parsed safetensors files
+    // (CachedSafetensors wraps the mutable SafetensorsFile); SDXL holds fully
+    // materialised SDXLCheckpoint values. The legacy FileCache is gone.
+    ckpt_cache_ = std::make_unique<Cache<CachedSafetensors>>(config_.checkpoint_cache_bytes);
+    lora_cache_ = std::make_unique<Cache<CachedSafetensors>>(config_.lora_cache_bytes);
+    vae_cache_  = std::make_unique<Cache<CachedSafetensors>>(config_.vae_cache_bytes);
     sdxl_ckpt_cache_ =
         std::make_unique<Cache<SDXLCheckpoint>>(config_.checkpoint_cache_bytes);
 
@@ -188,223 +186,6 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
         install_vram_registry(w->vram.get());
     }
 
-#if 0   // legacy StageScheduler — retired with the foxburrow rewrite
-    stage_scheduler_ = std::make_unique<StageScheduler>(
-        [this](int worker_index) -> GpuConfig {
-            if (worker_index < 0 ||
-                worker_index >= static_cast<int>(workers_.size()))
-                return GpuConfig{};
-            std::shared_lock lk(workers_[worker_index]->gpu_mu);
-            return workers_[worker_index]->gpu;
-        },
-        // Fit resolver: can a stage's predicted footprint fit on this
-        // worker? Combines live free VRAM with evictable non-pinned
-        // cached state (worst case we'd reclaim it on demand). A
-        // worker that's warming is excluded.
-        //
-        // Note: we do NOT gate on busy here. A busy worker still
-        // qualifies as a future home for a stage; the stage_thread's
-        // pull_next blocks on cv, and the worker will pick the stage
-        // up when it's free. Gating on busy would cause pull_next to
-        // return null (no candidate) and then NOT get re-notified when
-        // busy clears — that's a wakeup gap that strands the stage.
-        // Eviction is per-stage at execution time (the pipeline's
-        // ensure_vram_for_stage handles it); we just need to confirm
-        // it's POSSIBLE for the stage to ever fit.
-        [this](int worker_index, std::size_t predicted_bytes) -> bool {
-            if (worker_index < 0
-                || worker_index >= static_cast<int>(workers_.size()))
-                return false;
-            auto* w = workers_[worker_index].get();
-            if (w->warming_up.load()) return false;
-            if (!w->vram) {
-                // Non-CUDA worker — we don't track VRAM. Always say yes.
-                return true;
-            }
-            const std::size_t free_now = w->vram->free_vram();
-            std::size_t evictable = 0;
-            for (const auto& e : w->vram->snapshot()) {
-                if (!e.pinned) evictable += e.bytes;
-            }
-            const bool fits = (free_now + evictable) >= predicted_bytes;
-            if (!fits) {
-                spdlog::debug("fit[{}]: NO ({} MiB need > free {} + evict {} MiB)",
-                              worker_index,
-                              predicted_bytes / (1024 * 1024),
-                              free_now / (1024 * 1024),
-                              evictable / (1024 * 1024));
-            }
-            return fits;
-        },
-        // worker_count_fn
-        [this]() -> int { return static_cast<int>(workers_.size()); },
-        // cost_resolver: combine residency + queue + estimated runtime
-        // into a single placement score (the lower, the better).
-        [this](int wi, const Stage& stage)
-            -> std::optional<StageScheduler::PlacementCost>
-        {
-            if (wi < 0 || wi >= static_cast<int>(workers_.size()))
-                return std::nullopt;
-            auto* w = workers_[wi].get();
-            if (w->warming_up.load()) return std::nullopt;
-
-            // Gates already checked in pick_for_worker_locked; this
-            // resolver assumes the worker is a legal candidate and
-            // just produces the cost.
-            StageScheduler::PlacementCost c;
-
-            // PCIe Gen3 ceiling, in MB/ms. The user's box runs on
-            // Gen3 for the foreseeable future (see memory:
-            // project-foxburrow-pcie-constraint). 5.7 GB/s = 5.7 MB/ms.
-            constexpr double pcie_mb_per_ms = 5.7;
-
-            // bytes_to_load: sum of needed_models that are NOT
-            // already resident on this card.
-            std::size_t bytes_to_load = 0;
-            for (const auto& mid : stage.needed_models) {
-                auto residency = this->residency_of(mid);
-                bool here = false;
-                for (const auto& r : residency) {
-                    if (r.worker_index == wi) { here = true; break; }
-                }
-                if (!here) {
-                    // Approximate the load cost using the model's
-                    // largest known residency elsewhere; fall back to
-                    // a rough per-component default if we've never
-                    // seen this model.
-                    std::size_t guess = 0;
-                    for (const auto& r : residency) {
-                        guess = std::max(guess, r.bytes_resident);
-                    }
-                    if (guess == 0) {
-                        // Heuristic guesses (rough): SDXL UNet ~5 GB,
-                        // CLIP-L ~250 MB, CLIP-G ~1.3 GB, VAE ~320 MB,
-                        // upscaler ~150 MB, tagger ~1 GB.
-                        const auto dot = mid.find('.');
-                        const std::string subkind = (dot != std::string::npos)
-                            ? mid.substr(dot + 1) : "";
-                        if      (subkind == "unet")    guess = 5ULL  * 1024 * 1024 * 1024;
-                        else if (subkind == "clip_g") guess = 1300ULL * 1024 * 1024;
-                        else if (subkind == "clip_l") guess = 250ULL  * 1024 * 1024;
-                        else if (subkind == "vae")    guess = 320ULL  * 1024 * 1024;
-                        else                          guess = 500ULL  * 1024 * 1024;
-                    }
-                    bytes_to_load += guess;
-                }
-            }
-            c.bytes_to_load = static_cast<double>(bytes_to_load);
-
-            // run_time_ms: prefer TrafficStats per-(op, model, worker)
-            // if we have ≥ 5 samples; else use the stage's static
-            // estimate. We approximate by reusing the existing
-            // per-JobKind series for now — proper per-op series
-            // are a follow-up. The static estimate is what the DAG
-            // builder put on the Stage at submit time.
-            c.run_time_ms = stage.predicted_ms;
-
-            // queue_wait_ms: time until this worker's stage_thread can
-            // actually start the op. We use the busy/async flags, NOT
-            // the job-level stage_pending counter — that counter is
-            // bumped per-job in submit_generate_via_stages and stays
-            // at 1 for the whole duration of the job's DAG even though
-            // most of the stages run on OTHER workers. Using it here
-            // would penalize the entry worker for the entire job
-            // lifetime and starve actual idle workers.
-            {
-                double wait = 0.0;
-                if (w->busy.load() || w->async_busy.load()) {
-                    // ~half of one op's remaining time is the
-                    // expectation-value heuristic for a stage of
-                    // unknown age; tune if we ever get per-stage
-                    // start-time tracking.
-                    wait += stage.predicted_ms * 0.5;
-                }
-                {
-                    std::lock_guard lk(w->async_mu);
-                    wait += static_cast<double>(w->async_queue.size())
-                            * stage.predicted_ms;
-                }
-                c.queue_wait_ms = wait;
-            }
-
-            // input_xfer_ms — for inputs from the StageBus, we'd
-            // need to know each input's bytes and current device.
-            // The StageBus tracks publish device but not bytes (yet).
-            // Approximation for v1: 0. A follow-up commit can wire
-            // per-input bytes through Stage::inputs.
-            c.input_xfer_ms = 0.0;
-
-            // Eviction cost: if running this stage on this worker would
-            // require evicting other models, those evictions create future
-            // reload work the next time anyone needs the evicted model.
-            // We charge that reload cost against this placement's score.
-            //
-            // Memory accounting: stage.predicted_bytes ALREADY includes
-            // the stage's weights (whether resident or not). bytes_to_load
-            // counts only the missing-weight PCIe cost — it's a SCORE
-            // input, not an additive memory cost. Double-counting them
-            // (as the previous version did) made stage.predicted_bytes
-            // appear ~2× larger than reality and falsely rejected workers
-            // with enough free VRAM. The fit check needs predicted_bytes
-            // ONLY, compared against free_now and evictable bytes.
-            //
-            // estimate_eviction returns sufficient=false when no subset
-            // of evictables can cover the deficit. That CAN happen
-            // legitimately (e.g. a stage bigger than the whole GPU after
-            // unloading everything). In that case we reject the worker
-            // so the scheduler doesn't assign-then-OOM.
-            double eviction_cost_ms = 0.0;
-            if (w->vram) {
-                const std::size_t free_now = w->vram->free_vram();
-                if (stage.predicted_bytes > free_now) {
-                    const std::size_t deficit = stage.predicted_bytes - free_now;
-                    auto est = w->vram->estimate_eviction(
-                        deficit,
-                        /*hard_active=*/{},
-                        /*soft_active=*/{});
-                    if (!est.sufficient && stage.predicted_bytes > 0) {
-                        spdlog::debug("cost[{}]: REJECT — predicted {} MiB > "
-                                      "free {} + evictable {} MiB",
-                                      wi,
-                                      stage.predicted_bytes / (1024 * 1024),
-                                      free_now / (1024 * 1024),
-                                      est.bytes_freeable / (1024 * 1024));
-                        return std::nullopt;
-                    }
-                    eviction_cost_ms = est.reload_cost_ms;
-                }
-            }
-            c.eviction_cost_ms = eviction_cost_ms;
-
-            // Composite score. Convert bytes_to_load into ms via PCIe
-            // bandwidth, then sum everything. eviction_cost_ms is the
-            // reload-on-next penalty for components THIS choice would
-            // evict; it makes the scheduler prefer:
-            //   1. Idle warm cards (load=0, evict=0, queue=0)
-            //   2. Busy warm cards if eviction-elsewhere is more
-            //      expensive than waiting here
-            //   3. Cold cards before evict-thrashing a warm one
-            const double load_ms = c.bytes_to_load
-                / (pcie_mb_per_ms * 1024.0 * 1024.0);
-            c.score = load_ms + c.queue_wait_ms + c.input_xfer_ms
-                    + c.run_time_ms + c.eviction_cost_ms;
-            spdlog::debug("cost[{}]: stage={} score={:.0f}ms "
-                          "(load={:.0f} + wait={:.0f} + xfer={:.0f} "
-                          "+ run={:.0f} + evict={:.0f})",
-                          wi, stage.id, c.score,
-                          load_ms, c.queue_wait_ms, c.input_xfer_ms,
-                          c.run_time_ms, c.eviction_cost_ms);
-            return c;
-        });
-    stage_scheduler_->set_job_done_callback(
-        [this](const std::string& jid, StageGraph& g) {
-            this->on_stage_job_done(jid, g);
-        });
-    stage_scheduler_->set_job_failed_callback(
-        [this](const std::string& jid, const std::string& err) {
-            this->on_stage_job_failed(jid, err);
-        });
-#endif
 
     // Legacy worker_loop / async_loop / tagger_worker_loop /
     // stage_runner_loop / worker_recovery_loop threads are no longer
@@ -913,6 +694,56 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
 
 namespace {
 
+// Cache<CachedSafetensors> get-or-load: parse the safetensors file on a miss (the
+// old FileCache behaviour) and hand the caller the MUTABLE file shared_ptr via the
+// const wrapper's `->file`. The disk gate is held for the (fast) mmap+header parse;
+// no early release needed.
+std::shared_ptr<SafetensorsFile> cached_open(Cache<CachedSafetensors>& cache,
+                                             const std::filesystem::path& path) {
+    return cache.get_or_load(path,
+        [path](Cache<CachedSafetensors>::GateRelease) {
+            return std::make_shared<const CachedSafetensors>(
+                CachedSafetensors{SafetensorsFile::open(path)});
+        })->file;
+}
+
+// §7.6.2 .fpcache-persisted per-component payloads, keyed by component + load dtype
+// + the file's size/mtime. The size/mtime tag means an IN-PLACE checkpoint
+// replacement (same filename, different bytes) yields a NEW key, so the stale
+// content-derived payload is never reused — which, with the content-addressed CLIP
+// cache live, would otherwise serve the WRONG CLIP (#7/#13). An fp8-vs-bf16 load of
+// the same file is also a different key. Orphaned old-tag keys are harmless cruft.
+std::string content_tag(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    const auto mt = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
+    return std::to_string(static_cast<unsigned long long>(ec ? 0 : sz)) + "_"
+         + std::to_string(static_cast<long long>(mt));
+}
+std::string payload_key(const char* comp, c10::ScalarType dt, const std::string& ctag) {
+    return std::string("fox_pl_") + comp + "_" + std::to_string(static_cast<int>(dt))
+         + "_" + ctag;
+}
+SDXLCheckpointPayloads read_cached_payloads(ModelRegistry& reg,
+                                            const std::filesystem::path& path,
+                                            c10::ScalarType dt) {
+    const std::string ctag = content_tag(path);
+    auto rd = [&](const char* comp) {
+        auto v = reg.file_extra(path, payload_key(comp, dt, ctag));
+        return v ? payload_from_hex(*v) : ComponentPayloadHash{};
+    };
+    return SDXLCheckpointPayloads{rd("unet"), rd("clip_l"), rd("clip_g"), rd("vae")};
+}
+void persist_payloads(ModelRegistry& reg, const std::filesystem::path& path,
+                      c10::ScalarType dt, const SDXLCheckpoint& ck) {
+    const std::string ctag = content_tag(path);
+    reg.set_file_extra(path, payload_key("unet",   dt, ctag), ck.unet_payload.digest.hex());
+    reg.set_file_extra(path, payload_key("clip_l", dt, ctag), ck.clip_l_payload.digest.hex());
+    reg.set_file_extra(path, payload_key("clip_g", dt, ctag), ck.clip_g_payload.digest.hex());
+    if (ck.vae_payload.valid())
+        reg.set_file_extra(path, payload_key("vae", dt, ctag), ck.vae_payload.digest.hex());
+}
+
 // Lazily get-or-create the pipeline for `family` on this worker. For SDXL,
 // pipelines are per-checkpoint (multi-residency); ZImage stays single-
 // instance per worker for now. The VRAMRegistry coordinates eviction across
@@ -1194,7 +1025,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                 throw std::runtime_error("lora '" + lreq.name +
                     "' arch=" + le->lora_arch + " doesn't match " + want_arch);
             }
-            auto lsft = lora_cache_->get(le->path);
+            auto lsft = cached_open(*lora_cache_, le->path);
             loras_resolved.emplace_back(std::move(lsft), lreq.scale);
             loras_kept.push_back(lreq);
         }
@@ -1204,7 +1035,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
 
     Pipeline::Bundle bundle;
     if (family == ModelFamily::ZImage) {
-        bundle.primary = ckpt_cache_->get(entry->path);
+        bundle.primary = cached_open(*ckpt_cache_, entry->path);
         auto vae_e = registry_->first_zimage_vae();
         auto te_pref = ModelRegistry::ZImageTEPref::Smallest;
         {
@@ -1219,16 +1050,16 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         auto te_e = registry_->first_zimage_text_encoder(te_pref);
         if (!vae_e) throw std::runtime_error("Z-Image: no VAE file in registry");
         if (!te_e)  throw std::runtime_error("Z-Image: no text encoder in registry");
-        bundle.vae          = ckpt_cache_->get(vae_e->path);
-        bundle.text_encoder = ckpt_cache_->get(te_e->path);
+        bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
+        bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
     } else if (family == ModelFamily::Flux2) {
-        bundle.primary = ckpt_cache_->get(entry->path);
+        bundle.primary = cached_open(*ckpt_cache_, entry->path);
         auto vae_e = registry_->first_flux2_vae();
         auto te_e  = registry_->first_flux2_text_encoder();
         if (!vae_e) throw std::runtime_error("Flux2: no VAE file in registry");
         if (!te_e)  throw std::runtime_error("Flux2: no text encoder in registry");
-        bundle.vae          = ckpt_cache_->get(vae_e->path);
-        bundle.text_encoder = ckpt_cache_->get(te_e->path);
+        bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
+        bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
     } else if (family == ModelFamily::SDXL) {
         // VAE-override decision FIRST — it controls whether the
         // SDXLCheckpoint loader bothers materialising the embedded
@@ -1245,7 +1076,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         if (!chosen.empty()) {
             auto path = resolve_vae_path(chosen, config_.vaes_dir);
             if (!path.empty() && std::filesystem::exists(path)) {
-                bundle.vae = vae_cache_->get(path);
+                bundle.vae = cached_open(*vae_cache_, path);
             }
         }
 
@@ -1259,12 +1090,23 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         // Clean (unbaked) checkpoint loader — reused directly and as the source
         // for a baked variant. Captures by value (outlives this call's scope).
         Cache<SDXLCheckpoint>::Loader clean_loader =
-            [base_path, target_dtype, want_embedded_vae](
+            [this, base_path, target_dtype, want_embedded_vae](
                 Cache<SDXLCheckpoint>::GateRelease release_gate) {
-                return std::make_shared<const SDXLCheckpoint>(
-                    load_sdxl_checkpoint(base_path, target_dtype,
-                                         want_embedded_vae,
-                                         std::move(release_gate)));
+                // §7.6.2 read persisted per-component payloads from the .fpcache so a
+                // cold reload / restart skips recomputation; persist on a miss.
+                SDXLCheckpointPayloads cached =
+                    read_cached_payloads(*registry_, base_path, target_dtype);
+                const bool had = cached.complete();
+                auto ck = std::make_shared<const SDXLCheckpoint>(
+                    load_sdxl_checkpoint(base_path, target_dtype, want_embedded_vae,
+                                         std::move(release_gate),
+                                         had ? &cached : nullptr));
+                // Persist on a cache miss OR when this load materialised an embedded VAE
+                // the cache lacked (the trio was cached without it) — else the VAE payload
+                // would recompute on every load forever (#14/#15). persist is idempotent.
+                if (!had || (ck->vae_payload.valid() && !cached.vae.valid()))
+                    persist_payloads(*registry_, base_path, target_dtype, *ck);
+                return ck;
             };
         if (!req.resolved_loras.empty()) {
             // Baked path. Composite cache key encodes the stack as a synthetic
@@ -1342,6 +1184,34 @@ GeneratedImage Dispatcher::generate_direct(int worker_index, GenerateParams req)
     g.set_ready();
     w->jobs_completed.fetch_add(1);
     return img;
+}
+
+// §7.10.7 micro-batch: run N same-signature requests in ONE batched UNet+VAE pass
+// on the chosen worker (validated by test_generate_batch). The pipeline's
+// generate_batch fuses; N==1 falls back to the single path.
+std::vector<GeneratedImage>
+Dispatcher::generate_batch_direct(int worker_index,
+                                  const std::vector<GenerateParams>& reqs)
+{
+    if (reqs.empty()) return {};
+    if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
+        throw std::out_of_range("generate_batch_direct: worker_index out of range");
+    }
+    auto* w = workers_[worker_index].get();
+    GenerateParams head = reqs[0];   // prepare_pipeline keys on the (shared) model
+    Pipeline* pipe = prepare_pipeline_for_generate(worker_index, head);
+    auto& g = Gpus::instance()[w->index];
+    g.set_busy();
+    std::vector<GeneratedImage> imgs;
+    try {
+        imgs = pipe->generate_batch(reqs);
+    } catch (...) {
+        g.set_ready();
+        throw;
+    }
+    g.set_ready();
+    w->jobs_completed.fetch_add(static_cast<long>(reqs.size()));
+    return imgs;
 }
 
 

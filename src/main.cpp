@@ -20,7 +20,6 @@
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/sdxl_checkpoint_loader.hpp"
-#include "foxburrow/home_node_registry.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/http_server.hpp"
@@ -28,6 +27,10 @@
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/pcie_topology.hpp"   // §7.6.1 per-GPU PCIe leaf + switch map
+#include "foxburrow/tuning_manifest.hpp" // §D/§18 operator-knob manifest + lints
+
+#include <nvml.h>
 #include "foxburrow/models.hpp"
 #include "foxburrow/models/aux_models.hpp"
 #include "foxburrow/models/upscaler_model.hpp"
@@ -663,11 +666,6 @@ int main(int argc, char** argv) {
     // ModelRegistry can attach before scanning. ----------------------
     foxburrow::EventBus bus;
 
-    // Model→home-node registry: subscribe to HostModelHomed/HostModelDropped
-    // before anything can publish them, so the scheduler's affinity map never
-    // misses a homing event.
-    foxburrow::HomeNodeRegistry::instance().attach(bus);
-
     // Configure VAE compute dtypes (fp16-fix VAE → fp16 by default, embedded
     // → bf16). A per-request `vae_dtype` API param can still override these.
     foxburrow::global_vae_cache().set_dtypes(
@@ -678,14 +676,6 @@ int main(int argc, char** argv) {
 
     foxburrow::Dispatcher dispatcher(std::move(cfg));
     dispatcher.registry().attach(bus);
-
-    // Let the model FileCaches publish HostModelHomed / HostModelDropped so the
-    // HomeNodeRegistry tracks where each model's host cache lives. (The tagger
-    // eager-loads in the ctor above ran before this; aux models aren't routed
-    // by node affinity, so they need no homing event.)
-    dispatcher.checkpoint_cache().set_event_bus(&bus);
-    dispatcher.lora_cache().set_event_bus(&bus);
-    dispatcher.vae_cache().set_event_bus(&bus);
 
     foxburrow::Gpus::init(bus);
     // Start NVML thermal/power probe per GPU. Drives the GpuThrottle
@@ -700,6 +690,30 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < foxburrow::Gpus::instance().count(); ++i) {
         auto& g = foxburrow::Gpus::instance()[static_cast<int>(i)];
         g.start_nvml_probe();
+
+        // §7.6.1 PCIe topology: per-GPU leaf width/gen (NVML, by canonical UUID) +
+        // switch grouping (NUMA node = shared-upstream proxy; GPUs on one node
+        // contend on one bandwidth ledger). Seeds the per-switch ledger; the real
+        // throughput samples from component loads (§7.6.4) calibrate it thereafter.
+        {
+            int width = 16, gen = 3;
+            nvmlDevice_t ndev{};
+            if (nvmlDeviceGetHandleByUUID(g.uuid().c_str(), &ndev) == NVML_SUCCESS) {
+                unsigned int w = 0, ge = 0;
+                if (nvmlDeviceGetMaxPcieLinkWidth(ndev, &w) == NVML_SUCCESS && w) width = static_cast<int>(w);
+                if (nvmlDeviceGetMaxPcieLinkGeneration(ndev, &ge) == NVML_SUCCESS && ge) gen = static_cast<int>(ge);
+            }
+            // §P.2.1 / GPU-id-resolution: register under the GPU's CUDA DEVICE index
+            // (g.device().index()) — the SAME key every switch_of()/leaf_ceiling_bpms()
+            // query uses — NOT the enumeration position i. On a partially-enabled box the
+            // Gpus collection position i != the device index, so keying by i silently lost
+            // the topology (switch_of fell back to default Gen3 x16 + per-GPU switch id =
+            // no upstream-contention grouping). Identical to i when every card is enabled.
+            const int cuda_idx = g.device().index();
+            const int sw = g.cpu_numa_node() >= 0 ? g.cpu_numa_node() : cuda_idx;
+            foxburrow::PcieTopology::instance().register_gpu(cuda_idx, width, gen, sw);
+            spdlog::info("[pcie-topo] cuda:{} link x{} gen{} switch={}", cuda_idx, width, gen, sw);
+        }
         const std::size_t cudnn_ws_bytes = static_cast<std::size_t>(
             ini.defaults.cudnn_workspace_mib) * 1024ULL * 1024ULL;
         const std::size_t ctx_bytes = (i < per_device_ctx_bytes.size())
@@ -755,6 +769,21 @@ int main(int argc, char** argv) {
                 foxburrow::Gpus::instance()[static_cast<int>(i)].cpu_numa_node());
         foxburrow::PinnedStagingRing::instance().preallocate(device_nodes);
     }
+
+    // §D/§18 tuning manifest: validate the cross-knob ordering lints at startup so
+    // a jointly-invalid operator config (e.g. k_soft >= k_hard, keeper_top_n >
+    // prewarm_top_n) is caught here, not as a silent perf cliff at runtime.
+    if (auto bad = foxburrow::tuning_manifest().lint()) {
+        spdlog::error("[tuning] manifest lint FAILED: {} — refusing to start", *bad);
+        return EXIT_FAILURE;
+    }
+    spdlog::info("[tuning] manifest lints OK (keeper_top_n={} prewarm_top_n={} "
+                 "k_soft={:.0f}ms k_hard={:.0f}ms fused_max={})",
+                 foxburrow::tuning_manifest().keeper_top_n.get(),
+                 foxburrow::tuning_manifest().prewarm_top_n.get(),
+                 foxburrow::tuning_manifest().k_soft_ms.get(),
+                 foxburrow::tuning_manifest().k_hard_ms.get(),
+                 foxburrow::tuning_manifest().max_fused_width.get());
 
     foxburrow::Models::init();
     foxburrow::UpscalerModel::register_factory();
@@ -834,16 +863,12 @@ int main(int argc, char** argv) {
     foxburrow::set_stage_bus_event_bus(&bus);
     foxburrow::SchedulerDriver driver(
         bus, stage_bus,
-        std::chrono::seconds(ini.scheduler.metadata_ttl_seconds));
-    auto sw = ini.scheduler;
-    foxburrow::ScoringWeights wts;
-    wts.w_transfer = sw.w_transfer; wts.w_evict    = sw.w_evict;
-    wts.w_resident = sw.w_resident; wts.w_shared   = sw.w_shared;
-    wts.w_health   = sw.w_health;   wts.w_thermal  = sw.w_thermal;
-    wts.w_load     = sw.w_load;     wts.w_node_affinity = sw.w_node_affinity;
-    wts.w_frag     = sw.w_frag;
-    driver.scheduler().set_weights(wts);
+        std::chrono::seconds(ini.scheduler.metadata_ttl_seconds),
+        std::chrono::seconds(ini.scheduler.job_stall_deadline_seconds));
+    foxburrow::set_use_predicted_free_ms(ini.scheduler.use_predicted_free_ms);   // §S.3.1 (default off)
+    foxburrow::set_imminent_free_wait_ms(ini.scheduler.imminent_free_wait_ms);   // §S.3.1 look-ahead (0=off)
     driver.start();
+    foxburrow::set_scheduler_driver_instance(&driver);   // §S.6.2 expose pool demand to credit builder
     spdlog::info("WorkQueue + SchedulerDriver wired");
 
     // Real hot-reload handler — POST /admin/reload_config invokes this.
@@ -872,26 +897,6 @@ int main(int argc, char** argv) {
                 applied.push_back("caches.mirror_demand_threshold");
                 spdlog::info("config reload: mirror_demand_threshold = {:.2f}",
                              new_ini.caches.mirror_demand_threshold);
-                // Scheduler weights.
-                foxburrow::ScoringWeights wts;
-                wts.w_transfer = new_ini.scheduler.w_transfer;
-                wts.w_evict    = new_ini.scheduler.w_evict;
-                wts.w_resident = new_ini.scheduler.w_resident;
-                wts.w_shared   = new_ini.scheduler.w_shared;
-                wts.w_health   = new_ini.scheduler.w_health;
-                wts.w_thermal  = new_ini.scheduler.w_thermal;
-                wts.w_load     = new_ini.scheduler.w_load;
-                wts.w_node_affinity = new_ini.scheduler.w_node_affinity;
-                wts.w_frag     = new_ini.scheduler.w_frag;
-                driver.scheduler().set_weights(wts);
-                applied.push_back("scheduler.w_transfer");
-                applied.push_back("scheduler.w_evict");
-                applied.push_back("scheduler.w_resident");
-                applied.push_back("scheduler.w_shared");
-                applied.push_back("scheduler.w_health");
-                applied.push_back("scheduler.w_thermal");
-                applied.push_back("scheduler.w_load");
-                applied.push_back("scheduler.w_frag");
                 // Fragmentation teardown-escalation knobs (runtime-safe).
                 foxburrow::set_defrag_fragmentation_threshold(
                     new_ini.defaults.defrag_fragmentation_threshold);

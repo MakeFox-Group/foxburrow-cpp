@@ -35,6 +35,9 @@ struct Candidate {
     bool          pinned         = false;
     bool          hard_active    = false; // never evictable
     bool          soft_active    = false; // phase-2 only
+    int           tier           = 0;     // §S.1.13 eviction tier (evict_order;
+                                           // lower = reclaimed earlier). The caller
+                                           // exhausts lower tiers before higher.
 
     // Free-form label (used by callers for logging; planner just
     // shuttles it through in `Selection::picks` for caller's log).

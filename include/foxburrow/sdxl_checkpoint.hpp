@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/component_id.hpp"   // §7.6.2 ComponentPayloadHash
 #include "foxburrow/weights.hpp"
 
 #include <cstddef>
@@ -35,6 +36,17 @@ struct SDXLCheckpoint {
     Weights clip_g;
     std::optional<Weights> vae;   // present iff loaded with want_embedded_vae=true
 
+    // §7.6.2 per-component content payload hashes — the residency identity the
+    // value() switch_cost keys on. Two checkpoints' CLIP-L share a payload iff
+    // byte-identical (the common stock-CLIP case), so a checkpoint switch only
+    // transfers the components whose content isn't already resident. An fp8 vs
+    // bf16 variant of the same logical component correctly hashes APART. Computed
+    // once from the CPU Weights at load (sampled_payload); zero until then.
+    ComponentPayloadHash unet_payload{};
+    ComponentPayloadHash clip_l_payload{};
+    ComponentPayloadHash clip_g_payload{};
+    ComponentPayloadHash vae_payload{};
+
     bool v_pred = false;
     bool ztsnr  = false;
 
@@ -69,6 +81,20 @@ struct SDXLCheckpoint {
     std::size_t bytes() const noexcept {
         return unet.bytes() + clip_l.bytes() + clip_g.bytes()
              + (vae ? vae->bytes() : 0);
+    }
+};
+
+// §7.6.2 a set of per-component payloads handed to load_sdxl_checkpoint when the
+// .fpcache already has them (read once, computed never again). complete() = the
+// always-present trio is set; the embedded VAE is optional, so it isn't required
+// here (the loader fills a missing-but-now-needed VAE payload on its own).
+struct SDXLCheckpointPayloads {
+    ComponentPayloadHash unet;
+    ComponentPayloadHash clip_l;
+    ComponentPayloadHash clip_g;
+    ComponentPayloadHash vae;
+    bool complete() const noexcept {
+        return unet.valid() && clip_l.valid() && clip_g.valid();
     }
 };
 

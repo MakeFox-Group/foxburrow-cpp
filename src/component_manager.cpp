@@ -1,4 +1,8 @@
 #include "foxburrow/component_manager.hpp"
+#include "foxburrow/component_module_cache.hpp"   // §7.6.2 content-addressed CLIP reuse
+
+#include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
+#include "foxburrow/pcie_topology.hpp"   // switch_of(gpu) for the ledger key
 #include <mutex>
 
 #include "foxburrow/dtype.hpp"
@@ -248,13 +252,14 @@ void ComponentManager::register_lora_residency(std::size_t bytes) {
     // On eviction the registry calls this; drop the at-output factors so the
     // decorated components revert to clean base (no reload — the weights were
     // never mutated). Clears the token so a later clear_loras_all is a no-op.
-    e.unload = [this, life = life_]{
+    e.unload = [this, life = life_]() -> bool {
         std::lock_guard<std::mutex> lk(life->m);
-        if (!life->alive) return;   // ComponentManager destroyed — no-op, not UAF
+        if (!life->alive) return true;   // ComponentManager destroyed — no-op, not UAF
         if (clip_l_loaded_) foxburrow::clear_loras(*clip_l_);
         if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
         if (unet_loaded_)   foxburrow::clear_loras(*unet_);
         tok_lora_ = VRAMRegistry::kInvalidToken;
+        return true;
     };
     tok_lora_ = registry_->register_entry(std::move(e));
 }
@@ -272,6 +277,7 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
     };
     add(tok_clip_l_); add(tok_clip_g_); add(tok_unet_); add(tok_vae_);
 
+    const auto t0_load = std::chrono::steady_clock::now();
     with_oom_recovery(device_, *registry_, active, [&]{
         load_fn();
         return 0;
@@ -297,12 +303,37 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
     const std::size_t module_bytes = module_size_fn();
     const std::size_t measured = std::max(delta_bytes, module_bytes);
 
+    // §7.6.4 BANDWIDTH LEDGER FEED — the realized H2D load throughput is a real,
+    // conservative sample of this GPU's upstream PCIe link (the load time folds in
+    // disk/convert, so bytes/ms UNDER-states pure transfer → safe for the
+    // worst-case lease_high quantile). Calibrate the per-switch ledger the broker's
+    // reservation math reads from (replaces the seed once enough samples land).
+    if (device_.is_cuda() && measured > 0) {
+        const double load_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0_load).count();
+        if (load_ms > 0.5) {   // ignore sub-ms loads (timer noise dominates)
+            const double bpms = static_cast<double>(measured) / load_ms;
+            const int sw = PcieTopology::instance().switch_of(device_.index());
+            broker_instance().add_switch_sample(sw, bpms, /*dirty=*/false);
+        }
+    }
+
     VRAMRegistry::Entry e;
     e.family  = "sdxl";
     e.subkind = subkind;
     e.label   = label_;
     e.bytes   = measured;
-    e.unload  = std::move(unload_fn);
+    // register_load now serves only the single-owner UNet — wrap the void unload_fn
+    // to always report freed (Entry::unload returns bool since #1/#2).
+    e.unload  = [h = std::move(unload_fn)]() -> bool { h(); return true; };
+    // §7.6.2 stamp the UNet's content payload (computed once at checkpoint load,
+    // stored on the cache-resident SDXLCheckpoint) so the scheduler's switch_cost can
+    // detect it resident-by-content. A COPY — never re-hashed. register_load now serves
+    // ONLY the UNet — CLIP-L/CLIP-G route through the content-addressed
+    // ComponentModuleCache and the VAE through the VAECache, which stamp their own
+    // payloads; so only the "unet" case is live here.
+    if (sdxl_ckpt_ && std::string(subkind) == "unet")
+        e.payload = sdxl_ckpt_->unet_payload;
     // BAKED variant: tag the residency with the stack-encoded label (so the
     // scheduler's residency bonus only rewards same-stack jobs) and a lower
     // evict priority (evicted before clean checkpoints — low reuse value).
@@ -313,35 +344,48 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
     return registry_->register_entry(std::move(e));
 }
 
+namespace {
+// §7.6.2 process-wide content-addressed CLIP caches: a byte-identical CLIP-L/CLIP-G
+// across checkpoints resolves to ONE refcounted GPU copy (keyed by content payload),
+// so a checkpoint switch reuses the stock encoders instead of re-loading them and
+// the scheduler's cross-checkpoint residency credit reflects a real reuse. The UNet
+// stays per-pipeline (its payload is unique — never shares). NOTE deviation from
+// register_load: no with_oom_recovery wrapper here (mirrors VAECache — the placement
+// reservation covers the load; a true OOM propagates to the caller's recovery).
+ComponentModuleCache<CLIPLEncoder>& clip_l_cache() {
+    static ComponentModuleCache<CLIPLEncoder> inst;
+    return inst;
+}
+ComponentModuleCache<CLIPGEncoder>& clip_g_cache() {
+    static ComponentModuleCache<CLIPGEncoder> inst;
+    return inst;
+}
+}  // namespace
+
 CLIPLEncoder& ComponentManager::get_clip_l() {
     if (!clip_l_loaded_) {
+        if (!sdxl_ckpt_)
+            throw std::runtime_error("ComponentManager::get_clip_l: no SDXLCheckpoint bound");
         const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading CLIP-L ({})", device_.str(), label_);
-        clip_l_ = CLIPLEncoder();
-        tok_clip_l_ = register_load("clip_l",
-            [&]{
-                if (!sdxl_ckpt_) {
-                    throw std::runtime_error(
-                        "ComponentManager::get_clip_l: no SDXLCheckpoint bound");
-                }
-                load_module_from_weights(clip_l_, sdxl_ckpt_->clip_l,
-                                         device_, inference_dtype_, "CLIP-L");
-            },
-            [this, life = life_]{
-                std::lock_guard<std::mutex> lk(life->m);
-                if (!life->alive) return;   // destroyed — no-op, not UAF
-                if (clip_l_loaded_) {
-                    spdlog::info("[{}] unloading CLIP-L ({})", device_.str(), label_);
-                    clip_l_ = CLIPLEncoder(nullptr);
-                    clip_l_loaded_ = false;
-                    tok_clip_l_ = VRAMRegistry::kInvalidToken;
-                }
-            },
-            [this]{ return resident_module_bytes(*clip_l_, device_); });
+        std::string lbl = label_;
+        double evp = 1.0;
+        if (!sdxl_ckpt_->baked_lora_sig.empty()) {
+            lbl = baked_label(label_, sdxl_ckpt_->baked_lora_sig);
+            evp = baked_evict_priority_;
+        }
+        auto loaded = clip_l_cache().get(
+            sdxl_ckpt_->clip_l_payload, device_, inference_dtype_, "clip_l",
+            std::move(lbl), evp, sdxl_ckpt_,
+            [this](CLIPLEncoder& m, torch::Device dev, c10::ScalarType dt) {
+                load_module_from_weights(m, sdxl_ckpt_->clip_l, dev, dt, "CLIP-L");
+            });
+        clip_l_        = loaded.model;
+        tok_clip_l_    = loaded.token;
         clip_l_loaded_ = true;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        spdlog::info("[{}] loaded CLIP-L ({}) in {} ms ({:.1f} MiB)",
+        spdlog::info("[{}] CLIP-L ({}) ready in {} ms ({:.1f} MiB, shared)",
                      device_.str(), label_, ms,
                      resident_module_bytes(*clip_l_, device_) / (1024.0 * 1024.0));
     }
@@ -351,33 +395,28 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
 
 CLIPGEncoder& ComponentManager::get_clip_g() {
     if (!clip_g_loaded_) {
+        if (!sdxl_ckpt_)
+            throw std::runtime_error("ComponentManager::get_clip_g: no SDXLCheckpoint bound");
         const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading CLIP-G ({})", device_.str(), label_);
-        clip_g_ = CLIPGEncoder();
-        tok_clip_g_ = register_load("clip_g",
-            [&]{
-                if (!sdxl_ckpt_) {
-                    throw std::runtime_error(
-                        "ComponentManager::get_clip_g: no SDXLCheckpoint bound");
-                }
-                load_module_from_weights(clip_g_, sdxl_ckpt_->clip_g,
-                                         device_, inference_dtype_, "CLIP-G");
-            },
-            [this, life = life_]{
-                std::lock_guard<std::mutex> lk(life->m);
-                if (!life->alive) return;   // destroyed — no-op, not UAF
-                if (clip_g_loaded_) {
-                    spdlog::info("[{}] unloading CLIP-G ({})", device_.str(), label_);
-                    clip_g_ = CLIPGEncoder(nullptr);
-                    clip_g_loaded_ = false;
-                    tok_clip_g_ = VRAMRegistry::kInvalidToken;
-                }
-            },
-            [this]{ return resident_module_bytes(*clip_g_, device_); });
+        std::string lbl = label_;
+        double evp = 1.0;
+        if (!sdxl_ckpt_->baked_lora_sig.empty()) {
+            lbl = baked_label(label_, sdxl_ckpt_->baked_lora_sig);
+            evp = baked_evict_priority_;
+        }
+        auto loaded = clip_g_cache().get(
+            sdxl_ckpt_->clip_g_payload, device_, inference_dtype_, "clip_g",
+            std::move(lbl), evp, sdxl_ckpt_,
+            [this](CLIPGEncoder& m, torch::Device dev, c10::ScalarType dt) {
+                load_module_from_weights(m, sdxl_ckpt_->clip_g, dev, dt, "CLIP-G");
+            });
+        clip_g_        = loaded.model;
+        tok_clip_g_    = loaded.token;
         clip_g_loaded_ = true;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        spdlog::info("[{}] loaded CLIP-G ({}) in {} ms ({:.1f} MiB)",
+        spdlog::info("[{}] CLIP-G ({}) ready in {} ms ({:.1f} MiB, shared)",
                      device_.str(), label_, ms,
                      resident_module_bytes(*clip_g_, device_) / (1024.0 * 1024.0));
     }
@@ -447,15 +486,27 @@ AutoencoderKL ComponentManager::get_vae() {
 }
 
 void ComponentManager::unload_clip_l() {
-    if (clip_l_loaded_ && tok_clip_l_) {
-        // Registry unload calls our hook which clears clip_l_loaded_ + token.
-        registry_->unload(tok_clip_l_);
-    }
+    if (!clip_l_loaded_) return;
+    // CLIP is content-shared (ComponentModuleCache). Release THIS pipeline's handle,
+    // then ask the cache to drop the payload-keyed entry — its unload hook rechecks
+    // use_count, so a copy another pipeline still holds stays resident; otherwise the
+    // shared module frees. Do NOT registry_->unload the token directly (that would
+    // evict the single entry other pipelines share).
+    const ComponentPayloadHash p =
+        sdxl_ckpt_ ? sdxl_ckpt_->clip_l_payload : ComponentPayloadHash{};
+    clip_l_        = CLIPLEncoder(nullptr);
+    clip_l_loaded_ = false;
+    tok_clip_l_    = VRAMRegistry::kInvalidToken;
+    if (p.valid()) clip_l_cache().drop(p, device_, inference_dtype_);
 }
 void ComponentManager::unload_clip_g() {
-    if (clip_g_loaded_ && tok_clip_g_) {
-        registry_->unload(tok_clip_g_);
-    }
+    if (!clip_g_loaded_) return;
+    const ComponentPayloadHash p =
+        sdxl_ckpt_ ? sdxl_ckpt_->clip_g_payload : ComponentPayloadHash{};
+    clip_g_        = CLIPGEncoder(nullptr);
+    clip_g_loaded_ = false;
+    tok_clip_g_    = VRAMRegistry::kInvalidToken;
+    if (p.valid()) clip_g_cache().drop(p, device_, inference_dtype_);
 }
 void ComponentManager::unload_unet() {
     if (unet_loaded_ && tok_unet_) {

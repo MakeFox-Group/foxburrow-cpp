@@ -3,8 +3,11 @@
 #include "foxburrow/component_manager.hpp"   // ComponentSizes::unet_bytes
 #include "foxburrow/cost_model.hpp"          // vram_coeff::kSdxlUnetGateBpp
 #include "foxburrow/eviction_planner.hpp"
+#include "foxburrow/eviction_tier.hpp"   // §S.1.13 tiered eviction ladder
+#include "foxburrow/forced_ladder.hpp"   // § forcing: argmin-externality forced target
+#include "foxburrow/broker.hpp"   // spec §7.9 keeper-lease protection
 #include "foxburrow/gpus.hpp"
-#include "foxburrow/home_node_registry.hpp"
+#include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
 #include "foxburrow/pinned_host_cache.hpp"
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/work_queue.hpp"
@@ -13,6 +16,9 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
+
+#include "foxburrow/traffic_stats.hpp"
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -79,16 +85,18 @@ double transfer_ms(int source_gpu, int target_gpu,
     return kPerTransferFixedMs + gb * 1000.0 / kPcieGbps;
 }
 
-double weight_load_ms(const Gpu&, const ModelRef&,
+double weight_load_ms(const Gpu& g, const ModelRef&,
                       std::size_t weight_bytes_estimate)
 {
-    // True bytes come from Model::vram_cost_weights once Models is
-    // wired into the scheduler (Step 2.5 — coordinating with
-    // consumer migration). For Step 2 scaffold, accept the caller's
-    // estimate.
     if (weight_bytes_estimate == 0) return 0.0;
-    const double gb = weight_bytes_estimate / (1024.0 * 1024.0 * 1024.0);
-    return 25.0 + gb * 1000.0 / kPcieGbps;
+    // §7.6.3/§7.10.6 cost the H2D weight transfer at THIS card's CALIBRATED
+    // upstream PCIe throughput — the per-switch bandwidth ledger fed by every real
+    // load (component_manager §7.6.4) — falling back to the Gen3 seed until the
+    // switch calibrates. A genuinely faster-loading card is cheaper to switch onto,
+    // so per-switch calibration (not a fleet-wide constant) drives placement.
+    const int sw = PcieTopology::instance().switch_of(g.device().index());
+    const double bpms = broker_instance().switch_raw_low(sw);   // bytes/ms, seeded
+    return 25.0 + static_cast<double>(weight_bytes_estimate) / bpms;
 }
 
 // EXPECTATIONS.md §5 (2): "Maximise model residency. Models stay
@@ -115,146 +123,8 @@ double residency_bonus(const Gpu& g, const ModelRef& m) {
     return 25.0 + gb * 1000.0 / kPcieGbps;
 }
 
-// EXPECTATIONS.md §5 (4): "Cluster shared components. SDXL family
-// shares one VAE — encourage the least-busy card to become the VAE
-// card rather than thrashing it."
-//
-// Implementation: a strong (-1000 ms) preference for the card that has
-// the standalone VAE for THIS family resident — promotes that card to
-// "VAE card" status for the duration the VAE stays loaded. A weak
-// (-50 ms) bonus for any same-family component (CLIP/UNet shares
-// across SDXL checkpoints, etc).
-double shared_component_bonus(const Gpu& g, const ModelRef& m) {
-    if (m.family == ModelFamily::Unknown) return 0.0;
-    auto* reg = vram_registry_for(g.device());
-    if (!reg) return 0.0;
-    const std::string fam_str = [&]() -> std::string {
-        switch (m.family) {
-            case ModelFamily::SDXL:   return "sdxl";
-            case ModelFamily::SD15:   return "sd15";
-            case ModelFamily::ZImage: return "zimage";
-            case ModelFamily::Flux2:  return "flux2";
-            default:                  return "";
-        }
-    }();
-    if (fam_str.empty()) return 0.0;
-    auto snap = reg->snapshot();
-    bool vae_card  = false;     // this card holds the standalone VAE
-    bool fam_share = false;     // this card holds any other family component
-    for (const auto& e : snap) {
-        if (e.family == "vae" && e.subkind == "standalone") {
-            // VAE override loaded — this card has effectively been
-            // promoted to "VAE card" status for THIS family. Strong
-            // bonus so subsequent VAE decodes route back here instead
-            // of thrashing the override on another card.
-            vae_card = true;
-        }
-        if (e.family == fam_str) {
-            fam_share = true;
-        }
-    }
-    // 1000 ms VAE-card bonus dominates everything except a same-model
-    // residency bonus (handled separately by residency_bonus). 50 ms
-    // family-share bonus tips ties toward the family-resident card
-    // without dominating.
-    double b = 0.0;
-    if (vae_card)  b += 1000.0;
-    if (fam_share) b += 50.0;
-    return b;
-}
-
-// Model→home-node affinity. The model's host cache (FileCache resident buffer +
-// post-math tensors) lives on exactly ONE NUMA node; staging to a GPU on that
-// node is fully node-local, while a GPU on the other node reads the single copy
-// cross-socket (UPI ≫ PCIe Gen3, so never the bottleneck). Prefer same-node
-// GPUs so each model's work concentrates on its home node and both memory
-// controllers serve their own GPUs independently.
-//
-// Returns a flat 300 ms penalty for placing off-home; 0 if same-node or the
-// model has no home yet (cold → pure load-balance, and the first load homes it
-// wherever it lands). 300 ms ≫ the 50 ms family-share bonus, so it concentrates
-// cold/tie placements on the home node — but ≪ one queue unit of load_penalty
-// (~1000 ms × w_load) and ≪ a big model's residency_bonus, so it YIELDS under
-// load (work spills to the other node, which is fine) and never forces a reload
-// to chase affinity when the model is already VRAM-resident off-home.
-double node_affinity_penalty(const Gpu& g, const ModelRef& m) {
-    if (m.label.empty()) return 0.0;
-    auto home = HomeNodeRegistry::instance().home_of(m.label);
-    if (!home) return 0.0;                            // no home yet
-    const int node = g.cpu_numa_node();
-    if (node < 0 || node == *home) return 0.0;        // same node (or unknown)
-    return 300.0;                                     // off-home, ms-scaled
-}
-
-double health_penalty(const Gpu& g) {
-    const auto last = g.last_error_at();
-    if (last.time_since_epoch().count() == 0) return 0.0;
-    const auto age =
-        std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - last).count();
-    // 5 minute decay window.
-    if (age > 300.0) return 0.0;
-    const std::int64_t err = g.error_count();
-    return err * std::exp(-age / 60.0) * 50.0;
-}
-
-// EXPECTATIONS implicit §17 — cross-job quarantine learning. A GPU
-// that just went through hard_teardown has a freshly-drained caching
-// allocator + driver metadata that hasn't fully settled. Bias the next
-// placement away briefly so we don't immediately re-fragment. 60 s
-// decay (much shorter than health_penalty's 5 min — a healthy GPU
-// that simply tore down is fine again very quickly).
-double teardown_penalty(const Gpu& g) {
-    const auto last = g.last_teardown_at();
-    if (last.time_since_epoch().count() == 0) return 0.0;
-    const auto age =
-        std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - last).count();
-    if (age > 60.0) return 0.0;
-    // Magnitude comparable to load_penalty(busy GPU). Decays to zero
-    // over 60 s. Caps at +200 ms in score units immediately after.
-    return std::exp(-age / 20.0) * 200.0;
-}
-
-// Fragmentation-minimizing placement signal (defrag-design §5A). Reads the
-// cached default-pool fragmentation ratio the owning runner wrote at its last
-// job boundary (lock-free atomic — NO allocator syscall on the hot path) and
-// nudges large work toward less-fragmented cards. Only above the same ratio
-// threshold the teardown controller uses; bounded and small (never gates a card
-// out — feasibility stays a hard byte test elsewhere). It is DELIBERATELY a
-// separate additive term, NOT a discount on reclaimable_b: discounting
-// reclaimable re-introduces the Maltose stale-residency deadlock (see the
-// reclaimable_b comment below). Weight scaled by ScoringWeights::w_frag.
-double fragmentation_penalty(const Gpu& g) {
-    const double fr  = g.frag_ratio_cached();
-    const double thr = frag_ratio_threshold();   // same threshold the controller uses
-    if (thr <= 0.0 || fr <= thr) return 0.0;
-    // Linear above threshold; caps at +200 ms at ratio 1.0 (comparable to
-    // teardown_penalty), before the w_frag scaling in the score sum.
-    return (fr - thr) / (1.0 - thr) * 200.0;
-}
-
-// EXPECTATIONS §7 — exclusive-GPU soft reservation. When the bot has
-// asked us to dedicate a GPU to a long-running campaign (e.g. a
-// training run), the scheduler still picks that GPU if nothing else
-// fits, but pays a heavy ms-equivalent penalty so any reasonable
-// alternative wins. Decays to zero the instant the reservation
-// timestamp elapses (no smooth fall-off — the bot's hint encodes the
-// expiry time directly).
-double reservation_penalty(const Gpu& g) {
-    const auto until = g.reserved_until();
-    if (until.time_since_epoch().count() == 0) return 0.0;
-    const auto now = std::chrono::steady_clock::now();
-    if (until <= now) return 0.0;
-    // 2000 ms in score units — enough to displace work to any GPU
-    // that isn't catastrophically slower, while still allowing the
-    // reserved card to take overflow when no alternative exists.
-    return 2000.0;
-}
-
-double thermal_penalty(const Gpu& g) {
-    return g.throttled_now() ? 200.0 : 0.0;
-}
+std::atomic<bool> g_use_pfm{false};   // §S.3.1 predicted_free_ms busy-pricing toggle (default OFF)
+std::atomic<double> g_imminent_free_wait_ms{0.0};   // §S.3.1 look-ahead deferral window (0 = OFF)
 
 double load_penalty(const Gpu& g) {
     // Estimated wait time for a new stage submitted to this card now.
@@ -282,38 +152,38 @@ double load_penalty(const Gpu& g) {
     constexpr double kStageWallMs = 1000.0;
     constexpr double kInflightWallMs = 1500.0;
     const double queued = static_cast<double>(g.pending_work());
-    const double inflight = (g.busy_status() == Gpu::Busy::Busy) ? 1.0 : 0.0;
-    return queued * kStageWallMs + inflight * kInflightWallMs;
-}
-
-// Scheduling-class priority bias (Step 2.X — tagger fast-lane fold).
-// Tag jobs get a strong negative bias so they win against same-cost
-// Generate placements on the same GPU. Caption gets a moderate one.
-// Bgremove a small one. The tagger no longer needs a separate per-
-// worker thread — the scheduler's priority alone moves it ahead.
-double sched_class_bias(SchedulingClass c) {
-    switch (c) {
-        case SchedulingClass::Tag:      return -300.0;
-        case SchedulingClass::Caption:  return -50.0;
-        case SchedulingClass::Bgremove: return -25.0;
-        case SchedulingClass::Upscale:  return -10.0;
-        default:                        return 0.0;
+    double inflight_ms = (g.busy_status() == Gpu::Busy::Busy) ? kInflightWallMs : 0.0;
+    // §S.3.1 predicted_free_ms (default OFF): price a busy card by its ACTUAL remaining time
+    // (expected op runtime − ms already run) instead of the flat kInflightWallMs guess. The benefit
+    // (and look-ahead deferral built on it) is measured on the 8-10 GPU fleet; off-by-default here.
+    if (g_use_pfm.load(std::memory_order_relaxed) && g.busy_status() == Gpu::Busy::Busy) {
+        const std::string op = g.current_op();
+        if (!op.empty()) {
+            const double expected = global_traffic_stats().predicted_op_runtime_ms(op);
+            if (expected > 0.0) inflight_ms = std::max(0.0, expected - g.current_op_running_ms());
+        }
     }
+    return queued * kStageWallMs + inflight_ms;
 }
 
 }  // namespace
 
-Scheduler::Scheduler() = default;
+// §S.3.1 toggle the predicted_free_ms busy-pricing (default off; set from [scheduler] use_predicted_free_ms).
+void set_use_predicted_free_ms(bool on) { g_use_pfm.store(on, std::memory_order_relaxed); }
+void set_imminent_free_wait_ms(double ms) { g_imminent_free_wait_ms.store(ms, std::memory_order_relaxed); }
 
-void Scheduler::set_weights(ScoringWeights w) { w_ = w; }
-ScoringWeights Scheduler::weights() const { return w_; }
+Scheduler::Scheduler() = default;
 
 PlacementDecision Scheduler::place(const Job& job) const {
     Schedulable s;
     s.op_tag             = std::string(to_string(job.kind()));
     s.model_ref          = job.primary_model();
     s.sched_class        = job.sched_class();
+    s.tier               = job.service_tier();
     s.pinned_gpu         = job.pinned_gpu();
+    if (job.timings().submitted_at.time_since_epoch().count() != 0)
+        s.wait_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - job.timings().submitted_at).count();
     // expected_vram_cost is per-GPU; sample on the first online GPU
     // as a baseline (the score_and_pick re-queries per candidate).
     if (Gpus::initialised() && Gpus::instance().count() > 0) {
@@ -331,12 +201,18 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
     s.op_tag      = stage.op_tag();
     s.model_ref   = stage.model_ref();
     s.sched_class = stage.sched_class();
+    s.tier        = stage.service_tier();
     // pinned_gpu propagates from the parent Job. The user-facing
     // ?gpu=N query param sets pinned_gpu on the GenerateJob; for
     // composite Jobs, every Stage of that Job inherits the pin so
     // the whole DAG lands on a single GPU.
     auto job = WorkQueue::instance().get_job(stage.job_id());
-    if (job) s.pinned_gpu = job->pinned_gpu();
+    if (job) {
+        s.pinned_gpu = job->pinned_gpu();
+        if (job->timings().submitted_at.time_since_epoch().count() != 0)
+            s.wait_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - job->timings().submitted_at).count();
+    }
     if (Gpus::initialised() && Gpus::instance().count() > 0) {
         s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance()[0]);
     }
@@ -361,6 +237,24 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         return RejectReason{"no GPUs available"};
     }
 
+    // Spec §7.9: reconcile the fleet keeper-lease against current residency + heat,
+    // so the eviction-candidate build below protects the top-N hot models
+    // (evict-LAST). Warm copy = first resident GPU per logical model.
+    {
+        std::unordered_map<std::string, std::pair<int, std::uint64_t>> warm;
+        for (std::size_t i = 0; i < gpus.count(); ++i) {
+            auto* wreg = vram_registry_for(gpus[static_cast<int>(i)].device());
+            if (!wreg) continue;
+            for (const auto& e : wreg->snapshot())
+                if (!e.label.empty() && !warm.count(e.label))
+                    warm[e.label] = {static_cast<int>(i), e.bytes};
+        }
+        const double now_ms = static_cast<double>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        foxburrow::broker_instance().reconcile_keepers(now_ms, warm);
+    }
+
     // Honour explicit pin.
     if (sch.pinned_gpu) {
         const int idx = *sch.pinned_gpu;
@@ -376,6 +270,17 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (!gpu_op_allowed(idx, sch.op_tag)) {
             return RejectReason{"pinned_gpu denies op " + sch.op_tag};
         }
+        // ONE TASK PER GPU (operator rule): a pinned stage runs only when its card
+        // is fully idle. The TAGGER ("tag") is the SOLE exception — it has a
+        // dedicated per-device MemPool and is allowed to overlap a busy GPU. Every
+        // other pinned op (generate/upscale/vlm/...) DEFERS (transient) until the
+        // pinned card frees, rather than running a second task on it concurrently.
+        if (sch.op_tag != "tag"
+            && (g.busy_status() == Gpu::Busy::Busy || g.pending_work() > 0)) {
+            return RejectReason{"pinned cuda:" + std::to_string(idx)
+                                + " busy (one-task-per-GPU; deferring)",
+                                /*transient=*/true};
+        }
         Placement p;
         p.gpu_index = idx;
         return p;
@@ -383,8 +288,16 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
 
     Placement best;
     best.gpu_index = -1;
-    double best_score = std::numeric_limits<double>::infinity();
     std::string last_reason = "no GPU passed gates";
+    // §7.10.3 value() argMAX placement. Feasibility (the gates below) is the HARD
+    // filter; value() only RANKS the feasible candidates by signed-ms
+    // (−switch_cost + heat), ties broken by bridge-spread (least-loaded card). The
+    // forced ladder overrides on urgency (argmin-externality). Parallel arrays:
+    // the ValueCandidate (ranker input), the ForceCandidate (externality), and the
+    // eviction plan to execute on whichever card wins.
+    std::vector<foxburrow::ValueCandidate> vcands;
+    std::vector<foxburrow::ForceCandidate> fcands;
+    std::vector<foxburrow::eviction::PlanResult> fplans;
 
     // Per-card pixel ceiling — SAME basis as the submit-time wont_fit gate
     // (Dispatcher::pixel_limits): output pixels a GPU can host after full
@@ -430,20 +343,42 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // cold-load on an idle card instead of queueing behind the warm
     // one, exactly matching the user's "spread first, residency only
     // when forced to compete" contract.
-    bool any_idle = false;
-    for (std::size_t i = 0; i < gpus.count(); ++i) {
-        const auto& g = gpus[static_cast<int>(i)];
-        if (g.power_status() != Gpu::Power::Online) continue;
-        if (g.defragging()) continue;   // healthy teardown in progress — not a candidate
-        if (g.busy_status() == Gpu::Busy::Busy) continue;
-        if (g.pending_work() > 0) continue;
-        // A too-small idle GPU is NOT an "idle alternative" for THIS job —
-        // otherwise the filter would force a too-large job onto it and OOM.
-        if (!card_fits(static_cast<int>(i))) continue;
-        if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag)) continue;  // deny_ops
-        any_idle = true;
-        break;
+    // idle-first HARD FILTER DELETED (code_design): one-task-per-GPU is now the
+    // broker occupancy conjunct in the per-GPU loop below; idle-PREFERENCE is
+    // emergent from the value() spill_self term.
+
+    // §7.6.2 cross-checkpoint content residency: learn M's per-component payloads
+    // (→ bytes) from wherever M is resident across the fleet. A candidate card that
+    // holds the SAME content under a DIFFERENT checkpoint (the stock CLIP / VAE
+    // shared across SDXL checkpoints) then counts that component as already resident
+    // in `effective_cost` below — so the switch only transfers the genuinely-missing
+    // bytes. Empty when M has never loaded (fully cold) → label residency stands
+    // alone. Hoisted out of the per-card loop (it's card-independent). Keyed by the
+    // payload's hex (no Digest128 std::hash needed); reads the STORED payload only.
+    std::unordered_map<std::string, std::size_t> m_payload_bytes;
+    if (!sch.model_ref.label.empty()) {
+        for (std::size_t gi = 0; gi < gpus.count(); ++gi) {
+            auto* r2 = vram_registry_for(gpus[static_cast<int>(gi)].device());
+            if (!r2) continue;
+            for (const auto& e : r2->snapshot())
+                if (e.label == sch.model_ref.label && e.payload.valid())
+                    m_payload_bytes.emplace(e.payload.digest.hex(), e.bytes);
+        }
     }
+
+    // §7.2.1 C·speed: per-GPU compute throughput (SMs × clock) as the time-dilation
+    // proxy for predicted runtime (§7.10.2 tput_scale) — a faster GPU saves wall-time
+    // vs the fleet, so it earns positive speed value. Fleet-max-normalised: the fastest
+    // card gets the full kSpeedRefMs bias, slower cards proportionally less.
+    double fleet_max_tput = 1.0;
+    for (std::size_t gi = 0; gi < gpus.count(); ++gi) {
+        const auto& gp = gpus[static_cast<int>(gi)];
+        if (gp.power_status() != Gpu::Power::Online) continue;
+        const double t = static_cast<double>(gp.properties().multiProcessorCount);
+        if (t > fleet_max_tput) fleet_max_tput = t;
+    }
+    constexpr double kSpeedRefMs = 2000.0;   // speed-bias reference scale
+    bool deferred_busy = false;              // one-task-per-GPU occupancy: a busy-skip => transient defer
 
     for (std::size_t i = 0; i < gpus.count(); ++i) {
         auto& g = gpus[static_cast<int>(i)];
@@ -469,14 +404,22 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             last_reason = "cuda:" + std::to_string(i) + " denies op " + sch.op_tag;
             continue;
         }
-        if (any_idle) {
-            // Skip busy/queued GPUs entirely when an idle one exists.
+        // ONE TASK PER GPU = broker occupancy (concurrency_slots=1, §F.2.6): a non-tagger
+        // stage is INFEASIBLE on a busy/queued card. code_design deletes the separate
+        // idle-first HARD FILTER — idle-PREFERENCE is now emergent from the value()
+        // spill_self term, and the hard one-task-per-GPU survives as THIS occupancy
+        // conjunct. The tagger ("tag") is the sole overlap exception (dedicated MemPool).
+        // When ALL capable cards are busy, no candidate is found and the job DEFERS
+        // (transient) to wait for a free card.
+        if (sch.op_tag != "tag") {
             if (g.busy_status() == Gpu::Busy::Busy) {
-                last_reason = "busy GPUs skipped (idle alternative exists)";
+                last_reason = "all capable GPUs busy (one-task-per-GPU; deferring for a free card)";
+                deferred_busy = true;
                 continue;
             }
             if (g.pending_work() > 0) {
-                last_reason = "GPUs with queued work skipped (idle alternative exists)";
+                last_reason = "all capable GPUs have queued work (one-task-per-GPU; deferring)";
+                deferred_busy = true;
                 continue;
             }
         }
@@ -515,12 +458,26 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // job to a card without the model — the opposite of UNet+LoRA
         // co-location (EXPECTATIONS §5).
         std::size_t resident_request_bytes = 0;
-        if (!sch.model_ref.label.empty()) {
-            if (reg) {
-                for (const auto& e : reg->snapshot()) {
-                    if (e.label == sch.model_ref.label) {
-                        resident_request_bytes += e.bytes;
-                    }
+        if (!sch.model_ref.label.empty() && reg) {
+            auto snap = reg->snapshot();
+            std::unordered_set<std::string> credited;   // payload hexes credited (dedup)
+            // (1) M's OWN components resident here, by label (works even with no
+            //     payloads populated — the always-correct baseline).
+            for (const auto& e : snap) {
+                if (e.label == sch.model_ref.label) {
+                    resident_request_bytes += e.bytes;
+                    if (e.payload.valid()) credited.insert(e.payload.digest.hex());
+                }
+            }
+            // (2) cross-checkpoint: M's components whose CONTENT is already resident
+            //     here under a DIFFERENT label (stock CLIP/VAE), each credited once.
+            if (!m_payload_bytes.empty()) {
+                for (const auto& e : snap) {
+                    if (e.label == sch.model_ref.label || !e.payload.valid()) continue;
+                    const std::string h = e.payload.digest.hex();
+                    auto it = m_payload_bytes.find(h);
+                    if (it != m_payload_bytes.end() && credited.insert(h).second)
+                        resident_request_bytes += it->second;
                 }
             }
         }
@@ -546,6 +503,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 std::vector<foxburrow::eviction::Candidate> cands;
                 auto snap = reg->snapshot();
                 cands.reserve(snap.size());
+                const double now_ms = static_cast<double>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
                 for (const auto& e : snap) {
                     foxburrow::eviction::Candidate c;
                     c.id          = e.token;
@@ -553,119 +513,233 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     c.score       = e.score;
                     c.pinned      = e.pinned;
                     c.label       = e.label;
+                    // §7.8.2: a keeper-protected hot model (the sole / top-N warm
+                    // copy) is evict-LAST — excluded from the evictable set so a
+                    // large model's admission cannot cannibalize the last warm copy
+                    // of a different hot model.
                     c.hard_active = (!sch.model_ref.label.empty()
-                                  && e.label == sch.model_ref.label);
+                                  && e.label == sch.model_ref.label)
+                                  || foxburrow::broker_instance().keeper_protected(
+                                         e.label, static_cast<int>(i));
+                    // §S.1.13 eviction tier: spec residents evict first, then cold,
+                    // warm, hot. Drives the tiered loop below.
+                    foxburrow::EvictTierInputs ti;
+                    ti.pinned_or_keeper = c.hard_active || e.pinned;
+                    // Speculation pre-warm was removed — nothing is ever speculative now,
+                    // so this tier is simply never populated (no spec residents to evict
+                    // first). The tier enum itself stays as general eviction infrastructure.
+                    ti.speculative = false;
+                    ti.heat_bias_ms =
+                        foxburrow::broker_instance().heat_bias_ms(e.label, now_ms, false);
+                    c.tier = foxburrow::evict_order(
+                        foxburrow::classify_evict_tier(ti));
                     c.reload_cost_ms =
                         foxburrow::eviction::estimate_reload_ms(e.bytes);
                     cands.push_back(std::move(c));
                 }
-                plan = foxburrow::eviction::plan(deficit, cands);
+                // §S.1.13 TIERED eviction: satisfy the deficit from the LOWEST tier
+                // first (spec residents → cold → warm → hot), escalating only when a
+                // tier is insufficient. Within each allowed set the planner stays
+                // byte-optimal. A model is never evicted to make room while a
+                // strictly-colder candidate could have freed the space.
+                for (int max_tier = 0;
+                     max_tier <= foxburrow::evict_order(foxburrow::EvictTier::ActiveJob);
+                     ++max_tier) {
+                    std::vector<foxburrow::eviction::Candidate> allowed;
+                    allowed.reserve(cands.size());
+                    for (const auto& c : cands)
+                        if (!c.hard_active && c.tier <= max_tier) allowed.push_back(c);
+                    plan = foxburrow::eviction::plan(deficit, allowed);
+                    if (plan.sufficient(deficit)) break;
+                }
                 evict_ms = plan.total_reload_ms();
             }
         }
 
-        const double pcie   = weight_load_ms(g, sch.model_ref,
-                                             sch.expected_vram_cost);
+        // §7.6.2 switch transfer cost = the make-resident BYTES only (the
+        // component-delta `effective_cost`: full footprint minus what's already
+        // resident here by content), NOT the whole footprint. 0 when M is fully
+        // resident on this card — THE residency preference, costed in real ms.
+        const double pcie   = weight_load_ms(g, sch.model_ref, effective_cost);
         double input_xfer = 0.0;
         for (const auto& in : sch.inputs) {
             input_xfer += transfer_ms(in.source_gpu, static_cast<int>(i),
                                       in.bytes_pcie, g,
                                       sch.model_ref.label);
         }
+        // §7.10.3 value() inputs: the make-resident cost components — eviction-to-
+        // make-room (evict), the resident-bonus SIGN (resid<0 ⇒ model already here,
+        // which gates the heat term), and load (the bridge-spread tiebreak). The
+        // legacy headroom / shared / health / thermal / teardown / frag / NUMA
+        // penalties are gone — feasibility (the gates above) is the hard fit filter,
+        // and idle-first handles load spread, per the new value()-argmax design.
         const double evict  = evict_ms;
         const double resid  = -residency_bonus(g, sch.model_ref);
-        const double shared = -shared_component_bonus(g, sch.model_ref);
-        const double hp     = health_penalty(g);
-        const double tp     = thermal_penalty(g);
         const double lp     = load_penalty(g);
-        const double td     = teardown_penalty(g);
-        const double fr     = fragmentation_penalty(g);
-        const double rp     = reservation_penalty(g);
 
-        // Headroom safety: penalty proportional to "how tight will this
-        // be." The per-stage eviction plan only sees the WEIGHTS budget
-        // not the cross-stage PyTorch caching pool growth, so a card
-        // that's "fits one stage" can still OOM across the full Job's
-        // working set. Penalty kicks in once expected_vram_cost exceeds
-        // 50% of POST-EVICTION reclaimable space; ramps to 5000 ms at
-        // 100%, dwarfing the residency bonus (≈900 ms for a 5 GiB
-        // resident model) when a job genuinely won't fit comfortably.
-        //
-        // Crucially this uses RECLAIMABLE space, not raw free_b: a card
-        // sitting on 0 free + 6 GB of stale non-pinned residency from a
-        // previous job is NOT tight — the planner can evict it (eviction
-        // cost is already captured in `evict_ms`). Using raw free_b here
-        // produced a deadlock where cards holding stale residency
-        // accumulated 50M-point penalties and never received new work,
-        // so the stale residency never got displaced — observed live on
-        // Maltose cuda:3 sitting 18+ minutes on Lattes_yiffymixXIffymix.
-        const std::size_t reclaimable_b =
-            reg ? reg->reclaimable_bytes() : free_b;
-        double headroom_bias = 0.0;
-        if (reclaimable_b > 0) {
-            // Same effective-cost adjustment as above: if the resident
-            // model accounts for some of the job's footprint, headroom
-            // is measured against the NEW allocation only, not the
-            // full job size.
-            const double ratio = static_cast<double>(effective_cost)
-                               / static_cast<double>(reclaimable_b);
-            if (ratio > 0.5) {
-                headroom_bias = (ratio - 0.5) * 10000.0;
+        // §7.10.3 value() warmth bias: amplify the residency preference by the
+        // model's retention heat, so a HOT model is kept on its warm GPU more
+        // strongly than a cold one (the value() argmax warmth term). Applies only
+        // where the model is resident (resid<0) and only on the unforced path.
+        double value_heat = 0.0;
+        if (resid < 0.0 && !sch.model_ref.label.empty()) {
+            const double now_ms = static_cast<double>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            value_heat = -foxburrow::broker_instance().heat_bias_ms(
+                sch.model_ref.label, now_ms, /*forced=*/false);
+        }
+
+        // §7.10.3 value() signed-ms ranker: per-GPU value = −switch_cost + heat, so
+        // we MINIMISE (switch_cost − heat) ≡ argMAX value. switch_cost is the
+        // make-resident cost on THIS card (weight load, 0 if resident, + cross-GPU
+        // input transfer + eviction-to-make-room). value_heat (= −heat_bias) keeps a
+        // hot resident model on its warm card. The tiny load term is the §7.6.6
+        // bridge-spread tiebreak (least-loaded card on value ties). The legacy
+        // Σweight terms are intentionally dropped: feasibility (the gates above) is
+        // the hard fit filter and idle-first handles load spread, per the new design.
+        // §7.2.1 code_design 8-term value(): the computable terms (ms) — setup=evict,
+        // transfer=make-resident bytes, spill_self=queue wait (the §7.6.6 load-spread,
+        // now a REAL value term so idle-first becomes EMERGENT). affinity/speed/protect/
+        // reload_ext are 0 daemon-side for now (per-GPU speed + cold-peer δsetup +
+        // forced-path externality not yet computed, §C risk note); heat applies as the
+        // §7.12.6 unforced retention bias below, never as a value() term.
+        foxburrow::ValueInputs vi;
+        vi.affinity_ms   = -resid;          // §7.2.1 B·affinity: reload-saved if M resident here (residency_bonus)
+        {
+            const double tput = static_cast<double>(g.properties().multiProcessorCount);
+            vi.speed_ms = kSpeedRefMs * (tput / fleet_max_tput);   // §7.2.1 C·speed time-dilation proxy (SM count)
+        }
+        // §7.13.2 protect (P_last/keeper_floor): a keeper-protected (top-N hot, last-warm)
+        // model earns the keeper protection floor on its protected GPU — pins the warm copy
+        // where the keeper-lease holds it (bounded by idle-first, so it can't override load-spread).
+        if (!sch.model_ref.label.empty()
+            && foxburrow::broker_instance().keeper_protected(sch.model_ref.label, static_cast<int>(i)))
+            vi.protect_ms = foxburrow::broker_instance().config().value_coeffs.keeper_floor;
+        vi.setup_ms      = evict;
+        vi.transfer_ms   = pcie + input_xfer;
+        vi.spill_self_ms = lp;
+        const double switch_cost_ms = -foxburrow::value_8term(vi, foxburrow::broker_instance().config().value_coeffs).total;
+        const double score = switch_cost_ms + value_heat;
+
+        foxburrow::ValueCandidate vc;
+        vc.gpu_id         = static_cast<int>(i);
+        vc.switch_cost_ms = switch_cost_ms;
+        vc.heat_bias_ms   = -value_heat;   // value_heat = −heat_bias
+        vc.switch_load    = lp;
+        vcands.push_back(vc);
+
+        spdlog::debug("[sched] {} cand cuda:{} value={:.0f}ms (switch_cost={:.0f} "
+                      "heat={:.0f} load={:.0f})",
+                      sch.op_tag, i, -score, switch_cost_ms, -value_heat, lp);
+
+        // §7.8.4 forced-path externality (harm to others = victim reload ms) + the
+        // eviction plan to execute if this card wins the value() argmax / forcing.
+        {
+            foxburrow::ForceCandidate fc;
+            fc.gpu_id           = static_cast<int>(i);
+            fc.externality      = evict;
+            fc.horizon_feasible = true;   // reached scoring ⇒ passed the feasibility gates
+            fcands.push_back(fc);
+            fplans.push_back(plan);
+        }
+    }
+
+    // §7.10.3 value() argMAX over the feasible candidates — THE placement decision:
+    // highest value (−switch_cost + heat), ties broken by bridge-spread. The forced
+    // ladder below only overrides this when the job waited into the forcing phase.
+    const foxburrow::Urgency urg = foxburrow::broker_instance().urgency(sch.wait_ms, sch.tier);
+    const foxburrow::ValuePick vpick = foxburrow::argmax_value(
+        vcands, /*forced=*/urg.phase == foxburrow::UrgencyPhase::Forcing);
+    if (vpick.found) {
+        for (std::size_t k = 0; k < fcands.size(); ++k) {
+            if (fcands[k].gpu_id == vpick.gpu_id) {
+                best.gpu_index     = vpick.gpu_id;
+                best.score         = -vpick.value_ms;
+                best.eviction_plan = fplans[k];
+                break;
             }
         }
-        // Tiny "more free is better" tiebreaker on top — only matters
-        // when above ratio penalty is identical (e.g. both cards have
-        // ample headroom). Uses the same ledger free as the rest of the
-        // scorer, not a separate cudaMemGetInfo poll.
-        headroom_bias -= static_cast<double>(free_b)
-                        / (1024.0 * 1024.0 * 1024.0);
+    }
 
-        // Model→home-node affinity (NUMA): prefer the node where this model's
-        // host cache lives so staging stays node-local. Soft — yields to load
-        // and residency (see node_affinity_penalty).
-        const double node_aff = node_affinity_penalty(g, sch.model_ref);
-
-        const double score =
-              w_.w_transfer  * (pcie + input_xfer)
-            + w_.w_evict     * evict
-            + w_.w_resident  * resid
-            + w_.w_shared    * shared
-            + w_.w_health    * hp
-            + w_.w_thermal   * tp
-            + w_.w_load      * lp
-            + w_.w_health    * td   // quarantine bias rides on health-weight knob
-            + w_.w_frag      * fr   // fragmentation nudge (bounded; never gates a card out)
-            + w_.w_node_affinity * node_aff
-            + rp                    // reservation is its own unweighted dimension (always 0 or 2000)
-            + headroom_bias
-            + sched_class_bias(sch.sched_class);
-
-        // Per-stage placement scoring logged at debug only — flip to
-        // info to see why the scheduler picked card X over card Y.
-        spdlog::debug(
-            "[sched] {} on cuda:{} score={:.0f} = pcie*{}+xfer={:.0f} "
-            "+ evict*{}={:.0f} + resid*{}={:.0f} + shared*{}={:.0f} "
-            "+ node_aff*{}={:.0f} + headroom={:.1f} + class={:.0f}",
-            sch.op_tag, i, score,
-            w_.w_transfer, w_.w_transfer * (pcie + input_xfer),
-            w_.w_evict,    w_.w_evict * evict,
-            w_.w_resident, w_.w_resident * resid,
-            w_.w_shared,   w_.w_shared * shared,
-            w_.w_node_affinity, w_.w_node_affinity * node_aff,
-            headroom_bias,
-            sched_class_bias(sch.sched_class));
-
-        if (score < best_score) {
-            best_score      = score;
-            best.gpu_index  = static_cast<int>(i);
-            best.score      = score;
-            best.eviction_plan = std::move(plan);
+    // § FORCING CONSTRAINT: a job that has waited into the forcing phase MUST run
+    // — re-select the argmin-EXTERNALITY feasible GPU (friendliest victim set) via
+    // the forced ladder, overriding value(). Reject only stands if NO GPU is
+    // feasible at all (forcing cannot conjure capacity that isn't there).
+    // § FORCING via the code_design F0..F4 forced ladder (§7.12.1): build the ForcedKey
+    // candidates from the feasible set and pick by the F0..F4 ladder (F1 time_to_progress
+    // = forced-placement cost; F4 lowest-UUID then stage_id tiebreak). Behaviour matches
+    // the prior argmin-externality (all reached candidates are horizon-feasible), now in
+    // the explicit F0..F4 form.
+    foxburrow::ForceDecision fdec;
+    if (urg.phase == foxburrow::UrgencyPhase::Forcing && !fcands.empty()) {
+        std::vector<foxburrow::ForcedCandidateD> fdcands;
+        fdcands.reserve(fcands.size());
+        for (const auto& fc : fcands) {
+            foxburrow::ForcedCandidateD fd;
+            fd.gpu_index           = fc.gpu_id;
+            fd.time_to_progress_ms = fc.externality;                                // F1
+            fd.gpu_uuid_lo         = static_cast<unsigned long long>(fc.gpu_id);    // F4
+            fd.stage_id            = fc.gpu_id;
+            fdcands.push_back(fd);
+        }
+        const auto fpick = foxburrow::forced_ladder_pick(fdcands);
+        if (fpick.found) { fdec.active = true; fdec.target.found = true; fdec.target.gpu_id = fpick.gpu_index; }
+    }
+    if (fdec.active) {
+        for (std::size_t k = 0; k < fcands.size(); ++k) {
+            if (fcands[k].gpu_id == fdec.target.gpu_id) {
+                if (fdec.target.gpu_id != best.gpu_index)
+                    spdlog::info("[force] {} urgent (waited {:.0f}ms) → forced onto "
+                                 "argmin-externality cuda:{} (was cuda:{})",
+                                 sch.op_tag, sch.wait_ms, fdec.target.gpu_id, best.gpu_index);
+                best.gpu_index     = fdec.target.gpu_id;
+                best.score         = fcands[k].externality;
+                best.eviction_plan = fplans[k];
+                break;
+            }
         }
     }
 
     if (best.gpu_index < 0) {
-        return RejectReason{last_reason};
+        return RejectReason{last_reason, /*transient=*/deferred_busy};
     }
+
+    // §S.3.1 imminent_free look-ahead (DEFAULT OFF; gated by imminent_free_wait_ms). Unforced path ONLY
+    // (zero on the forced path). If the winning card would have to LOAD M (M not resident there) while a
+    // BUSY card already holds M and is predicted to FREE it within the wait window, DEFER so the stage
+    // waits for the warm card instead of forcing an eviction now. Bounded by the knob; benefit measured
+    // on the 8-10 GPU fleet (this is why it's off by default until tuned there).
+    const double imm_wait = g_imminent_free_wait_ms.load(std::memory_order_relaxed);
+    if (imm_wait > 0.0 && best.gpu_index >= 0 && !fdec.active
+        && urg.phase != foxburrow::UrgencyPhase::Forcing
+        && !sch.model_ref.label.empty()) {
+        auto m_resident_on = [&](int gi) -> bool {
+            auto* reg = vram_registry_for(gpus[gi].device());
+            if (!reg) return false;
+            for (const auto& e : reg->snapshot())
+                if (e.label == sch.model_ref.label) return true;
+            return false;
+        };
+        if (!m_resident_on(best.gpu_index)) {        // winner would have to evict-to-load M
+            for (std::size_t i = 0; i < gpus.count(); ++i) {
+                if (static_cast<int>(i) == best.gpu_index) continue;
+                const Gpu& g = gpus[static_cast<int>(i)];
+                if (g.busy_status() != Gpu::Busy::Busy || !m_resident_on(static_cast<int>(i))) continue;
+                const std::string op = g.current_op();
+                const double pf = op.empty() ? 1e9
+                    : std::max(0.0, global_traffic_stats().predicted_op_runtime_ms(op)
+                                    - g.current_op_running_ms());
+                if (pf < imm_wait) {
+                    spdlog::debug("[imminent_free] {} deferring: cuda:{} frees {} in ~{:.0f}ms (<{:.0f})",
+                                  sch.op_tag, i, sch.model_ref.label, pf, imm_wait);
+                    return RejectReason{"imminent_free: defer for cuda:" + std::to_string(i),
+                                        /*transient=*/true};
+                }
+            }
+        }
+    }
+
     return best;
 }
 

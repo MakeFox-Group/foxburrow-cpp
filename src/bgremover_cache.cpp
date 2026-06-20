@@ -126,13 +126,14 @@ LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device
         re.label   = name;
         re.bytes   = loaded.bytes;
         re.pinned  = is_pinned;
-        re.unload  = [this, k]() {
+        re.unload  = [this, k]() -> bool {   // single-owner: always frees
             std::unique_lock wl(mu_);
             auto it = by_key_.find(k);
-            if (it == by_key_.end()) return;
+            if (it == by_key_.end()) return true;
             spdlog::info("BgremoverCache: registry-unload '{}' on {}",
                          k.substr(0, k.find('|')), k.substr(k.find('|') + 1));
             by_key_.erase(it);
+            return true;
         };
         token = reg->register_entry(std::move(re));
     }

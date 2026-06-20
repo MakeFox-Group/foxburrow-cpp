@@ -220,6 +220,14 @@ struct StageAssigned {
     int         gpu_index;
 };
 
+// §S.2 stage-pool-exec events. The driver publishes these from run_stage_pool_tick; the
+// credit-grant builder + bot-CLAIM reconcile (sibling units) subscribe. JobAssigned/StageAssigned
+// stay published too (the status/result consumers still read those).
+struct JobAccepted    { std::string job_id; int home_gpu; };
+struct StageClaimed   { std::string stage_id; std::string job_id; int gpu_index; std::uint64_t attempt_epoch; };
+struct StageWithdrawn { std::string stage_id; std::string job_id; };
+struct TailDrainReady { std::string component_group; int home_gpu; };
+
 struct StageStarted {
     std::string stage_id;
     std::string job_id;

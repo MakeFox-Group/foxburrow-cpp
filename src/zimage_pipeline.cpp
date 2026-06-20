@@ -359,7 +359,8 @@ struct ZImagePipeline::Impl {
         e.subkind = subkind;
         e.label   = label;
         e.bytes   = bytes;
-        e.unload  = std::move(unload_hook);
+        // Z-Image components are single-owner — wrap the void hook to always report freed.
+        e.unload  = [h = std::move(unload_hook)]() -> bool { if (h) h(); return true; };
         return reg->register_entry(std::move(e));
     }
 

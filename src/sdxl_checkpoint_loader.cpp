@@ -79,7 +79,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
     const std::filesystem::path& path,
     c10::ScalarType target_dtype,
     bool want_embedded_vae,
-    std::function<void()> release_disk_gate)
+    std::function<void()> release_disk_gate,
+    const SDXLCheckpointPayloads* cached_payloads)
 {
     using clk = std::chrono::steady_clock;
     auto ms_since = [](clk::time_point a) {
@@ -121,6 +122,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
         Weights(stem + ".clip_l", kPrefixClipL, target_dtype, home),
         Weights(stem + ".clip_g", kPrefixClipG, target_dtype, home),
         std::nullopt,   // vae, populated below
+        {}, {}, {}, {}, // unet/clip_l/clip_g/vae payloads — set in stage 5 below
         /*v_pred=*/false, /*ztsnr=*/false,
         /*metadata=*/{}, /*sha256=*/{}, /*home_node=*/home,
         /*source_path=*/path,
@@ -283,6 +285,30 @@ SDXLCheckpoint load_sdxl_checkpoint(
     if (out.vae) out.vae->finalize();
     spdlog::info("sdxl_checkpoint[{}]:   stage5 finalize    = {} ms",
                  stem, ms_since(t_finalize_begin));
+
+    // §7.6.2 per-component content payload hashes, stored ON the (cache-resident)
+    // checkpoint. Computed ONCE — from the .fpcache when the caller supplied them
+    // (cold reload / restart hits the persisted value), else from the materialised
+    // Weights (the caller then persists). Every later generate / placement only ever
+    // READS the stored value off the cached checkpoint + GPU registry entry.
+    const auto t_payload_begin = clk::now();
+    if (cached_payloads && cached_payloads->complete()) {
+        out.unet_payload   = cached_payloads->unet;
+        out.clip_l_payload = cached_payloads->clip_l;
+        out.clip_g_payload = cached_payloads->clip_g;
+        out.vae_payload    = cached_payloads->vae;   // zero if cache had no embedded VAE
+        // Edge case: the cache was written for a load WITHOUT the embedded VAE, but
+        // this load materialised one — fill just that component's payload.
+        if (out.vae && !out.vae_payload.valid()) out.vae_payload = sampled_payload(*out.vae);
+        spdlog::info("sdxl_checkpoint[{}]:   stage5 payload-hash = cached", stem);
+    } else {
+        out.unet_payload   = sampled_payload(out.unet);
+        out.clip_l_payload = sampled_payload(out.clip_l);
+        out.clip_g_payload = sampled_payload(out.clip_g);
+        if (out.vae) out.vae_payload = sampled_payload(*out.vae);
+        spdlog::info("sdxl_checkpoint[{}]:   stage5 payload-hash = {} ms (computed)",
+                     stem, ms_since(t_payload_begin));
+    }
 
     // STAGE 6 — sanity. If any required component came up empty, fail
     // loudly; a 0-param UNet means the prefix dictionary is out of sync

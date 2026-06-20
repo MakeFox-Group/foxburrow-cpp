@@ -98,16 +98,6 @@ void test_place_rejects_when_offline() {
     EXPECT(r != nullptr);
 }
 
-void test_weights_round_trip() {
-    Scheduler s;
-    ScoringWeights w;
-    w.w_transfer = 42.0;
-    w.w_evict    = 17.0;
-    s.set_weights(w);
-    EXPECT(s.weights().w_transfer == 42.0);
-    EXPECT(s.weights().w_evict    == 17.0);
-}
-
 void test_lower_score_wins_with_two_gpus() {
     EventBus bus;
     Gpus::reset_for_tests();
@@ -142,7 +132,6 @@ int main() {
     test_place_respects_pinned_gpu();
     test_place_rejects_invalid_pin();
     test_place_rejects_when_offline();
-    test_weights_round_trip();
     test_lower_score_wins_with_two_gpus();
 
     foxburrow::Gpus::reset_for_tests();

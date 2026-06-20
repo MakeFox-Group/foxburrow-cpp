@@ -74,6 +74,8 @@ public:
     const JobId&    job_id()       const { return job_id_; }
     const OpTag&    op_tag()       const { return op_tag_; }
     SchedulingClass sched_class()  const { return sched_class_; }
+    ServiceTier     service_tier() const { return service_tier_; }   // §U.7 (stamped from parent job)
+    void            set_service_tier(ServiceTier t) { service_tier_ = t; }
     const ModelRef& model_ref()    const { return model_; }
 
     // Bus handshake — subclass populates these in its constructor.
@@ -115,6 +117,7 @@ private:
     JobId           job_id_;
     OpTag           op_tag_;
     SchedulingClass sched_class_;
+    ServiceTier     service_tier_ = ServiceTier::Premium;
     ModelRef        model_;
 
     std::vector<OutputRef>  inputs_;

@@ -1,5 +1,7 @@
 #include "foxburrow/vram_registry.hpp"
 
+#include "foxburrow/honest_floor.hpp"   // §R-AG poll-generation settle-window
+
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"
@@ -278,7 +280,7 @@ void VRAMRegistry::forget(Token t) {
 }
 
 std::size_t VRAMRegistry::unload(Token t) {
-    std::function<void()> hook;
+    std::function<bool()> hook;
     std::size_t freed = 0;
     std::string fam, sub, lab;
     {
@@ -286,10 +288,27 @@ std::size_t VRAMRegistry::unload(Token t) {
         auto it = entries_.find(t);
         if (it == entries_.end()) return 0;
         freed = it->second.e.bytes;
-        hook  = std::move(it->second.e.unload);
+        hook  = it->second.e.unload;   // COPY — if the hook DECLINES (a still-shared
+                                       // content-addressed module) we must leave the
+                                       // entry + its hook intact and tracked.
         fam   = it->second.e.family;
         sub   = it->second.e.subkind;
         lab   = it->second.e.label;
+        // Do NOT erase or debit yet — run the hook first to learn whether it actually
+        // released the storage (#1/#2: erasing before the hook left a still-shared
+        // module immortal + off-ledger).
+    }
+    // Hook runs OUTSIDE the lock so it can do heavy work (CUDA frees, empty_cache) +
+    // take the owning cache's mutex without lock-order inversion against get()/register.
+    // Returns true iff it physically freed; false iff a shared module declined.
+    const bool released = hook ? hook() : true;
+    if (!released) return 0;   // shared module kept by another holder — entry stays tracked.
+
+    // Freed: now debit resident_bytes_, log, erase the entry, and publish ModelEvicted.
+    {
+        std::unique_lock lk(mu_);
+        auto it = entries_.find(t);
+        if (it == entries_.end()) return 0;   // raced — already gone
         resident_bytes_ -= std::min(resident_bytes_, freed);
         spdlog::info("[{}] vram-registry: - {}:{} '{}' ({:.1f} MiB) — resident now {:.1f} MiB",
                      device_.str(), it->second.e.family, it->second.e.subkind,
@@ -297,8 +316,8 @@ std::size_t VRAMRegistry::unload(Token t) {
                      resident_bytes_ / (1024.0 * 1024.0));
         entries_.erase(it);
     }
-    // ARCHITECTURE.md §1.9: ModelEvicted → scheduler reload-cost
-    // bookkeeping + bot's residency view.
+    // ARCHITECTURE.md §1.9: ModelEvicted → scheduler reload-cost bookkeeping +
+    // bot's residency view.
     EventBus* bus = nullptr;
     {
         std::lock_guard lk2(g_vram_event_bus_mu);
@@ -309,9 +328,6 @@ std::size_t VRAMRegistry::unload(Token t) {
             device_.is_cuda() ? device_.index() : -1,
             std::move(fam), std::move(sub), std::move(lab), freed});
     }
-    // Hook runs OUTSIDE the lock so it can do heavy work (CUDA frees,
-    // empty_cache) without blocking other registrations.
-    if (hook) hook();
     return freed;
 }
 
@@ -847,38 +863,6 @@ std::size_t VRAMRegistry::resident_bytes_for(
     return 0;
 }
 
-std::size_t VRAMRegistry::resident_bytes_for_sdxl(
-    const std::string& checkpoint_label) const
-{
-    std::shared_lock lk(mu_);
-    std::size_t total = 0;
-    for (const auto& [tok, ie] : entries_) {
-        const auto& e = ie.e;
-        // SDXL-family components are per-checkpoint — label must match.
-        if (e.family == "sdxl" && e.label == checkpoint_label) {
-            total += e.bytes;
-            continue;
-        }
-        // Standalone VAEs are operator-configured overrides shared across
-        // all SDXL checkpoints (see [vae] sdxl = ... in foxburrow.ini),
-        // so they're locality wins regardless of which checkpoint first
-        // loaded them. The VAECache's `label` field reflects only the
-        // first user, which is misleading for routing — match by
-        // family+subkind instead.
-        if (e.family == "vae" && e.subkind == "standalone") {
-            total += e.bytes;
-            continue;
-        }
-        // Embedded VAEs are per-checkpoint (loaded from the checkpoint's
-        // own first_stage_model.* keys), so they only match when the
-        // label matches.
-        if (e.family == "vae" && e.subkind == "embedded" && e.label == checkpoint_label) {
-            total += e.bytes;
-        }
-    }
-    return total;
-}
-
 std::size_t VRAMRegistry::free_vram() const {
     if (!device_.is_cuda()) return SIZE_MAX;
     c10::cuda::CUDAGuard guard(device_);
@@ -1040,6 +1024,10 @@ std::size_t VRAMRegistry::available_bytes() const {
     // brief shared_lock for the members — preserves admission_mu_ → mu_ order and
     // never holds mu_ across a CUDA call.
     const std::size_t drv_free = refresh_drv_free_();
+    // §R-AG: each fresh honest-floor poll advances the settle generation so a
+    // prefetch landing event recorded against an OLDER generation stays held until
+    // a poll has actually re-observed its landed bytes (closes the D1 OOM window).
+    honest_floor::poll_generation().bump();
     const std::size_t pool     = device_pool_bytes(device_);
     const std::size_t live     = device_live_bytes(device_);
     const int inflight = inflight_.load(std::memory_order_relaxed);
@@ -1150,24 +1138,22 @@ void VRAMRegistry::set_fence_floor(std::size_t bytes) {
 }
 
 std::size_t VRAMRegistry::reclaimable_bytes() const {
-    // Allocator-true free-now PLUS everything we could evict. free-now is the
-    // honest available (budget − pool − holds − tagger); evictable is the
-    // non-pinned REGISTERED components (evicting them drops the pool).
-    // Untracked-live (pool − resident) is implicitly NOT reclaimable because we
-    // start from `pool`, not from resident_bytes_ — so a leaked/workspace-bloated
-    // card correctly scores as un-reclaimable, never as free.
-    const std::size_t pool = device_pool_bytes(device_);
+    // §B1: the stage-pool ACCEPT gate admits on this number, so it MUST start from the same HONEST
+    // physical floor as the run-time gate — available_bytes() (a FRESH cudaMemGetInfo that folds
+    // off_ledger = foreign/context-grown memory the allocator can't see, plus the inflight cushion) —
+    // and NOT the foreign-blind budget−pool view. The old budget−pool−reserved−pinned_ws free-now
+    // re-opened the exact OOM-flood vector the Honest-Floor redesign closed (it never reads the driver
+    // free), and contradicted this method's own contract ("available_bytes() + non-pinned resident").
+    // = honest available + everything evictable (non-pinned registered components). available_bytes()
+    // takes its OWN lock first, so call it BEFORE acquiring ours — no double-lock, no lock-order break.
+    const std::size_t honest_free = available_bytes();
+    if (honest_free == SIZE_MAX) return SIZE_MAX;   // budget unset / non-CUDA → unlimited
     std::shared_lock lk(mu_);
-    if (budget_bytes_ == 0) return SIZE_MAX;
     std::size_t evictable_resident = 0;
     for (const auto& [_, ie] : entries_) {
         if (!ie.e.pinned) evictable_resident += ie.e.bytes;
     }
-    const std::size_t locked =
-        pool + reserved_bytes_ + pinned_workspace_bytes_;
-    const std::size_t free_now =
-        (budget_bytes_ > locked) ? (budget_bytes_ - locked) : 0;
-    return free_now + evictable_resident;
+    return honest_free + evictable_resident;
 }
 
 void VRAMRegistry::reserve_pinned_workspace(std::size_t bytes) {
@@ -1466,6 +1452,7 @@ std::vector<VRAMRegistry::EntrySnapshot> VRAMRegistry::snapshot() const {
             s.family       = ie.e.family;
             s.subkind      = ie.e.subkind;
             s.label        = ie.e.label;
+            s.payload      = ie.e.payload;
             s.bytes        = ie.e.bytes;
             s.age_s        = std::chrono::duration<double>(now - ie.e.loaded_at).count();
             s.idle_s       = std::chrono::duration<double>(now - ie.e.last_used).count();

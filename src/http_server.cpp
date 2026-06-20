@@ -7,6 +7,9 @@
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/job.hpp"
+#include "foxburrow/epochs.hpp"   // pull/credit redesign: claim attempt-epoch fence
+#include "foxburrow/broker.hpp"   // spec perf subsystems: feasibility/AOC/value/keeper/heat/speculation
+#include "foxburrow/pcie_topology.hpp"   // §7.6.1 switch_of() for the bandwidth ledger key
 #include "foxburrow/model_registry.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/png_writer.hpp"
@@ -17,6 +20,7 @@
 #include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/scheduler_driver.hpp"   // §S.6.2 ReadyPool resident-demand for credit
 
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
@@ -75,8 +79,23 @@ namespace {
 // Tag (WS) runs off the EventBus entirely, so it admits/releases inline; every
 // other path releases from the JobDone/JobFailed/JobCancelled handlers.
 
-std::mutex                                                  g_lane_keys_mu;
-std::unordered_map<std::string, std::vector<std::string>>  g_lane_keys_by_job;
+
+// PULL/CREDIT redesign: burrow-local epoch fence. The highest attempt_epoch the
+// daemon has ACCEPTED per (bot) job_id, so a superseded re-claim (one carrying
+// an epoch <= what we already ran — a stale retransmit, or a reclaim that minted
+// a strictly-greater epoch on another burrow) can never run the same job twice.
+// In-memory only (per the no-DB decision); reconstructed from the bot's HELLO
+// watermark on reconnect.
+std::mutex                                       g_claim_fence_mu;
+std::unordered_map<std::string, foxburrow::Epoch> g_claim_fence;
+
+// #19: drop a terminalized job's fence entry so g_claim_fence can't grow unbounded
+// (one entry per distinct bot job_id, forever). A Done/Failed/Cancelled job never
+// re-claims, so forgetting its fence is safe; a stray late re-claim re-seeds it.
+void prune_claim_fence(const std::string& job_id) {
+    std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+    g_claim_fence.erase(job_id);
+}
 
 // Side map: job id → its CURRENTLY-active placements, keyed by stage id
 // (the job id itself for an atomic Job's single placement). Each entry is the
@@ -164,42 +183,10 @@ std::vector<std::string> lane_keys_for_job(const std::string& admit_kind,
 // Always drops the GPU-assignment record too, so a terminal can never leave a
 // stale entry the GpuOffline path would re-fail.
 void lane_release_job(const std::string& job_id) {
+    // Push lane-bookkeeping DELETED (pull/claim model): the only live job of this
+    // terminal hook now is dropping the GPU-assignment record so a terminal never
+    // leaves a stale entry the GpuOffline path would re-fail.
     forget_job_gpu(job_id);
-    std::vector<std::string> keys;
-    {
-        std::lock_guard<std::mutex> lk(g_lane_keys_mu);
-        auto it = g_lane_keys_by_job.find(job_id);
-        if (it == g_lane_keys_by_job.end()) return;
-        keys = std::move(it->second);
-        g_lane_keys_by_job.erase(it);
-    }
-    foxburrow::global_traffic_stats().lane_release(keys);
-}
-
-// Total slots for a lane key: "main_lane" maps to total_main_lane() (the count
-// of healthy main-lane-capable cards). Every other key, including "tag", maps
-// to total_for_capability(key) -- a per-capability card count. "tag" is its own
-// serialised lane (it runs on the separate tagger thread, not the main lane), so
-// it is gated on the number of tagger-capable cards, NOT the main-lane count.
-// Mirrors build_slots_json's `total` derivation so the admission gate and the
-// snapshot agree on capacity.
-std::size_t lane_total_for_key(foxburrow::Dispatcher& dispatcher,
-                               const std::string& key) {
-    if (key == "main_lane") return dispatcher.total_main_lane();
-    return dispatcher.total_for_capability(key);
-}
-
-// Idle slots for a lane key — the gate's REAL admission term (cards that can
-// take work NOW). "main_lane" maps to max_concurrent_main_lane(); per-cap lanes
-// to max_concurrent_for_capability(key). "tag" runs off the main lane on the
-// tagger thread, so it is treated as idle==total (off-lane, unchanged): its
-// budget then collapses to total exactly as before. Mirrors build_slots_json's
-// `idle` derivation so the admission gate and the snapshot agree.
-std::size_t lane_idle_for_key(foxburrow::Dispatcher& dispatcher,
-                              const std::string& key) {
-    if (key == "main_lane") return dispatcher.max_concurrent_main_lane();
-    if (key == "tag")       return lane_total_for_key(dispatcher, key);
-    return dispatcher.max_concurrent_for_capability(key);
 }
 
 // Build the per-lane slot snapshot: {total, busy, free} for "main_lane" and
@@ -391,6 +378,12 @@ public:
         std::string  kind_str;
         nlohmann::json params;
         std::size_t  expected_bytes = 0;
+        // pull/credit redesign: a binary-bearing CLAIM (upscale/bgremove/caption/
+        // img2img) stashes here too; is_claim routes the binary frame to
+        // ws_handle_claim instead of ws_handle_submit.
+        bool             is_claim = false;
+        std::string      job_id;
+        foxburrow::Epoch attempt_epoch{};
     };
 
     void set_pending_submit(PendingSubmit p) {
@@ -1260,59 +1253,11 @@ void ws_handle_submit(WSSession& session,
             resident = dispatcher.unet_resident_anywhere(gj->family(),
                                                          gj->params().model);
     }
-    // Y MODEL — GPU-truth admission. For each consumed lane: admit iff there is
-    // a truly idle capable GPU (lane_idle_for_key > 0) OR the lane's GpuRunner
-    // backlog is still under the model-aware overprovision budget
-    // (lane_queued < ovp). The first term is the GPU-truth ceiling; the second
-    // lets a resident-model job slip a few items onto the runner inbox to fill
-    // the dispatch-RTT bubble (ovp_resident) while a cold job (ovp_cold=0)
-    // admits only on a genuinely idle GPU. If ANY consumed lane fails, hard
-    // reject. The atomic occupancy backstop (try_lane_admit) still runs below
-    // with budget = total + ovp — it handles multi-client races and the
-    // busy/release bookkeeping; it no longer collapses below occupancy under
-    // saturation the way the old min(total, idle+ovp) budget did.
-    std::vector<std::size_t> lane_budgets;
-    lane_budgets.reserve(lane_keys.size());
-    for (const auto& k : lane_keys) {
-        const std::size_t ovp = dispatcher.lane_overprovision_budget(k, resident);
-        const bool y_ok = (lane_idle_for_key(dispatcher, k) > 0)
-                          || (dispatcher.lane_queued(k) < ovp);
-        if (!y_ok) {
-            err("no_idle_gpu",
-                "no GPU immediately available for lane '" + k
-                + "' — retry when status_update.slots['" + k + "'].free > 0");
-            return;
-        }
-        lane_budgets.push_back(lane_total_for_key(dispatcher, k) + ovp);
-    }
-    if (const std::string full =
-            global_traffic_stats().try_lane_admit(lane_keys, lane_budgets);
-        !full.empty()) {
-        err("no_free_slots",
-            "no GPU immediately available for lane '" + full
-            + "' — retry when status_update.slots['" + full + "'].free > 0");
-        return;
-    }
-
+    // §U.7 service tier (premium/free) from the bot's claim frame — drives the urgency
+    // coupled-quad (premium forces @30s, free @300s). Absent => Premium (in-memory, no DB).
+    job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
+                          ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
     const std::string id = job->id();
-    // Capacity check passed → the job is admitted. try_lane_admit already
-    // consumed the lane slots atomically under one lane_mu_ hold; record the
-    // keys by job id so the terminal (JobDone/JobFailed/JobCancelled) handlers
-    // release them exactly once.
-    {
-        std::lock_guard<std::mutex> lk(g_lane_keys_mu);
-        g_lane_keys_by_job[id] = lane_keys;
-    }
-    // The lane is now consumed. If register_submitter or submit() throws
-    // (bad_alloc) before the job reaches a terminal, no terminal event will
-    // ever fire to release the slot, so guard the admit→submit window with a
-    // scope guard that releases the lane on an escaping exception.
-    bool committed = false;
-    struct LaneGuard {
-        const std::string& id;
-        bool& committed;
-        ~LaneGuard() { if (!committed) lane_release_job(id); }
-    } lane_guard{id, committed};
     // Register THIS session as the submitter so result_ready routes
     // back point-to-point.
     WSManager::get().register_submitter(
@@ -1321,7 +1266,6 @@ void ws_handle_submit(WSSession& session,
         req_id);
 
     foxburrow::WorkQueue::instance().submit(job);
-    committed = true;
 
     nlohmann::json ok;
     ok["type"]          = "submitted";
@@ -1329,6 +1273,209 @@ void ws_handle_submit(WSSession& session,
     ok["job_id"]        = id;
     ok["kind"]          = kind_str;
     ok["submitted_at"]  = nlohmann::json(nullptr);
+    session.push_json(ok);
+}
+
+// ---- PULL/CREDIT redesign: the claim handler -------------------------------
+// Entered by the new `claim` verb (bot -> burrow). The bot is the single
+// assignment authority; by the time a claim reaches us the bot has already won
+// the epoch-CAS for this job, so the daemon does NOT run the old push lane-
+// admission gate. It runs only a burrow-local FEASIBILITY check (can this
+// burrow physically host the job's output resolution), registers the submitter
+// for point-to-point result delivery, and submits to the WorkQueue — reusing
+// the ENTIRE existing decompose/place/run machinery unchanged. `attempt_epoch`
+// is echoed on claim_ok and will key the burrow-local fence (prevents the same
+// denoise running twice across a reclaim) as that unit lands.
+// Slice scope: generate / img2img (text-frame, no binary). img2img-with-binary
+// and the other kinds' claim paths follow; the push path above is untouched.
+void ws_handle_claim(WSSession& session,
+                     Dispatcher& dispatcher,
+                     const std::string& req_id,
+                     const std::string& bot_job_id,
+                     const std::string& kind_str,
+                     const nlohmann::json& params,
+                     foxburrow::Epoch attempt_epoch,
+                     std::vector<std::uint8_t>&& image_bytes)
+{
+    auto err = [&](const std::string& code, const std::string& msg) {
+        nlohmann::json e;
+        e["type"]    = "claim_error";
+        e["req_id"]  = req_id;
+        e["code"]    = code;
+        e["message"] = msg;
+        session.push_json(e);
+    };
+
+    const auto q = json_object_to_query_map(params);
+    const std::string id_stem =
+        "ws-" + std::to_string(::getpid()) + "-" +
+        std::to_string(std::chrono::steady_clock::now()
+                       .time_since_epoch().count());
+
+    // Resolve the daemon job id to the bot's STABLE job_id when provided, so
+    // result delivery, cancel, and the epoch fence all correlate across a
+    // reclaim; fall back to a fresh local id for an id-less claim.
+    const std::string job_id = bot_job_id.empty() ? (id_stem + "-gen") : bot_job_id;
+
+    // EPOCH FENCE (burrow-local): accept only a STRICTLY-GREATER attempt_epoch
+    // than the highest already run for this job (or a first-ever claim). A stale
+    // retransmit or a superseded re-claim is refused so the same denoise never
+    // runs twice.
+    if (!bot_job_id.empty()) {
+        std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+        auto it = g_claim_fence.find(job_id);
+        if (it != g_claim_fence.end() && !(attempt_epoch > it->second)) {
+            nlohmann::json e;
+            e["type"]    = "claim_error";
+            e["req_id"]  = req_id;
+            e["code"]    = "superseded";
+            e["job_id"]  = job_id;
+            e["message"] = "claim attempt_epoch superseded by a higher accepted epoch";
+            session.push_json(e);
+            return;
+        }
+        g_claim_fence[job_id] = attempt_epoch;
+    }
+
+    std::shared_ptr<foxburrow::Job> job;
+    try {
+        if (kind_str == "upscale") {
+            if (image_bytes.empty())
+                return err("missing_payload", "upscale: expected binary attachment");
+            job = std::make_shared<foxburrow::UpscaleJob>(
+                job_id,
+                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                    foxburrow::ModelSubkind::Upscaler,
+                    get_or<std::string>(q, "upscaler", "RealESRGAN_x2plus")},
+                std::move(image_bytes),
+                std::max(0, get_or<int>(q, "tile_size", 0)),
+                std::max(0, get_or<int>(q, "tile_pad", 10)),
+                std::max(0, get_or<int>(q, "tile_batch", 0)));
+        } else if (kind_str == "bgremove") {
+            if (image_bytes.empty())
+                return err("missing_payload", "bgremove: expected binary attachment");
+            job = std::make_shared<foxburrow::BgremoveJob>(
+                job_id,
+                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                    foxburrow::ModelSubkind::Bgremover,
+                    get_or<std::string>(q, "model", "RMBG-2.0")},
+                std::move(image_bytes),
+                get_or<std::string>(q, "format", "rgba"));
+        } else if (kind_str == "caption") {
+            if (image_bytes.empty())
+                return err("missing_payload", "caption: expected binary attachment");
+            std::string sys_p, usr_p;
+            if (auto it = q.find("system_prompt"); it != q.end()) sys_p = it->second;
+            if (auto it = q.find("user_prompt");   it != q.end()) usr_p = it->second;
+            job = std::make_shared<foxburrow::CaptionJob>(
+                job_id,
+                foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
+                    foxburrow::ModelSubkind::JoyCapLlama3,
+                    get_or<std::string>(q, "model", "JoyCaption")},
+                std::move(image_bytes),
+                std::move(sys_p), std::move(usr_p),
+                std::max(1, get_or<int>(q, "max_new_tokens", 256)),
+                get_or<double>(q, "temperature", 0.6),
+                get_or<double>(q, "top_p", 0.9),
+                static_cast<std::uint64_t>(get_or<std::int64_t>(q, "seed", -1)));
+        } else if (kind_str == "generate" || kind_str == "img2img") {
+            auto p = parse_generate_query(q);
+            if (kind_str == "img2img") {
+                if (image_bytes.empty())
+                    return err("missing_payload",
+                               "img2img: expected binary attachment with init image");
+                p.init_image = std::move(image_bytes);
+                p.denoising_strength =
+                    get_or<float>(q, "denoising_strength", 0.75f);
+            }
+            if (auto why = validate_models_ready(dispatcher.registry(), p))
+                return err("model_not_ready", *why);
+            foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
+            if (auto entry = dispatcher.registry().find_checkpoint(p.model))
+                family = family_of(entry->kind);
+            // Spec retention-heat (§7.12.6): record the real model use so the
+            // keeper-lease (§7.9) + value() warmth bias (§7.10.3) track demand.
+            foxburrow::broker_instance().on_model_use(
+                p.model,
+                static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count()));
+            job = std::make_shared<foxburrow::GenerateJob>(
+                job_id, family, std::move(p));
+        }
+    } catch (const std::exception& e) {
+        return err("bad_params", e.what());
+    }
+    if (!job)
+        return err("unknown_kind", "claim: unsupported kind '" + kind_str + "'");
+
+    // FEASIBILITY (§7.8 lattice) + AOC (§7.7 three-caps): admission routed through
+    // the spec modules. The lattice's fleet_max check (peak > largest GPU)
+    // reproduces the honest pixel gate; AOC is fed lenient (resident-bypass cap3,
+    // wide deadlines) so a fresh claim — already coarse-routed by the bot — never
+    // false-rejects, while the feasibility predicate stays authoritative.
+    if (kind_str == "generate" || kind_str == "img2img") {
+        const auto pl = dispatcher.pixel_limits();
+        const double up = std::max(1.0, static_cast<double>(
+            get_or<float>(q, "hires_upscale", 1.0f)));
+        const long w = std::lround(get_or<int>(q, "width",  1024) * up);
+        const long h = std::lround(get_or<int>(q, "height", 1024) * up);
+        const double want_px = (w > 0 && h > 0)
+            ? static_cast<double>(w) * static_cast<double>(h) : 0.0;
+        const double limit = (up > 1.0) ? static_cast<double>(pl.generate_hires_pixels)
+                                        : static_cast<double>(pl.generate_pixels);
+
+        foxburrow::FeasInputs fi;
+        fi.peak_resident_bytes = want_px;                                  // consistent "pixel" basis
+        fi.largest_gpu_capacity_bytes = limit > 0 ? limit : 1e18;
+        foxburrow::GpuFitView fit; fit.free_bytes = fi.largest_gpu_capacity_bytes;
+        fi.fleet_fit = {{fit}};
+        foxburrow::GpuHorizonView hv; hv.evict_deadline_abs_ms = 1e18;     // fresh claim: ample horizon
+        fi.fleet_horizon = {{hv}};
+
+        foxburrow::AocInputs ai;
+        ai.model_already_resident = true;          // cap3 bypass (coarse-routed already)
+        ai.demand_weighted_share_bpms = 1e18; ai.bytes_needed_by_ms = 1e18;  // cap1 lenient
+        ai.evict_deadline_abs_ms = 1e18;                                      // cap2 lenient
+
+        const auto dec = foxburrow::broker_instance().admit(fi, ai);
+        if (!dec.admit)
+            return err("wont_fit",
+                dec.feas == foxburrow::FeasLevel::ExceedsLargestGpu
+                    ? "requested " + std::to_string((long)want_px) + " px exceeds this "
+                      "burrow's " + std::to_string((long)limit) + " px limit"
+                    : "job infeasible on this burrow (feasibility lattice)");
+    }
+
+    // §U.7 service tier (premium/free) from the bot's claim frame — drives the urgency
+    // coupled-quad (premium forces @30s, free @300s). Absent => Premium (in-memory, no DB).
+    job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
+                          ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
+    const std::string id = job->id();
+
+    // §7.2.2 ACCEPT phase ONLY. claim_ok answers the cheap provisional ACCEPT
+    // (provisional pin + first-progress through the Head stages). The EXPENSIVE
+    // denoise is committed LATER by a separate per-stage CLAIM CAS, fired when the
+    // denoise stage becomes ready (scheduler_driver) — so a job whose provisional
+    // pin loses a race never wastes the denoise.
+    {
+        const std::uint64_t gate_key = std::hash<std::string>{}(id);
+        foxburrow::broker_instance().accept_gate().accept(gate_key, attempt_epoch);
+    }
+
+    WSManager::get().register_submitter(
+        id,
+        std::const_pointer_cast<WSSession>(session.shared_from_this()),
+        req_id);
+    foxburrow::WorkQueue::instance().submit(job);
+
+    nlohmann::json ok;
+    ok["type"]          = "claim_ok";
+    ok["req_id"]        = req_id;
+    ok["job_id"]        = id;
+    ok["kind"]          = kind_str;
+    ok["phase"]         = "accepted";   // §7.2.2: claim_ok carries phase=ACCEPTED
+    ok["attempt_epoch"] = nlohmann::json{{"gen", attempt_epoch.gen},
+                                         {"seq", attempt_epoch.seq}};
     session.push_json(ok);
 }
 
@@ -1621,12 +1768,65 @@ void StatusBroadcaster::loop() {
         snap["type"] = "status_update";
         snap["seq"]  = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
         WSManager::get().broadcast({"status"}, snap.dump());
+
+        // PULL/CREDIT redesign: advertise per-capability CREDIT alongside the
+        // status snapshot. The burrow grants only headroom_ms it can honestly
+        // honor (free slots * nominal job time — derived from the SAME slot
+        // table the push gate used, so it never over-grants); the bot fulfills
+        // against outstanding = granted - max(cumulative_revoked_ms). grant_epoch
+        // is restart-monotone (seeded from wall-clock) so a daemon restart's
+        // grants always sort above the pre-restart ones (§7.1.6).
+        {
+            static std::atomic<std::uint64_t> grant_epoch{
+                static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                    .count()) * 1000ULL};
+            static const std::string burrow_id = []{
+                char h[256]{};
+                if (gethostname(h, sizeof(h) - 1) != 0) return std::string("burrow");
+                return std::string(h);
+            }();
+            const std::uint64_t ge =
+                grant_epoch.fetch_add(1, std::memory_order_relaxed);
+            const auto slots = build_slots_json(*dispatcher_);
+            for (auto it = slots.begin(); it != slots.end(); ++it) {
+                if (it.key() == "main_lane") continue;   // aggregate, not a capability
+                const long freec = it.value().value("free", 0);
+                if (freec <= 0) continue;
+                nlohmann::json g;
+                g["type"]        = "credit_grant";
+                g["burrow_id"]   = burrow_id;
+                g["grant_epoch"] = ge;
+                g["capability"]  = it.key();
+                g["headroom_ms"] = static_cast<double>(freec) * 8000.0;  // ~8 s nominal/job
+                g["topology"]    = nlohmann::json{
+                    {"topology_epoch", 0},
+                    {"resident_logical_ids", nlohmann::json::array()}};
+                WSManager::get().broadcast({"status"}, g.dump());
+            }
+        }
+
+        // Speculation pre-warm REMOVED (operator decision): models load on demand
+        // when a job needs them and stay resident until evicted for a real need —
+        // no speculative warming. (Startup cuBLAS/cuDNN handle warm in main.cpp
+        // vram_prewarm is a separate, kept feature; it warms handles, not models.)
+
         last_push_ = std::chrono::steady_clock::now();
     }
 }
 
 nlohmann::json StatusBroadcaster::build_snapshot() {
-    return status_snapshot_json(*dispatcher_);
+    auto snap = status_snapshot_json(*dispatcher_);
+    // §S.6.2 surface the stage-pool ReadyPool resident-demand (component groups with pending
+    // pooled denoise stages) so the bot affinity router knows what this burrow is pulling.
+    // Empty when the pool path is off (default), so prod snapshots are unchanged.
+    if (auto* drv = foxburrow::scheduler_driver_instance()) {
+        nlohmann::json demand = nlohmann::json::array();
+        for (const auto& cg : drv->ready_pool().resident_demand()) demand.push_back(cg);
+        if (!demand.empty()) snap["pool_demand"] = std::move(demand);
+    }
+    return snap;
 }
 
 // URL-decode utility (handles %XX and + as space).
@@ -2395,6 +2595,40 @@ void handle_one_request(
                         // immediately, not just on the next status_update.
                         // Same shape as status_update's gpus[].
                         welcome["gpus"] = build_gpus_json(dispatcher);
+                        // PULL/CREDIT reconcile-on-restart: report the highest
+                        // attempt-epoch gen this burrow is currently fencing, so a
+                        // restarted bot re-seeds its pool gen strictly above the
+                        // fleet's in-flight epochs (no collision, no lease-wait churn).
+                        {
+                            std::uint32_t mg = 0;
+                            std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+                            for (const auto& kv : g_claim_fence)
+                                if (kv.second.gen > mg) mg = kv.second.gen;
+                            welcome["max_attempt_gen"] = mg;
+                        }
+                        // RESTART RECONCILIATION (steady-state resilience, not a
+                        // one-time migration): report the jobs this burrow is
+                        // currently running so a RESTARTED BOT re-attaches to live
+                        // work and re-floats only genuine orphans (a job whose burrow
+                        // died), instead of blindly re-queuing everything. Each entry
+                        // is (job_id, phase, progress) — the bot matches it against
+                        // its pool and reconciles ownership before minting new claims.
+                        {
+                            nlohmann::json inflight = nlohmann::json::array();
+                            auto& wq = foxburrow::WorkQueue::instance();
+                            for (auto st : {foxburrow::JobState::Assigned,
+                                            foxburrow::JobState::Running}) {
+                                for (const auto& j : wq.list_jobs(st)) {
+                                    nlohmann::json e;
+                                    e["job_id"]   = j->id();
+                                    e["phase"]    = (st == foxburrow::JobState::Running)
+                                                        ? "running" : "assigned";
+                                    e["progress"] = j->progress_pct();
+                                    inflight.push_back(std::move(e));
+                                }
+                            }
+                            welcome["in_flight"] = std::move(inflight);
+                        }
                         // Error-class catalog advertisement per PLAN.md
                         // §8 Q3 — bot asserts its hand-maintained
                         // ErrorClass.cs matches this list at startup;
@@ -2503,11 +2737,21 @@ void handle_one_request(
                                     continue;
                                 }
                                 std::vector<std::uint8_t> img(bytes.begin(), bytes.end());
-                                ws_handle_submit(*session, dispatcher,
-                                                 pending->req_id,
-                                                 pending->kind_str,
-                                                 pending->params,
-                                                 std::move(img));
+                                if (pending->is_claim) {
+                                    ws_handle_claim(*session, dispatcher,
+                                                    pending->req_id,
+                                                    pending->job_id,
+                                                    pending->kind_str,
+                                                    pending->params,
+                                                    pending->attempt_epoch,
+                                                    std::move(img));
+                                } else {
+                                    ws_handle_submit(*session, dispatcher,
+                                                     pending->req_id,
+                                                     pending->kind_str,
+                                                     pending->params,
+                                                     std::move(img));
+                                }
                                 continue;
                             }
 
@@ -2718,6 +2962,57 @@ void handle_one_request(
                                 a["job_id"] = jid;
                                 a["ok"]     = ok;
                                 session->push_json(a);
+                            } else if (type == "claim") {
+                                // PULL/CREDIT redesign: bot -> burrow claim.
+                                // Carries the same generate params payload as
+                                // submit_* plus the claim meta {attempt_epoch}.
+                                // Slice: text-frame generate/img2img (no binary).
+                                // The bot already won the assignment CAS, so the
+                                // daemon runs feasibility + submit (no lane gate).
+                                const std::string req_id   = j.value("req_id", "");
+                                const std::string kind_str = j.value("kind", "generate");
+                                nlohmann::json params      = j.value("params", nlohmann::json::object());
+                                // job_id is the bot's stable id (string or number).
+                                std::string job_id;
+                                if (auto it = j.find("job_id"); it != j.end()) {
+                                    if (it->is_string()) job_id = it->get<std::string>();
+                                    else if (it->is_number_unsigned())
+                                        job_id = std::to_string(it->get<std::uint64_t>());
+                                    else if (it->is_number_integer())
+                                        job_id = std::to_string(it->get<std::int64_t>());
+                                }
+                                foxburrow::Epoch attempt{};
+                                if (auto it = j.find("attempt_epoch");
+                                    it != j.end() && it->is_object()) {
+                                    attempt.gen = it->value("gen", 0u);
+                                    attempt.seq = it->value("seq", 0u);
+                                }
+                                const std::size_t cbytes = j.value("payload_bytes", 0ULL);
+                                if (cbytes > 0) {
+                                    // Binary-bearing claim (upscale/bgremove/caption/
+                                    // img2img): stash and wait for the binary frame.
+                                    if (session->has_pending_submit()) {
+                                        nlohmann::json e;
+                                        e["type"] = "error"; e["code"] = "submit_inflight";
+                                        e["req_id"] = req_id;
+                                        e["message"] = "a previous submit/claim with "
+                                            "payload_bytes>0 is still awaiting its binary frame";
+                                        session->push_json(e);
+                                        continue;
+                                    }
+                                    WSSession::PendingSubmit p;
+                                    p.req_id         = req_id;
+                                    p.kind_str       = kind_str;
+                                    p.params         = std::move(params);
+                                    p.expected_bytes = cbytes;
+                                    p.is_claim       = true;
+                                    p.job_id         = job_id;
+                                    p.attempt_epoch  = attempt;
+                                    session->set_pending_submit(std::move(p));
+                                } else {
+                                    ws_handle_claim(*session, dispatcher, req_id, job_id,
+                                                    kind_str, params, attempt, {});
+                                }
                             } else if (type.rfind("submit_", 0) == 0) {
                                 // submit_generate / submit_img2img /
                                 // submit_upscale / submit_tag / submit_bgremove
@@ -2768,352 +3063,8 @@ void handle_one_request(
                 }
             }
 
-            // (Tester UIs deleted in the v1 cut.)
-            if (false &&
-                req.method() == http::verb::get &&
-                (target == "/" || target == "/index.html" || target == "/caption"))
-            // it's reachable by just hitting the daemon's address. Static
-            // string baked into the binary — no template engine, no assets.
-            if (req.method() == http::verb::get &&
-                (target == "/" || target == "/index.html" || target == "/caption"))
-            {
-                static const char kCaptionUI[] = R"HTML(<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>foxburrow caption tester</title>
-<style>
-  :root { color-scheme: dark; }
-  body { font-family: ui-sans-serif, system-ui, sans-serif; background:#111; color:#eee; max-width:780px; margin:2rem auto; padding:0 1rem; }
-  h1 { font-size:1.3rem; margin:0 0 1rem; color:#f7a; }
-  fieldset { border:1px solid #333; border-radius:6px; padding:.8rem 1rem; margin:0 0 1rem; }
-  legend { padding:0 .4rem; color:#aaa; font-size:.85rem; }
-  label { display:block; margin:.4rem 0 .2rem; font-size:.85rem; color:#bbb; }
-  input[type=text], textarea { width:100%; box-sizing:border-box; background:#222; color:#eee; border:1px solid #333; border-radius:4px; padding:.4rem .5rem; font-family:inherit; font-size:.9rem; }
-  textarea { min-height:3.5em; resize:vertical; }
-  .row { display:flex; gap:.7rem; flex-wrap:wrap; }
-  .row > div { flex:1; min-width:8rem; }
-  input[type=number] { width:6rem; background:#222; color:#eee; border:1px solid #333; border-radius:4px; padding:.3rem .4rem; }
-  input[type=file] { color:#ccc; font-size:.85rem; }
-  button { background:#c46; color:white; border:none; border-radius:4px; padding:.55rem 1.1rem; font-size:.95rem; cursor:pointer; }
-  button:disabled { opacity:.5; cursor:wait; }
-  #preview { max-width:100%; max-height:380px; margin-top:.5rem; border:1px solid #333; border-radius:4px; display:block; }
-  #status { font-size:.85rem; color:#9c9; margin:.6rem 0; min-height:1.2em; }
-  #caption { background:#1a1a1a; border:1px solid #333; border-radius:6px; padding:.8rem 1rem; white-space:pre-wrap; line-height:1.45; font-size:.95rem; min-height:3em; }
-  #timing { font-size:.8rem; color:#888; margin-top:.4rem; }
-  .err { color:#f55; }
-  details { margin-top:.4rem; font-size:.85rem; color:#999; }
-</style>
-</head>
-<body>
-<h1>foxburrow — caption tester</h1>
 
-<fieldset>
-  <legend>image</legend>
-  <input type="file" id="file" accept="image/png,image/jpeg,image/webp">
-  <img id="preview" hidden>
-</fieldset>
 
-<fieldset>
-  <legend>prompt</legend>
-  <label for="user_prompt">user prompt</label>
-  <textarea id="user_prompt">Write a descriptive caption for this image in a formal tone.</textarea>
-  <details>
-    <summary>advanced</summary>
-    <label for="system_prompt">system prompt</label>
-    <textarea id="system_prompt">You are a helpful image captioner.</textarea>
-    <div class="row">
-      <div><label for="max_new_tokens">max tokens</label>
-        <input type="number" id="max_new_tokens" value="200" min="1" max="1024"></div>
-      <div><label for="temperature">temperature</label>
-        <input type="number" id="temperature" value="0.6" min="0" max="2" step="0.1"></div>
-      <div><label for="top_p">top_p</label>
-        <input type="number" id="top_p" value="0.9" min="0" max="1" step="0.05"></div>
-      <div><label for="seed">seed (-1 = random)</label>
-        <input type="number" id="seed" value="-1"></div>
-    </div>
-  </details>
-</fieldset>
-
-<button id="go">caption it</button>
-<div id="status"></div>
-<div id="caption">(no caption yet)</div>
-<div id="timing"></div>
-
-<script>
-const $ = id => document.getElementById(id);
-const file = $('file'), preview = $('preview'), go = $('go');
-const statusEl = $('status'), captionEl = $('caption'), timingEl = $('timing');
-
-let imageBytes = null;
-file.addEventListener('change', async () => {
-  const f = file.files[0];
-  if (!f) return;
-  preview.src = URL.createObjectURL(f);
-  preview.hidden = false;
-  imageBytes = await f.arrayBuffer();
-});
-
-go.addEventListener('click', async () => {
-  if (!imageBytes) { statusEl.innerHTML = '<span class="err">pick an image first</span>'; return; }
-  go.disabled = true;
-  captionEl.textContent = '';
-  timingEl.textContent = '';
-  statusEl.textContent = 'submitting...';
-  try {
-    const qs = new URLSearchParams({
-      user_prompt:     $('user_prompt').value,
-      system_prompt:   $('system_prompt').value,
-      max_new_tokens:  $('max_new_tokens').value,
-      temperature:     $('temperature').value,
-      top_p:           $('top_p').value,
-      seed:            $('seed').value,
-    }).toString();
-    const t0 = performance.now();
-    const submitRes = await fetch('/jobs/caption?' + qs, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: imageBytes,
-    });
-    if (!submitRes.ok) throw new Error('submit failed: ' + submitRes.status + ' ' + await submitRes.text());
-    const { job_id } = await submitRes.json();
-    statusEl.textContent = 'queued as ' + job_id + ' — polling...';
-
-    while (true) {
-      await new Promise(r => setTimeout(r, 500));
-      const jr = await fetch('/jobs/' + job_id);
-      if (!jr.ok) throw new Error('poll failed: ' + jr.status);
-      const j = await jr.json();
-      const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
-      statusEl.textContent = 'state: ' + j.state + ' (' + elapsed + 's)';
-      if (j.state === 'done') {
-        const rr = await fetch('/jobs/' + job_id + '/result');
-        const result = await rr.json();
-        captionEl.textContent = result.caption;
-        timingEl.textContent = 'server run: ' + (j.run_ms/1000).toFixed(2) + 's, model: ' + result.model;
-        break;
-      } else if (j.state === 'failed' || j.state === 'cancelled') {
-        captionEl.innerHTML = '<span class="err">job ' + j.state + ': ' + (j.error || 'unknown') + '</span>';
-        break;
-      }
-    }
-  } catch (e) {
-    statusEl.innerHTML = '<span class="err">' + e.message + '</span>';
-  } finally {
-    go.disabled = false;
-  }
-});
-</script>
-</body>
-</html>
-)HTML";
-                http::response<http::string_body> res{http::status::ok, req.version()};
-                res.set(http::field::server, "foxburrow-cpp/0.1");
-                res.set(http::field::content_type, "text/html; charset=utf-8");
-                res.body() = kCaptionUI;
-                res.prepare_payload();
-                http::write(socket, res, ec);
-                if (ec) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-
-            // (Tester UIs deleted in the v1 cut.)
-            if (false && req.method() == http::verb::get && target == "/img2img") {
-                static const char kImg2ImgUI[] = R"HTML(<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>foxburrow img2img tester</title>
-<style>
-  :root { color-scheme: dark; }
-  body { font-family: ui-sans-serif, system-ui, sans-serif; background:#111; color:#eee; max-width:900px; margin:2rem auto; padding:0 1rem; }
-  h1 { font-size:1.3rem; margin:0 0 1rem; color:#7af; }
-  fieldset { border:1px solid #333; border-radius:6px; padding:.8rem 1rem; margin:0 0 1rem; }
-  legend { padding:0 .4rem; color:#aaa; font-size:.85rem; }
-  label { display:block; margin:.4rem 0 .2rem; font-size:.85rem; color:#bbb; }
-  input[type=text], textarea, select { width:100%; box-sizing:border-box; background:#222; color:#eee; border:1px solid #333; border-radius:4px; padding:.4rem .5rem; font-family:inherit; font-size:.9rem; }
-  textarea { min-height:3.5em; resize:vertical; }
-  .row { display:flex; gap:.7rem; flex-wrap:wrap; }
-  .row > div { flex:1; min-width:7rem; }
-  input[type=number] { width:100%; box-sizing:border-box; background:#222; color:#eee; border:1px solid #333; border-radius:4px; padding:.3rem .4rem; }
-  input[type=file] { color:#ccc; font-size:.85rem; }
-  button { background:#46c; color:white; border:none; border-radius:4px; padding:.55rem 1.1rem; font-size:.95rem; cursor:pointer; }
-  button:disabled { opacity:.5; cursor:wait; }
-  .images { display:flex; gap:.7rem; flex-wrap:wrap; margin-top:.5rem; }
-  .images > div { flex:1 1 380px; }
-  .images img { max-width:100%; max-height:380px; border:1px solid #333; border-radius:4px; display:block; }
-  #status { font-size:.85rem; color:#9c9; margin:.6rem 0; min-height:1.2em; }
-  #timing { font-size:.8rem; color:#888; margin-top:.4rem; }
-  .err { color:#f55; }
-  nav a { color:#7af; margin-right:1rem; }
-</style>
-</head>
-<body>
-<nav><a href="/">caption</a><a href="/img2img">img2img</a></nav>
-<h1>foxburrow — img2img tester</h1>
-
-<fieldset>
-  <legend>init image</legend>
-  <input type="file" id="file" accept="image/png,image/jpeg,image/webp">
-  <div class="images">
-    <div><label>input</label><img id="preview" hidden></div>
-    <div><label>output</label><img id="result_img" hidden></div>
-  </div>
-</fieldset>
-
-<fieldset>
-  <legend>prompt</legend>
-  <label for="prompt">positive</label>
-  <textarea id="prompt">a red sports car on a winding mountain road, cinematic lighting</textarea>
-  <label for="negative">negative</label>
-  <textarea id="negative">blurry, low quality, watermark</textarea>
-</fieldset>
-
-<fieldset>
-  <legend>settings</legend>
-  <div class="row">
-    <div><label for="model">model</label><select id="model"></select></div>
-    <div><label for="denoising_strength">denoising_strength</label>
-      <input type="number" id="denoising_strength" value="0.6" min="0" max="1" step="0.05"></div>
-    <div><label for="steps">steps</label>
-      <input type="number" id="steps" value="20" min="1" max="100"></div>
-    <div><label for="cfg">cfg</label>
-      <input type="number" id="cfg" value="5.0" min="0" max="20" step="0.1"></div>
-  </div>
-  <div class="row">
-    <div><label for="width">width</label>
-      <input type="number" id="width" value="640" min="64" max="4096" step="8"></div>
-    <div><label for="height">height</label>
-      <input type="number" id="height" value="768" min="64" max="4096" step="8"></div>
-    <div><label for="seed">seed (-1 = random)</label>
-      <input type="number" id="seed" value="-1"></div>
-  </div>
-</fieldset>
-
-<button id="go">generate</button>
-<div id="status"></div>
-<div id="timing"></div>
-
-<script>
-const $ = id => document.getElementById(id);
-const file = $('file'), preview = $('preview'), result_img = $('result_img'), go = $('go');
-const statusEl = $('status'), timingEl = $('timing');
-
-let imageBytes = null;
-file.addEventListener('change', async () => {
-  const f = file.files[0];
-  if (!f) return;
-  preview.src = URL.createObjectURL(f);
-  preview.hidden = false;
-  imageBytes = await f.arrayBuffer();
-});
-
-// Populate model picker.
-(async () => {
-  try {
-    const r = await fetch('/models/sdxl');
-    const j = await r.json();
-    const list = Array.isArray(j) ? j : (j.models || []);
-    const sel = $('model');
-    for (const m of list) {
-      const o = document.createElement('option');
-      o.value = m.name; o.textContent = m.name;
-      sel.appendChild(o);
-    }
-  } catch (e) { statusEl.innerHTML = '<span class="err">model list failed: ' + e.message + '</span>'; }
-})();
-
-go.addEventListener('click', async () => {
-  if (!imageBytes) { statusEl.innerHTML = '<span class="err">pick an image first</span>'; return; }
-  go.disabled = true;
-  result_img.hidden = true;
-  timingEl.textContent = '';
-  statusEl.textContent = 'submitting...';
-  try {
-    const qs = new URLSearchParams({
-      model:              $('model').value,
-      prompt:             $('prompt').value,
-      negative:           $('negative').value,
-      denoising_strength: $('denoising_strength').value,
-      width:              $('width').value,
-      height:             $('height').value,
-      steps:              $('steps').value,
-      cfg:                $('cfg').value,
-      seed:               $('seed').value,
-    }).toString();
-    const t0 = performance.now();
-    const submitRes = await fetch('/jobs/img2img?' + qs, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: imageBytes,
-    });
-    if (!submitRes.ok) throw new Error('submit failed: ' + submitRes.status + ' ' + await submitRes.text());
-    const { job_id } = await submitRes.json();
-    statusEl.textContent = 'queued as ' + job_id + ' — polling...';
-
-    while (true) {
-      await new Promise(r => setTimeout(r, 500));
-      const jr = await fetch('/jobs/' + job_id);
-      if (!jr.ok) throw new Error('poll failed: ' + jr.status);
-      const j = await jr.json();
-      const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
-      statusEl.textContent = 'state: ' + j.state + ' (' + elapsed + 's)';
-      if (j.state === 'done') {
-        result_img.src = '/jobs/' + job_id + '/result';
-        result_img.hidden = false;
-        timingEl.textContent = 'server run: ' + (j.run_ms/1000).toFixed(2) + 's';
-        break;
-      } else if (j.state === 'failed' || j.state === 'cancelled') {
-        statusEl.innerHTML = '<span class="err">job ' + j.state + ': ' + (j.error || 'unknown') + '</span>';
-        break;
-      }
-    }
-  } catch (e) {
-    statusEl.innerHTML = '<span class="err">' + e.message + '</span>';
-  } finally {
-    go.disabled = false;
-  }
-});
-</script>
-</body>
-</html>
-)HTML";
-                http::response<http::string_body> res{http::status::ok, req.version()};
-                res.set(http::field::server, "foxburrow-cpp/0.1");
-                res.set(http::field::content_type, "text/html; charset=utf-8");
-                res.body() = kImg2ImgUI;
-                res.prepare_payload();
-                http::write(socket, res, ec);
-                if (ec) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
-
-            // Legacy /status text endpoint deleted; /api/v1/status returns JSON.
-            if (false && target.rfind("/status", 0) == 0) {
-                const auto stats = dispatcher.registry().stats();
-                http::response<http::string_body> res{http::status::ok, req.version()};
-                res.set(http::field::server, "foxburrow-cpp/0.1");
-                res.set(http::field::content_type, "text/plain");
-                std::string body = "ok\nqueue=" +
-                    std::to_string(foxburrow::WorkQueue::instance().job_count());
-                body += "\ncheckpoints=" + std::to_string(stats.ready_checkpoints) +
-                        "/" + std::to_string(stats.total_checkpoints);
-                body += "\nloras=" + std::to_string(stats.ready_loras) +
-                        "/" + std::to_string(stats.total_loras);
-                body += "\nckpt_resident_mib=" + std::to_string(
-                    dispatcher.checkpoint_cache().resident_bytes() / (1024 * 1024));
-                body += "\nlora_resident_mib=" + std::to_string(
-                    dispatcher.lora_cache().resident_bytes() / (1024 * 1024));
-                body += "\n";
-                res.body() = std::move(body);
-                res.prepare_payload();
-                http::write(socket, res, ec);
-                if (ec) break;
-                if (!req.keep_alive()) break;
-                continue;
-            }
 
             // Strip the query string before path-matching so callers can pass
             // ?status=ready etc. without breaking the prefix compare.
@@ -3459,75 +3410,14 @@ go.addEventListener('click', async () => {
                                     resident = dispatcher.unet_resident_anywhere(
                                         gj->family(), gj->params().model);
                             }
-                            auto reject_no_gpu = [&](const std::string& lane) {
-                                http::response<http::string_body> r{
-                                    http::status::service_unavailable, req.version()};
-                                r.set(http::field::content_type, "application/json");
-                                r.set(http::field::server, "foxburrow-cpp");
-                                r.set("X-Foxburrow-Reject", "no-idle-gpu");
-                                nlohmann::json e;
-                                e["status"]      = "rejected";
-                                e["error"]       = "no GPU immediately available "
-                                    "for lane '" + lane + "'";
-                                e["error_class"] = "retryable";
-                                r.body() = e.dump();
-                                r.prepare_payload();
-                                http::write(socket, r, ec);
-                            };
-                            std::vector<std::size_t> lane_budgets;
-                            lane_budgets.reserve(lane_keys.size());
-                            bool y_rejected = false;
-                            for (const auto& k : lane_keys) {
-                                const std::size_t ovp =
-                                    dispatcher.lane_overprovision_budget(
-                                        k, resident);
-                                const bool y_ok =
-                                    (lane_idle_for_key(dispatcher, k) > 0)
-                                    || (dispatcher.lane_queued(k) < ovp);
-                                if (!y_ok) {
-                                    reject_no_gpu(k);
-                                    y_rejected = true;
-                                    break;
-                                }
-                                lane_budgets.push_back(
-                                    lane_total_for_key(dispatcher, k) + ovp);
-                            }
-                            if (y_rejected) return;
-                            if (const std::string full =
-                                    global_traffic_stats().try_lane_admit(
-                                        lane_keys, lane_budgets);
-                                !full.empty()) {
-                                reject_no_gpu(full);
-                                return;
-                            }
                             const auto deadline =
                                 std::chrono::steady_clock::now()
                                 + std::chrono::milliseconds(
                                     std::max(1, get_or<int>(q, "wait_timeout", 60000)));
-                            // Capacity check passed → admit. try_lane_admit
-                            // already consumed the slots atomically; record the
-                            // keys by job id so the WorkQueue terminal
-                            // (JobDone/JobFailed/JobCancelled EventBus handlers)
-                            // releases them exactly once.
-                            {
-                                std::lock_guard<std::mutex> lk(g_lane_keys_mu);
-                                g_lane_keys_by_job[j->id()] = lane_keys;
-                            }
-                            // Mirror of the WS path: the lane is now consumed.
-                            // If submit() throws (bad_alloc) before the job can
-                            // reach a terminal, no terminal event will release
-                            // the slot, so guard the consume→submit window.
-                            bool committed = false;
-                            const std::string admitted_id = j->id();
-                            struct LaneGuard {
-                                const std::string& id;
-                                bool& committed;
-                                ~LaneGuard() {
-                                    if (!committed) lane_release_job(id);
-                                }
-                            } lane_guard{admitted_id, committed};
+                            // §U.7 service tier from the REST request (premium/free); absent => Premium.
+                            j->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
+                                ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
                             foxburrow::WorkQueue::instance().submit(j);
-                            committed = true;
                             while (std::chrono::steady_clock::now() < deadline) {
                                 const auto s = j->state();
                                 if (s == foxburrow::JobState::Done
@@ -3729,6 +3619,9 @@ go.addEventListener('click', async () => {
                                 }
                                 rest_job->set_pinned_gpu(gpu_pin);
                             }
+                            // §U.7 service tier from the REST request (premium/free); absent => Premium.
+                            rest_job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
+                                ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
                             write_result(rest_job);
                             if (ec || !req.keep_alive()) break;
                             continue;
@@ -4524,6 +4417,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         // Terminal → release the job's admitted lane slot(s). No-op for jobs
         // that never admitted (e.g. WS tag, which releases inline).
         lane_release_job(ev.job_id);
+        prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -4539,6 +4433,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     bus.subscribe<JobFailed>([](const JobFailed& ev) {
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
+        prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
@@ -4564,6 +4459,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     bus.subscribe<JobCancelled>([frame_for](const JobCancelled& ev) {
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
+        prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";

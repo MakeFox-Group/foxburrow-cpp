@@ -214,7 +214,8 @@ struct Flux2Pipeline::Impl {
         e.subkind = subkind;
         e.label   = label;
         e.bytes   = bytes;
-        e.unload  = std::move(unload_hook);
+        // Flux2 components are single-owner — wrap the void hook to always report freed.
+        e.unload  = [h = std::move(unload_hook)]() -> bool { if (h) h(); return true; };
         return reg->register_entry(std::move(e));
     }
 

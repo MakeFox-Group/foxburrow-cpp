@@ -110,6 +110,8 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
 
 add_library(foxburrow_core STATIC
+    src/affine_working_set.cpp
+    src/harm_ms.cpp
     src/checksum.cpp
     src/clip_g.cpp
     src/clip_l.cpp
@@ -136,7 +138,6 @@ add_library(foxburrow_core STATIC
     src/scheduler_driver.cpp
     src/stage_dag.cpp
     src/work_queue.cpp
-    src/file_cache.cpp
     src/fp_cache.cpp
     src/http_server.cpp
     src/llama3.cpp
@@ -182,7 +183,6 @@ add_library(foxburrow_core STATIC
     src/weights.cpp
     src/pinned_slot_pool.cpp
     src/pinned_staging.cpp
-    src/home_node_registry.cpp
     src/block_prefetcher.cpp
     src/fp8_native.cpp
     src/sampler.cpp
@@ -269,6 +269,41 @@ target_link_libraries(test_brownian_tree PRIVATE
     Threads::Threads
 )
 
+add_executable(test_affine_working_set src/test_affine_working_set.cpp)
+target_link_libraries(test_affine_working_set PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+add_executable(test_harm_ms src/test_harm_ms.cpp)
+target_link_libraries(test_harm_ms PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+add_executable(test_cutover_automaton src/test_cutover_automaton.cpp)
+target_link_libraries(test_cutover_automaton PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+add_executable(test_bandwidth_broker src/test_bandwidth_broker.cpp)
+target_link_libraries(test_bandwidth_broker PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+add_executable(test_component_registry src/test_component_registry.cpp)
+target_link_libraries(test_component_registry PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
 add_executable(test_flux2 src/test_flux2.cpp)
 target_link_libraries(test_flux2 PRIVATE
     foxburrow_core
@@ -308,6 +343,20 @@ target_link_libraries(test_xfer PRIVATE
 
 add_executable(test_split src/test_split.cpp)
 target_link_libraries(test_split PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+add_executable(test_generate_batch src/test_generate_batch.cpp)
+target_link_libraries(test_generate_batch PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+add_executable(test_fusion_bench src/test_fusion_bench.cpp)
+target_link_libraries(test_fusion_bench PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads
@@ -440,6 +489,13 @@ target_link_libraries(test_work_queue PRIVATE
 )
 target_compile_options(test_work_queue PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
+)
+
+add_executable(test_stage_pool src/test_stage_pool.cpp)
+target_link_libraries(test_stage_pool PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
 )
 
 add_executable(test_demand_and_mirror src/test_demand_and_mirror.cpp)

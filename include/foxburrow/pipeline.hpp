@@ -246,6 +246,12 @@ struct GeneratedImage {
     std::vector<uint8_t> rgb;
 };
 
+// §7.10.7 authoritative batch-compatibility predicate, pipeline-instance-free so
+// the scheduler coalescer fuses by the SAME rules the executor enforces (every
+// batch-relevant field must match; per-sample seed/prompt/cfg may differ). Only
+// SDXL fuses in v1. SDXLPipeline::can_batch delegates to this.
+bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const GenerateParams& b);
+
 // ---------- Pipeline abstract base ----------
 //
 // One Pipeline instance per (worker, model family). Lives for the worker's

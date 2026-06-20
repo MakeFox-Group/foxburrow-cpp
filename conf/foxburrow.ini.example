@@ -117,8 +117,20 @@ pinned_warm_gib = 24
 # Per-card defaults. Each [GPU-...] section may override any key listed below.
 # -----------------------------------------------------------------------------
 [defaults]
-# Request batching: wait up to `batch_window_ms` for compatible peers, then
-# fire a single UNet pass with up to `batch_max` samples. 0/1 disables.
+# Micro-batch fusion (§7.10.7): coalesce can_batch-compatible pending generates
+# (same model/dims/steps/sampler/scheduler/prediction/zsnr/vae/lora — only seed,
+# prompt and CFG may differ) and run them through ONE batched UNet+VAE pass.
+#
+# OFF BY DEFAULT. Benchmarked on SDXL 640x768/20-step: only ~7% throughput on a
+# 4070S, ~13% on a 5080 — not worth the activation VRAM, which is better spent
+# holding more models resident. To enable, set the global scheduler `fusion`
+# switch on AND give a card batch_max>=2 below.
+#
+# `batch_max` is the per-GPU CEILING on the fused width; the effective width is
+#   min(batch_max, co-pending compatible jobs, free_VRAM that admits the N-wide cost).
+# So it is an upper bound, never wider than the card's real free VRAM allows.
+# `batch_window_ms` is how long a job waits for compatible peers to coalesce with
+# (0 = no wait → fusion is opportunistic-only; >0 adds that latency to every job).
 batch_window_ms = 0
 batch_max       = 1
 
@@ -189,16 +201,20 @@ vram_offpool_shim              = false
 # can't trip a phantom teardown). When the inactive-split ratio crosses
 # defrag_fragmentation_threshold AND the absolute floor below, it confirms a real
 # contiguity wall (largest free run < largest resident weight); if the cheap
-# proactive emptyCache can't clear it, the owning runner takes the card offline,
-# tears it down (keeping the in-flight model) + rebuilds lazily.
+# proactive emptyCache can't clear it, the owning runner tears the whole card down
+# (keeping the in-flight model) and lets it rebuild lazily.
 # The detector is ENABLED BY DEFAULT — these keys are OPTIONAL and shown only to
 # document the defaults; omitting them (or the whole [defaults] section) leaves
-# the detector fully ON. Set frag_enabled=false for cheap proactive-emptyCache
-# only (no teardown).
-# defrag_fragmentation_threshold = 0.6   # inactive/reserved ratio gate (0 disables defrag)
+# the detector fully ON. Set frag_enabled=false to fall back to cheap
+# proactive-emptyCache-only (no teardown).
+#   defrag_fragmentation_threshold  inactive/reserved ratio gate (0 disables defrag entirely).
+#   frag_enabled                    false = cheap proactive emptyCache only, NO teardown.
+#   frag_min_inactive_mib           absolute "worthwhile reclaim" floor (C2).
+#   frag_min_teardown_interval_s    per-card anti-thrash minimum between teardowns.
+# defrag_fragmentation_threshold = 0.6
 # frag_enabled                   = true
-# frag_min_inactive_mib          = 512   # absolute "worthwhile reclaim" floor (C2)
-# frag_min_teardown_interval_s   = 90    # per-card anti-thrash minimum
+# frag_min_inactive_mib          = 512
+# frag_min_teardown_interval_s   = 90
 
 # Z-Image S3-DiT block-streaming prefetch depth. The DiT's 34 transformer
 # blocks are too big to keep all resident at once (11.5 GiB at bf16), so
@@ -220,29 +236,35 @@ vram_offpool_shim              = false
 # Per-card override available in [GPU-...] sections.
 prefetch_depth = 2
 
-# Scheduler scoring weights (Step 2.D / Step 5.K). Lower scores win the
-# placement decision. The defaults below match v2::ScoringWeights and the
-# ranked-decades intent in ARCHITECTURE.md §4 — w_transfer dominates,
-# w_evict trails it, and so on down through health / thermal / load.
-# Bump w_evict if you observe eviction storms; bump w_health up if you
-# want quicker recovery away from a flaky GPU.
 [scheduler]
-# w_transfer = 100.0
-# w_evict    =  80.0
-# w_resident =  60.0
-# w_shared   =  40.0
-# w_health   =  15.0
-# w_thermal  =  10.0
-# w_load     =   8.0
-# w_node_affinity = 1.0
-# Fragmentation-minimizing placement nudge. Reads each card's cached default-pool
-# fragmentation ratio (no allocator syscall) and biases large work toward cleaner
-# cards. Bounded (≤200 score units) — never gates a card out. 0 disables.
-# w_frag     =  15.0
+# Placement is the value()-argMAX signed-ms ranker (§7.10.3): feasible cards are
+# ranked by (−switch_cost + retention-heat), ties broken by bridge-spread
+# (least-loaded card). The ranker is in real milliseconds — there are no
+# scoring-weight knobs (the legacy Σweight scorer was removed).
 
 # Maximum image edge (in pixels) the daemon will accept / produce.
 max_input_edge  = 4096
 max_output_edge = 4096
+
+# Stall watchdog. A stage that hangs without throwing (a stalled CUDA op, or a
+# consumer parked in StageBus::take() after a sibling was reaped) never reaches
+# the finalize stage that emits the job terminal — so the job's admitted
+# main_lane slot would leak for the life of the process and the bot waits
+# forever ("stuck 0%"). When a job has been non-terminal (Assigned/Running)
+# for longer than this, the scheduler force-fails it: releases the lane, wakes
+# any parked runner, and tells the bot to re-queue. Must comfortably exceed the
+# slowest legitimate single job (hires+Enhance on the smallest card). 0 = off.
+# job_stall_deadline_seconds = 300
+
+# §S.3.1 use predicted_free_ms for busy-card pricing: price a busy GPU by its real remaining time
+# (expected op runtime − ms already run) instead of a flat 1500 ms guess. Foundation for the
+# I·imminent_free look-ahead. DEFAULT FALSE — its benefit is measured on the 8-10 GPU fleet.
+# use_predicted_free_ms = false
+
+# §S.3.1 imminent_free look-ahead window (ms, 0 = OFF). When >0, a stage whose best free card would
+# evict-to-load its model defers if a busy card holds that model and will free it within this window —
+# waiting for the warm card instead of evicting. Needs use_predicted_free_ms; tuned on the 8-10 GPU fleet.
+# imminent_free_wait_ms = 0
 
 # DeepCache — SDXL UNet block-level feature caching (Ma et al. 2023, arxiv
 # 2312.00858). On steps where step_idx % interval != 0, the deep input

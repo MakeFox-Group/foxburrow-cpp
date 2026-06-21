@@ -1137,8 +1137,11 @@ std::optional<ModelEntry> ModelRegistry::await_ready(
         auto it = by_path_.find(path.string());
         if (it == by_path_.end()) return std::nullopt;
         e = it->second;
+        // audit (LOW race): read status (+ copy *e) UNDER the lock -- the hasher mutates e->status
+        // under mu_, so the old unlocked fast-path read below was a data race on the enum. The
+        // fast-return now happens within this shared_lock scope.
+        if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) return *e;
     }
-    if (e->status == HashStatus::Ready || e->status == HashStatus::Failed) return *e;
 
     std::unique_lock<FairSharedMutex> lock(mu_);
     if (!ready_cv_.wait_for(lock, timeout, [&]{

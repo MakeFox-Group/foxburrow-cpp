@@ -1212,13 +1212,20 @@ Dispatcher::generate_batch_direct(int worker_index,
         throw std::out_of_range("generate_batch_direct: worker_index out of range");
     }
     auto* w = workers_[worker_index].get();
-    GenerateParams head = reqs[0];   // prepare_pipeline keys on the (shared) model
-    Pipeline* pipe = prepare_pipeline_for_generate(worker_index, head);
+    // audit (MED): enrich the ACTUAL batch head, not a throwaway copy. prepare_pipeline_for_generate
+    // mutates its param in place -- applies the per-card defaults (vae_tile_batch, cache_interval,
+    // hires_cache_interval) and finalizes LoRA handling (bakes into the bundle + clears resolved_loras).
+    // The old code enriched a local `head` then ran generate_batch on the UN-enriched `reqs`, so
+    // sdxl_generate_batch_impl (which reads reqs[0]'s vae_tile_batch/cache_interval) silently lost those
+    // per-card defaults and batched gens diverged from identical single gens. Enriching r[0] in place
+    // mirrors the single path exactly (resolved_loras ends up identical -> no double at-output apply).
+    std::vector<GenerateParams> r = reqs;   // mutable copy: enrich the real head
+    Pipeline* pipe = prepare_pipeline_for_generate(worker_index, r[0]);
     auto& g = Gpus::instance()[w->index];
     g.set_busy();
     std::vector<GeneratedImage> imgs;
     try {
-        imgs = pipe->generate_batch(reqs);
+        imgs = pipe->generate_batch(r);
     } catch (...) {
         g.set_ready();
         throw;

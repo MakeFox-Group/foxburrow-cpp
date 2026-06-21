@@ -217,7 +217,10 @@ torch::Tensor op_unet_sample(
     };
 
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
-        if (progress_cb) progress_cb(progress_step, progress_total);
+        // audit (LOW): clamp the reported step -- multi-eval samplers (Heun, DPM++ SDE, 2S-ancestral)
+        // call denoise more than once per sampler step, so the raw progress_step overshoots
+        // progress_total and the live progress bar reads >100%. Clamp for display; the counter advances.
+        if (progress_cb) progress_cb(std::min(progress_step, progress_total), progress_total);
         ++progress_step;
 
         // Preconditioning (sigma_data = 1): scale x by 1/√(σ²+1).

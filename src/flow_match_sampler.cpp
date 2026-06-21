@@ -31,11 +31,14 @@ FlowMatchSchedule make_flow_match_schedule(
     int base_seq_len,
     int max_seq_len)
 {
-    // Linear interpolation of mu against (image_seq_len), clamped at endpoints.
-    const double m = (max_shift - base_shift) /
-                     static_cast<double>(max_seq_len - base_seq_len);
-    const double b = base_shift - m * base_seq_len;
-    const double mu = m * image_seq_len + b;
+    // Linear map of mu against image_seq_len (FLUX/Z-Image calculate_shift): NOT clamped --
+    // the reference extrapolates beyond [base_seq_len, max_seq_len] on purpose. Guard the
+    // degenerate config where the two seq-len anchors coincide (div-by-zero) by falling back
+    // to base_shift. (Numerically identical to the old m*x+b form for the normal case.)
+    const double denom = static_cast<double>(max_seq_len - base_seq_len);
+    const double mu = (denom != 0.0)
+        ? base_shift + (max_shift - base_shift) / denom * (image_seq_len - base_seq_len)
+        : base_shift;
 
     // Two parallel tracks per Z-Image's diffusers pipeline:
     //   sigmas[i]     — SHIFTED (in [0, ~exp(mu)]) — used for the Euler step.

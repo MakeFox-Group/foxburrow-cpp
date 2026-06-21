@@ -114,6 +114,11 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
     if (!entry.is_object() || !entry.contains("shape")) return -1;
     const auto& s = entry["shape"];
     if (!s.is_array() || idx >= s.size()) return -1;
+    // audit (HIGH crash): a non-integer shape element (corrupt/adversarial header) would throw
+    // nlohmann::json::type_error out of .get<int>(), up through classify/process_entry/hasher_loop
+    // (a raw std::thread entry point) -> std::terminate. One bad dropped-in .safetensors must not
+    // crash the daemon, so guard the element type too.
+    if (!s[idx].is_number_integer()) return -1;
     return s[idx].get<int>();
 }
 
@@ -888,17 +893,31 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
                      e->name, e->path.string());
         return;
     }
-    classify(header, *e);
+    // audit (HIGH crash, defense-in-depth): classify/__metadata__ inspect un-validated header JSON
+    // on a raw hasher thread; an unexpected throw here would std::terminate the daemon. Treat any
+    // failure as a FAILED entry (same as an unreadable header above), never a crash.
+    try {
+        classify(header, *e);
 
-    // Pull the kohya `__metadata__` block while we still have the parsed
-    // header in hand. The block is conventionally an object whose values
-    // are all strings (kohya nests JSON-as-strings); we keep the whole
-    // object verbatim as a JSON string for downstream consumers (trigger
-    // words, training set, dataset hashes, etc.).
-    if (header.contains("__metadata__") && header["__metadata__"].is_object()
-        && !header["__metadata__"].empty())
-    {
-        e->metadata_json = header["__metadata__"].dump();
+        // Pull the kohya `__metadata__` block while we still have the parsed
+        // header in hand. The block is conventionally an object whose values
+        // are all strings (kohya nests JSON-as-strings); we keep the whole
+        // object verbatim as a JSON string for downstream consumers (trigger
+        // words, training set, dataset hashes, etc.).
+        if (header.contains("__metadata__") && header["__metadata__"].is_object()
+            && !header["__metadata__"].empty())
+        {
+            e->metadata_json = header["__metadata__"].dump();
+        }
+    } catch (const std::exception& ex) {
+        {
+            std::unique_lock lock(mu_);
+            e->status = HashStatus::Failed;
+        }
+        ready_cv_.notify_all();
+        spdlog::warn("registry: '{}' FAILED — header classification threw ({}): {}",
+                     e->name, ex.what(), e->path.string());
+        return;
     }
 
     // Compute both A1111/Forge hashes in a single read pass.

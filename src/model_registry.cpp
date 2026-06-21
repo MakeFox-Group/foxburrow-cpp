@@ -971,13 +971,22 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         e->sha256_data = hashes->sha256_data;
         e->status = HashStatus::Ready;
         const std::string lname = to_lower(e->name);
+        // audit (LOW): a file scan-added to one name map under a DIRECTORY hint (ckpt dir ->
+        // ckpt_by_lname_, lora dir -> lora_by_lname_) may be RE-classified here by content. Erase the
+        // stale cross-map entry so e.g. a LoRA dropped in a checkpoint dir is not still listed by
+        // checkpoint_names() (which filters by status, not kind).
         if (e->kind == ModelKind::SDXLCheckpoint ||
             e->kind == ModelKind::SD15Checkpoint ||
             e->kind == ModelKind::ZImageDiT ||
             e->kind == ModelKind::Flux2DiT) {
             ckpt_by_lname_[lname] = e;
+            lora_by_lname_.erase(lname);
         } else if (e->kind == ModelKind::LoRA) {
             lora_by_lname_[lname] = e;
+            ckpt_by_lname_.erase(lname);
+        } else {
+            ckpt_by_lname_.erase(lname);
+            lora_by_lname_.erase(lname);
         }
         // Index by content fingerprint now that both hashes are known (used by
         // the on-demand metadata detail endpoint). All kinds indexed.

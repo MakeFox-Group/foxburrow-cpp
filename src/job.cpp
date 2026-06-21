@@ -410,26 +410,37 @@ void FusedGenerateJob::run(Gpu& g) {
         set_state(JobState::Done);
         return;
     }
-    std::vector<GenerateParams> reqs;
-    reqs.reserve(members_.size());
-    for (auto& m : members_) reqs.push_back(m->params());
+    try {
+        std::vector<GenerateParams> reqs;
+        reqs.reserve(members_.size());
+        for (auto& m : members_) reqs.push_back(m->params());
 
-    // ONE batched UNet+VAE pass for the whole same-signature group.
-    auto imgs = disp->generate_batch_direct(g.index(), reqs);
+        // ONE batched UNet+VAE pass for the whole same-signature group.
+        auto imgs = disp->generate_batch_direct(g.index(), reqs);
 
-    // Deliver each member's image to its own WS submitter (on_job_complete sets
-    // the result + publishes JobDone → result_ready).
-    for (std::size_t i = 0; i < members_.size(); ++i) {
-        if (i < imgs.size()) {
-            JobResult r;
-            r.content_type = "image/png";
-            r.bytes = foxburrow::encode_png_rgb(imgs[i].width, imgs[i].height,
-                std::span<const std::uint8_t>(imgs[i].rgb.data(), imgs[i].rgb.size()));
-            WorkQueue::instance().on_job_complete(members_[i]->id(), std::move(r));
-        } else {
-            WorkQueue::instance().on_job_failed(members_[i]->id(),
-                "fused batch produced fewer images than members");
+        // Deliver each member's image to its own WS submitter (on_job_complete sets
+        // the result + publishes JobDone → result_ready).
+        for (std::size_t i = 0; i < members_.size(); ++i) {
+            if (i < imgs.size()) {
+                JobResult r;
+                r.content_type = "image/png";
+                r.bytes = foxburrow::encode_png_rgb(imgs[i].width, imgs[i].height,
+                    std::span<const std::uint8_t>(imgs[i].rgb.data(), imgs[i].rgb.size()));
+                WorkQueue::instance().on_job_complete(members_[i]->id(), std::move(r));
+            } else {
+                WorkQueue::instance().on_job_failed(members_[i]->id(),
+                    "fused batch produced fewer images than members");
+            }
         }
+    } catch (const std::exception& e) {
+        // audit: generate_batch_direct (or a per-member encode) threw before all members got a
+        // terminal — the fused wrapper isn't in WorkQueue::jobs_, so GpuRunner's on_job_failed(fused_id)
+        // is a no-op and the members would sit Running until reap_stalled's 300s wall-clock (a 5-min
+        // user hang). Fail every member here (an already-terminal member is an idempotent no-op) so
+        // each gets a prompt terminal instead of stalling.
+        for (auto& m : members_)
+            WorkQueue::instance().on_job_failed(m->id(),
+                std::string("fused generate failed: ") + e.what());
     }
     set_state(JobState::Done);
 }

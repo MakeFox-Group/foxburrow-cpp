@@ -183,27 +183,29 @@ public:
         const std::size_t size = value->bytes();
         const std::string stem = path.stem().string();
 
-        // Pre-evict to fit the new entry. on_evict callback runs OUT OF LOCK
-        // so it can re-enter the cache or take other locks.
+        // Pre-evict to fit the new entry, then publish it. The WHOLE critical section is wrapped
+        // so a throw in the eviction loop (realistically bad_alloc in evicted.push_back) still wakes
+        // parked same-key callers — otherwise they wait on the latch forever and no new winner can
+        // take over (audit deadlock). on_evict fires OUT OF LOCK so it can re-enter the cache.
         std::vector<std::filesystem::path> evicted;
-        while (resident_bytes_ + size > max_bytes_ && !lru_.empty()) {
-            auto victim_it = pick_evict_victim_();          // baked (ephemeral) first
-            if (victim_it == lru_.end()) break;
-            auto vit = entries_.find(*victim_it);
-            if (vit == entries_.end()) { lru_.erase(victim_it); continue; }
-            spdlog::info("cache: pre-evicting {} ({:.2f} MiB)[{}] to make room for {} ({:.2f} MiB)",
-                         vit->second.path.filename().string(),
-                         vit->second.size_bytes / (1024.0 * 1024.0),
-                         vit->second.ephemeral ? "baked" : "clean",
-                         path.filename().string(),
-                         size / (1024.0 * 1024.0));
-            evicted.push_back(vit->second.path);
-            resident_bytes_ -= vit->second.size_bytes;
-            lru_.erase(victim_it);
-            entries_.erase(vit);
-        }
-
         try {
+            while (resident_bytes_ + size > max_bytes_ && !lru_.empty()) {
+                auto victim_it = pick_evict_victim_();          // baked (ephemeral) first
+                if (victim_it == lru_.end()) break;
+                auto vit = entries_.find(*victim_it);
+                if (vit == entries_.end()) { lru_.erase(victim_it); continue; }
+                spdlog::info("cache: pre-evicting {} ({:.2f} MiB)[{}] to make room for {} ({:.2f} MiB)",
+                             vit->second.path.filename().string(),
+                             vit->second.size_bytes / (1024.0 * 1024.0),
+                             vit->second.ephemeral ? "baked" : "clean",
+                             path.filename().string(),
+                             size / (1024.0 * 1024.0));
+                evicted.push_back(vit->second.path);
+                resident_bytes_ -= vit->second.size_bytes;
+                lru_.erase(victim_it);
+                entries_.erase(vit);
+            }
+
             lru_.push_front(key);
             Entry e;
             e.path       = path;

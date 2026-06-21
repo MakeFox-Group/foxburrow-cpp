@@ -120,6 +120,12 @@ public:
     Pin         pin_state(const std::string& label) const;
     std::size_t bytes_on(int node) const;
 
+    // audit: ensure unsubscribe+flush always runs before member teardown (public so the holder
+    // unique_ptr can destroy it). attach() subscribes four EventBus callbacks capturing [this];
+    // without this dtor a holder() reset leaves queued lambdas pointing at freed storage.
+    // detach() no-ops when never attached.
+    ~PinnedHostCache() { detach(); }
+
 private:
     PinnedHostCache() = default;
 

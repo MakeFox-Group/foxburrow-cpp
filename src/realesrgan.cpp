@@ -352,11 +352,14 @@ torch::Tensor rrdbnet_tiled_forward(RRDBNet& net,
 std::size_t estimate_rrdbnet_peak_bytes(int tile_in, int batch, int scale,
                                         int internal_ch)
 {
-    // RRDBNet's biggest single intermediate is after the final upsample:
-    //   shape = [batch, internal_ch, scale*tile_in, scale*tile_in]
-    // We multiply by 3× to account for input + output liveness plus cuDNN's
-    // workspace for the 3×3 convs. fp16 = 2 bytes. Calibrated to land between
-    // the observed OK / OOM cells in scripts/bench_tile_size.sh.
+    // RRDBNet's TRUE peak is the conv5 concat (num_feat + 4*num_grow_ch = 192 ch for the default
+    // 64/32 config) at the UN-upsampled tile resolution. We model it with an equivalent calibrated
+    // PROXY — internal_ch (= num_feat = 64) channels at the post-upsample
+    // [batch, ch, scale*tile, scale*tile] shape — and let kFudge absorb the difference plus
+    // input/output liveness and cuDNN 3×3 workspace. fp16 = 2 bytes. The proxy + fudge are
+    // calibrated (scripts/bench_tile_size.sh) for the ONLY instantiated config (num_feat=64,
+    // num_grow_ch=32); a different RRDBNet config would need re-calibration (audit: estimate is
+    // structurally tied to 64/3× rather than the real channel arithmetic).
     constexpr double kBytesPerElem = 2.0;   // fp16
     constexpr double kFudge        = 3.0;
     const double out_spatial = double(scale) * double(tile_in);

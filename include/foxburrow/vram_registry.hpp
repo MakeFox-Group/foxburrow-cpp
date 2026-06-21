@@ -66,9 +66,9 @@ public:
     VRAMReservation(VRAMRegistry* reg, std::size_t bytes)
         : reg_(reg), bytes_(bytes) {}
     VRAMReservation(VRAMReservation&& o) noexcept
-        : reg_(o.reg_), bytes_(o.bytes_) { o.reg_ = nullptr; o.bytes_ = 0; }
+        : reg_(o.reg_), bytes_(o.bytes_), pins_(std::move(o.pins_)) { o.reg_ = nullptr; o.bytes_ = 0; }
     VRAMReservation& operator=(VRAMReservation&& o) noexcept {
-        if (this != &o) { release(); reg_ = o.reg_; bytes_ = o.bytes_;
+        if (this != &o) { release(); reg_ = o.reg_; bytes_ = o.bytes_; pins_ = std::move(o.pins_);
                           o.reg_ = nullptr; o.bytes_ = 0; }
         return *this;
     }
@@ -78,10 +78,17 @@ public:
 
     std::size_t bytes() const { return bytes_; }
 
+    // Pin a resident token to this reservation's lifetime: it is UNPINNED when the
+    // reservation is released/destroyed. Keeps a running stage's in-use components
+    // (UNet + at-output LoRA) non-evictable for the whole forward, closing the
+    // eviction-unload-hook UAF (audit HIGH #2). Caller must have pin(token,true)'d it.
+    void hold_pin(std::uint64_t token) { if (token != 0) pins_.push_back(token); }
+
 private:
     void release();   // defined in vram_registry.cpp (needs full VRAMRegistry)
     VRAMRegistry* reg_ = nullptr;
     std::size_t   bytes_ = 0;
+    std::vector<std::uint64_t> pins_;
 };
 
 // Result of an admission attempt (Honest-Floor ladder). Move-only (holds the

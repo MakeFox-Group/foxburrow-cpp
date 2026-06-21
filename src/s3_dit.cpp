@@ -887,7 +887,25 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
         // image pad rows: (0, 0, 0).
     }
 
-    auto rope = build_rope_tables(axes_dims_, axes_lens_, rope_theta_, device);
+    // audit: RoPE tables depend ONLY on (axes_dims_, axes_lens_, rope_theta_, device) — all constant
+    // across the denoise loop. Build once per distinct config and reuse, instead of rebuilding the
+    // fp64 arange/pow/cos/sin tables every step. gather_rope below stays per-forward (cheap). The
+    // cache is process-wide but keyed on the FULL config, so it never serves the wrong tables.
+    static std::mutex s_rope_mu;
+    static std::unordered_map<std::string, RopeTables> s_rope_cache;
+    RopeTables rope;
+    {
+        std::string key = std::to_string(device.is_cuda() ? device.index() : -1)
+                        + "|" + std::to_string(rope_theta_);
+        for (int d : axes_dims_) key += "|" + std::to_string(d);
+        for (int l : axes_lens_) key += "#" + std::to_string(l);
+        std::lock_guard<std::mutex> lk(s_rope_mu);
+        auto it = s_rope_cache.find(key);
+        if (it == s_rope_cache.end())
+            it = s_rope_cache.emplace(std::move(key),
+                     build_rope_tables(axes_dims_, axes_lens_, rope_theta_, device)).first;
+        rope = it->second;
+    }
     auto [cap_cos, cap_sin] = gather_rope(cap_pos, rope);
     auto [img_cos, img_sin] = gather_rope(img_pos, rope);
 

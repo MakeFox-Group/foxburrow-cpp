@@ -387,6 +387,7 @@ struct Interpreter {
                     need(1);
                     int len = *p_++;
                     need(len);
+                    if (len > 8) die("LONG1: integer length " + std::to_string(len) + " > 8 (out of int64 range)");  // audit
                     // little-endian signed
                     int64_t v = 0;
                     for (int i = len - 1; i >= 0; --i) v = (v << 8) | p_[i];
@@ -403,10 +404,9 @@ struct Interpreter {
                     uint32_t len;
                     std::memcpy(&len, p_, 4); p_ += 4;
                     need(len);
+                    if (len > 8) die("LONG4: integer length " + std::to_string(len) + " > 8 (out of int64 range)");  // audit: was silent v=0
                     int64_t v = 0;
-                    if (len <= 8) {
-                        for (int i = int(len) - 1; i >= 0; --i) v = (v << 8) | p_[i];
-                    }
+                    for (int i = int(len) - 1; i >= 0; --i) v = (v << 8) | p_[i];
                     p_ += len;
                     push(c10::IValue(v));
                     break;

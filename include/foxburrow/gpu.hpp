@@ -58,9 +58,12 @@ public:
     Gpu(int index, std::string uuid, std::string name,
         cudaDeviceProp props, EventBus* bus);
 
-    // Move-only.
-    Gpu(Gpu&&) noexcept;
-    Gpu& operator=(Gpu&&) noexcept;
+    // audit: Gpu owns running probe threads that capture `this`; the old move ops copied the data
+    // members without moving/joining the threads → a moved-from object's threads ran with a dangling
+    // `this` (UAF) and move-assign mutated fields under a live thread. Gpu is pinned once probes start
+    // (stored as unique_ptr<Gpu>), so the move ops are DELETED rather than made thread-safe.
+    Gpu(Gpu&&) = delete;
+    Gpu& operator=(Gpu&&) = delete;
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;
     ~Gpu();

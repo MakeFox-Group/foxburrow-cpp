@@ -947,11 +947,25 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         std::lock_guard<std::mutex> lk(ckpt_resolve_mu_);
         auto it = ckpt_resolve_cache_.find(lname);
         if (it != ckpt_resolve_cache_.end()) {
-            std::error_code ec;
-            if (std::filesystem::exists(it->second.path, ec)) {
-                entry = it->second;                 // hit — no registry lock taken
+            // audit: validate size + mtime, not just exists() — an in-place replacement with a
+            // DIFFERENT architecture would otherwise serve the stale ModelEntry.kind and route to the
+            // wrong pipeline family. Stat the file the same way the registry stamps it (file_clock →
+            // system-epoch ns); on any stat error or mismatch, drop the entry and re-resolve below.
+            const ModelEntry& cached = it->second;
+            std::error_code sec, mec;
+            const std::uintmax_t cur_size = std::filesystem::file_size(cached.path, sec);
+            const auto ftime = std::filesystem::last_write_time(cached.path, mec);
+            std::int64_t cur_mtime_ns = 0;
+            if (!mec) {
+                const auto sys = std::chrono::file_clock::to_sys(ftime);
+                cur_mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   sys.time_since_epoch()).count();
+            }
+            if (!sec && !mec &&
+                cur_size == cached.size_bytes && cur_mtime_ns == cached.mtime_ns) {
+                entry = cached;                      // hit — file unchanged
             } else {
-                ckpt_resolve_cache_.erase(it);       // file gone → re-resolve below
+                ckpt_resolve_cache_.erase(it);       // gone / replaced in place → re-resolve below
             }
         }
     }
@@ -1260,16 +1274,10 @@ bool worker_has_tagger(const W* w, const std::string& model) {
     return w->tagger_models_loaded.count(model) > 0;
 }
 
-// Score = main-lane busyness. Lower = preferred. We deliberately do NOT
-// include tagger_busy in the score; tagger_busy is a hard gate (eligible
-// workers must have tagger_busy=false), not a tiebreaker.
-template <typename W>
-std::size_t main_lane_busyness(const W* w, std::size_t async_depth) {
-    std::size_t score = async_depth;
-    if (w->async_busy.load()) score += 1;
-    if (w->busy.load())       score += 1;
-    return score;
-}
+// (audit: dead `main_lane_busyness` template removed — zero call sites, and it referenced the
+// long-removed Worker::async_busy / Worker::busy fields. It compiled only because it was never
+// instantiated; a latent compile landmine + misleading. Live busyness is read via
+// Gpus::instance()[idx].busy_status()/pending_work() at the actual scoring sites.)
 
 }  // namespace
 

@@ -117,7 +117,12 @@ void affine_resolve(AffineCell& c) {
 }
 
 std::size_t affine_W(const AffineCell& c, int B) {
+    // audit: clamp B from above too — B * W_per_sample (hundreds of MB/sample) would
+    // overflow size_t and wrap to a tiny under-reservation at an absurd width. A real
+    // fusion width never approaches this cap.
+    constexpr int kMaxAffineB = 4096;
     if (B < 1) B = 1;
+    if (B > kMaxAffineB) B = kMaxAffineB;
     // W(B) = W_base + B*W_per_sample (B.W.3.4) with the narrows-only floor: never below the physical
     // seed line at this B, so the advisory estimate can shrink the fit but never under-reserve.
     const std::size_t w      = c.solved_w_base + static_cast<std::size_t>(B) * c.solved_w_per_sample;

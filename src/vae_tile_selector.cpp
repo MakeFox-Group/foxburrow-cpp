@@ -115,8 +115,12 @@ std::size_t peak_encode_bytes(int tile_size_latent, int tile_batch,
         kEncodeBytesPerPx * ct.h_px * ct.w_px);
     const std::size_t batched_peak = per_tile *
         static_cast<std::size_t>(std::max(1, tile_batch));
+    // audit: the encode accumulator is [B,4,H/8,W/8] fp32 = 4ch × 4B = 16 B per LATENT pixel.
+    // The old `kAccumBytesPerPx (12, a 3ch image-space coeff) × latents × 4` gave 48 B/latent-px,
+    // ~3× the truth — conservative but biased the selector toward smaller tiles / more eviction.
+    constexpr double kEncodeAccumBytesPerLatentPx = 16.0;  // 4 fp32 channels
     const std::size_t accum = static_cast<std::size_t>(
-        kAccumBytesPerPx * static_cast<double>(in_h / 8) * (in_w / 8) * 4);  // [B,4,H/8,W/8] fp32
+        kEncodeAccumBytesPerLatentPx * static_cast<double>(in_h / 8) * (in_w / 8));
     return batched_peak + accum;   // TRANSIENT only — weights handled by ensure_vram
 }
 

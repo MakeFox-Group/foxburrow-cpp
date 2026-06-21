@@ -288,8 +288,17 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
 // upgraded) and one writer thread spawned at upgrade. They share a
 // std::mutex+cv-protected outbound deque. Beast permits concurrent sync
 // read+write on the same stream as long as writes are serialized, which the
-// single writer guarantees. Control frames (ping/pong/close) are handled
-// transparently by beast.
+// single writer guarantees FOR APP FRAMES.
+//
+// !! AUDIT (prior-run HIGH, OPEN): Beast's auto-pong is NOT covered by that
+// guarantee. When the reader thread's ws_.read() receives a PING, Beast writes
+// the PONG synchronously from WITHIN read() — a SECOND concurrent writer that
+// races the writer thread's ws_.write(), violating Beast's single-writer rule
+// (stream corruption / UB). The single-writer deque does not serialize this.
+// The correct fix is the async model on a strand (one strand serializes the
+// auto-pong with app writes); a sync-thread write-mutex cannot wrap Beast's
+// internal auto-pong. Deferred from the autonomous fix-loop as too risky to do
+// blind on the live WS path — needs a reviewed async+strand rewrite + testing.
 // ===========================================================================
 
 class WSSession : public std::enable_shared_from_this<WSSession> {

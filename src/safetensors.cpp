@@ -292,7 +292,16 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
         // Cross-check: expected size from dtype × shape == declared range.
         const std::size_t elem_size = safetensors_dtype_size(e.dtype);
         std::size_t elem_count = 1;
-        for (auto d : e.shape) elem_count *= static_cast<std::size_t>(d);
+        for (auto d : e.shape) {                       // audit: reject negative dims + guard overflow
+            if (d < 0)
+                throw std::runtime_error("safetensors: negative dim for " + key);
+            const std::size_t ud = static_cast<std::size_t>(d);
+            if (ud != 0 && elem_count > SIZE_MAX / ud)
+                throw std::runtime_error("safetensors: shape product overflow for " + key);
+            elem_count *= ud;
+        }
+        if (elem_size != 0 && elem_count != 0 && elem_count > SIZE_MAX / elem_size)
+            throw std::runtime_error("safetensors: size product overflow for " + key);
         if (elem_size * elem_count != e.bytes) {
             throw std::runtime_error(
                 "safetensors size mismatch for " + key + ": header says " +

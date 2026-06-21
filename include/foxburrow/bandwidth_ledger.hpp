@@ -135,6 +135,13 @@ public:
 
     [[nodiscard]] std::size_t consumer_count() const noexcept { return consumers_.size(); }
 
+    // True if any active consumer carries this id (a real reservation must not double-admit
+    // a footprint that already exists as a spec pre-debit — both share id and would alias-free).
+    [[nodiscard]] bool has_consumer(std::uint64_t id) const {
+        for (const auto& c : consumers_) if (c.id == id) return true;
+        return false;
+    }
+
 private:
     std::size_t window_;
     std::vector<double> samples_;

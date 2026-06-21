@@ -114,8 +114,14 @@ public:
     // Reserve REAL (aoc_load, weight 1) bandwidth for a confirmed transfer.
     [[nodiscard]] BwLease reserve_real(SwitchId sw, std::uint64_t bytes, std::uint64_t id) {
         std::lock_guard<std::mutex> lk(mu_);
+        auto it = ledgers_.find(sw);
+        if (it == ledgers_.end()) return BwLease();          // audit: unknown switch — no orphan ledger
+        if (it->second.has_consumer(id)) return BwLease();   // audit: a footprint for this id already exists
+                                                             // (e.g. a spec pre-debit) — the caller must
+                                                             // touch_rekind/upgrade it, not double-admit
+                                                             // (two consumers sharing an id alias on release)
         BwConsumer c; c.id = id; c.kind = BwKind::AocLoad; c.weight = 1.0; c.bytes = bytes;
-        ledgers_[sw].admit(c);
+        it->second.admit(c);
         return BwLease(this, sw, id, BwLease::Tier::Real);
     }
 

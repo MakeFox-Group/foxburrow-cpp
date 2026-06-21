@@ -470,8 +470,9 @@ struct Flux2Pipeline::Impl {
             effective_seed = (static_cast<int64_t>(rd()) << 32) | rd();
             if (effective_seed < 0) effective_seed = -effective_seed;
         }
-        torch::manual_seed(static_cast<uint64_t>(effective_seed));
-        if (device.is_cuda()) torch::cuda::manual_seed(static_cast<uint64_t>(effective_seed));
+        // audit: do NOT seed the process-global torch RNG — noise is drawn from the per-device
+        // make_job_generator(effective_seed) below; the global manual_seed/cuda::manual_seed was a
+        // cross-job data race (two concurrent generates clobbering shared state) and nothing reads it.
 
         // ---- Tokenize + Qwen3-8B encode ----
         auto chat = tokenizer.apply_chat_template(req.positive_prompt,
@@ -560,7 +561,12 @@ void Flux2Pipeline::set_bundle(Bundle bundle) {
     const bool same = impl_->bundle.primary      == bundle.primary
                    && impl_->bundle.vae          == bundle.vae
                    && impl_->bundle.text_encoder == bundle.text_encoder;
-    if (same && impl_->qwen_loaded && impl_->dit_loaded && impl_->vae_loaded) {
+    // audit: key the short-circuit on bundle IDENTITY (like Z-Image), not on all-three-loaded. The
+    // stage path deliberately drops Qwen3 mid-gen (stage_dit_sample → unload_qwen_inner), so requiring
+    // qwen_loaded fell through on every consecutive same-checkpoint gen and unconditionally evicted the
+    // still-resident 9B DiT + VAE → a full klein-9b cold reload (~9.9s/16.5s) each time. The lazy
+    // loaders re-load Qwen3 on demand, so a stage that dropped it won't cascade-evict the valid DiT/VAE.
+    if (same && impl_->bundle.primary) {
         return;
     }
     impl_->unload_qwen_inner();

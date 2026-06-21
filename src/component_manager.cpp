@@ -660,8 +660,24 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
                  unloaded_keep_bytes / (1024.0 * 1024.0),
                  registry_->available_bytes() / (1024.0 * 1024.0));
 
-    return registry_->admit_activation(room, hold, hard_active, soft_active,
-                                       unloaded_keep_bytes, last_resort, defer_count);
+    // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
+    // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and
+    // fire the unload hook's clear_loras(*unet_) — while this stage is mid-forward.
+    // The pins are released by the returned reservation's RAII (VRAMReservation::
+    // release -> pin(false)) when the stage finishes; on a non-admit, immediately.
+    // (UNet/LoRA tokens start unpinned + one task per GPU, so the boolean pin is balanced.)
+    std::vector<VRAMRegistry::Token> stage_pins;
+    for (auto t : hard_active) stage_pins.push_back(t);
+    if (tok_lora_ != VRAMRegistry::kInvalidToken) stage_pins.push_back(tok_lora_);
+    for (auto t : stage_pins) registry_->pin(t, true);
+
+    auto result = registry_->admit_activation(room, hold, hard_active, soft_active,
+                                              unloaded_keep_bytes, last_resort, defer_count);
+    if (result.status == AdmissionStatus::Admitted)
+        for (auto t : stage_pins) result.reservation.hold_pin(t);
+    else
+        for (auto t : stage_pins) registry_->pin(t, false);
+    return result;
 }
 
 VRAMReservation ComponentManager::ensure_vram_for_stage(

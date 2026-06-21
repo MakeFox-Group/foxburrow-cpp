@@ -81,45 +81,9 @@ Gpu::Gpu(int index, std::string uuid, std::string name,
       numa_node_(read_numa_node(index)),
       bus_(bus) {}
 
-Gpu::Gpu(Gpu&& other) noexcept
-    : index_(other.index_),
-      uuid_(std::move(other.uuid_)),
-      name_(std::move(other.name_)),
-      props_(other.props_),
-      arch_(other.arch_),
-      cc_(other.cc_),
-      numa_node_(other.numa_node_),
-      bus_(other.bus_),
-      power_(other.power_.load()),
-      busy_(other.busy_.load()),
-      error_count_(other.error_count_.load()) {
-    std::lock_guard<std::mutex> lk(other.state_mu_);
-    offline_reason_   = std::move(other.offline_reason_);
-    last_error_at_    = other.last_error_at_;
-    last_teardown_at_ = other.last_teardown_at_;
-    reserved_until_   = other.reserved_until_;
-}
-
-Gpu& Gpu::operator=(Gpu&& other) noexcept {
-    if (this == &other) return *this;
-    index_     = other.index_;
-    uuid_      = std::move(other.uuid_);
-    name_      = std::move(other.name_);
-    props_     = other.props_;
-    arch_      = other.arch_;
-    cc_        = other.cc_;
-    numa_node_ = other.numa_node_;
-    bus_       = other.bus_;
-    power_.store(other.power_.load());
-    busy_.store(other.busy_.load());
-    error_count_.store(other.error_count_.load());
-    std::lock_guard<std::mutex> lk(other.state_mu_);
-    offline_reason_   = std::move(other.offline_reason_);
-    last_error_at_    = other.last_error_at_;
-    last_teardown_at_ = other.last_teardown_at_;
-    reserved_until_   = other.reserved_until_;
-    return *this;
-}
+// audit: move ctor/assignment DELETED (gpu.hpp) — they abandoned the running probe threads
+// (UAF on the moved-from `this`) and mutated fields under a live thread. Gpu is pinned once
+// probes start (stored as unique_ptr<Gpu>), so the definitions are removed.
 
 Gpu::~Gpu() {
     nvml_stop_.store(true, std::memory_order_release);

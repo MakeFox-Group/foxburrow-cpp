@@ -44,6 +44,10 @@ public:
                std::chrono::steady_clock::time_point deadline) {
         std::unique_lock lk(mu_);
         FrozenCard& c = by_uuid_[gpu_uuid];
+        // audit: don't rewind a card already frozen mid-segment for a DIFFERENT claim
+        // (forward-only invariant). Re-enter is allowed only as a refresh of the same claim.
+        if (c.seg != FrozenSegment::None && c.bound_claim.has_value() && c.bound_claim.value() != claim)
+            return;
         c.gpu_uuid            = gpu_uuid;
         c.seg                 = FrozenSegment::Latched;          // segment 1 (L.16.4)
         c.witness             = w;

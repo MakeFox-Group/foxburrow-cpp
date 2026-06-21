@@ -241,7 +241,11 @@ LoadedVAE VAECache::load_or_get_internal(
             {
                 std::unique_lock wl(mu_);
                 auto it = by_key_.find(k);
-                if (it == by_key_.end()) return true;   // already gone — safe to erase
+                // audit: slot not yet published (register_entry runs before the by_key_ insert below) —
+                // the model IS still resident, so DECLINE; returning true here orphaned the
+                // about-to-be-inserted entry's token (under-count + un-evictable). (The "still shared"
+                // case below already declines for the same keep-it-resident reason.)
+                if (it == by_key_.end()) return false;
                 // Recheck under the lock: if a live caller adopted this module
                 // after the registry picked it as a victim (TOCTOU between the
                 // candidate-collection and this hook firing), DON'T erase — the

@@ -224,17 +224,32 @@ LoadedTagger build_jtp_tagger(const std::filesystem::path& weights_path,
     if (!tags_json.is_object()) {
         throw std::runtime_error("tagger: tags.json is not an object");
     }
-    std::vector<std::string> tags(tags_json.size());
+    // Two-pass: a valid tag file may be SPARSE (max index >= key count, or gaps), so size to
+    // max_index+1 rather than the key count and reject only genuinely-invalid (negative) indices;
+    // unfilled slots get a placeholder so num_classes stays consistent with the model head (audit:
+    // the old size==key-count + `idx >= size` check hard-failed sparse files and let dup indices
+    // silently blank slots).
+    int max_index = -1;
     for (auto it = tags_json.begin(); it != tags_json.end(); ++it) {
         const int idx = it.value().get<int>();
-        if (idx < 0 || static_cast<size_t>(idx) >= tags.size()) {
-            throw std::runtime_error("tagger: out-of-range index in tags.json");
-        }
+        if (idx < 0)
+            throw std::runtime_error("tagger: negative index in tags.json");
+        if (idx > max_index) max_index = idx;
+    }
+    std::vector<std::string> tags(static_cast<size_t>(max_index + 1));
+    std::vector<bool> filled(tags.size(), false);
+    for (auto it = tags_json.begin(); it != tags_json.end(); ++it) {
+        const int idx = it.value().get<int>();
         // Display tags use spaces, not underscores (matches inference_gradio.py).
         std::string name = it.key();
         for (auto& c : name) if (c == '_') c = ' ';
+        if (filled[idx])
+            spdlog::warn("tagger: duplicate class index {} in tags.json ('{}' overwrites prior)", idx, name);
         tags[idx] = std::move(name);
+        filled[idx] = true;
     }
+    for (size_t i = 0; i < tags.size(); ++i)
+        if (!filled[i]) tags[i] = "tag_" + std::to_string(i);   // placeholder for unfilled gap slots
     const int num_classes = static_cast<int>(tags.size());
     spdlog::info("tagger: loaded {} tags from {}", num_classes, tags_json_path.string());
 

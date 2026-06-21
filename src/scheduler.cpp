@@ -380,6 +380,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     constexpr double kSpeedRefMs = 2000.0;   // speed-bias reference scale
     bool deferred_busy = false;              // one-task-per-GPU occupancy: a busy-skip => transient defer
 
+    // audit (accepted-by-design race): this loop samples available_bytes()/snapshot()/busy_status()/
+    // pending_work() at different instants on the driver thread while runner threads mutate residency/
+    // busy state, so a card can flip busy/full between the gate check and the eviction-cost math →
+    // transient mis-placement / a little extra eviction. NOT snapshotted on purpose: admission
+    // re-checks downstream (admit_activation + with_oom_recovery is the physical fence), so any
+    // mis-score self-corrects on the next round. A per-candidate snapshot would only tighten cosmetics.
     for (std::size_t i = 0; i < gpus.count(); ++i) {
         auto& g = gpus[static_cast<int>(i)];
         if (g.power_status() != Gpu::Power::Online) {

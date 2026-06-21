@@ -363,10 +363,12 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
         re.label   = name;
         re.bytes   = tagger->parameter_bytes();
         re.pinned  = is_pinned;
-        re.unload  = [this, k]() -> bool {   // single-owner: always frees
+        re.unload  = [this, k]() -> bool {
             std::unique_lock wl(mu_);
             auto it = by_key_.find(k);
-            if (it == by_key_.end()) return true;
+            // audit: slot not yet published into by_key_ (register_entry runs before the emplace) —
+            // DECLINE so the registry keeps tracking the still-resident model instead of orphaning it.
+            if (it == by_key_.end()) return false;
             spdlog::info("TaggerCache: registry-unload '{}' on {}",
                          k.substr(0, k.find('|')), k.substr(k.find('|') + 1));
             by_key_.erase(it);

@@ -29,8 +29,10 @@ struct CutoverMultipliers {
 inline void assert_multiplier_ordering(const CutoverMultipliers& m) {
     if (!(m.m_defer > m.m_ceil && m.m_ceil >= 1.0))
         throw std::runtime_error("cutover multipliers: m_defer > m_ceil >= 1 violated");
-    if (m.m_genesis_grace.has_value() && !(*m.m_genesis_grace > m.m_genesis && m.m_genesis >= 1.0))
-        throw std::runtime_error("cutover multipliers: m_genesis_grace > m_genesis >= 1 violated");
+    if (!(m.m_genesis >= 1.0))   // audit: was only enforced when m_genesis_grace was present
+        throw std::runtime_error("cutover multipliers: m_genesis >= 1 violated");
+    if (m.m_genesis_grace.has_value() && !(*m.m_genesis_grace > m.m_genesis))
+        throw std::runtime_error("cutover multipliers: m_genesis_grace > m_genesis violated");
 }
 
 // bw_share_wc(k): worst-case upstream bandwidth share under k-way demand-weighted division. k enters

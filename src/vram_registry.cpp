@@ -1023,6 +1023,13 @@ std::size_t VRAMRegistry::available_bytes() const {
     // Lock-free reads FIRST (CUDAGuard-only / lock-free allocator stats), THEN a
     // brief shared_lock for the members — preserves admission_mu_ → mu_ order and
     // never holds mu_ across a CUDA call.
+    //
+    // audit (accepted-by-design race): this physical snapshot is read lock-free BEFORE
+    // admission_mu_, and off-ledger allocators (aux VAE/ESRGAN, placement reserve_for) mutate the
+    // same process-global allocator state without admission_mu_ — so two concurrent off-ledger
+    // consumers can momentarily over-commit. Admission is therefore ADVISORY/BEST-EFFORT by design;
+    // with_oom_recovery (drain→evict→teardown) is the actual physical fence. Routing every off-ledger
+    // allocator through admission_mu_ would make the ledger truly atomic at a serialization cost.
     const std::size_t drv_free = refresh_drv_free_();
     // §R-AG: each fresh honest-floor poll advances the settle generation so a
     // prefetch landing event recorded against an OLDER generation stays held until
@@ -1435,7 +1442,13 @@ void VRAMRegistry::release_reservation(std::size_t bytes) {
 }
 
 void VRAMReservation::release() {
-    if (reg_ && bytes_ > 0) reg_->release_reservation(bytes_);
+    if (reg_) {
+        // audit HIGH #2: release the running stage's in-use pins so the components
+        // (UNet + at-output LoRA) become evictable again now the forward is done.
+        for (auto t : pins_) reg_->pin(static_cast<VRAMRegistry::Token>(t), false);
+        if (bytes_ > 0) reg_->release_reservation(bytes_);
+    }
+    pins_.clear();
     reg_ = nullptr;
     bytes_ = 0;
 }

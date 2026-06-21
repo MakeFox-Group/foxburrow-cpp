@@ -340,15 +340,20 @@ Ini parse_ini(const std::filesystem::path& path) {
         }
         auto k = trim(s.substr(0, eq));
         auto v = trim(s.substr(eq + 1));
-        // Strip any inline `#` / `;` comment (only if preceded by whitespace
-        // or at start, so URLs with `#` survive — not a concern for our keys
-        // but worth being conservative).
-        for (size_t i = 0; i < v.size(); ++i) {
-            if ((v[i] == '#' || v[i] == ';') &&
-                (i == 0 || std::isspace(static_cast<unsigned char>(v[i - 1]))))
-            {
-                v = trim(v.substr(0, i));
-                break;
+        // Inline `#`/`;` comments: only when the marker is preceded by whitespace (audit: never at
+        // index 0 — a value may legitimately START with one, e.g. a token; the old `i==0` branch
+        // blanked it). A double-quoted value is passed VERBATIM (quotes stripped) so opaque secrets
+        // like api_token survive embedded `#`/`;`/spaces.
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+            v = v.substr(1, v.size() - 2);
+        } else {
+            for (size_t i = 1; i < v.size(); ++i) {
+                if ((v[i] == '#' || v[i] == ';') &&
+                    std::isspace(static_cast<unsigned char>(v[i - 1])))
+                {
+                    v = trim(v.substr(0, i));
+                    break;
+                }
             }
         }
         current[k] = v;
@@ -438,10 +443,12 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.vae.sdxl   = get_or<std::string>(*s, "sdxl",   "");
         c.vae.sd15   = get_or<std::string>(*s, "sd15",   "");
         c.vae.zimage = get_or<std::string>(*s, "zimage", "");
-        c.vae.standalone_dtype =
-            get_or<std::string>(*s, "standalone_dtype", c.vae.standalone_dtype);
-        c.vae.embedded_dtype =
-            get_or<std::string>(*s, "embedded_dtype",   c.vae.embedded_dtype);
+        // audit: to_lower so case variants (BF16/Fp16) normalize instead of hard-erroring at startup;
+        // the stored value is the canonical lowercase form.
+        c.vae.standalone_dtype = to_lower(
+            get_or<std::string>(*s, "standalone_dtype", c.vae.standalone_dtype));
+        c.vae.embedded_dtype = to_lower(
+            get_or<std::string>(*s, "embedded_dtype",   c.vae.embedded_dtype));
         for (const auto* v : {&c.vae.standalone_dtype, &c.vae.embedded_dtype}) {
             if (*v != "fp32" && *v != "fp16" && *v != "bf16") {
                 throw std::runtime_error(

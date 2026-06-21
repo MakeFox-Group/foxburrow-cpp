@@ -148,10 +148,14 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
         re.label   = name;
         re.bytes   = measured;
         re.pinned  = is_pinned;
-        re.unload  = [this, k]() -> bool {   // single-owner: always frees
+        re.unload  = [this, k]() -> bool {
             std::unique_lock wl(mu_);
             auto it = by_key_.find(k);
-            if (it == by_key_.end()) return true;
+            // audit: slot not yet published into by_key_ (register_entry ran before the emplace
+            // below) — the model IS still resident, so DECLINE (false) and let the registry keep
+            // tracking it. Returning true here debited the bytes + erased the token mid-window,
+            // leaving the about-to-be-inserted slot holding a dead token (orphan + under-count).
+            if (it == by_key_.end()) return false;
             spdlog::info("UpscalerCache: registry-unload '{}'",
                          k.substr(0, k.find('|')));
             by_key_.erase(it);

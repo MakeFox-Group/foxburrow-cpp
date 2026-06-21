@@ -50,12 +50,14 @@ PinnedSlotPool::PinnedSlotPool(std::size_t slot_bytes, std::size_t warm_slots,
 }
 
 PinnedSlotPool::~PinnedSlotPool() {
-    // Process-lifetime singleton: we'd only get here at process exit.
-    // Signal the maintainer to stop, then let the OS reap the threads.
+    // Process-lifetime singleton: we'd only get here at process exit. Signal stop, then
+    // JOIN — a detached thread mid-cudaHostAlloc returns and writes destroyed members
+    // (slots_[idx].ptr, cv_, name_) → UAF. Both loops wait on cv_ / poll stopping_ and the
+    // cudaHostAlloc windows are bounded, so the join completes quickly (audit).
     stopping_.store(true, std::memory_order_release);
     cv_.notify_all();
-    if (warm_thread_.joinable())     warm_thread_.detach();
-    if (maintain_thread_.joinable()) maintain_thread_.detach();
+    if (warm_thread_.joinable())     warm_thread_.join();
+    if (maintain_thread_.joinable()) maintain_thread_.join();
 }
 
 void PinnedSlotPool::start_warm() {
@@ -310,6 +312,7 @@ PinnedSlotPool::Slot PinnedSlotPool::acquire(std::size_t bytes, int preferred_no
     // same reserved slot. With the maintainer enabled this hot-path grow should
     // be rare (the watermark keeps a free slot ready); it remains as a fallback.
     int grow_idx = -1;
+    int grow_node = -1;   // audit: numa_node snapshotted under mu_ (was read unlocked below)
     {
         std::unique_lock lk(mu_);
         if (preferred_node >= 0) {
@@ -327,11 +330,11 @@ PinnedSlotPool::Slot PinnedSlotPool::acquire(std::size_t bytes, int preferred_no
                 }
             }
         }
-        if (grow_idx >= 0) slots_[grow_idx].allocating = true;  // claim
+        if (grow_idx >= 0) { slots_[grow_idx].allocating = true; grow_node = slots_[grow_idx].numa_node; }  // claim + snapshot node under mu_
     }
 
     if (grow_idx >= 0) {
-        const int node = slots_[grow_idx].numa_node;
+        const int node = grow_node;   // audit: snapshotted under mu_ at claim time (was an unlocked read)
         void* p = nullptr;
         if (node >= 0) foxburrow::numa::bind_thread_to_node(node);
         auto err = cudaHostAlloc(&p, slot_bytes_, cudaHostAllocPortable);

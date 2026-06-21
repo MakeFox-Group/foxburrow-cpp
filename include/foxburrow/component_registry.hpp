@@ -82,7 +82,12 @@ public:
     std::uint64_t admit(ResidentComponent rc) {
         std::lock_guard<std::mutex> lk(mu_);
         rc.residency_epoch = ++epoch_seq_;
-        by_payload_[rc.payload][rc.device] = rc;
+        auto& slot = by_payload_[rc.payload][rc.device];   // default-constructed (refcount 0) if absent
+        // audit: re-admitting an already-bound copy must NOT clobber its live refcount or reset
+        // reuse_epoch (incoming rc defaults them to 0) — preserve them; refresh bytes/tier/lid/epoch.
+        rc.refcount    = slot.refcount;
+        rc.reuse_epoch = slot.reuse_epoch;
+        slot = rc;
         by_logical_[rc.lid].insert(rc.payload);
         return rc.residency_epoch;
     }

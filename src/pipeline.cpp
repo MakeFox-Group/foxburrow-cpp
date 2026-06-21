@@ -1198,7 +1198,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // fires a job_event so WS subscribers get the update without
     // polling.
     int progress_step = 0;
-    const int progress_total = static_cast<int>(sigmas.size(0)) - 1;
+    int progress_total = static_cast<int>(sigmas.size(0)) - 1;   // audit: non-const so the hires pass can reset it (was overshooting >100%)
 
     // Active conditioning selection for the advanced (scheduling/AND) path.
     // Re-pointed for the hires pass. `active_sigmas` maps a sampler sigma to a
@@ -1865,6 +1865,12 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             load_active_sigmas(sigmas_hr);
         }
 
+        // audit: reset the live-progress counters for the hires pass — they were left at the base
+        // pass's values, so progress_step overshot progress_total and the bar pinned >100% for the
+        // whole hires refinement.
+        progress_step  = 0;
+        progress_total = static_cast<int>(sigmas_hr.size(0)) - 1;
+
         // 6) Re-sample from the noised hires latent through the truncated schedule.
         //    Hires-fix uses the same sampler the user picked for the base pass.
         //    Regional attention must stay scoped here too (masks rebuilt above)
@@ -2184,7 +2190,14 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         auto t_batched = torch::full({2 * N}, t,
                                      torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
 
-        auto model_out = unet->forward(x_batched, t_batched, context_batch, added_cond_batch);
+        // audit: the batched path carries the LARGEST activation footprint (2N) and so is the most
+        // OOM-prone, yet was the only forward not wrapped in with_oom_recovery — a batch spike fell
+        // through to the GpuRunner hard-teardown backstop (FAILS the job) instead of the documented
+        // drain→per-entry-evict→teardown in-place recovery. Mirror the single-shot paths.
+        auto model_out = with_oom_recovery(
+            mgr.device(), mgr.registry(),
+            std::unordered_set<VRAMRegistry::Token>{mgr.token_unet()},
+            [&]{ return unet->forward(x_batched, t_batched, context_batch, added_cond_batch); });
         auto chunks = model_out.chunk(2, /*dim=*/0);
         auto out_uncond = chunks[0];                       // [N, 4, H, W]
         auto out_cond   = chunks[1];

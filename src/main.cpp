@@ -148,15 +148,22 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { spdlog::error("{} needs an arg", opt); usage(); std::exit(2); }
             return std::string(argv[++i]);
         };
+        auto need_int = [&](const char* opt) -> int {   // audit: bare std::stoi threw out of main → terminate
+            const std::string v = need(opt);
+            try { return std::stoi(v); }
+            catch (const std::exception&) {
+                spdlog::error("{} expects an integer, got '{}'", opt, v); usage(); std::exit(2);
+            }
+        };
         if      (a == "--config")          { config_path = need("--config"); config_required = true; }
         else if (a == "--models-dir")      models_dirs.push_back(need("--models-dir"));
         else if (a == "--loras-dir")       loras_dirs.push_back(need("--loras-dir"));
-        else if (a == "--port")            port = std::stoi(need("--port"));
+        else if (a == "--port")            port = need_int("--port");
         else if (a == "--devices")         devices_str = need("--devices");
-        else if (a == "--io-threads")      io_threads = std::stoi(need("--io-threads"));
-        else if (a == "--hasher-threads")  hasher_threads = std::stoi(need("--hasher-threads"));
-        else if (a == "--ckpt-cache-gib")  ckpt_cache_gib = std::stoi(need("--ckpt-cache-gib"));
-        else if (a == "--lora-cache-gib")  lora_cache_gib = std::stoi(need("--lora-cache-gib"));
+        else if (a == "--io-threads")      io_threads = need_int("--io-threads");
+        else if (a == "--hasher-threads")  hasher_threads = need_int("--hasher-threads");
+        else if (a == "--ckpt-cache-gib")  ckpt_cache_gib = need_int("--ckpt-cache-gib");
+        else if (a == "--lora-cache-gib")  lora_cache_gib = need_int("--lora-cache-gib");
         else if (a == "--assets")          assets_dir = need("--assets");
         else if (a == "--zimage-dir")      zimage_dirs.push_back(need("--zimage-dir"));
         else if (a == "--flux2-dir")       flux2_dirs.push_back(need("--flux2-dir"));
@@ -165,8 +172,8 @@ int main(int argc, char** argv) {
         else if (a == "--bgremovers-dir")  bgremovers_dirs.push_back(need("--bgremovers-dir"));
         else if (a == "--vlm-dir")         vlm_dir = need("--vlm-dir");
         else if (a == "--qwen3-tokenizer") qwen3_tokenizer_dir = need("--qwen3-tokenizer");
-        else if (a == "--batch-window-ms") batch_window_ms = std::stoi(need("--batch-window-ms"));
-        else if (a == "--batch-max")       batch_max = std::stoi(need("--batch-max"));
+        else if (a == "--batch-window-ms") batch_window_ms = need_int("--batch-window-ms");
+        else if (a == "--batch-max")       batch_max = need_int("--batch-max");
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { spdlog::error("unknown arg: {}", a); usage(); return 2; }
     }
@@ -447,7 +454,13 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < cfg.devices.size(); ++i) {
         const auto& dev = cfg.devices[i];
         if (!dev.is_cuda()) continue;
-        cudaSetDevice(dev.index());
+        if (cudaError_t e = cudaSetDevice(dev.index()); e != cudaSuccess) {
+            // audit: an unchecked failure leaves the PREVIOUS device current and anchors THIS
+            // device's budget to the wrong card's free memory — a silent mis-budget. Skip + warn.
+            spdlog::warn("[main] cudaSetDevice({}) failed ({}) — skipping its VRAM anchor",
+                         dev.index(), cudaGetErrorString(e));
+            continue;
+        }
 
         std::size_t card_total = 0;
         auto free_now = [&]() -> std::size_t {

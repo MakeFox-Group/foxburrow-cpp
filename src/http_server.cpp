@@ -284,104 +284,83 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
 //     "models"               model_added / model_removed
 //     "gpus"                 gpu state changes (reserved)
 //
-// Concurrency: each session has one reader thread (the connection thread that
-// upgraded) and one writer thread spawned at upgrade. They share a
-// std::mutex+cv-protected outbound deque. Beast permits concurrent sync
-// read+write on the same stream as long as writes are serialized, which the
-// single writer guarantees FOR APP FRAMES.
-//
-// !! AUDIT (prior-run HIGH, OPEN): Beast's auto-pong is NOT covered by that
-// guarantee. When the reader thread's ws_.read() receives a PING, Beast writes
-// the PONG synchronously from WITHIN read() — a SECOND concurrent writer that
-// races the writer thread's ws_.write(), violating Beast's single-writer rule
-// (stream corruption / UB). The single-writer deque does not serialize this.
-// The correct fix is the async model on a strand (one strand serializes the
-// auto-pong with app writes); a sync-thread write-mutex cannot wrap Beast's
-// internal auto-pong. Deferred from the autonomous fix-loop as too risky to do
-// blind on the live WS path — needs a reviewed async+strand rewrite + testing.
 // ===========================================================================
-
+// WSSession — fully async, ONE strand per session.
+//
+// AUDIT FIX (prior-run HIGH — Beast auto-pong single-writer race): every Beast
+// stream op (async_read AND async_write — and therefore Beast's internal
+// auto-pong, which it emits while servicing async_read) is posted on ONE
+// per-session strand `io_strand_`, so the auto-pong can never race an app write.
+// There is NO separate reader thread and NO writer thread: a few io_context
+// threads service the async I/O of every session. The (possibly blocking)
+// message handlers run on a SEPARATE per-session SERIAL strand `work_strand_`
+// over a dedicated handler pool, so a slow claim/decode never stalls this
+// session's I/O or starves the io threads, while FIFO order on the work strand
+// preserves the submit text->binary pairing.
+// ===========================================================================
 class WSSession : public std::enable_shared_from_this<WSSession> {
 public:
     using Stream = websocket::stream<tcp::socket>;
 
-    WSSession(Stream stream, std::uint64_t session_id)
-        : ws_(std::move(stream)), session_id_(session_id) {}
+    WSSession(Stream stream, std::uint64_t session_id,
+              Dispatcher& dispatcher, EventBus& events,
+              asio::any_io_executor work_exec)
+        : ws_(std::move(stream)),
+          session_id_(session_id),
+          dispatcher_(dispatcher),
+          events_(events),
+          io_strand_(asio::make_strand(ws_.get_executor())),
+          work_strand_(std::move(work_exec)) {}
 
-    Stream& stream() { return ws_; }
     std::uint64_t session_id() const { return session_id_; }
 
-    // Outbound frames carry both their payload AND their type discriminator
-    // so the writer thread can flip ws_.binary() / ws_.text() correctly
-    // per-frame. Binary frames are used for result bytes (PNG, RGBA upscale,
-    // bgremove cutouts); text frames carry every command and event.
-    struct OutboundFrame {
-        bool binary;
-        std::string data;
-    };
+    // Kick off the async read/write lifecycle. Call ONCE, after the session is
+    // registered with WSManager and the welcome/inventory frames are queued.
+    void start() {
+        asio::post(io_strand_, [self = shared_from_this()]{ self->do_read(); });
+    }
+
+    struct OutboundFrame { bool binary = false; std::string data; };
 
     void push_text(std::string frame)   { push_frame(false, std::move(frame)); }
     void push_binary(std::string bytes) { push_frame(true,  std::move(bytes)); }
-
-    // Convenience for the common JSON-text case.
     void push_json(const nlohmann::json& j) { push_text(j.dump()); }
 
-    // Push a text+binary pair atomically. Critical for the result_ready
-    // protocol — the bot reads the text frame to learn how big the
-    // attachment is, then expects the next binary frame to be that
-    // attachment. If two completion handlers fire concurrently and we
-    // pushed text/binary as two independent calls, the queue could
-    // interleave: text-A, text-B, bin-A, bin-B → the bot would attribute
-    // bin-A to result B. This method takes the per-session mutex once
-    // for both pushes so the pair always lands contiguously.
+    // Text+binary pushed atomically (result_ready: the bot reads the text to learn
+    // the attachment size, then expects the very next binary frame). The per-session
+    // mutex + the single FIFO write pump keep the pair contiguous + in order.
     void push_text_then_binary(std::string text, std::string bin) {
+        bool kick = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (closing_) return;
             if (outbound_.size() > 1022) {   // leave room for the pair
-                spdlog::warn("ws: session backlog at cap, closing");
+                spdlog::warn("ws: session {} backlog at cap, closing", session_id_);
                 closing_ = true;
-                cv_.notify_all();
-                return;
+            } else {
+                outbound_.push_back(OutboundFrame{false, std::move(text)});
+                outbound_.push_back(OutboundFrame{true,  std::move(bin)});
+                kick = true;
             }
-            outbound_.push_back(OutboundFrame{false, std::move(text)});
-            outbound_.push_back(OutboundFrame{true,  std::move(bin)});
         }
-        cv_.notify_one();
+        if (kick) kick_writer();
     }
 
+    // Request a graceful close (e.g. broadcaster backlog): the write pump drains
+    // the queue then tears the session down.
     void mark_closing() {
-        std::lock_guard<std::mutex> lk(mu_);
-        closing_ = true;
-        cv_.notify_all();
+        { std::lock_guard<std::mutex> lk(mu_); closing_ = true; }
+        kick_writer();
     }
 
     bool subscribed_to(const std::string& topic) const {
         std::lock_guard<std::mutex> lk(mu_);
         return subs_.count(topic) > 0 || subs_.count("all") > 0;
     }
+    void subscribe(const std::string& topic)   { std::lock_guard<std::mutex> lk(mu_); subs_.insert(topic); }
+    void unsubscribe(const std::string& topic) { std::lock_guard<std::mutex> lk(mu_); subs_.erase(topic); }
 
-    void subscribe(const std::string& topic) {
-        std::lock_guard<std::mutex> lk(mu_);
-        subs_.insert(topic);
-    }
-
-    void unsubscribe(const std::string& topic) {
-        std::lock_guard<std::mutex> lk(mu_);
-        subs_.erase(topic);
-    }
-
-    // ----- Pending submit handshake (text frame followed by binary). -----
-    //
-    // The bot's submit protocol is:
-    //   text:   {"type":"submit_<kind>","req_id":"...","params":{...},
-    //            "payload_bytes":N}     // N=0 → no binary attachment
-    //   binary: <N bytes of image data> (only if N>0)
-    //
-    // We stash the parsed text command here so the next incoming binary
-    // frame on this session can be matched to it. Only one submit-with-
-    // attachment may be pending per session — the bot serializes submits
-    // through its single writer lane, so this is a non-issue in practice.
+    // ----- Pending submit handshake (text frame followed by a binary frame). -----
     struct PendingSubmit {
         std::string  req_id;
         std::string  kind_str;
@@ -394,76 +373,119 @@ public:
         std::string      job_id;
         foxburrow::Epoch attempt_epoch{};
     };
-
-    void set_pending_submit(PendingSubmit p) {
-        std::lock_guard<std::mutex> lk(mu_);
-        pending_submit_ = std::move(p);
-    }
+    void set_pending_submit(PendingSubmit p) { std::lock_guard<std::mutex> lk(mu_); pending_submit_ = std::move(p); }
     std::optional<PendingSubmit> take_pending_submit() {
         std::lock_guard<std::mutex> lk(mu_);
-        auto p = std::move(pending_submit_);
-        pending_submit_.reset();
-        return p;
+        auto p = std::move(pending_submit_); pending_submit_.reset(); return p;
     }
-    bool has_pending_submit() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return pending_submit_.has_value();
-    }
-
-    // Writer thread loop. Returns when closing_ goes true and the queue
-    // drains, or on a fatal beast write error. Caller calls mark_closing()
-    // from the reader thread on disconnect.
-    void writer_loop() {
-        for (;;) {
-            OutboundFrame f;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]{ return closing_ || !outbound_.empty(); });
-                if (outbound_.empty() && closing_) return;
-                f = std::move(outbound_.front());
-                outbound_.pop_front();
-            }
-            beast::error_code ec;
-            ws_.binary(f.binary);
-            ws_.write(asio::buffer(f.data), ec);
-            if (ec) {
-                spdlog::debug("ws write: {}", ec.message());
-                std::lock_guard<std::mutex> lk(mu_);
-                closing_ = true;
-                return;
-            }
-        }
-    }
+    bool has_pending_submit() const { std::lock_guard<std::mutex> lk(mu_); return pending_submit_.has_value(); }
 
 private:
+    struct InFrame { bool binary = false; std::string data; };
+
+    // ---- read pump (runs on io_strand_) ----
+    void do_read() {
+        ws_.async_read(rb_, asio::bind_executor(io_strand_,
+            [self = shared_from_this()](beast::error_code ec, std::size_t) { self->on_read(ec); }));
+    }
+    void on_read(beast::error_code ec) {
+        if (ec) { do_close(ec); return; }
+        InFrame f;
+        f.binary = ws_.got_binary();
+        f.data   = beast::buffers_to_string(rb_.data());
+        rb_.consume(rb_.size());
+        // Hand to the serial work strand (FIFO -> preserves the text->binary submit
+        // pairing) and re-arm the read immediately so I/O keeps flowing while a
+        // heavy handler runs off-thread.
+        asio::post(work_strand_, [self = shared_from_this(), f = std::move(f)]() mutable {
+            self->dispatch_frame(std::move(f));
+        });
+        do_read();
+    }
+    // Catch-all wrapper so a throwing handler can't kill a work-pool thread.
+    void dispatch_frame(InFrame f) {
+        try { handle_frame(std::move(f)); }
+        catch (const std::exception& e) {
+            spdlog::warn("ws handler (session {}): {}", session_id_, e.what());
+        }
+    }
+    // The full message dispatch (defined out-of-line). Runs on work_strand_.
+    void handle_frame(InFrame f);
+
+    // ---- write pump (runs on io_strand_) ----
     void push_frame(bool binary, std::string data) {
+        bool kick = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (closing_) return;
-            // Hard cap: never let one slow client OOM the daemon. If the
-            // queue gets pathological we mark the session for close. Result
-            // bytes can be MB-sized, so cap on the queue length not the
-            // total bytes here — a sustained backlog of any length is the
-            // real failure mode.
             if (outbound_.size() > 1024) {
-                spdlog::warn("ws: session backlog > 1024 frames, closing");
+                spdlog::warn("ws: session {} backlog > 1024 frames, closing", session_id_);
                 closing_ = true;
-                cv_.notify_all();
-                return;
+            } else {
+                outbound_.push_back(OutboundFrame{binary, std::move(data)});
+                kick = true;
             }
-            outbound_.push_back(OutboundFrame{binary, std::move(data)});
         }
-        cv_.notify_one();
+        if (kick) kick_writer();
     }
+    void kick_writer() {
+        asio::post(io_strand_, [self = shared_from_this()]{ self->maybe_write(); });
+    }
+    void maybe_write() {   // io_strand_
+        if (writing_ || closed_) return;
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!outbound_.empty()) {
+                writing_frame_ = std::move(outbound_.front());
+                outbound_.pop_front();
+                writing_ = have = true;
+            }
+        }
+        if (have) {
+            ws_.binary(writing_frame_.binary);
+            // writing_frame_ is a member → its buffer outlives the async_write.
+            ws_.async_write(asio::buffer(writing_frame_.data), asio::bind_executor(io_strand_,
+                [self = shared_from_this()](beast::error_code ec, std::size_t) { self->on_write(ec); }));
+            return;
+        }
+        // Queue drained. If a close was requested, finish the teardown now.
+        bool want_close;
+        { std::lock_guard<std::mutex> lk(mu_); want_close = closing_; }
+        if (want_close) finish_close();
+    }
+    void on_write(beast::error_code ec) {   // io_strand_
+        writing_ = false;
+        if (ec) { do_close(ec); return; }
+        maybe_write();
+    }
+
+    // ---- shutdown (runs on io_strand_) ----
+    void do_close(beast::error_code ec) {
+        { std::lock_guard<std::mutex> lk(mu_); closing_ = true; }
+        if (ec && ec != websocket::error::closed && ec != asio::error::operation_aborted)
+            spdlog::debug("ws session {} closing: {}", session_id_, ec.message());
+        // Let any in-flight write finish (on_write -> maybe_write -> finish_close once
+        // the queue drains); otherwise finish immediately.
+        if (!writing_) finish_close();
+    }
+    void finish_close();   // defined out-of-line (needs the complete WSManager)
 
     Stream ws_;
     std::uint64_t session_id_;
+    Dispatcher& dispatcher_;
+    EventBus&   events_;
+    asio::any_io_executor io_strand_;   // holds make_strand(io-ctx exec)
+    asio::any_io_executor work_strand_; // holds make_strand(handler-pool exec)
+    beast::flat_buffer rb_;
     mutable std::mutex mu_;
-    std::condition_variable cv_;
     std::deque<OutboundFrame> outbound_;
+    OutboundFrame writing_frame_{};
+    bool writing_ = false;   // io_strand_-local
+    bool closed_  = false;   // io_strand_-local
     std::unordered_set<std::string> subs_{"all"};   // default
     std::optional<PendingSubmit> pending_submit_;
-    bool closing_ = false;
+    bool closing_ = false;   // mu_-protected
 };
 
 class WSManager {
@@ -1031,6 +1053,14 @@ void ws_push_result_ready(WSSession& session,
 // (~1 GiB, sub-second) and serialize per-GPU on the device stream anyway; the
 // pool just bounds total in-flight tag forwards so a burst can't spawn
 // unbounded threads.
+// Dedicated WS message-handler pool (audit: async WS rewrite): each session
+// work_strand runs its (possibly blocking) handlers here, OFF the io strand.
+static asio::thread_pool& ws_handler_pool() {
+    static unsigned n = std::thread::hardware_concurrency();
+    static asio::thread_pool p(n < 2 ? 2u : n);
+    return p;
+}
+
 static asio::thread_pool& tagger_pool() {
     static asio::thread_pool pool(8);
     return pool;
@@ -2401,6 +2431,370 @@ bool handle_lora_upload(Dispatcher& dispatcher,
 // Synchronous handler — each connection is handled on the io_context's thread
 // pool. Submitting to the Dispatcher returns a future we block on; that's fine
 // because the io_context has many threads (--io-threads).
+// ---------------------------------------------------------------------------
+// ws_dispatch_frame -- per-frame WS message handler, run on the session work_strand
+// (OFF the io strand). Body is the old sync reader-loop dispatch verbatim: binary/
+// data replace got_binary()/buffers_to_string(rb), frame-skip continues became
+// return (one frame per call), session stays a pointer so session->... is unchanged.
+// ---------------------------------------------------------------------------
+static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
+                              EventBus& events, bool binary, std::string data) {
+    // Binary frame: must match a previously-stashed
+    // pending submit (the bot announces payload_bytes
+    // in the text frame, then sends the binary).
+    if (binary) {
+        auto pending = session->take_pending_submit();
+        if (!pending) {
+            nlohmann::json err;
+            err["type"]    = "error";
+            err["code"]    = "unexpected_binary";
+            err["message"] = "received binary frame "
+                "without a preceding submit_* text frame "
+                "declaring payload_bytes";
+            session->push_json(err);
+            return;
+        }
+        std::string bytes = std::move(data);
+        if (bytes.size() != pending->expected_bytes) {
+            nlohmann::json err;
+            err["type"]    = "error";
+            err["code"]    = "payload_size_mismatch";
+            err["req_id"]  = pending->req_id;
+            err["expected"]= pending->expected_bytes;
+            err["got"]     = bytes.size();
+            session->push_json(err);
+            return;
+        }
+        std::vector<std::uint8_t> img(bytes.begin(), bytes.end());
+        if (pending->is_claim) {
+            ws_handle_claim(*session, dispatcher,
+                            pending->req_id,
+                            pending->job_id,
+                            pending->kind_str,
+                            pending->params,
+                            pending->attempt_epoch,
+                            std::move(img));
+        } else {
+            ws_handle_submit(*session, dispatcher,
+                             pending->req_id,
+                             pending->kind_str,
+                             pending->params,
+                             std::move(img));
+        }
+        return;
+    }
+
+    const std::string msg = std::move(data);
+    nlohmann::json j;
+    try { j = nlohmann::json::parse(msg); }
+    catch (const std::exception& e) {
+        nlohmann::json err;
+        err["type"] = "error";
+        err["code"] = "bad_json";
+        err["message"] = e.what();
+        session->push_json(err);
+        return;
+    }
+    const std::string type = j.value("type", "");
+    if (type == "ping") {
+        nlohmann::json p; p["type"] = "pong";
+        session->push_json(p);
+    } else if (type == "hello") {
+        // ARCHITECTURE.md §11: handshake.
+        // Log the client's identity + version so
+        // the operator can see which bot is
+        // connected on this WS session.
+        const std::string cl  = j.value("client",      "");
+        const std::string bv  = j.value("bot_version", "");
+        spdlog::info("ws hello: client='{}' bot_version='{}' session_id={}",
+                     cl, bv, session->session_id());
+        nlohmann::json a;
+        a["type"]        = "ack";
+        a["of"]          = "hello";
+        a["client"]      = cl;
+        a["bot_version"] = bv;
+        session->push_json(a);
+    } else if (type == "subscribe" || type == "unsubscribe") {
+        auto apply = [&](const std::string& t) {
+            if (type == "subscribe") session->subscribe(t);
+            else                     session->unsubscribe(t);
+        };
+        if (j.contains("topic")) {
+            if (j["topic"].is_string()) {
+                apply(j["topic"].get<std::string>());
+            } else if (j["topic"].is_array()) {
+                for (auto& it : j["topic"]) {
+                    if (it.is_string()) apply(it.get<std::string>());
+                }
+            }
+        }
+        nlohmann::json a;
+        a["type"]  = "ack";
+        a["of"]    = type;
+        a["topic"] = j.value("topic", nlohmann::json());
+        session->push_json(a);
+    } else if (type == "cancel") {
+        const std::string jid = j.value("job_id", "");
+        bool ok = false;
+        std::string reason;
+        if (jid.empty()) {
+            reason = "missing job_id";
+        } else if (auto jp =
+            foxburrow::WorkQueue::instance().get_job(jid))
+        {
+            const auto s = jp->state();
+            if (s == foxburrow::JobState::Queued
+                || s == foxburrow::JobState::Assigned)
+            {
+                foxburrow::WorkQueue::instance().cancel(jid);
+                ok = true;
+            } else {
+                reason = "already past Queued";
+            }
+        } else {
+            reason = "no such job";
+        }
+        nlohmann::json a;
+        a["type"]   = "ack";
+        a["of"]     = "cancel";
+        a["job_id"] = jid;
+        a["ok"]     = ok;
+        if (!ok) a["reason"] = reason;
+        session->push_json(a);
+    } else if (type == "rename_lora") {
+        // Filename-only LoRA rename. The daemon owns the
+        // path: it does the on-disk rename + an in-place
+        // registry re-key (no re-hash) and publishes a
+        // `renamed` inventory_delta. new_name is a STEM
+        // (no extension, no path separators).
+        const std::string old_name = j.value("old_name", "");
+        const std::string new_name = j.value("new_name", "");
+        const std::string corr     = j.value("corr_id", "");
+        bool ok = false;
+        std::string result;
+        auto bad = [](const std::string& s) {
+            return s.empty()
+                || s.find('/') != std::string::npos
+                || s.find('\\') != std::string::npos
+                || s.find("..") != std::string::npos
+                || s.ends_with(".safetensors");
+        };
+        if (bad(old_name) || bad(new_name)) {
+            result = "bad_args";
+        } else {
+            switch (dispatcher.registry().rename_lora_by_stem(
+                        old_name, new_name, /*do_disk_rename=*/true)) {
+                case RenameResult::Ok:            ok = true; result = "ok"; break;
+                case RenameResult::SourceMissing: result = "source_missing"; break;
+                case RenameResult::NotReady:      result = "not_ready"; break;
+                case RenameResult::DestExists:    result = "dest_exists"; break;
+                case RenameResult::DiskError:     result = "disk_error"; break;
+            }
+        }
+        nlohmann::json a;
+        a["type"]     = "ack";
+        a["of"]       = "rename_lora";
+        a["corr_id"]  = corr;
+        a["old_name"] = old_name;
+        a["new_name"] = new_name;
+        a["ok"]       = ok;
+        a["result"]   = result;
+        session->push_json(a);
+    } else if (type == "fetch_inventory") {
+        ws_push_inventory(*session, dispatcher);
+    } else if (type == "lookahead") {
+        // EXPECTATIONS.md §4 + §6 + §7: bot-side
+        // demand forecast lands here as a wire
+        // frame; we republish on the local
+        // EventBus as LookaheadUpdated for the
+        // residency planner + PinnedHostCache.
+        const std::string label =
+            j.value("model_label", "");
+        const int upcoming =
+            j.value("upcoming_count", 0);
+        if (!label.empty()) {
+            foxburrow::ModelRef mr;
+            mr.label = label;
+            events.publish(
+                foxburrow::LookaheadUpdated{
+                    mr, upcoming});
+            // Also drive the DemandTracker so
+            // PinnedHostCache's mirror-eligibility
+            // check sees the forecast as immediate
+            // demand (decay-weighted).
+            events.publish(
+                foxburrow::DemandUpdated{
+                    mr, static_cast<double>(upcoming)});
+        }
+        nlohmann::json a;
+        a["type"]            = "ack";
+        a["of"]              = "lookahead";
+        a["model_label"]     = label;
+        a["upcoming_count"]  = upcoming;
+        session->push_json(a);
+    } else if (type == "reserve_gpu") {
+        // EXPECTATIONS §7 — soft exclusive-GPU
+        // hint. Bot asks the daemon to reserve
+        // a GPU for a long-running campaign
+        // (training run, eval sweep, etc.).
+        // Soft: scheduler adds a heavy placement
+        // penalty for the duration, but the GPU
+        // still takes overflow if nothing else
+        // can satisfy the request. Caller passes
+        // `gpu` (CUDA index) + `duration_s`
+        // (seconds); `duration_s = 0` clears
+        // any active reservation.
+        const int gpu_idx = j.value("gpu", -1);
+        const int dur_s   = j.value("duration_s", 0);
+        bool ok = false;
+        std::string reason;
+        if (gpu_idx < 0) {
+            reason = "missing gpu index";
+        } else if (!foxburrow::Gpus::initialised()) {
+            reason = "Gpus singleton not initialised";
+        } else {
+            try {
+                auto& g = foxburrow::Gpus::instance()[gpu_idx];
+                if (dur_s <= 0) {
+                    g.clear_reservation();
+                } else {
+                    g.set_reserved_until(
+                        std::chrono::steady_clock::now()
+                        + std::chrono::seconds(dur_s));
+                }
+                ok = true;
+            } catch (const std::exception& e) {
+                reason = e.what();
+            }
+        }
+        nlohmann::json a;
+        a["type"]       = "ack";
+        a["of"]         = "reserve_gpu";
+        a["gpu"]        = gpu_idx;
+        a["duration_s"] = dur_s;
+        a["ok"]         = ok;
+        if (!ok) a["reason"] = reason;
+        session->push_json(a);
+    } else if (type == "result_ack") {
+        // Bot confirms it received the binary
+        // result intact. Daemon frees the bytes
+        // immediately; job metadata stays for
+        // metadata_ttl so polling still works.
+        const std::string jid =
+            j.value("job_id", "");
+        const bool ok = !jid.empty() &&
+            foxburrow::WorkQueue::instance()
+                .release_result(jid);
+        nlohmann::json a;
+        a["type"]   = "ack";
+        a["of"]     = "result_ack";
+        a["job_id"] = jid;
+        a["ok"]     = ok;
+        session->push_json(a);
+    } else if (type == "claim") {
+        // PULL/CREDIT redesign: bot -> burrow claim.
+        // Carries the same generate params payload as
+        // submit_* plus the claim meta {attempt_epoch}.
+        // Slice: text-frame generate/img2img (no binary).
+        // The bot already won the assignment CAS, so the
+        // daemon runs feasibility + submit (no lane gate).
+        const std::string req_id   = j.value("req_id", "");
+        const std::string kind_str = j.value("kind", "generate");
+        nlohmann::json params      = j.value("params", nlohmann::json::object());
+        // job_id is the bot's stable id (string or number).
+        std::string job_id;
+        if (auto it = j.find("job_id"); it != j.end()) {
+            if (it->is_string()) job_id = it->get<std::string>();
+            else if (it->is_number_unsigned())
+                job_id = std::to_string(it->get<std::uint64_t>());
+            else if (it->is_number_integer())
+                job_id = std::to_string(it->get<std::int64_t>());
+        }
+        foxburrow::Epoch attempt{};
+        if (auto it = j.find("attempt_epoch");
+            it != j.end() && it->is_object()) {
+            attempt.gen = it->value("gen", 0u);
+            attempt.seq = it->value("seq", 0u);
+        }
+        const std::size_t cbytes = j.value("payload_bytes", 0ULL);
+        if (cbytes > 0) {
+            // Binary-bearing claim (upscale/bgremove/caption/
+            // img2img): stash and wait for the binary frame.
+            if (session->has_pending_submit()) {
+                nlohmann::json e;
+                e["type"] = "error"; e["code"] = "submit_inflight";
+                e["req_id"] = req_id;
+                e["message"] = "a previous submit/claim with "
+                    "payload_bytes>0 is still awaiting its binary frame";
+                session->push_json(e);
+                return;
+            }
+            WSSession::PendingSubmit p;
+            p.req_id         = req_id;
+            p.kind_str       = kind_str;
+            p.params         = std::move(params);
+            p.expected_bytes = cbytes;
+            p.is_claim       = true;
+            p.job_id         = job_id;
+            p.attempt_epoch  = attempt;
+            session->set_pending_submit(std::move(p));
+        } else {
+            ws_handle_claim(*session, dispatcher, req_id, job_id,
+                            kind_str, params, attempt, {});
+        }
+    } else if (type.rfind("submit_", 0) == 0) {
+        // submit_generate / submit_img2img /
+        // submit_upscale / submit_tag / submit_bgremove
+        // / submit_caption.
+        const std::string kind_str = type.substr(7);
+        const std::string req_id   = j.value("req_id", "");
+        const std::size_t bytes    = j.value("payload_bytes", 0ULL);
+        nlohmann::json params      = j.value("params", nlohmann::json::object());
+        if (bytes > 0) {
+            // Stash and wait for the binary frame.
+            if (session->has_pending_submit()) {
+                nlohmann::json err;
+                err["type"]    = "error";
+                err["code"]    = "submit_inflight";
+                err["req_id"]  = req_id;
+                err["message"] = "a previous submit_* "
+                    "with payload_bytes>0 is still "
+                    "awaiting its binary frame";
+                session->push_json(err);
+                return;
+            }
+            WSSession::PendingSubmit p;
+            p.req_id         = req_id;
+            p.kind_str       = kind_str;
+            p.params         = std::move(params);
+            p.expected_bytes = bytes;
+            session->set_pending_submit(std::move(p));
+        } else {
+            ws_handle_submit(*session, dispatcher,
+                             req_id, kind_str, params, {});
+        }
+    } else {
+        nlohmann::json err;
+        err["type"]    = "error";
+        err["code"]    = "unknown_command";
+        err["message"] = "type='" + type + "' not recognized";
+        session->push_json(err);
+    }
+
+}
+
+void WSSession::handle_frame(InFrame f) {
+    ws_dispatch_frame(this, dispatcher_, events_, f.binary, std::move(f.data));
+}
+
+void WSSession::finish_close() {
+    if (closed_) return;
+    closed_ = true;
+    beast::error_code ig;
+    ws_.next_layer().close(ig);
+    WSManager::get().remove(shared_from_this());
+}
+
 void handle_one_request(
     Dispatcher& dispatcher,
     EventBus&   events,
@@ -2552,7 +2946,7 @@ void handle_one_request(
                         return;
                     }
                     const std::uint64_t sid = WSManager::get().next_session_id();
-                    auto session = std::make_shared<WSSession>(std::move(ws), sid);
+                    auto session = std::make_shared<WSSession>(std::move(ws), sid, dispatcher, events, asio::make_strand(ws_handler_pool().get_executor()));
                     WSManager::get().add(session);
 
                     // Welcome frame — instance metadata + capability union
@@ -2698,376 +3092,11 @@ void handle_one_request(
                     // arrive as deltas + via status_update.
                     ws_push_inventory(*session, dispatcher);
 
-                    // Writer thread.
-                    std::thread writer([session]{
-                        try { session->writer_loop(); }
-                        catch (const std::exception& e) {
-                            spdlog::warn("ws writer crashed: {}", e.what());
-                        }
-                    });
-
-                    // Reader loop runs on this io thread. Handles BOTH
-                    // text (commands) and binary (image-attachment) frames.
-                    try {
-                        for (;;) {
-                            beast::flat_buffer rb;
-                            beast::error_code rec;
-                            session->stream().read(rb, rec);
-                            if (rec == websocket::error::closed) break;
-                            if (rec) {
-                                spdlog::debug("ws read: {}", rec.message());
-                                break;
-                            }
-
-                            // Binary frame: must match a previously-stashed
-                            // pending submit (the bot announces payload_bytes
-                            // in the text frame, then sends the binary).
-                            if (session->stream().got_binary()) {
-                                auto pending = session->take_pending_submit();
-                                if (!pending) {
-                                    nlohmann::json err;
-                                    err["type"]    = "error";
-                                    err["code"]    = "unexpected_binary";
-                                    err["message"] = "received binary frame "
-                                        "without a preceding submit_* text frame "
-                                        "declaring payload_bytes";
-                                    session->push_json(err);
-                                    continue;
-                                }
-                                std::string bytes = beast::buffers_to_string(rb.data());
-                                if (bytes.size() != pending->expected_bytes) {
-                                    nlohmann::json err;
-                                    err["type"]    = "error";
-                                    err["code"]    = "payload_size_mismatch";
-                                    err["req_id"]  = pending->req_id;
-                                    err["expected"]= pending->expected_bytes;
-                                    err["got"]     = bytes.size();
-                                    session->push_json(err);
-                                    continue;
-                                }
-                                std::vector<std::uint8_t> img(bytes.begin(), bytes.end());
-                                if (pending->is_claim) {
-                                    ws_handle_claim(*session, dispatcher,
-                                                    pending->req_id,
-                                                    pending->job_id,
-                                                    pending->kind_str,
-                                                    pending->params,
-                                                    pending->attempt_epoch,
-                                                    std::move(img));
-                                } else {
-                                    ws_handle_submit(*session, dispatcher,
-                                                     pending->req_id,
-                                                     pending->kind_str,
-                                                     pending->params,
-                                                     std::move(img));
-                                }
-                                continue;
-                            }
-
-                            std::string msg = beast::buffers_to_string(rb.data());
-                            nlohmann::json j;
-                            try { j = nlohmann::json::parse(msg); }
-                            catch (const std::exception& e) {
-                                nlohmann::json err;
-                                err["type"] = "error";
-                                err["code"] = "bad_json";
-                                err["message"] = e.what();
-                                session->push_json(err);
-                                continue;
-                            }
-                            const std::string type = j.value("type", "");
-                            if (type == "ping") {
-                                nlohmann::json p; p["type"] = "pong";
-                                session->push_json(p);
-                            } else if (type == "hello") {
-                                // ARCHITECTURE.md §11: handshake.
-                                // Log the client's identity + version so
-                                // the operator can see which bot is
-                                // connected on this WS session.
-                                const std::string cl  = j.value("client",      "");
-                                const std::string bv  = j.value("bot_version", "");
-                                spdlog::info("ws hello: client='{}' bot_version='{}' session_id={}",
-                                             cl, bv, session->session_id());
-                                nlohmann::json a;
-                                a["type"]        = "ack";
-                                a["of"]          = "hello";
-                                a["client"]      = cl;
-                                a["bot_version"] = bv;
-                                session->push_json(a);
-                            } else if (type == "subscribe" || type == "unsubscribe") {
-                                auto apply = [&](const std::string& t) {
-                                    if (type == "subscribe") session->subscribe(t);
-                                    else                     session->unsubscribe(t);
-                                };
-                                if (j.contains("topic")) {
-                                    if (j["topic"].is_string()) {
-                                        apply(j["topic"].get<std::string>());
-                                    } else if (j["topic"].is_array()) {
-                                        for (auto& it : j["topic"]) {
-                                            if (it.is_string()) apply(it.get<std::string>());
-                                        }
-                                    }
-                                }
-                                nlohmann::json a;
-                                a["type"]  = "ack";
-                                a["of"]    = type;
-                                a["topic"] = j.value("topic", nlohmann::json());
-                                session->push_json(a);
-                            } else if (type == "cancel") {
-                                const std::string jid = j.value("job_id", "");
-                                bool ok = false;
-                                std::string reason;
-                                if (jid.empty()) {
-                                    reason = "missing job_id";
-                                } else if (auto jp =
-                                    foxburrow::WorkQueue::instance().get_job(jid))
-                                {
-                                    const auto s = jp->state();
-                                    if (s == foxburrow::JobState::Queued
-                                        || s == foxburrow::JobState::Assigned)
-                                    {
-                                        foxburrow::WorkQueue::instance().cancel(jid);
-                                        ok = true;
-                                    } else {
-                                        reason = "already past Queued";
-                                    }
-                                } else {
-                                    reason = "no such job";
-                                }
-                                nlohmann::json a;
-                                a["type"]   = "ack";
-                                a["of"]     = "cancel";
-                                a["job_id"] = jid;
-                                a["ok"]     = ok;
-                                if (!ok) a["reason"] = reason;
-                                session->push_json(a);
-                            } else if (type == "rename_lora") {
-                                // Filename-only LoRA rename. The daemon owns the
-                                // path: it does the on-disk rename + an in-place
-                                // registry re-key (no re-hash) and publishes a
-                                // `renamed` inventory_delta. new_name is a STEM
-                                // (no extension, no path separators).
-                                const std::string old_name = j.value("old_name", "");
-                                const std::string new_name = j.value("new_name", "");
-                                const std::string corr     = j.value("corr_id", "");
-                                bool ok = false;
-                                std::string result;
-                                auto bad = [](const std::string& s) {
-                                    return s.empty()
-                                        || s.find('/') != std::string::npos
-                                        || s.find('\\') != std::string::npos
-                                        || s.find("..") != std::string::npos
-                                        || s.ends_with(".safetensors");
-                                };
-                                if (bad(old_name) || bad(new_name)) {
-                                    result = "bad_args";
-                                } else {
-                                    switch (dispatcher.registry().rename_lora_by_stem(
-                                                old_name, new_name, /*do_disk_rename=*/true)) {
-                                        case RenameResult::Ok:            ok = true; result = "ok"; break;
-                                        case RenameResult::SourceMissing: result = "source_missing"; break;
-                                        case RenameResult::NotReady:      result = "not_ready"; break;
-                                        case RenameResult::DestExists:    result = "dest_exists"; break;
-                                        case RenameResult::DiskError:     result = "disk_error"; break;
-                                    }
-                                }
-                                nlohmann::json a;
-                                a["type"]     = "ack";
-                                a["of"]       = "rename_lora";
-                                a["corr_id"]  = corr;
-                                a["old_name"] = old_name;
-                                a["new_name"] = new_name;
-                                a["ok"]       = ok;
-                                a["result"]   = result;
-                                session->push_json(a);
-                            } else if (type == "fetch_inventory") {
-                                ws_push_inventory(*session, dispatcher);
-                            } else if (type == "lookahead") {
-                                // EXPECTATIONS.md §4 + §6 + §7: bot-side
-                                // demand forecast lands here as a wire
-                                // frame; we republish on the local
-                                // EventBus as LookaheadUpdated for the
-                                // residency planner + PinnedHostCache.
-                                const std::string label =
-                                    j.value("model_label", "");
-                                const int upcoming =
-                                    j.value("upcoming_count", 0);
-                                if (!label.empty()) {
-                                    foxburrow::ModelRef mr;
-                                    mr.label = label;
-                                    events.publish(
-                                        foxburrow::LookaheadUpdated{
-                                            mr, upcoming});
-                                    // Also drive the DemandTracker so
-                                    // PinnedHostCache's mirror-eligibility
-                                    // check sees the forecast as immediate
-                                    // demand (decay-weighted).
-                                    events.publish(
-                                        foxburrow::DemandUpdated{
-                                            mr, static_cast<double>(upcoming)});
-                                }
-                                nlohmann::json a;
-                                a["type"]            = "ack";
-                                a["of"]              = "lookahead";
-                                a["model_label"]     = label;
-                                a["upcoming_count"]  = upcoming;
-                                session->push_json(a);
-                            } else if (type == "reserve_gpu") {
-                                // EXPECTATIONS §7 — soft exclusive-GPU
-                                // hint. Bot asks the daemon to reserve
-                                // a GPU for a long-running campaign
-                                // (training run, eval sweep, etc.).
-                                // Soft: scheduler adds a heavy placement
-                                // penalty for the duration, but the GPU
-                                // still takes overflow if nothing else
-                                // can satisfy the request. Caller passes
-                                // `gpu` (CUDA index) + `duration_s`
-                                // (seconds); `duration_s = 0` clears
-                                // any active reservation.
-                                const int gpu_idx = j.value("gpu", -1);
-                                const int dur_s   = j.value("duration_s", 0);
-                                bool ok = false;
-                                std::string reason;
-                                if (gpu_idx < 0) {
-                                    reason = "missing gpu index";
-                                } else if (!foxburrow::Gpus::initialised()) {
-                                    reason = "Gpus singleton not initialised";
-                                } else {
-                                    try {
-                                        auto& g = foxburrow::Gpus::instance()[gpu_idx];
-                                        if (dur_s <= 0) {
-                                            g.clear_reservation();
-                                        } else {
-                                            g.set_reserved_until(
-                                                std::chrono::steady_clock::now()
-                                                + std::chrono::seconds(dur_s));
-                                        }
-                                        ok = true;
-                                    } catch (const std::exception& e) {
-                                        reason = e.what();
-                                    }
-                                }
-                                nlohmann::json a;
-                                a["type"]       = "ack";
-                                a["of"]         = "reserve_gpu";
-                                a["gpu"]        = gpu_idx;
-                                a["duration_s"] = dur_s;
-                                a["ok"]         = ok;
-                                if (!ok) a["reason"] = reason;
-                                session->push_json(a);
-                            } else if (type == "result_ack") {
-                                // Bot confirms it received the binary
-                                // result intact. Daemon frees the bytes
-                                // immediately; job metadata stays for
-                                // metadata_ttl so polling still works.
-                                const std::string jid =
-                                    j.value("job_id", "");
-                                const bool ok = !jid.empty() &&
-                                    foxburrow::WorkQueue::instance()
-                                        .release_result(jid);
-                                nlohmann::json a;
-                                a["type"]   = "ack";
-                                a["of"]     = "result_ack";
-                                a["job_id"] = jid;
-                                a["ok"]     = ok;
-                                session->push_json(a);
-                            } else if (type == "claim") {
-                                // PULL/CREDIT redesign: bot -> burrow claim.
-                                // Carries the same generate params payload as
-                                // submit_* plus the claim meta {attempt_epoch}.
-                                // Slice: text-frame generate/img2img (no binary).
-                                // The bot already won the assignment CAS, so the
-                                // daemon runs feasibility + submit (no lane gate).
-                                const std::string req_id   = j.value("req_id", "");
-                                const std::string kind_str = j.value("kind", "generate");
-                                nlohmann::json params      = j.value("params", nlohmann::json::object());
-                                // job_id is the bot's stable id (string or number).
-                                std::string job_id;
-                                if (auto it = j.find("job_id"); it != j.end()) {
-                                    if (it->is_string()) job_id = it->get<std::string>();
-                                    else if (it->is_number_unsigned())
-                                        job_id = std::to_string(it->get<std::uint64_t>());
-                                    else if (it->is_number_integer())
-                                        job_id = std::to_string(it->get<std::int64_t>());
-                                }
-                                foxburrow::Epoch attempt{};
-                                if (auto it = j.find("attempt_epoch");
-                                    it != j.end() && it->is_object()) {
-                                    attempt.gen = it->value("gen", 0u);
-                                    attempt.seq = it->value("seq", 0u);
-                                }
-                                const std::size_t cbytes = j.value("payload_bytes", 0ULL);
-                                if (cbytes > 0) {
-                                    // Binary-bearing claim (upscale/bgremove/caption/
-                                    // img2img): stash and wait for the binary frame.
-                                    if (session->has_pending_submit()) {
-                                        nlohmann::json e;
-                                        e["type"] = "error"; e["code"] = "submit_inflight";
-                                        e["req_id"] = req_id;
-                                        e["message"] = "a previous submit/claim with "
-                                            "payload_bytes>0 is still awaiting its binary frame";
-                                        session->push_json(e);
-                                        continue;
-                                    }
-                                    WSSession::PendingSubmit p;
-                                    p.req_id         = req_id;
-                                    p.kind_str       = kind_str;
-                                    p.params         = std::move(params);
-                                    p.expected_bytes = cbytes;
-                                    p.is_claim       = true;
-                                    p.job_id         = job_id;
-                                    p.attempt_epoch  = attempt;
-                                    session->set_pending_submit(std::move(p));
-                                } else {
-                                    ws_handle_claim(*session, dispatcher, req_id, job_id,
-                                                    kind_str, params, attempt, {});
-                                }
-                            } else if (type.rfind("submit_", 0) == 0) {
-                                // submit_generate / submit_img2img /
-                                // submit_upscale / submit_tag / submit_bgremove
-                                // / submit_caption.
-                                const std::string kind_str = type.substr(7);
-                                const std::string req_id   = j.value("req_id", "");
-                                const std::size_t bytes    = j.value("payload_bytes", 0ULL);
-                                nlohmann::json params      = j.value("params", nlohmann::json::object());
-                                if (bytes > 0) {
-                                    // Stash and wait for the binary frame.
-                                    if (session->has_pending_submit()) {
-                                        nlohmann::json err;
-                                        err["type"]    = "error";
-                                        err["code"]    = "submit_inflight";
-                                        err["req_id"]  = req_id;
-                                        err["message"] = "a previous submit_* "
-                                            "with payload_bytes>0 is still "
-                                            "awaiting its binary frame";
-                                        session->push_json(err);
-                                        continue;
-                                    }
-                                    WSSession::PendingSubmit p;
-                                    p.req_id         = req_id;
-                                    p.kind_str       = kind_str;
-                                    p.params         = std::move(params);
-                                    p.expected_bytes = bytes;
-                                    session->set_pending_submit(std::move(p));
-                                } else {
-                                    ws_handle_submit(*session, dispatcher,
-                                                     req_id, kind_str, params, {});
-                                }
-                            } else {
-                                nlohmann::json err;
-                                err["type"]    = "error";
-                                err["code"]    = "unknown_command";
-                                err["message"] = "type='" + type + "' not recognized";
-                                session->push_json(err);
-                            }
-                        }
-                    } catch (const std::exception& e) {
-                        spdlog::warn("ws reader: {}", e.what());
-                    }
-                    // Reader exiting — tell writer to drain and stop.
-                    session->mark_closing();
-                    if (writer.joinable()) writer.join();
-                    WSManager::get().remove(session);
+                    // Async lifecycle: every Beast stream op (read/write -- and Beast internal
+                    // auto-pong, emitted while servicing async_read) runs on the session io_strand,
+                    // serialized so the auto-pong can never race an app write (audit prior-run HIGH).
+                    // Message handlers run on its work_strand. Kick it off + free this io thread.
+                    session->start();
                     return;
                 }
             }

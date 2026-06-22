@@ -4497,7 +4497,13 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             f["gpu_name"] = (it != gpu_display_names.end() && !it->second.empty())
                                 ? it->second : g.name();
         }
-        if (!ev.model.empty()) f["model"] = ev.model;
+        if (!ev.model.empty()) {
+            // Strip the "#bake=<sig>" baked-LoRA suffix so checkpoint rows show the plain checkpoint
+            // name (LoRA/VAE rows carry no '#').
+            std::string model = ev.model;
+            if (auto h = model.find('#'); h != std::string::npos) model.erase(h);
+            f["model"] = model;
+        }
         f["started_at_ms"] = ev.started_at_ms;
         f["ended_at_ms"]   = ev.ended_at_ms;
         f["duration_ms"]   = ev.ended_at_ms - ev.started_at_ms;

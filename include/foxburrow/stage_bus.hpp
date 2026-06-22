@@ -50,6 +50,12 @@ void publish_stage_timing(const std::string& stage_id, const std::string& job_id
                           StageKind kind, const std::string& model,
                           std::int64_t started_at_ms, std::int64_t ended_at_ms);
 
+// Per-stage model override for the timing row (e.g. the forced VAE name on VAE stages); set by
+// get_vae. The gpu_runner uses stage_model_or(model_ref().label) so VAE rows name the VAE, not the
+// checkpoint. Reset by set_stage_load_context.
+void set_stage_model(const std::string& model);
+std::string stage_model_or(const std::string& fallback);
+
 // RAII scope around one component load (checkpoint disk read / component H2D). Ctor publishes the
 // live ComponentLoadStarted ("loading <component>"); dtor publishes a StageTimingRecord (the LOAD_*
 // row) and adds its duration to the active stage's load accumulator. No-op outside a stage run.

@@ -41,6 +41,7 @@ thread_local std::string  t_load_stage_id;
 thread_local int          t_load_gpu_index = -1;
 thread_local bool         t_load_active    = false;
 thread_local std::int64_t t_load_total_ms  = 0;   // load ms charged to the active stage (pure-compute)
+thread_local std::string  t_stage_model_override;  // per-stage model override (e.g. the forced VAE name)
 
 EventBus* current_event_bus() {
     std::lock_guard ebmu(g_stage_bus_event_bus_mu);
@@ -55,6 +56,7 @@ void set_stage_load_context(const std::string& job_id, const std::string& stage_
     t_load_gpu_index = gpu_index;
     t_load_active    = true;
     t_load_total_ms  = 0;
+    t_stage_model_override.clear();
 }
 
 void clear_stage_load_context() {
@@ -63,6 +65,15 @@ void clear_stage_load_context() {
     t_load_stage_id.clear();
     t_load_gpu_index = -1;
     t_load_total_ms  = 0;
+    t_stage_model_override.clear();
+}
+
+// Per-stage model override: get_vae sets this to the forced-VAE name so the VAE compute stage's
+// timing row names the VAE (not the checkpoint). The gpu_runner reads it via stage_model_or().
+void set_stage_model(const std::string& model) { t_stage_model_override = model; }
+
+std::string stage_model_or(const std::string& fallback) {
+    return t_stage_model_override.empty() ? fallback : t_stage_model_override;
 }
 
 std::int64_t now_utc_ms() {
@@ -107,6 +118,10 @@ const char* to_string(StageKind k) {
         case StageKind::LOAD_VAE:         return "LOAD_VAE";
         case StageKind::LOAD_CLIP_L:      return "LOAD_CLIP_L";
         case StageKind::LOAD_CLIP_G:      return "LOAD_CLIP_G";
+        case StageKind::LOAD_LORA:        return "LOAD_LORA";
+        case StageKind::LOAD_ESRGAN:      return "LOAD_ESRGAN";
+        case StageKind::BAKE_LORA:        return "BAKE_LORA";
+        case StageKind::APPLY_LORA:       return "APPLY_LORA";
         case StageKind::TEXT_ENCODE:      return "TEXT_ENCODE";
         case StageKind::INIT_LATENT:      return "INIT_LATENT";
         case StageKind::DENOISE_BASE:     return "DENOISE_BASE";

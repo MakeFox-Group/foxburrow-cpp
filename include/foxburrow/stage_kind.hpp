@@ -10,8 +10,10 @@ namespace foxburrow {
 // enum here and `ALTER TABLE queue_stages MODIFY stage ENUM(...)`. UNKNOWN is the catch-all for an
 // op_tag we don't recognise, so an insert never fails.
 enum class StageKind {
-    // model loads (cold checkpoint disk read / component H2D) — recorded as their own timed rows
-    LOAD_CHECKPOINT, LOAD_UNET, LOAD_VAE, LOAD_CLIP_L, LOAD_CLIP_G,
+    // model loads (cold checkpoint disk read / component H2D / LoRA file open) — own timed rows
+    LOAD_CHECKPOINT, LOAD_UNET, LOAD_VAE, LOAD_CLIP_L, LOAD_CLIP_G, LOAD_LORA, LOAD_ESRGAN,
+    // LoRA application onto resident weights (SDXL bake-into-variant; at-output apply)
+    BAKE_LORA, APPLY_LORA,
     // diffusion pipeline stages
     TEXT_ENCODE, INIT_LATENT, DENOISE_BASE, DENOISE_HIRES, DIT_SAMPLE,
     VAE_ENCODE, VAE_DECODE, VAE_DECODE_HIRES, ESRGAN, FINALIZE, ENHANCE_SOURCE,

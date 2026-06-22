@@ -2,6 +2,8 @@
 
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/cost_model.hpp"
+#include "foxburrow/oom_recovery.hpp"   // terminal OOM drop-all-pipelines hook
+#include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_LORA / BAKE_LORA timing)
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/clip_l.hpp"
@@ -185,6 +187,35 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     for (auto& w : workers_) {
         install_vram_registry(w->vram.get());
     }
+
+    // TERMINAL OOM recovery hook. with_oom_recovery's phase-4 calls this when an OOM is otherwise
+    // unrecoverable: it frees the ACTIVE model — the worker's cached pipeline, which the registry's
+    // teardown deliberately PROTECTS and so can never reclaim — guaranteeing the recovery probe can
+    // bring the card back and the daemon can NEVER wedge. invalidate_loaded() unloads UNet/CLIP/VAE/
+    // LoRA + drops their cache entries + emptyCaches + unregisters from the registry; the pipeline
+    // shells stay so the next job reloads into them. Runs on the device's own runner thread (where
+    // phase-4 executes) — the only thread allowed to touch sdxl_pipelines / pipelines.
+    detail::drop_all_pipelines_hook() = [this](torch::Device dev) -> std::size_t {
+        if (!dev.is_cuda()) return 0;
+        Worker* w = nullptr;
+        for (auto& wp : workers_) {
+            if (wp->device.is_cuda() && wp->device.index() == dev.index()) { w = wp.get(); break; }
+        }
+        if (!w) return 0;
+        std::size_t free_before = 0, total = 0, free_after = 0;
+        {
+            c10::cuda::CUDAGuard g(dev);
+            cudaMemGetInfo(&free_before, &total);
+        }
+        for (auto& [label, p] : w->sdxl_pipelines) if (p) p->invalidate_loaded();
+        for (auto& [fam, p]   : w->pipelines)      if (p) p->invalidate_loaded();
+        {
+            c10::cuda::CUDAGuard g(dev);
+            c10::cuda::CUDACachingAllocator::emptyCache();
+            cudaMemGetInfo(&free_after, &total);
+        }
+        return (free_after > free_before) ? (free_after - free_before) : 0;
+    };
 
 
     // Legacy worker_loop / async_loop / tagger_worker_loop /
@@ -1039,6 +1070,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                 throw std::runtime_error("lora '" + lreq.name +
                     "' arch=" + le->lora_arch + " doesn't match " + want_arch);
             }
+            ComponentLoadScope lora_load_scope(StageKind::LOAD_LORA, lreq.name);
             auto lsft = cached_open(*lora_cache_, le->path);
             loras_resolved.emplace_back(std::move(lsft), lreq.scale);
             loras_kept.push_back(lreq);
@@ -1136,12 +1168,18 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                 base_path.parent_path() / tag / base_path.filename();
             auto stack = req.resolved_loras;       // by value for the loader
             const torch::Device bake_dev = w->device;   // bake matmuls run on this GPU
+            std::string lora_names;                // names the BAKE_LORA timing row
+            for (const auto& l : req.loras)
+                lora_names += (lora_names.empty() ? "" : ", ") + l.name;
             bundle.sdxl_ckpt = ckpt_cache->get_or_load(
                 key_path,
-                [ckpt_cache, base_path, clean_loader, stack, sig, bake_dev](
+                [ckpt_cache, base_path, clean_loader, stack, sig, bake_dev, lora_names](
                         Cache<SDXLCheckpoint>::GateRelease release_gate) {
                     release_gate();    // nested clean load takes its own gate
                     auto clean = ckpt_cache->get_or_load(base_path, clean_loader);
+                    // Time the host-bake as its own BAKE_LORA row (named by the LoRA stack) so it's
+                    // not folded into the stage that triggered prepare_pipeline. On the stage thread.
+                    ComponentLoadScope bake_scope(StageKind::BAKE_LORA, lora_names);
                     return std::make_shared<const SDXLCheckpoint>(
                         bake_loras_into_weights(*clean, stack, sig, bake_dev));
                 },

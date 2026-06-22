@@ -1,6 +1,7 @@
 #include "foxburrow/gpu_runner.hpp"
 
 #include "foxburrow/numa.hpp"
+#include "foxburrow/oom_recovery.hpp"   // detail::drop_all_pipelines (terminal OOM backstop)
 #include "foxburrow/traffic_stats.hpp"
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
 #include "foxburrow/vram_registry.hpp"
@@ -147,7 +148,7 @@ void GpuRunner::loop() {
                 foxburrow::publish_stage_timing(
                     stage.id(), stage.job_id(), gpu_.index(),
                     foxburrow::stage_kind_from_op_tag(stage.op_tag()),
-                    stage.model_ref().label, t1_wall - comp_ms, t1_wall);
+                    foxburrow::stage_model_or(stage.model_ref().label), t1_wall - comp_ms, t1_wall);
                 WorkQueue::instance().on_stage_complete(stage.id());
             }
         };
@@ -236,6 +237,18 @@ void GpuRunner::loop() {
                     WorkQueue::instance().on_stage_failed((*sp)->id(), e.what());
                 }
                 gpu_.record_error();
+                // OOM that couldn't be recovered in place: the failing work's model is still resident
+                // (the backstop's `keep` protects it) and may BE the footprint — so the next job would
+                // OOM the same way and the card could wedge. Drop ALL pipelines on this card now so it's
+                // actually free for the re-queued fresh run. No-op if with_oom_recovery's phase-4 already
+                // dropped them. Runs on this runner thread → safe to touch the worker's pipelines.
+                if (is_oom(e)) {
+                    const std::size_t dropped = foxburrow::detail::drop_all_pipelines(gpu_.device());
+                    if (dropped > 0)
+                        spdlog::warn("[gpu-{}] OOM backstop: dropped all pipelines, freed {:.0f} MiB — "
+                                     "card cleared for the re-queued run",
+                                     gpu_.index(), dropped / (1024.0 * 1024.0));
+                }
             }
         } catch (...) {
             spdlog::error("[gpu-{}] runner: work failed with unknown exception",

@@ -474,6 +474,9 @@ AutoencoderKL ComponentManager::get_vae() {
     // the checkpoint while this VAE is still resident.
     LoadedVAE handle;
     if (vae_override_) {
+        // Name the VAE timing rows by the forced VAE itself (not the checkpoint) — the gpu_runner
+        // reads this via stage_model_or() for the VAE_DECODE/ENCODE compute rows.
+        set_stage_model(vae_override_->path().stem().string());
         handle = global_vae_cache().get(
             vae_override_, "", device_, label_, vae_dtype_override_);
     } else if (sdxl_ckpt_ && sdxl_ckpt_->vae.has_value()) {

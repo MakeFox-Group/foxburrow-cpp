@@ -42,6 +42,7 @@
 #include <c10/util/Exception.h>
 #include <spdlog/spdlog.h>
 
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -66,6 +67,22 @@ inline void drain_cache(torch::Device device) {
     if (!device.is_cuda()) return;
     c10::cuda::CUDAGuard g(device);
     c10::cuda::CUDACachingAllocator::emptyCache();
+}
+
+// TERMINAL OOM hook — set once by the Dispatcher at startup. Given a CUDA device, it frees ALL model
+// VRAM the daemon holds there: invalidate_loaded() on every pipeline (UNet/CLIP/VAE/LoRA unloaded +
+// their cache entries dropped + emptyCache), returning bytes freed. This is exactly the memory phases
+// 1-3 deliberately PROTECT (the active model), owned by the worker's cached pipeline OUTSIDE the
+// registry's teardown reach — so it must be dropped at the terminal step or the card wedges forever.
+// MUST run on the device's own runner thread (the only thread allowed to touch the worker's pipeline
+// maps); phase-4 and the runner backstop both run there. Set-once before any OOM → no lock needed.
+inline std::function<std::size_t(torch::Device)>& drop_all_pipelines_hook() {
+    static std::function<std::size_t(torch::Device)> hook;
+    return hook;
+}
+inline std::size_t drop_all_pipelines(torch::Device device) {
+    auto& h = drop_all_pipelines_hook();
+    return h ? h(device) : 0;
 }
 
 }  // namespace detail
@@ -149,10 +166,19 @@ auto with_oom_recovery(torch::Device device,
         // GpuOffline fires once per unrecoverable OOM (Gpu::go_offline is
         // idempotent on same state — subsequent OOMs don't republish).
         phase = 4;
-        spdlog::error("[{}] OOM unrecoverable (drained={}, evicts={}, "
-                      "teardown=done) — marking GPU offline + starting "
-                      "recovery probe",
-                      device.str(), drained_once, per_entry_attempts);
+        // TERMINAL: phases 1-3 deliberately protected the ACTIVE model — but it's owned by the
+        // worker's cached pipeline, OUTSIDE the registry's teardown reach, and it's the exact VRAM
+        // we're stuck on (the OOMing job's UNet). Drop ALL pipelines on this card now
+        // (invalidate_loaded frees UNet/CLIP/VAE/LoRA + drops their cache entries + emptyCache) so the
+        // card ACTUALLY frees. Without this the recovery probe can never reclaim live tensors and the
+        // card wedges forever (the original incident). The hook runs on this runner thread → safe.
+        const std::size_t term_freed = detail::drop_all_pipelines(device);
+        detail::drain_cache(device);
+        spdlog::error("[{}] OOM unrecoverable (drained={}, evicts={}, teardown=done) — dropped ALL "
+                      "pipelines (freed {:.1f} MiB), marking GPU offline + starting recovery probe "
+                      "(which can now reclaim and bring it back)",
+                      device.str(), drained_once, per_entry_attempts,
+                      term_freed / (1024.0 * 1024.0));
         if (device.is_cuda() && Gpus::initialised()) {
             try {
                 auto& g = Gpus::instance()[device.index()];

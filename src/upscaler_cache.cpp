@@ -2,6 +2,7 @@
 
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/realesrgan.hpp"
+#include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_ESRGAN timing)
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -113,6 +114,9 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
 
     const std::string k = key_of(name, device);
 
+    // Time the cold ESRGAN load as its own LOAD_ESRGAN row so it's not folded into the ESRGAN stage.
+    // No-op outside a stage run (e.g. prewarm); on the stage thread when the op_esrgan stage loads it.
+    ComponentLoadScope load_scope(StageKind::LOAD_ESRGAN, name);
     UpscalerSlot slot;
     slot.net = build_rrdbnet_from_pth(path);
     // Bracket the on-device materialisation with the allocator's per-process

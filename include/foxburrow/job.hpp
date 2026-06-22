@@ -209,8 +209,8 @@ public:
     ModelRef primary_model() const override { return vlm_; }
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    bool decomposes() const override { return false; }
-    void run(Gpu& g) override;
+    bool decomposes() const override { return true; }
+    std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
 private:
     ModelRef vlm_;
@@ -230,8 +230,8 @@ public:
     ModelRef primary_model() const override { return bgrem_; }
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    bool decomposes() const override { return false; }
-    void run(Gpu& g) override;
+    bool decomposes() const override { return true; }
+    std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
 private:
     ModelRef bgrem_;
@@ -250,8 +250,8 @@ public:
     ModelRef primary_model() const override { return upscaler_; }
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
-    bool decomposes() const override { return false; }
-    void run(Gpu& g) override;
+    bool decomposes() const override { return true; }
+    std::vector<std::shared_ptr<Stage>> decompose(const StageDecomposerCtx& ctx) override;
 
 private:
     ModelRef upscaler_;

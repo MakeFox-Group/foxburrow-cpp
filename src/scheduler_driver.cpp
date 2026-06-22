@@ -283,15 +283,18 @@ void SchedulerDriver::loop() {
             }
             if (gj) {
                 pipe = StageDecomposerRegistry::instance().for_family(gj->family());
-            }
-            if (!pipe) {
-                wq.on_job_failed(j->id(),
-                    "no StageDecomposer registered for the job's family");
-                continue;
+                if (!pipe) {
+                    wq.on_job_failed(j->id(),
+                        "no StageDecomposer registered for the job's family");
+                    continue;
+                }
             }
             try {
                 StageDecomposerCtx ctx{j->id(), j->sched_class()};
-                auto stages = pipe->decompose(*j, ctx);
+                // GenerateJob fans out via its family decomposer; the other composites
+                // (upscale / bgremove / caption) self-decompose into their single stage.
+                auto stages = gj ? pipe->decompose(*j, ctx)
+                                 : j->decompose(ctx);
                 wq.admit_stage_dag(j->id(), std::move(stages));
                 // Job moves from Queued to Running once stages are
                 // admitted; the JobDone event fires when the final

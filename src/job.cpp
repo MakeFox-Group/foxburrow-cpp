@@ -146,6 +146,105 @@ void TagJob::run(Gpu& g) {
     set_state(JobState::Done);
 }
 
+// ============================================================================
+// Single-stage wrappers for the atomic-op jobs that now decompose (caption /
+// bgremove / upscale). Each is one self-finalizing compute Stage that reuses
+// the existing op verbatim, then delivers the JobResult via on_job_complete —
+// so these jobs go through the SAME stage scheduler + VRAM-ledger admission +
+// residency/eviction path + per-stage timing as Generate. No input slots ⇒ the
+// stage is Ready immediately. TagJob stays atomic (runs on the tagger pool).
+// ============================================================================
+namespace {
+
+class VlmStage : public Stage {
+public:
+    VlmStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image,
+             std::string system_prompt, std::string user_prompt,
+             int max_new_tokens, double temperature, double top_p, std::uint64_t seed)
+        : Stage(jid + ".caption", jid, "caption", SchedulingClass::Caption, std::move(model)),
+          image_(std::move(image)), system_prompt_(std::move(system_prompt)),
+          user_prompt_(std::move(user_prompt)), max_new_tokens_(max_new_tokens),
+          temperature_(temperature), top_p_(top_p), seed_(seed) {}
+    std::size_t expected_vram_cost(const Gpu&) const override { return 9ull * 1024 * 1024 * 1024; }
+    void run(Gpu& g, foxburrow::StageBus&) override {
+        foxburrow::CaptionParams params;
+        params.input          = image_;
+        params.system_prompt  = system_prompt_;
+        params.user_prompt    = user_prompt_;
+        params.max_new_tokens = max_new_tokens_;
+        params.temperature    = static_cast<float>(temperature_);
+        params.top_p          = static_cast<float>(top_p_);
+        params.seed           = static_cast<int64_t>(seed_);
+        auto json = foxburrow::run_caption(params, g.device());
+        auto body = json.dump();
+        JobResult r;
+        r.content_type = "application/json";
+        r.bytes.assign(body.begin(), body.end());
+        WorkQueue::instance().on_job_complete(job_id(), std::move(r));
+        set_state(StageState::Done);
+    }
+private:
+    std::vector<std::uint8_t> image_;
+    std::string system_prompt_, user_prompt_;
+    int max_new_tokens_;
+    double temperature_, top_p_;
+    std::uint64_t seed_;
+};
+
+class BgremoveStage : public Stage {
+public:
+    BgremoveStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image, std::string output_format)
+        : Stage(jid + ".bgremove", jid, "bgremove", SchedulingClass::Bgremove, std::move(model)),
+          image_(std::move(image)), output_format_(std::move(output_format)) {}
+    std::size_t expected_vram_cost(const Gpu&) const override { return 2ull * 1024 * 1024 * 1024; }
+    void run(Gpu& g, foxburrow::StageBus&) override {
+        foxburrow::BgremoveParams params;
+        params.bgremover_name = model_ref().label;
+        params.input          = image_;
+        params.output_format  = output_format_;
+        auto png = foxburrow::run_bgremove(params, g.device());
+        JobResult r;
+        r.content_type = "image/png";
+        r.bytes = std::move(png);
+        WorkQueue::instance().on_job_complete(job_id(), std::move(r));
+        set_state(StageState::Done);
+    }
+private:
+    std::vector<std::uint8_t> image_;
+    std::string output_format_;
+};
+
+class UpscaleStage : public Stage {
+public:
+    UpscaleStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image,
+                 int tile_size_override, int tile_pad, int tile_batch_override)
+        : Stage(jid + ".upscale", jid, "upscale", SchedulingClass::Upscale, std::move(model)),
+          image_(std::move(image)), tile_size_override_(tile_size_override),
+          tile_pad_(tile_pad), tile_batch_override_(tile_batch_override) {}
+    std::size_t expected_vram_cost(const Gpu&) const override { return 1500ull * 1024 * 1024; }
+    void run(Gpu& g, foxburrow::StageBus&) override {
+        foxburrow::UpscaleParams params;
+        params.upscaler_name       = model_ref().label;
+        params.input               = image_;
+        params.tile_size_override  = tile_size_override_;
+        params.tile_pad            = tile_pad_;
+        params.tile_batch_override = tile_batch_override_;
+        foxburrow::GpuConfig      gpu_cfg;
+        foxburrow::DefaultsConfig defaults;
+        auto result = foxburrow::run_upscale(params, g.device(), gpu_cfg, defaults);
+        JobResult r;
+        r.content_type = "image/png";
+        r.bytes        = std::move(result.png);
+        WorkQueue::instance().on_job_complete(job_id(), std::move(r));
+        set_state(StageState::Done);
+    }
+private:
+    std::vector<std::uint8_t> image_;
+    int tile_size_override_, tile_pad_, tile_batch_override_;
+};
+
+}  // namespace
+
 CaptionJob::CaptionJob(JobId id, ModelRef vlm,
                        std::vector<std::uint8_t> image_bytes,
                        std::string system_prompt, std::string user_prompt,
@@ -164,22 +263,12 @@ std::size_t CaptionJob::expected_vram_cost(const Gpu& /*g*/) const {
     return 9ull * 1024 * 1024 * 1024;
 }
 
-void CaptionJob::run(Gpu& g) {
-    foxburrow::CaptionParams params;
-    params.input          = image_;
-    params.system_prompt  = system_prompt_;
-    params.user_prompt    = user_prompt_;
-    params.max_new_tokens = max_new_tokens_;
-    params.temperature    = static_cast<float>(temperature_);
-    params.top_p          = static_cast<float>(top_p_);
-    params.seed           = static_cast<int64_t>(seed_);
-    auto json = foxburrow::run_caption(params, g.device());
-    auto body = json.dump();
-    JobResult r;
-    r.content_type = "application/json";
-    r.bytes.assign(body.begin(), body.end());
-    set_result(std::move(r));
-    set_state(JobState::Done);
+std::vector<std::shared_ptr<Stage>> CaptionJob::decompose(const StageDecomposerCtx& /*ctx*/) {
+    std::vector<std::shared_ptr<Stage>> stages;
+    stages.push_back(std::make_shared<VlmStage>(
+        id(), vlm_, std::move(image_), std::move(system_prompt_), std::move(user_prompt_),
+        max_new_tokens_, temperature_, top_p_, seed_));
+    return stages;
 }
 
 BgremoveJob::BgremoveJob(JobId id, ModelRef bgrem,
@@ -194,17 +283,11 @@ std::size_t BgremoveJob::expected_vram_cost(const Gpu& /*g*/) const {
     return 2ull * 1024 * 1024 * 1024;
 }
 
-void BgremoveJob::run(Gpu& g) {
-    foxburrow::BgremoveParams params;
-    params.bgremover_name = bgrem_.label;
-    params.input          = image_;
-    params.output_format  = output_format_;
-    auto png = foxburrow::run_bgremove(params, g.device());
-    JobResult r;
-    r.content_type = "image/png";
-    r.bytes = std::move(png);
-    set_result(std::move(r));
-    set_state(JobState::Done);
+std::vector<std::shared_ptr<Stage>> BgremoveJob::decompose(const StageDecomposerCtx& /*ctx*/) {
+    std::vector<std::shared_ptr<Stage>> stages;
+    stages.push_back(std::make_shared<BgremoveStage>(
+        id(), bgrem_, std::move(image_), std::move(output_format_)));
+    return stages;
 }
 
 UpscaleJob::UpscaleJob(JobId id, ModelRef upscaler,
@@ -222,25 +305,11 @@ std::size_t UpscaleJob::expected_vram_cost(const Gpu& /*g*/) const {
     return 1500ull * 1024 * 1024;  // RealESRGAN + tiled forward activations
 }
 
-void UpscaleJob::run(Gpu& g) {
-    foxburrow::UpscaleParams params;
-    params.upscaler_name        = upscaler_.label;
-    params.input                = image_;
-    params.tile_size_override   = tile_size_override_;
-    params.tile_pad             = tile_pad_;
-    params.tile_batch_override  = tile_batch_override_;
-    // GpuConfig + DefaultsConfig come from the dispatcher today; for
-    // first-pass use defaults. Per-card tile_batch optimisation
-    // wires when the scheduler owns Gpu-level config (follow-up — small effect,
-    // legacy defaults work fine).
-    foxburrow::GpuConfig      gpu_cfg;
-    foxburrow::DefaultsConfig defaults;
-    auto result = foxburrow::run_upscale(params, g.device(), gpu_cfg, defaults);
-    JobResult r;
-    r.content_type = "image/png";
-    r.bytes        = std::move(result.png);
-    set_result(std::move(r));
-    set_state(JobState::Done);
+std::vector<std::shared_ptr<Stage>> UpscaleJob::decompose(const StageDecomposerCtx& /*ctx*/) {
+    std::vector<std::shared_ptr<Stage>> stages;
+    stages.push_back(std::make_shared<UpscaleStage>(
+        id(), upscaler_, std::move(image_), tile_size_override_, tile_pad_, tile_batch_override_));
+    return stages;
 }
 
 // ============================================================================

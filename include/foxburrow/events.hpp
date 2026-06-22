@@ -234,6 +234,19 @@ struct StageStarted {
     int         gpu_index;
 };
 
+// Emitted when a stage loads a model component onto its GPU — surfaced to the bot/web as a
+// "loading <component>" pseudo-stage (e.g. "loading checkpoint" for the cold disk read, "loading
+// UNet"/"VAE" for the H2D) so the otherwise-frozen card shows what it's loading instead of a 30-60s
+// stall. job_id/stage_id/gpu_index come from the stage's thread-local load context (set in
+// GpuRunner::loop, since the component/cache layer is job-agnostic). One event per component load;
+// the bot renders the latest until the next stage event supersedes it.
+struct ComponentLoadStarted {
+    std::string stage_id;
+    std::string job_id;
+    int         gpu_index;
+    std::string label;   // component: "checkpoint" (cold disk read) / "UNet" / "VAE" / "CLIP-L" / "CLIP-G"
+};
+
 struct StageDone {
     std::string stage_id;
     std::string job_id;

@@ -2,6 +2,7 @@
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
+#include "foxburrow/stage_bus.hpp"       // notify_component_load (loading VAE event)
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
 #include "foxburrow/sdxl_checkpoint.hpp"
@@ -163,6 +164,7 @@ LoadedVAE VAECache::load_or_get_internal(
     const char* subkind = is_standalone ? "standalone" : (is_embedded ? "embedded" : "?");
     spdlog::info("VAECache: loading VAE on {} subkind={} label='{}'",
                  device.str(), subkind, label);
+    notify_component_load("VAE");
     spdlog::info("VAECache: dtype={} for label='{}' subkind={}",
                  vae_dtype == c10::kFloat ? "fp32"
                    : vae_dtype == c10::kHalf ? "fp16" : "bf16",

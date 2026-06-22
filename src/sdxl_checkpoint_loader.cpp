@@ -2,6 +2,7 @@
 
 #include "foxburrow/numa.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/stage_bus.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -98,6 +99,10 @@ SDXLCheckpoint load_sdxl_checkpoint(
                    : target_dtype == c10::kBFloat16 ? "bf16"
                    : target_dtype == c10::kFloat ? "fp32" : "?",
                  want_embedded_vae, home);
+
+    // Surface the cold checkpoint disk read as "loading checkpoint" on the bot/web — this loader runs
+    // only on a host-cache MISS (the slow ~30-60s path). No-op outside a stage run (thread-local guard).
+    notify_component_load("checkpoint");
 
     // STAGE 1 — open + parse the file. mmap + parse_header() inside
     // SafetensorsFile::open. The SafetensorsFile destructor at the end

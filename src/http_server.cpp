@@ -4461,6 +4461,21 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                       ev.gpu_index, op, stage_progress_pct(op)));
         StatusBroadcaster::get().notify_dirty();
     });
+    // ComponentLoadStarted → a `running` job_event with a "loading <component>" stage label, so a
+    // card grinding a model in (cold checkpoint disk read ~30-60s, or a component H2D ~3-5s) shows
+    // WHAT it's loading instead of a frozen stage. Fired from the stage's thread-local load context
+    // (gpu_runner). Progress is omitted on purpose: loads run after the first stage's StageStarted,
+    // so the bar holds at the prior stage's % (never 0, never jumps backward) — a byte-progress bar
+    // would be a follow-up. The bot renders this as the live stage until the next StageStarted.
+    bus.subscribe<ComponentLoadStarted>([frame_for](const ComponentLoadStarted& ev) {
+        auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
+        const std::string kind =
+            j ? std::string(foxburrow::to_string(j->kind())) : "?";
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
+            frame_for(ev.job_id, kind, "running", "running",
+                      ev.gpu_index, "loading " + ev.label));
+        StatusBroadcaster::get().notify_dirty();
+    });
     // A composite stage reaching terminal drops its per-stage GPU record, so a
     // job no longer looks "on" a card whose stage has already finished. Without
     // this, g_job_gpus would accumulate every card a cross-GPU job ever touched

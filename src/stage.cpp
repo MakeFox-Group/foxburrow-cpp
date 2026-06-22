@@ -25,6 +25,49 @@ void set_stage_bus_event_bus(EventBus* bus) {
     g_stage_bus_event_bus = bus;
 }
 
+// ── Thread-local stage-load context ──────────────────────────────────────────
+// The component / model-cache layer is deliberately job-agnostic (one cached copy serves many jobs),
+// so the job_id needed to tag a "loading" job_event isn't available there. GpuRunner::loop DOES have
+// the job_id + stage_id + gpu_index and runs the stage synchronously on its own thread — so it sets
+// this thread-local around stage.run(), and the nested loaders (checkpoint disk read, component H2D)
+// publish ComponentLoadStarted enriched with the active job via notify_component_load(). Valid for the
+// whole stage run; cleared after.
+namespace {
+thread_local std::string t_load_job_id;
+thread_local std::string t_load_stage_id;
+thread_local int         t_load_gpu_index = -1;
+thread_local bool        t_load_active    = false;
+}  // namespace
+
+void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index) {
+    t_load_job_id    = job_id;
+    t_load_stage_id  = stage_id;
+    t_load_gpu_index = gpu_index;
+    t_load_active    = true;
+}
+
+void clear_stage_load_context() {
+    t_load_active = false;
+    t_load_job_id.clear();
+    t_load_stage_id.clear();
+    t_load_gpu_index = -1;
+}
+
+void notify_component_load(const std::string& label) {
+    if (!t_load_active) return;
+    EventBus* bus = nullptr;
+    {
+        std::lock_guard ebmu(g_stage_bus_event_bus_mu);
+        bus = g_stage_bus_event_bus;
+    }
+    if (!bus) return;
+    bus->publish(ComponentLoadStarted{
+        /*stage_id=*/ t_load_stage_id,
+        /*job_id=*/   t_load_job_id,
+        /*gpu_index=*/t_load_gpu_index,
+        /*label=*/    label});
+}
+
 
 void StageBus::declare(const std::string& stage_id, int slot,
                        int consumer_count)

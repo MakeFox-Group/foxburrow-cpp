@@ -2,6 +2,7 @@
 
 #include "foxburrow/numa.hpp"
 #include "foxburrow/traffic_stats.hpp"
+#include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/work_queue.hpp"
 
@@ -79,14 +80,21 @@ void GpuRunner::loop() {
         // the bot's cold-load scheduler. Cleared in finally below.
         {
             std::string m, op;
-            if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
+            std::string load_job_id, load_stage_id;
+            if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 m = (*jp)->primary_model().label;
-            else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                load_job_id = (*jp)->id();
+            } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 m = (*sp)->model_ref().label;
                 op = std::string((*sp)->op_tag());   // §S.3.1 predicted_free_ms key
+                load_stage_id = (*sp)->id();
+                load_job_id   = (*sp)->job_id();
             }
             gpu_.set_active_model(std::move(m));
             gpu_.set_current_op(std::move(op));
+            // Tag any model loads this stage triggers (checkpoint disk read / component H2D) with the
+            // active job, so they surface as "loading <component>" job_events. Cleared in the finally.
+            set_stage_load_context(load_job_id, load_stage_id, gpu_.index());
         }
         // Inference-only — every Job/Stage runs without autograd. Z-Image
         // and Flux2 paths added NoGradGuard internally; SDXL did not, and
@@ -290,6 +298,7 @@ void GpuRunner::loop() {
             }
         }
         gpu_.clear_active_model();
+        clear_stage_load_context();
         gpu_.set_ready();
     }
 }

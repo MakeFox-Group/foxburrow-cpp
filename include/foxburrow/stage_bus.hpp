@@ -26,6 +26,15 @@ class EventBus;
 // (default); main.cpp calls this once with the bus pointer.
 void set_stage_bus_event_bus(EventBus* bus);
 
+// ── Stage-load context (for "loading <component>" job_events) ────────────────
+// GpuRunner::loop sets the active job_id/stage_id/gpu_index around stage.run(); nested loaders call
+// notify_component_load("checkpoint"/"UNet"/...) which publishes a ComponentLoadStarted tagged with
+// that job (the component/cache layer is itself job-agnostic). All three are no-ops when no context
+// is set (non-CUDA / unit-test builds, or loads outside a stage run).
+void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index);
+void clear_stage_load_context();
+void notify_component_load(const std::string& label);
+
 class StageBus {
 public:
     StageBus() = default;

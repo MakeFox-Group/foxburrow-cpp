@@ -4390,7 +4390,20 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["kind"]      = kind;
         f["new_state"] = new_state;
         if (!old_state.empty()) f["old_state"] = old_state;
-        if (gpu_index >= 0)     f["gpu_index"] = gpu_index;
+        if (gpu_index >= 0) {
+            f["gpu_index"] = gpu_index;
+            // feature: also emit the canonical GPU UUID + human name, so the bot/web can show
+            // "running on <name>" keyed on the stable UUID without re-resolving the index. frame_for
+            // is called on every JobAssigned/StageStarted event, so these refresh each time the job
+            // moves cards. Guarded on Gpus init + bounds (gpu_index is the Gpus subscript index, the
+            // same one the dispatcher uses as Gpus::instance()[gpu_index]).
+            if (foxburrow::Gpus::initialised()
+                && gpu_index < static_cast<int>(foxburrow::Gpus::instance().count())) {
+                const foxburrow::Gpu& g = foxburrow::Gpus::instance()[gpu_index];
+                f["gpu_uuid"] = g.uuid();
+                f["gpu_name"] = g.name();
+            }
+        }
         if (!stage.empty())     f["stage"]     = stage;
         if (progress_pct >= 0)  f["progress_pct"] = progress_pct;
         return f.dump();

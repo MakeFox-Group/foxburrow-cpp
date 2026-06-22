@@ -4,6 +4,7 @@
 #include <mutex>
 
 #include "foxburrow/cost_model.hpp"
+#include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
 #include "foxburrow/flow_match_sampler.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/noise_blend.hpp"
@@ -495,6 +496,7 @@ struct ZImagePipeline::Impl {
             bundle.text_encoder->get("model.layers.0.mlp.gate_proj.weight_scale").has_value();
         spdlog::info("[{}] loading Qwen3-4B text encoder ({}, streaming layers)",
                      device.str(), is_fp8_mixed ? "fp8_mixed" : "bf16");
+        ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Qwen3-4B"));
         qwen = Qwen3Model();
 
         // Resident-load embeddings + final norm only. The 36 decoder layers
@@ -604,6 +606,7 @@ struct ZImagePipeline::Impl {
         }
         spdlog::info("[{}] loading S3-DiT (file={} prefix='{}', streaming layers)",
                      device.str(), file_dtype, file_prefix);
+        ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("S3-DiT"));
         dit = S3DiT();
         auto base_mapper = make_dit_key_mapper();
         auto mapper = [file_prefix, base_mapper](const std::string& name) -> std::optional<std::string> {
@@ -686,6 +689,7 @@ struct ZImagePipeline::Impl {
         if (vae_loaded) return vae;
         if (!bundle.vae) throw std::runtime_error("Z-Image: no VAE bundle");
         spdlog::info("[{}] loading Flux VAE (fp32)", device.str());
+        ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Z-Image VAE"));
         vae = FluxAutoencoderKL();
         // No prefix — Flux VAE keys are bare `decoder.*` etc.
         auto mapper = [](const std::string& name) -> std::optional<std::string> {

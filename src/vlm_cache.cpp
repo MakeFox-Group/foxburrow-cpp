@@ -1,6 +1,7 @@
 #include "foxburrow/vlm_cache.hpp"
 
 #include "foxburrow/vram_registry.hpp"
+#include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (LOAD_VLM timing)
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -35,6 +36,7 @@ std::shared_ptr<JoyCaption> VLMCache::get(torch::Device device) {
     if (it != entries_.end()) return it->second;
 
     spdlog::info("VLMCache: loading {} on {}", kModelName, device.str());
+    ComponentLoadScope load_scope(StageKind::LOAD_VLM, stage_model_or(kModelName));
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
     }

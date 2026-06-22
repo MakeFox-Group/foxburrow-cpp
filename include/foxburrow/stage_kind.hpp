@@ -12,6 +12,8 @@ namespace foxburrow {
 enum class StageKind {
     // model loads (cold checkpoint disk read / component H2D / LoRA file open) — own timed rows
     LOAD_CHECKPOINT, LOAD_UNET, LOAD_VAE, LOAD_CLIP_L, LOAD_CLIP_G, LOAD_LORA, LOAD_ESRGAN,
+    // Z-Image / Flux2 / atomic component loads (DiT, Qwen3 text encoder, VLM, bgremover)
+    LOAD_DIT, LOAD_TEXT_ENCODER, LOAD_VLM, LOAD_BGREMOVE,
     // LoRA application onto resident weights (SDXL bake-into-variant; at-output apply)
     BAKE_LORA, APPLY_LORA,
     // diffusion pipeline stages

@@ -1,4 +1,5 @@
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (LOAD_BGREMOVE timing)
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -115,6 +116,7 @@ LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device
             "' (checked " + std::to_string(dirs_.size()) + " dir(s))");
     }
     spdlog::info("BgremoverCache: loading '{}' on {}", name, device.str());
+    ComponentLoadScope load_scope(StageKind::LOAD_BGREMOVE, stage_model_or(name));
     auto loaded = build_birefnet(path, device, dtype);
 
     VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;

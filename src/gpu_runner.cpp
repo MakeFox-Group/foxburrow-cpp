@@ -91,11 +91,14 @@ void GpuRunner::loop() {
                 load_stage_id = (*sp)->id();
                 load_job_id   = (*sp)->job_id();
             }
-            gpu_.set_active_model(std::move(m));
+            gpu_.set_active_model(m);
             gpu_.set_current_op(std::move(op));
             // Tag any model loads this stage triggers (checkpoint disk read / component H2D) with the
             // active job, so they surface as "loading <component>" job_events. Cleared in the finally.
             set_stage_load_context(load_job_id, load_stage_id, gpu_.index());
+            // Default the LOAD_* rows' model field to this stage's gen model (checkpoint / z-image /
+            // flux2 model); get_vae overrides it to the forced VAE for the SDXL VAE stages.
+            set_stage_model(m);
         }
         // Inference-only — every Job/Stage runs without autograd. Z-Image
         // and Flux2 paths added NoGradGuard internally; SDXL did not, and

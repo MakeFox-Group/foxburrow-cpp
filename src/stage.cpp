@@ -120,6 +120,10 @@ const char* to_string(StageKind k) {
         case StageKind::LOAD_CLIP_G:      return "LOAD_CLIP_G";
         case StageKind::LOAD_LORA:        return "LOAD_LORA";
         case StageKind::LOAD_ESRGAN:      return "LOAD_ESRGAN";
+        case StageKind::LOAD_DIT:         return "LOAD_DIT";
+        case StageKind::LOAD_TEXT_ENCODER:return "LOAD_TEXT_ENCODER";
+        case StageKind::LOAD_VLM:         return "LOAD_VLM";
+        case StageKind::LOAD_BGREMOVE:    return "LOAD_BGREMOVE";
         case StageKind::BAKE_LORA:        return "BAKE_LORA";
         case StageKind::APPLY_LORA:       return "APPLY_LORA";
         case StageKind::TEXT_ENCODE:      return "TEXT_ENCODE";

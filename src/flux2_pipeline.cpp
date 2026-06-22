@@ -8,6 +8,7 @@
 #include "foxburrow/flux2_pipeline.hpp"
 
 #include "foxburrow/flux2_dit.hpp"
+#include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
 #include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/noise_blend.hpp"
@@ -228,6 +229,7 @@ struct Flux2Pipeline::Impl {
         if (!bundle.text_encoder) throw std::runtime_error("Flux2: no text encoder");
         const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading Flux2 Qwen3-8B (streaming layers)", device.str());
+        ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Qwen3-8B"));
         qwen = Qwen3Model(
             /*vocab=*/151936, /*hidden=*/4096, /*num_layers=*/36,
             /*num_heads=*/32, /*num_kv=*/8, /*head_dim=*/128,
@@ -299,6 +301,7 @@ struct Flux2Pipeline::Impl {
         if (!bundle.primary) throw std::runtime_error("Flux2: no DiT");
         const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading Flux2 DiT (streaming blocks)", device.str());
+        ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Flux2 DiT"));
         Klein9BParams params;   // klein-9b-kv has identical arch to klein-9b
         dit = Flux2DiT(params);
         dit_file = bundle.primary;
@@ -358,6 +361,7 @@ struct Flux2Pipeline::Impl {
         if (!bundle.vae) throw std::runtime_error("Flux2: no VAE");
         const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading Flux2 VAE", device.str());
+        ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Flux2 VAE"));
         vae = Flux2VAE();
         vae->to(device);
         auto stats = load_state_dict_with_prefix(

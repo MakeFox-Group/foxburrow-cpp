@@ -164,7 +164,7 @@ LoadedVAE VAECache::load_or_get_internal(
     const char* subkind = is_standalone ? "standalone" : (is_embedded ? "embedded" : "?");
     spdlog::info("VAECache: loading VAE on {} subkind={} label='{}'",
                  device.str(), subkind, label);
-    notify_component_load("VAE");
+    ComponentLoadScope load_scope(StageKind::LOAD_VAE, std::string(label));
     spdlog::info("VAECache: dtype={} for label='{}' subkind={}",
                  vae_dtype == c10::kFloat ? "fp32"
                    : vae_dtype == c10::kHalf ? "fp16" : "bf16",

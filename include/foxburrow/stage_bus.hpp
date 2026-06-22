@@ -17,6 +17,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "foxburrow/stage_kind.hpp"
+
+#include <cstdint>
+
 namespace foxburrow {
 
 class EventBus;
@@ -26,14 +30,41 @@ class EventBus;
 // (default); main.cpp calls this once with the bus pointer.
 void set_stage_bus_event_bus(EventBus* bus);
 
-// ── Stage-load context (for "loading <component>" job_events) ────────────────
-// GpuRunner::loop sets the active job_id/stage_id/gpu_index around stage.run(); nested loaders call
-// notify_component_load("checkpoint"/"UNet"/...) which publishes a ComponentLoadStarted tagged with
-// that job (the component/cache layer is itself job-agnostic). All three are no-ops when no context
-// is set (non-CUDA / unit-test builds, or loads outside a stage run).
+// ── Stage-load context + timing (the "loading <component>" live events AND the queue_stages rows) ──
+// GpuRunner::loop sets the active job_id/stage_id/gpu_index around stage.run() (the component/cache
+// layer is itself job-agnostic). Nested loaders open a ComponentLoadScope, which shows "loading
+// <component>" live, records a LOAD_* timing row, and whose duration is subtracted from the parent
+// stage so the stage reports PURE compute. All are no-ops when no context is set.
 void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index);
 void clear_stage_load_context();
-void notify_component_load(const std::string& label);
+
+// UTC epoch milliseconds (system_clock). Wire format for queue_stages timestamps.
+std::int64_t now_utc_ms();
+
+// Total component-load time (ms) charged to the active stage so far — the gpu_runner subtracts this
+// from the stage's wall time to get pure compute. Reset by set_stage_load_context.
+std::int64_t stage_load_total_ms();
+
+// Publish a finished compute stage's timing (the gpu_runner calls this; loads publish via the scope).
+void publish_stage_timing(const std::string& stage_id, const std::string& job_id, int gpu_index,
+                          StageKind kind, const std::string& model,
+                          std::int64_t started_at_ms, std::int64_t ended_at_ms);
+
+// RAII scope around one component load (checkpoint disk read / component H2D). Ctor publishes the
+// live ComponentLoadStarted ("loading <component>"); dtor publishes a StageTimingRecord (the LOAD_*
+// row) and adds its duration to the active stage's load accumulator. No-op outside a stage run.
+class ComponentLoadScope {
+public:
+    ComponentLoadScope(StageKind kind, std::string model);
+    ~ComponentLoadScope();
+    ComponentLoadScope(const ComponentLoadScope&) = delete;
+    ComponentLoadScope& operator=(const ComponentLoadScope&) = delete;
+private:
+    bool         active_;
+    StageKind    kind_;
+    std::string  model_;
+    std::int64_t start_ms_;
+};
 
 class StageBus {
 public:

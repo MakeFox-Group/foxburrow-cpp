@@ -2,9 +2,12 @@
 
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
+#include "foxburrow/stage_kind.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 
+#include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_set>
@@ -33,10 +36,17 @@ void set_stage_bus_event_bus(EventBus* bus) {
 // publish ComponentLoadStarted enriched with the active job via notify_component_load(). Valid for the
 // whole stage run; cleared after.
 namespace {
-thread_local std::string t_load_job_id;
-thread_local std::string t_load_stage_id;
-thread_local int         t_load_gpu_index = -1;
-thread_local bool        t_load_active    = false;
+thread_local std::string  t_load_job_id;
+thread_local std::string  t_load_stage_id;
+thread_local int          t_load_gpu_index = -1;
+thread_local bool         t_load_active    = false;
+thread_local std::int64_t t_load_total_ms  = 0;   // load ms charged to the active stage (pure-compute)
+
+EventBus* current_event_bus() {
+    std::lock_guard ebmu(g_stage_bus_event_bus_mu);
+    return g_stage_bus_event_bus;
+}
+
 }  // namespace
 
 void set_stage_load_context(const std::string& job_id, const std::string& stage_id, int gpu_index) {
@@ -44,6 +54,7 @@ void set_stage_load_context(const std::string& job_id, const std::string& stage_
     t_load_stage_id  = stage_id;
     t_load_gpu_index = gpu_index;
     t_load_active    = true;
+    t_load_total_ms  = 0;
 }
 
 void clear_stage_load_context() {
@@ -51,21 +62,99 @@ void clear_stage_load_context() {
     t_load_job_id.clear();
     t_load_stage_id.clear();
     t_load_gpu_index = -1;
+    t_load_total_ms  = 0;
 }
 
-void notify_component_load(const std::string& label) {
-    if (!t_load_active) return;
-    EventBus* bus = nullptr;
-    {
-        std::lock_guard ebmu(g_stage_bus_event_bus_mu);
-        bus = g_stage_bus_event_bus;
+std::int64_t now_utc_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::int64_t stage_load_total_ms() { return t_load_total_ms; }
+
+void publish_stage_timing(const std::string& stage_id, const std::string& job_id, int gpu_index,
+                          StageKind kind, const std::string& model,
+                          std::int64_t started_at_ms, std::int64_t ended_at_ms) {
+    if (EventBus* bus = current_event_bus()) {
+        bus->publish(StageTimingRecord{stage_id, job_id, gpu_index, kind, model,
+                                       started_at_ms, ended_at_ms});
     }
-    if (!bus) return;
-    bus->publish(ComponentLoadStarted{
-        /*stage_id=*/ t_load_stage_id,
-        /*job_id=*/   t_load_job_id,
-        /*gpu_index=*/t_load_gpu_index,
-        /*label=*/    label});
+}
+
+ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)
+    : active_(t_load_active), kind_(kind), model_(std::move(model)), start_ms_(0) {
+    if (!active_) return;
+    start_ms_ = now_utc_ms();
+    if (EventBus* bus = current_event_bus()) {
+        bus->publish(ComponentLoadStarted{t_load_stage_id, t_load_job_id, t_load_gpu_index, kind_});
+    }
+}
+
+ComponentLoadScope::~ComponentLoadScope() {
+    if (!active_) return;
+    const std::int64_t end_ms = now_utc_ms();
+    t_load_total_ms += (end_ms - start_ms_);
+    if (EventBus* bus = current_event_bus()) {
+        bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
+                                       kind_, model_, start_ms_, end_ms});
+    }
+}
+
+const char* to_string(StageKind k) {
+    switch (k) {
+        case StageKind::LOAD_CHECKPOINT:  return "LOAD_CHECKPOINT";
+        case StageKind::LOAD_UNET:        return "LOAD_UNET";
+        case StageKind::LOAD_VAE:         return "LOAD_VAE";
+        case StageKind::LOAD_CLIP_L:      return "LOAD_CLIP_L";
+        case StageKind::LOAD_CLIP_G:      return "LOAD_CLIP_G";
+        case StageKind::TEXT_ENCODE:      return "TEXT_ENCODE";
+        case StageKind::INIT_LATENT:      return "INIT_LATENT";
+        case StageKind::DENOISE_BASE:     return "DENOISE_BASE";
+        case StageKind::DENOISE_HIRES:    return "DENOISE_HIRES";
+        case StageKind::DIT_SAMPLE:       return "DIT_SAMPLE";
+        case StageKind::VAE_ENCODE:       return "VAE_ENCODE";
+        case StageKind::VAE_DECODE:       return "VAE_DECODE";
+        case StageKind::VAE_DECODE_HIRES: return "VAE_DECODE_HIRES";
+        case StageKind::ESRGAN:           return "ESRGAN";
+        case StageKind::FINALIZE:         return "FINALIZE";
+        case StageKind::ENHANCE_SOURCE:   return "ENHANCE_SOURCE";
+        case StageKind::UPSCALE:          return "UPSCALE";
+        case StageKind::TAG:              return "TAG";
+        case StageKind::CAPTION:          return "CAPTION";
+        case StageKind::BGREMOVE:         return "BGREMOVE";
+        case StageKind::VLM:              return "VLM";
+        case StageKind::UNKNOWN:          return "UNKNOWN";
+    }
+    return "UNKNOWN";
+}
+
+StageKind stage_kind_from_op_tag(std::string_view op) {
+    for (std::string_view p : {std::string_view{"sdxl_"}, std::string_view{"zimage_"},
+                               std::string_view{"flux2_"}, std::string_view{"sd15_"}}) {
+        if (op.size() >= p.size() && op.substr(0, p.size()) == p) {
+            op.remove_prefix(p.size());
+            break;
+        }
+    }
+    if (op == "text_encode")             return StageKind::TEXT_ENCODE;
+    if (op == "init_latent")             return StageKind::INIT_LATENT;
+    if (op == "denoise_base")            return StageKind::DENOISE_BASE;
+    if (op == "denoise_hires")           return StageKind::DENOISE_HIRES;
+    if (op == "dit_sample")              return StageKind::DIT_SAMPLE;
+    if (op == "vae_encode_hires" ||
+        op == "vae_encode")              return StageKind::VAE_ENCODE;
+    if (op == "vae_decode_final_hires")  return StageKind::VAE_DECODE_HIRES;
+    if (op == "vae_decode_final" ||
+        op == "vae_decode")              return StageKind::VAE_DECODE;
+    if (op == "esrgan")                  return StageKind::ESRGAN;
+    if (op == "finalize")                return StageKind::FINALIZE;
+    if (op == "enhance_source")          return StageKind::ENHANCE_SOURCE;
+    if (op == "upscale")                 return StageKind::UPSCALE;
+    if (op == "tag")                     return StageKind::TAG;
+    if (op == "caption")                 return StageKind::CAPTION;
+    if (op == "bgremove")                return StageKind::BGREMOVE;
+    if (op == "vlm")                     return StageKind::VLM;
+    return StageKind::UNKNOWN;
 }
 
 

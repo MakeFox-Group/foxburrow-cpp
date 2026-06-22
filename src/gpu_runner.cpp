@@ -126,14 +126,28 @@ void GpuRunner::loop() {
                     job.id(), JobResult{job.result()});
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 auto& stage = **sp;
+                const std::int64_t t0_wall = foxburrow::now_utc_ms();
                 const auto t0 = std::chrono::steady_clock::now();
                 stage.run(gpu_, bus_);
                 const auto t1 = std::chrono::steady_clock::now();
+                const std::int64_t t1_wall = foxburrow::now_utc_ms();
                 const double dur_ms =
                     std::chrono::duration<double, std::milli>(t1 - t0).count();
                 spdlog::info("[gpu-{}] stage {} done in {:.0f}ms",
                              gpu_.index(), stage.op_tag(), dur_ms);
                 global_traffic_stats().on_stage_complete(stage.op_tag(), dur_ms);
+                // queue_stages timing FIRST — BEFORE on_stage_complete, which may complete the job and
+                // publish JobDone; the bot drops a stage_timing whose job already went terminal, so the
+                // finalize row would be lost if ordered after. PURE compute = stage wall time minus the
+                // component-load time that ran inside it (loads publish their own LOAD_* rows via
+                // ComponentLoadScope). Clamp so an OOM-retried stage (loads counted twice) can't go < 0.
+                const std::int64_t load_ms = foxburrow::stage_load_total_ms();
+                const std::int64_t comp_ms =
+                    std::max<std::int64_t>(0, (t1_wall - t0_wall) - load_ms);
+                foxburrow::publish_stage_timing(
+                    stage.id(), stage.job_id(), gpu_.index(),
+                    foxburrow::stage_kind_from_op_tag(stage.op_tag()),
+                    stage.model_ref().label, t1_wall - comp_ms, t1_wall);
                 WorkQueue::instance().on_stage_complete(stage.id());
             }
         };

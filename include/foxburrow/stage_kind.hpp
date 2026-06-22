@@ -1,0 +1,30 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+
+namespace foxburrow {
+
+// Canonical, family-agnostic stage taxonomy. The ALL_CAPS to_string() names MUST stay in lockstep
+// with the `queue_stages.stage` MariaDB ENUM (bot side) — adding a stage means updating both the
+// enum here and `ALTER TABLE queue_stages MODIFY stage ENUM(...)`. UNKNOWN is the catch-all for an
+// op_tag we don't recognise, so an insert never fails.
+enum class StageKind {
+    // model loads (cold checkpoint disk read / component H2D) — recorded as their own timed rows
+    LOAD_CHECKPOINT, LOAD_UNET, LOAD_VAE, LOAD_CLIP_L, LOAD_CLIP_G,
+    // diffusion pipeline stages
+    TEXT_ENCODE, INIT_LATENT, DENOISE_BASE, DENOISE_HIRES, DIT_SAMPLE,
+    VAE_ENCODE, VAE_DECODE, VAE_DECODE_HIRES, ESRGAN, FINALIZE, ENHANCE_SOURCE,
+    // atomic jobs (whole job is one operation)
+    UPSCALE, TAG, CAPTION, BGREMOVE, VLM,
+    UNKNOWN
+};
+
+// ALL_CAPS name matching the queue_stages ENUM. Never throws; total over the enum.
+const char* to_string(StageKind k);
+
+// Map a daemon stage op_tag (e.g. "sdxl_denoise_base", "zimage_dit_sample") to a StageKind. The
+// family prefix (sdxl_/zimage_/flux2_/sd15_) is stripped first; an unrecognised op → UNKNOWN.
+StageKind stage_kind_from_op_tag(std::string_view op_tag);
+
+}  // namespace foxburrow

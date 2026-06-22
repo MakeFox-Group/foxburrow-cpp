@@ -14,6 +14,9 @@
 #pragma once
 
 #include "foxburrow/model.hpp"  // ModelRef
+#include "foxburrow/stage_kind.hpp"  // StageKind (stage-timing records)
+
+#include <cstdint>
 
 #include <cstddef>
 #include <cstdint>
@@ -244,7 +247,21 @@ struct ComponentLoadStarted {
     std::string stage_id;
     std::string job_id;
     int         gpu_index;
-    std::string label;   // component: "checkpoint" (cold disk read) / "UNet" / "VAE" / "CLIP-L" / "CLIP-G"
+    StageKind   kind;    // LOAD_* — the live "loading <component>" label is derived from this
+};
+
+// One completed, pure-compute timing record — emitted for every finished stage AND every component
+// load (loads are their own StageKind LOAD_* rows). The bot converts started_at_ms/ended_at_ms (UTC
+// epoch ms) to LOCAL time and INSERTs into queue_stages. Duration is ended-started; for compute
+// stages the daemon has already subtracted any load time that ran inside the stage (pure compute).
+struct StageTimingRecord {
+    std::string  stage_id;
+    std::string  job_id;
+    int          gpu_index;
+    StageKind    kind;
+    std::string  model;          // model/component this stage used (checkpoint stem, VAE label, ...)
+    std::int64_t started_at_ms;  // UTC epoch milliseconds
+    std::int64_t ended_at_ms;    // UTC epoch milliseconds
 };
 
 struct StageDone {

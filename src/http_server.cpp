@@ -4456,9 +4456,12 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         std::string op = ev.stage_id;
         if (auto dot = op.find_last_of('.'); dot != std::string::npos)
             op = op.substr(dot + 1);
+        // Wire the canonical StageKind (ALL_CAPS) as the live stage label; stage_progress_pct still
+        // keys off the raw op tag. The bot/web format the enum for display.
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
-            frame_for(ev.job_id, kind, "running", "assigned",
-                      ev.gpu_index, op, stage_progress_pct(op)));
+            frame_for(ev.job_id, kind, "running", "assigned", ev.gpu_index,
+                      foxburrow::to_string(foxburrow::stage_kind_from_op_tag(op)),
+                      stage_progress_pct(op)));
         StatusBroadcaster::get().notify_dirty();
     });
     // ComponentLoadStarted → a `running` job_event with a "loading <component>" stage label, so a
@@ -4473,8 +4476,32 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},
             frame_for(ev.job_id, kind, "running", "running",
-                      ev.gpu_index, "loading " + ev.label));
+                      ev.gpu_index, foxburrow::to_string(ev.kind)));
         StatusBroadcaster::get().notify_dirty();
+    });
+    // StageTimingRecord → a `stage_timing` frame the bot persists to queue_stages: one row per finished
+    // stage AND per component load (LOAD_* kinds), carrying the StageKind, the per-stage model, the GPU
+    // identity (uuid + operator name), and UTC start/end ms. Compute stages are PURE compute (loads
+    // already subtracted). Distinct `type` so it bypasses the bot's job state machine → straight insert.
+    bus.subscribe<StageTimingRecord>([gpu_display_names](const StageTimingRecord& ev) {
+        nlohmann::json f;
+        f["type"]      = "stage_timing";
+        f["job_id"]    = ev.job_id;
+        f["stage"]     = foxburrow::to_string(ev.kind);
+        f["gpu_index"] = ev.gpu_index;
+        if (foxburrow::Gpus::initialised() && ev.gpu_index >= 0
+            && ev.gpu_index < static_cast<int>(foxburrow::Gpus::instance().count())) {
+            const foxburrow::Gpu& g = foxburrow::Gpus::instance()[ev.gpu_index];
+            f["gpu_uuid"] = g.uuid();
+            auto it = gpu_display_names.find(ev.gpu_index);
+            f["gpu_name"] = (it != gpu_display_names.end() && !it->second.empty())
+                                ? it->second : g.name();
+        }
+        if (!ev.model.empty()) f["model"] = ev.model;
+        f["started_at_ms"] = ev.started_at_ms;
+        f["ended_at_ms"]   = ev.ended_at_ms;
+        f["duration_ms"]   = ev.ended_at_ms - ev.started_at_ms;
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f.dump());
     });
     // A composite stage reaching terminal drops its per-stage GPU record, so a
     // job no longer looks "on" a card whose stage has already finished. Without

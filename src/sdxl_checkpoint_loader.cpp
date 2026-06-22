@@ -100,9 +100,9 @@ SDXLCheckpoint load_sdxl_checkpoint(
                    : target_dtype == c10::kFloat ? "fp32" : "?",
                  want_embedded_vae, home);
 
-    // Surface the cold checkpoint disk read as "loading checkpoint" on the bot/web — this loader runs
-    // only on a host-cache MISS (the slow ~30-60s path). No-op outside a stage run (thread-local guard).
-    notify_component_load("checkpoint");
+    // Time the cold checkpoint disk read as a LOAD_CHECKPOINT row + show "loading checkpoint" live —
+    // this loader runs only on a host-cache MISS (the slow ~30-60s path). No-op outside a stage run.
+    ComponentLoadScope load_scope(StageKind::LOAD_CHECKPOINT, stem);
 
     // STAGE 1 — open + parse the file. mmap + parse_header() inside
     // SafetensorsFile::open. The SafetensorsFile destructor at the end

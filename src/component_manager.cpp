@@ -369,7 +369,7 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
             throw std::runtime_error("ComponentManager::get_clip_l: no SDXLCheckpoint bound");
         const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading CLIP-L ({})", device_.str(), label_);
-        notify_component_load("CLIP-L");
+        ComponentLoadScope load_scope(StageKind::LOAD_CLIP_L, label_);
         std::string lbl = label_;
         double evp = 1.0;
         if (!sdxl_ckpt_->baked_lora_sig.empty()) {
@@ -401,7 +401,7 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
             throw std::runtime_error("ComponentManager::get_clip_g: no SDXLCheckpoint bound");
         const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading CLIP-G ({})", device_.str(), label_);
-        notify_component_load("CLIP-G");
+        ComponentLoadScope load_scope(StageKind::LOAD_CLIP_G, label_);
         std::string lbl = label_;
         double evp = 1.0;
         if (!sdxl_ckpt_->baked_lora_sig.empty()) {
@@ -431,7 +431,7 @@ SDXLUNet& ComponentManager::get_unet() {
     if (!unet_loaded_) {
         const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading UNet ({})", device_.str(), label_);
-        notify_component_load("UNet");
+        ComponentLoadScope load_scope(StageKind::LOAD_UNET, label_);
         unet_ = SDXLUNet();
         tok_unet_ = register_load("unet",
             [&]{

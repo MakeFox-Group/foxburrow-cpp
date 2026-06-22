@@ -4378,7 +4378,14 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // `old_state` is informational. gpu_index/stage/progress_pct are present
     // on assigned/running so the bot can show "running on GPU-N · <stage>"
     // with a monotonic progress bar.
-    auto frame_for = [](const std::string& id, const std::string& kind,
+    // Resolve the OPERATOR display name (INI [GPU-<uuid>] `name`, e.g. "5080-1") per gpu_index ONCE
+    // — static config. Same device_name the gpus[] status array reports (w->gpu.name, raw fallback).
+    // The job_event's USER-FACING gpu_name uses THIS; Gpu::name() (raw nvidia string) stays in logs.
+    std::unordered_map<int, std::string> gpu_display_names;
+    for (const auto& wst : dispatcher_.worker_statuses())
+        gpu_display_names[wst.index] = wst.device_name;
+
+    auto frame_for = [gpu_display_names](const std::string& id, const std::string& kind,
                         const std::string& new_state,
                         const std::string& old_state = "",
                         int gpu_index = -1,
@@ -4401,7 +4408,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                 && gpu_index < static_cast<int>(foxburrow::Gpus::instance().count())) {
                 const foxburrow::Gpu& g = foxburrow::Gpus::instance()[gpu_index];
                 f["gpu_uuid"] = g.uuid();
-                f["gpu_name"] = g.name();
+                // user-facing: the INI override name (matching gpus[].name), NOT the raw Gpu::name().
+                auto it = gpu_display_names.find(gpu_index);
+                f["gpu_name"] = (it != gpu_display_names.end() && !it->second.empty())
+                                    ? it->second : g.name();
             }
         }
         if (!stage.empty())     f["stage"]     = stage;

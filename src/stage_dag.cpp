@@ -36,6 +36,10 @@ void Stage::declare_input(OutputRef ref) {
     inputs_.push_back(std::move(ref));
 }
 
+void Stage::declare_after(OutputRef ref) {
+    after_.push_back(std::move(ref));
+}
+
 void Stage::declare_output(OutputDecl decl) {
     outputs_.push_back(std::move(decl));
 }

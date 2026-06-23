@@ -298,28 +298,22 @@ constexpr int kSlotSdxlLoadReady = 0;
 // bounded off-GPU bake lane, so the home card reads Idle during the bake and the scheduler fills it.
 class SdxlBakePrepStage : public Stage {
 public:
-    SdxlBakePrepStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers,
+    SdxlBakePrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/,
                       std::optional<OutputRef> load_ref = std::nullopt)
         : Stage(jid + ".bake_prep", jid, "sdxl_bake", sc, std::move(m))
     {
-        // Depend on the clean-checkpoint load prep (when present) so the cold disk read runs on the
+        // Order AFTER the clean-checkpoint load prep (when present) so the cold disk read runs on the
         // cpu_load lane FIRST and this bake's get_or_load(clean) then hits warm — keeping the disk read
-        // off the cpu_bake lane.
-        if (load_ref) declare_input(*load_ref);
-        declare_output({kSlotSdxlBakeReady, consumers});
+        // off the cpu_bake lane. Control-only edge: the warm cache is the handoff, nothing rides the bus.
+        if (load_ref) declare_after(*load_ref);
     }
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::size_t footprint_pixels() const override { return 0; }
-    void run(Gpu&, foxburrow::StageBus& bus) override {
-        if (!inputs().empty())   // consume the load-prep ordering slot (refcount bookkeeping)
-            (void)bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, torch::kCPU);
+    void run(Gpu&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         if (auto* disp = dispatcher_for_generate())
             disp->bake_loras_for(req);   // CPU resolve + host-bake into the SDXLCheckpoint cache
-        bus.publish(id(), kSlotSdxlBakeReady,
-                    torch::zeros({1}, torch::TensorOptions().device(torch::kCPU)),
-                    torch::kCPU);
         set_state(StageState::Done);
     }
 };
@@ -331,21 +325,19 @@ public:
 // disk read holds a cpu_load slot. classify_stage routes it to StageRole::Prep, the bounded cpu_load lane.
 class SdxlLoadPrepStage : public Stage {
 public:
-    SdxlLoadPrepStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
+    SdxlLoadPrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/)
         : Stage(jid + ".load_prep", jid, "sdxl_load", sc, std::move(m))
     {
-        declare_output({kSlotSdxlLoadReady, consumers});
+        // No bus output: downstream preps / text_encode order after us via control `after` edges (the warm
+        // cache is the real handoff). Roots the DAG — no inputs, no `after`.
     }
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::size_t footprint_pixels() const override { return 0; }
-    void run(Gpu&, foxburrow::StageBus& bus) override {
+    void run(Gpu&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         if (auto* disp = dispatcher_for_generate())
             disp->load_checkpoint_for(req);   // CPU resolve + clean-checkpoint disk read into the cache
-        bus.publish(id(), kSlotSdxlLoadReady,
-                    torch::zeros({1}, torch::TensorOptions().device(torch::kCPU)),
-                    torch::kCPU);
         set_state(StageState::Done);
     }
 };
@@ -353,24 +345,21 @@ public:
 class SdxlTextEncodeStage : public Stage {
 public:
     SdxlTextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m,
-                        int consumers, int width, int height,
+                        int /*consumers*/, int width, int height,
                         std::optional<OutputRef> prep_ref = std::nullopt)
         : Stage(jid + ".text_encode", jid, "sdxl_text_encode",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
-        // Baked-LoRA jobs root the DAG at the off-GPU bake prep stage: declare it as our input so the
-        // whole GPU chain stays Pending until the CPU bake lands the baked checkpoint (ordering only).
-        if (prep_ref) declare_input(*prep_ref);
-        declare_output({kSlotSdxlPrompts, consumers});
+        // Order AFTER the last CPU prep (bake, else load) so the whole GPU chain stays Pending until the
+        // prep warms the cache (control-only — the warm cache is the handoff). No bus output: the encoded
+        // prompts ride the side-channel ctx, and the denoise stages order after us via control `after`.
+        if (prep_ref) declare_after(*prep_ref);
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kSdxlClipBothWeightsBytes;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
-        if (!inputs().empty())
-            (void)bus.take(inputs()[0].producer_stage_id,
-                           inputs()[0].slot, torch::kCPU);
+    void run(Gpu& g, foxburrow::StageBus&) override {
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
@@ -382,9 +371,6 @@ public:
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
         ctx->encoded = pipe->encode_prompts_only(req);
-        bus.publish(id(), kSlotSdxlPrompts,
-                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
-                    g.device());
         set_state(StageState::Done);
     }
 private:
@@ -394,15 +380,16 @@ private:
 class SdxlDenoiseBaseStage : public Stage {
 public:
     SdxlDenoiseBaseStage(JobId jid, SchedulingClass sc, ModelRef m,
-                         OutputRef dep_ref, int consumers,
+                         OutputRef te_ref, int consumers,
                          int width, int height)
         : Stage(jid + ".denoise_base", jid, "sdxl_denoise_base",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
-        // dep_ref = text_encode's prompts output — pure ordering (denoise rolls its own seeded noise and
-        // reads the encoded prompts from the side-channel context; the slot tensor is an unused placeholder).
-        declare_input(dep_ref);
+        // Order AFTER text_encode (control-only): denoise rolls its own seeded noise and reads the encoded
+        // prompts from the side-channel ctx, so nothing rides the bus from text_encode. We DO publish our
+        // x_final marker so vae_decode (a real stage handoff) wakes — kSlotSdxlXFinal stays a bus edge.
+        declare_after(te_ref);
         declare_output({kSlotSdxlXFinal, consumers});
     }
     std::size_t footprint_pixels() const override {
@@ -415,8 +402,7 @@ public:
                                     kSdxlActivationBytesPerPixel);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
-        (void)bus.take(inputs()[0].producer_stage_id,
-                       inputs()[0].slot, torch::kCPU);
+        // No bus take: text_encode is a control-only `after` edge (gated on its Done state, no tensor).
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
@@ -499,24 +485,25 @@ private:
 // init_image (and no inpaint mask) AND hires is on, the supplied image IS the
 // base — there is NO base generation. This stage decodes init_image and hands
 // it straight to ESRGAN, replacing init_latent → denoise_base → vae_decode
-// entirely (no re-roll, no VAE round-trip). It depends on TextEncode purely
-// for ordering, so ctx->encoded is populated before DenoiseHires reads it.
+// entirely (no re-roll, no VAE round-trip). It needs NOTHING from TextEncode,
+// so it's an independent root that runs in parallel with it; DenoiseHires holds
+// the control `after` edge that guarantees ctx->encoded before it reads it.
 class SdxlEnhanceSourceStage : public Stage {
 public:
     SdxlEnhanceSourceStage(JobId jid, SchedulingClass sc, ModelRef m,
-                           OutputRef order_ref, int consumers)
+                           int consumers)
         : Stage(jid + ".enhance_source", jid, "sdxl_enhance_source",
                 sc, std::move(m))
     {
-        declare_input(order_ref);                       // TextEncode — ordering only
+        // Independent DAG root: decodes req.init_image and consumes NOTHING from text_encode, so the two run
+        // in PARALLEL on idle GPUs. (DenoiseHires, which DOES need ctx->encoded, carries the control `after`
+        // edge to text_encode instead — see the decompose.)
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;                            // CPU decode; negligible
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
-        (void)bus.take(inputs()[0].producer_stage_id,
-                       inputs()[0].slot, torch::kCPU);   // wait for TextEncode
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         if (req.init_image.empty())
@@ -643,13 +630,17 @@ private:
 class SdxlDenoiseHiresStage : public Stage {
 public:
     SdxlDenoiseHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
-                          OutputRef img_ref, int consumers,
+                          OutputRef img_ref, OutputRef te_ref, int consumers,
                           int hires_width, int hires_height)
         : Stage(jid + ".denoise_hires", jid, "sdxl_denoise_hires",
                 sc, std::move(m)),
           width_(hires_width), height_(hires_height)
     {
         declare_input(img_ref);
+        // Control-only edge to text_encode: hires denoise reuses ctx->encoded, so text_encode must be Done
+        // first. In the enhance DAG text_encode is a parallel root (no bus chain leads here from it), so this
+        // edge is the only thing ordering it before us.
+        declare_after(te_ref);
         declare_output({kSlotImageBytes, consumers});
     }
     std::size_t footprint_pixels() const override {
@@ -820,9 +811,10 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         auto te = std::make_shared<SdxlTextEncodeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
             /*consumers=*/1, w, h, prep_ref);
+        // enhance_source is an independent root (no text_encode edge) → runs ∥ text_encode.
         auto src = std::make_shared<SdxlEnhanceSourceStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1);
+            /*consumers=*/1);
         auto esrgan = std::make_shared<SdxlEsrganStage>(
             jid, SchedulingClass::GenerateHires,
             ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
@@ -833,9 +825,11 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
             OutputRef{esrgan->id(), kSlotImageBytes},
             /*consumers=*/1, hw, hh);
+        // denoise_hires carries the control `after` edge to text_encode (it reuses ctx->encoded).
         auto dnh = std::make_shared<SdxlDenoiseHiresStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
             OutputRef{veh->id(), kSlotImageBytes},
+            OutputRef{te->id(), kSlotSdxlPrompts},
             /*consumers=*/1, hw, hh);
         auto vdf = std::make_shared<SdxlVaeDecodeFinalStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
@@ -890,9 +884,13 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{esrgan->id(), kSlotImageBytes},
         /*consumers=*/1, hw, hh);
+    // denoise_hires carries the control `after` edge to text_encode (it reuses ctx->encoded); redundant
+    // with the transitive base-chain ordering here, but it makes the prompt dependency explicit + matches
+    // the enhance DAG where text_encode is a parallel root.
     auto dnh = std::make_shared<SdxlDenoiseHiresStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{veh->id(), kSlotImageBytes},
+        OutputRef{te->id(), kSlotSdxlPrompts},
         /*consumers=*/1, hw, hh);
     auto vdf = std::make_shared<SdxlVaeDecodeFinalStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),

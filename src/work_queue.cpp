@@ -111,9 +111,10 @@ void WorkQueue::admit_stage_dag(const JobId& job_id,
             }
         }
     }
-    // Mark inputs-less stages Ready.
+    // Mark root stages Ready — no data inputs AND no control-ordering deps. A stage with only `after`
+    // edges stays Pending until on_stage_complete's rescan sees its producers Done.
     for (auto& s : stages) {
-        if (s->inputs().empty()) {
+        if (s->inputs().empty() && s->after().empty()) {
             s->set_state(StageState::Ready);
             if (bus_) bus_->publish(StageReady{s->id(), s->job_id()});
         }
@@ -203,6 +204,13 @@ bool WorkQueue::inputs_satisfied_locked(const Stage& s) const {
         if (pit == stages_.end()) return false;
         auto cit = pit->second.published.find(ref.slot);
         if (cit == pit->second.published.end() || cit->second <= 0) return false;
+    }
+    // Control-only ordering edges: the producer must be Done. No tensor moves (the data, if any, was
+    // handed over a side-channel), so we gate on state rather than a published slot.
+    for (const auto& ref : s.after()) {
+        auto pit = stages_.find(ref.producer_stage_id);
+        if (pit == stages_.end()) return false;
+        if (pit->second.stage->state() != StageState::Done) return false;
     }
     return true;
 }

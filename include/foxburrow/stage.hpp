@@ -80,6 +80,10 @@ public:
 
     // Bus handshake — subclass populates these in its constructor.
     const std::vector<OutputRef>&  inputs()  const { return inputs_; }
+    // Control-only ordering edges (Tekton runAfter / Dagster Nothing): the stage waits for each producer
+    // to reach Done but takes NO tensor from it. Used where the data is handed over a side-channel (the
+    // SdxlBaseContextRegistry) rather than the bus, so the edge needs gating without a placeholder publish.
+    const std::vector<OutputRef>&  after()   const { return after_; }
     const std::vector<OutputDecl>& outputs() const { return outputs_; }
 
     // Cost (true value; subclass computes from runtime params).
@@ -109,6 +113,7 @@ public:
 
 protected:
     void declare_input(OutputRef ref);
+    void declare_after(OutputRef ref);   // control-only ordering dep (no tensor moved)
     void declare_output(OutputDecl decl);
     void record_running_bytes(std::size_t b) { current_bytes_.store(b); }
 
@@ -121,6 +126,7 @@ private:
     ModelRef        model_;
 
     std::vector<OutputRef>  inputs_;
+    std::vector<OutputRef>  after_;     // control-only ordering deps — gated on producer Done, no bus take
     std::vector<OutputDecl> outputs_;
 
     std::atomic<StageState> state_{StageState::Pending};

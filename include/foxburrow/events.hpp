@@ -235,6 +235,8 @@ struct StageStarted {
     std::string stage_id;
     std::string job_id;
     int         gpu_index;
+    std::string op_tag;   // the stage's op TYPE — the live "Generating->Decoding" label derives from
+                          // this, NOT from parsing stage_id (so positional ids "<job>#<index>" are safe)
 };
 
 // Emitted when a stage loads a model component onto its GPU — surfaced to the bot/web as a

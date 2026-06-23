@@ -4520,9 +4520,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";
-        std::string op = ev.stage_id;
-        if (auto dot = op.find_last_of('.'); dot != std::string::npos)
-            op = op.substr(dot + 1);
+        // The op TYPE rides the event (ev.op_tag) so the live label is independent of the stage_id
+        // FORMAT — positional ids ("<job_id>#<index>") carry no '.'-delimited op to parse.
+        const std::string& op = ev.op_tag;
         // Wire the canonical StageKind (ALL_CAPS) as the live stage label; stage_progress_pct still
         // keys off the raw op tag. The bot/web format the enum for display.
         WSManager::get().broadcast({"jobs", "job:" + ev.job_id},

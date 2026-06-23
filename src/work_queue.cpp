@@ -208,15 +208,17 @@ bool WorkQueue::inputs_satisfied_locked(const Stage& s) const {
 }
 
 void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
-    JobId job_id;
+    JobId       job_id;
+    std::string op_tag;
     {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
         if (it == stages_.end()) return;
         it->second.exec_gpu = gpu_index;   // record the GPU this stage runs on (consumer-locality)
         job_id = it->second.stage->job_id();
+        op_tag = it->second.stage->op_tag();
     }
-    if (bus_) bus_->publish(StageStarted{id, job_id, gpu_index});
+    if (bus_) bus_->publish(StageStarted{id, job_id, gpu_index, op_tag});
 }
 
 int WorkQueue::stage_exec_gpu(const StageId& id) const {

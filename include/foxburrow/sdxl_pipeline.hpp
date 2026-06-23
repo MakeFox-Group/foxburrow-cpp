@@ -157,7 +157,7 @@ public:
     };
 
     // Run JUST the hires VAE encode on the upscaled image. Returns
-    // x_hr on CPU so SdxlDenoiseHiresStage on a different GPU can
+    // x_hr on CPU so SdxlDenoiseStage on a different GPU can
     // `.to(device)`. `upscaled` must already be at hires resolution
     // (run generate_hires_pre first).
     HiresEncodeResult hires_vae_encode_only(const GeneratedImage& upscaled,

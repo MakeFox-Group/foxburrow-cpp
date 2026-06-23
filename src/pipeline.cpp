@@ -489,7 +489,7 @@ struct SdxlSplitDecodeOut {
 // Resume hires path from a precomputed x_hr CPU latent. When set,
 // sdxl_generate_impl's hires block skips the VAE-decode-base + ESRGAN
 // + bicubic + VAE-encode steps and uses this latent directly for
-// noise-add + UNet denoise. Used by SdxlDenoiseHiresStage to consume
+// noise-add + UNet denoise. Used by SdxlDenoiseStage to consume
 // what SdxlVaeEncodeHiresStage produced.
 struct SdxlHiresLatentResume {
     torch::Tensor       x_hr_cpu;       // [1, 4, hr_h/8, hr_w/8]
@@ -1725,7 +1725,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         }
 
         // Phase-split exit: SdxlVaeEncodeHiresStage wants x_hr in CPU
-        // memory to hand off (via StageBus) to SdxlDenoiseHiresStage,
+        // memory to hand off (via StageBus) to SdxlDenoiseStage,
         // potentially on a different GPU. Bail HERE before noise-add.
         if (split_out && split_out->skip_after_hires_encode) {
             split_out->x_hr_pre_noise = x_hr.detach().cpu();
@@ -2605,7 +2605,7 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
 // the VAE encode (matching what generate_hires_post does internally
 // up to and including x_hr = z_scaled), bail before noise-add. Returns
 // the x_hr latent on CPU + the hires dimensions so the downstream
-// SdxlDenoiseHiresStage can resume on a possibly-different GPU.
+// SdxlDenoiseStage can resume on a possibly-different GPU.
 SDXLPipeline::HiresEncodeResult
 SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
                                     const GenerateParams& req)

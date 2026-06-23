@@ -212,7 +212,7 @@ std::size_t activation_bytes_for(int width, int height, double bpp) {
 // EXPECTATIONS.md §1.3:
 //   SdxlTextEncodeStage  → encoded prompts
 //   SdxlInitLatentStage  → init noise / latent
-//   SdxlDenoiseBaseStage → denoised x_final
+//   SdxlDenoiseStage → denoised x_final
 //   SdxlVaeDecodeFinalStage → RGB image
 // followed by the SDXL family FinalizeStage that writes the JobResult.
 //
@@ -367,7 +367,7 @@ public:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         // Run JUST CLIP encoding on THIS GPU. Result moves to CPU
-        // so SdxlDenoiseBaseStage on a possibly-different GPU can
+        // so SdxlDenoiseStage on a possibly-different GPU can
         // .to(its_device). encode_prompts_only unloads CLIPs +
         // emptyCache before returning so the next-stage UNet load
         // on the same GPU isn't blocked.
@@ -380,20 +380,30 @@ private:
     int width_, height_;
 };
 
-class SdxlDenoiseBaseStage : public Stage {
+// ONE denoise stage for both the base pass (txt2img — denoise rolls its own seeded noise) AND the hires
+// refine (img2img / hires-fix — a SUPPLIED vae-encoded latent). The discriminator is latent_ref: present →
+// hires (run hires_denoise_only on ctx->hires_x_pre_noise, consuming the supplied-latent marker); absent →
+// base (generate_base_no_decode rolls noise). Both write x_final to the ctx + publish a marker for the
+// downstream vae_decode. The op_tag carries the base/hires split (sdxl_denoise_base / sdxl_denoise_hires)
+// so queue_stages timing AND the live label stay exactly as before — stage_kind_from_op_tag strips the
+// family prefix and maps each — with no runtime kind override needed (hires is known at decompose time,
+// unlike the VRAM-driven VAE_DECODE_TILED).
+class SdxlDenoiseStage : public Stage {
 public:
-    SdxlDenoiseBaseStage(JobId jid, SchedulingClass sc, ModelRef m,
-                         OutputRef te_ref, int consumers,
-                         int width, int height)
-        : Stage(jid, "sdxl_denoise_base",
+    SdxlDenoiseStage(JobId jid, SchedulingClass sc, ModelRef m,
+                     OutputRef te_ref, std::optional<OutputRef> latent_ref,
+                     int consumers, int width, int height)
+        : Stage(jid, latent_ref ? "sdxl_denoise_hires" : "sdxl_denoise_base",
                 sc, std::move(m)),
-          width_(width), height_(height)
+          width_(width), height_(height), hires_(latent_ref.has_value())
     {
-        // Order AFTER text_encode (control-only): denoise rolls its own seeded noise and reads the encoded
-        // prompts from the side-channel ctx, so nothing rides the bus from text_encode. We DO publish our
-        // x_final marker so vae_decode (a real stage handoff) wakes — kSlotSdxlXFinal stays a bus edge.
+        // The supplied vae-encoded latent (from vae_encode_hires) is a real bus data input — its presence
+        // is what makes this the hires pass. text_encode is always a control-only `after` edge (denoise
+        // reuses ctx->encoded; nothing rides the bus from it). We publish an x_final marker so the
+        // downstream vae_decode (a real stage handoff) wakes.
+        if (latent_ref) declare_input(*latent_ref);
         declare_after(te_ref);
-        declare_output({kSlotSdxlXFinal, consumers});
+        declare_output({kSlotSdxlXFinal, consumers});   // == kSlotImageBytes == 0; vae_decode takes slot 0
     }
     StageRole role() const override { return StageRole::Denoise; }
     std::size_t footprint_pixels() const override {
@@ -401,27 +411,39 @@ public:
              * static_cast<std::size_t>(std::max(0, height_));
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
+        // UNet + activations at this pass's resolution. CLIPs are NOT counted: the denoise reservation
+        // keeps only {UNet}, so the CLIPs used by a local re-encode are evicted before the activation peak.
         return kSdxlUnetWeightsBytes
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
-        // No bus take: text_encode is a control-only `after` edge (gated on its Done state, no tensor).
+        if (!inputs().empty())   // consume the supplied-latent marker (vae_encode_hires), hires only
+            (void)bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, torch::kCPU);
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
-        // Pick up the encoded prompts from TextEncode (CPU tensors)
-        // if populated; the .to(device) inside sdxl_generate_impl
-        // moves them onto this denoise GPU. Empty encoded → regional
-        // or CLIP-LoRA path; DenoiseBase re-encodes locally.
+        // Reuse the prompts SdxlTextEncodeStage produced (CPU tensors; .to(device) inside the pipeline).
+        // Empty encoded → regional / CLIP-LoRA path re-encodes locally.
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
         const SDXLPipeline::EncodedPrompts* pre =
             ctx->encoded.pos_sequence.defined() ? &ctx->encoded : nullptr;
-        auto pd = pipe->generate_base_no_decode(req, pre);
-        ctx->x_final  = pd.x_final;
-        ctx->width    = pd.width;
-        ctx->height   = pd.height;
+        if (hires_) {
+            // Hires refine: noise-add + UNet denoise on the SUPPLIED upscaled+encoded latent (x_hr). The
+            // ctx x_final/width/height are overwritten with the post-hires result for the final decode.
+            auto pd = pipe->hires_denoise_only(ctx->hires_x_pre_noise,
+                                               ctx->hires_width, ctx->hires_height, req, pre);
+            ctx->x_final = pd.x_final;
+            ctx->width   = pd.width;
+            ctx->height  = pd.height;
+        } else {
+            // Base: roll seeded noise + UNet denoise (no decode here — vae_decode is its own stage).
+            auto pd = pipe->generate_base_no_decode(req, pre);
+            ctx->x_final = pd.x_final;
+            ctx->width   = pd.width;
+            ctx->height  = pd.height;
+        }
         ctx->produced = true;
         bus.publish(id(), kSlotSdxlXFinal,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
@@ -430,6 +452,7 @@ public:
     }
 private:
     int width_, height_;
+    bool hires_;
 };
 
 // ONE final-decode stage for both the base decode (non-hires final, or the base->ESRGAN feed inside a
@@ -443,9 +466,8 @@ public:
     SdxlVaeDecodeFinalStage(JobId jid, SchedulingClass sc, ModelRef m,
                             OutputRef dep_ref, int consumers,
                             int width, int height,
-                            int out_slot = kSlotSdxlImage, bool /*hires*/ = false)
-        // id is positional now; the base/hires instances are distinguished by their index, not a suffix.
-        // (The unused hires flag + the call-site arg are removed in the denoise-collapse step.)
+                            int out_slot = kSlotSdxlImage)
+        // id is positional now; the base + hires decode instances are simply different indices in the DAG.
         : Stage(jid, "sdxl_vae_decode_final", sc, std::move(m)),
           out_slot_(out_slot), width_(width), height_(height)
     {
@@ -589,7 +611,7 @@ private:
 
 // EXPECTATIONS.md §1.3 SdxlVaeEncodeHiresStage. Now runs JUST the
 // VAE-encode on the upscaled image (via SDXLPipeline::hires_vae_encode_only)
-// and hands x_hr off to SdxlDenoiseHiresStage on a possibly-different
+// and hands x_hr off to SdxlDenoiseStage on a possibly-different
 // GPU through SdxlBaseContext.
 class SdxlVaeEncodeHiresStage : public Stage {
 public:
@@ -623,75 +645,6 @@ public:
         ctx->hires_x_pre_noise = enc.x_hr_pre_noise;
         ctx->hires_width       = enc.hr_width;
         ctx->hires_height      = enc.hr_height;
-        bus.publish(id(), kSlotImageBytes,
-                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
-                    g.device());
-        set_state(StageState::Done);
-    }
-private:
-    int width_, height_;
-};
-
-// EXPECTATIONS.md §1.3 SdxlDenoiseHiresStage. Runs JUST the noise-add
-// + UNet hires denoise loop via SDXLPipeline::hires_denoise_only.
-// Consumes x_hr from upstream VaeEncodeHires via SdxlBaseContext;
-// publishes x_final into ctx for VaeDecodeFinalHires.
-class SdxlDenoiseHiresStage : public Stage {
-public:
-    SdxlDenoiseHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
-                          OutputRef img_ref, OutputRef te_ref, int consumers,
-                          int hires_width, int hires_height)
-        : Stage(jid, "sdxl_denoise_hires",
-                sc, std::move(m)),
-          width_(hires_width), height_(hires_height)
-    {
-        declare_input(img_ref);
-        // Control-only edge to text_encode: hires denoise reuses ctx->encoded, so text_encode must be Done
-        // first. In the enhance DAG text_encode is a parallel root (no bus chain leads here from it), so this
-        // edge is the only thing ordering it before us.
-        declare_after(te_ref);
-        declare_output({kSlotImageBytes, consumers});
-    }
-    StageRole role() const override { return StageRole::Denoise; }
-    std::size_t footprint_pixels() const override {
-        return static_cast<std::size_t>(std::max(0, width_))
-             * static_cast<std::size_t>(std::max(0, height_));
-    }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // UNet + activations at hires resolution. CLIPs are NOT counted:
-        // the denoise reservation keeps only {UNet} (ensure_vram_for_stage),
-        // so the CLIPs used by the local re-encode are evicted before the
-        // UNet activation peak — exactly like the base denoise stage. Adding
-        // them here over-counted by ~1.7 GiB and (with the old 2× peak)
-        // pushed a perfectly-runnable 2048² hires past the 16 GiB card.
-        return kSdxlUnetWeightsBytes
-             + activation_bytes_for(width_, height_,
-                                    kSdxlActivationBytesPerPixel);
-    }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
-        (void)bus.take(inputs()[0].producer_stage_id,
-                       inputs()[0].slot, torch::kCPU);
-        auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
-        auto* pipe = ensure_sdxl_pipeline_for(g, req);
-        auto ctx = SdxlBaseContextRegistry::instance()
-                       .get_or_create(job_id());
-        // Reuse encoded prompts produced by SdxlTextEncodeStage at
-        // the start of the chain. Hires denoise needs the same
-        // positive/negative for cross-attention; re-encoding here
-        // would waste ~200-500 ms of CLIP work per request.
-        const SDXLPipeline::EncodedPrompts* pre =
-            ctx->encoded.pos_sequence.defined() ? &ctx->encoded : nullptr;
-        auto pd = pipe->hires_denoise_only(ctx->hires_x_pre_noise,
-                                            ctx->hires_width,
-                                            ctx->hires_height, req, pre);
-        // Overwrite x_final + width/height with the HIRES result so
-        // VaeDecodeFinalHires (which calls vae_decode_x_final) sees
-        // the post-hires latent + dimensions.
-        ctx->x_final = pd.x_final;
-        ctx->width   = pd.width;
-        ctx->height  = pd.height;
-        ctx->produced = true;
         bus.publish(id(), kSlotImageBytes,
                     torch::zeros({1}, torch::TensorOptions().device(g.device())),
                     g.device());
@@ -804,9 +757,9 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         const int te = push(std::make_shared<SdxlTextEncodeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
             /*consumers=*/1, w, h, prep_ref));
-        const int dn = push(std::make_shared<SdxlDenoiseBaseStage>(
+        const int dn = push(std::make_shared<SdxlDenoiseStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            OutputRef{te, kSlotSdxlPrompts}, /*consumers=*/1, w, h));
+            OutputRef{te, kSlotSdxlPrompts}, /*latent=*/std::nullopt, /*consumers=*/1, w, h));
         const int vd = push(std::make_shared<SdxlVaeDecodeFinalStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
             OutputRef{dn, kSlotSdxlXFinal}, /*consumers=*/1, w, h));
@@ -841,15 +794,15 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             OutputRef{esrgan, kSlotImageBytes},
             /*consumers=*/1, hw, hh));
         // denoise_hires carries the control `after` edge to text_encode (it reuses ctx->encoded).
-        const int dnh = push(std::make_shared<SdxlDenoiseHiresStage>(
+        const int dnh = push(std::make_shared<SdxlDenoiseStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-            OutputRef{veh, kSlotImageBytes},
             OutputRef{te, kSlotSdxlPrompts},
+            /*latent=*/OutputRef{veh, kSlotImageBytes},
             /*consumers=*/1, hw, hh));
         const int vdf = push(std::make_shared<SdxlVaeDecodeFinalStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
             OutputRef{dnh, kSlotImageBytes},
-            /*consumers=*/1, hw, hh, kSlotImageBytes, /*hires=*/true));
+            /*consumers=*/1, hw, hh, kSlotImageBytes));
         push(std::make_shared<SdxlFinalizeStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
             OutputRef{vdf, kSlotImageBytes}));
@@ -872,10 +825,10 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const int te = push(std::make_shared<SdxlTextEncodeStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
         /*consumers=*/1, w, h, prep_ref));
-    // init_latent folded into denoise_base (see the no-hires path) — denoise orders after text_encode.
-    const int dn = push(std::make_shared<SdxlDenoiseBaseStage>(
+    // init_latent folded into the base denoise (see the no-hires path) — denoise orders after text_encode.
+    const int dn = push(std::make_shared<SdxlDenoiseStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-        OutputRef{te, kSlotSdxlPrompts}, /*consumers=*/1, w, h));
+        OutputRef{te, kSlotSdxlPrompts}, /*latent=*/std::nullopt, /*consumers=*/1, w, h));
     const int vd = push(std::make_shared<SdxlVaeDecodeFinalStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
         OutputRef{dn, kSlotSdxlXFinal}, /*consumers=*/1, w, h));
@@ -892,15 +845,15 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // denoise_hires carries the control `after` edge to text_encode (it reuses ctx->encoded); redundant
     // with the transitive base-chain ordering here, but it makes the prompt dependency explicit + matches
     // the enhance DAG where text_encode is a parallel root.
-    const int dnh = push(std::make_shared<SdxlDenoiseHiresStage>(
+    const int dnh = push(std::make_shared<SdxlDenoiseStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-        OutputRef{veh, kSlotImageBytes},
         OutputRef{te, kSlotSdxlPrompts},
+        /*latent=*/OutputRef{veh, kSlotImageBytes},
         /*consumers=*/1, hw, hh));
     const int vdf = push(std::make_shared<SdxlVaeDecodeFinalStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
         OutputRef{dnh, kSlotImageBytes},
-        /*consumers=*/1, hw, hh, kSlotImageBytes, /*hires=*/true));
+        /*consumers=*/1, hw, hh, kSlotImageBytes));
     push(std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{vdf, kSlotImageBytes}));

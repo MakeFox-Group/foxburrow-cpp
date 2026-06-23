@@ -9,7 +9,6 @@
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/job.hpp"
-#include "foxburrow/stage.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 
@@ -17,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <span>
 #include <stdexcept>
 
@@ -284,25 +284,59 @@ private:
     std::unordered_map<JobId, std::shared_ptr<SdxlBaseContext>> ctxs_;
 };
 
-constexpr int kSlotSdxlPrompts  = 0;
-constexpr int kSlotSdxlLatent   = 0;
-constexpr int kSlotSdxlXFinal   = 0;
-constexpr int kSlotSdxlImage    = 0;
+constexpr int kSlotSdxlPrompts   = 0;
+constexpr int kSlotSdxlLatent    = 0;
+constexpr int kSlotSdxlXFinal    = 0;
+constexpr int kSlotSdxlImage     = 0;
+constexpr int kSlotSdxlBakeReady = 0;
+
+// CPU-only LoRA host-bake, run as a DAG-ROOT prep stage AHEAD of text_encode for baked-LoRA jobs.
+// It NEVER touches the GPU (g is ignored): the bake is pure CPU and lands the baked SDXLCheckpoint in
+// the cache under the same composite key text_encode's prepare_pipeline_for_generate looks up, so the
+// GPU chain hits it warm — byte-identical output. classify_stage routes it to StageRole::Prep, the
+// bounded off-GPU bake lane, so the home card reads Idle during the bake and the scheduler fills it.
+class SdxlBakePrepStage : public Stage {
+public:
+    SdxlBakePrepStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid + ".bake_prep", jid, "sdxl_bake", sc, std::move(m))
+    {
+        declare_output({kSlotSdxlBakeReady, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::size_t footprint_pixels() const override { return 0; }
+    void run(Gpu&, foxburrow::StageBus& bus) override {
+        auto gj  = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        if (auto* disp = dispatcher_for_generate())
+            disp->bake_loras_for(req);   // CPU resolve + host-bake into the SDXLCheckpoint cache
+        bus.publish(id(), kSlotSdxlBakeReady,
+                    torch::zeros({1}, torch::TensorOptions().device(torch::kCPU)),
+                    torch::kCPU);
+        set_state(StageState::Done);
+    }
+};
 
 class SdxlTextEncodeStage : public Stage {
 public:
     SdxlTextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m,
-                        int consumers, int width, int height)
+                        int consumers, int width, int height,
+                        std::optional<OutputRef> prep_ref = std::nullopt)
         : Stage(jid + ".text_encode", jid, "sdxl_text_encode",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
+        // Baked-LoRA jobs root the DAG at the off-GPU bake prep stage: declare it as our input so the
+        // whole GPU chain stays Pending until the CPU bake lands the baked checkpoint (ordering only).
+        if (prep_ref) declare_input(*prep_ref);
         declare_output({kSlotSdxlPrompts, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kSdxlClipBothWeightsBytes;
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
+        if (!inputs().empty())
+            (void)bus.take(inputs()[0].producer_stage_id,
+                           inputs()[0].slot, torch::kCPU);
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
@@ -708,6 +742,16 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::SDXL, sk, label};
     };
+    // Baked-LoRA jobs get a DAG-root off-GPU bake prep stage; text_encode declares_input on it so the
+    // GPU chain waits for the CPU bake. Clean (no-LoRA) jobs skip it entirely → byte-identical DAG.
+    const bool baked = !g.params().loras.empty();
+    std::shared_ptr<SdxlBakePrepStage> prep;
+    std::optional<OutputRef> prep_ref;
+    if (baked) {
+        prep = std::make_shared<SdxlBakePrepStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1);
+        prep_ref = OutputRef{prep->id(), kSlotSdxlBakeReady};
+    }
     const bool hires = g.params().hires_upscale > 1.001;
     // Enhance = hires applied to a SUPPLIED image: the input IS the base, so
     // there's no base generation — decode it, ESRGAN-upscale, hires-refine.
@@ -739,7 +783,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         // after text_encode. Zero pixel change.
         auto te = std::make_shared<SdxlTextEncodeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
-            /*consumers=*/1, w, h);
+            /*consumers=*/1, w, h, prep_ref);
         auto dn = std::make_shared<SdxlDenoiseBaseStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
             OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1, w, h);
@@ -749,6 +793,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         auto fin = std::make_shared<SdxlFinalizeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
             OutputRef{vd->id(), kSlotSdxlImage});
+        if (baked) return {prep, te, dn, vd, fin};
         return {te, dn, vd, fin};
     }
 
@@ -761,7 +806,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         // ctx->encoded); the source stage orders after it.
         auto te = std::make_shared<SdxlTextEncodeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
-            /*consumers=*/1, w, h);
+            /*consumers=*/1, w, h, prep_ref);
         auto src = std::make_shared<SdxlEnhanceSourceStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
             OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1);
@@ -787,6 +832,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
             OutputRef{vdf->id(), kSlotImageBytes});
         std::vector<std::shared_ptr<Stage>> out;
+        if (baked) out.push_back(prep);
         out.push_back(te);
         out.push_back(src);
         out.push_back(esrgan);
@@ -812,7 +858,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // tensors).
     auto te = std::make_shared<SdxlTextEncodeStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
-        /*consumers=*/1, w, h);
+        /*consumers=*/1, w, h, prep_ref);
     // init_latent folded into denoise_base (see the no-hires path) — denoise orders after text_encode.
     auto dn = std::make_shared<SdxlDenoiseBaseStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
@@ -841,6 +887,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto fin = std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{vdf->id(), kSlotImageBytes});
+    if (baked) return {prep, te, dn, vd, esrgan, veh, dnh, vdf, fin};
     return {te, dn, vd, esrgan, veh, dnh, vdf, fin};
 }
 

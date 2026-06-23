@@ -141,6 +141,11 @@ public:
     Pipeline* prepare_pipeline_for_generate(int worker_index,
                                             GenerateParams& req);
 
+    // CPU-only resolve + SDXL LoRA host-bake into the SDXLCheckpoint cache, run by the off-GPU bake prep
+    // stage (StageRole::Prep) AHEAD of text_encode so the card isn't held Busy during the bake. Warms the
+    // SAME cache key prepare_pipeline_for_generate looks up. No-op for non-SDXL / no-LoRA requests.
+    void bake_loras_for(GenerateParams& req);
+
     // Per-GPU status snapshot for the /gpus endpoint.
     struct WorkerStatus {
         // One resident model entry — synthesised from the VRAMRegistry.
@@ -278,6 +283,20 @@ public:
     VRAMRegistry* vram_registry(int worker_index);
 
 private:
+    // SDXL baked-LoRA variant helpers, SHARED by prepare_pipeline_for_generate (inline GPU bake) and
+    // bake_loras_for (off-GPU prep-stage bake) so the cache key / clean-load path can never drift.
+    std::filesystem::path sdxl_baked_key_path(
+        const std::filesystem::path& base_path,
+        const std::vector<LoraRequest>& loras) const;
+    Cache<SDXLCheckpoint>::Loader make_clean_sdxl_loader(
+        std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae);
+    std::shared_ptr<const SDXLCheckpoint> bake_sdxl_variant(
+        const std::filesystem::path& base_path,
+        Cache<SDXLCheckpoint>::Loader clean_loader,
+        std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
+        const std::vector<LoraRequest>& loras,
+        torch::Device bake_dev);
+
     struct Worker {
         Worker(int idx, torch::Device d, GpuConfig g, Dispatcher* p)
             : index(idx), device(d), gpu(std::move(g)),

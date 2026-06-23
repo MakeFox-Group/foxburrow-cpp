@@ -950,6 +950,131 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
 }  // namespace
 
+// Composite cache key for the SDXL baked-LoRA variant of `base_path` + this `loras` stack. The stack is
+// encoded as a synthetic parent-dir component ("#bake=xxxxxxxx") so key.stem() stays the real checkpoint
+// stem (on_evict mapping). SHARED by prepare_pipeline_for_generate (inline GPU bake) and bake_loras_for
+// (off-GPU prep-stage bake) so the key can NEVER drift — a mismatch would make the prep bake invisible
+// to text_encode and re-bake it inline.
+std::filesystem::path Dispatcher::sdxl_baked_key_path(
+    const std::filesystem::path& base_path,
+    const std::vector<LoraRequest>& loras) const
+{
+    const std::string stem = base_path.stem().string();
+    const std::string lbl  = baked_label(stem, canonical_stack_sig(loras));
+    const std::string tag  = lbl.substr(stem.size());   // "#bake=xxxxxxxx"
+    return base_path.parent_path() / tag / base_path.filename();
+}
+
+// Clean (unbaked) SDXLCheckpoint loader for `base_path` — used directly and as the bake source. Captures
+// by value (outlives the caller's scope). SHARED so the clean-load path (payload cache, embedded-VAE
+// decision) can't diverge between the inline and prep-stage bake paths.
+Cache<SDXLCheckpoint>::Loader Dispatcher::make_clean_sdxl_loader(
+    std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae)
+{
+    return [this, base_path, target_dtype, want_embedded_vae](
+               Cache<SDXLCheckpoint>::GateRelease release_gate) {
+        // §7.6.2 read persisted per-component payloads from the .fpcache so a cold reload / restart skips
+        // recomputation; persist on a miss.
+        SDXLCheckpointPayloads cached =
+            read_cached_payloads(*registry_, base_path, target_dtype);
+        const bool had = cached.complete();
+        auto ck = std::make_shared<const SDXLCheckpoint>(
+            load_sdxl_checkpoint(base_path, target_dtype, want_embedded_vae,
+                                 std::move(release_gate),
+                                 had ? &cached : nullptr));
+        // Persist on a miss OR when this load materialised an embedded VAE the cache lacked — else the VAE
+        // payload would recompute on every load forever (#14/#15). persist is idempotent.
+        if (!had || (ck->vae_payload.valid() && !cached.vae.valid()))
+            persist_payloads(*registry_, base_path, target_dtype, *ck);
+        return ck;
+    };
+}
+
+// Build (or hit cache for) the SDXL baked-LoRA variant. `bake_dev` = where the merge matmuls run (the
+// worker GPU for the inline path, kCPU for the off-GPU prep lane). SHARED key (sdxl_baked_key_path) so
+// text_encode's prepare hits this variant WARM. The nested clean load takes its own single-flight latch.
+std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
+    const std::filesystem::path& base_path,
+    Cache<SDXLCheckpoint>::Loader clean_loader,
+    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
+    const std::vector<LoraRequest>& loras,
+    torch::Device bake_dev)
+{
+    auto* ckpt_cache = sdxl_ckpt_cache_.get();
+    const std::filesystem::path key_path = sdxl_baked_key_path(base_path, loras);
+    const std::string sig = canonical_stack_sig(loras);
+    std::string lora_names;                // names the BAKE_LORA timing row
+    for (const auto& l : loras)
+        lora_names += (lora_names.empty() ? "" : ", ") + l.name;
+    return ckpt_cache->get_or_load(
+        key_path,
+        [ckpt_cache, base_path, clean_loader, stack, sig, bake_dev, lora_names](
+                Cache<SDXLCheckpoint>::GateRelease release_gate) {
+            release_gate();    // nested clean load takes its own gate
+            auto clean = ckpt_cache->get_or_load(base_path, clean_loader);
+            // Time the host-bake: a LOAD_LORA row (the delta READ — page-fault + H2D in mat()'s .to(dev),
+            // accrued via the read gate) and a BAKE_LORA row (the MERGE math), billed out of the
+            // triggering stage's compute. On the bake thread.
+            LoraBakeScope bake_scope(lora_names);
+            return std::make_shared<const SDXLCheckpoint>(
+                bake_loras_into_weights(*clean, stack, sig, bake_dev));
+        },
+        /*ephemeral=*/true);   // baked variants evict before clean checkpoints
+}
+
+// CPU-only resolve + SDXL LoRA host-bake into the SDXLCheckpoint cache, run by the off-GPU bake prep
+// stage AHEAD of text_encode. Mirrors prepare_pipeline_for_generate's SDXL baked path (same resolve,
+// shared key + clean loader + bake helper) but bakes on the CPU and does NOT build the pipeline/bundle or
+// touch any GPU — text_encode's prepare later hits the warm variant. No-op for non-SDXL / no-LoRA jobs.
+void Dispatcher::bake_loras_for(GenerateParams& req)
+{
+    std::string model_name = req.model;
+    if (model_name.empty()) {
+        auto names = registry_->checkpoint_names();
+        if (names.empty()) return;     // nothing to bake; text_encode will surface the error
+        model_name = names.front();
+    }
+    auto entry = registry_->find_checkpoint(model_name);
+    if (!entry) return;
+    if (entry->status == HashStatus::Pending || entry->status == HashStatus::Hashing) {
+        registry_->prioritize(entry->path);
+        auto e2 = registry_->await_ready(entry->path, std::chrono::minutes(5));
+        if (e2) entry = std::move(e2);
+    }
+    if (entry->status != HashStatus::Ready) return;
+    if (family_of(entry->kind) != ModelFamily::SDXL || req.loras.empty()) return;
+
+    // Resolve the LoRA stack (mirrors prepare's resolve loop; cached_open only mmaps + parses the header).
+    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack;
+    for (const auto& lreq : req.loras) {
+        auto le = registry_->find_lora(lreq.name);
+        if (!le) throw std::runtime_error("unknown lora: " + lreq.name);
+        if (le->status == HashStatus::Pending || le->status == HashStatus::Hashing) {
+            registry_->prioritize(le->path);
+            auto le2 = registry_->await_ready(le->path, std::chrono::minutes(2));
+            if (le2) le = std::move(le2);
+        }
+        if (le->status != HashStatus::Ready)
+            throw std::runtime_error("lora not ready: " + lreq.name);
+        if (!le->lora_arch.empty() && le->lora_arch != "sdxl")
+            throw std::runtime_error("lora '" + lreq.name + "' arch=" + le->lora_arch + " != sdxl");
+        stack.emplace_back(cached_open(*lora_cache_, le->path), lreq.scale);
+    }
+
+    // want_embedded_vae mirrors prepare's decision; the clean checkpoint is cached by base_path, so the
+    // first loader (this one or prepare's, whichever wins) fixes it from the same req fields.
+    const std::string& req_vae = req.vae_override;
+    std::string chosen = (req_vae == "embedded") ? std::string{}
+                       : !req_vae.empty()         ? req_vae
+                                                  : config_.vae_sdxl_default;
+    const bool want_embedded_vae = chosen.empty();
+
+    const std::filesystem::path base_path = entry->path;
+    auto clean_loader = make_clean_sdxl_loader(base_path, config_.inference_dtype, want_embedded_vae);
+    // Bake on the CPU (Broadwell prod fp32 is the fast path; the whole fleet emulates bf16 ~10x slower).
+    (void)bake_sdxl_variant(base_path, clean_loader, stack, req.loras, torch::kCPU);
+}
+
 Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                                                     GenerateParams& req)
 {
@@ -1136,61 +1261,17 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         const auto target_dtype = config_.inference_dtype;
         auto* ckpt_cache = sdxl_ckpt_cache_.get();
         const std::filesystem::path base_path = entry->path;
-        // Clean (unbaked) checkpoint loader — reused directly and as the source
-        // for a baked variant. Captures by value (outlives this call's scope).
+        // Clean (unbaked) checkpoint loader — used directly and as the bake source (shared helper so the
+        // inline and prep-stage bake paths can't diverge on payloads / embedded-VAE choice).
         Cache<SDXLCheckpoint>::Loader clean_loader =
-            [this, base_path, target_dtype, want_embedded_vae](
-                Cache<SDXLCheckpoint>::GateRelease release_gate) {
-                // §7.6.2 read persisted per-component payloads from the .fpcache so a
-                // cold reload / restart skips recomputation; persist on a miss.
-                SDXLCheckpointPayloads cached =
-                    read_cached_payloads(*registry_, base_path, target_dtype);
-                const bool had = cached.complete();
-                auto ck = std::make_shared<const SDXLCheckpoint>(
-                    load_sdxl_checkpoint(base_path, target_dtype, want_embedded_vae,
-                                         std::move(release_gate),
-                                         had ? &cached : nullptr));
-                // Persist on a cache miss OR when this load materialised an embedded VAE
-                // the cache lacked (the trio was cached without it) — else the VAE payload
-                // would recompute on every load forever (#14/#15). persist is idempotent.
-                if (!had || (ck->vae_payload.valid() && !cached.vae.valid()))
-                    persist_payloads(*registry_, base_path, target_dtype, *ck);
-                return ck;
-            };
+            make_clean_sdxl_loader(base_path, target_dtype, want_embedded_vae);
         if (!req.resolved_loras.empty()) {
-            // Baked path. Composite cache key encodes the stack as a synthetic
-            // parent-dir component so key.stem() stays the real checkpoint stem
-            // (on_evict mapping). The loader fetches the clean checkpoint (same
-            // cache, bare-path key → separate single-flight latch, no
-            // re-entrancy), then host-bakes.
-            const std::string sig  = canonical_stack_sig(req.loras);
-            const std::string stem = base_path.stem().string();
-            const std::string lbl  = baked_label(stem, sig);
-            const std::string tag  = lbl.substr(stem.size());   // "#bake=xxxxxxxx"
-            const std::filesystem::path key_path =
-                base_path.parent_path() / tag / base_path.filename();
-            auto stack = req.resolved_loras;       // by value for the loader
-            const torch::Device bake_dev = w->device;   // bake matmuls run on this GPU
-            std::string lora_names;                // names the BAKE_LORA timing row
-            for (const auto& l : req.loras)
-                lora_names += (lora_names.empty() ? "" : ", ") + l.name;
-            bundle.sdxl_ckpt = ckpt_cache->get_or_load(
-                key_path,
-                [ckpt_cache, base_path, clean_loader, stack, sig, bake_dev, lora_names](
-                        Cache<SDXLCheckpoint>::GateRelease release_gate) {
-                    release_gate();    // nested clean load takes its own gate
-                    auto clean = ckpt_cache->get_or_load(base_path, clean_loader);
-                    // Time the host-bake, split into a LOAD_LORA row (the delta READ — page-fault + H2D
-                    // in mat()'s .to(dev), accrued via the read gate) and a BAKE_LORA row (the remaining
-                    // MERGE math), both named by the LoRA stack + billed out of the triggering stage's
-                    // compute. On the stage thread.
-                    LoraBakeScope bake_scope(lora_names);
-                    return std::make_shared<const SDXLCheckpoint>(
-                        bake_loras_into_weights(*clean, stack, sig, bake_dev));
-                },
-                /*ephemeral=*/true);   // baked variants evict before clean checkpoints
-            // Deltas are pre-merged into this variant → the pipeline must NOT
-            // re-apply them at-output.
+            // Baked path via the shared helper. For an inline gen the bake runs here on w->device; for a
+            // baked-LoRA job the off-GPU prep stage already warmed this EXACT key on the CPU bake lane, so
+            // this is a cache hit.
+            bundle.sdxl_ckpt = bake_sdxl_variant(
+                base_path, clean_loader, req.resolved_loras, req.loras, w->device);
+            // Deltas are pre-merged into this variant → the pipeline must NOT re-apply them at-output.
             req.resolved_loras.clear();
         } else {
             bundle.sdxl_ckpt = ckpt_cache->get_or_load(base_path, clean_loader);

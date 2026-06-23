@@ -26,10 +26,11 @@ using namespace foxburrow;
 
 class FakeStage : public Stage {
 public:
-    FakeStage(StageId id, JobId job, OpTag op,
+    // id is NOT passed — it's minted positionally by admit_stage_dag (job_id + "#" + index).
+    FakeStage(JobId job, OpTag op,
               std::vector<OutputRef> ins = {},
               std::vector<OutputDecl> outs = {})
-        : Stage(std::move(id), std::move(job), std::move(op),
+        : Stage(std::move(job), std::move(op),
                 SchedulingClass::Generate,
                 ModelRef{ModelFamily::SDXL,
                          ModelSubkind::SdxlUnet, "fake"}) {
@@ -50,12 +51,12 @@ public:
         decompose(const Job& job, const StageDecomposerCtx&) override {
         std::vector<std::shared_ptr<Stage>> out;
         out.push_back(std::make_shared<FakeStage>(
-            job.id() + ".a", job.id(), "a",
+            job.id(), "a",
             std::vector<OutputRef>{},
             std::vector<OutputDecl>{{0, 1}}));
         out.push_back(std::make_shared<FakeStage>(
-            job.id() + ".b", job.id(), "b",
-            std::vector<OutputRef>{{job.id() + ".a", 0}},
+            job.id(), "b",
+            std::vector<OutputRef>{{/*producer_index=*/0, /*slot=*/0}},
             std::vector<OutputDecl>{{0, 0}}));
         return out;
     }
@@ -94,12 +95,12 @@ void test_admit_stage_dag_promotes_input_less() {
     auto& q = WorkQueue::instance();
 
     auto sA = std::make_shared<FakeStage>(
-        "j1.a", "j1", "a",
+        "j1", "a",
         std::vector<OutputRef>{},
         std::vector<OutputDecl>{{0, 1}});
     auto sB = std::make_shared<FakeStage>(
-        "j1.b", "j1", "b",
-        std::vector<OutputRef>{{"j1.a", 0}},
+        "j1", "b",
+        std::vector<OutputRef>{{/*producer_index=*/0, 0}},
         std::vector<OutputDecl>{});
 
     q.admit_stage_dag("j1", {sA, sB});
@@ -109,7 +110,7 @@ void test_admit_stage_dag_promotes_input_less() {
 
     auto ready = q.ready_stages();
     EXPECT(ready.size() == 1);
-    EXPECT(ready[0]->id() == "j1.a");
+    EXPECT(ready[0]->id() == "j1#0");
 }
 
 void test_on_stage_complete_promotes_downstream() {
@@ -117,14 +118,14 @@ void test_on_stage_complete_promotes_downstream() {
     auto& q = WorkQueue::instance();
 
     auto sA = std::make_shared<FakeStage>(
-        "j2.a", "j2", "a",
+        "j2", "a",
         std::vector<OutputRef>{}, std::vector<OutputDecl>{{0, 1}});
     auto sB = std::make_shared<FakeStage>(
-        "j2.b", "j2", "b",
-        std::vector<OutputRef>{{"j2.a", 0}}, std::vector<OutputDecl>{});
+        "j2", "b",
+        std::vector<OutputRef>{{/*producer_index=*/0, 0}}, std::vector<OutputDecl>{});
     q.admit_stage_dag("j2", {sA, sB});
 
-    q.on_stage_complete("j2.a");
+    q.on_stage_complete("j2#0");
     EXPECT(sA->state() == StageState::Done);
     EXPECT(sB->state() == StageState::Ready);
 }
@@ -137,14 +138,14 @@ void test_on_stage_failed_cascades() {
     q.submit(j);
 
     auto sA = std::make_shared<FakeStage>(
-        "g1.a", "g1", "a", std::vector<OutputRef>{},
+        "g1", "a", std::vector<OutputRef>{},
         std::vector<OutputDecl>{{0, 1}});
     auto sB = std::make_shared<FakeStage>(
-        "g1.b", "g1", "b",
-        std::vector<OutputRef>{{"g1.a", 0}}, std::vector<OutputDecl>{});
+        "g1", "b",
+        std::vector<OutputRef>{{/*producer_index=*/0, 0}}, std::vector<OutputDecl>{});
     q.admit_stage_dag("g1", {sA, sB});
 
-    q.on_stage_failed("g1.a", "boom");
+    q.on_stage_failed("g1#0", "boom");
     EXPECT(sA->state() == StageState::Failed);
     EXPECT(sB->state() == StageState::Failed);
     EXPECT(j->state() == JobState::Failed);
@@ -162,8 +163,9 @@ void test_pipeline_registry_dispatch() {
     StageDecomposerCtx ctx{g->id(), g->sched_class()};
     auto stages = g->decompose(ctx);
     EXPECT(stages.size() == 2);
-    EXPECT(stages[0]->id() == "g2.a");
-    EXPECT(stages[1]->id() == "g2.b");
+    // ids are minted positionally at admit, not at decompose — verify the output by op_tag instead.
+    EXPECT(stages[0]->op_tag() == "a");
+    EXPECT(stages[1]->op_tag() == "b");
 }
 
 void test_generate_job_throws_without_pipeline() {
@@ -185,7 +187,7 @@ void test_cancel_marks_job_and_stages() {
     q.submit(j);
 
     auto sA = std::make_shared<FakeStage>(
-        "g4.a", "g4", "a", std::vector<OutputRef>{},
+        "g4", "a", std::vector<OutputRef>{},
         std::vector<OutputDecl>{{0, 1}});
     q.admit_stage_dag("g4", {sA});
     q.cancel("g4");

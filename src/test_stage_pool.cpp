@@ -26,8 +26,8 @@ using namespace foxburrow;
 
 class FakeStage : public Stage {
 public:
-    FakeStage(StageId id, JobId job, OpTag op)
-        : Stage(std::move(id), std::move(job), std::move(op),
+    FakeStage(JobId job, OpTag op)
+        : Stage(std::move(job), std::move(op),
                 SchedulingClass::Generate,
                 ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlUnet, "fake"}) {}
     std::size_t expected_vram_cost(const Gpu&) const override { return 1024 * 1024; }
@@ -35,7 +35,11 @@ public:
 };
 
 std::shared_ptr<Stage> mk(const std::string& id, const std::string& job, const std::string& op) {
-    return std::make_shared<FakeStage>(id, job, op);
+    // admit_stage_dag mints positional ids in production; these ReadyPool tests assign explicit ids
+    // (they claim/withdraw by id) via the engine-only set_id.
+    auto s = std::make_shared<FakeStage>(job, op);
+    s->set_id(id);
+    return s;
 }
 }  // namespace
 

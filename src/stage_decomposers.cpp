@@ -300,7 +300,7 @@ class SdxlBakePrepStage : public Stage {
 public:
     SdxlBakePrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/,
                       std::optional<OutputRef> load_ref = std::nullopt)
-        : Stage(jid + ".bake_prep", jid, "sdxl_bake", sc, std::move(m))
+        : Stage(jid, "sdxl_bake", sc, std::move(m))
     {
         // Order AFTER the clean-checkpoint load prep (when present) so the cold disk read runs on the
         // cpu_load lane FIRST and this bake's get_or_load(clean) then hits warm — keeping the disk read
@@ -327,7 +327,7 @@ public:
 class SdxlLoadPrepStage : public Stage {
 public:
     SdxlLoadPrepStage(JobId jid, SchedulingClass sc, ModelRef m, int /*consumers*/)
-        : Stage(jid + ".load_prep", jid, "sdxl_load", sc, std::move(m))
+        : Stage(jid, "sdxl_load", sc, std::move(m))
     {
         // No bus output: downstream preps / text_encode order after us via control `after` edges (the warm
         // cache is the real handoff). Roots the DAG — no inputs, no `after`.
@@ -349,7 +349,7 @@ public:
     SdxlTextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m,
                         int /*consumers*/, int width, int height,
                         std::optional<OutputRef> prep_ref = std::nullopt)
-        : Stage(jid + ".text_encode", jid, "sdxl_text_encode",
+        : Stage(jid, "sdxl_text_encode",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
@@ -385,7 +385,7 @@ public:
     SdxlDenoiseBaseStage(JobId jid, SchedulingClass sc, ModelRef m,
                          OutputRef te_ref, int consumers,
                          int width, int height)
-        : Stage(jid + ".denoise_base", jid, "sdxl_denoise_base",
+        : Stage(jid, "sdxl_denoise_base",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
@@ -443,9 +443,10 @@ public:
     SdxlVaeDecodeFinalStage(JobId jid, SchedulingClass sc, ModelRef m,
                             OutputRef dep_ref, int consumers,
                             int width, int height,
-                            int out_slot = kSlotSdxlImage, bool hires = false)
-        : Stage(jid + (hires ? ".vae_decode_final_hires" : ".vae_decode_final"),
-                jid, "sdxl_vae_decode_final", sc, std::move(m)),
+                            int out_slot = kSlotSdxlImage, bool /*hires*/ = false)
+        // id is positional now; the base/hires instances are distinguished by their index, not a suffix.
+        // (The unused hires flag + the call-site arg are removed in the denoise-collapse step.)
+        : Stage(jid, "sdxl_vae_decode_final", sc, std::move(m)),
           out_slot_(out_slot), width_(width), height_(height)
     {
         declare_input(dep_ref);
@@ -497,7 +498,7 @@ class SdxlEnhanceSourceStage : public Stage {
 public:
     SdxlEnhanceSourceStage(JobId jid, SchedulingClass sc, ModelRef m,
                            int consumers)
-        : Stage(jid + ".enhance_source", jid, "sdxl_enhance_source",
+        : Stage(jid, "sdxl_enhance_source",
                 sc, std::move(m))
     {
         // Independent DAG root: decodes req.init_image and consumes NOTHING from text_encode, so the two run
@@ -538,7 +539,7 @@ public:
     SdxlEsrganStage(JobId jid, SchedulingClass sc, ModelRef m,
                     OutputRef base_ref, int consumers,
                     int width, int height)
-        : Stage(jid + ".esrgan", jid, "sdxl_esrgan",
+        : Stage(jid, "sdxl_esrgan",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
@@ -595,7 +596,7 @@ public:
     SdxlVaeEncodeHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
                             OutputRef up_ref, int consumers,
                             int hires_width, int hires_height)
-        : Stage(jid + ".vae_encode_hires", jid, "sdxl_vae_encode_hires",
+        : Stage(jid, "sdxl_vae_encode_hires",
                 sc, std::move(m)),
           width_(hires_width), height_(hires_height)
     {
@@ -640,7 +641,7 @@ public:
     SdxlDenoiseHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
                           OutputRef img_ref, OutputRef te_ref, int consumers,
                           int hires_width, int hires_height)
-        : Stage(jid + ".denoise_hires", jid, "sdxl_denoise_hires",
+        : Stage(jid, "sdxl_denoise_hires",
                 sc, std::move(m)),
           width_(hires_width), height_(hires_height)
     {
@@ -704,7 +705,7 @@ class SdxlFinalizeStage : public Stage {
 public:
     SdxlFinalizeStage(JobId jid, SchedulingClass sc, ModelRef m,
                       OutputRef img_ref)
-        : Stage(jid + ".finalize", jid, "sdxl_finalize",
+        : Stage(jid, "sdxl_finalize",
                 sc, std::move(m))
     {
         declare_input(img_ref);
@@ -753,18 +754,23 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // clean read is warm) on the cpu_bake lane. text_encode declares_input on whichever prep is last in
     // the chain → the GPU chain waits for the CPU prep(s), the card stays Idle, the scheduler fills it.
     // Output is byte-identical (the preps only warm the same cache keys the GPU chain looks up).
+    // Stages collect into one ordered vector; push() returns each stage's INDEX — its positional identity.
+    // Edges reference producer INDICES (admit mints job_id + "#" + index and resolves them). Push order must
+    // be topological — every producer before its consumers — which admit lints.
+    std::vector<std::shared_ptr<Stage>> stages;
+    auto push = [&](std::shared_ptr<Stage> s) {
+        stages.push_back(std::move(s));
+        return static_cast<int>(stages.size()) - 1;
+    };
     const bool baked = !g.params().loras.empty();
-    auto load_prep = std::make_shared<SdxlLoadPrepStage>(
-        jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1);
-    const OutputRef load_ref{load_prep->id(), kSlotSdxlLoadReady};
-    std::shared_ptr<SdxlBakePrepStage> prep;
-    std::optional<OutputRef> prep_ref;
+    const int load_prep = push(std::make_shared<SdxlLoadPrepStage>(
+        jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1));
+    const OutputRef load_ref{load_prep, kSlotSdxlLoadReady};
+    OutputRef prep_ref = load_ref;   // non-LoRA: text_encode orders after the load prep directly
     if (baked) {
-        prep = std::make_shared<SdxlBakePrepStage>(
-            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1, load_ref);
-        prep_ref = OutputRef{prep->id(), kSlotSdxlBakeReady};
-    } else {
-        prep_ref = load_ref;   // non-LoRA: text_encode waits directly on the load prep
+        const int prep = push(std::make_shared<SdxlBakePrepStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1, load_ref));
+        prep_ref = OutputRef{prep, kSlotSdxlBakeReady};
     }
     const bool hires = g.params().hires_upscale > 1.001;
     // Enhance = hires applied to a SUPPLIED image: the input IS the base, so
@@ -795,20 +801,19 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         // forwarded a placeholder latent for ordering AND forced a needless extra GPU schedule (it
         // argmax'd onto a different, idle card → a pointless cross-card hop). denoise now orders directly
         // after text_encode. Zero pixel change.
-        auto te = std::make_shared<SdxlTextEncodeStage>(
+        const int te = push(std::make_shared<SdxlTextEncodeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
-            /*consumers=*/1, w, h, prep_ref);
-        auto dn = std::make_shared<SdxlDenoiseBaseStage>(
+            /*consumers=*/1, w, h, prep_ref));
+        const int dn = push(std::make_shared<SdxlDenoiseBaseStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1, w, h);
-        auto vd = std::make_shared<SdxlVaeDecodeFinalStage>(
+            OutputRef{te, kSlotSdxlPrompts}, /*consumers=*/1, w, h));
+        const int vd = push(std::make_shared<SdxlVaeDecodeFinalStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
-            OutputRef{dn->id(), kSlotSdxlXFinal}, /*consumers=*/1, w, h);
-        auto fin = std::make_shared<SdxlFinalizeStage>(
+            OutputRef{dn, kSlotSdxlXFinal}, /*consumers=*/1, w, h));
+        push(std::make_shared<SdxlFinalizeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            OutputRef{vd->id(), kSlotSdxlImage});
-        if (baked) return {load_prep, prep, te, dn, vd, fin};
-        return {load_prep, te, dn, vd, fin};
+            OutputRef{vd, kSlotSdxlImage}));
+        return stages;
     }
 
     if (enhance) {
@@ -818,47 +823,37 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         // (RealESRGAN_x2plus upscale → img2img refine at hires_denoise).
         // TextEncode still runs (DenoiseHires reuses its prompts via
         // ctx->encoded); the source stage orders after it.
-        auto te = std::make_shared<SdxlTextEncodeStage>(
+        const int te = push(std::make_shared<SdxlTextEncodeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
-            /*consumers=*/1, w, h, prep_ref);
+            /*consumers=*/1, w, h, prep_ref));
         // enhance_source is an independent root (no text_encode edge) → runs ∥ text_encode.
-        auto src = std::make_shared<SdxlEnhanceSourceStage>(
+        const int src = push(std::make_shared<SdxlEnhanceSourceStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            /*consumers=*/1);
-        auto esrgan = std::make_shared<SdxlEsrganStage>(
+            /*consumers=*/1));
+        const int esrgan = push(std::make_shared<SdxlEsrganStage>(
             jid, SchedulingClass::GenerateHires,
             ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
                      g.params().hires_upscaler},
-            OutputRef{src->id(), kSlotImageBytes},
-            /*consumers=*/1, w, h);
-        auto veh = std::make_shared<SdxlVaeEncodeHiresStage>(
+            OutputRef{src, kSlotImageBytes},
+            /*consumers=*/1, w, h));
+        const int veh = push(std::make_shared<SdxlVaeEncodeHiresStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-            OutputRef{esrgan->id(), kSlotImageBytes},
-            /*consumers=*/1, hw, hh);
+            OutputRef{esrgan, kSlotImageBytes},
+            /*consumers=*/1, hw, hh));
         // denoise_hires carries the control `after` edge to text_encode (it reuses ctx->encoded).
-        auto dnh = std::make_shared<SdxlDenoiseHiresStage>(
+        const int dnh = push(std::make_shared<SdxlDenoiseHiresStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-            OutputRef{veh->id(), kSlotImageBytes},
-            OutputRef{te->id(), kSlotSdxlPrompts},
-            /*consumers=*/1, hw, hh);
-        auto vdf = std::make_shared<SdxlVaeDecodeFinalStage>(
+            OutputRef{veh, kSlotImageBytes},
+            OutputRef{te, kSlotSdxlPrompts},
+            /*consumers=*/1, hw, hh));
+        const int vdf = push(std::make_shared<SdxlVaeDecodeFinalStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
-            OutputRef{dnh->id(), kSlotImageBytes},
-            /*consumers=*/1, hw, hh, kSlotImageBytes, /*hires=*/true);
-        auto fin = std::make_shared<SdxlFinalizeStage>(
+            OutputRef{dnh, kSlotImageBytes},
+            /*consumers=*/1, hw, hh, kSlotImageBytes, /*hires=*/true));
+        push(std::make_shared<SdxlFinalizeStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-            OutputRef{vdf->id(), kSlotImageBytes});
-        std::vector<std::shared_ptr<Stage>> out;
-        out.push_back(load_prep);
-        if (baked) out.push_back(prep);
-        out.push_back(te);
-        out.push_back(src);
-        out.push_back(esrgan);
-        out.push_back(veh);
-        out.push_back(dnh);
-        out.push_back(vdf);
-        out.push_back(fin);
-        return out;
+            OutputRef{vdf, kSlotImageBytes}));
+        return stages;
     }
 
     // Unified hires DAG (EXPECTATIONS §1.3 base chain + hires
@@ -874,43 +869,42 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     // The base VaeDecodeFinal's RGB image becomes ESRGAN's input
     // (kSlotSdxlImage == kSlotImageBytes == 0; both are CPU image
     // tensors).
-    auto te = std::make_shared<SdxlTextEncodeStage>(
+    const int te = push(std::make_shared<SdxlTextEncodeStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
-        /*consumers=*/1, w, h, prep_ref);
+        /*consumers=*/1, w, h, prep_ref));
     // init_latent folded into denoise_base (see the no-hires path) — denoise orders after text_encode.
-    auto dn = std::make_shared<SdxlDenoiseBaseStage>(
+    const int dn = push(std::make_shared<SdxlDenoiseBaseStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-        OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1, w, h);
-    auto vd = std::make_shared<SdxlVaeDecodeFinalStage>(
+        OutputRef{te, kSlotSdxlPrompts}, /*consumers=*/1, w, h));
+    const int vd = push(std::make_shared<SdxlVaeDecodeFinalStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
-        OutputRef{dn->id(), kSlotSdxlXFinal}, /*consumers=*/1, w, h);
-    auto esrgan = std::make_shared<SdxlEsrganStage>(
+        OutputRef{dn, kSlotSdxlXFinal}, /*consumers=*/1, w, h));
+    const int esrgan = push(std::make_shared<SdxlEsrganStage>(
         jid, SchedulingClass::GenerateHires,
         ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
                  g.params().hires_upscaler},
-        OutputRef{vd->id(), kSlotSdxlImage},
-        /*consumers=*/1, w, h);
-    auto veh = std::make_shared<SdxlVaeEncodeHiresStage>(
+        OutputRef{vd, kSlotSdxlImage},
+        /*consumers=*/1, w, h));
+    const int veh = push(std::make_shared<SdxlVaeEncodeHiresStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-        OutputRef{esrgan->id(), kSlotImageBytes},
-        /*consumers=*/1, hw, hh);
+        OutputRef{esrgan, kSlotImageBytes},
+        /*consumers=*/1, hw, hh));
     // denoise_hires carries the control `after` edge to text_encode (it reuses ctx->encoded); redundant
     // with the transitive base-chain ordering here, but it makes the prompt dependency explicit + matches
     // the enhance DAG where text_encode is a parallel root.
-    auto dnh = std::make_shared<SdxlDenoiseHiresStage>(
+    const int dnh = push(std::make_shared<SdxlDenoiseHiresStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-        OutputRef{veh->id(), kSlotImageBytes},
-        OutputRef{te->id(), kSlotSdxlPrompts},
-        /*consumers=*/1, hw, hh);
-    auto vdf = std::make_shared<SdxlVaeDecodeFinalStage>(
+        OutputRef{veh, kSlotImageBytes},
+        OutputRef{te, kSlotSdxlPrompts},
+        /*consumers=*/1, hw, hh));
+    const int vdf = push(std::make_shared<SdxlVaeDecodeFinalStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
-        OutputRef{dnh->id(), kSlotImageBytes},
-        /*consumers=*/1, hw, hh, kSlotImageBytes, /*hires=*/true);
-    auto fin = std::make_shared<SdxlFinalizeStage>(
+        OutputRef{dnh, kSlotImageBytes},
+        /*consumers=*/1, hw, hh, kSlotImageBytes, /*hires=*/true));
+    push(std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-        OutputRef{vdf->id(), kSlotImageBytes});
-    if (baked) return {load_prep, prep, te, dn, vd, esrgan, veh, dnh, vdf, fin};
-    return {load_prep, te, dn, vd, esrgan, veh, dnh, vdf, fin};
+        OutputRef{vdf, kSlotImageBytes}));
+    return stages;
 }
 
 
@@ -929,7 +923,7 @@ class ZImageTextEncodeStage : public Stage {
 public:
     ZImageTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc,
                           ModelRef m, int consumers)
-        : Stage(jid + ".text_encode", jid, std::move(op), sc, std::move(m))
+        : Stage(jid, std::move(op), sc, std::move(m))
     {
         declare_output({kSlotTextHidden, consumers});
     }
@@ -955,7 +949,7 @@ class ZImageInitLatentStage : public Stage {
 public:
     ZImageInitLatentStage(JobId jid, OpTag op, SchedulingClass sc,
                           ModelRef m, int consumers, int width, int height)
-        : Stage(jid + ".init_latent", jid, std::move(op), sc, std::move(m)),
+        : Stage(jid, std::move(op), sc, std::move(m)),
           width_(width), height_(height)
     {
         declare_output({kSlotInitLatent, consumers});
@@ -989,7 +983,7 @@ public:
                          OutputRef text_hidden_ref,
                          OutputRef init_latent_ref,
                          int consumers, int width, int height)
-        : Stage(jid + ".dit_sample", jid, std::move(op), sc, std::move(m)),
+        : Stage(jid, std::move(op), sc, std::move(m)),
           width_(width), height_(height)
     {
         declare_input(text_hidden_ref);
@@ -1029,7 +1023,7 @@ public:
     ZImageVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc,
                          ModelRef m, OutputRef x_final_ref, int consumers,
                          int width, int height)
-        : Stage(jid + ".vae_decode", jid, std::move(op), sc, std::move(m)),
+        : Stage(jid, std::move(op), sc, std::move(m)),
           width_(width), height_(height)
     {
         declare_input(x_final_ref);
@@ -1061,7 +1055,7 @@ class ZImageFinalizeStage : public Stage {
 public:
     ZImageFinalizeStage(JobId jid, OpTag op, SchedulingClass sc,
                         ModelRef m, OutputRef img_ref)
-        : Stage(jid + ".finalize", jid, std::move(op), sc, std::move(m))
+        : Stage(jid, std::move(op), sc, std::move(m))
     {
         declare_input(img_ref);
     }
@@ -1106,29 +1100,35 @@ ZImageStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) 
     // so the stages — and the run() path that reads params — stay consistent.
     const int w = g.params().width;
     const int h = g.params().height;
-    auto te  = std::make_shared<ZImageTextEncodeStage>(
+    // Honest real-IO DAG: text_encode and init_latent are independent roots (run ∥); dit_sample
+    // data-depends on both. push() returns each stage's positional index; edges reference those.
+    std::vector<std::shared_ptr<Stage>> stages;
+    auto push = [&](std::shared_ptr<Stage> s) {
+        stages.push_back(std::move(s));
+        return static_cast<int>(stages.size()) - 1;
+    };
+    const int te  = push(std::make_shared<ZImageTextEncodeStage>(
         jid, "zimage_text_encode", g.sched_class(),
-        mk(ModelSubkind::ZImageQwen3), /*consumers=*/1);
-    auto il  = std::make_shared<ZImageInitLatentStage>(
+        mk(ModelSubkind::ZImageQwen3), /*consumers=*/1));
+    const int il  = push(std::make_shared<ZImageInitLatentStage>(
         jid, "zimage_init_latent", g.sched_class(),
-        mk(ModelSubkind::ZImageS3Dit), /*consumers=*/1, w, h);
-    auto dit = std::make_shared<ZImageDitSampleStage>(
+        mk(ModelSubkind::ZImageS3Dit), /*consumers=*/1, w, h));
+    const int dit = push(std::make_shared<ZImageDitSampleStage>(
         jid, "zimage_dit_sample", g.sched_class(),
         mk(ModelSubkind::ZImageS3Dit),
-        OutputRef{te->id(), kSlotTextHidden},
-        OutputRef{il->id(), kSlotInitLatent},
-        /*consumers=*/1, w, h);
-    auto vae = std::make_shared<ZImageVaeDecodeStage>(
+        OutputRef{te, kSlotTextHidden},
+        OutputRef{il, kSlotInitLatent},
+        /*consumers=*/1, w, h));
+    const int vae = push(std::make_shared<ZImageVaeDecodeStage>(
         jid, "zimage_vae_decode", g.sched_class(),
         mk(ModelSubkind::ZImageVae),
-        OutputRef{dit->id(), kSlotXFinal},
-        /*consumers=*/1, w, h);
-    auto fin = std::make_shared<ZImageFinalizeStage>(
+        OutputRef{dit, kSlotXFinal},
+        /*consumers=*/1, w, h));
+    push(std::make_shared<ZImageFinalizeStage>(
         jid, "zimage_finalize", g.sched_class(),
         mk(ModelSubkind::ZImageS3Dit),
-        OutputRef{vae->id(), kSlotImageFp32});
-
-    return {te, il, dit, vae, fin};
+        OutputRef{vae, kSlotImageFp32}));
+    return stages;
 }
 
 // ============================================================================
@@ -1147,7 +1147,7 @@ constexpr int kSlotF2ImageFp32  = 0;
 class Flux2TextEncodeStage : public Stage {
 public:
     Flux2TextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
-        : Stage(jid + ".text_encode", jid, "flux2_text_encode",
+        : Stage(jid, "flux2_text_encode",
                 sc, std::move(m))
     {
         declare_output({kSlotF2TextHidden, consumers});
@@ -1171,7 +1171,7 @@ class Flux2InitLatentStage : public Stage {
 public:
     Flux2InitLatentStage(JobId jid, SchedulingClass sc, ModelRef m,
                          int consumers, int width, int height)
-        : Stage(jid + ".init_latent", jid, "flux2_init_latent",
+        : Stage(jid, "flux2_init_latent",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
@@ -1203,7 +1203,7 @@ public:
     Flux2DitSampleStage(JobId jid, SchedulingClass sc, ModelRef m,
                         OutputRef text_ref, OutputRef noise_ref,
                         int consumers, int width, int height)
-        : Stage(jid + ".dit_sample", jid, "flux2_dit_sample",
+        : Stage(jid, "flux2_dit_sample",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
@@ -1243,7 +1243,7 @@ public:
     Flux2VaeDecodeStage(JobId jid, SchedulingClass sc, ModelRef m,
                         OutputRef lat_ref, int consumers,
                         int width, int height)
-        : Stage(jid + ".vae_decode", jid, "flux2_vae_decode",
+        : Stage(jid, "flux2_vae_decode",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
@@ -1275,7 +1275,7 @@ class Flux2FinalizeStage : public Stage {
 public:
     Flux2FinalizeStage(JobId jid, SchedulingClass sc, ModelRef m,
                        OutputRef img_ref)
-        : Stage(jid + ".finalize", jid, "flux2_finalize",
+        : Stage(jid, "flux2_finalize",
                 sc, std::move(m))
     {
         declare_input(img_ref);
@@ -1315,21 +1315,28 @@ Flux2StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
 
     const int w = g.params().width;
     const int h = g.params().height;
-    auto te  = std::make_shared<Flux2TextEncodeStage>(
-        jid, g.sched_class(), mk(ModelSubkind::Flux2Qwen3), 1);
-    auto il  = std::make_shared<Flux2InitLatentStage>(
-        jid, g.sched_class(), mk(ModelSubkind::Flux2Dit), 1, w, h);
-    auto dit = std::make_shared<Flux2DitSampleStage>(
+    // Honest real-IO DAG (mirrors Z-Image): text_encode and init_latent are independent parallel roots;
+    // dit_sample data-depends on both. push() returns each stage's positional index.
+    std::vector<std::shared_ptr<Stage>> stages;
+    auto push = [&](std::shared_ptr<Stage> s) {
+        stages.push_back(std::move(s));
+        return static_cast<int>(stages.size()) - 1;
+    };
+    const int te  = push(std::make_shared<Flux2TextEncodeStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Flux2Qwen3), 1));
+    const int il  = push(std::make_shared<Flux2InitLatentStage>(
+        jid, g.sched_class(), mk(ModelSubkind::Flux2Dit), 1, w, h));
+    const int dit = push(std::make_shared<Flux2DitSampleStage>(
         jid, g.sched_class(), mk(ModelSubkind::Flux2Dit),
-        OutputRef{te->id(), kSlotF2TextHidden},
-        OutputRef{il->id(), kSlotF2InitNoise}, 1, w, h);
-    auto vae = std::make_shared<Flux2VaeDecodeStage>(
+        OutputRef{te, kSlotF2TextHidden},
+        OutputRef{il, kSlotF2InitNoise}, 1, w, h));
+    const int vae = push(std::make_shared<Flux2VaeDecodeStage>(
         jid, g.sched_class(), mk(ModelSubkind::Flux2Vae),
-        OutputRef{dit->id(), kSlotF2ImgLat}, 1, w, h);
-    auto fin = std::make_shared<Flux2FinalizeStage>(
+        OutputRef{dit, kSlotF2ImgLat}, 1, w, h));
+    push(std::make_shared<Flux2FinalizeStage>(
         jid, g.sched_class(), mk(ModelSubkind::Flux2Dit),
-        OutputRef{vae->id(), kSlotF2ImageFp32});
-    return {te, il, dit, vae, fin};
+        OutputRef{vae, kSlotF2ImageFp32}));
+    return stages;
 }
 
 // ============================================================================

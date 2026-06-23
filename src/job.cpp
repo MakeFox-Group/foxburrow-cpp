@@ -161,7 +161,7 @@ public:
     VlmStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image,
              std::string system_prompt, std::string user_prompt,
              int max_new_tokens, double temperature, double top_p, std::uint64_t seed)
-        : Stage(jid + ".caption", jid, "caption", SchedulingClass::Caption, std::move(model)),
+        : Stage(jid, "caption", SchedulingClass::Caption, std::move(model)),
           image_(std::move(image)), system_prompt_(std::move(system_prompt)),
           user_prompt_(std::move(user_prompt)), max_new_tokens_(max_new_tokens),
           temperature_(temperature), top_p_(top_p), seed_(seed) {}
@@ -194,7 +194,7 @@ private:
 class BgremoveStage : public Stage {
 public:
     BgremoveStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image, std::string output_format)
-        : Stage(jid + ".bgremove", jid, "bgremove", SchedulingClass::Bgremove, std::move(model)),
+        : Stage(jid, "bgremove", SchedulingClass::Bgremove, std::move(model)),
           image_(std::move(image)), output_format_(std::move(output_format)) {}
     std::size_t expected_vram_cost(const Gpu&) const override { return 2ull * 1024 * 1024 * 1024; }
     void run(Gpu& g, foxburrow::StageBus&) override {
@@ -218,7 +218,7 @@ class UpscaleStage : public Stage {
 public:
     UpscaleStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image,
                  int tile_size_override, int tile_pad, int tile_batch_override)
-        : Stage(jid + ".upscale", jid, "upscale", SchedulingClass::Upscale, std::move(model)),
+        : Stage(jid, "upscale", SchedulingClass::Upscale, std::move(model)),
           image_(std::move(image)), tile_size_override_(tile_size_override),
           tile_pad_(tile_pad), tile_batch_override_(tile_batch_override) {}
     std::size_t expected_vram_cost(const Gpu&) const override { return 1500ull * 1024 * 1024; }

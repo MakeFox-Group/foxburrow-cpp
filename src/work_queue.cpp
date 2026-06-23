@@ -92,6 +92,30 @@ void WorkQueue::admit_stage_dag(const JobId& job_id,
                                 std::vector<std::shared_ptr<Stage>> stages)
 {
     std::lock_guard lk(mu_);
+    // POSITIONAL IDENTITY: a stage's index in `stages` IS its identity. Mint each id as
+    // job_id + "#" + index, then resolve every input/after OutputRef.producer_index → the producer's id.
+    std::vector<StageId> index_to_id(stages.size());
+    for (std::size_t i = 0; i < stages.size(); ++i) {
+        index_to_id[i] = job_id + "#" + std::to_string(i);
+        stages[i]->set_id(index_to_id[i]);
+    }
+    // Topological lint: every edge must point at a STRICTLY-earlier stage (producer before consumer in the
+    // vector). That guarantees acyclicity, a single producer per index, and an in-range index — so a take()
+    // or `after` can never block forever on a missing or future producer. A violation is a decomposer bug,
+    // caught LOUDLY here rather than as a silent hang.
+    for (std::size_t i = 0; i < stages.size(); ++i) {
+        auto check = [&](const OutputRef& ref, const char* kind) {
+            if (ref.producer_index < 0 || ref.producer_index >= static_cast<int>(i)) {
+                throw std::runtime_error(
+                    "admit_stage_dag: " + index_to_id[i] + " has a " + kind +
+                    " edge to out-of-order producer_index " +
+                    std::to_string(ref.producer_index) + " (must be 0.." + std::to_string(i) + "-1)");
+            }
+        };
+        for (const auto& ref : stages[i]->inputs()) check(ref, "data");
+        for (const auto& ref : stages[i]->after())  check(ref, "control");
+        stages[i]->resolve_refs(index_to_id);
+    }
     auto& by_job = stages_by_job_[job_id];
     by_job.reserve(by_job.size() + stages.size());
     for (auto& s : stages) {

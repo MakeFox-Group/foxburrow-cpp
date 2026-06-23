@@ -47,11 +47,15 @@ enum class StageState : std::uint8_t {
     Cancelled = 6,
 };
 
-// Reference to an upstream stage's output slot. Mirrors the legacy
-// OutputRef in stage.hpp but lives..
+// Reference to an upstream stage's output slot. The producer is identified POSITIONALLY by its index in
+// decompose()'s vector — the authored identity. admit_stage_dag mints each stage's id (job_id + "#" +
+// index) and resolves producer_index → producer_stage_id (the runtime bus / lookup key) before any stage
+// runs, so run() / inputs_satisfied / the scheduler keep using the resolved string id. slot picks which of
+// the producer's declared outputs.
 struct OutputRef {
-    StageId producer_stage_id;
-    int     slot = 0;
+    int     producer_index = -1;   // position in decompose()'s vector; authored by the decomposer
+    int     slot           = 0;
+    StageId producer_stage_id{};   // resolved at admit from producer_index ("" until then)
 };
 
 // Declaration of an output slot the stage publishes. The consumer
@@ -63,7 +67,9 @@ struct OutputDecl {
 
 class Stage {
 public:
-    Stage(StageId id, JobId job_id, OpTag op_tag,
+    // The id is NOT passed in — it's POSITIONAL, minted by the engine (admit_stage_dag) from the stage's
+    // index in decompose()'s vector. Subclasses pass only job_id/op_tag/sched/model.
+    Stage(JobId job_id, OpTag op_tag,
           SchedulingClass sc, ModelRef model);
     virtual ~Stage();
 
@@ -72,6 +78,10 @@ public:
 
     // Identity
     const StageId&  id()           const { return id_; }
+    // Engine-only: admit_stage_dag mints the positional id (job_id + "#" + index) before the stage runs,
+    // then resolves every input/after OutputRef.producer_index → the producer's minted id (the bus key).
+    void            set_id(StageId id) { id_ = std::move(id); }
+    void            resolve_refs(const std::vector<StageId>& index_to_id);
     const JobId&    job_id()       const { return job_id_; }
     const OpTag&    op_tag()       const { return op_tag_; }
     SchedulingClass sched_class()  const { return sched_class_; }

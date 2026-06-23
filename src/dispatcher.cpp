@@ -1070,7 +1070,10 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                 throw std::runtime_error("lora '" + lreq.name +
                     "' arch=" + le->lora_arch + " doesn't match " + want_arch);
             }
-            ComponentLoadScope lora_load_scope(StageKind::LOAD_LORA, lreq.name);
+            // NO LOAD_LORA row here: cached_open only mmaps the file + parses its header — it reads ZERO
+            // tensor bytes, so it's a trivial ~constant open regardless of LoRA size, and prepare_pipeline
+            // re-runs it per stage (cache hits → bogus 0ms rows). The REAL LoRA delta read is timed inside
+            // the host-bake (the materialize there), emitted as the LOAD_LORA row.
             auto lsft = cached_open(*lora_cache_, le->path);
             loras_resolved.emplace_back(std::move(lsft), lreq.scale);
             loras_kept.push_back(lreq);

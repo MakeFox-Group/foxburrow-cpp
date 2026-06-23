@@ -431,18 +431,11 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
     wq.on_stage_started(s->id(), home);
     try {
         Gpu& g = Gpus::instance()[home];   // passed for API symmetry; the bake ignores it (pure CPU)
-        const std::int64_t t0_wall = foxburrow::now_utc_ms();
         s->run(g, bus_);
-        const std::int64_t t1_wall = foxburrow::now_utc_ms();
-        // PURE compute = wall − the LOAD_LORA/BAKE_LORA time the LoraBakeScope billed to the load
-        // accumulator (≈ the whole bake), so the prep stage's own row is ~0 and the bake surfaces as its
-        // LOAD_LORA/BAKE_LORA child rows.
-        const std::int64_t load_ms = foxburrow::stage_load_total_ms();
-        const std::int64_t comp_ms = std::max<std::int64_t>(0, (t1_wall - t0_wall) - load_ms);
-        foxburrow::publish_stage_timing(
-            s->id(), s->job_id(), home,
-            foxburrow::stage_kind_from_op_tag(s->op_tag()),
-            foxburrow::stage_model_or(s->model_ref().label), t1_wall - comp_ms, t1_wall);
+        // No publish_stage_timing for the prep stage itself: its pure-compute time is ~0 (the whole bake
+        // is billed to its LOAD_LORA + BAKE_LORA child rows by the LoraBakeScope during s->run), and
+        // "sdxl_bake" has no StageKind — a row would be a noise UNKNOWN (and a new kind would need a
+        // queue_stages ENUM migration). The bake fully surfaces via those child rows.
         clear_stage_load_context();
         wq.on_stage_complete(s->id());
     } catch (const std::exception& e) {

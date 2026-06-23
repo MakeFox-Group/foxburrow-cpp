@@ -60,13 +60,15 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
 SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
                                  std::chrono::seconds reap_ttl,
                                  std::chrono::seconds stall_deadline,
-                                 int cpu_bake_slots)
+                                 int cpu_bake_slots,
+                                 int cpu_load_slots)
     : events_(events), bus_(bus), reap_ttl_(reap_ttl),
       stall_deadline_(stall_deadline)
 {
     // Bounded off-GPU CPU bake lane width + per-bake thread budget (floor(cores/N) so N concurrent bakes,
     // each spawning up to bake_threads() internal threads, never oversubscribe the dual-socket cores).
     bake_lane_limit_ = std::max<std::size_t>(1, static_cast<std::size_t>(cpu_bake_slots));
+    load_lane_limit_ = std::max<std::size_t>(1, static_cast<std::size_t>(cpu_load_slots));
     {
         const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
         set_bake_thread_budget(std::max(1u, static_cast<unsigned>(cores / bake_lane_limit_)));
@@ -425,12 +427,15 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
         if (h >= 0) home = h;
     }
     torch::NoGradGuard no_grad;
-    set_stage_load_context(s->job_id(), s->id(), home);
+    // gpu_index = -1 (CPU sentinel) on the load-context + StageStarted so the LOAD_* / job_event /
+    // queue_stages rows surface this work as "CPU" — a prep touches no card. `home` is used ONLY to
+    // hand s->run a valid Gpu& for API symmetry (the bake/load is pure CPU and ignores it) + locality.
+    set_stage_load_context(s->job_id(), s->id(), -1);
     set_stage_model(s->model_ref().label);
     s->set_state(StageState::Running);
-    wq.on_stage_started(s->id(), home);
+    wq.on_stage_started(s->id(), -1);
     try {
-        Gpu& g = Gpus::instance()[home];   // passed for API symmetry; the bake ignores it (pure CPU)
+        Gpu& g = Gpus::instance()[home];   // passed for API symmetry; the prep ignores it (pure CPU)
         s->run(g, bus_);
         // No publish_stage_timing for the prep stage itself: its pure-compute time is ~0 (the whole bake
         // is billed to its LOAD_LORA + BAKE_LORA child rows by the LoraBakeScope during s->run), and
@@ -490,22 +495,26 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         const auto cg  = component_group(s->model_ref().label);
         switch (classify_stage(s->op_tag())) {
             case StageRole::Prep: {
-                // Off-GPU CPU LoRA host-bake. Dispatch ONLY when the bounded bake lane has a free permit
-                // (in_flight < limit); otherwise leave the stage Ready (it reappears next tick) and arm a
-                // 20ms short-tick so it's re-picked the instant a permit frees — never the 5s reap. The
-                // bake runs on a detached thread that NEVER marks the card Busy (no set_busy/bump_pending/
-                // set_ready), so the home card reads Idle and the claim-drain + bot fill it with unrelated
-                // work. The bake-completion wake() re-ticks so a deferred prep is picked up promptly.
-                if (bake_in_flight_.load(std::memory_order_acquire) >= bake_lane_limit_) {
+                // Off-GPU CPU prep lane — the LoRA host-bake (op_tag "sdxl_bake" → cpu_bake) OR the cold
+                // clean-checkpoint disk load (op_tag "*_load" → cpu_load). Each is its own bounded lane:
+                // dispatch ONLY when in_flight < limit; otherwise leave the stage Ready (it reappears next
+                // tick) and arm a 20ms short-tick so it's re-picked the instant a permit frees — never the
+                // 5s reap. The prep runs on a detached thread that NEVER marks the card Busy (no set_busy/
+                // bump_pending/set_ready), so the home card reads Idle and the claim-drain + bot fill it
+                // with unrelated work. The completion wake() re-ticks so a deferred prep is picked up.
+                const bool is_load = s->op_tag().find("_load") != std::string::npos;
+                std::atomic<std::size_t>& in_flight = is_load ? load_in_flight_ : bake_in_flight_;
+                const std::size_t limit = is_load ? load_lane_limit_ : bake_lane_limit_;
+                if (in_flight.load(std::memory_order_acquire) >= limit) {
                     prep_pending_.store(true, std::memory_order_release);
                     break;
                 }
-                bake_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+                in_flight.fetch_add(1, std::memory_order_acq_rel);
                 s->set_state(StageState::Assigned);   // leaves ready_stages() — not lost, not re-dispatched
                 std::shared_ptr<Stage> ps = s;
-                std::thread([this, ps] {
+                std::thread([this, ps, is_load] {
                     run_prep_on_cpu(ps);
-                    bake_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+                    (is_load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
                     wake();
                 }).detach();
                 break;

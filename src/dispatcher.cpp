@@ -1075,6 +1075,40 @@ void Dispatcher::bake_loras_for(GenerateParams& req)
     (void)bake_sdxl_variant(base_path, clean_loader, stack, req.loras, torch::kCPU);
 }
 
+void Dispatcher::load_checkpoint_for(GenerateParams& req)
+{
+    std::string model_name = req.model;
+    if (model_name.empty()) {
+        auto names = registry_->checkpoint_names();
+        if (names.empty()) return;     // nothing to load; text_encode will surface the error
+        model_name = names.front();
+    }
+    auto entry = registry_->find_checkpoint(model_name);
+    if (!entry) return;
+    if (entry->status == HashStatus::Pending || entry->status == HashStatus::Hashing) {
+        registry_->prioritize(entry->path);
+        auto e2 = registry_->await_ready(entry->path, std::chrono::minutes(5));
+        if (e2) entry = std::move(e2);
+    }
+    if (entry->status != HashStatus::Ready) return;
+    if (family_of(entry->kind) != ModelFamily::SDXL) return;   // only the SDXL clean cache is pre-warmed here
+
+    // want_embedded_vae mirrors prepare's decision; the clean checkpoint is keyed by base_path, so the
+    // first loader to win (this one or prepare's) fixes it from the same req fields — no key drift.
+    const std::string& req_vae = req.vae_override;
+    std::string chosen = (req_vae == "embedded") ? std::string{}
+                       : !req_vae.empty()         ? req_vae
+                                                  : config_.vae_sdxl_default;
+    const bool want_embedded_vae = chosen.empty();
+
+    const std::filesystem::path base_path = entry->path;
+    auto clean_loader = make_clean_sdxl_loader(base_path, config_.inference_dtype, want_embedded_vae);
+    // Warm the CLEAN checkpoint into the host cache — the cold disk read happens HERE, off-GPU on the
+    // cpu_load lane; the bake prep's get_or_load(clean) and text_encode's prepare then hit it warm. A
+    // checkpoint already resident makes this an instant cache hit. Discard the handle; the cache holds it.
+    (void)sdxl_ckpt_cache_->get_or_load(base_path, clean_loader);
+}
+
 Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                                                     GenerateParams& req)
 {

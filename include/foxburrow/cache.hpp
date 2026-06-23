@@ -295,6 +295,19 @@ public:
         return out;
     }
 
+    // Snapshot a tiny per-entry projection under the lock — for status/advertise
+    // builders that must NOT hold a cached value (potentially GB-large) across a
+    // wire build. `fn(const T& value, const std::filesystem::path& key_path)` is
+    // invoked per resident entry while mu_ is held; copy out only small fields
+    // (stems/sigs) inside fn — never stash the value or the shared_ptr.
+    template <class Fn>
+    void snapshot_values(Fn&& fn) const {
+        std::lock_guard lock(mu_);
+        for (const auto& [_, e] : entries_) {
+            if (e.value) fn(*e.value, e.path);
+        }
+    }
+
     // Per-entry detail snapshot for diagnostic endpoints
     // (e.g. /api/v1/host_cache). LRU position 0 = most recently used,
     // entries.size()-1 = next eviction candidate.

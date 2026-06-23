@@ -343,6 +343,12 @@ struct SchedulerConfig {
     // in-flight − queued) as the "cpu_bake" slot lane so the bot won't over-send bake-needing jobs.
     int cpu_bake_slots = 2;
 
+    // Bounded PARALLEL CPU clean-checkpoint disk-load lane width (daemon-global): at most this many cold
+    // checkpoint disk reads run concurrently off-GPU; the rest wait. Symmetric to cpu_bake_slots. A WARM
+    // checkpoint hits the cache instantly and barely holds a slot; only genuinely-cold disk loads queue
+    // here. Advertised as the "cpu_load" slot lane (free = limit − in-flight). 0 → treated as 1.
+    int cpu_load_slots = 2;
+
     // §S.3.1 use predicted_free_ms (real per-GPU remaining = expected op runtime − ms run) for
     // busy-card pricing in value(), instead of the flat 1500 ms guess. DEFAULT FALSE; its benefit
     // (and the look-ahead deferral built on it) is measured on the 8-10 GPU / 8-12 GB fleet.

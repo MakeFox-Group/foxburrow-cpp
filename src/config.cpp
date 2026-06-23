@@ -530,6 +530,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
                         c.scheduler.job_stall_deadline_seconds);
         c.scheduler.cpu_bake_slots =
             get_or<int>(*s, "cpu_bake_slots", c.scheduler.cpu_bake_slots);
+        c.scheduler.cpu_load_slots =
+            get_or<int>(*s, "cpu_load_slots", c.scheduler.cpu_load_slots);
         {
             auto v = get_or<std::string>(*s, "use_predicted_free_ms", "false");
             c.scheduler.use_predicted_free_ms = (v == "true" || v == "1" || v == "on" || v == "yes");

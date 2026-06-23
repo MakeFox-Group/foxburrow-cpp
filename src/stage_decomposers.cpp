@@ -289,6 +289,7 @@ constexpr int kSlotSdxlLatent    = 0;
 constexpr int kSlotSdxlXFinal    = 0;
 constexpr int kSlotSdxlImage     = 0;
 constexpr int kSlotSdxlBakeReady = 0;
+constexpr int kSlotSdxlLoadReady = 0;
 
 // CPU-only LoRA host-bake, run as a DAG-ROOT prep stage AHEAD of text_encode for baked-LoRA jobs.
 // It NEVER touches the GPU (g is ignored): the bake is pure CPU and lands the baked SDXLCheckpoint in
@@ -297,10 +298,43 @@ constexpr int kSlotSdxlBakeReady = 0;
 // bounded off-GPU bake lane, so the home card reads Idle during the bake and the scheduler fills it.
 class SdxlBakePrepStage : public Stage {
 public:
-    SdxlBakePrepStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
+    SdxlBakePrepStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers,
+                      std::optional<OutputRef> load_ref = std::nullopt)
         : Stage(jid + ".bake_prep", jid, "sdxl_bake", sc, std::move(m))
     {
+        // Depend on the clean-checkpoint load prep (when present) so the cold disk read runs on the
+        // cpu_load lane FIRST and this bake's get_or_load(clean) then hits warm — keeping the disk read
+        // off the cpu_bake lane.
+        if (load_ref) declare_input(*load_ref);
         declare_output({kSlotSdxlBakeReady, consumers});
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
+    std::size_t footprint_pixels() const override { return 0; }
+    void run(Gpu&, foxburrow::StageBus& bus) override {
+        if (!inputs().empty())   // consume the load-prep ordering slot (refcount bookkeeping)
+            (void)bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, torch::kCPU);
+        auto gj  = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        if (auto* disp = dispatcher_for_generate())
+            disp->bake_loras_for(req);   // CPU resolve + host-bake into the SDXLCheckpoint cache
+        bus.publish(id(), kSlotSdxlBakeReady,
+                    torch::zeros({1}, torch::TensorOptions().device(torch::kCPU)),
+                    torch::kCPU);
+        set_state(StageState::Done);
+    }
+};
+
+// CPU-only clean-checkpoint disk LOAD, run as a DAG-ROOT prep stage AHEAD of the bake (or text_encode)
+// for EVERY SDXL job. Like the bake prep it NEVER touches the GPU: it warms the clean SDXLCheckpoint in
+// the host cache so the downstream get_or_load(clean) — in the bake prep, then in text_encode's prepare
+// — hits warm. A WARM checkpoint makes this a ~instant cache hit (barely holds the permit); only a COLD
+// disk read holds a cpu_load slot. classify_stage routes it to StageRole::Prep, the bounded cpu_load lane.
+class SdxlLoadPrepStage : public Stage {
+public:
+    SdxlLoadPrepStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid + ".load_prep", jid, "sdxl_load", sc, std::move(m))
+    {
+        declare_output({kSlotSdxlLoadReady, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::size_t footprint_pixels() const override { return 0; }
@@ -308,8 +342,8 @@ public:
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         if (auto* disp = dispatcher_for_generate())
-            disp->bake_loras_for(req);   // CPU resolve + host-bake into the SDXLCheckpoint cache
-        bus.publish(id(), kSlotSdxlBakeReady,
+            disp->load_checkpoint_for(req);   // CPU resolve + clean-checkpoint disk read into the cache
+        bus.publish(id(), kSlotSdxlLoadReady,
                     torch::zeros({1}, torch::TensorOptions().device(torch::kCPU)),
                     torch::kCPU);
         set_state(StageState::Done);
@@ -742,15 +776,23 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto mk = [&](ModelSubkind sk) {
         return ModelRef{ModelFamily::SDXL, sk, label};
     };
-    // Baked-LoRA jobs get a DAG-root off-GPU bake prep stage; text_encode declares_input on it so the
-    // GPU chain waits for the CPU bake. Clean (no-LoRA) jobs skip it entirely → byte-identical DAG.
+    // Every SDXL job gets a DAG-root off-GPU LOAD prep (the cold clean-checkpoint disk read on the
+    // cpu_load lane). Baked-LoRA jobs additionally get a BAKE prep that depends on the load prep (so its
+    // clean read is warm) on the cpu_bake lane. text_encode declares_input on whichever prep is last in
+    // the chain → the GPU chain waits for the CPU prep(s), the card stays Idle, the scheduler fills it.
+    // Output is byte-identical (the preps only warm the same cache keys the GPU chain looks up).
     const bool baked = !g.params().loras.empty();
+    auto load_prep = std::make_shared<SdxlLoadPrepStage>(
+        jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1);
+    const OutputRef load_ref{load_prep->id(), kSlotSdxlLoadReady};
     std::shared_ptr<SdxlBakePrepStage> prep;
     std::optional<OutputRef> prep_ref;
     if (baked) {
         prep = std::make_shared<SdxlBakePrepStage>(
-            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1);
+            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1, load_ref);
         prep_ref = OutputRef{prep->id(), kSlotSdxlBakeReady};
+    } else {
+        prep_ref = load_ref;   // non-LoRA: text_encode waits directly on the load prep
     }
     const bool hires = g.params().hires_upscale > 1.001;
     // Enhance = hires applied to a SUPPLIED image: the input IS the base, so
@@ -793,8 +835,8 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         auto fin = std::make_shared<SdxlFinalizeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
             OutputRef{vd->id(), kSlotSdxlImage});
-        if (baked) return {prep, te, dn, vd, fin};
-        return {te, dn, vd, fin};
+        if (baked) return {load_prep, prep, te, dn, vd, fin};
+        return {load_prep, te, dn, vd, fin};
     }
 
     if (enhance) {
@@ -832,6 +874,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
             OutputRef{vdf->id(), kSlotImageBytes});
         std::vector<std::shared_ptr<Stage>> out;
+        out.push_back(load_prep);
         if (baked) out.push_back(prep);
         out.push_back(te);
         out.push_back(src);
@@ -887,8 +930,8 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto fin = std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{vdf->id(), kSlotImageBytes});
-    if (baked) return {prep, te, dn, vd, esrgan, veh, dnh, vdf, fin};
-    return {te, dn, vd, esrgan, veh, dnh, vdf, fin};
+    if (baked) return {load_prep, prep, te, dn, vd, esrgan, veh, dnh, vdf, fin};
+    return {load_prep, te, dn, vd, esrgan, veh, dnh, vdf, fin};
 }
 
 

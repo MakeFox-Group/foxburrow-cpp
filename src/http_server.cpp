@@ -270,6 +270,21 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
         e["ovp_cold"]     = 0;
         e["queued"]       = 0;
         slots["cpu_bake"] = e;
+
+        // cpu_load — symmetric bounded off-GPU CPU clean-checkpoint disk-load lane. Same daemon-global
+        // semantics as cpu_bake; the bot reads slots["cpu_load"].free to gate COLD-checkpoint generate
+        // jobs (a WARM checkpoint, seen via affinity, bypasses it). Absent on an old daemon → ungated.
+        const std::size_t llim  = drv->load_limit();
+        const std::size_t lbusy = std::min(drv->load_in_flight(), llim);
+        nlohmann::json le;
+        le["total"]        = llim;
+        le["busy"]         = lbusy;
+        le["idle"]         = llim;
+        le["free"]         = (llim > lbusy) ? (llim - lbusy) : std::size_t{0};
+        le["ovp_resident"] = 0;
+        le["ovp_cold"]     = 0;
+        le["queued"]       = 0;
+        slots["cpu_load"]  = le;
     }
     return slots;
 }
@@ -1795,7 +1810,33 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     nlohmann::json warm = nlohmann::json::array();
     for (const auto& s : dispatcher.checkpoint_cache().resident_labels())
         warm.push_back(s);
+    // Fold in the typed SDXL checkpoint cache (separate from the legacy ckpt_cache_
+    // above) so the bot's warm-checkpoint affinity finally sees resident SDXL bases,
+    // and surface resident BAKED variants as warm_baked. MUST key off the value's
+    // baked_lora_sig: a baked variant's cache-key stem collapses to the clean stem,
+    // so resident_labels() alone can't tell a clean base from a baked one. Copy only
+    // small strings out under the cache lock, then build the JSON outside it.
+    std::vector<std::string> sdxl_clean_stems;
+    std::vector<std::pair<std::string, std::string>> sdxl_baked;   // (clean stem, RAW canonical sig)
+    dispatcher.sdxl_checkpoint_cache().snapshot_values(
+        [&](const auto& c, const auto& /*key_path*/) {
+            std::string stem = c.source_path.stem().string();
+            if (c.baked_lora_sig.empty()) sdxl_clean_stems.push_back(std::move(stem));
+            else sdxl_baked.emplace_back(std::move(stem), c.baked_lora_sig);
+        });
+    for (auto& s : sdxl_clean_stems) warm.push_back(std::move(s));
     out["warm_models"] = std::move(warm);
+    // warm_baked: the matchable descriptor is the RAW human-readable canonical sig
+    // ("name:scale|...") the burrow already stores on the variant — no hash on the
+    // wire; the bot reproduces the same string and does exact set-membership.
+    nlohmann::json warm_baked = nlohmann::json::array();
+    for (auto& wb : sdxl_baked) {
+        nlohmann::json j;
+        j["checkpoint"] = std::move(wb.first);
+        j["sig"]        = std::move(wb.second);
+        warm_baked.push_back(std::move(j));
+    }
+    out["warm_baked"] = std::move(warm_baked);
 
     // LoRA count rather than full list — the bot got the list via the
     // initial inventory frame and tracks deltas. Sending 200k names per
@@ -4432,6 +4473,13 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                 f["gpu_name"] = (it != gpu_display_names.end() && !it->second.empty())
                                     ? it->second : g.name();
             }
+        } else {
+            // CPU-lane prep stages (the off-GPU bake/load prep) run with gpu_index = -1 and
+            // never touch a card — surface them as "CPU" so the UI/queue_stages show CPU
+            // rather than a blank or stale GPU for work that used no card.
+            f["gpu_index"] = -1;
+            f["gpu_uuid"]  = "CPU";
+            f["gpu_name"]  = "CPU";
         }
         if (!stage.empty())     f["stage"]     = stage;
         if (progress_pct >= 0)  f["progress_pct"] = progress_pct;
@@ -4508,7 +4556,12 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["job_id"]    = ev.job_id;
         f["stage"]     = foxburrow::to_string(ev.kind);
         f["gpu_index"] = ev.gpu_index;
-        if (foxburrow::Gpus::initialised() && ev.gpu_index >= 0
+        if (ev.gpu_index < 0) {
+            // CPU-lane prep stages (off-GPU bake/load) used no card — tag the row CPU so
+            // queue_stages records gpu_uuid=gpu_name="CPU" instead of a blank/stale GPU.
+            f["gpu_uuid"] = "CPU";
+            f["gpu_name"] = "CPU";
+        } else if (foxburrow::Gpus::initialised()
             && ev.gpu_index < static_cast<int>(foxburrow::Gpus::instance().count())) {
             const foxburrow::Gpu& g = foxburrow::Gpus::instance()[ev.gpu_index];
             f["gpu_uuid"] = g.uuid();

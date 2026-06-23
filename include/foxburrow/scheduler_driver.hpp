@@ -43,7 +43,8 @@ public:
     SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
                     std::chrono::seconds reap_ttl = std::chrono::seconds(120),
                     std::chrono::seconds stall_deadline = std::chrono::seconds(300),
-                    int cpu_bake_slots = 2);
+                    int cpu_bake_slots = 2,
+                    int cpu_load_slots = 2);
     ~SchedulerDriver();
 
     SchedulerDriver(const SchedulerDriver&) = delete;
@@ -59,6 +60,9 @@ public:
     // Off-GPU CPU bake lane telemetry for the "cpu_bake" slot advertisement (http_server build_slots_json).
     std::size_t bake_in_flight() const { return bake_in_flight_.load(std::memory_order_relaxed); }
     std::size_t bake_limit()     const { return bake_lane_limit_; }
+    // Off-GPU CPU clean-checkpoint disk-load lane telemetry (the "cpu_load" slot advertisement).
+    std::size_t load_in_flight() const { return load_in_flight_.load(std::memory_order_relaxed); }
+    std::size_t load_limit()     const { return load_lane_limit_; }
 
 private:
     void loop();
@@ -96,6 +100,10 @@ private:
     std::atomic<std::size_t> bake_in_flight_{0};
     std::atomic<bool>        prep_pending_{false};
     std::size_t              bake_lane_limit_{2};
+    // Symmetric bounded off-GPU CPU clean-checkpoint disk-load lane (op_tag "*_load"): same dispatch
+    // discipline as the bake lane; advertises the "cpu_load" slot (free = limit − in_flight).
+    std::atomic<std::size_t> load_in_flight_{0};
+    std::size_t              load_lane_limit_{2};
     std::atomic<bool>        stop_{false};
     std::thread              thread_;
 

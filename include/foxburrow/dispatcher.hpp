@@ -146,6 +146,12 @@ public:
     // SAME cache key prepare_pipeline_for_generate looks up. No-op for non-SDXL / no-LoRA requests.
     void bake_loras_for(GenerateParams& req);
 
+    // CPU-only resolve + clean-checkpoint disk LOAD into the SDXLCheckpoint cache, run by the off-GPU
+    // load prep stage (StageRole::Prep) AHEAD of the bake/text_encode for every SDXL job so a COLD disk
+    // read isn't held on a Busy card. Warms the SAME base_path key prepare_pipeline_for_generate +
+    // bake_loras_for look up. Instant when the checkpoint is already resident; no-op for non-SDXL.
+    void load_checkpoint_for(GenerateParams& req);
+
     // Per-GPU status snapshot for the /gpus endpoint.
     struct WorkerStatus {
         // One resident model entry — synthesised from the VRAMRegistry.

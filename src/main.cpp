@@ -878,7 +878,8 @@ int main(int argc, char** argv) {
         bus, stage_bus,
         std::chrono::seconds(ini.scheduler.metadata_ttl_seconds),
         std::chrono::seconds(ini.scheduler.job_stall_deadline_seconds),
-        ini.scheduler.cpu_bake_slots);
+        ini.scheduler.cpu_bake_slots,
+        ini.scheduler.cpu_load_slots);
     foxburrow::set_use_predicted_free_ms(ini.scheduler.use_predicted_free_ms);   // §S.3.1 (default off)
     foxburrow::set_imminent_free_wait_ms(ini.scheduler.imminent_free_wait_ms);   // §S.3.1 look-ahead (0=off)
     driver.start();

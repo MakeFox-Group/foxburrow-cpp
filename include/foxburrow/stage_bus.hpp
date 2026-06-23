@@ -50,6 +50,13 @@ void publish_stage_timing(const std::string& stage_id, const std::string& job_id
                           StageKind kind, const std::string& model,
                           std::int64_t started_at_ms, std::int64_t ended_at_ms);
 
+// At-output LoRA apply timing (z-image DiT). apply_one_zimage_lora_to_block calls add_lora_apply_us with
+// its measured µs (interleaved per-block per-step); the stage calls emit_lora_apply_timing once after the
+// forward to flush a SINGLE APPLY_LORA row and bill that time out of the stage's pure compute. Reset by
+// set_stage_load_context.
+void add_lora_apply_us(std::int64_t us);
+void emit_lora_apply_timing(const std::string& model);
+
 // Per-stage model override for the timing row (e.g. the forced VAE name on VAE stages); set by
 // get_vae. The gpu_runner uses stage_model_or(model_ref().label) so VAE rows name the VAE, not the
 // checkpoint. Reset by set_stage_load_context.

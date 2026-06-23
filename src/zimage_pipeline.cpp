@@ -993,6 +993,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     // Install Z-Image LoRAs (if any) onto the streamer. Names come from req.loras
     // (LoraRequest) so they get logged sensibly. The dispatcher already filtered
     // resolved_loras down to zimage-arch entries.
+    std::string lora_label;   // joined active LoRA names → APPLY_LORA timing row model field
     {
         std::vector<ZImageLora> dit_loras;
         dit_loras.reserve(req.resolved_loras.size());
@@ -1007,6 +1008,8 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
             spdlog::info("[{}] Z-Image LoRAs: {} active", device.str(), dit_loras.size());
             for (const auto& l : dit_loras) {
                 spdlog::info("  - {} (scale={:.3f})", l.name, l.scale);
+                if (!lora_label.empty()) lora_label += ", ";
+                lora_label += l.name;
             }
         }
         dit->set_streamer_loras(std::move(dit_loras));
@@ -1067,6 +1070,9 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
         torch::cuda::synchronize(device.index());
     }
     auto t_dn1 = std::chrono::steady_clock::now();
+    // Flush the at-output LoRA apply time accrued across the forward (interleaved per-block per-step) as
+    // one APPLY_LORA row, billed out of this stage's pure DiT compute. No-op when no LoRAs were active.
+    foxburrow::emit_lora_apply_timing(lora_label);
     {
         auto xf = x_final.to(torch::kFloat32);
         spdlog::info("[{}] DiT sampling: {}ms  x_final mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",

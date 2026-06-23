@@ -3,12 +3,14 @@
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/state_dict_loader.hpp"
+#include "foxburrow/stage_bus.hpp"   // add_lora_apply_us (at-output LoRA timing)
 
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cmath>
 #include <stdexcept>
@@ -76,6 +78,16 @@ void apply_one_zimage_lora_to_block(torch::nn::Module& block,
                                     const std::string& lora_name)
 {
     torch::NoGradGuard ng;
+    // Accrue the time spent applying this LoRA to this block (validate + materialize + bake) into the
+    // stage's at-output LoRA total — flushed as one APPLY_LORA row by stage_dit_sample. Covers every
+    // return path (skips included), so the row reflects all LoRA work the DiT forward did.
+    struct LoraApplyTimer {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~LoraApplyTimer() {
+            foxburrow::add_lora_apply_us(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        }
+    } _lora_timer;
     // Build a name -> tensor lookup on the block once.
     std::unordered_map<std::string, torch::Tensor*> block_params;
     for (auto& kv : block.named_parameters(/*recurse=*/true)) {

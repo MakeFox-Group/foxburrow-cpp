@@ -41,6 +41,7 @@ thread_local std::string  t_load_stage_id;
 thread_local int          t_load_gpu_index = -1;
 thread_local bool         t_load_active    = false;
 thread_local std::int64_t t_load_total_ms  = 0;   // load ms charged to the active stage (pure-compute)
+thread_local std::int64_t t_lora_apply_us  = 0;   // at-output LoRA apply µs accrued this stage (z-image DiT)
 thread_local std::string  t_stage_model_override;  // per-stage model override (e.g. the forced VAE name)
 
 EventBus* current_event_bus() {
@@ -56,6 +57,7 @@ void set_stage_load_context(const std::string& job_id, const std::string& stage_
     t_load_gpu_index = gpu_index;
     t_load_active    = true;
     t_load_total_ms  = 0;
+    t_lora_apply_us  = 0;
     t_stage_model_override.clear();
 }
 
@@ -65,6 +67,7 @@ void clear_stage_load_context() {
     t_load_stage_id.clear();
     t_load_gpu_index = -1;
     t_load_total_ms  = 0;
+    t_lora_apply_us  = 0;
     t_stage_model_override.clear();
 }
 
@@ -90,6 +93,26 @@ void publish_stage_timing(const std::string& stage_id, const std::string& job_id
         bus->publish(StageTimingRecord{stage_id, job_id, gpu_index, kind, model,
                                        started_at_ms, ended_at_ms});
     }
+}
+
+void add_lora_apply_us(std::int64_t us) {
+    if (t_load_active && us > 0) t_lora_apply_us += us;
+}
+
+// Emit ONE APPLY_LORA row for all the at-output LoRA work accrued across this stage's forward (z-image
+// DiT: interleaved per-block per-step), and charge that time OUT of the stage's pure compute (like a
+// load). The window is synthesised — ends now, length = the accrued total — because the applies are
+// interleaved, not a contiguous span; the duration is the meaningful figure. No-op without LoRA work.
+void emit_lora_apply_timing(const std::string& model) {
+    const std::int64_t us = t_lora_apply_us;
+    t_lora_apply_us = 0;
+    if (!t_load_active || us <= 0) return;
+    const std::int64_t ms = (us + 500) / 1000;   // round µs → ms
+    if (ms <= 0) return;                          // sub-ms total — skip the row, don't perturb compute
+    t_load_total_ms += ms;                        // bill LoRA out of DIT_SAMPLE pure compute
+    const std::int64_t ended = now_utc_ms();
+    publish_stage_timing(t_load_stage_id, t_load_job_id, t_load_gpu_index,
+                         StageKind::APPLY_LORA, model, ended - ms, ended);
 }
 
 ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)

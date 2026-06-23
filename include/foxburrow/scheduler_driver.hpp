@@ -81,6 +81,7 @@ private:
     mutable std::mutex       mu_;
     std::condition_variable  cv_;
     std::atomic<bool>        wake_pending_{false};
+    std::atomic<bool>        tail_pending_{false};   // §S.2.4 a tail bucket is coalescing → loop() short-ticks (20ms) not the 5s reap
     std::atomic<bool>        stop_{false};
     std::thread              thread_;
 

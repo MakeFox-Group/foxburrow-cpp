@@ -148,7 +148,7 @@ void SchedulerDriver::loop() {
             std::unique_lock lk(mu_);
             // While a fusion group is inside its batch_window_ms, re-check every
             // 20ms so it fires promptly once the window elapses; else steady cadence.
-            const auto timeout = fusion_pending
+            const auto timeout = (fusion_pending || tail_pending_.load(std::memory_order_acquire))
                 ? std::chrono::milliseconds(20)
                 : std::chrono::duration_cast<std::chrono::milliseconds>(kReapInterval);
             cv_.wait_for(lk, timeout, [this] {
@@ -492,7 +492,16 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
 
     const auto now = std::chrono::steady_clock::now();
 
-    for (auto& bucket : tail_grouper_.drainable(now)) {                      // §S.2.4 tail-flush (GPU-agnostic)
+    // §S.2.4 PLACE-NOW gate for the tail-flush: release a bucket the instant a free feasible card can
+    // take its lead — so a lone VAE on the just-idle producing card decodes immediately (zero gap), not
+    // after the coalesce window. Coalescing still applies only when every card is busy. place() is pure
+    // (no claim), so the per-bucket place() in the flush below re-decides the actual dst.
+    auto tail_can_place = [&](Stage& lead) -> bool {
+        auto d = scheduler_.place(lead);
+        auto* pl = std::get_if<Placement>(&d);
+        return pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size());
+    };
+    for (auto& bucket : tail_grouper_.drainable_or_placeable(now, tail_can_place)) {  // §S.2.4 tail-flush
         // §S.2.4 all-stage mobility: PLACE the grouped tail drain residency-aware (onto the GPU that
         // already holds the tail component — a VAE-warm sibling), NOT the denoise home. The small-VRAM
         // VAE-evict fix: don't reload/evict a UNet to decode locally when a peer has the VAE warm.
@@ -526,6 +535,12 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             runners_[dst]->push(s);
         }
     }
+
+    // §S.2.4 FAILSAFE short-tick: if any tail bucket is still waiting to coalesce (every card was busy
+    // this tick), have loop() re-check every 20ms so it drains within the ~150ms window instead of
+    // sleeping to the 5s reap. The instant a card frees, GpuReady also wakes us and the place-now gate
+    // above drains it with zero extra wait — so this is purely a backstop, never the primary trigger.
+    tail_pending_.store(tail_grouper_.bucket_count() > 0, std::memory_order_release);
 }
 
 namespace { SchedulerDriver* g_sched_driver = nullptr; }

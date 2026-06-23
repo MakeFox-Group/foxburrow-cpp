@@ -252,6 +252,25 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
         const std::size_t tag_total = dispatcher.total_for_kind("tag");
         slots["tag"] = entry("tag", tag_total, tag_total, 0, 0, 0);
     }
+    // cpu_bake is the bounded off-GPU CPU LoRA-bake lane — a daemon-global resource, NOT a per-card
+    // capability (so it's NEVER in capabilities_union / the per-cap loop / required_capability routing).
+    // Its busy count is the live bake-in-flight from the SchedulerDriver, NOT TrafficStats.lane_occupancy
+    // (which releases at JOB terminal — wrong granularity; the CPU permit frees the instant the bake
+    // finishes, mid-job). The bot reads slots["cpu_bake"].free to gate SDXL-LoRA claim-ahead; absent (an
+    // old daemon) → the bot leaves LoRA jobs ungated.
+    if (auto* drv = foxburrow::scheduler_driver_instance()) {
+        const std::size_t lim  = drv->bake_limit();
+        const std::size_t busy = std::min(drv->bake_in_flight(), lim);
+        nlohmann::json e;
+        e["total"]        = lim;
+        e["busy"]         = busy;
+        e["idle"]         = lim;
+        e["free"]         = (lim > busy) ? (lim - busy) : std::size_t{0};
+        e["ovp_resident"] = 0;
+        e["ovp_cold"]     = 0;
+        e["queued"]       = 0;
+        slots["cpu_bake"] = e;
+    }
     return slots;
 }
 

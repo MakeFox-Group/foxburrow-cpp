@@ -3,6 +3,7 @@
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/clip_g.hpp"
+#include "foxburrow/stage_bus.hpp"   // lora_read_gate_active / add_lora_read_us (bake read timing)
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
@@ -336,8 +337,18 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
     const auto dev = target.device();
     const auto run_dtype = target.scalar_type();
     const bool is2d = target.dim() == 2;
+    // Time the delta READ here: materialize() is a zero-copy mmap view, so the actual page-fault read +
+    // H2D happens in .to(dev). Accruing it (only while a LoraBakeScope has the read gate on) lets the
+    // host-bake report the LoRA load as a LOAD_LORA row split out of BAKE_LORA's merge. Near-zero
+    // overhead when the gate is off (the common non-bake path).
     auto mat = [&](const std::string& k) {
-        return lora.materialize(k).to(dev, torch::kFloat32);
+        if (!foxburrow::lora_read_gate_active())
+            return lora.materialize(k).to(dev, torch::kFloat32);
+        const auto rt0 = std::chrono::steady_clock::now();
+        auto r = lora.materialize(k).to(dev, torch::kFloat32);
+        foxburrow::add_lora_read_us(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - rt0).count());
+        return r;
     };
 
     // Forge weight_decompose (DoRA). `add` = α·Δ reshaped to W. Output axis uses

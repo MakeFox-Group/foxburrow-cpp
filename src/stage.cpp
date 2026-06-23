@@ -42,6 +42,8 @@ thread_local int          t_load_gpu_index = -1;
 thread_local bool         t_load_active    = false;
 thread_local std::int64_t t_load_total_ms  = 0;   // load ms charged to the active stage (pure-compute)
 thread_local std::int64_t t_lora_apply_us  = 0;   // at-output LoRA apply µs accrued this stage (z-image DiT)
+thread_local std::int64_t t_lora_read_us   = 0;   // LoRA delta read (materialize) µs accrued during the host-bake
+thread_local bool         t_lora_read_gate = false; // gate: only accrue lora-read µs while a bake is in flight
 thread_local std::string  t_stage_model_override;  // per-stage model override (e.g. the forced VAE name)
 
 EventBus* current_event_bus() {
@@ -58,6 +60,8 @@ void set_stage_load_context(const std::string& job_id, const std::string& stage_
     t_load_active    = true;
     t_load_total_ms  = 0;
     t_lora_apply_us  = 0;
+    t_lora_read_us   = 0;
+    t_lora_read_gate = false;
     t_stage_model_override.clear();
 }
 
@@ -68,6 +72,8 @@ void clear_stage_load_context() {
     t_load_gpu_index = -1;
     t_load_total_ms  = 0;
     t_lora_apply_us  = 0;
+    t_lora_read_us   = 0;
+    t_lora_read_gate = false;
     t_stage_model_override.clear();
 }
 
@@ -113,6 +119,49 @@ void emit_lora_apply_timing(const std::string& model) {
     const std::int64_t ended = now_utc_ms();
     publish_stage_timing(t_load_stage_id, t_load_job_id, t_load_gpu_index,
                          StageKind::APPLY_LORA, model, ended - ms, ended);
+}
+
+// --- LoRA host-bake read/merge split -------------------------------------------------------------
+// During an SDXL host-bake the LoRA delta READ (SafetensorsFile::materialize) and the MERGE math are
+// interleaved per-tensor, so they can't be two separate scopes. Instead the bake gates a thread-local
+// read accumulator (materialize accrues into it while the gate is on), and LoraBakeScope reports the
+// read slice as LOAD_LORA and the remaining bake time as BAKE_LORA.
+void set_lora_read_gate(bool on) { t_lora_read_gate = on; }
+bool lora_read_gate_active()     { return t_lora_read_gate; }
+void add_lora_read_us(std::int64_t us) { if (us > 0) t_lora_read_us += us; }
+
+LoraBakeScope::LoraBakeScope(std::string model)
+    : active_(t_load_active), model_(std::move(model)), start_ms_(0) {
+    t_lora_read_us   = 0;
+    t_lora_read_gate = true;   // materialize() now accrues the delta-read µs
+    if (!active_) return;
+    start_ms_ = now_utc_ms();
+    if (EventBus* bus = current_event_bus()) {
+        bus->publish(ComponentLoadStarted{t_load_stage_id, t_load_job_id, t_load_gpu_index,
+                                          StageKind::BAKE_LORA});
+    }
+}
+
+LoraBakeScope::~LoraBakeScope() {
+    t_lora_read_gate = false;
+    const std::int64_t read_us = t_lora_read_us;
+    t_lora_read_us = 0;
+    if (!active_) return;
+    const std::int64_t end_ms = now_utc_ms();
+    const std::int64_t total  = end_ms - start_ms_;        // whole bake (read + merge)
+    t_load_total_ms += total;                              // charge it all out of the parent stage's compute
+    const std::int64_t read_ms  = (read_us + 500) / 1000;
+    const std::int64_t merge_ms = (total > read_ms) ? (total - read_ms) : 0;
+    EventBus* bus = current_event_bus();
+    if (!bus) return;
+    // Synthesise a contiguous [read | merge] window ending now (the per-tensor reads are interleaved with
+    // the merge; the durations are the meaningful figures): LOAD_LORA = read, BAKE_LORA = merge.
+    if (merge_ms > 0)
+        bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
+                     StageKind::BAKE_LORA, model_, end_ms - merge_ms, end_ms});
+    if (read_ms > 0)
+        bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
+                     StageKind::LOAD_LORA, model_, end_ms - merge_ms - read_ms, end_ms - merge_ms});
 }
 
 ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)

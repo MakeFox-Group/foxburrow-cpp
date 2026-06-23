@@ -1180,9 +1180,11 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                         Cache<SDXLCheckpoint>::GateRelease release_gate) {
                     release_gate();    // nested clean load takes its own gate
                     auto clean = ckpt_cache->get_or_load(base_path, clean_loader);
-                    // Time the host-bake as its own BAKE_LORA row (named by the LoRA stack) so it's
-                    // not folded into the stage that triggered prepare_pipeline. On the stage thread.
-                    ComponentLoadScope bake_scope(StageKind::BAKE_LORA, lora_names);
+                    // Time the host-bake, split into a LOAD_LORA row (the delta READ — page-fault + H2D
+                    // in mat()'s .to(dev), accrued via the read gate) and a BAKE_LORA row (the remaining
+                    // MERGE math), both named by the LoRA stack + billed out of the triggering stage's
+                    // compute. On the stage thread.
+                    LoraBakeScope bake_scope(lora_names);
                     return std::make_shared<const SDXLCheckpoint>(
                         bake_loras_into_weights(*clean, stack, sig, bake_dev));
                 },

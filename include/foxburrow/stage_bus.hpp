@@ -57,6 +57,13 @@ void publish_stage_timing(const std::string& stage_id, const std::string& job_id
 void add_lora_apply_us(std::int64_t us);
 void emit_lora_apply_timing(const std::string& model);
 
+// LoRA host-bake read/merge split. SafetensorsFile::materialize calls add_lora_read_us with the µs it
+// spent reading a tensor WHILE the gate is on (lora_read_gate_active); LoraBakeScope (below) gates the
+// bake and splits the accrued read out of BAKE_LORA as a LOAD_LORA row.
+void set_lora_read_gate(bool on);
+bool lora_read_gate_active();
+void add_lora_read_us(std::int64_t us);
+
 // Per-stage model override for the timing row (e.g. the forced VAE name on VAE stages); set by
 // get_vae. The gpu_runner uses stage_model_or(model_ref().label) so VAE rows name the VAE, not the
 // checkpoint. Reset by set_stage_load_context.
@@ -75,6 +82,22 @@ public:
 private:
     bool         active_;
     StageKind    kind_;
+    std::string  model_;
+    std::int64_t start_ms_;
+};
+
+// RAII scope around the SDXL host-bake. Ctor gates the LoRA delta-read timer (materialize accrues into
+// it) + publishes ComponentLoadStarted(BAKE_LORA); dtor splits the bake into LOAD_LORA (the accrued
+// read) + BAKE_LORA (the remaining merge) rows and charges the whole bake out of the parent stage's
+// compute. Replaces a plain ComponentLoadScope(BAKE_LORA). No-op outside a stage run.
+class LoraBakeScope {
+public:
+    explicit LoraBakeScope(std::string model);
+    ~LoraBakeScope();
+    LoraBakeScope(const LoraBakeScope&) = delete;
+    LoraBakeScope& operator=(const LoraBakeScope&) = delete;
+private:
+    bool         active_;
     std::string  model_;
     std::int64_t start_ms_;
 };

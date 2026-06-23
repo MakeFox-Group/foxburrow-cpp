@@ -152,6 +152,14 @@ void GpuRunner::loop() {
                     stage.id(), stage.job_id(), gpu_.index(),
                     foxburrow::stage_kind_from_op_tag(stage.op_tag()),
                     foxburrow::stage_model_or(stage.model_ref().label), t1_wall - comp_ms, t1_wall);
+                // Mark THIS card free BEFORE signalling the next stage ready. on_stage_complete() below
+                // publishes StageReady, which the driver places SYNCHRONOUSLY — if this card is still
+                // Busy then, the consumer (e.g. VAE after denoise, or the next denoise after text_encode)
+                // flees to an idle COLD sibling and reloads its model there. Freeing the card here lets
+                // the consumer be placed back onto it, where its model + latent already live. The post-
+                // stage frag check + any defrag run below; defrag takes the card out of rotation
+                // separately (set_defragging), and the set_ready() at the loop tail then no-ops.
+                gpu_.set_ready();
                 WorkQueue::instance().on_stage_complete(stage.id());
             }
         };

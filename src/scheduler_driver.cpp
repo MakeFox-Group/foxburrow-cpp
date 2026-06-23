@@ -9,6 +9,8 @@
 #include "foxburrow/dispatcher.hpp"      // per-GPU batch_max (INI fuse-width cap)
 #include "foxburrow/cost_model.hpp"      // §7.8.6 kSdxlUnetSeedBpp (per-sample activation)
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/lora_bake.hpp"       // set_bake_thread_budget (bounded CPU bake lane)
+#include "foxburrow/stage_bus.hpp"       // stage load-context + publish_stage_timing (run_prep_on_cpu)
 #include "foxburrow/broker.hpp"          // §7.10 speculation pre-warm decision
 #include "foxburrow/vram_registry.hpp"   // per-GPU residency for the prewarm tick
 #include "foxburrow/ready_pool.hpp"      // §7.2.1 shared-pool vs local stage policy
@@ -16,7 +18,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -55,10 +59,18 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
 
 SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
                                  std::chrono::seconds reap_ttl,
-                                 std::chrono::seconds stall_deadline)
+                                 std::chrono::seconds stall_deadline,
+                                 int cpu_bake_slots)
     : events_(events), bus_(bus), reap_ttl_(reap_ttl),
       stall_deadline_(stall_deadline)
 {
+    // Bounded off-GPU CPU bake lane width + per-bake thread budget (floor(cores/N) so N concurrent bakes,
+    // each spawning up to bake_threads() internal threads, never oversubscribe the dual-socket cores).
+    bake_lane_limit_ = std::max<std::size_t>(1, static_cast<std::size_t>(cpu_bake_slots));
+    {
+        const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+        set_bake_thread_budget(std::max(1u, static_cast<unsigned>(cores / bake_lane_limit_)));
+    }
     if (Gpus::initialised()) {
         for (std::size_t i = 0; i < Gpus::instance().count(); ++i) {
             runners_.push_back(std::make_unique<GpuRunner>(
@@ -148,7 +160,9 @@ void SchedulerDriver::loop() {
             std::unique_lock lk(mu_);
             // While a fusion group is inside its batch_window_ms, re-check every
             // 20ms so it fires promptly once the window elapses; else steady cadence.
-            const auto timeout = (fusion_pending || tail_pending_.load(std::memory_order_acquire))
+            const auto timeout = (fusion_pending
+                                  || tail_pending_.load(std::memory_order_acquire)
+                                  || prep_pending_.load(std::memory_order_acquire))
                 ? std::chrono::milliseconds(20)
                 : std::chrono::duration_cast<std::chrono::milliseconds>(kReapInterval);
             cv_.wait_for(lk, timeout, [this] {
@@ -398,7 +412,48 @@ void SchedulerDriver::loop() {
 // deferred). attempt_epoch = enqueued_epoch is an intra-burrow arbitration counter (which GPU pulls a
 // pooled stage); the bot's cross-host exactly-once / double-denoise fence is g_claim_fence (full
 // Epoch{gen,seq}). soft VRAM reservation: firm_pin marks the boundary.
+// Off-GPU CPU LoRA host-bake, run on a detached bake-lane thread (NOT a GpuRunner). Mirrors the GpuRunner
+// stage body — load-context + timing + on_stage_complete (so the LOAD_LORA/BAKE_LORA rows fire and
+// text_encode is promoted) — but issues NO GPU calls (no set_busy / bump_pending / set_ready), so the home
+// card stays Idle during the bake and the scheduler fills it with unrelated work. The bake is pure CPU;
+// `home` feeds only the timing row's gpu_index + the load context (telemetry/locality).
+void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
+    auto& wq = WorkQueue::instance();
+    int home = 0;
+    if (auto pj = wq.get_job(s->job_id())) {
+        const int h = pj->home_gpu();
+        if (h >= 0) home = h;
+    }
+    torch::NoGradGuard no_grad;
+    set_stage_load_context(s->job_id(), s->id(), home);
+    set_stage_model(s->model_ref().label);
+    s->set_state(StageState::Running);
+    wq.on_stage_started(s->id(), home);
+    try {
+        Gpu& g = Gpus::instance()[home];   // passed for API symmetry; the bake ignores it (pure CPU)
+        const std::int64_t t0_wall = foxburrow::now_utc_ms();
+        s->run(g, bus_);
+        const std::int64_t t1_wall = foxburrow::now_utc_ms();
+        // PURE compute = wall − the LOAD_LORA/BAKE_LORA time the LoraBakeScope billed to the load
+        // accumulator (≈ the whole bake), so the prep stage's own row is ~0 and the bake surfaces as its
+        // LOAD_LORA/BAKE_LORA child rows.
+        const std::int64_t load_ms = foxburrow::stage_load_total_ms();
+        const std::int64_t comp_ms = std::max<std::int64_t>(0, (t1_wall - t0_wall) - load_ms);
+        foxburrow::publish_stage_timing(
+            s->id(), s->job_id(), home,
+            foxburrow::stage_kind_from_op_tag(s->op_tag()),
+            foxburrow::stage_model_or(s->model_ref().label), t1_wall - comp_ms, t1_wall);
+        clear_stage_load_context();
+        wq.on_stage_complete(s->id());
+    } catch (const std::exception& e) {
+        clear_stage_load_context();
+        spdlog::error("bake-prep stage {} failed: {}", s->op_tag(), e.what());
+        wq.on_stage_failed(s->id(), std::string("bake-prep: ") + e.what());
+    }
+}
+
 void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
+    prep_pending_.store(false, std::memory_order_release);  // recomputed below: true iff a prep defers
     // §S.2 withdraw-on-terminal: a job that went Done/Failed/Cancelled (or was reaped) must not
     // leave orphaned pooled denoise stages / tail buckets / a stale home pin behind (pool leak).
     for (const auto& jid : ready_pool_.pooled_jobs()) {
@@ -441,6 +496,27 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         const int home = pj->home_gpu();
         const auto cg  = component_group(s->model_ref().label);
         switch (classify_stage(s->op_tag())) {
+            case StageRole::Prep: {
+                // Off-GPU CPU LoRA host-bake. Dispatch ONLY when the bounded bake lane has a free permit
+                // (in_flight < limit); otherwise leave the stage Ready (it reappears next tick) and arm a
+                // 20ms short-tick so it's re-picked the instant a permit frees — never the 5s reap. The
+                // bake runs on a detached thread that NEVER marks the card Busy (no set_busy/bump_pending/
+                // set_ready), so the home card reads Idle and the claim-drain + bot fill it with unrelated
+                // work. The bake-completion wake() re-ticks so a deferred prep is picked up promptly.
+                if (bake_in_flight_.load(std::memory_order_acquire) >= bake_lane_limit_) {
+                    prep_pending_.store(true, std::memory_order_release);
+                    break;
+                }
+                bake_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+                s->set_state(StageState::Assigned);   // leaves ready_stages() — not lost, not re-dispatched
+                std::shared_ptr<Stage> ps = s;
+                std::thread([this, ps] {
+                    run_prep_on_cpu(ps);
+                    bake_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+                    wake();
+                }).detach();
+                break;
+            }
             case StageRole::Head:        // §S.1.6 all-stage mobility: head joins the pool (residency-placed)
             case StageRole::Denoise:
                 ready_pool_.admit(s, s->job_id(), cg, home);

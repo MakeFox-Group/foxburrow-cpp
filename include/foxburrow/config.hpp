@@ -337,6 +337,12 @@ struct SchedulerConfig {
     // 0 disables the watchdog (NOT recommended).
     int job_stall_deadline_seconds = 300;
 
+    // Bounded PARALLEL CPU LoRA-bake lane width (daemon-global, NOT per-card): at most this many host
+    // bakes run concurrently on the off-GPU bake pool; the rest wait. Derives the per-bake thread budget
+    // floor(cores/N). 0 → treated as 1 (never deadlock LoRA jobs). The burrow advertises (limit −
+    // in-flight − queued) as the "cpu_bake" slot lane so the bot won't over-send bake-needing jobs.
+    int cpu_bake_slots = 2;
+
     // §S.3.1 use predicted_free_ms (real per-GPU remaining = expected op runtime − ms run) for
     // busy-card pricing in value(), instead of the flat 1500 ms guess. DEFAULT FALSE; its benefit
     // (and the look-ahead deferral built on it) is measured on the 8-10 GPU / 8-12 GB fleet.

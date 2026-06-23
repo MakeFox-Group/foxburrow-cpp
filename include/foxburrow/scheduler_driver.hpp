@@ -42,7 +42,8 @@ public:
     // (WorkQueue::reap_stalled); 0 disables it.
     SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
                     std::chrono::seconds reap_ttl = std::chrono::seconds(120),
-                    std::chrono::seconds stall_deadline = std::chrono::seconds(300));
+                    std::chrono::seconds stall_deadline = std::chrono::seconds(300),
+                    int cpu_bake_slots = 2);
     ~SchedulerDriver();
 
     SchedulerDriver(const SchedulerDriver&) = delete;
@@ -55,9 +56,14 @@ public:
 
     ReadyPool& ready_pool() { return ready_pool_; }   // §S.6 demand bridge for the credit-grant builder
 
+    // Off-GPU CPU bake lane telemetry for the "cpu_bake" slot advertisement (http_server build_slots_json).
+    std::size_t bake_in_flight() const { return bake_in_flight_.load(std::memory_order_relaxed); }
+    std::size_t bake_limit()     const { return bake_lane_limit_; }
+
 private:
     void loop();
     void run_stage_pool_tick(WorkQueue& wq);   // §S.2 ACCEPT + ReadyPool + TailDrain tick
+    void run_prep_on_cpu(const std::shared_ptr<Stage>& s);  // off-GPU CPU bake (no set_busy/bump_pending)
     void wake();
 
     EventBus&                events_;
@@ -82,6 +88,14 @@ private:
     std::condition_variable  cv_;
     std::atomic<bool>        wake_pending_{false};
     std::atomic<bool>        tail_pending_{false};   // §S.2.4 a tail bucket is coalescing → loop() short-ticks (20ms) not the 5s reap
+    // Bounded off-GPU CPU LoRA-bake lane. bake_in_flight_ = bakes currently running on detached bake
+    // threads (the lane occupancy); bake_lane_limit_ = cpu_bake_slots (clamped >= 1). A bake-prep stage
+    // dispatches only when in_flight < limit; otherwise it stays Ready and prep_pending_ arms a short-tick
+    // so it's re-picked the instant a permit frees. in_flight is the source of truth the "cpu_bake" lane
+    // advertises (free = limit − in_flight); decremented on the bake thread, checked on the driver thread.
+    std::atomic<std::size_t> bake_in_flight_{0};
+    std::atomic<bool>        prep_pending_{false};
+    std::size_t              bake_lane_limit_{2};
     std::atomic<bool>        stop_{false};
     std::thread              thread_;
 

@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <string>
@@ -894,11 +895,39 @@ int clear_loras(torch::nn::Module& module)
 // and per-module-type math never diverge from at-output apply_lora. CPU-only.
 // ===========================================================================
 
-// CPU threads for the parallel CPU-fallback bake (across modules).
+// Per-bake INTER-op worker budget. The bounded CPU bake lane (SchedulerDriver) sets this to floor(cores/N)
+// so N concurrent bakes don't oversubscribe; 0 = auto. Atomic: set once at startup, read per bake.
+static std::atomic<unsigned> g_bake_thread_budget{0};
+void set_bake_thread_budget(unsigned threads) {
+    g_bake_thread_budget.store(threads, std::memory_order_relaxed);
+}
+
+// CPU threads for the parallel bake (across modules).
 static unsigned bake_threads() {
+    const unsigned budget = g_bake_thread_budget.load(std::memory_order_relaxed);
+    if (budget > 0) return budget;
     const unsigned hw = std::thread::hardware_concurrency();
     return std::max(1u, std::min(hw ? hw : 4u, 16u));
 }
+
+// at::set_num_threads is process-global; the bounded CPU bake lane runs up to N bakes concurrently, so
+// ref-count the intra-op=1 window: the FIRST active bake forces 1 (saving the prior value), the LAST
+// restores it. RAII-guards only the brief set/restore, not the bake — concurrent bakes still run parallel.
+static std::mutex g_bake_intraop_mu;
+static int        g_bake_active       = 0;
+static int        g_bake_prev_intraop = 0;
+struct BakeIntraopGuard {
+    BakeIntraopGuard() {
+        std::lock_guard<std::mutex> lk(g_bake_intraop_mu);
+        if (g_bake_active++ == 0) { g_bake_prev_intraop = at::get_num_threads(); at::set_num_threads(1); }
+    }
+    ~BakeIntraopGuard() {
+        std::lock_guard<std::mutex> lk(g_bake_intraop_mu);
+        if (--g_bake_active == 0) at::set_num_threads(g_bake_prev_intraop);
+    }
+    BakeIntraopGuard(const BakeIntraopGuard&) = delete;
+    BakeIntraopGuard& operator=(const BakeIntraopGuard&) = delete;
+};
 
 // Fast path for the COMMON plain low-rank LoRA on a 2-D weight: fuse
 // W += (scale·alpha/rank)·(up @ down) via addmm_ — NO full-weight delta is
@@ -1191,16 +1220,13 @@ SDXLCheckpoint bake_loras_into_weights(
         foxburrow::add_lora_read_us(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - r0).count());
     }
-    // CLIP-G is small and baked on CPU in parallel; force torch's intra-op pool
-    // to 1 for that so our inter-op worker threads don't each spawn an intra-op
-    // pool (N×N thrash). Restored before returning. (UNet/CLIP-L bake on the GPU.)
-    const int prev_intraop = at::get_num_threads();
-    at::set_num_threads(1);
+    // Force torch's intra-op pool to 1 for the bake so our inter-op worker threads don't each spawn an
+    // intra-op pool (N×N thrash). Ref-counted across concurrent bakes on the bounded CPU lane (see guard).
+    BakeIntraopGuard intraop_guard;
     SDXLCheckpoint baked = clean;   // copies Weights (shares tensors) + metadata/flags
     baked.unet   = bake_component(clean.unet,   "lora_unet_",            stack, device);
     baked.clip_l = bake_component(clean.clip_l, "lora_te1_text_model_",  stack, device);
     baked.clip_g = bake_clip_g_component(clean.clip_g, stack);
-    at::set_num_threads(prev_intraop);
     // §7.6.2 the baked components have DIFFERENT bytes than the clean checkpoint, so
     // their content payloads MUST be recomputed here — `baked = clean` copied the
     // CLEAN hashes, and leaving them would let the content-addressed component reuse

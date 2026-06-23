@@ -1026,15 +1026,16 @@ static Weights bake_component_cpu(
             const bool is_wt = is_w && (t0.dim() == 2 || t0.dim() == 4);
             const bool is_nw = is_w && t0.dim() == 1;
             if (!is_wt && !is_nw && !is_b) { out[i] = t0; continue; }
-            // Lazy + touched-only merge in bf16: share t0 and clone a private bf16 buffer ONLY when a LoRA
-            // lands on this module (~half the UNet carries none). The merge stays bf16 — torch CPU addmm_
-            // accumulates each rank-r dot in fp32 internally and rounds only the stored sum — so we keep the
-            // weight's native inference dtype and HALVE the merge working set (no bf16->f32->bf16 round-trip
-            // + no out re-convert). The LoRA factors round to bf16 (vs the old f32 path), a precision change
-            // that's strictly tighter than A1111/PEFT (which round the whole delta) — visual-gated.
+            // Lazy + touched-only f32 upcast: share t0 (bf16) and convert to a private f32 buffer ONLY when
+            // a LoRA actually lands on this module. ~half the UNet's weights carry no LoRA, so the old eager
+            // t0.to(f32) for EVERY module was ~9.9 GiB of wasted convert traffic. Touched modules run the
+            // identical f32 math (ensure() fires before the first add/addmm) => byte-identical output.
+            // DO NOT merge in bf16 here: Silver's Xeon 4114 (Skylake-SP) has NO AVX512-BF16, so torch's CPU
+            // bf16 addmm_ falls back to an emulated scalar path ~10x slower (measured 3.4s -> 33s). f32 GEMM
+            // uses AVX512 and is the fast path on this fleet; the "halve the working set" idea regressed.
             torch::Tensor running = t0;
             bool converted = false;
-            auto ensure = [&]{ if (!converted) { running = t0.clone(); converted = true; } };
+            auto ensure = [&]{ if (!converted) { running = t0.to(torch::kFloat32); converted = true; } };
             const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch, ensure);
             out[i] = touched ? running.to(t0.scalar_type()).contiguous() : t0;
         }

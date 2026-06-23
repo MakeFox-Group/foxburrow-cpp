@@ -323,46 +323,18 @@ private:
     int width_, height_;
 };
 
-class SdxlInitLatentStage : public Stage {
-public:
-    SdxlInitLatentStage(JobId jid, SchedulingClass sc, ModelRef m,
-                        OutputRef prompts_ref, int consumers,
-                        int width, int height)
-        : Stage(jid + ".init_latent", jid, "sdxl_init_latent",
-                sc, std::move(m)),
-          width_(width), height_(height)
-    {
-        declare_input(prompts_ref);
-        declare_output({kSlotSdxlLatent, consumers});
-    }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Latent footprint only — 4 × (H/8) × (W/8) fp16 ≈ tiny.
-        return activation_bytes_for(width_, height_,
-                                    kSdxlActivationBytesPerPixel / 64.0);
-    }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
-        // Drain the upstream slot so it isn't held forever.
-        (void)bus.take(inputs()[0].producer_stage_id,
-                       inputs()[0].slot, torch::kCPU);
-        bus.publish(id(), kSlotSdxlLatent,
-                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
-                    g.device());
-        set_state(StageState::Done);
-    }
-private:
-    int width_, height_;
-};
-
 class SdxlDenoiseBaseStage : public Stage {
 public:
     SdxlDenoiseBaseStage(JobId jid, SchedulingClass sc, ModelRef m,
-                         OutputRef latent_ref, int consumers,
+                         OutputRef dep_ref, int consumers,
                          int width, int height)
         : Stage(jid + ".denoise_base", jid, "sdxl_denoise_base",
                 sc, std::move(m)),
           width_(width), height_(height)
     {
-        declare_input(latent_ref);
+        // dep_ref = text_encode's prompts output — pure ordering (denoise rolls its own seeded noise and
+        // reads the encoded prompts from the side-channel context; the slot tensor is an unused placeholder).
+        declare_input(dep_ref);
         declare_output({kSlotSdxlXFinal, consumers});
     }
     std::size_t footprint_pixels() const override {
@@ -758,30 +730,26 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const int hh = static_cast<int>(std::round(h * g.params().hires_upscale / 64.0)) * 64;
 
     if (!hires) {
-        // Four-stage decomposition per EXPECTATIONS.md §1.3:
-        // text_encode → init_latent → denoise_base → vae_decode_final → finalize.
+        // Stage decomposition per EXPECTATIONS.md §1.3:
+        // text_encode → denoise_base → vae_decode_final → finalize.
+        // init_latent FOLDED into denoise_base: for SDXL it produced nothing real — denoise_base rolls
+        // its own seeded noise and reads the encoded prompts from the side-channel context — so it only
+        // forwarded a placeholder latent for ordering AND forced a needless extra GPU schedule (it
+        // argmax'd onto a different, idle card → a pointless cross-card hop). denoise now orders directly
+        // after text_encode. Zero pixel change.
         auto te = std::make_shared<SdxlTextEncodeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
             /*consumers=*/1, w, h);
-        auto il = std::make_shared<SdxlInitLatentStage>(
-            jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1, w, h);
         auto dn = std::make_shared<SdxlDenoiseBaseStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-            OutputRef{il->id(), kSlotSdxlLatent}, /*consumers=*/1, w, h);
+            OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1, w, h);
         auto vd = std::make_shared<SdxlVaeDecodeFinalStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
             OutputRef{dn->id(), kSlotSdxlXFinal}, /*consumers=*/1, w, h);
         auto fin = std::make_shared<SdxlFinalizeStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
             OutputRef{vd->id(), kSlotSdxlImage});
-        std::vector<std::shared_ptr<Stage>> out;
-        out.push_back(te);
-        out.push_back(il);
-        out.push_back(dn);
-        out.push_back(vd);
-        out.push_back(fin);
-        return out;
+        return {te, dn, vd, fin};
     }
 
     if (enhance) {
@@ -830,9 +798,9 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     }
 
     // Unified hires DAG (EXPECTATIONS §1.3 base chain + hires
-    // extension). The base portion is the SAME 5 stages the no-hires
-    // path uses (text_encode → init_latent → denoise_base →
-    // vae_decode_final), giving hires:
+    // extension). The base portion is the SAME stages the no-hires
+    // path uses (text_encode → denoise_base → vae_decode_final),
+    // giving hires:
     //   - prompt reuse end-to-end (te's encoded prompts flow to
     //     both denoise_base AND denoise_hires)
     //   - eviction-aware placement on every base phase, not just
@@ -845,12 +813,10 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto te = std::make_shared<SdxlTextEncodeStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlClipL),
         /*consumers=*/1, w, h);
-    auto il = std::make_shared<SdxlInitLatentStage>(
-        jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-        OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1, w, h);
+    // init_latent folded into denoise_base (see the no-hires path) — denoise orders after text_encode.
     auto dn = std::make_shared<SdxlDenoiseBaseStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
-        OutputRef{il->id(), kSlotSdxlLatent}, /*consumers=*/1, w, h);
+        OutputRef{te->id(), kSlotSdxlPrompts}, /*consumers=*/1, w, h);
     auto vd = std::make_shared<SdxlVaeDecodeFinalStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
         OutputRef{dn->id(), kSlotSdxlXFinal}, /*consumers=*/1, w, h);
@@ -875,7 +841,7 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     auto fin = std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{vdf->id(), kSlotImageBytes});
-    return {te, il, dn, vd, esrgan, veh, dnh, vdf, fin};
+    return {te, dn, vd, esrgan, veh, dnh, vdf, fin};
 }
 
 

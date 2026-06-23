@@ -307,6 +307,7 @@ public:
         // off the cpu_bake lane. Control-only edge: the warm cache is the handoff, nothing rides the bus.
         if (load_ref) declare_after(*load_ref);
     }
+    StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_bake lane
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::size_t footprint_pixels() const override { return 0; }
     void run(Gpu&, foxburrow::StageBus&) override {
@@ -331,6 +332,7 @@ public:
         // No bus output: downstream preps / text_encode order after us via control `after` edges (the warm
         // cache is the real handoff). Roots the DAG — no inputs, no `after`.
     }
+    StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_load lane
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::size_t footprint_pixels() const override { return 0; }
     void run(Gpu&, foxburrow::StageBus&) override {
@@ -356,6 +358,7 @@ public:
         // prompts ride the side-channel ctx, and the denoise stages order after us via control `after`.
         if (prep_ref) declare_after(*prep_ref);
     }
+    StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kSdxlClipBothWeightsBytes;
     }
@@ -392,6 +395,7 @@ public:
         declare_after(te_ref);
         declare_output({kSlotSdxlXFinal, consumers});
     }
+    StageRole role() const override { return StageRole::Denoise; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
@@ -447,6 +451,7 @@ public:
         declare_input(dep_ref);
         declare_output({out_slot, consumers});
     }
+    StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // weights + the activation for THIS decode's output resolution (base OR hires). The old separate
         // hires stage dropped the activation term entirely because it never carried its dims — fixed by
@@ -500,6 +505,7 @@ public:
         // edge to text_encode instead — see the decompose.)
         declare_output({kSlotImageBytes, consumers});
     }
+    StageRole role() const override { return StageRole::Atomic; }   // single-shot CPU decode, home-stapled
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;                            // CPU decode; negligible
     }
@@ -539,6 +545,7 @@ public:
         declare_input(base_ref);
         declare_output({kSlotImageBytes, consumers});
     }
+    StageRole role() const override { return StageRole::Atomic; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // ESRGAN tiles to fit: pick_rrdbnet_tile_size adapts the tile to the
         // free VRAM budget and never OOMs, so its activation peak is bounded
@@ -595,6 +602,7 @@ public:
         declare_input(up_ref);
         declare_output({kSlotImageBytes, consumers});
     }
+    StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // VAE weights + per-pixel activation at hires resolution.
         return kSdxlVaeWeightsBytes
@@ -643,6 +651,7 @@ public:
         declare_after(te_ref);
         declare_output({kSlotImageBytes, consumers});
     }
+    StageRole role() const override { return StageRole::Denoise; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
@@ -700,6 +709,7 @@ public:
     {
         declare_input(img_ref);
     }
+    StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;
     }
@@ -923,6 +933,7 @@ public:
     {
         declare_output({kSlotTextHidden, consumers});
     }
+    StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Qwen3-4B streamed weights + ~200 MiB activations (length-bounded;
         // no per-pixel scaling because text encode is sequence-length
@@ -949,6 +960,7 @@ public:
     {
         declare_output({kSlotInitLatent, consumers});
     }
+    StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // 16 channels × (H/8) × (W/8) × fp32 = ~3 MiB per megapixel.
         // Tiny — bounded to a floor for the allocator overhead.
@@ -984,6 +996,7 @@ public:
         declare_input(init_latent_ref);
         declare_output({kSlotXFinal, consumers});
     }
+    StageRole role() const override { return StageRole::Denoise; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
@@ -1022,6 +1035,7 @@ public:
         declare_input(x_final_ref);
         declare_output({kSlotImageFp32, consumers});
     }
+    StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Flux VAE weights + decode activation (~4500 bytes/pixel for
         // the fp32 decode path; tiled when budget tight).
@@ -1051,6 +1065,7 @@ public:
     {
         declare_input(img_ref);
     }
+    StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;
     }
@@ -1137,6 +1152,7 @@ public:
     {
         declare_output({kSlotF2TextHidden, consumers});
     }
+    StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Qwen3-8B fp8-mixed weights + ~400 MiB activations.
         return kFlux2Qwen3WeightsBytes + 400ull * kMiB;
@@ -1161,6 +1177,7 @@ public:
     {
         declare_output({kSlotF2InitNoise, consumers});
     }
+    StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Flux2 latent: B × (H/16 × W/16) × 128 channels × fp16.
         const std::size_t lat_bytes =
@@ -1194,6 +1211,7 @@ public:
         declare_input(noise_ref);
         declare_output({kSlotF2ImgLat, consumers});
     }
+    StageRole role() const override { return StageRole::Denoise; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
@@ -1232,6 +1250,7 @@ public:
         declare_input(lat_ref);
         declare_output({kSlotF2ImageFp32, consumers});
     }
+    StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Flux2 VAE weights + per-pixel decode activations.
         return kFlux2VaeWeightsBytes
@@ -1261,6 +1280,7 @@ public:
     {
         declare_input(img_ref);
     }
+    StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;
     }

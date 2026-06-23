@@ -18,7 +18,8 @@
 
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/model.hpp"
-#include "foxburrow/job.hpp"     // SchedulingClass + JobId
+#include "foxburrow/job.hpp"        // SchedulingClass + JobId
+#include "foxburrow/stage_role.hpp" // StageRole + the classify_stage default
 
 #include <atomic>
 #include <cstddef>
@@ -95,6 +96,11 @@ public:
     // VAE decode) is never placed on a GPU too small to hold it. Default 0 =
     // not pixel-bounded (text encode, finalize, tiny stages) → no fit gate.
     virtual std::size_t footprint_pixels() const { return 0; }
+
+    // Lifecycle role (Prep / Head / Denoise / TailDrain / Atomic) — drives the driver's per-stage routing
+    // and the CPU-lane gating for Prep. Defaults to the op_tag substring scan (classify_stage); subclasses
+    // override to DECLARE their role explicitly rather than have it inferred from the op-tag string.
+    virtual StageRole role() const { return classify_stage(op_tag_); }
 
     // State
     StageState  state()         const { return state_.load(std::memory_order_acquire); }

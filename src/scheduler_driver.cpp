@@ -493,7 +493,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
         const int home = pj->home_gpu();
         const auto cg  = component_group(s->model_ref().label);
-        switch (classify_stage(s->op_tag())) {
+        switch (s->role()) {
             case StageRole::Prep: {
                 // Off-GPU CPU prep lane — the LoRA host-bake (op_tag "sdxl_bake" → cpu_bake) OR the cold
                 // clean-checkpoint disk load (op_tag "*_load" → cpu_load). Each is its own bounded lane:

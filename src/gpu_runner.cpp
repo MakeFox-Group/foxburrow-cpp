@@ -150,7 +150,7 @@ void GpuRunner::loop() {
                     std::max<std::int64_t>(0, (t1_wall - t0_wall) - load_ms);
                 foxburrow::publish_stage_timing(
                     stage.id(), stage.job_id(), gpu_.index(),
-                    foxburrow::stage_kind_from_op_tag(stage.op_tag()),
+                    foxburrow::stage_kind_or(foxburrow::stage_kind_from_op_tag(stage.op_tag())),
                     foxburrow::stage_model_or(stage.model_ref().label), t1_wall - comp_ms, t1_wall);
                 // Mark THIS card free BEFORE signalling the next stage ready. on_stage_complete() below
                 // publishes StageReady, which the driver places SYNCHRONOUSLY — if this card is still

@@ -70,6 +70,12 @@ void add_lora_read_us(std::int64_t us);
 void set_stage_model(const std::string& model);
 std::string stage_model_or(const std::string& fallback);
 
+// Per-stage kind override for the timing row: a stage that decides its kind at runtime (the VAE decode
+// → VAE_DECODE_TILED only when it actually tiled — VRAM-driven, not base-vs-hires) calls set_stage_kind;
+// the gpu_runner uses stage_kind_or(stage_kind_from_op_tag(op_tag)). Reset by set_stage_load_context.
+void set_stage_kind(StageKind kind);
+StageKind stage_kind_or(StageKind fallback);
+
 // RAII scope around one component load (checkpoint disk read / component H2D). Ctor publishes the
 // live ComponentLoadStarted ("loading <component>"); dtor publishes a StageTimingRecord (the LOAD_*
 // row) and adds its duration to the active stage's load accumulator. No-op outside a stage run.

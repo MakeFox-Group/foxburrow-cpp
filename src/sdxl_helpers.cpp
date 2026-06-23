@@ -4,6 +4,7 @@
 #include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/realesrgan.hpp"
+#include "foxburrow/stage_bus.hpp"        // set_stage_kind — the VAE decode reports VAE_DECODE_TILED at runtime
 #include "foxburrow/stage_peak_meter.hpp"
 #include "foxburrow/tiled_vae.hpp"
 #include "foxburrow/upscale_op.hpp"
@@ -357,6 +358,13 @@ torch::Tensor sdxl_vae_decode_to_image(
     spdlog::info("vae img: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
                  img.mean().item<float>(), img.std().item<float>(),
                  img.min().item<float>(), img.max().item<float>());
+
+    // Report what the decode ACTUALLY did: VAE_DECODE_TILED iff the final tile (after the selector +
+    // any OOM-recovery shrink) was smaller than the latent on either axis (i.e. it ran in >1 tile).
+    // Tiling is VRAM-driven, not base-vs-hires, so this is the only honest place to label the row.
+    set_stage_kind((sdxl_tile_size < static_cast<int>(x_latent.size(2)) ||
+                    sdxl_tile_size < static_cast<int>(x_latent.size(3)))
+                       ? StageKind::VAE_DECODE_TILED : StageKind::VAE_DECODE);
 
     return img;
 }

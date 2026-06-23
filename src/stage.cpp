@@ -45,6 +45,7 @@ thread_local std::int64_t t_lora_apply_us  = 0;   // at-output LoRA apply µs ac
 thread_local std::int64_t t_lora_read_us   = 0;   // LoRA delta read (materialize) µs accrued during the host-bake
 thread_local bool         t_lora_read_gate = false; // gate: only accrue lora-read µs while a bake is in flight
 thread_local std::string  t_stage_model_override;  // per-stage model override (e.g. the forced VAE name)
+thread_local StageKind    t_stage_kind_override = StageKind::UNKNOWN;  // per-stage kind override (VAE_DECODE_TILED when the decode tiled)
 
 EventBus* current_event_bus() {
     std::lock_guard ebmu(g_stage_bus_event_bus_mu);
@@ -63,6 +64,7 @@ void set_stage_load_context(const std::string& job_id, const std::string& stage_
     t_lora_read_us   = 0;
     t_lora_read_gate = false;
     t_stage_model_override.clear();
+    t_stage_kind_override = StageKind::UNKNOWN;
 }
 
 void clear_stage_load_context() {
@@ -75,6 +77,7 @@ void clear_stage_load_context() {
     t_lora_read_us   = 0;
     t_lora_read_gate = false;
     t_stage_model_override.clear();
+    t_stage_kind_override = StageKind::UNKNOWN;
 }
 
 // Per-stage model override: get_vae sets this to the forced-VAE name so the VAE compute stage's
@@ -83,6 +86,14 @@ void set_stage_model(const std::string& model) { t_stage_model_override = model;
 
 std::string stage_model_or(const std::string& fallback) {
     return t_stage_model_override.empty() ? fallback : t_stage_model_override;
+}
+
+// Per-stage kind override: a stage that resolves its own kind at runtime (the VAE decode reports
+// VAE_DECODE_TILED only when it actually tiled — VRAM-driven, not a base-vs-hires property) calls
+// set_stage_kind(); the gpu_runner reads it via stage_kind_or(stage_kind_from_op_tag(op_tag)).
+void set_stage_kind(StageKind k) { t_stage_kind_override = k; }
+StageKind stage_kind_or(StageKind fallback) {
+    return t_stage_kind_override == StageKind::UNKNOWN ? fallback : t_stage_kind_override;
 }
 
 std::int64_t now_utc_ms() {
@@ -205,7 +216,7 @@ const char* to_string(StageKind k) {
         case StageKind::DIT_SAMPLE:       return "DIT_SAMPLE";
         case StageKind::VAE_ENCODE:       return "VAE_ENCODE";
         case StageKind::VAE_DECODE:       return "VAE_DECODE";
-        case StageKind::VAE_DECODE_HIRES: return "VAE_DECODE_HIRES";
+        case StageKind::VAE_DECODE_TILED: return "VAE_DECODE_TILED";
         case StageKind::ESRGAN:           return "ESRGAN";
         case StageKind::FINALIZE:         return "FINALIZE";
         case StageKind::ENHANCE_SOURCE:   return "ENHANCE_SOURCE";
@@ -234,8 +245,10 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     if (op == "dit_sample")              return StageKind::DIT_SAMPLE;
     if (op == "vae_encode_hires" ||
         op == "vae_encode")              return StageKind::VAE_ENCODE;
-    if (op == "vae_decode_final_hires")  return StageKind::VAE_DECODE_HIRES;
-    if (op == "vae_decode_final" ||
+    // All VAE-decode op_tags map to VAE_DECODE; the decode reports VAE_DECODE_TILED at runtime via
+    // set_stage_kind() when it actually tiled (VRAM-driven, not a base-vs-hires property).
+    if (op == "vae_decode_final_hires" ||
+        op == "vae_decode_final" ||
         op == "vae_decode")              return StageKind::VAE_DECODE;
     if (op == "esrgan")                  return StageKind::ESRGAN;
     if (op == "finalize")                return StageKind::FINALIZE;

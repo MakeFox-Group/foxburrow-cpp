@@ -907,8 +907,9 @@ static unsigned bake_threads() {
 // case: DoRA, lora_mid (conv cp-decomp), 4-D weights, odd shapes, LoHa/LoKr/
 // OFT/diff/IA3, or a missing up/down pair. Mirrors reconstruct_lora's plain
 // scheme list + alpha handling exactly.
+template <class Ensure>
 static bool try_plain_addmm(torch::Tensor& running, SafetensorsFile& lora,
-                            const std::string& stem, float scale) {
+                            const std::string& stem, float scale, Ensure&& ensure) {
     if (running.dim() != 2) return false;
     auto has = [&](const std::string& k) { return static_cast<bool>(lora.get(k)); };
     if (has(stem + ".dora_scale") || has(stem + ".lora_magnitude_vector") ||
@@ -927,6 +928,7 @@ static bool try_plain_addmm(torch::Tensor& running, SafetensorsFile& lora,
             up_k = stem + s.first; down_k = stem + s.second; break;
         }
     if (up_k.empty()) return false;
+    ensure();   // a plain LoRA lands on this module → upcast running to f32 NOW (lazy: untouched skip it)
     auto up   = lora.materialize(up_k).to(running.device(), running.scalar_type());
     auto down = lora.materialize(down_k).to(running.device(), running.scalar_type());
     if (up.dim() != 2 || down.dim() != 2) return false;
@@ -947,10 +949,11 @@ static bool try_plain_addmm(torch::Tensor& running, SafetensorsFile& lora,
 // bulk path, CPU f32 for the fallback). LoRAs applied SEQUENTIALLY against the
 // running weight (correct for W-dependent DoRA/OFT/IA3/GLora). Returns true if
 // anything merged. Reused by both paths so the math never diverges.
+template <class Ensure>
 static bool bake_module_into(
     torch::Tensor& running, const std::string& key, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
-    bool is_wt, bool is_normw, std::size_t& scratch)
+    bool is_wt, bool is_normw, std::size_t& scratch, Ensure&& ensure)
 {
     const bool is_b = !is_wt && !is_normw;
     const std::string mod = key.substr(0, key.size() - (is_b ? 5 : 7));
@@ -963,11 +966,15 @@ static bool bake_module_into(
         if (is_wt) {
             for (int ci = 0; ci < nc; ++ci) {
                 // Plain-lora fast path (no full-delta alloc); else generic delta.
-                if (try_plain_addmm(running, *lf, cands[ci], ls)) { touched = true; break; }
+                if (try_plain_addmm(running, *lf, cands[ci], ls, ensure)) { touched = true; break; }
                 foxburrow::nn::LinearImpl::LoraRec rec;
+                // reconstruct_lora reads `running` const + upcasts to f32 INTERNALLY (Wf = target.to(f32)),
+                // so passing the bf16 t0 yields the IDENTICAL delta as passing a pre-upcast f32 copy; we
+                // only need running itself in f32 for the in-place add below, hence ensure() after a match.
                 if (reconstruct_lora(*lf, cands[ci], running, ls,
                                      /*allow_factored=*/false, rec, scratch)) {
                     if (rec.D.defined()) {
+                        ensure();
                         running.add_(rec.D.to(running.scalar_type()), rec.scale);
                         touched = true;
                     }
@@ -977,6 +984,7 @@ static bool bake_module_into(
         } else if (is_normw) {
             for (int ci = 0; ci < nc; ++ci) {
                 if (lf->get(cands[ci] + ".w_norm")) {
+                    ensure();
                     auto D = lf->materialize(cands[ci] + ".w_norm").to(running.device(), running.scalar_type());
                     if (D.numel() == numel) { running.add_(D.reshape(running.sizes()), ls); touched = true; }
                     break;
@@ -985,6 +993,7 @@ static bool bake_module_into(
         } else {  // is_b
             for (int ci = 0; ci < nc; ++ci) {
                 if (lf->get(cands[ci] + ".b_norm")) {
+                    ensure();
                     auto b = lf->materialize(cands[ci] + ".b_norm").to(running.device(), running.scalar_type()).flatten();
                     if (b.numel() == numel) { running.add_(b, ls); touched = true; }
                     break;
@@ -1017,8 +1026,14 @@ static Weights bake_component_cpu(
             const bool is_wt = is_w && (t0.dim() == 2 || t0.dim() == 4);
             const bool is_nw = is_w && t0.dim() == 1;
             if (!is_wt && !is_nw && !is_b) { out[i] = t0; continue; }
-            torch::Tensor running = t0.to(torch::kFloat32);
-            const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch);
+            // Lazy + touched-only f32 upcast: share t0 (bf16) and convert to a private f32 buffer ONLY when
+            // a LoRA actually lands on this module. ~half the UNet's weights carry no LoRA, so the old eager
+            // t0.to(f32) for EVERY module was ~9.9 GiB of wasted convert traffic. Touched modules run the
+            // identical f32 math (ensure() fires before the first add/addmm) → byte-identical output.
+            torch::Tensor running = t0;
+            bool converted = false;
+            auto ensure = [&]{ if (!converted) { running = t0.to(torch::kFloat32); converted = true; } };
+            const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch, ensure);
             out[i] = touched ? running.to(t0.scalar_type()).contiguous() : t0;
         }
     };

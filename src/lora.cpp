@@ -337,18 +337,8 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
     const auto dev = target.device();
     const auto run_dtype = target.scalar_type();
     const bool is2d = target.dim() == 2;
-    // Time the delta READ here: materialize() is a zero-copy mmap view, so the actual page-fault read +
-    // H2D happens in .to(dev). Accruing it (only while a LoraBakeScope has the read gate on) lets the
-    // host-bake report the LoRA load as a LOAD_LORA row split out of BAKE_LORA's merge. Near-zero
-    // overhead when the gate is off (the common non-bake path).
     auto mat = [&](const std::string& k) {
-        if (!foxburrow::lora_read_gate_active())
-            return lora.materialize(k).to(dev, torch::kFloat32);
-        const auto rt0 = std::chrono::steady_clock::now();
-        auto r = lora.materialize(k).to(dev, torch::kFloat32);
-        foxburrow::add_lora_read_us(std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - rt0).count());
-        return r;
+        return lora.materialize(k).to(dev, torch::kFloat32);
     };
 
     // Forge weight_decompose (DoRA). `add` = α·Δ reshaped to W. Output axis uses
@@ -1172,6 +1162,17 @@ SDXLCheckpoint bake_loras_into_weights(
     c10::cuda::OptionalCUDAGuard guard;
     if (device.is_cuda()) guard.set_device(device);
     const auto t0 = std::chrono::steady_clock::now();
+    // LoRA READ (→ LOAD_LORA, split out of BAKE_LORA's merge): force the delta bytes into RAM up front in
+    // a single-threaded sequential pass and time it. This is the only clean place to measure the I/O —
+    // the per-tensor reads inside the multi-threaded bake_component are interleaved across worker threads
+    // with async H2D, so they can't be timed there. A cold file pays its disk read here; a warm file is a
+    // fast RAM read; an already-resident/pinned file is a no-op. The bake's reads below then run warm.
+    {
+        const auto r0 = std::chrono::steady_clock::now();
+        for (const auto& sf : stack) if (sf.first) sf.first->prefetch_data();
+        foxburrow::add_lora_read_us(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - r0).count());
+    }
     // CLIP-G is small and baked on CPU in parallel; force torch's intra-op pool
     // to 1 for that so our inter-op worker threads don't each spawn an intra-op
     // pool (N×N thrash). Restored before returning. (UNet/CLIP-L bake on the GPU.)

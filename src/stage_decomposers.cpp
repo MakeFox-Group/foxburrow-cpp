@@ -442,19 +442,29 @@ private:
     int width_, height_;
 };
 
+// ONE final-decode stage for both the base decode (non-hires final, or the base->ESRGAN feed inside a
+// hires job) AND the hires final decode. Both run the IDENTICAL vae_decode_x_final(ctx->x_final, ...) on
+// the context's final latent; only the unique id suffix (a hires job carries BOTH), the output slot, and
+// the output dims (which drive the VRAM activation estimate) differ — out_slot/hires default to the base
+// decode so its call sites are unchanged. The decode reports VAE_DECODE_TILED at runtime (set_stage_kind)
+// when it actually tiled.
 class SdxlVaeDecodeFinalStage : public Stage {
 public:
     SdxlVaeDecodeFinalStage(JobId jid, SchedulingClass sc, ModelRef m,
-                            OutputRef xfinal_ref, int consumers,
-                            int width, int height)
-        : Stage(jid + ".vae_decode_final", jid, "sdxl_vae_decode_final",
-                sc, std::move(m)),
-          width_(width), height_(height)
+                            OutputRef dep_ref, int consumers,
+                            int width, int height,
+                            int out_slot = kSlotSdxlImage, bool hires = false)
+        : Stage(jid + (hires ? ".vae_decode_final_hires" : ".vae_decode_final"),
+                jid, "sdxl_vae_decode_final", sc, std::move(m)),
+          out_slot_(out_slot), width_(width), height_(height)
     {
-        declare_input(xfinal_ref);
-        declare_output({kSlotSdxlImage, consumers});
+        declare_input(dep_ref);
+        declare_output({out_slot, consumers});
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
+        // weights + the activation for THIS decode's output resolution (base OR hires). The old separate
+        // hires stage dropped the activation term entirely because it never carried its dims — fixed by
+        // passing the hires dims through, so the larger hires decode is no longer footprint-under-counted.
         return kSdxlVaeWeightsBytes
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel / 4.0);
@@ -478,12 +488,11 @@ public:
         auto* pipe = ensure_sdxl_pipeline_for(g, req);
         auto img = pipe->vae_decode_x_final(
             ctx->x_final, ctx->width, ctx->height, req);
-        bus.publish(id(), kSlotSdxlImage,
-                    tensor_from_image(img), g.device());
+        bus.publish(id(), out_slot_, tensor_from_image(img), g.device());
         set_state(StageState::Done);
     }
 private:
-    int width_, height_;
+    int out_slot_, width_, height_;
 };
 
 // Enhance / hires-on-a-supplied-image source. When the request carries an
@@ -691,44 +700,6 @@ private:
     int width_, height_;
 };
 
-// Hires-variant VAE-decode-final. Now identical in behavior to the
-// non-hires VaeDecodeFinal class — calls vae_decode_x_final on
-// ctx->x_final (which DenoiseHires populated with the hires latent).
-class SdxlVaeDecodeFinalHiresStage : public Stage {
-public:
-    SdxlVaeDecodeFinalHiresStage(JobId jid, SchedulingClass sc,
-                                 ModelRef m, OutputRef img_ref,
-                                 int consumers)
-        : Stage(jid + ".vae_decode_final_hires", jid,
-                "sdxl_vae_decode_final_hires",
-                sc, std::move(m))
-    {
-        declare_input(img_ref);
-        declare_output({kSlotImageBytes, consumers});
-    }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // Same shape as the non-hires SdxlVaeDecodeFinalStage cost.
-        return kSdxlVaeWeightsBytes;
-    }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
-        (void)bus.take(inputs()[0].producer_stage_id,
-                       inputs()[0].slot, torch::kCPU);
-        auto ctx = SdxlBaseContextRegistry::instance().get(job_id());
-        if (!ctx || !ctx->produced) {
-            throw std::runtime_error(
-                "sdxl_vae_decode_final_hires: no context for job " + job_id());
-        }
-        auto gj = generate_job_for(*this);
-        auto req = params_copy_for(*gj);
-        auto* pipe = ensure_sdxl_pipeline_for(g, req);
-        auto img = pipe->vae_decode_x_final(
-            ctx->x_final, ctx->width, ctx->height, req);
-        bus.publish(id(), kSlotImageBytes,
-                    tensor_from_image(img), g.device());
-        set_state(StageState::Done);
-    }
-};
-
 class SdxlFinalizeStage : public Stage {
 public:
     SdxlFinalizeStage(JobId jid, SchedulingClass sc, ModelRef m,
@@ -866,10 +837,10 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
             OutputRef{veh->id(), kSlotImageBytes},
             /*consumers=*/1, hw, hh);
-        auto vdf = std::make_shared<SdxlVaeDecodeFinalHiresStage>(
+        auto vdf = std::make_shared<SdxlVaeDecodeFinalStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
             OutputRef{dnh->id(), kSlotImageBytes},
-            /*consumers=*/1);
+            /*consumers=*/1, hw, hh, kSlotImageBytes, /*hires=*/true);
         auto fin = std::make_shared<SdxlFinalizeStage>(
             jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
             OutputRef{vdf->id(), kSlotImageBytes});
@@ -923,10 +894,10 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{veh->id(), kSlotImageBytes},
         /*consumers=*/1, hw, hh);
-    auto vdf = std::make_shared<SdxlVaeDecodeFinalHiresStage>(
+    auto vdf = std::make_shared<SdxlVaeDecodeFinalStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlVae),
         OutputRef{dnh->id(), kSlotImageBytes},
-        /*consumers=*/1);
+        /*consumers=*/1, hw, hh, kSlotImageBytes, /*hires=*/true);
     auto fin = std::make_shared<SdxlFinalizeStage>(
         jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
         OutputRef{vdf->id(), kSlotImageBytes});

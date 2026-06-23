@@ -213,9 +213,16 @@ void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
         if (it == stages_.end()) return;
+        it->second.exec_gpu = gpu_index;   // record the GPU this stage runs on (consumer-locality)
         job_id = it->second.stage->job_id();
     }
     if (bus_) bus_->publish(StageStarted{id, job_id, gpu_index});
+}
+
+int WorkQueue::stage_exec_gpu(const StageId& id) const {
+    std::lock_guard lk(mu_);
+    auto it = stages_.find(id);
+    return it == stages_.end() ? -1 : it->second.exec_gpu;
 }
 
 void WorkQueue::on_job_started(const JobId& id, int gpu_index) {

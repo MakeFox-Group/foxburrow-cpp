@@ -217,13 +217,26 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
         s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance()[0]);
     }
     s.output_pixels = stage.footprint_pixels();   // 0 for non-pixel-bounded stages
-    // One input per upstream OutputRef. We don't yet know which GPU
-    // the producer Stage ran on (that wires when the runner records
-    // each Stage's execution GPU on completion). For Step 2 assume
-    // host-pinned inputs (-1).
+    // One input per upstream OutputRef. Look up the GPU the producer stage RAN on (WorkQueue records it
+    // in on_stage_started) so the placer charges a real peer-PCIe penalty and biases a consumer toward
+    // its producer's card — a SOFT tiebreaker (one additive term in value()), not a hard pin: the
+    // one-task-per-GPU gate already makes a busy producer card infeasible, so a consumer still spills to
+    // an idle card under contention. SDXL/SD1.5 publish 1-element PLACEHOLDERS on the bus (real data
+    // flows via the SdxlBaseContextRegistry) → bytes=0, transfer_ms()=0, placement byte-identical to
+    // before. Only Z-Image/Flux2 publish REAL latents a cross-GPU consumer copies — that's what this
+    // prices. We don't have the producer's W/H here, so estimate latent bytes from THIS (consumer)
+    // stage's footprint (16ch × px/64 × 4B fp32; small flat floor for sequence-bounded text-hidden
+    // inputs). A -1 producer (not yet started / unknown) falls into transfer_ms's host-pinned branch —
+    // harmless, never a false peer-penalty or same-GPU bonus.
+    const bool real_bus_payload =
+        s.op_tag.rfind("zimage_", 0) == 0 || s.op_tag.rfind("flux2_", 0) == 0;
+    const std::size_t latent_bytes =
+        s.output_pixels > 0 ? (16ull * (s.output_pixels / 64) * 4)
+                            : (8ull * 1024 * 1024);
     for (const auto& ref : stage.inputs()) {
-        (void)ref;
-        s.inputs.push_back(Schedulable::Input{-1, 0});
+        const int producer_gpu = WorkQueue::instance().stage_exec_gpu(ref.producer_stage_id);
+        s.inputs.push_back(Schedulable::Input{producer_gpu,
+                                              real_bus_payload ? latent_bytes : 0});
     }
     return score_and_pick(s);
 }

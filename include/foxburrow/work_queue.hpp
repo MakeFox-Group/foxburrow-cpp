@@ -34,6 +34,9 @@ struct StageBookkeeping {
     // Counts of outputs (slot → published count). When a downstream
     // input's referenced slot has count > 0, the input is satisfied.
     std::unordered_map<int, int> published;
+    // The GPU this stage RAN on (set by on_stage_started); -1 until started. Lets the placer charge a
+    // real peer-PCIe penalty for a consumer whose producer ran on another card (consumer-locality).
+    int exec_gpu = -1;
 };
 
 class WorkQueue {
@@ -65,6 +68,7 @@ public:
     // ------- Lookups -------
     std::shared_ptr<Job>   get_job(const JobId& id) const;
     std::shared_ptr<Stage> get_stage(const StageId& id) const;
+    int                    stage_exec_gpu(const StageId& id) const;  // GPU a stage ran on; -1 if unknown
 
     // All known jobs (admin / status endpoints). Optional filters: any
     // unset filter matches everything.

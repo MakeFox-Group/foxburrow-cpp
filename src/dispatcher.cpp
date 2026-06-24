@@ -860,6 +860,30 @@ Pipeline* ensure_pipeline(WorkerT* w,
             }
         }
 
+        // Bound the per-worker SDXL pipeline hoard. This map is keyed by
+        // checkpoint and only cleared on a FAMILY switch — so a card that
+        // cycles through SDXL checkpoints accumulates one pipeline PER MODEL,
+        // and each pipeline's ComponentManager strong-holds that model's
+        // CLIP/UNet/VAE (use_count>1). The registry's stale-eviction then
+        // DECLINES to free them ("freed 0.0 MiB") and the card fills until it
+        // OOMs. Shed every OTHER-model pipeline whose components are NOT
+        // currently pinned (no in-flight stage is using them): destroying it
+        // releases the strong refs so the components fall to use_count==1 —
+        // still warm in the content caches, but now actually evictable. A
+        // pinned pipeline (a concurrent stage holds it) is left; it sheds on a
+        // later prepare once unpinned. Safe here: runner thread, between stages.
+        for (auto pit = w->sdxl_pipelines.begin(); pit != w->sdxl_pipelines.end();) {
+            if (pit->first != checkpoint_label
+                && pit->second && !pit->second->manager().any_component_pinned()) {
+                spdlog::info("worker[{}]: shedding idle SDXL pipeline '{}' "
+                             "(model-switch; releasing component VRAM)",
+                             w->index, pit->first);
+                pit = w->sdxl_pipelines.erase(pit);
+            } else {
+                ++pit;
+            }
+        }
+
         auto sdit = w->sdxl_pipelines.find(checkpoint_label);
         if (sdit == w->sdxl_pipelines.end()) {
             auto p = std::make_unique<SDXLPipeline>(w->device, dtype, *bpe, w->vram.get());

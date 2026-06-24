@@ -271,6 +271,12 @@ void VRAMRegistry::pin(Token t, bool pinned) {
     it->second.e.pinned = pinned;
 }
 
+bool VRAMRegistry::is_pinned(Token t) {
+    std::unique_lock lk(mu_);
+    auto it = entries_.find(t);
+    return it != entries_.end() && it->second.e.pinned;
+}
+
 void VRAMRegistry::forget(Token t) {
     std::unique_lock lk(mu_);
     auto it = entries_.find(t);

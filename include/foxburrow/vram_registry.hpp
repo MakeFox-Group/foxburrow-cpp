@@ -175,6 +175,10 @@ public:
     // Set/clear pinned status. Pinned entries are never evicted.
     void pin(Token t, bool pinned);
 
+    // True iff the token is currently pinned (an in-flight stage is using it).
+    // Lets a caller decide whether an idle pipeline's components are safe to shed.
+    bool is_pinned(Token t);
+
     // Unregister WITHOUT calling unload (caller already dropped the state).
     void forget(Token t);
 

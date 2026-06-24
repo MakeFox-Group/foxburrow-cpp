@@ -208,6 +208,12 @@ public:
     VRAMRegistry::Token token_unet()   const { return tok_unet_; }
     VRAMRegistry::Token token_vae()    const { return tok_vae_; }
 
+    // True if any of this manager's loaded components is currently pinned (an
+    // in-flight stage holds it). Lets the dispatcher decide whether an idle
+    // pipeline can be shed — dropping it releases the component strong-refs so
+    // they fall to use_count==1 (warm in the content caches, but now evictable).
+    bool any_component_pinned();
+
     // Set the human-readable label registered alongside each component (the
     // checkpoint short-name, e.g. "xavier_v10"). Used by /vram + /gpus.
     void set_label(std::string label);

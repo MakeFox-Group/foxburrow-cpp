@@ -205,6 +205,14 @@ void ComponentManager::set_label(std::string label) {
     label_ = std::move(label);
 }
 
+bool ComponentManager::any_component_pinned() {
+    auto p = [this](VRAMRegistry::Token t) {
+        return t != VRAMRegistry::kInvalidToken && registry_->is_pinned(t);
+    };
+    return p(tok_clip_l_) || p(tok_clip_g_) || p(tok_unet_)
+        || p(tok_vae_)    || p(tok_lora_);
+}
+
 void ComponentManager::invalidate_loaded() {
     clear_loras_all();
     if (clip_l_loaded_) unload_clip_l();

@@ -20,6 +20,16 @@ struct ValueCandidate {
     double switch_cost_ms = 0.0;   // component-delta switch cost; 0 when M is resident
     double heat_bias_ms = 0.0;     // retention-heat bias (already 0 if forced)
     double switch_load = 0.0;      // §7.6.6 bridge-spread tiebreak — lower is less loaded
+    bool   fits_free = false;      // effective_cost <= available_bytes: fits WITHOUT eviction
+                                   // (and, since effective_cost credits resident components by
+                                   // content payload, a card already holding the stage's keep-set
+                                   // — e.g. the CLIPs for text_encode — is always fits_free).
+                                   // The unforced argmax prefers fits_free candidates so a stage
+                                   // never evicts/reloads on a busy card when a free card (or one
+                                   // already holding its encoders) exists. LoRA-safe: the payload
+                                   // credit is the BASE component (LoRA applied at-output); a baked
+                                   // variant carries a distinct payload, so it only credits an
+                                   // identical baked stack — never wrong-conditioning reuse.
 };
 
 // §7.10.3 per-GPU value: −switch_cost + heat (heat already zeroed on the forced path).

@@ -669,6 +669,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         vc.switch_cost_ms = switch_cost_ms;
         vc.heat_bias_ms   = -value_heat;   // value_heat = −heat_bias
         vc.switch_load    = lp;
+        // Fits WITHOUT eviction? effective_cost already credits this stage's
+        // resident components by content payload, so a card already holding the
+        // keep-set (e.g. the CLIPs for text_encode) is fits_free — the argmax
+        // below prefers these so a stage never evicts/reloads on a busy card
+        // when a free card (or one that already holds its encoders) exists.
+        vc.fits_free      = (effective_cost <= free_b);
         vcands.push_back(vc);
 
         spdlog::debug("[sched] {} cand cuda:{} value={:.0f}ms (switch_cost={:.0f} "
@@ -691,8 +697,20 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // highest value (−switch_cost + heat), ties broken by bridge-spread. The forced
     // ladder below only overrides this when the job waited into the forcing phase.
     const foxburrow::Urgency urg = foxburrow::broker_instance().urgency(sch.wait_ms, sch.tier);
+    // Free-card preference (principle: never evict/reload on a busy card when a
+    // card that fits WITHOUT eviction exists — which INCLUDES a card already
+    // holding this stage's encoders, fits_free via the payload credit, so this is
+    // also the LoRA-aware encoder-reuse: text_encode prefers the card that already
+    // has CLIP-L+CLIP-G). Rank only the fits_free candidates whenever any exist;
+    // fall back to the evicting set only when EVERY feasible card needs eviction.
+    // The forced ladder below is unaffected — it still spans all feasible
+    // candidates, so an urgent job always runs even if every card must evict.
+    std::vector<foxburrow::ValueCandidate> free_vcands;
+    for (const auto& fvc : vcands) if (fvc.fits_free) free_vcands.push_back(fvc);
+    const std::vector<foxburrow::ValueCandidate>& rank_cands =
+        free_vcands.empty() ? vcands : free_vcands;
     const foxburrow::ValuePick vpick = foxburrow::argmax_value(
-        vcands, /*forced=*/urg.phase == foxburrow::UrgencyPhase::Forcing);
+        rank_cands, /*forced=*/urg.phase == foxburrow::UrgencyPhase::Forcing);
     if (vpick.found) {
         for (std::size_t k = 0; k < fcands.size(); ++k) {
             if (fcands[k].gpu_id == vpick.gpu_id) {

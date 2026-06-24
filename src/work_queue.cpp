@@ -300,8 +300,10 @@ void WorkQueue::on_stage_complete(const StageId& id) {
 
 void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
     EventBus* bus = nullptr;
+    foxburrow::StageBus* sb = nullptr;
     JobId job_id;
     std::vector<std::pair<StageId, JobId>> cascaded_failed;
+    std::vector<StageId> job_stage_ids;   // all of this job's minted ids → clear_stages
     bool job_now_failed = false;
     std::string err_copy;
     {
@@ -313,6 +315,7 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
         job_id = it->second.stage->job_id();
         auto by_job = stages_by_job_.find(job_id);
         if (by_job != stages_by_job_.end()) {
+            job_stage_ids = by_job->second;   // copy: cleared on the StageBus after we drop mu_
             for (const auto& sid : by_job->second) {
                 if (sid == id) continue;
                 auto s = stages_.find(sid);
@@ -326,6 +329,7 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
                 }
             }
         }
+        sb = stage_bus_;
         auto j = jobs_.find(job_id);
         if (j != jobs_.end()) {
             // Terminal-idempotent at the JOB level: only flip the job Failed
@@ -343,6 +347,22 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
             }
         }
         bus = bus_;
+    }
+    // EAGER bus cleanup on the failure path (mirrors reap_terminal/reap_stalled, but
+    // immediately instead of after metadata_ttl_seconds). A stage OOM cascade-fails the
+    // job here, but reap_terminal only sweeps it ~120s later — until then every
+    // already-published intermediate (text-encode embeds, the denoise x_final latent the
+    // OOMing VAE was about to take) stays PINNED as live CUDA bytes the VRAM registry does
+    // not track. Under an OOM storm that is a positive-feedback leak: each failure pins
+    // GBs for 120s → less free VRAM → more OOMs → more pinned failed-job tensors. Free them
+    // NOW. Done OUTSIDE mu_ (StageBus has its own mutex; reap_* also clear outside our lock).
+    // Gate on job_now_failed so a late stage-fail racing a Done/Cancelled job does not wipe
+    // a still-live job's bus; clear_stages on absent keys is itself a no-op (no double-free:
+    // it only erases map entries, dropping each tensor's refcount exactly once). Any sibling
+    // still parked in take() on a cleared slot is woken to abort; a sibling that publish()es
+    // to a now-erased slot no-ops (the tensor frees on its own scope exit).
+    if (sb && job_now_failed && !job_stage_ids.empty()) {
+        sb->clear_stages(job_stage_ids);
     }
     if (bus) {
         bus->publish(StageFailed{id, job_id, std::move(error)});

@@ -12,9 +12,12 @@
 #include <torch/torch.h>
 
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "foxburrow/stage_kind.hpp"
@@ -98,13 +101,16 @@ private:
 // compute. Replaces a plain ComponentLoadScope(BAKE_LORA). No-op outside a stage run.
 class LoraBakeScope {
 public:
-    explicit LoraBakeScope(std::string model);
+    // One (name, delta-byte) pair per LoRA in the stack. The dtor emits one short LOAD_LORA + BAKE_LORA
+    // row PER LoRA (model = a single name, never the joined stack) so the bot's queue_stages.model
+    // varchar(128) can't overflow at any stack size; the read/merge totals are split by byte-share.
+    explicit LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> loras);
     ~LoraBakeScope();
     LoraBakeScope(const LoraBakeScope&) = delete;
     LoraBakeScope& operator=(const LoraBakeScope&) = delete;
 private:
     bool         active_;
-    std::string  model_;
+    std::vector<std::pair<std::string, std::size_t>> loras_;
     std::int64_t start_ms_;
 };
 

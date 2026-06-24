@@ -1027,19 +1027,24 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     auto* ckpt_cache = sdxl_ckpt_cache_.get();
     const std::filesystem::path key_path = sdxl_baked_key_path(base_path, loras);
     const std::string sig = canonical_stack_sig(loras);
-    std::string lora_names;                // names the BAKE_LORA timing row
-    for (const auto& l : loras)
-        lora_names += (lora_names.empty() ? "" : ", ") + l.name;
+    // One (name, delta bytes) per LoRA → one short per-LoRA LOAD_LORA/BAKE_LORA row each (never the
+    // joined stack), so the bot's queue_stages.model varchar(128) can't overflow at any stack size.
+    // stack[i] is the resolved SafetensorsFile for loras[i] (the callers build them in lockstep).
+    std::vector<std::pair<std::string, std::size_t>> lora_rows;
+    lora_rows.reserve(loras.size());
+    for (std::size_t i = 0; i < loras.size(); ++i)
+        lora_rows.emplace_back(loras[i].name,
+                               (i < stack.size() && stack[i].first) ? stack[i].first->file_size() : 0);
     return ckpt_cache->get_or_load(
         key_path,
-        [ckpt_cache, base_path, clean_loader, stack, sig, bake_dev, lora_names](
+        [ckpt_cache, base_path, clean_loader, stack, sig, bake_dev, lora_rows](
                 Cache<SDXLCheckpoint>::GateRelease release_gate) {
             release_gate();    // nested clean load takes its own gate
             auto clean = ckpt_cache->get_or_load(base_path, clean_loader);
-            // Time the host-bake: a LOAD_LORA row (the delta READ — page-fault + H2D in mat()'s .to(dev),
-            // accrued via the read gate) and a BAKE_LORA row (the MERGE math), billed out of the
-            // triggering stage's compute. On the bake thread.
-            LoraBakeScope bake_scope(lora_names);
+            // Time the host-bake: LOAD_LORA rows (the delta READ — page-fault + H2D in mat()'s .to(dev),
+            // accrued via the read gate) and BAKE_LORA rows (the MERGE math), one per LoRA, billed out of
+            // the triggering stage's compute. On the bake thread.
+            LoraBakeScope bake_scope(lora_rows);
             return std::make_shared<const SDXLCheckpoint>(
                 bake_loras_into_weights(*clean, stack, sig, bake_dev));
         },

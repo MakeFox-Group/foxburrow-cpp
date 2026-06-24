@@ -141,8 +141,8 @@ void set_lora_read_gate(bool on) { t_lora_read_gate = on; }
 bool lora_read_gate_active()     { return t_lora_read_gate; }
 void add_lora_read_us(std::int64_t us) { if (us > 0) t_lora_read_us += us; }
 
-LoraBakeScope::LoraBakeScope(std::string model)
-    : active_(t_load_active), model_(std::move(model)), start_ms_(0) {
+LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> loras)
+    : active_(t_load_active), loras_(std::move(loras)), start_ms_(0) {
     t_lora_read_us   = 0;
     t_lora_read_gate = true;   // materialize() now accrues the delta-read µs
     if (!active_) return;
@@ -164,15 +164,38 @@ LoraBakeScope::~LoraBakeScope() {
     const std::int64_t read_ms  = (read_us + 500) / 1000;
     const std::int64_t merge_ms = (total > read_ms) ? (total - read_ms) : 0;
     EventBus* bus = current_event_bus();
-    if (!bus) return;
-    // Synthesise a contiguous [read | merge] window ending now (the per-tensor reads are interleaved with
-    // the merge; the durations are the meaningful figures): LOAD_LORA = read, BAKE_LORA = merge.
-    if (merge_ms > 0)
-        bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
-                     StageKind::BAKE_LORA, model_, end_ms - merge_ms, end_ms});
-    if (read_ms > 0)
-        bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
-                     StageKind::LOAD_LORA, model_, end_ms - merge_ms - read_ms, end_ms - merge_ms});
+    if (!bus || loras_.empty()) return;
+
+    // ONE LOAD_LORA + BAKE_LORA row PER LoRA (model = a single short name) so the bot's
+    // queue_stages.model varchar(128) can never overflow on a big stack. The bake isn't literally
+    // per-LoRA — the delta READ is the up-front sequential prefetch and the MERGE is a single fused
+    // per-component pass over the whole stack — so we attribute both totals across LoRAs by each one's
+    // delta-byte share: the summed durations are EXACT, the per-LoRA split is proportional (a fair proxy,
+    // since read and merge both scale with delta size). Each LoRA's [read | merge] block is laid out
+    // sequentially across [start, now] so the synthesised rows never overlap.
+    std::size_t total_bytes = 0;
+    for (const auto& l : loras_) total_bytes += l.second;
+    std::int64_t cursor = start_ms_, read_acc = 0, merge_acc = 0;
+    for (std::size_t i = 0; i < loras_.size(); ++i) {
+        const bool last = (i + 1 == loras_.size());
+        const double share = total_bytes ? static_cast<double>(loras_[i].second) / total_bytes
+                                          : 1.0 / static_cast<double>(loras_.size());
+        // The last LoRA absorbs the rounding remainder so the per-LoRA durations sum to the exact totals.
+        const std::int64_t r = last ? (read_ms  - read_acc)
+                                    : static_cast<std::int64_t>(read_ms  * share + 0.5);
+        const std::int64_t m = last ? (merge_ms - merge_acc)
+                                    : static_cast<std::int64_t>(merge_ms * share + 0.5);
+        read_acc += r; merge_acc += m;
+        const std::int64_t ld_start = cursor;
+        const std::int64_t bk_start = ld_start + r;
+        cursor = bk_start + m;
+        if (r > 0)
+            bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
+                         StageKind::LOAD_LORA, loras_[i].first, ld_start, bk_start});
+        if (m > 0)
+            bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
+                         StageKind::BAKE_LORA, loras_[i].first, bk_start, cursor});
+    }
 }
 
 ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)

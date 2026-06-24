@@ -575,6 +575,29 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             }
         }
 
+        // §A precise capacity gate (invariant A): card_fits above is only a
+        // coarse resolution heuristic — it does NOT account for the real VRAM
+        // cost (checkpoint weights + LoRAs + activation peak). This is the exact
+        // check: the stage needs `effective_cost` make-resident bytes; the card
+        // can supply `free_b` now PLUS whatever the eviction plan can PHYSICALLY
+        // free (non-pinned, non-keeper — and since the pipeline-shed fix, the
+        // stale other-model components are genuinely evictable, so this number is
+        // real, not the old "freed 0.0" fiction). If even that is insufficient,
+        // do NOT place here — it would OOM mid-stage. Skip; the stage defers
+        // (transient) and retries the instant an in-flight stage frees a card.
+        // One-task-per-GPU already routed us to IDLE cards only, and an idle card
+        // with room always passes this gate → a GPU is never left idle while a
+        // stage waits, and the wait is bounded by stage completion (~seconds).
+        if (effective_cost > free_b
+            && (!reg || !plan.sufficient(effective_cost - free_b))) {
+            last_reason = "cuda:" + std::to_string(i) + " can't fit "
+                        + std::to_string(effective_cost / (1024 * 1024)) + " MiB"
+                        + " (free " + std::to_string(free_b / (1024 * 1024))
+                        + " MiB + evictable insufficient) — deferring";
+            deferred_busy = true;
+            continue;
+        }
+
         // §7.6.2 switch transfer cost = the make-resident BYTES only (the
         // component-delta `effective_cost`: full footprint minus what's already
         // resident here by content), NOT the whole footprint. 0 when M is fully

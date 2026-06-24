@@ -58,7 +58,9 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
 
 void WorkQueue::cancel(const JobId& id) {
     EventBus* bus = nullptr;
+    foxburrow::StageBus* sb = nullptr;
     std::vector<StageId> cascaded;
+    std::vector<StageId> job_stage_ids;   // all of this job's minted ids → clear_stages
     bool job_was_present = false;
     {
         std::lock_guard lk(mu_);
@@ -68,6 +70,7 @@ void WorkQueue::cancel(const JobId& id) {
         it->second->set_state(JobState::Cancelled);
         auto sit = stages_by_job_.find(id);
         if (sit != stages_by_job_.end()) {
+            job_stage_ids = sit->second;   // copy: cleared on the StageBus after we drop mu_
             for (const auto& sid : sit->second) {
                 auto s = stages_.find(sid);
                 if (s == stages_.end()) continue;
@@ -79,6 +82,14 @@ void WorkQueue::cancel(const JobId& id) {
             }
         }
         bus = bus_;
+        sb = stage_bus_;
+    }
+    // EAGER bus cleanup: free this job's published intermediates NOW rather than
+    // leaving them pinned ~120s until reap_terminal. Mirrors on_stage_failed
+    // (c03199e). Done outside mu_ (StageBus has its own lock); clear_stages on
+    // absent keys is a no-op, so the later reap_terminal sweep is harmless.
+    if (sb && job_was_present && !job_stage_ids.empty()) {
+        sb->clear_stages(job_stage_ids);
     }
     if (bus && job_was_present) {
         bus->publish(JobCancelled{id});
@@ -406,6 +417,8 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
 void WorkQueue::on_job_failed(const JobId& id, std::string error) {
     std::string err_copy;
     EventBus* bus = nullptr;
+    foxburrow::StageBus* sb = nullptr;
+    std::vector<StageId> job_stage_ids;   // captured only when THIS call fails the job
     bool became_failed = false;
     {
         std::lock_guard lk(mu_);
@@ -422,9 +435,20 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
             it->second->set_error(error);
             it->second->set_state(JobState::Failed);
             became_failed = true;
+            auto sit = stages_by_job_.find(id);
+            if (sit != stages_by_job_.end()) job_stage_ids = sit->second;
         }
         err_copy = it->second->error_message();
         bus = bus_;
+        sb = stage_bus_;
+    }
+    // EAGER bus cleanup when THIS call fails the job: free its published
+    // intermediates now rather than leaving them pinned ~120s until reap_terminal
+    // (a positive-feedback leak under an OOM storm). Gated on became_failed
+    // (terminal-idempotent) so a late fail racing a Done/Cancelled job never wipes
+    // a live bus. clear_stages on absent keys is a no-op.
+    if (sb && became_failed && !job_stage_ids.empty()) {
+        sb->clear_stages(job_stage_ids);
     }
     if (bus && became_failed) {
         const ErrorClass ec = classify_error(err_copy);

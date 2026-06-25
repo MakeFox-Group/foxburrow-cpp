@@ -582,9 +582,18 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         req.prediction = PredictionType::VPrediction;
         spdlog::info("auto-detected v_prediction from checkpoint state_dict marker");
     }
-    if (req.zsnr < 0 && mgr.detected_ztsnr()) {
-        req.zsnr = 1;
-        spdlog::info("auto-detected ztsnr from checkpoint state_dict marker");
+    // Resolve the zSNR auto sentinel (-1) FULLY from the checkpoint's ztsnr
+    // marker — Forge only zero-terminal-SNR-rescales when the model declares
+    // "ztsnr", NOT for every v-prediction model. A v-pred model WITHOUT the
+    // ztsnr marker (e.g. 3wolfmondaiSDG_v10) keeps its natural sigma range
+    // (sigma_max ~14.6); rescaling it would inflate sigma_max to ~4519, which
+    // ancestral samplers tolerate but deterministic ones (Heun/Euler/DPM++/
+    // UniPC) diverge on → raw-noise output. Resolve to 0 (off) when absent so
+    // the use_zsnr default below can't blanket-enable on v-prediction.
+    if (req.zsnr < 0) {
+        req.zsnr = mgr.detected_ztsnr() ? 1 : 0;
+        if (req.zsnr)
+            spdlog::info("auto-detected ztsnr from checkpoint state_dict marker");
     }
 
     // SDXL LoRAs are baked into the checkpoint weights (resolved_loras is always
@@ -885,9 +894,11 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // sigma_max effectively infinite (well, ~very large) and is what forge /
     // NoobAI-VPred / similar expect. Without it, v-pred outputs are washed
     // out / off-color. eps models leave this alone.
-    const bool use_zsnr =
-        (req.zsnr < 0) ? (req.prediction == PredictionType::VPrediction)
-                       : (req.zsnr != 0);
+    // req.zsnr is fully resolved above (0/1 from the ztsnr marker, or an
+    // explicit request override). The legacy `-1 → VPrediction` fallback is
+    // gone: it blanket-enabled zSNR on every v-pred model and corrupted
+    // non-ztsnr v-pred checkpoints (sigma_max 14.6 → ~4519).
+    const bool use_zsnr = (req.zsnr > 0);
     if (use_zsnr) {
         auto rescaled = rescale_zero_terminal_snr_sigmas(schedule.sigmas);
         schedule.sigmas = rescaled;
@@ -2005,8 +2016,12 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         for (auto& r : reqs) r.prediction = PredictionType::VPrediction;
         spdlog::info("[batch] auto-detected v_prediction from checkpoint");
     }
-    if (reqs[0].zsnr < 0 && mgr.detected_ztsnr()) {
-        for (auto& r : reqs) r.zsnr = 1;
+    // Fully resolve the zSNR auto sentinel from the ztsnr marker (see the
+    // txt2img path) — NOT from v-prediction. Resolve to 0 when the marker is
+    // absent so use_zsnr below can't blanket-enable on every v-pred model.
+    if (reqs[0].zsnr < 0) {
+        const int z = mgr.detected_ztsnr() ? 1 : 0;
+        for (auto& r : reqs) r.zsnr = z;
     }
 
     if (reqs[0].width % 8 != 0 || reqs[0].height % 8 != 0) {
@@ -2104,9 +2119,9 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
     // ---------- Sigmas (shared across the batch) ----------
     DDPMSchedule schedule;
-    const bool use_zsnr =
-        (reqs[0].zsnr < 0) ? (reqs[0].prediction == PredictionType::VPrediction)
-                           : (reqs[0].zsnr != 0);
+    // reqs[0].zsnr is fully resolved above (0/1). No v-prediction fallback —
+    // that corrupted non-ztsnr v-pred checkpoints (see txt2img path).
+    const bool use_zsnr = (reqs[0].zsnr > 0);
     if (use_zsnr) {
         auto rescaled = rescale_zero_terminal_snr_sigmas(schedule.sigmas);
         schedule.sigmas = rescaled;

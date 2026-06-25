@@ -1320,16 +1320,14 @@ void ws_handle_submit(WSSession& session,
     // the faithful free and reroutes off a full lane rather than re-flooding.
     const std::vector<std::string> lane_keys =
         lane_keys_for_job(admit_kind, job.get());
-    bool resident = false;
-    if (admit_kind == "generate") {
-        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(job.get()))
-            resident = dispatcher.unet_resident_anywhere(gj->family(),
-                                                         gj->params().model);
-    }
     // §U.7 service tier (premium/free) from the bot's claim frame — drives the urgency
     // coupled-quad (premium forces @30s, free @300s). Absent => Premium (in-memory, no DB).
     job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
                           ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
+    // SLA wait anchor: back-date enqueued_at by the bot's queued_ms_ago (ms since the job entered its
+    // queue, preserved across reclaims) so urgency wait is measured from the ORIGINAL queue-entry and
+    // survives lease-reclaims. Absent (old bot) => 0 => enqueued_at stays == submitted_at (prior behaviour).
+    job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
     const std::string id = job->id();
     // Register THIS session as the submitter so result_ready routes
     // back point-to-point.
@@ -1523,6 +1521,10 @@ void ws_handle_claim(WSSession& session,
     // coupled-quad (premium forces @30s, free @300s). Absent => Premium (in-memory, no DB).
     job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
                           ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
+    // SLA wait anchor: back-date enqueued_at by the bot's queued_ms_ago (ms since the job entered its
+    // queue, preserved across reclaims) so urgency wait is measured from the ORIGINAL queue-entry and
+    // survives lease-reclaims. Absent (old bot) => 0 => enqueued_at stays == submitted_at (prior behaviour).
+    job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
     const std::string id = job->id();
 
     // §7.2.2 ACCEPT phase ONLY. claim_ok answers the cheap provisional ACCEPT

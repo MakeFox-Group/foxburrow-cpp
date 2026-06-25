@@ -1,4 +1,5 @@
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
 
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/cost_model.hpp"
@@ -1738,6 +1739,21 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
          || caps.count("vlm")) {
             ++n;
         }
+    }
+    // DRAIN-BEFORE-PULL backpressure: an idle GPU is not actually free for NEW bot work if the burrow
+    // already has post-prep stages waiting to run on a GPU RIGHT NOW. A stage enters the ReadyPool ONLY
+    // after its CPU prep (sdxl_load / sdxl_bake) has COMPLETED — preps still in flight live in the prep
+    // lane, never the pool — so ready_pool().size() is exactly the "I need a GPU now" set (prep done,
+    // head/denoise waiting for a card). It deliberately does NOT reserve a slot for a job that merely
+    // started a multi-second checkpoint load. Subtract that imminent demand so we don't advertise an idle
+    // card the bot would fill with a fresh job, racing ahead of a stage about to be shoved onto it. Soft +
+    // self-draining: holds NO resource (no pin, no VRAM — the opposite of the pinned-models trap),
+    // recomputed every status tick; as cards free, the pooled stages claim them (claim-drain), the count
+    // falls, slots re-open. Under light load (waiting < idle) it is a no-op; it only bites under
+    // saturation — exactly when the fleet must finish what it has before taking on more.
+    if (auto* drv = foxburrow::scheduler_driver_instance()) {
+        const std::size_t waiting = drv->ready_pool().size();
+        n = (waiting >= n) ? 0 : (n - waiting);
     }
     return n;
 }

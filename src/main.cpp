@@ -889,6 +889,11 @@ int main(int argc, char** argv) {
     driver.start();
     foxburrow::set_scheduler_driver_instance(&driver);   // §S.6.2 expose pool demand to credit builder
     spdlog::info("WorkQueue + SchedulerDriver wired");
+    // Escalation ladder (verifiable at startup): force budgets (stage evicts to run locally) + the stall
+    // watchdog (absolute force-fail ceiling). Logged so the applied INI values are confirmable at a glance.
+    spdlog::info("[escalation] force budgets: premium={}ms free={}ms | stall-deadline={}s",
+                 ini.scheduler.urgency_premium_budget_ms, ini.scheduler.urgency_free_budget_ms,
+                 ini.scheduler.job_stall_deadline_seconds);
 
     // Real hot-reload handler — POST /admin/reload_config invokes this.
     // Re-reads the INI from the original path and applies runtime-safe

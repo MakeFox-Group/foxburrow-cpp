@@ -538,6 +538,12 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         }
         c.scheduler.imminent_free_wait_ms =
             get_or<double>(*s, "imminent_free_wait_ms", c.scheduler.imminent_free_wait_ms);
+        // SLA force budgets (ms): wait at which premium/free forces placement (no premium > 2 min,
+        // no free > 5 min by default). Applied to the urgency broker at startup.
+        c.scheduler.urgency_premium_budget_ms =
+            get_or<double>(*s, "urgency_premium_budget_ms", c.scheduler.urgency_premium_budget_ms);
+        c.scheduler.urgency_free_budget_ms =
+            get_or<double>(*s, "urgency_free_budget_ms", c.scheduler.urgency_free_budget_ms);
     }
 
     for (auto [name, sptr] : find_sections_with_prefix(ini, "GPU-")) {

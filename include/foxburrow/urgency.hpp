@@ -4,8 +4,8 @@
 //
 // PRE_START forcing pressure (§U.3):  pressure = urgency0 + k_age·effective_age,
 // tier-anchored (§U.7.2 coupled quad) so a job forces EXACTLY at its start budget:
-//   premium: urgency0=2000, k_age=0.26   → forces at  30 000 ms (premium start budget)
-//   free:    urgency0=200,  k_age=0.0320 → forces at 300 000 ms (free start budget)
+//   premium: urgency0=2000 → forces at 120 000 ms (2 min; INI scheduler.urgency_premium_budget_ms)
+//   free:    urgency0=200  → forces at 300 000 ms (5 min; INI scheduler.urgency_free_budget_ms)
 //   where k_age := (forcing_floor − urgency0) / start_budget  (loader-derived, §U.7).
 //
 // Forcing (§U.4) is the HARD stateless-monotone predicate: FORCED iff
@@ -77,7 +77,11 @@ struct UrgencyClassConsts {
         c.k_age = (c.forcing_floor - c.urgency0) / c.budget;   // §U.7.2
         return c;
     }
-    static UrgencyClassConsts premium() { return derive({2000.0, 0.26, 0.0, 9800.0, 30000.0}); }
+    // Budgets = the wait (ms) at which a tier's job forces placement (SLA ceiling). Defaults encode
+    // "no premium > 2 min, no free > 5 min"; both are INI-tunable via scheduler.urgency_*_budget_ms,
+    // applied once at startup (Broker::set_urgency_budgets re-derives k_age). derive() keeps
+    // k_age = (forcing_floor − urgency0)/budget consistent for whatever budget is set.
+    static UrgencyClassConsts premium() { return derive({2000.0, 0.26, 0.0, 9800.0, 120000.0}); }
     static UrgencyClassConsts free()    { return derive({200.0, 0.040, 0.0, 9800.0, 300000.0}); }
 };
 

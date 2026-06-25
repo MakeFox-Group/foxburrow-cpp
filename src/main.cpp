@@ -16,6 +16,7 @@
 // in the background. Requests that hit a still-hashing model block until
 // it's done.
 
+#include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/model_loader_gate.hpp"
@@ -882,6 +883,9 @@ int main(int argc, char** argv) {
         ini.scheduler.cpu_load_slots);
     foxburrow::set_use_predicted_free_ms(ini.scheduler.use_predicted_free_ms);   // §S.3.1 (default off)
     foxburrow::set_imminent_free_wait_ms(ini.scheduler.imminent_free_wait_ms);   // §S.3.1 look-ahead (0=off)
+    // §U.7 SLA force budgets → urgency broker (no premium > 2 min, no free > 5 min by default).
+    foxburrow::broker_instance().set_urgency_budgets(ini.scheduler.urgency_premium_budget_ms,
+                                                     ini.scheduler.urgency_free_budget_ms);
     driver.start();
     foxburrow::set_scheduler_driver_instance(&driver);   // §S.6.2 expose pool demand to credit builder
     spdlog::info("WorkQueue + SchedulerDriver wired");

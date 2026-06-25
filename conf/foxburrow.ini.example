@@ -266,6 +266,13 @@ max_output_edge = 4096
 # waiting for the warm card instead of evicting. Needs use_predicted_free_ms; tuned on the 8-10 GPU fleet.
 # imminent_free_wait_ms = 0
 
+# §U.7 SLA force budgets (ms): the accrued queue-wait at which a premium/free job FORCES placement,
+# overriding the burrow's GPU-load optimisation. This is the hard starvation ceiling — a chronically
+# waiting job's urgency rises until, at its budget, it forces (evicting/displacing residents if needed).
+# Defaults: "no premium waits > 2 min, no free > 5 min". Lower = stricter latency / more forced evictions.
+# urgency_premium_budget_ms = 120000
+# urgency_free_budget_ms = 300000
+
 # DeepCache — SDXL UNet block-level feature caching (Ma et al. 2023, arxiv
 # 2312.00858). On steps where step_idx % interval != 0, the deep input
 # blocks + entire middle_block + inner output_blocks are skipped and a

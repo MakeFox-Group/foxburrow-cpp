@@ -358,6 +358,13 @@ struct SchedulerConfig {
     // evict-to-load its model defers if a BUSY card holds that model and predicted_free_ms < this window
     // — waiting for the warm card instead of evicting. Needs use_predicted_free_ms data; tuned on the fleet.
     double imminent_free_wait_ms = 0.0;
+
+    // SLA force budgets: the accrued queue-wait (ms) at which a premium/free job forces placement,
+    // overriding the burrow's GPU-load optimisation. This is the starvation-freedom ceiling — "no premium
+    // waits > 2 min, no free > 5 min" by default. Applied to the urgency broker once at startup
+    // (Broker::set_urgency_budgets, which re-derives the ramp). 0 leaves the compiled default in place.
+    double urgency_premium_budget_ms = 120000.0;   // 2 min
+    double urgency_free_budget_ms    = 300000.0;   // 5 min
 };
 
 // What this card primarily serves. Drives the endpoint-aware router.

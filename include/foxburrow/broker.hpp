@@ -223,6 +223,20 @@ public:
     RetentionHeat& heat() { return heat_; }
     const BrokerConfig& config() const { return cfg_; }
 
+    // SLA force budgets: the accrued-wait (ms) at which a premium/free job forces placement (overriding
+    // the burrow's load-optimisation). INI-tunable (scheduler.urgency_*_budget_ms), applied once at
+    // startup. derive() re-solves k_age = (forcing_floor − urgency0)/budget so the ramp stays consistent.
+    void set_urgency_budgets(double premium_budget_ms, double free_budget_ms) {
+        if (premium_budget_ms > 0.0) {
+            cfg_.urgency_premium.budget = premium_budget_ms;
+            cfg_.urgency_premium = UrgencyClassConsts::derive(cfg_.urgency_premium);
+        }
+        if (free_budget_ms > 0.0) {
+            cfg_.urgency_free.budget = free_budget_ms;
+            cfg_.urgency_free = UrgencyClassConsts::derive(cfg_.urgency_free);
+        }
+    }
+
 private:
     BrokerConfig cfg_;
     std::mutex mu_;

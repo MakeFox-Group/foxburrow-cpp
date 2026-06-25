@@ -36,14 +36,41 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
     JobId id;
     JobKind kind;
     ModelRef primary;
+    bool refloated = false;   // true => fresh re-submit DROPPED, live job preserved (no install, no publish)
     {
         std::lock_guard lk(mu_);
         id      = job->id();
         kind    = job->kind();
         primary = job->primary_model();
-        jobs_[id] = std::move(job);
+        // IDEMPOTENT RE-SUBMIT (silent-wedge fix): a bot lease-reclaim re-enters ws_handle_claim and
+        // re-submits the SAME job_id. The old unconditional overwrite installed a fresh Queued/home=-1
+        // shell over the live Running, decomposed job while leaving stages_by_job_[id] populated — so the
+        // shell never re-decomposed (jobs_needing_decomposition skips an already-staged id), went invisible
+        // to reap_stalled (Queued), and a later bot 'cancel' silently Cancelled it -> withdraw-on-terminal
+        // yanked the pooled head stage forever (the leave-and-never-return). Refuse the demotion: if the
+        // existing entry is NON-TERMINAL and its DAG is ALREADY admitted, DROP the fresh job and keep the
+        // original intact (home pin, stages, pooled head, and its already-correct enqueued_at clock all
+        // survive). The original stays Running so reap_stalled's 300s self-heal still bounds it and the bot
+        // can no longer silently cancel it. We deliberately do NOT re-anchor enqueued_at/tier onto the live
+        // job: those fields are non-atomic (job.hpp) and the driver reads timings().enqueued_at lock-free
+        // (scheduler.cpp), so mutating them from this WS thread would be a data race — and the original
+        // already carries the correct clock. register_submitter re-pointed result delivery to the
+        // reclaiming session before this call, so dropping is safe. The locked state()+install in one
+        // critical section is TOCTOU-safe: reap_stalled/cancel/on_stage_failed all flip state under mu_, so
+        // a just-terminated original is observed terminal here and falls through to a normal install.
+        if (auto ex = jobs_.find(id); ex != jobs_.end()) {
+            const JobState st = ex->second->state();
+            const bool live = (st != JobState::Done && st != JobState::Failed
+                                                     && st != JobState::Cancelled);
+            if (live && stages_by_job_.count(id) > 0)
+                refloated = true;
+        }
+        if (!refloated)
+            jobs_[id] = std::move(job);   // true first-submit, or post-terminal id reuse: unchanged
     }
-    if (bus_) {
+    if (refloated)
+        spdlog::info("[reclaim] job {} re-submit preserved live decomposed DAG (fresh job dropped)", id);
+    if (bus_ && !refloated) {
         bus_->publish(JobSubmitted{id, static_cast<int>(kind)});
         // Demand signal — every submission counts as 1.0 request for
         // the job's primary model. DemandTracker subscribes to

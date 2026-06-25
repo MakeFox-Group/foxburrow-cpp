@@ -1927,6 +1927,17 @@ nlohmann::json StatusBroadcaster::build_snapshot() {
         for (const auto& cg : drv->ready_pool().resident_demand()) demand.push_back(cg);
         if (!demand.empty()) snap["pool_demand"] = std::move(demand);
     }
+    // Liveness: every job the daemon STILL OWNS (non-terminal). The bot renews each owned job's lease off
+    // this on every status push, so a long render the daemon is actively working never falsely lease-expires
+    // (the cause of finished jobs being re-queued + their results discarded). A job the daemon has genuinely
+    // lost — absent here AND with no result delivered — gets no renewal, so its lease expires and the bot
+    // reclaims it. The lease now tracks real daemon ownership instead of the gappy per-stage event stream.
+    {
+        nlohmann::json active = nlohmann::json::array();
+        for (const auto& id : foxburrow::WorkQueue::instance().active_job_ids())
+            active.push_back(id);
+        snap["active_jobs"] = std::move(active);
+    }
     return snap;
 }
 

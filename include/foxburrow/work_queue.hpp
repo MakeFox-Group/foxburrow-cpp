@@ -139,6 +139,12 @@ public:
     std::size_t job_count() const;
     std::size_t stage_count() const;
 
+    // Liveness: the ids of every job the daemon STILL OWNS (non-terminal — Queued/Accepted/Running). The
+    // status_update carries this so the bot renews each owned job's lease: a long render the daemon is
+    // actively working never falsely lease-expires, while a job the daemon has genuinely lost (absent here
+    // AND no result) still expires so the bot reclaims it. The lease thus tracks real daemon ownership.
+    std::vector<JobId> active_job_ids() const;
+
 private:
     WorkQueue() = default;
 

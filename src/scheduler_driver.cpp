@@ -512,8 +512,12 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 in_flight.fetch_add(1, std::memory_order_acq_rel);
                 s->set_state(StageState::Assigned);   // leaves ready_stages() — not lost, not re-dispatched
                 std::shared_ptr<Stage> ps = s;
+                spdlog::warn("[JOBTRACE] prep dispatch: job={} stage={} lane={}",
+                             ps->job_id(), ps->op_tag(), is_load ? "cpu_load" : "cpu_bake");
                 std::thread([this, ps, is_load] {
                     run_prep_on_cpu(ps);
+                    spdlog::warn("[JOBTRACE] prep DONE: job={} stage={} lane={}",
+                                 ps->job_id(), ps->op_tag(), is_load ? "cpu_load" : "cpu_bake");
                     (is_load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
                     wake();
                 }).detach();
@@ -552,7 +556,19 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         if (!ps.stage) continue;
         auto decision = scheduler_.place(*ps.stage);
         auto* pl = std::get_if<Placement>(&decision);
-        if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) continue;
+        if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) {
+            // [JOBTRACE] TEMP DEBUG: a pooled (head/denoise) stage that place() keeps rejecting stays
+            // Pooled and is retried EVERY tick with NO log — so a job stalls invisibly at its last
+            // completed stage (the bot shows "Maltose · CPU" forever). Surface WHY: the reject text and
+            // whether it's transient (busy, will clear) vs structural (never placeable → should fail out).
+            if (auto* rj = std::get_if<RejectReason>(&decision))
+                spdlog::warn("[JOBTRACE] pooled stage NOT placed: job={} stage={} reject='{}' transient={}",
+                             ps.job_id, ps.stage->op_tag(), rj->text, rj->transient);
+            else
+                spdlog::warn("[JOBTRACE] pooled stage NOT placed: job={} stage={} (Placement with bad gpu_index)",
+                             ps.job_id, ps.stage->op_tag());
+            continue;
+        }
         const int g = pl->gpu_index;
         if (ready_pool_.try_claim(ps.stage->id(), ps.enqueued_epoch, g)) {
             if (auto cj = wq.get_job(ps.job_id)) {                      // soft -> hard at first CLAIM

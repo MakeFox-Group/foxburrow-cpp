@@ -89,6 +89,11 @@ struct JobResult {
 
 struct JobTimings {
     std::chrono::steady_clock::time_point submitted_at{};
+    // SLA wait anchor: when the job entered its (bot-side) queue, projected onto THIS daemon's
+    // monotonic clock by back-dating submitted_at with the bot's queued_ms_ago. The scheduler measures
+    // urgency wait from here so it survives lease-reclaims; submitted_at stays the per-claim submit time
+    // for the stall watchdog (back-dating THAT would force-fail a long-queued job the instant it claims).
+    std::chrono::steady_clock::time_point enqueued_at{};
     std::chrono::steady_clock::time_point assigned_at{};
     std::chrono::steady_clock::time_point started_at{};
     std::chrono::steady_clock::time_point completed_at{};
@@ -143,6 +148,13 @@ public:
     std::uint64_t    arm_gen()     const { return arm_gen_; }
     void             bump_arm_gen()      { ++arm_gen_; }
     const JobTimings& timings()      const { return timings_; }
+    // SLA wait anchor: the bot sends queued_ms_ago (ms since the job entered its queue, preserved across
+    // reclaims). Back-date enqueued_at off submitted_at so the scheduler's wait grows from the ORIGINAL
+    // queue time across every reclaim, instead of resetting on each per-claim submit. Negative/garbage
+    // clamps to "no wait" (enqueued_at == submitted_at).
+    void set_enqueued_ms_ago(std::int64_t ms) {
+        timings_.enqueued_at = timings_.submitted_at - std::chrono::milliseconds(ms < 0 ? 0 : ms);
+    }
 
     // Result accessor (for HTTP/WS handler to ship to the client).
     const JobResult& result()       const;

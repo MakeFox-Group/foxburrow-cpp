@@ -181,9 +181,11 @@ PlacementDecision Scheduler::place(const Job& job) const {
     s.sched_class        = job.sched_class();
     s.tier               = job.service_tier();
     s.pinned_gpu         = job.pinned_gpu();
-    if (job.timings().submitted_at.time_since_epoch().count() != 0)
+    // SLA wait: measure from enqueued_at (the bot's queue-entry time, back-dated onto our clock) so a
+    // re-claimed job's wait grows monotonically and crosses into Forcing — not the per-claim submit.
+    if (job.timings().enqueued_at.time_since_epoch().count() != 0)
         s.wait_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - job.timings().submitted_at).count();
+            std::chrono::steady_clock::now() - job.timings().enqueued_at).count();
     // expected_vram_cost is per-GPU; sample on the first online GPU
     // as a baseline (the score_and_pick re-queries per candidate).
     if (Gpus::initialised() && Gpus::instance().count() > 0) {
@@ -209,9 +211,11 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
     auto job = WorkQueue::instance().get_job(stage.job_id());
     if (job) {
         s.pinned_gpu = job->pinned_gpu();
-        if (job->timings().submitted_at.time_since_epoch().count() != 0)
+        // SLA wait: from enqueued_at (queue-entry, back-dated onto our clock), not per-claim submit —
+        // a stage of a re-claimed job inherits the parent's accumulated wait so Forcing escalates.
+        if (job->timings().enqueued_at.time_since_epoch().count() != 0)
             s.wait_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - job->timings().submitted_at).count();
+                std::chrono::steady_clock::now() - job->timings().enqueued_at).count();
     }
     if (Gpus::initialised() && Gpus::instance().count() > 0) {
         s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance()[0]);

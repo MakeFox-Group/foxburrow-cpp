@@ -36,6 +36,10 @@ std::string_view to_string(JobKind k) {
 Job::Job(JobId id, JobKind kind, SchedulingClass sc)
     : id_(std::move(id)), kind_(kind), sched_class_(sc) {
     timings_.submitted_at = std::chrono::steady_clock::now();
+    // SLA wait anchor defaults to the submit time (no back-date). The claim handler overrides it via
+    // set_enqueued_ms_ago() when the bot supplies queued_ms_ago, so an un-back-dated job behaves exactly
+    // as before (wait measured from submit).
+    timings_.enqueued_at = timings_.submitted_at;
 }
 
 Job::~Job() = default;

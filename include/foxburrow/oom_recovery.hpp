@@ -57,7 +57,15 @@ inline bool is_cuda_oom(const std::exception& e) {
     const std::string what = e.what();
     return what.find("CUDA out of memory") != std::string::npos ||
            what.find("cudaErrorMemoryAllocation") != std::string::npos ||
-           what.find("CUDACachingAllocator") != std::string::npos;
+           what.find("CUDACachingAllocator") != std::string::npos ||
+           // cuBLAS / cuDNN can't allocate their handle/workspace when the card
+           // is out of free VRAM — same root cause as a plain OOM, so route it
+           // through the same evict-and-retry ladder instead of hard-failing the
+           // job. The prod cublasCreate flood was exactly this class (the message
+           // reads "CUBLAS_STATUS_ALLOC_FAILED when calling cublasCreate(handle)").
+           what.find("CUBLAS_STATUS_ALLOC_FAILED") != std::string::npos ||
+           what.find("CUDNN_STATUS_ALLOC_FAILED") != std::string::npos ||
+           what.find("cublasCreate") != std::string::npos;
 }
 
 namespace detail {

@@ -169,7 +169,13 @@ void GpuRunner::loop() {
         auto is_oom = [](const std::exception& e) {
             const std::string m = e.what();
             return m.find("out of memory") != std::string::npos
-                || m.find("CUDA out of memory") != std::string::npos;
+                || m.find("CUDA out of memory") != std::string::npos
+                // cuBLAS/cuDNN handle/workspace alloc failures are VRAM pressure
+                // too (the prod cublasCreate flood) — drive them through the
+                // hard-evict-and-retry backstop instead of hard-failing the job.
+                || m.find("CUBLAS_STATUS_ALLOC_FAILED") != std::string::npos
+                || m.find("CUDNN_STATUS_ALLOC_FAILED") != std::string::npos
+                || m.find("cublasCreate") != std::string::npos;
         };
 
         try {

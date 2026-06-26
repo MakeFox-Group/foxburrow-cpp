@@ -531,8 +531,12 @@ struct Flux2Pipeline::Impl {
         for (int step = 0; step < steps; ++step) {
             const double t_curr = schedule[step];
             const double t_prev = schedule[step + 1];
+            // Build the timestep in fp32: it feeds the sinusoidal timestep
+            // embedding (×1000 FLUX scale), which must run at full precision.
+            // Materializing it in bf16 here would pre-quantize the schedule
+            // value before the embedding ever sees it.
             auto t_vec = torch::full({1}, t_curr,
-                torch::TensorOptions().dtype(inference_dtype).device(device));
+                torch::TensorOptions().dtype(torch::kFloat32).device(device));
             auto pred = dit_forward_streamed_step(img_lat, t_vec, guidance, pre);
             img_lat = img_lat + (t_prev - t_curr) * pred;
         }
@@ -694,8 +698,11 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     for (int step = 0; step < steps; ++step) {
         const double t_curr = schedule[step];
         const double t_prev = schedule[step + 1];
+        // Build the timestep in fp32 (see stage note above): the ×1000 FLUX
+        // sinusoidal embedding must run at full precision, so the timestep must
+        // not be pre-quantized to bf16 here.
         auto t_vec = torch::full({1}, t_curr,
-            torch::TensorOptions().dtype(impl_->inference_dtype).device(device));
+            torch::TensorOptions().dtype(torch::kFloat32).device(device));
         auto pred = impl_->dit_forward_streamed_step(
             img_lat, t_vec, guidance, pre);
         img_lat = img_lat + (t_prev - t_curr) * pred;

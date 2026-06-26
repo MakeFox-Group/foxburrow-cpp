@@ -34,22 +34,29 @@ torch::Tensor timestep_embedding(const torch::Tensor& t_in, int dim,
                                  double max_period, double time_factor)
 {
     // Sinusoidal positional embedding matching the reference's exact formula.
-    auto t = t_in * time_factor;
+    // The whole sinusoid (including the FLUX ×1000 time_factor scale) MUST be
+    // computed in fp32: bf16 carries ~3 significant digits, so applying ×1000
+    // to a bf16 timestep would quantize adjacent sampling steps onto the same
+    // embedding. Cast to fp32 BEFORE the scale, downcast back to the model
+    // dtype only after the embedding is built (the trailing isFloatingType
+    // cast below). Reference FLUX.2 embeds the timestep in fp32.
+    auto t = t_in.to(torch::kFloat32) * time_factor;
     const int half = dim / 2;
     auto freqs = torch::exp(
         -std::log(max_period) *
         torch::arange(0, half,
                       torch::TensorOptions().device(t.device()).dtype(torch::kFloat32)) /
         static_cast<double>(half));
-    auto args = t.unsqueeze(-1).to(torch::kFloat32) * freqs.unsqueeze(0);
+    auto args = t.unsqueeze(-1) * freqs.unsqueeze(0);
     auto emb  = torch::cat({torch::cos(args), torch::sin(args)}, -1);
     if (dim % 2) {
         emb = torch::cat(
             {emb, torch::zeros({emb.size(0), 1}, emb.options())}, -1);
     }
-    if (at::isFloatingType(t.scalar_type())) {
-        emb = emb.to(t.scalar_type());
-    }
+    // Return the embedding in fp32. The whole sinusoid is computed at full
+    // precision; callers downcast to the model dtype right before feeding the
+    // time_in / guidance_in MLP (whose weights are the model dtype). Keeping
+    // this fp32 means the timestep input dtype no longer pollutes the embedding.
     return emb;
 }
 
@@ -440,11 +447,13 @@ torch::Tensor Flux2DiTImpl::forward(
     const int64_t num_txt_tokens = ctx.size(1);
 
     // Timestep + (optional) guidance embedding → adaLN conditioning vec.
-    auto time_emb = timestep_embedding(timesteps, 256);
+    // timestep_embedding now returns fp32 (full-precision sinusoid); downcast
+    // to the model dtype (x) before the time_in / guidance_in MLP weights.
+    auto time_emb = timestep_embedding(timesteps, 256).to(x.scalar_type());
     auto vec = time_in->forward(time_emb);
     if (params_.use_guidance_embed) {
         TORCH_CHECK(guidance.defined(), "Flux2DiT: guidance required when use_guidance_embed");
-        auto g_emb = timestep_embedding(guidance, 256);
+        auto g_emb = timestep_embedding(guidance, 256).to(x.scalar_type());
         vec = vec + guidance_in->forward(g_emb);
     }
 
@@ -565,10 +574,12 @@ torch::Tensor Flux2DiTImpl::forward_streamed(
     TORCH_CHECK(streamer_.enabled(),
                 "Flux2DiT::forward_streamed called without a streaming source");
     const int64_t num_txt = pre.num_txt;
-    auto time_emb = timestep_embedding(timesteps, 256);
+    // timestep_embedding returns fp32; downcast to the model dtype (x) before
+    // the time_in / guidance_in MLP weights.
+    auto time_emb = timestep_embedding(timesteps, 256).to(x.scalar_type());
     auto vec = time_in->forward(time_emb);
     if (params_.use_guidance_embed) {
-        auto g_emb = timestep_embedding(guidance, 256);
+        auto g_emb = timestep_embedding(guidance, 256).to(x.scalar_type());
         vec = vec + guidance_in->forward(g_emb);
     }
     auto mod_img = double_stream_modulation_img->forward(vec);

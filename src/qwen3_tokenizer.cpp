@@ -190,19 +190,13 @@ std::vector<std::int64_t> Qwen3Tokenizer::encode(const std::string& text) const 
         // table — character 0x120 in our marker space).
         std::size_t word_end = i;
         if (word_end == word_start && i < text.size()) {
-            // i was already at whitespace; advance past it for the next word
-            // and emit the whitespace as its own pre-token.
-            std::string spc(1, text[i]);
-            std::string mapped;
-            for (unsigned char c : spc) {
-                auto it = byte_to_unicode_.find(c);
-                if (it != byte_to_unicode_.end()) mapped += it->second;
-            }
-            auto pieces = bpe(mapped);
-            for (auto& p : pieces) {
-                auto it = token_to_id_.find(p);
-                if (it != token_to_id_.end()) ids.push_back(it->second);
-            }
+            // i was already at whitespace. Do NOT emit the space as a standalone
+            // pre-token: in the reference Qwen3/GPT-2 byte-level BPE pre-tokenizer
+            // an inter-word space is encoded EXACTLY ONCE, as the leading "Ġ"
+            // marker of the FOLLOWING word (handled below at the leading-space
+            // attach). Emitting it here too would double-encode every inter-word
+            // space, producing wrong token ids for multi-word prompts. Just skip
+            // past the whitespace; the next word picks it up as its "Ġ" prefix.
             ++i;
             continue;
         }

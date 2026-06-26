@@ -2,9 +2,11 @@
 
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
@@ -90,20 +92,40 @@ torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
 // so the caller can immediately use the loaded weights). The prefetcher
 // callback path passes false: it lets the prefetcher's own cudaEvent
 // handle ordering, and a sync here would defeat the whole overlap.
-// Raw async H→D from the safetensors file's pinned buffer pointer. The
-// libtorch path (Tensor::copy_(non_blocking=true)) was silently degrading
+// Async H→D from the safetensors file's host buffer.
+//
+// When the file's data section is page-LOCKED (pin_model_cache on), the
+// source pointer is a real pinned buffer and we issue a raw cudaMemcpyAsync.
+// The libtorch path (Tensor::copy_(non_blocking=true)) was silently degrading
 // to a SYNCHRONOUS memcpy because tensors made via at::from_blob over a
 // safetensors-owned pinned buffer don't carry the `is_pinned()` flag, and
-// non_blocking only takes effect when the source is marked pinned. Going
-// through raw cudaMemcpyAsync with the known-pinned pointer recovers the
-// real async behavior the BlockPrefetcher relies on.
-static inline void async_h2d_pinned(void* dst_gpu, const void* src_pinned,
-                                    std::size_t bytes, cudaStream_t stream)
+// non_blocking only takes effect when the source is marked pinned. The raw
+// cudaMemcpyAsync with the known-pinned pointer recovers the real async
+// behavior the BlockPrefetcher relies on.
+//
+// When the source is PAGEABLE (pin_model_cache OFF, the prod default), an
+// async H→D directly from that pointer is UNSAFE: a non-blocking copy from
+// pageable memory may be staged by the driver behind the host's back, and the
+// async copy can race the source if its pages are reused/unmapped → torn or
+// incorrect weights. In that case we stage through the per-device pinned ring
+// (same mechanism the BlockPrefetcher's generic copy path uses), which keeps
+// the H→D genuinely async + ordered on `stream` while making the source safe.
+// Values are identical either way; only the pageable path's copy is made safe.
+static inline void async_h2d_pinned(void* dst_gpu, const void* src_host,
+                                    std::size_t bytes, cudaStream_t stream,
+                                    bool src_is_pinned, int device_index)
 {
-    cudaError_t err = cudaMemcpyAsync(dst_gpu, src_pinned, bytes,
-                                      cudaMemcpyHostToDevice, stream);
-    TORCH_CHECK(err == cudaSuccess,
-                "cudaMemcpyAsync H→D failed: ", cudaGetErrorString(err));
+    if (src_is_pinned) {
+        cudaError_t err = cudaMemcpyAsync(dst_gpu, src_host, bytes,
+                                          cudaMemcpyHostToDevice, stream);
+        TORCH_CHECK(err == cudaSuccess,
+                    "cudaMemcpyAsync H→D failed: ", cudaGetErrorString(err));
+        return;
+    }
+    // Pageable source: stage through the device's pinned ring (async + ordered
+    // on `stream`, per-chunk host memcpy is synchronous so the source is safe).
+    PinnedStagingRing::instance().copy_h2d(dst_gpu, src_host, bytes,
+                                           stream, device_index);
 }
 
 void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
@@ -119,9 +141,15 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
     // so this picks the right one automatically. When called for one-shot
     // loads outside the prefetcher, it picks the worker's default stream.
     cudaStream_t raw_stream = nullptr;
+    int dev_idx = -1;
     if (src.device.is_cuda()) {
-        raw_stream = at::cuda::getCurrentCUDAStream(src.device.index()).stream();
+        dev_idx = src.device.index();
+        raw_stream = at::cuda::getCurrentCUDAStream(dev_idx).stream();
     }
+    // Is the file's host data section page-locked? When OFF (prod default),
+    // async_h2d_pinned must NOT async-copy directly from the pageable source;
+    // it stages through the pinned ring instead.
+    const bool src_pinned = src.file && src.file->is_pinned();
 
     // Build a map: "self_attn.q_proj" → LinearImpl* so the fp8 native
     // path can poke fp8 storage into the unregistered members
@@ -182,7 +210,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                 at::TensorOptions().device(src.device).dtype(torch::kUInt8));
             if (raw_stream) {
                 async_h2d_pinned(u8_gpu.data_ptr(), entry->data,
-                                 entry->bytes, raw_stream);
+                                 entry->bytes, raw_stream, src_pinned, dev_idx);
             } else {
                 auto u8_cpu = src.file->materialize(file_key);
                 u8_gpu.copy_(u8_cpu, /*non_blocking=*/true);
@@ -194,7 +222,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                 at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
             if (raw_stream) {
                 async_h2d_pinned(scale_gpu.data_ptr(), scale_entry->data,
-                                 scale_entry->bytes, raw_stream);
+                                 scale_entry->bytes, raw_stream, src_pinned, dev_idx);
             } else {
                 auto scale_cpu = src.file->materialize(file_key + "_scale");
                 scale_gpu.copy_(scale_cpu, /*non_blocking=*/true);
@@ -281,7 +309,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                 // Raw async H→D from the pinned safetensors buffer (bypass the
                 // libtorch copy_ path that was forcing this synchronous).
                 async_h2d_pinned(fp8_gpu.data_ptr(), entry->data,
-                                 entry->bytes, raw_stream);
+                                 entry->bytes, raw_stream, src_pinned, dev_idx);
                 dst.data().copy_(
                     fp8_gpu.to(torch::kFloat32).mul_(scale).to(torch::kBFloat16),
                     /*non_blocking=*/true);
@@ -303,7 +331,8 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             // Same-dtype fast path: raw async H→D direct from the pinned
             // safetensors buffer. Skips libtorch's copy_ which goes sync
             // on from_blob sources.
-            async_h2d_pinned(dst.data_ptr(), entry->data, entry->bytes, raw_stream);
+            async_h2d_pinned(dst.data_ptr(), entry->data, entry->bytes,
+                             raw_stream, src_pinned, dev_idx);
         } else {
             // Cross-dtype: CPU convert (rare for Qwen3 norms/embeds), then
             // pinned-host stage so the GPU copy is genuinely async too.
@@ -324,11 +353,30 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
     }
 }
 
+// record_stream the consumer (compute) stream onto a GPU tensor's storage
+// before its last reference is dropped. Qwen3 layer weights are FILLED on the
+// prefetcher's COPY stream and READ on the COMPUTE stream during forward. The
+// free we trigger here (re-seating onto CPU storage) is observed by the caching
+// allocator on this host thread's current stream, NOT the compute stream that
+// may still be reading. Without this record the allocator could recycle the
+// freed storage into the next copy-stream layer load and overwrite weights the
+// compute stream is still reading (WAR / use-after-free → torn/wrong weights).
+// Recording the compute stream defers reuse until the compute stream finishes
+// its last enqueued read. No value change; only the allocator's safe-reuse point.
+static inline void record_compute_stream_(torch::Tensor& t) {
+    if (!t.defined() || !t.is_cuda()) return;
+    auto cs = at::cuda::getCurrentCUDAStream(t.device().index());
+    c10::cuda::CUDACachingAllocator::recordStream(t.storage().data_ptr(), cs);
+}
+
 void stream_unload_qwen_layer(torch::nn::Module& layer) {
     torch::NoGradGuard ng;
     for (auto& kv : layer.named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
+        // Pin the GPU storage to the compute stream before dropping it, so the
+        // allocator won't recycle it under an in-flight forward read.
+        record_compute_stream_(t);
         // Re-seat onto lazy-mmap CPU storage of same shape; the old GPU
         // storage drops as soon as no other tensor references it.
         t.set_data(at::empty(t.sizes(),
@@ -339,6 +387,8 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
     // via dynamic_cast<LinearImpl*>; we walk the same way here.
     for (auto& mk : layer.named_modules()) {
         if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
+            record_compute_stream_(lin->weight_fp8);
+            record_compute_stream_(lin->weight_scale);
             lin->weight_fp8         = torch::Tensor{};
             lin->weight_scale       = torch::Tensor{};
             lin->loras.clear();

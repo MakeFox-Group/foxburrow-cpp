@@ -6,6 +6,9 @@
 #include "foxburrow/stage_bus.hpp"   // add_lora_apply_us (at-output LoRA timing)
 
 #include <cuda_runtime.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -415,11 +418,31 @@ void apply_block_loras(torch::nn::Module& block,
     }
 }
 
+// record_stream the consumer (compute) stream onto a GPU tensor's storage
+// before its last reference is dropped. The block buffers are FILLED on the
+// prefetcher's COPY stream and READ on the COMPUTE stream; the free we are
+// about to trigger (by re-seating onto CPU storage) is observed by the caching
+// allocator on whatever stream is current on this host thread, NOT the compute
+// stream where the forward kernels may still be reading. Without this record,
+// the allocator could hand this freed block back to the next copy-stream
+// prefetch and the H→D would overwrite memory the compute stream is still
+// reading (write-after-read / use-after-free). Recording the compute stream
+// here makes the allocator defer reuse until the compute stream has passed the
+// last enqueued read of this block. Changes no values; only the safe-reuse point.
+static inline void record_compute_stream_(torch::Tensor& t) {
+    if (!t.defined() || !t.is_cuda()) return;
+    auto cs = at::cuda::getCurrentCUDAStream(t.device().index());
+    c10::cuda::CUDACachingAllocator::recordStream(t.storage().data_ptr(), cs);
+}
+
 void stream_unload_block(torch::nn::Module& block) {
     torch::NoGradGuard ng;
     for (auto& kv : block.named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;
+        // Pin the GPU storage to the compute stream before we drop it, so the
+        // allocator won't recycle it under an in-flight forward read.
+        record_compute_stream_(t);
         // Re-seat onto a lazy-mmap CPU tensor of the same shape. Lazy because
         // we never write to it, so no physical pages get committed. GPU storage
         // is released as soon as no other tensor references it.
@@ -430,6 +453,8 @@ void stream_unload_block(torch::nn::Module& block) {
     // (LinearImpl::weight_fp8 / weight_scale — see stream_load_block).
     for (auto& mk : block.named_modules()) {
         if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
+            record_compute_stream_(lin->weight_fp8);
+            record_compute_stream_(lin->weight_scale);
             lin->weight_fp8         = torch::Tensor{};
             lin->weight_scale       = torch::Tensor{};
             lin->loras.clear();

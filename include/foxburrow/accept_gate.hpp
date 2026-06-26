@@ -30,7 +30,10 @@ class AcceptGate {
 public:
     // §7.2.2 ACCEPT: cheap provisional pin. A strictly-greater attempt_epoch
     // supersedes; a stale/equal one on an already-accepted job is refused.
-    bool accept(std::uint64_t job, Epoch attempt_epoch) {
+    // Keyed on the FULL job_id string — NOT a hash<string> of it — so two
+    // distinct job_ids that hash-collide can never be conflated into one gate
+    // entry (a collision would wrongly dedupe/fence the other job).
+    bool accept(const std::string& job, Epoch attempt_epoch) {
         std::lock_guard<std::mutex> lk(mu_);
         auto& s = states_[job];
         if (s.phase != GatePhase::Unaccepted && !(attempt_epoch > s.attempt_epoch))
@@ -42,7 +45,7 @@ public:
 
     // §7.2.2 CLAIM: the per-stage CAS gating the expensive denoise. The job MUST
     // be Accepted; the claim_epoch must not be stale relative to the accept.
-    bool claim_denoise(std::uint64_t job, Epoch claim_epoch) {
+    bool claim_denoise(const std::string& job, Epoch claim_epoch) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = states_.find(job);
         if (it == states_.end()) return false;
@@ -60,7 +63,7 @@ public:
     // is an INTERNAL job (pre-warm, REST submit) not subject to the pull ACCEPT/
     // CLAIM protocol → passes. Declines only a pull job that is Done (already
     // finished) — i.e. a superseded/stale denoise that must not re-run.
-    bool claim_denoise(std::uint64_t job) {
+    bool claim_denoise(const std::string& job) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = states_.find(job);
         if (it == states_.end()) return true;                       // internal job — not gated
@@ -71,20 +74,20 @@ public:
         return true;
     }
 
-    [[nodiscard]] GatePhase phase(std::uint64_t job) const {
+    [[nodiscard]] GatePhase phase(const std::string& job) const {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = states_.find(job);
         return it == states_.end() ? GatePhase::Unaccepted : it->second.phase;
     }
-    [[nodiscard]] bool is_accepted(std::uint64_t job) const { return phase(job) == GatePhase::Accepted; }
-    [[nodiscard]] bool is_claimed(std::uint64_t job) const { return phase(job) == GatePhase::Claimed; }
+    [[nodiscard]] bool is_accepted(const std::string& job) const { return phase(job) == GatePhase::Accepted; }
+    [[nodiscard]] bool is_claimed(const std::string& job) const { return phase(job) == GatePhase::Claimed; }
 
-    void finish(std::uint64_t job) {
+    void finish(const std::string& job) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = states_.find(job);
         if (it != states_.end()) it->second.phase = GatePhase::Done;
     }
-    void release(std::uint64_t job) {
+    void release(const std::string& job) {
         std::lock_guard<std::mutex> lk(mu_);
         states_.erase(job);
     }
@@ -96,7 +99,7 @@ public:
 private:
     struct St { Epoch attempt_epoch{}; GatePhase phase = GatePhase::Unaccepted; Epoch claim_epoch{}; };
     mutable std::mutex mu_;
-    std::unordered_map<std::uint64_t, St> states_;
+    std::unordered_map<std::string, St> states_;
 };
 
 

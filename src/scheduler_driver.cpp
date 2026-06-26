@@ -398,7 +398,7 @@ void SchedulerDriver::loop() {
             auto& gate = broker_instance().accept_gate();
             for (auto st : {JobState::Done, JobState::Failed, JobState::Cancelled})
                 for (auto& j : wq.list_jobs(st))
-                    gate.release(std::hash<std::string>{}(j->id()));
+                    gate.release(j->id());
         }
 
         // Reclaim terminal jobs + their stages + StageBus slots once they

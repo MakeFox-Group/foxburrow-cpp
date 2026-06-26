@@ -8,6 +8,7 @@
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/epochs.hpp"   // pull/credit redesign: claim attempt-epoch fence
+#include "foxburrow/ws_frames.hpp"   // kWireProtocolVersion — WS hello handshake validation
 #include "foxburrow/broker.hpp"   // spec perf subsystems: feasibility/AOC/value/keeper/heat/speculation
 #include "foxburrow/pcie_topology.hpp"   // §7.6.1 switch_of() for the bandwidth ledger key
 #include "foxburrow/model_registry.hpp"
@@ -1533,8 +1534,10 @@ void ws_handle_claim(WSSession& session,
     // denoise stage becomes ready (scheduler_driver) — so a job whose provisional
     // pin loses a race never wastes the denoise.
     {
-        const std::uint64_t gate_key = std::hash<std::string>{}(id);
-        foxburrow::broker_instance().accept_gate().accept(gate_key, attempt_epoch);
+        // Key the exactly-once ACCEPT fence on the FULL job_id string (not a
+        // hash<string> of it) so two distinct job_ids can't hash-collide into
+        // one gate entry and wrongly fence/dedupe each other.
+        foxburrow::broker_instance().accept_gate().accept(id, attempt_epoch);
     }
 
     WSManager::get().register_submitter(
@@ -2649,11 +2652,32 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         const std::string bv  = j.value("bot_version", "");
         spdlog::info("ws hello: client='{}' bot_version='{}' session_id={}",
                      cl, bv, session->session_id());
+        // ws_frames.hpp doctrine: protocol_version rides hello and a mismatch is
+        // refused, never silently downgraded. The field is OPTIONAL on the wire —
+        // the live makefoxsrv client (bot_version 1.3.0.0) does not send it, so an
+        // ABSENT version is treated as compatible (legacy peer) and passes. Only an
+        // EXPLICIT mismatching value is flagged. We warn + signal via the ack rather
+        // than hard-closing so a present-but-newer peer gets a clear diagnostic
+        // instead of a bare socket close (and the legacy client is never broken).
+        bool proto_ok = true;
+        if (auto it = j.find("protocol_version");
+            it != j.end() && it->is_number_integer()) {
+            const int pv = it->get<int>();
+            if (pv != foxburrow::kWireProtocolVersion) {
+                proto_ok = false;
+                spdlog::warn("ws hello: protocol_version mismatch — client='{}' "
+                             "sent {} but burrow speaks {} (session_id={})",
+                             cl, pv, foxburrow::kWireProtocolVersion,
+                             session->session_id());
+            }
+        }
         nlohmann::json a;
-        a["type"]        = "ack";
-        a["of"]          = "hello";
-        a["client"]      = cl;
-        a["bot_version"] = bv;
+        a["type"]             = "ack";
+        a["of"]               = "hello";
+        a["client"]           = cl;
+        a["bot_version"]      = bv;
+        a["protocol_version"] = foxburrow::kWireProtocolVersion;
+        a["protocol_ok"]      = proto_ok;
         session->push_json(a);
     } else if (type == "subscribe" || type == "unsubscribe") {
         auto apply = [&](const std::string& t) {

@@ -123,6 +123,16 @@ torch::Tensor PILOT2Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
                                           torch::Device device,
                                           c10::ScalarType dtype)
 {
+    // This forward may run on a boost.asio pool thread (WS tag path) whose
+    // CURRENT CUDA device is undefined. Pin the thread's current device to the
+    // tagger's device for the WHOLE forward (preprocess + model + sync), so every
+    // kernel launch — including any raw/no-stream-arg launch inside the model —
+    // targets the correct device. A wrong current device is a cross-device launch
+    // → illegal memory access that bricks the daemon (the NF4/raw-launch class).
+    c10::cuda::OptionalCUDAGuard dev_guard;
+    if (device.is_cuda())
+        dev_guard.set_index(static_cast<c10::DeviceIndex>(device.index()));
+
     // See JTP3Tagger::forward_image — route this forward's device allocations
     // into the device's retained private pool (fixed-size input ⇒ constant peak,
     // reused every call, immune to global fragmentation). Result is on the CPU.
@@ -133,7 +143,10 @@ torch::Tensor PILOT2Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
     {
         torch::NoGradGuard ng;
         probs = model_->forward(x)[0];   // [num_tags] (post-GatedHead, already sigmoid×sigmoid)
-        if (device.is_cuda()) torch::cuda::synchronize();
+        // Fence the TAGGER's device explicitly. A bare synchronize() syncs the
+        // current device, which off the runner thread may not be the tagger's
+        // device → the forward's stream is never actually fenced.
+        if (device.is_cuda()) torch::cuda::synchronize(device.index());
     }
     return probs.to(torch::kFloat32).cpu().contiguous();
 }
@@ -149,6 +162,16 @@ torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
                                         torch::Device device,
                                         c10::ScalarType /*requested_dtype*/)
 {
+    // This forward may run on a boost.asio pool thread (WS tag path) whose
+    // CURRENT CUDA device is undefined. Pin the thread's current device to the
+    // tagger's device for the WHOLE forward (preprocess + model + sync), so every
+    // kernel launch — including any raw/no-stream-arg launch inside the model —
+    // targets the correct device. A wrong current device is a cross-device launch
+    // → illegal memory access that bricks the daemon (the NF4/raw-launch class).
+    c10::cuda::OptionalCUDAGuard dev_guard;
+    if (device.is_cuda())
+        dev_guard.set_index(static_cast<c10::DeviceIndex>(device.index()));
+
     // Route every device allocation of this forward (input transfer +
     // activations) into the device's RETAINED private pool, so they reuse the
     // same physical segments every call and cannot OOM from global pool
@@ -163,7 +186,10 @@ torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
     {
         torch::NoGradGuard ng;
         logits = model_->forward(p.patches, p.patch_coord, p.patch_valid)[0];
-        if (device.is_cuda()) torch::cuda::synchronize();
+        // Fence the TAGGER's device explicitly (see PILOT2 path): a bare
+        // synchronize() syncs the current device, which off the runner thread
+        // may not be the tagger's device → the forward's stream isn't fenced.
+        if (device.is_cuda()) torch::cuda::synchronize(device.index());
     }
     // JTP-3 outputs raw logits. Apply sigmoid → [0, 1], then the RR Hydra
     // display rescale `2σ-1` that the official HF demo uses (app.py:

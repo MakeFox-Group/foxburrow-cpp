@@ -59,10 +59,22 @@
 
 namespace foxburrow {
 
-template <class Key, class Value>
+template <class Key, class Value, class KeyHash = std::hash<Key>>
 class DeviceModuleCache {
 public:
     using ValuePtr = std::shared_ptr<Value>;
+
+    // OPTIONAL "still in use" override for the unload hook. Default (null) →
+    // the hook declines when the cache's outer shared_ptr<Value> has
+    // use_count()>1, which is correct for caches whose callers take a COPY of
+    // the shared_ptr (taggers) or a value-copy out of it (bgremover/upscaler:
+    // use_count stays 1, eviction proceeds). VAECache callers instead retain
+    // only the INNER torch module (AutoencoderKL, internally refcounted) out of
+    // the cached Value, so the outer shared_ptr is always unique — that path
+    // supplies an in_use predicate that consults the inner module's refcount so
+    // an in-flight decode is never evicted. Byte-identical to the pre-template
+    // VAECache `model.ptr().use_count() > 1` keep.
+    using InUseFn = std::function<bool(const Value&)>;
 
     // The caller fills the registry Entry's identity/accounting fields (family,
     // subkind, label, pinned, evict_priority). bytes + the unload hook are filled
@@ -79,7 +91,8 @@ public:
     // is returned (registry touched). On a MISS the loader runs once (single-
     // flight per key) and the result is registered + published.
     ValuePtr get(const Key& key, torch::Device device,
-                 const RegisterMeta& meta, const LoadFn& load)
+                 const RegisterMeta& meta, const LoadFn& load,
+                 const InUseFn& in_use = nullptr)
     {
         // Fast path: already resident.
         {
@@ -147,7 +160,7 @@ public:
         if (auto* reg = vram_registry_for(device)) {
             VRAMRegistry::Entry re = meta();
             re.bytes  = measured;
-            re.unload = [this, key, device]() -> bool {
+            re.unload = [this, key, device, in_use]() -> bool {
                 // Registry-driven unload/eviction. Returns true iff we physically
                 // freed. Mirrors ComponentModuleCache::get's hook precisely.
                 {
@@ -162,7 +175,15 @@ public:
                         // resident → an off-ledger immortal module. The hook fires
                         // once per entry, so a genuine post-erase double-call can't
                         // reach here.
-                    if (it->second.value.use_count() > 1) return false;  // still shared
+                    // still-shared DECLINE: default consults the cache's outer
+                    // shared_ptr<Value> (use_count>1 ⇒ a live holder kept the
+                    // returned shared_ptr); when an in_use predicate is supplied
+                    // it consults the holder semantics that caller actually uses
+                    // (e.g. VAE's inner torch-module refcount) so an in-flight
+                    // op held only through the inner module is not evicted.
+                    if (in_use ? in_use(*it->second.value)
+                               : (it->second.value.use_count() > 1))
+                        return false;  // still in use — keep
                     by_key_.erase(it);   // last cache ref dropped → the module frees
                 }
                 if (device.is_cuda()) {
@@ -221,6 +242,48 @@ public:
         std::shared_lock rl(mu_);
         auto it = by_key_.find(key);
         return it != by_key_.end() ? it->second.token : VRAMRegistry::kInvalidToken;
+    }
+
+    // ---- Predicate scans for multi-key match (VAE across-dtype) --------------
+    //
+    // VAECache keys on (identity, qualifier, device, dtype) but its has_entry()/
+    // drop() match (identity, qualifier, device) across ALL dtype variants, so
+    // they cannot use the exact-key has()/drop() above. These let the caller
+    // express the partial-key match as a predicate over the struct Key while the
+    // template keeps sole ownership of by_key_.
+
+    // True iff any published entry's key satisfies `pred`.
+    template <class KeyPred>
+    bool has_matching(KeyPred&& pred) const {
+        std::shared_lock rl(mu_);
+        for (const auto& [k, ent] : by_key_) {
+            if (pred(k)) return true;
+        }
+        return false;
+    }
+
+    // Collect the registry tokens of every entry whose key satisfies `pred`, and
+    // (separately) every matching key that has NO token. The caller routes the
+    // tokens through reg->unload (which fires each entry's unload hook — the
+    // register-before-publish + in-use recheck happen there, under mu_), and
+    // erases the tokenless keys directly via erase_keys(). Mirrors the
+    // pre-template VAECache::drop two-list collect.
+    template <class KeyPred>
+    void collect_matching(KeyPred&& pred,
+                          std::vector<VRAMRegistry::Token>& tokens,
+                          std::vector<Key>& tokenless) const {
+        std::shared_lock rl(mu_);
+        for (const auto& [k, ent] : by_key_) {
+            if (!pred(k)) continue;
+            if (ent.token != VRAMRegistry::kInvalidToken) tokens.push_back(ent.token);
+            else tokenless.push_back(k);
+        }
+    }
+
+    // Direct erase of the given keys (the registry-less tokenless path).
+    void erase_keys(const std::vector<Key>& keys) {
+        std::unique_lock wl(mu_);
+        for (const auto& k : keys) by_key_.erase(k);
     }
 
     // ---- Bookkeeping helpers the EvictableCache surface needs ----------------
@@ -294,8 +357,8 @@ private:
     };
 
     mutable std::shared_mutex mu_;
-    std::unordered_map<Key, Entry> by_key_;
-    std::unordered_map<Key, std::shared_ptr<std::mutex>> load_locks_;
+    std::unordered_map<Key, Entry, KeyHash> by_key_;
+    std::unordered_map<Key, std::shared_ptr<std::mutex>, KeyHash> load_locks_;
 };
 
 }  // namespace foxburrow

@@ -15,6 +15,7 @@
 // global table) so the registry's LRU eviction can drop the VAE when
 // memory pressure rises. The unload hook clears the cache entry.
 
+#include "foxburrow/device_module_cache.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vram_registry.hpp"
@@ -111,6 +112,11 @@ public:
     }
 
 private:
+    // Cache key — keyed by (identity, qualifier, device, dtype) so fp16/fp32/
+    // bf16 variants of the same VAE coexist. `==`/hash are EXACTLY the
+    // pre-template definitions (identity void* + qualifier + device_str + dtype);
+    // a keying change risks a double-load (PCIe ~320 MiB) or serving the
+    // wrong-dtype/wrong-identity VAE.
     struct Key {
         const void*            identity;   // SafetensorsFile* OR &SDXLCheckpoint::vae
         std::string            qualifier;  // safetensors prefix OR "embedded"
@@ -129,13 +135,17 @@ private:
                  ^ (std::hash<int>{}(k.dtype) << 3);
         }
     };
-    struct Entry {
-        AutoencoderKL       model{nullptr};
-        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
-        std::string         label;
-        // Pin the upstream identity owner so it can't be deallocated while
-        // we hold its raw pointer in the key. Exactly one of these is set
-        // depending on which get() overload populated the entry.
+
+    // The cached Value the DeviceModuleCache holds (one shared_ptr<Cached> per
+    // key). Callers take a COPY of `model` (an internally-refcounted torch
+    // module) out of this, so the template's outer-shared_ptr use_count stays 1
+    // and an in_use predicate over model.ptr().use_count() drives the keep
+    // decision — see get()/get_embedded() in the .cpp.
+    struct Cached {
+        AutoencoderKL model{nullptr};
+        std::string   label;
+        // Pin the upstream identity owner so it can't be deallocated while we
+        // hold its raw pointer in the key. Exactly one is set, by overload.
         std::shared_ptr<SafetensorsFile>      sft_pin;
         std::shared_ptr<const SDXLCheckpoint> ckpt_pin;
     };
@@ -160,11 +170,10 @@ private:
     c10::ScalarType standalone_dtype_ = c10::kFloat;
     c10::ScalarType embedded_dtype_   = c10::kFloat;
 
-    mutable std::shared_mutex mu_;
-    std::unordered_map<Key, Entry, KeyHash> by_key_;
-    // Per-key load mutex so two concurrent get() calls for the same key
-    // serialize on the load without serialising unrelated loads.
-    std::unordered_map<Key, std::shared_ptr<std::mutex>, KeyHash> load_locks_;
+    // GPU-resident load/register/evict bookkeeping (single-flight + register-
+    // before-publish DECLINE + in-flight-keep). Struct Key ⇒ pass KeyHash as the
+    // template's hasher.
+    DeviceModuleCache<Key, Cached, KeyHash> cache_;
 };
 
 VAECache& global_vae_cache();

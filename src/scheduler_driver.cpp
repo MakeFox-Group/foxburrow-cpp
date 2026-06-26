@@ -328,10 +328,25 @@ void SchedulerDriver::loop() {
         // contention the most-urgent (premium-tier) job claims the scarce idle
         // card first. Per-GPU value() argmax (residency/speed/spill) stays in place().
         auto atomic_pending = wq.jobs_needing_placement();
+        // SLA urgency wait: measure from the STABLE enqueued_at (the bot's queue-entry time, back-dated
+        // onto our clock) — NOT the per-claim submitted_at that job_wait_ms uses. A re-claimed job resets
+        // submitted_at to "now", which would sort it to the BACK of the urgency order and starve it behind
+        // newer work; enqueued_at survives re-claims so its wait grows monotonically and crosses into
+        // Forcing. This matches Scheduler::place()'s SLA-wait read (scheduler.cpp) — both urgency sort
+        // sites now key on the same stable clock. (job_wait_ms stays on submitted_at for the batch-window
+        // fusion logic above, which is deliberately about per-claim freshness, not SLA urgency.)
+        auto urgency_wait_ms = [](const std::shared_ptr<Job>& j) -> double {
+            const auto ea = j->timings().enqueued_at;
+            const auto sa = j->timings().submitted_at;
+            const auto anchor = (ea.time_since_epoch().count() != 0) ? ea : sa;
+            if (anchor.time_since_epoch().count() == 0) return 1e9;   // unstamped → already "old"
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - anchor).count();
+        };
         std::stable_sort(atomic_pending.begin(), atomic_pending.end(),
             [&](const std::shared_ptr<Job>& a, const std::shared_ptr<Job>& b) {
-                const auto ua = broker_instance().urgency(job_wait_ms(a), a->service_tier());
-                const auto ub = broker_instance().urgency(job_wait_ms(b), b->service_tier());
+                const auto ua = broker_instance().urgency(urgency_wait_ms(a), a->service_tier());
+                const auto ub = broker_instance().urgency(urgency_wait_ms(b), b->service_tier());
                 if (ua.force != ub.force) return ua.force;   // forced classes first
                 return ua.bonus_ms > ub.bonus_ms;            // then urgency descending
             });

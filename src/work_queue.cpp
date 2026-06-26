@@ -62,7 +62,16 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
             const JobState st = ex->second->state();
             const bool live = (st != JobState::Done && st != JobState::Failed
                                                      && st != JobState::Cancelled);
-            if (live && stages_by_job_.count(id) > 0)
+            // PRE-DECOMPOSE DEDUP (idempotency-window fix): the original guard only refloated once the
+            // DAG was admitted (stages_by_job_ populated), so a duplicate submit that arrived BEFORE
+            // decomposition — OR any re-submit of an ATOMIC job, which never decomposes and so never
+            // gets a stages_by_job_ entry at all — fell through and OVERWROTE the live job with a fresh
+            // Queued shell. That double-published JobSubmitted/DemandUpdated and reset the timing clock
+            // (enqueued_at) the urgency order depends on. Dedup on the stable job id alone: if an entry
+            // for this id is still LIVE (non-terminal), drop the fresh job and keep the original intact,
+            // regardless of whether it has decomposed yet. (A terminal id falls through to a normal
+            // install — true id-reuse after completion is still allowed.)
+            if (live)
                 refloated = true;
         }
         if (!refloated)
@@ -312,6 +321,21 @@ void WorkQueue::on_stage_complete(const StageId& id) {
         std::lock_guard lk(mu_);
         auto it = stages_.find(id);
         if (it == stages_.end()) return;
+        // LATE-DONE DROP (reap/cancel resurrection fix): a runner that was still executing when
+        // reap_stalled (or cancel()/on_stage_failed's cascade) flipped this stage Cancelled/Failed —
+        // and failed its DAG — may STILL report this stage Done afterwards. Both the reaper and this
+        // completion path mutate stage state under mu_, so we observe the reaper's terminal flip here:
+        // if the stage was reaped to Cancelled/Failed, this Done is a stale write from a reaped runner.
+        // Drop it — re-stamping Done would flip the stage back out of terminal AND re-run the downstream
+        // readiness rescan, resurrecting a job the reaper already failed and (potentially) cleaned up.
+        // CRITICAL: do NOT no-op on Done. Self-finalizing stages — atomic upscale/bgremove/tag/caption AND
+        // the self-finalizing generate stages — set Done in run() BEFORE calling on_stage_complete, so they
+        // legitimately arrive here already-Done and MUST fall through to the rescan/completion below, or the
+        // job hangs forever. Only the reaped terminal states (Cancelled/Failed) are dropped.
+        const StageState cur = it->second.stage->state();
+        if (cur == StageState::Cancelled || cur == StageState::Failed) {
+            return;
+        }
         it->second.stage->set_state(StageState::Done);
         done_job_id = it->second.stage->job_id();
         for (const auto& decl : it->second.stage->outputs()) {

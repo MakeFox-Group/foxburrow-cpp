@@ -234,7 +234,27 @@ ComponentModuleCache<FluxAutoencoderKL>& zimage_vae_cache() {
     return inst;
 }
 
+// §7.6.2 process-wide content-addressed Z-Image S3-DiT cache. The DiT mutates only
+// the streaming window (block-prefetch) per forward; one-task-per-GPU means each
+// per-device cached module is touched by exactly one forward at a time, so the
+// in-place streaming mutation cannot race — the share is safe. A byte-identical DiT
+// across pipeline instances resolves to ONE refcounted GPU copy keyed by content
+// payload, so the scheduler's residency credit reflects a genuine reuse.
+ComponentModuleCache<S3DiT>& zimage_dit_cache() {
+    static ComponentModuleCache<S3DiT> inst;
+    return inst;
+}
+
 }  // namespace
+
+// §7.6.2 Shared Qwen3 text-encoder cache — DEFINED here (3b), reused by Flux2 (3c).
+// Z-Image's 4B and Flux2's 8B are distinct files → distinct content keys → distinct
+// entries in this one cache. Same one-task-per-GPU serialization argument as the DiT
+// makes the per-device streaming mutation race-free.
+ComponentModuleCache<Qwen3Model>& qwen_module_cache() {
+    static ComponentModuleCache<Qwen3Model> inst;
+    return inst;
+}
 
 struct ZImagePipeline::Impl {
     torch::Device device;
@@ -293,16 +313,16 @@ struct ZImagePipeline::Impl {
         // Block any in-flight eviction hook + make future ones no-op, then
         // drop our registry entries so no dangling hooks point at freed us.
         { std::lock_guard<std::mutex> lk(life_->m); life_->alive = false; }
-        if (auto* reg = vram_registry_for(device)) {
-            if (tok_qwen != VRAMRegistry::kInvalidToken) reg->forget(tok_qwen);
-            if (tok_dit  != VRAMRegistry::kInvalidToken) reg->forget(tok_dit);
-            // tok_vae is NOT forgotten: the VAE's registry entry belongs to the
-            // content-addressed zimage_vae_cache(), not this pipeline. Dropping the
-            // `vae` holder member below releases our use_count ref; the cache's
-            // eviction hook reclaims the entry once the last holder releases.
-        }
-        // Release our shared VAE ref so the cache use_count can fall to 1.
-        vae = FluxAutoencoderKL(nullptr);
+        // No registry tokens are forgotten here: the Qwen3 / S3-DiT / VAE registry
+        // entries now ALL belong to the content-addressed caches (qwen_module_cache(),
+        // zimage_dit_cache(), zimage_vae_cache()), not this pipeline. Dropping the
+        // holder members below releases our use_count refs; each cache's own eviction
+        // hook reclaims the GPU copy once the last holder releases. Calling
+        // reg->forget here would yank a cache's entry out from under it (the prior VAE
+        // bug, now extended to Qwen3 + S3-DiT).
+        qwen = Qwen3Model(nullptr);
+        dit  = S3DiT(nullptr);
+        vae  = FluxAutoencoderKL(nullptr);
     }
 
     void empty_cache() {
@@ -314,20 +334,22 @@ struct ZImagePipeline::Impl {
     void unload_qwen() {
         if (qwen_loaded) {
             spdlog::info("[{}] unloading Qwen3", device.str());
-            if (tok_qwen != VRAMRegistry::kInvalidToken) {
-                if (auto* reg = vram_registry_for(device)) reg->forget(tok_qwen);
-                tok_qwen = VRAMRegistry::kInvalidToken;
-            }
+            // Qwen3 is now content-shared in qwen_module_cache(): the registry token +
+            // entry belong to the CACHE, not this pipeline. Just drop our holder ref
+            // (clear our token reference WITHOUT touching the registry) — the cache's
+            // own eviction hook reclaims the GPU copy once the last holder (use_count)
+            // releases. Calling reg->forget here would yank the cache's entry.
+            tok_qwen = VRAMRegistry::kInvalidToken;
             qwen = Qwen3Model(nullptr); qwen_loaded = false; empty_cache();
         }
     }
     void unload_dit() {
         if (dit_loaded) {
             spdlog::info("[{}] unloading S3-DiT", device.str());
-            if (tok_dit != VRAMRegistry::kInvalidToken) {
-                if (auto* reg = vram_registry_for(device)) reg->forget(tok_dit);
-                tok_dit = VRAMRegistry::kInvalidToken;
-            }
+            // S3-DiT is now content-shared in zimage_dit_cache(): the registry token +
+            // entry belong to the CACHE, not this pipeline. Drop our holder ref only;
+            // the cache's eviction hook reclaims the GPU copy once use_count falls.
+            tok_dit = VRAMRegistry::kInvalidToken;
             dit = S3DiT(nullptr); dit_loaded = false; empty_cache();
         }
     }
@@ -345,47 +367,11 @@ struct ZImagePipeline::Impl {
         }
     }
 
-    // Register a freshly-loaded Z-Image component with the per-device
-    // VRAMRegistry so it shows up in /vram and participates in LRU.
-    template <typename Module>
-    VRAMRegistry::Token register_zimage(const char* subkind,
-                                        const std::string& label,
-                                        const Module& m,
-                                        std::function<void()> unload_hook)
-    {
-        // Fully-resident components (flux VAE) only. Streaming components
-        // (Qwen3, S3-DiT) use register_zimage_bytes with file-byte math —
-        // resident_module_bytes would over-count their declared-but-streamed
-        // params. Exact storage footprint, deduped, on this device.
-        const std::size_t bytes = m ? resident_module_bytes(*m, device) : 0;
-        return register_zimage_bytes(subkind, label, bytes,
-                                     std::move(unload_hook));
-    }
-
-    // Explicit-bytes variant — used by Qwen3 and S3-DiT which stream their
-    // bulk parameters per-layer / per-block. For those components,
-    // `module_bytes(m)` reports the FULL bf16 footprint of every declared
-    // param (since the empty layer params have a defined shape) — which
-    // over-counts the actual GPU residency by ~10× and triggers spurious
-    // evictions even on cards where the component clearly fits.
-    // Callers compute resident_part_bytes + a streaming-peak budget
-    // (≈ (prefetch_depth + 1) × max_layer_bytes) and pass that here.
-    VRAMRegistry::Token register_zimage_bytes(const char* subkind,
-                                              const std::string& label,
-                                              std::size_t bytes,
-                                              std::function<void()> unload_hook)
-    {
-        auto* reg = vram_registry_for(device);
-        if (!reg) return VRAMRegistry::kInvalidToken;
-        VRAMRegistry::Entry e;
-        e.family  = "zimage";
-        e.subkind = subkind;
-        e.label   = label;
-        e.bytes   = bytes;
-        // Z-Image components are single-owner — wrap the void hook to always report freed.
-        e.unload  = [h = std::move(unload_hook)]() -> bool { if (h) h(); return true; };
-        return reg->register_entry(std::move(e));
-    }
+    // (register_zimage / register_zimage_bytes removed: ALL three Z-Image components
+    // — Qwen3, S3-DiT, VAE — now register through their content-addressed
+    // ComponentModuleCache, which measures the real resident footprint (allocated_bytes
+    // delta floored by resident_module_bytes) and owns the registry entry + unload hook.
+    // The old per-instance file-byte streaming-peak math is dead.)
 
     // Sum the file-entry bytes for every key that starts with `prefix`.
     // Used to compute the actual streaming-layer footprint of Qwen3 /
@@ -519,85 +505,83 @@ struct ZImagePipeline::Impl {
         spdlog::info("[{}] loading Qwen3-4B text encoder ({}, streaming layers)",
                      device.str(), is_fp8_mixed ? "fp8_mixed" : "bf16");
         ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Qwen3-4B"));
-        qwen = Qwen3Model();
 
-        // Resident-load embeddings + final norm only. The 36 decoder layers
-        // (~200 MiB each at bf16) are streamed per-forward, keeping peak GPU
-        // usage at ~1 GiB instead of 7.3 GiB — lets the 8 GB card fit.
-        auto t0 = std::chrono::steady_clock::now();
-        torch::NoGradGuard ng;
-        for (auto& kv : qwen->named_parameters(/*recurse=*/true)) {
-            auto& t = kv.value();
-            if (!t.defined() || t.numel() == 0) continue;
-            if (kv.key().rfind("layers.", 0) == 0) continue;  // streamed
-            auto tdt = at::isFloatingType(t.scalar_type()) ? inference_dtype : t.scalar_type();
-            t.set_data(at::empty(t.sizes(),
-                                 at::TensorOptions().device(device).dtype(tdt)));
-        }
+        // §7.6.2 content-addressed SHARED Qwen3 cache (qwen_module_cache(), reused by
+        // Flux2 in 3c). Key on the source file's content_tag — a byte-identical Qwen3
+        // resolves to ONE refcounted GPU copy; the fp8-mixed vs bf16 split is already a
+        // different FILE → different content_tag → different key, so we only ever stamp
+        // ONE entry per real file. src_pin = the bundle's text_encoder SafetensorsFile
+        // shared_ptr: the Qwen3StreamingSource below holds a RAW SafetensorsFile* into
+        // it, so the pin MUST be that shared_ptr or the streaming source dangles.
+        const int prefetch_depth = dit_prefetch_depth;
+        const auto payload = payload_hash_of(
+            content_tag(bundle.text_encoder->path()) + ":qwen");
+        auto loaded = qwen_module_cache().get(
+            payload, device, inference_dtype, "qwen3",
+            stage_model_or("Qwen3-4B"), /*evict_priority=*/1.0,
+            bundle.text_encoder,   // src_pin (type-erased; lifetime only)
+            [src = bundle.text_encoder, is_fp8_mixed, prefetch_depth](
+                Qwen3Model& m, torch::Device dev, c10::ScalarType dt) {
+                m = Qwen3Model();
 
-        // Load the non-streamed params (embed_tokens.weight, norm.weight).
-        std::size_t resident_bytes = 0, resident_count = 0;
-        for (auto& kv : qwen->named_parameters(/*recurse=*/true)) {
-            auto& dst = kv.value();
-            if (!dst.defined() || dst.numel() == 0) continue;
-            if (kv.key().rfind("layers.", 0) == 0) continue;  // streamed later
+                // Resident-load embeddings + final norm only. The 36 decoder layers
+                // (~200 MiB each at bf16) are streamed per-forward, keeping peak GPU
+                // usage at ~1 GiB instead of 7.3 GiB — lets the 8 GB card fit.
+                auto t0 = std::chrono::steady_clock::now();
+                torch::NoGradGuard ng;
+                for (auto& kv : m->named_parameters(/*recurse=*/true)) {
+                    auto& t = kv.value();
+                    if (!t.defined() || t.numel() == 0) continue;
+                    if (kv.key().rfind("layers.", 0) == 0) continue;  // streamed
+                    auto tdt = at::isFloatingType(t.scalar_type()) ? dt : t.scalar_type();
+                    t.set_data(at::empty(t.sizes(),
+                                         at::TensorOptions().device(dev).dtype(tdt)));
+                }
 
-            const std::string file_key = "model." + kv.key();
-            auto entry = bundle.text_encoder->get(file_key);
-            if (!entry) {
-                spdlog::warn("Qwen3: missing eager param {}", file_key);
-                continue;
-            }
+                // Load the non-streamed params (embed_tokens.weight, norm.weight).
+                std::size_t resident_bytes = 0, resident_count = 0;
+                for (auto& kv : m->named_parameters(/*recurse=*/true)) {
+                    auto& dst = kv.value();
+                    if (!dst.defined() || dst.numel() == 0) continue;
+                    if (kv.key().rfind("layers.", 0) == 0) continue;  // streamed later
 
-            auto cpu = bundle.text_encoder->materialize(file_key);
-            if (cpu.scalar_type() != dst.scalar_type()) {
-                cpu = cpu.to(dst.scalar_type());
-            }
-            dst.data().copy_(cpu, /*non_blocking=*/true);
-            resident_bytes += entry->bytes;
-            ++resident_count;
-        }
-        if (device.is_cuda()) {
-            c10::cuda::CUDAGuard g(device);
-            torch::cuda::synchronize(device.index());
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        spdlog::info("  [Qwen3] resident-load {}ms (params={}, MB={:.1f}); layers streamed on demand",
-                     std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
-                     resident_count,
-                     resident_bytes / (1024.0 * 1024.0));
+                    const std::string file_key = "model." + kv.key();
+                    auto entry = src->get(file_key);
+                    if (!entry) {
+                        spdlog::warn("Qwen3: missing eager param {}", file_key);
+                        continue;
+                    }
 
-        Qwen3StreamingSource src;
-        src.file = bundle.text_encoder.get();
-        src.prefetch_depth = dit_prefetch_depth;
-        src.is_fp8_mixed = is_fp8_mixed;
-        src.device = device;
-        src.dtype = inference_dtype;
-        qwen->set_streaming_source(std::move(src));
+                    auto cpu = src->materialize(file_key);
+                    if (cpu.scalar_type() != dst.scalar_type()) {
+                        cpu = cpu.to(dst.scalar_type());
+                    }
+                    dst.data().copy_(cpu, /*non_blocking=*/true);
+                    resident_bytes += entry->bytes;
+                    ++resident_count;
+                }
+                if (dev.is_cuda()) {
+                    c10::cuda::CUDAGuard g(dev);
+                    torch::cuda::synchronize(dev.index());
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                spdlog::info("  [Qwen3] resident-load {}ms (params={}, MB={:.1f}); layers streamed on demand",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
+                             resident_count,
+                             resident_bytes / (1024.0 * 1024.0));
 
+                Qwen3StreamingSource ssrc;
+                ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
+                ssrc.prefetch_depth = prefetch_depth;
+                ssrc.is_fp8_mixed = is_fp8_mixed;
+                ssrc.device = dev;
+                ssrc.dtype = dt;
+                m->set_streaming_source(std::move(ssrc));
+            },
+            /*family=*/"zimage");
+        qwen        = loaded.model;
+        tok_qwen    = loaded.token;
         qwen_loaded = true;
-        // VRAMRegistry footprint = ACTUAL resident bytes + a streaming-peak
-        // budget for the layers in flight. Without this the registry sees
-        // Qwen3 as its full 14 GiB declared-bf16 footprint and evicts it
-        // after every text_encode — forcing a ~6 s cold reload on every
-        // gen even on a 16 GiB card with plenty of room. With the real
-        // footprint (~1 GiB on fp8, ~1.4 GiB on bf16), Qwen3 stays
-        // resident across gens and warm encodes drop back to ~0.5 s.
-        std::size_t layer0_bytes = sum_file_bytes_with_prefix(
-            *bundle.text_encoder, "model.layers.0.");
-        // (prefetch_depth + 1) layers concurrent under the worst pipelining;
-        // dit_prefetch_depth==0 means "auto, ≤ 6". Be defensive and assume 3.
-        int conc = (dit_prefetch_depth > 0 ? dit_prefetch_depth : 2) + 1;
-        std::size_t stream_peak = static_cast<std::size_t>(conc) * layer0_bytes;
-        std::size_t total_bytes = resident_bytes + stream_peak;
-        spdlog::info("  [Qwen3] registry footprint: resident={:.1f} MiB + stream_peak={:.1f} MiB ({} layers @ {:.1f} MiB) = {:.1f} MiB",
-                     resident_bytes / (1024.0 * 1024.0),
-                     stream_peak / (1024.0 * 1024.0),
-                     conc,
-                     layer0_bytes / (1024.0 * 1024.0),
-                     total_bytes / (1024.0 * 1024.0));
-        tok_qwen = register_zimage_bytes("qwen3", "zimage", total_bytes,
-            [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_qwen(); });
         return qwen;
     }
 
@@ -629,81 +613,77 @@ struct ZImagePipeline::Impl {
         spdlog::info("[{}] loading S3-DiT (file={} prefix='{}', streaming layers)",
                      device.str(), file_dtype, file_prefix);
         ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("S3-DiT"));
-        dit = S3DiT();
-        auto base_mapper = make_dit_key_mapper();
-        auto mapper = [file_prefix, base_mapper](const std::string& name) -> std::optional<std::string> {
-            auto k = base_mapper(name);
-            if (!k) return std::nullopt;
-            return file_prefix + *k;
-        };
 
-        // PARTIAL load: GPU-resident params are everything EXCEPT the 30 main
-        // layers + 2 noise_refiner + 2 context_refiner blocks. Those are
-        // streamed in/out per block during forward (see DiTStreamingSource).
-        // This drops the GPU footprint from 11.5 GiB to ~50 MiB.
-        auto t0 = std::chrono::steady_clock::now();
-        {
-            torch::NoGradGuard ng;
-            for (auto& kv : dit->named_parameters(/*recurse=*/true)) {
-                auto& t = kv.value();
-                if (!t.defined() || t.numel() == 0) continue;
-                if (zdit_is_streamable_param(kv.key())) continue;  // leave on CPU
-                auto tdt = at::isFloatingType(t.scalar_type()) ? inference_dtype : t.scalar_type();
-                t.set_data(at::empty(t.sizes(),
-                                     at::TensorOptions().device(device).dtype(tdt)));
-            }
-        }
-        // Mapper that skips streamable params entirely.
-        auto filtered = [mapper](const std::string& name) -> std::optional<std::string> {
-            if (zdit_is_streamable_param(name)) return std::nullopt;
-            return mapper(name);
-        };
-        auto stats = load_state_dict(*dit, *bundle.primary, filtered, device, inference_dtype);
-        if (device.is_cuda()) {
-            c10::cuda::CUDAGuard g(device);
-            torch::cuda::synchronize(device.index());
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        spdlog::info("  [S3-DiT] resident-load {} ms (params={}, MB={:.1f}); blocks streamed on demand",
-                     std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
-                     stats.params_loaded,
-                     stats.bytes_copied / (1024.0 * 1024.0));
+        // §7.6.2 content-addressed SHARED S3-DiT cache (zimage_dit_cache()). Key on the
+        // DiT file's content_tag — a byte-identical DiT resolves to ONE refcounted GPU
+        // copy, keeping the scheduler residency credit ("s3_dit" subkind, "zimage"
+        // family) sound. bf16 vs per-tensor-fp8 are different FILES → different keys.
+        // src_pin = the bundle's DiT SafetensorsFile shared_ptr: the DiTStreamingSource
+        // below holds a RAW SafetensorsFile* into it, so the pin MUST be that shared_ptr
+        // or the streaming source dangles.
+        const int prefetch_depth = dit_prefetch_depth;
+        const auto payload = payload_hash_of(
+            content_tag(bundle.primary->path()) + ":dit");
+        auto loaded = zimage_dit_cache().get(
+            payload, device, inference_dtype, "s3_dit",
+            stage_model_or("S3-DiT"), /*evict_priority=*/1.0,
+            bundle.primary,   // src_pin (type-erased; lifetime only)
+            [src = bundle.primary, file_prefix, prefetch_depth](
+                S3DiT& m, torch::Device dev, c10::ScalarType dt) {
+                m = S3DiT();
+                auto base_mapper = make_dit_key_mapper();
+                auto mapper = [file_prefix, base_mapper](const std::string& name)
+                    -> std::optional<std::string> {
+                    auto k = base_mapper(name);
+                    if (!k) return std::nullopt;
+                    return file_prefix + *k;
+                };
 
-        DiTStreamingSource src;
-        src.file = bundle.primary.get();
-        src.mapper = mapper;   // shares the same prefix-aware mapper
-        src.device = device;
-        src.dtype = inference_dtype;
-        src.prefetch_depth = dit_prefetch_depth;  // 0 = auto
-        dit->set_streaming_source(std::move(src));
+                // PARTIAL load: GPU-resident params are everything EXCEPT the 30 main
+                // layers + 2 noise_refiner + 2 context_refiner blocks. Those are
+                // streamed in/out per block during forward (see DiTStreamingSource).
+                // This drops the GPU footprint from 11.5 GiB to ~50 MiB.
+                auto t0 = std::chrono::steady_clock::now();
+                {
+                    torch::NoGradGuard ng;
+                    for (auto& kv : m->named_parameters(/*recurse=*/true)) {
+                        auto& t = kv.value();
+                        if (!t.defined() || t.numel() == 0) continue;
+                        if (zdit_is_streamable_param(kv.key())) continue;  // leave on CPU
+                        auto tdt = at::isFloatingType(t.scalar_type()) ? dt : t.scalar_type();
+                        t.set_data(at::empty(t.sizes(),
+                                             at::TensorOptions().device(dev).dtype(tdt)));
+                    }
+                }
+                // Mapper that skips streamable params entirely.
+                auto filtered = [mapper](const std::string& name)
+                    -> std::optional<std::string> {
+                    if (zdit_is_streamable_param(name)) return std::nullopt;
+                    return mapper(name);
+                };
+                auto stats = load_state_dict(*m, *src, filtered, dev, dt);
+                if (dev.is_cuda()) {
+                    c10::cuda::CUDAGuard g(dev);
+                    torch::cuda::synchronize(dev.index());
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                spdlog::info("  [S3-DiT] resident-load {} ms (params={}, MB={:.1f}); blocks streamed on demand",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
+                             stats.params_loaded,
+                             stats.bytes_copied / (1024.0 * 1024.0));
 
+                DiTStreamingSource ssrc;
+                ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
+                ssrc.mapper = mapper;    // shares the same prefix-aware mapper
+                ssrc.device = dev;
+                ssrc.dtype = dt;
+                ssrc.prefetch_depth = prefetch_depth;  // 0 = auto
+                m->set_streaming_source(std::move(ssrc));
+            },
+            /*family=*/"zimage");
+        dit        = loaded.model;
+        tok_dit    = loaded.token;
         dit_loaded = true;
-        // Same problem as Qwen3 (see load_qwen): module_bytes(dit) reports
-        // the full ~11.5 GiB bf16 footprint even though only the resident
-        // part (~50 MiB) plus a couple streamed blocks live on the GPU at
-        // any moment. Use the file's actual per-block bytes. The DiT has
-        // three block groups (layers / context_refiner / noise_refiner);
-        // pick the LARGEST per-block group so we never under-budget.
-        const std::string dit_layer_key = file_prefix + "layers.0.";
-        const std::string dit_ctx_key   = file_prefix + "context_refiner.0.";
-        const std::string dit_noise_key = file_prefix + "noise_refiner.0.";
-        std::size_t block_bytes = std::max({
-            sum_file_bytes_with_prefix(*bundle.primary, dit_layer_key),
-            sum_file_bytes_with_prefix(*bundle.primary, dit_ctx_key),
-            sum_file_bytes_with_prefix(*bundle.primary, dit_noise_key),
-        });
-        int dit_conc = (dit_prefetch_depth > 0 ? dit_prefetch_depth : 2) + 1;
-        std::size_t dit_stream_peak = static_cast<std::size_t>(dit_conc) * block_bytes;
-        std::size_t dit_total_bytes =
-            static_cast<std::size_t>(stats.bytes_copied) + dit_stream_peak;
-        spdlog::info("  [S3-DiT] registry footprint: resident={:.1f} MiB + stream_peak={:.1f} MiB ({} blocks @ {:.1f} MiB max) = {:.1f} MiB",
-                     stats.bytes_copied / (1024.0 * 1024.0),
-                     dit_stream_peak / (1024.0 * 1024.0),
-                     dit_conc,
-                     block_bytes / (1024.0 * 1024.0),
-                     dit_total_bytes / (1024.0 * 1024.0));
-        tok_dit = register_zimage_bytes("s3_dit", "zimage", dit_total_bytes,
-            [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_dit(); });
         return dit;
     }
 
@@ -1026,6 +1006,13 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
 
     // ---- 3) Flow-match Euler sampling ----
     auto& dit = impl_->load_dit();
+    // SHARED-DiT LoRA leak guard: the DiT is now content-shared in zimage_dit_cache()
+    // across pipeline instances on this device, and set_streamer_loras mutates the
+    // shared module's streamer_.loras in place. Explicitly clear any LoRA set left by a
+    // prior job on THIS device BEFORE installing this job's (usually-empty) set, so job
+    // A's LoRA can never leak into job B on a reused DiT. (One-task-per-GPU serializes
+    // forwards, so this clear-then-apply is race-free.)
+    dit->set_streamer_loras({});
     // Install Z-Image LoRAs (if any) onto the streamer. Names come from req.loras
     // (LoraRequest) so they get logged sensibly. The dispatcher already filtered
     // resolved_loras down to zimage-arch entries.

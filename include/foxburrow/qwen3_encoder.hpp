@@ -159,4 +159,14 @@ struct Qwen3ModelImpl : torch::nn::Module {
 };
 TORCH_MODULE(Qwen3Model);
 
+// §7.6.2 process-wide content-addressed Qwen3 text-encoder cache, SHARED across
+// the Z-Image (Qwen3-4B) and Flux2 (Qwen3-8B) pipelines. The two encoders are
+// DIFFERENT files → DIFFERENT content_tag → DISTINCT content-keyed entries in the
+// ONE cache, so there is no aliasing between families; they simply share the cache
+// machinery (and would share a physical GPU copy only if byte-identical, which they
+// are not). One refcounted GPU copy per (payload, device, dtype). Defined once in
+// zimage_pipeline.cpp; Flux2 routes through the same instance.
+template <typename HolderT> class ComponentModuleCache;
+ComponentModuleCache<Qwen3Model>& qwen_module_cache();
+
 }  // namespace foxburrow

@@ -71,16 +71,6 @@ torch::Tensor karras_sigmas(int steps, double sigma_min, double sigma_max, doubl
 torch::Tensor linspace_sigmas(int steps, const DDPMSchedule& ddpm,
                               torch::Device device);
 
-// Smooth time-uniform sigma schedule of length `steps+1` (with sigma=0
-// appended). Like linspace_sigmas but interpolates in LOG-sigma space between
-// adjacent DDPM timesteps instead of round()-snapping to the nearest — i.e.
-// k-diffusion's get_sigmas / t_to_sigma. This is the schedule A1111/Forge's
-// UniPC builds for itself (NoiseScheduleVP 'discrete' + skip_type=time_uniform);
-// UniPC's high-order divided-difference extrapolation needs the schedule to be
-// a smooth function of step, which the round()-snapped linspace is not.
-torch::Tensor time_uniform_sigmas(int steps, const DDPMSchedule& ddpm,
-                                  torch::Device device);
-
 // Rescale a per-timestep sigma schedule so that the terminal SNR is zero
 // (alphas_bar at the last timestep ≈ 0, sigma → ~∞). Used by v-pred SDXL
 // models like NoobAI-XL-Vpred. Direct port of forge's rescale_zero_terminal_snr_sigmas.

@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -329,6 +330,7 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
     const int idx = index_;
     const int interval = std::max(1, probe_interval_s);
     recovery_probe_thread_ = std::thread([this, idx, interval]{
+      try {
         spdlog::info("[cuda:{}] recovery probe: started (interval={}s)",
                      idx, interval);
         while (!recovery_probe_stop_.load(std::memory_order_acquire)) {
@@ -372,6 +374,19 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
         }
         recovery_probe_running_.store(false, std::memory_order_release);
         spdlog::info("[cuda:{}] recovery probe: stop requested; exiting", idx);
+      } catch (const std::exception& e) {
+        // A probe failure (e.g. CUDAGuard/emptyCache throwing, or a Boost
+        // system_error) must NEVER escape the thread body — an uncaught
+        // exception here would call std::terminate and abort the whole
+        // daemon. Log and swallow so the card just stays offline.
+        recovery_probe_running_.store(false, std::memory_order_release);
+        spdlog::error("[cuda:{}] recovery probe: aborted by exception ({}); "
+                      "probe stopped", idx, e.what());
+      } catch (...) {
+        recovery_probe_running_.store(false, std::memory_order_release);
+        spdlog::error("[cuda:{}] recovery probe: aborted by unknown exception; "
+                      "probe stopped", idx);
+      }
     });
 }
 

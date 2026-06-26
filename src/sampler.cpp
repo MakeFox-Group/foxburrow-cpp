@@ -119,28 +119,6 @@ torch::Tensor build_sigmas(SigmaScheduler sched, int steps,
     return linspace_sigmas(steps, ddpm, device);
 }
 
-torch::Tensor time_uniform_sigmas(int steps, const DDPMSchedule& ddpm,
-                                  torch::Device device)
-{
-    if (steps < 1) throw std::invalid_argument("time_uniform_sigmas: steps must be >= 1");
-    const int N = static_cast<int>(ddpm.sigmas.size(0));
-    // Continuous timesteps decreasing from N-1 to 0, then interpolate the
-    // sigma table in LOG space between the floor/ceil neighbors (k-diffusion's
-    // t_to_sigma). Unlike linspace_sigmas this does NOT round() — the schedule
-    // stays a smooth function of step, which UniPC's high-order solver needs.
-    auto t = torch::linspace(static_cast<double>(N - 1), 0.0, steps,
-                             torch::TensorOptions().dtype(torch::kFloat64));
-    auto low  = t.floor().to(torch::kLong).clamp(0, N - 1);
-    auto high = t.ceil().to(torch::kLong).clamp(0, N - 1);
-    auto w    = (t - t.floor());                       // frac in [0,1)
-    auto logs = ddpm.log_sigmas.to(torch::kFloat64);   // log(sigma) per timestep
-    auto ls = (1.0 - w) * logs.index_select(0, low) + w * logs.index_select(0, high);
-    auto sigs = ls.exp().to(torch::kFloat32);
-    if (device != torch::kCPU) sigs = sigs.to(device);
-    auto zero = torch::zeros({1}, sigs.options());
-    return torch::cat({sigs, zero}, 0);
-}
-
 torch::Tensor ddim_sigmas(int steps, const DDPMSchedule& ddpm,
                           torch::Device device)
 {
@@ -330,10 +308,14 @@ torch::Tensor sample_euler(
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
+    // Hoist the whole sigma trajectory to a CPU/double tensor ONCE so each
+    // per-step scalar read is a host-side index (no GPU→CPU sync). Identical
+    // double values to sigmas[i].item<double>(); only the sync timing changes.
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double gamma_cap = std::sqrt(2.0) - 1.0;
     for (int64_t i = 0; i < N; ++i) {
-        const double sigma      = sigmas[i].item<double>();
-        const double sigma_next = sigmas[i + 1].item<double>();
+        const double sigma      = sig_cpu[i].item<double>();
+        const double sigma_next = sig_cpu[i + 1].item<double>();
         // Karras churn (k-diff line 123): γ = min(s_churn/(N-1), √2-1) in the
         // [s_tmin, s_tmax] band, else 0. σ_hat = σ_i·(1+γ); the post-churn x
         // is x + ε·√(σ_hat² - σ_i²).
@@ -366,9 +348,11 @@ torch::Tensor sample_euler_ancestral(
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
+    // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
-        const double sigma      = sigmas[i].item<double>();
-        const double sigma_next = sigmas[i + 1].item<double>();
+        const double sigma      = sig_cpu[i].item<double>();
+        const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
         auto [sigma_down, sigma_up] = get_ancestral_step(sigma, sigma_next, eta);
         auto d = (x - denoised) / sigma;
@@ -398,10 +382,12 @@ torch::Tensor sample_heun(
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
+    // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     const double gamma_cap = std::sqrt(2.0) - 1.0;
     for (int64_t i = 0; i < N; ++i) {
-        const double sigma      = sigmas[i].item<double>();
-        const double sigma_next = sigmas[i + 1].item<double>();
+        const double sigma      = sig_cpu[i].item<double>();
+        const double sigma_next = sig_cpu[i + 1].item<double>();
         double sigma_hat = sigma;
         if (s_churn > 0.0 && sigma >= s_tmin && sigma <= s_tmax) {
             const double gamma = std::min(s_churn / static_cast<double>(N),
@@ -449,12 +435,14 @@ torch::Tensor sample_dpmpp_2m(
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
+    // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     torch::Tensor old_denoised;
     double sigma_prev = 0.0;  // valid once i >= 1
 
     for (int64_t i = 0; i < N; ++i) {
-        const double sigma      = sigmas[i].item<double>();
-        const double sigma_next = sigmas[i + 1].item<double>();
+        const double sigma      = sig_cpu[i].item<double>();
+        const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
 
         const double t      = -std::log(sigma);
@@ -504,12 +492,14 @@ torch::Tensor sample_dpmpp_2m_sde(
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
+    // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     torch::Tensor old_denoised;
     double h_last = 0.0;
 
     for (int64_t i = 0; i < N; ++i) {
-        const double sigma      = sigmas[i].item<double>();
-        const double sigma_next = sigmas[i + 1].item<double>();
+        const double sigma      = sig_cpu[i].item<double>();
+        const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
 
         if (sigma_next == 0.0) {
@@ -580,12 +570,14 @@ torch::Tensor sample_dpmpp_sde(
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
+    // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     constexpr double r = 0.5;
     constexpr double fac = 1.0 / (2.0 * r);   // = 1.0; included for clarity
 
     for (int64_t i = 0; i < N; ++i) {
-        const double sigma      = sigmas[i].item<double>();
-        const double sigma_next = sigmas[i + 1].item<double>();
+        const double sigma      = sig_cpu[i].item<double>();
+        const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
 
         if (sigma_next == 0.0) {
@@ -650,9 +642,11 @@ torch::Tensor sample_dpmpp_2s_ancestral(
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
+    // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
-        const double sigma      = sigmas[i].item<double>();
-        const double sigma_next = sigmas[i + 1].item<double>();
+        const double sigma      = sig_cpu[i].item<double>();
+        const double sigma_next = sig_cpu[i + 1].item<double>();
         auto denoised = denoise(x, sigma);
 
         auto [sigma_down, sigma_up] = get_ancestral_step(sigma, sigma_next, eta);
@@ -752,6 +746,9 @@ torch::Tensor sample_unipc(
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;        // number of steps
     if (N <= 0) return x;
+
+    // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
 
     auto lambda_of = [](double s) { return -std::log(std::max(s, 1e-30)); };
 
@@ -854,13 +851,13 @@ torch::Tensor sample_unipc(
 
     // Initial model eval at the top of the schedule. x_init is VE; denoise it
     // as-is, then carry x in VP form (bounded) for the rest of the trajectory.
-    const double sigma0 = sigmas[0].item<double>();
+    const double sigma0 = sig_cpu[0].item<double>();
     model_prev.push_back(denoise(x, sigma0));
     sigma_hist.push_back(sigma0);
     x = vp_of(sigma0).first * x;   // VE → VP: x_vp = alpha(sigma0) · x_ve
 
     for (int64_t step = 1; step <= N; ++step) {
-        const double sigma_t = sigmas[step].item<double>();
+        const double sigma_t = sig_cpu[step].item<double>();
         const bool terminal  = (sigma_t <= 0.0);
 
         // Order schedule: warmup ramps 1..order-1, then lower_order_final tail.
@@ -930,9 +927,11 @@ torch::Tensor sample_ddim(
 {
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;        // = number of DDIM iterations
+    // Hoist sigmas to CPU/double once (no per-step GPU→CPU sync); same values.
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     for (int64_t i = 0; i < N; ++i) {
-        const double sigma_t  = sigmas[i].item<double>();
-        const double sigma_p  = sigmas[i + 1].item<double>();
+        const double sigma_t  = sig_cpu[i].item<double>();
+        const double sigma_p  = sig_cpu[i + 1].item<double>();
         // VE → VP alphas: a = 1 / (1 + sigma_ve^2) (same identity as vp_of).
         const double a_t      = 1.0 / (1.0 + sigma_t * sigma_t);
         const double a_prev   = 1.0 / (1.0 + sigma_p * sigma_p);
@@ -989,10 +988,15 @@ torch::Tensor sample(
         if (s != Sampler::DPMPP_SDE && s != Sampler::DPMPP_2M_SDE)
             return {};
         // k-diff's `sigmas[sigmas > 0].min(), sigmas.max()` (lines 545/617).
-        auto pos = sigmas.masked_select(sigmas.gt(0.0));
+        // Pull the trajectory to CPU/double ONCE and reduce host-side so the
+        // min/max are a single GPU→CPU copy instead of two device-side
+        // reductions each forcing their own sync. Same double values
+        // (CPU min/max over the exact same elements), only sync timing changes.
+        const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
+        auto pos = sig_cpu.masked_select(sig_cpu.gt(0.0));
         const double sigma_min = pos.numel() > 0
             ? pos.min().item<double>() : 0.0;
-        const double sigma_max = sigmas.max().item<double>();
+        const double sigma_max = sig_cpu.max().item<double>();
         std::vector<std::int64_t> seeds;
         if (generator) {
             std::int64_t seed = 0;

@@ -2781,6 +2781,15 @@ bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const G
     if (parse_scheduler(a.scheduler) != parse_scheduler(b.scheduler)) return false;
     // Hires fix in v1: refuse to batch (different reqs may hit different paths).
     if (a.hires_upscale > 1.001f || b.hires_upscale > 1.001f) return false;
+    // img2img / inpaint in v1: refuse to batch outright. sdxl_generate_batch_impl
+    // builds the batch latent from per-sample noise ONLY — it never consults
+    // init_image / init_mask / denoising_strength (nor the inpaint fill/blur/
+    // full-res/mask-invert/soft-inpaint state that the img2img+inpaint forward
+    // consumes). Fusing an init-bearing job would silently coerce it onto the
+    // txt2img path (or onto another job's init state) → wrong image. txt2img
+    // fuses with txt2img only; any init_image/init_mask on either side blocks.
+    if (!a.init_image.empty() || !b.init_image.empty()) return false;
+    if (!a.init_mask.empty()  || !b.init_mask.empty())  return false;
     if (a.vae_tile_size    != b.vae_tile_size)    return false;
     if (a.vae_tile_overlap != b.vae_tile_overlap) return false;
     if (!lora_stacks_match(a.loras, b.loras))     return false;

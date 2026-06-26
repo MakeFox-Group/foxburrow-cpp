@@ -196,9 +196,27 @@ constexpr std::size_t kEsrganWeightsBytes     = 67ull   * kMiB;   // x4-UltraSha
 constexpr std::size_t kZImageQwen3WeightsBytes = 1319ull * kMiB;
 constexpr std::size_t kZImageDitWeightsBytes  = 1057ull * kMiB;
 constexpr std::size_t kZImageVaeWeightsBytes  = 189ull  * kMiB;
-constexpr std::size_t kFlux2Qwen3WeightsBytes = 27684ull * kMiB;  // 8B fp8 mixed
-constexpr std::size_t kFlux2DitWeightsBytes   = 33956ull * kMiB;
-constexpr std::size_t kFlux2VaeWeightsBytes   = 330ull  * kMiB;
+// Flux2 streamed-RESIDENT-PEAK footprints (NOT the full model file size).
+//
+// Both the Qwen3-8B text encoder and the klein-9b DiT are BLOCK-STREAMED via
+// the BlockPrefetcher: only the persistent head/tail params stay resident, plus
+// a window of (prefetch_depth + 1) in-flight blocks (default depth 2 -> conc 3,
+// matching streaming_footprint() in flux2_pipeline.cpp). The full file is NEVER
+// co-resident, so the placement GATE must size by the streamed peak — sizing it
+// by the full ~27/34 GiB file made EVERY card fail whole-DAG feasibility and the
+// scheduler returned cold_infeasible for a job that actually runs in ~3-4 GiB and
+// has run on a 12 GiB card. The runtime ledger (register_flux2_bytes) registers
+// the same resident+(conc)*block math from the loaded model, and the never-OOM
+// runner backstop is the real safety net; this gate just has to reflect the true
+// streamed peak, not the file size.
+//
+//   Qwen3-8B fp8-mixed: resident ~1187 MiB x2 (bf16 inflate) + 3 x ~232 MiB x2
+//                       per-layer (fp8->bf16) ~= 3766 MiB -> 4000 with margin.
+//   klein-9b DiT (bf16): resident ~676 MiB + 3 x ~832 MiB (largest double block)
+//                       ~= 3172 MiB -> 3400 with margin.
+constexpr std::size_t kFlux2Qwen3StreamPeakBytes = 4000ull * kMiB;  // streamed Qwen3-8B resident peak
+constexpr std::size_t kFlux2DitStreamPeakBytes   = 3400ull * kMiB;  // streamed klein-9b DiT resident peak
+constexpr std::size_t kFlux2VaeWeightsBytes      = 330ull  * kMiB;
 
 std::size_t activation_bytes_for(int width, int height, double bpp) {
     return static_cast<std::size_t>(
@@ -1107,8 +1125,9 @@ public:
     }
     StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        // Qwen3-8B fp8-mixed weights + ~400 MiB activations.
-        return kFlux2Qwen3WeightsBytes + 400ull * kMiB;
+        // Qwen3-8B is BLOCK-STREAMED (only embed/norm resident + a window of
+        // in-flight layers), so gate by the streamed peak, not the ~27 GiB file.
+        return kFlux2Qwen3StreamPeakBytes + 400ull * kMiB;
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
@@ -1170,8 +1189,11 @@ public:
              * static_cast<std::size_t>(std::max(0, height_));
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        // Klein-9B DiT (NVFP4-quantized) streamed weights + activations.
-        return kFlux2DitWeightsBytes
+        // klein-9b DiT is BLOCK-STREAMED: only the persistent head/tail params
+        // plus a (prefetch_depth + 1)-deep window of in-flight blocks are ever
+        // co-resident, NOT the whole ~34 GiB file. Gate by the streamed peak so a
+        // job that runs in ~3 GiB is not falsely rejected cold_infeasible.
+        return kFlux2DitStreamPeakBytes
              + activation_bytes_for(width_, height_,
                                     kFlux2ActivationBytesPerPixel);
     }

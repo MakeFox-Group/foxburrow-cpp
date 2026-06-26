@@ -6,7 +6,8 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/tagger.hpp"
 #include "foxburrow/tagger_cache.hpp"
-#include "foxburrow/vlm_cache.hpp"
+#include "foxburrow/dispatcher.hpp"
+#include "foxburrow/vlm_model.hpp"
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/oom_recovery.hpp"
 
@@ -245,7 +246,8 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
     return encode_png_rgba(W, H, rgba);
 }
 
-nlohmann::json run_caption(const CaptionParams& params, torch::Device device) {
+nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
+                           Dispatcher& dispatcher) {
     if (params.input.empty()) {
         throw std::runtime_error("empty body (expected image bytes)");
     }
@@ -256,9 +258,9 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device) {
     auto t0 = std::chrono::steady_clock::now();
 
     // Aux admission (Finding 1) — the reservation MUST precede the VLM LOAD, not
-    // just the forward: global_vlm_cache().get() cold-loads the ~6 GiB JoyCaption
-    // weights, so evict the co-resident generation models BEFORE get() (held
-    // across both load and forward) or the weight load itself OOMs on a busy
+    // just the forward: get_or_load cold-loads the ~6 GiB JoyCaption weights, so
+    // evict the co-resident generation models BEFORE the load (the shared_ptr is
+    // held across both load and forward) or the weight load itself OOMs on a busy
     // card. ~9 GiB covers the 6 GiB weights + the vision/KV/prefill transient.
     // On a cold load nothing VLM is resident yet (keep empty); on a warm load the
     // resident VLM is protected. The pre-throw OOM observer means reactive
@@ -272,7 +274,13 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device) {
         cap_resv = reg->reserve_aux(std::size_t{9} << 30, keep);
     }
 
-    auto jc = global_vlm_cache().get(device);
+    // Resolve through the typed Cache<VLMModel>. The shared_ptr<const VLMModel>
+    // is held for the whole caption() — so a concurrent budget/registry eviction
+    // can drop the cache entry but the physical weights survive until this last
+    // holder releases.
+    auto vlm = dispatcher.vlm_cache().get_or_load(
+        dispatcher.vlm_key(dispatcher.vlm_dir(), device),
+        dispatcher.make_vlm_loader(device));
 
     JoyCaptionOptions opts;
     opts.max_new_tokens = params.max_new_tokens;
@@ -280,8 +288,8 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device) {
     opts.top_p          = params.top_p;
     opts.seed           = params.seed;
 
-    auto run = [&]{ return jc->caption(params.input, params.system_prompt,
-                                       params.user_prompt, opts); };
+    auto run = [&]{ return vlm->jc->caption(params.input, params.system_prompt,
+                                            params.user_prompt, opts); };
     std::string caption;
     if (reg) {
         std::unordered_set<VRAMRegistry::Token> keep;   // VLM now resident → protect it
@@ -295,7 +303,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device) {
     auto ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     nlohmann::json out;
-    out["model"]    = VLMCache::kModelName;
+    out["model"]    = kVlmModelName;
     out["device"]   = device.str();
     out["caption"]  = caption;
     out["total_ms"] = ms;

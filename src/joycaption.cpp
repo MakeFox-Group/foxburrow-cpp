@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 
 namespace foxburrow {
@@ -23,22 +24,22 @@ JoyCaption::JoyCaption(SigLIP2Vision vision, LlavaProjector proj,
       proj_(std::move(proj)),
       llm_(std::move(llm)),
       tok_(std::move(tok)),
-      device_(dev),
-      gen_(at::detail::createCPUGenerator())
+      device_(dev)
 {}
 
-std::unique_ptr<JoyCaption> JoyCaption::load(
-    const std::filesystem::path& model_dir,
-    torch::Device device)
+// SERIAL disk-read phase: tokenizer + mmap/parse of every shard. The
+// Cache<VLMModel> loader runs this under the global disk-loader gate, then
+// releases the gate before build_from_shards (the parallel-safe GPU phase).
+JoyCaption::ShardSet JoyCaption::open_shards(
+    const std::filesystem::path& model_dir)
 {
     namespace fs = std::filesystem;
-    torch::NoGradGuard ng;
 
+    ShardSet out;
     // 1. Tokenizer.
-    auto tok = Llama3Tokenizer::load(model_dir / "tokenizer.json");
+    out.tok = Llama3Tokenizer::load(model_dir / "tokenizer.json");
 
-    // 2. Discover safetensors shards.
-    std::vector<std::shared_ptr<SafetensorsFile>> shards;
+    // 2. Discover + open safetensors shards.
     std::vector<fs::path> shard_paths;
     for (auto& entry : fs::directory_iterator(model_dir)) {
         const auto& p = entry.path();
@@ -54,14 +55,24 @@ std::unique_ptr<JoyCaption> JoyCaption::load(
         throw std::runtime_error("JoyCaption: no model-*.safetensors in " + model_dir.string());
     }
     for (const auto& p : shard_paths) {
-        shards.push_back(SafetensorsFile::open(p));
+        out.shards.push_back(SafetensorsFile::open(p));
         spdlog::info("JoyCaption: opened shard {} ({} tensors, {} MiB)",
                      p.filename().string(),
-                     shards.back()->tensor_count(),
-                     shards.back()->file_size() / (1024 * 1024));
+                     out.shards.back()->tensor_count(),
+                     out.shards.back()->file_size() / (1024 * 1024));
     }
+    return out;
+}
 
-    // 3. Build modules and move to device.
+// Parallel-safe GPU phase: build modules, ->to(device, bf16), load_from, sync.
+// Runs AFTER the disk gate is released so a cold load doesn't hold a global
+// permit through the H2D copies + dtype conversion.
+std::unique_ptr<JoyCaption> JoyCaption::build_from_shards(
+    ShardSet&& ss, torch::Device device)
+{
+    torch::NoGradGuard ng;
+    const auto& shards = ss.shards;
+
     auto t0 = std::chrono::steady_clock::now();
 
     SigLIP2Config vcfg;
@@ -87,10 +98,18 @@ std::unique_ptr<JoyCaption> JoyCaption::load(
     spdlog::info("JoyCaption loaded onto {} in {} ms", device.str(), ms);
 
     return std::unique_ptr<JoyCaption>(
-        new JoyCaption(vision, proj, llm, std::move(tok), device));
+        new JoyCaption(vision, proj, llm, std::move(ss.tok), device));
 }
 
-torch::Tensor JoyCaption::preprocess_image_(const torch::Tensor& hwc_u8) {
+std::unique_ptr<JoyCaption> JoyCaption::load(
+    const std::filesystem::path& model_dir,
+    torch::Device device)
+{
+    auto ss = open_shards(model_dir);
+    return build_from_shards(std::move(ss), device);
+}
+
+torch::Tensor JoyCaption::preprocess_image_(const torch::Tensor& hwc_u8) const {
     TORCH_CHECK(hwc_u8.dim() == 3, "JoyCaption: image must be HWC");
     TORCH_CHECK(hwc_u8.scalar_type() == at::kByte, "JoyCaption: image must be uint8");
     // Drop alpha if present.
@@ -109,14 +128,10 @@ torch::Tensor JoyCaption::preprocess_image_(const torch::Tensor& hwc_u8) {
     return f.to(device_, at::kBFloat16);
 }
 
-torch::Tensor JoyCaption::encode_image_(const torch::Tensor& pixel_values) {
+torch::Tensor JoyCaption::encode_image_(const torch::Tensor& pixel_values) const {
     auto feats = vision_->forward_features(pixel_values);  // [B, 729, 1152]
     auto proj  = proj_->forward(feats);                    // [B, 729, 4096]
     return proj;
-}
-
-std::int64_t JoyCaption::sample_token_(const torch::Tensor& /*logits_1d*/) {
-    return -1;  // unused — see sample_top_p_dev below.
 }
 
 // Top-p sample, fully on the input device. Returns a 0-D int64 tensor with
@@ -125,9 +140,15 @@ std::int64_t JoyCaption::sample_token_(const torch::Tensor& /*logits_1d*/) {
 // All intermediate work (sort, softmax, cumsum, mask, multinomial, gather)
 // is enqueued on the device's default stream — no .item() in this function,
 // no host↔device transfer. Removes ~4 per-token sync stalls (~3-5 ms each).
+//
+// `gen` is a PER-CALL generator (nullopt → libtorch's default generator). A
+// dedicated per-call generator keeps two concurrent captions on a shared
+// (immutable) JoyCaption from stomping each other's RNG state — and avoids the
+// global at::manual_seed mutation the old single-instance path relied on.
 static torch::Tensor sample_top_p_dev(const torch::Tensor& logits,
                                       double temperature,
-                                      double top_p)
+                                      double top_p,
+                                      const std::optional<at::Generator>& gen)
 {
     // Greedy fast path.
     if (temperature <= 0.0) {
@@ -155,8 +176,9 @@ static torch::Tensor sample_top_p_dev(const torch::Tensor& logits,
     auto masked = probs * keep;
     masked = masked / masked.sum();
 
-    // CUDA-side multinomial — libtorch supports this directly.
-    auto pick = torch::multinomial(masked, /*num_samples=*/1, /*replacement=*/false);
+    // CUDA-side multinomial — libtorch supports this directly. Pass the
+    // per-call generator so concurrent captions stay independent + deterministic.
+    auto pick = torch::multinomial(masked, /*num_samples=*/1, /*replacement=*/false, gen);
     // Gather via index_select to stay capture-safe (avoids the .item()
     // shortcut some libtorch builds take for integer-style indexing).
     return sorted_indices.index_select(0, pick).squeeze();
@@ -166,7 +188,7 @@ std::string JoyCaption::caption(
     const std::vector<std::uint8_t>& image_bytes,
     const std::string& system_prompt,
     const std::string& user_prompt,
-    const JoyCaptionOptions& opts)
+    const JoyCaptionOptions& opts) const
 {
     auto img = decode_image_bytes(image_bytes, /*prefer_rgba=*/false);
     return caption_from_tensor(img, system_prompt, user_prompt, opts);
@@ -176,7 +198,7 @@ std::string JoyCaption::caption_from_tensor(
     const torch::Tensor& image_hwc_u8,
     const std::string& system_prompt,
     const std::string& user_prompt,
-    const JoyCaptionOptions& opts)
+    const JoyCaptionOptions& opts) const
 {
     torch::NoGradGuard ng;
     auto t_total0 = std::chrono::steady_clock::now();
@@ -236,10 +258,21 @@ std::string JoyCaption::caption_from_tensor(
         return std::find(eos.begin(), eos.end(), id) != eos.end();
     };
 
-    // Seed all default generators so CUDA multinomial is deterministic
-    // when the caller asks for it.
-    if (opts.seed >= 0) {
-        at::manual_seed(static_cast<uint64_t>(opts.seed));
+    // Per-call generator so CUDA multinomial is deterministic when the caller
+    // asks for it WITHOUT touching the global default generator — two captions
+    // can run concurrently on this shared (immutable) instance. A negative seed
+    // means nondeterministic: a fresh generator with a random seed.
+    std::optional<at::Generator> gen;
+    if (device_.is_cuda()) {
+        auto g = at::cuda::detail::createCUDAGenerator(device_.index());
+        if (opts.seed >= 0) g.set_current_seed(static_cast<uint64_t>(opts.seed));
+        else                g.seed();   // random nondeterministic seed
+        gen = g;
+    } else {
+        auto g = at::detail::createCPUGenerator();
+        if (opts.seed >= 0) g.set_current_seed(static_cast<uint64_t>(opts.seed));
+        else                g.seed();
+        gen = g;
     }
 
     std::vector<std::int64_t> out_ids;
@@ -247,7 +280,7 @@ std::string JoyCaption::caption_from_tensor(
 
     // Sample first token. The result is a 0-D int64 CUDA tensor; one .item()
     // here is the only host↔device sync in the per-token critical path.
-    auto next_id_dev = sample_top_p_dev(last_logits, opts.temperature, opts.top_p);
+    auto next_id_dev = sample_top_p_dev(last_logits, opts.temperature, opts.top_p, gen);
     auto next_id = next_id_dev.item<std::int64_t>();
     if (is_eos(next_id)) {
         return "";
@@ -277,7 +310,7 @@ std::string JoyCaption::caption_from_tensor(
         auto step_logits = llm_->forward(emb,
             /*pos_offset=*/T_prefill + generated - 1, caches);
         auto step_last = step_logits.select(0, 0).select(0, 0);
-        next_id_dev = sample_top_p_dev(step_last, opts.temperature, opts.top_p);
+        next_id_dev = sample_top_p_dev(step_last, opts.temperature, opts.top_p, gen);
         next_id = next_id_dev.item<std::int64_t>();
         if (is_eos(next_id)) break;
         out_ids.push_back(next_id);

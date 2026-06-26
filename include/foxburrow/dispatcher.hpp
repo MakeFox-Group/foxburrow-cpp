@@ -10,6 +10,7 @@
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/tokenization.hpp"
+#include "foxburrow/vlm_model.hpp"
 #include "foxburrow/vram_registry.hpp"
 
 #include <optional>
@@ -284,6 +285,23 @@ public:
     Cache<SDXLCheckpoint>& sdxl_checkpoint_cache() { return *sdxl_ckpt_cache_; }
     const Cache<SDXLCheckpoint>& sdxl_checkpoint_cache() const { return *sdxl_ckpt_cache_; }
 
+    // JoyCaption VLM cache (one immutable VLMModel per device). The caption op
+    // resolves via vlm_cache().get_or_load(vlm_key(dir, device), loader).
+    Cache<VLMModel>& vlm_cache() { return *vlm_cache_; }
+    const Cache<VLMModel>& vlm_cache() const { return *vlm_cache_; }
+    const std::filesystem::path& vlm_dir() const { return config_.vlm_dir; }
+
+    // Synthetic, per-device cache key for the single VLM model: keeps the dir in
+    // the path (diagnostics) while weakly_canonical yields one stable distinct
+    // key per device. Mirrors the legacy VLMCache::make_key shape.
+    std::filesystem::path vlm_key(const std::filesystem::path& vlm_dir,
+                                  torch::Device device) const;
+
+    // The Cache<VLMModel> loader for `device`: opens the JoyCaption shards under
+    // the disk gate, releases the gate, then builds onto the device. Registers a
+    // single-owner VRAMRegistry Entry (family="vlm") consistent with the cache.
+    Cache<VLMModel>::Loader make_vlm_loader(torch::Device device);
+
     // Access the per-worker VRAMRegistry (one per CUDA device). Returns
     // nullptr if the index is out of range or the worker is not CUDA-backed.
     VRAMRegistry* vram_registry(int worker_index);
@@ -527,6 +545,19 @@ private:
     // transition; SDXL routes through this one. Shares the
     // `checkpoint_cache_bytes` budget — see Dispatcher ctor.
     std::unique_ptr<Cache<SDXLCheckpoint>> sdxl_ckpt_cache_;
+
+    // JoyCaption VLM, migrated off the bespoke VLMCache onto the typed cache.
+    // One immutable VLMModel per device; LRU-budgeted across the fleet.
+    std::unique_ptr<Cache<VLMModel>> vlm_cache_;
+    // Split-brain guard: the VRAMRegistry Entry and the cache entry must stay
+    // consistent. We record (cache key → registry token + device) at register
+    // time; the cache's on_evict (fired by LRU/budget eviction OR by the
+    // registry unload hook's erase()) unregisters the matching registry Entry
+    // and triggers a deferred emptyCache on the device. Guarded by its own mutex.
+    mutable std::mutex vlm_reg_mu_;
+    struct VlmRegHandle { VRAMRegistry::Token token; torch::Device device; };
+    std::unordered_map<std::string, VlmRegHandle> vlm_reg_;
+
     std::vector<std::unique_ptr<Worker>> workers_;
 
     // Round-robin cursor for tagger_device() — spreads direct (parallel)

@@ -1,9 +1,11 @@
 #include "foxburrow/models/aux_models.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"
+#include "foxburrow/dispatcher.hpp"
+#include "foxburrow/job.hpp"            // dispatcher_for_generate
 #include "foxburrow/models.hpp"
 #include "foxburrow/tagger_cache.hpp"
-#include "foxburrow/vlm_cache.hpp"
+#include "foxburrow/vlm_model.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -172,7 +174,10 @@ std::size_t VlmModel::host_pinned_cost() const {
 }
 
 void VlmModel::load_to(Gpu& g, c10::ScalarType /*dtype*/) {
-    global_vlm_cache().get(g.device());
+    if (auto* disp = dispatcher_for_generate()) {
+        disp->vlm_cache().get_or_load(disp->vlm_key(disp->vlm_dir(), g.device()),
+                                      disp->make_vlm_loader(g.device()));
+    }
     note_load();
 }
 
@@ -182,19 +187,24 @@ void VlmModel::unload_from(Gpu& g) {
 }
 
 bool VlmModel::resident_on(const Gpu& g) const {
-    return global_vlm_cache().bytes_on_device(g.device()) > 0;
+    auto* disp = dispatcher_for_generate();
+    if (!disp) return false;
+    return disp->vlm_cache().get_if_present(
+               disp->vlm_key(disp->vlm_dir(), g.device())) != nullptr;
 }
 
 void VlmModel::register_factory() {
     Models::instance().register_factory(
         ModelSubkind::JoyCapLlama3,  // JoyCaption is a stack; use the head as the key
         [](const ModelRef& ref) -> std::shared_ptr<Model> {
-            if (ref.label != VLMCache::kModelName) {
+            if (ref.label != kVlmModelName) {
                 spdlog::debug("VlmModel: only '{}' supported; got '{}'",
-                              VLMCache::kModelName, ref.label);
+                              kVlmModelName, ref.label);
                 return nullptr;
             }
-            auto dir = global_vlm_cache().model_dir();
+            auto* disp = dispatcher_for_generate();
+            if (!disp) return nullptr;
+            auto dir = disp->vlm_dir();
             if (dir.empty()) return nullptr;
             // Use the directory itself as the path identity — VLM is
             // multi-file (Llama3 + projector + Siglip).

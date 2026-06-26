@@ -179,7 +179,13 @@ public:
         params.temperature    = static_cast<float>(temperature_);
         params.top_p          = static_cast<float>(top_p_);
         params.seed           = static_cast<int64_t>(seed_);
-        auto json = foxburrow::run_caption(params, g.device());
+        auto* disp = dispatcher_for_generate();
+        if (!disp) {
+            throw std::runtime_error(
+                "VlmStage::run: no Dispatcher set "
+                "(set_dispatcher_for_generate not called from main)");
+        }
+        auto json = foxburrow::run_caption(params, g.device(), *disp);
         auto body = json.dump();
         JobResult r;
         r.content_type = "application/json";

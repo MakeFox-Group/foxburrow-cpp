@@ -168,7 +168,6 @@ add_library(foxburrow_core STATIC
     src/traffic_stats.cpp
     src/upscale_op.cpp
     src/vae_cache.cpp
-    src/vlm_cache.cpp
     src/vram_registry.cpp
     src/config.cpp
     src/png_writer.cpp

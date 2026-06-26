@@ -19,7 +19,8 @@
 #include "foxburrow/upscale_op.hpp"
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/tagger_cache.hpp"
-#include "foxburrow/vlm_cache.hpp"
+#include "foxburrow/joycaption.hpp"
+#include "foxburrow/vlm_model.hpp"
 #include "foxburrow/upscaler_cache.hpp"
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vae_cache.hpp"
@@ -27,6 +28,7 @@
 #include "foxburrow/flux2_pipeline.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
@@ -65,6 +67,42 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     vae_cache_  = std::make_unique<Cache<CachedSafetensors>>(config_.vae_cache_bytes);
     sdxl_ckpt_cache_ =
         std::make_unique<Cache<SDXLCheckpoint>>(config_.checkpoint_cache_bytes);
+
+    // JoyCaption VLM cache — one immutable VLMModel per device (~6 GiB each).
+    // Budget = (num GPUs) * 6 GiB so every card can hold its own resident copy
+    // without LRU thrash; cross-card pressure still defers to the per-device
+    // VRAMRegistry, which evicts under real VRAM contention.
+    {
+        const std::size_t vlm_per_dev = std::size_t{6} << 30;   // 6 GiB
+        const std::size_t vlm_budget  = vlm_per_dev *
+            std::max<std::size_t>(1, config_.devices.size());
+        vlm_cache_ = std::make_unique<Cache<VLMModel>>(vlm_budget);
+    }
+    // on_evict fires for BOTH cache-driven (LRU/budget) eviction AND the registry
+    // unload hook's erase(). Either way: unregister the matching VRAMRegistry
+    // Entry (keep the ledger consistent with the cache) and trigger a deferred
+    // emptyCache on the device. The PHYSICAL JoyCaption free still waits for the
+    // last shared_ptr<const VLMModel> holder — an in-flight caption holds its
+    // get_or_load result across caption() — so emptyCache only reclaims blocks
+    // already released. forget() is idempotent (no-op if the registry path
+    // already erased the Entry via unload()).
+    vlm_cache_->set_on_evict([this](const std::filesystem::path& path) {
+        const auto key = std::filesystem::weakly_canonical(path).string();
+        std::optional<VlmRegHandle> h;
+        {
+            std::lock_guard lg(vlm_reg_mu_);
+            if (auto it = vlm_reg_.find(key); it != vlm_reg_.end()) {
+                h = it->second;
+                vlm_reg_.erase(it);
+            }
+        }
+        if (!h) return;
+        if (auto* reg = vram_registry_for(h->device)) reg->forget(h->token);
+        if (h->device.is_cuda()) {
+            c10::cuda::CUDAGuard g(h->device);
+            c10::cuda::CUDACachingAllocator::emptyCache();
+        }
+    });
 
     // Eviction → drop the now-stale per-worker SDXLPipeline. Same mechanism
     // as the file-cache callback below — the eviction fires on the loader
@@ -123,9 +161,9 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                      names.size(),
                      [&]{ std::string s; for (auto& n : names) { if (!s.empty()) s += ", "; s += n; } return s; }());
     }
-    // VLM (JoyCaption) — single hardcoded model under `vlm_dir`.
+    // VLM (JoyCaption) — single hardcoded model under `vlm_dir`. Resolved lazily
+    // through vlm_cache_ on first caption; the dir lives on config_.vlm_dir.
     if (!config_.vlm_dir.empty()) {
-        global_vlm_cache().set_model_dir(config_.vlm_dir);
         spdlog::info("dispatcher: VLM dir set to {}", config_.vlm_dir.string());
     }
 
@@ -1012,6 +1050,89 @@ Cache<SDXLCheckpoint>::Loader Dispatcher::make_clean_sdxl_loader(
         if (!had || (ck->vae_payload.valid() && !cached.vae.valid()))
             persist_payloads(*registry_, base_path, target_dtype, *ck);
         return ck;
+    };
+}
+
+// Synthetic per-device cache key for the single VLM model. weakly_canonical
+// (cache.hpp) collapses it to one stable distinct string per device, while the
+// dir prefix keeps the diagnostics (`cache: <stem> ...`) meaningful.
+std::filesystem::path Dispatcher::vlm_key(const std::filesystem::path& vlm_dir,
+                                          torch::Device device) const {
+    return vlm_dir / (std::string(kVlmModelName) + "@" + device.str());
+}
+
+// Cache<VLMModel> loader for `device`. Mirrors make_clean_sdxl_loader's gate
+// split: the SERIAL disk-read phase (open_shards) runs under the global disk-
+// loader gate, release_gate() fires, then the parallel-safe GPU phase
+// (build_from_shards → ->to(device,bf16)/load_from/stream-sync) runs out of the
+// gate. This is what finally puts a VLM cold load under the global disk gate (it
+// was NOT before): a cold VLM load now consumes one of the ~3 global permits.
+//
+// Alongside the cache insert it registers a single-owner VRAMRegistry Entry
+// (family="vlm") and records (key -> token+device) so the cache's on_evict can
+// keep the ledger and the cache consistent in BOTH eviction directions.
+Cache<VLMModel>::Loader Dispatcher::make_vlm_loader(torch::Device device) {
+    const std::filesystem::path vlm_dir = config_.vlm_dir;
+    return [this, vlm_dir, device](Cache<VLMModel>::GateRelease release_gate)
+               -> std::shared_ptr<const VLMModel> {
+        if (vlm_dir.empty())
+            throw std::runtime_error("vlm_cache: vlm_dir not configured");
+
+        // Bill the load under LOAD_VLM (timing only); moved here from the old
+        // VLMCache::get so the row reflects the gated load.
+        ComponentLoadScope load_scope(StageKind::LOAD_VLM, stage_model_or(kVlmModelName));
+        spdlog::info("vlm_cache: loading {} on {}", kVlmModelName, device.str());
+
+        // --- Serial disk-read phase (under the gate) ---
+        auto shards = JoyCaption::open_shards(vlm_dir);
+
+        // --- Parallel-safe GPU phase (gate released) ---
+        release_gate();
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard g(device);
+            auto jc_unique = JoyCaption::build_from_shards(std::move(shards), device);
+            std::shared_ptr<JoyCaption> jc(jc_unique.release());
+
+            // VRAM footprint: NF4 packed weights + bf16 embed/lm_head/norms +
+            // RoPE cache + ~LLM activations. ~5.66 GiB shards on disk plus the
+            // bf16 embed_tokens/lm_head copies (~2 GiB) — round to a 6 GiB budget
+            // so the placement planner can reason about residency.
+            const std::size_t total_bytes = std::size_t{6} << 30;
+
+            const auto key = std::filesystem::weakly_canonical(
+                vlm_key(vlm_dir, device)).string();
+
+            if (auto* reg = vram_registry_for(device)) {
+                VRAMRegistry::Entry re;
+                re.family  = "vlm";
+                re.subkind = "joycaption";
+                re.label   = kVlmModelName;
+                re.bytes   = total_bytes;
+                re.pinned  = false;
+                // Single-owner unload: drop the cache's handle via erase(key),
+                // which fires on_evict -> forget(token) + deferred emptyCache.
+                // Always reports it freed (true) — the cache is the sole owner.
+                re.unload  = [this, key]() -> bool {
+                    vlm_cache_->erase(key);
+                    return true;
+                };
+                const auto token = reg->register_entry(std::move(re));
+                std::lock_guard lg(vlm_reg_mu_);
+                vlm_reg_.insert_or_assign(key, VlmRegHandle{token, device});
+            }
+
+            spdlog::info("vlm_cache: {} on {} resident ({} MiB)",
+                         kVlmModelName, device.str(), total_bytes / (1024 * 1024));
+            return std::make_shared<const VLMModel>(
+                VLMModel{std::move(jc), device, total_bytes});
+        }
+
+        // CPU fallback (tests / non-CUDA): no registry entry.
+        auto jc_unique = JoyCaption::build_from_shards(std::move(shards), device);
+        std::shared_ptr<JoyCaption> jc(jc_unique.release());
+        const std::size_t total_bytes = std::size_t{6} << 30;
+        return std::make_shared<const VLMModel>(
+            VLMModel{std::move(jc), device, total_bytes});
     };
 }
 

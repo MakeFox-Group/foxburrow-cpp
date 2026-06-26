@@ -481,6 +481,17 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.staging_buffer_mib = get_or<int>(*s, "staging_buffer_mib", c.caches.staging_buffer_mib);
         c.caches.max_parallel_loads = get_or<int>(*s, "max_parallel_loads", c.caches.max_parallel_loads);
         c.caches.materialise_threads = get_or<int>(*s, "materialise_threads", c.caches.materialise_threads);
+        // Finding E: every *_gib / *_mib here is later multiplied by 1024^n and
+        // cast to size_t. A negative value would wrap to an enormous unsigned
+        // size. Floor each to >= 0 at the parse boundary so no downstream cast
+        // can underflow. Non-negative values are unchanged.
+        c.caches.checkpoint_gib  = std::max(0, c.caches.checkpoint_gib);
+        c.caches.lora_gib        = std::max(0, c.caches.lora_gib);
+        c.caches.vae_gib         = std::max(0, c.caches.vae_gib);
+        c.caches.pinned_warm_gib = std::max(0, c.caches.pinned_warm_gib);
+        c.caches.pinned_n0_gib   = std::max(0, c.caches.pinned_n0_gib);
+        c.caches.pinned_n1_gib   = std::max(0, c.caches.pinned_n1_gib);
+        c.caches.staging_buffer_mib = std::max(0, c.caches.staging_buffer_mib);
     }
 
     if (auto* s = find_section(ini, "defaults")) {

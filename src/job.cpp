@@ -339,8 +339,16 @@ GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
     // requires (zimage_pipeline.cpp:861). Other families keep their own hires
     // pass and are untouched. SchedulingClass above already saw hires_upscale.
     if (family_ == ModelFamily::ZImage && params_.hires_upscale > 1.001) {
+        // Finding C (defense in depth): clamp the upscaled dimension so the
+        // `d*up` product and the int cast can't overflow. The HTTP boundary
+        // already rejects an out-of-range width*hires with a 400; this guards
+        // any other construction path. 8192 leaves every legitimate Z-Image
+        // hires size unchanged.
+        constexpr int kMaxEdge = 8192;
         auto round16 = [](int d, double up) {
-            const int s = static_cast<int>(d * up + 0.5);
+            const double scaled = std::min(static_cast<double>(d) * up,
+                                           static_cast<double>(kMaxEdge));
+            const int s = static_cast<int>(scaled + 0.5);
             return std::max(16, (s / 16) * 16);
         };
         params_.width  = round16(params_.width,  params_.hires_upscale);

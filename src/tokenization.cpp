@@ -379,7 +379,21 @@ std::vector<PromptFragment> parse_attention(std::string_view prompt) {
             while (j < prompt.size() && (prompt[j] == ' ' || prompt[j] == '\t')) ++j;
             if (num_end > num_start && j < prompt.size() && prompt[j] == ')') {
                 flush();
-                float w = std::stof(std::string(prompt.substr(num_start, num_end - num_start)));
+                // Guard the float parse: a degenerate weight like `(foo:.)` or
+                // `(foo:+)` reaches here (num_end>num_start) but is not a valid
+                // float, so std::stof would throw and kill the whole job. Fall
+                // back to the default weight (1.0) on parse failure, matching
+                // A1111/Forge's lenient behavior. Valid weights (e.g. 1.3) are
+                // parsed exactly as before.
+                float w = 1.0f;
+                try {
+                    std::size_t consumed = 0;
+                    std::string num(prompt.substr(num_start, num_end - num_start));
+                    float parsed = std::stof(num, &consumed);
+                    if (consumed == num.size()) w = parsed;
+                } catch (const std::exception&) {
+                    w = 1.0f;
+                }
                 auto frame = round_brackets.back();
                 round_brackets.pop_back();
                 multiply_range(frame.first, w);

@@ -379,6 +379,14 @@ int main(int argc, char** argv) {
         return s;
     }());
 
+    // Finding E: a negative cache GiB (from CLI or INI) would cast to a huge
+    // size_t at the *1024^3 multiply below and effectively request an
+    // unbounded cache. Floor each to >= 0 before any size_t cast. Valid
+    // non-negative values are unchanged.
+    if (ckpt_cache_gib < 0) { spdlog::warn("ckpt-cache-gib {} < 0; flooring to 0", ckpt_cache_gib); ckpt_cache_gib = 0; }
+    if (lora_cache_gib < 0) { spdlog::warn("lora-cache-gib {} < 0; flooring to 0", lora_cache_gib); lora_cache_gib = 0; }
+    if (vae_cache_gib  < 0) { spdlog::warn("vae-cache-gib {} < 0; flooring to 0",  vae_cache_gib);  vae_cache_gib  = 0; }
+
     foxburrow::Dispatcher::Config cfg;
     for (const auto& d : models_dirs)    cfg.checkpoint_dirs.emplace_back(d);
     for (const auto& d : loras_dirs)     cfg.lora_dirs.emplace_back(d);

@@ -1986,6 +1986,51 @@ std::unordered_map<std::string, std::string> parse_query(std::string_view target
     return q;
 }
 
+// Finding A: a malformed numeric query param (e.g. width=abc) must yield a
+// clean HTTP 400, never a torn connection. The numeric get_or<T> specializations
+// parse through guarded helpers that throw BadParamError on malformed input;
+// the per-request loop catches it and emits a 400 with the standard JSON
+// error envelope. Valid numerics parse exactly as std::stoX did before — the
+// guards only intercept the throw/partial-parse cases.
+struct BadParamError : std::runtime_error {
+    std::string param;
+    BadParamError(const std::string& key, const std::string& raw)
+        : std::runtime_error("malformed numeric value for query param '" + key
+                             + "': '" + raw + "'"),
+          param(key) {}
+    // Range / out-of-bounds variant (Findings C/D): the value parsed fine but
+    // is out of the accepted range. Reuses the same 400/bad_param envelope.
+    BadParamError(const std::string& key, std::string msg, int /*range_tag*/)
+        : std::runtime_error(std::move(msg)), param(key) {}
+};
+
+// Finding C: hard ceiling on a single output edge. width/height (and the
+// post-hires-upscale product) are validated against this BEFORE any round8/
+// round16 or w*h*channels multiply, so a hostile huge size can't overflow a
+// signed int. Generous enough that no legitimate request is rejected
+// (1024², 1536², 4096² all pass); small enough that edge*edge*4 and a hires
+// multiply stay well inside INT_MAX.
+constexpr int kMaxOutputEdge = 8192;
+
+namespace {
+int    guarded_stoi (const std::string& k, const std::string& s) {
+    try { size_t p = 0; int    v = std::stoi (s, &p); if (p != s.size()) throw 0; return v; }
+    catch (...) { throw BadParamError(k, s); }
+}
+long long guarded_stoll(const std::string& k, const std::string& s) {
+    try { size_t p = 0; long long v = std::stoll(s, &p); if (p != s.size()) throw 0; return v; }
+    catch (...) { throw BadParamError(k, s); }
+}
+float  guarded_stof (const std::string& k, const std::string& s) {
+    try { size_t p = 0; float  v = std::stof (s, &p); if (p != s.size()) throw 0; return v; }
+    catch (...) { throw BadParamError(k, s); }
+}
+double guarded_stod (const std::string& k, const std::string& s) {
+    try { size_t p = 0; double v = std::stod (s, &p); if (p != s.size()) throw 0; return v; }
+    catch (...) { throw BadParamError(k, s); }
+}
+}  // namespace
+
 template <typename T>
 T get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, T def);
 
@@ -1995,19 +2040,19 @@ std::string get_or(const std::unordered_map<std::string, std::string>& q, const 
 }
 template <>
 int get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, int def) {
-    auto it = q.find(k); return it == q.end() ? def : std::stoi(it->second);
+    auto it = q.find(k); return it == q.end() ? def : guarded_stoi(k, it->second);
 }
 template <>
 float get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, float def) {
-    auto it = q.find(k); return it == q.end() ? def : std::stof(it->second);
+    auto it = q.find(k); return it == q.end() ? def : guarded_stof(k, it->second);
 }
 template <>
 int64_t get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, int64_t def) {
-    auto it = q.find(k); return it == q.end() ? def : std::stoll(it->second);
+    auto it = q.find(k); return it == q.end() ? def : guarded_stoll(k, it->second);
 }
 template <>
 double get_or(const std::unordered_map<std::string, std::string>& q, const std::string& k, double def) {
-    auto it = q.find(k); return it == q.end() ? def : std::stod(it->second);
+    auto it = q.find(k); return it == q.end() ? def : guarded_stod(k, it->second);
 }
 
 // Serialize one ModelEntry to JSON for the /models /loras endpoints.
@@ -2244,6 +2289,16 @@ GenerateParams parse_generate_query(
 
     g.width  = get_or<int>(q, "width", 640);
     g.height = get_or<int>(q, "height", 768);
+    // Finding C: bound width/height BEFORE any round8/round16 or w*h*channels
+    // multiply so a hostile huge value can't overflow a signed int. Reject
+    // <=0 or > kMaxOutputEdge. Valid sizes (1024², 1536², 4096², …) pass
+    // untouched — the round8 result for normal sizes is unchanged.
+    if (g.width <= 0 || g.width > kMaxOutputEdge)
+        throw BadParamError("width",
+            "width out of range (1.." + std::to_string(kMaxOutputEdge) + ")", 0);
+    if (g.height <= 0 || g.height > kMaxOutputEdge)
+        throw BadParamError("height",
+            "height out of range (1.." + std::to_string(kMaxOutputEdge) + ")", 0);
     g.steps  = get_or<int>(q, "steps", 20);
     g.cfg_scale = get_or<float>(q, "cfg", 3.5f);
     g.seed = get_or<int64_t>(q, "seed", -1);
@@ -2252,14 +2307,14 @@ GenerateParams parse_generate_query(
     // sends `subseed` + `subseed_strength`; accept both spellings.
     {
         int64_t sub = -1;
-        if (auto it = q.find("subseed");        it != q.end()) sub = std::stoll(it->second);
-        else if (auto it2 = q.find("variation_seed"); it2 != q.end()) sub = std::stoll(it2->second);
+        if (auto it = q.find("subseed");        it != q.end()) sub = guarded_stoll("subseed", it->second);
+        else if (auto it2 = q.find("variation_seed"); it2 != q.end()) sub = guarded_stoll("variation_seed", it2->second);
         g.subseed = sub;
     }
     {
         float strength = 0.0f;
-        if (auto it = q.find("subseed_strength"); it != q.end()) strength = std::stof(it->second);
-        else if (auto it2 = q.find("variation_strength"); it2 != q.end()) strength = std::stof(it2->second);
+        if (auto it = q.find("subseed_strength"); it != q.end()) strength = guarded_stof("subseed_strength", it->second);
+        else if (auto it2 = q.find("variation_strength"); it2 != q.end()) strength = guarded_stof("variation_strength", it2->second);
         g.subseed_strength = std::clamp(strength, 0.0f, 1.0f);
     }
 
@@ -2269,6 +2324,19 @@ GenerateParams parse_generate_query(
     g.vae_enc_tile_batch = std::max(0, get_or<int>(q, "enc_tile_batch", 0));
 
     g.hires_upscale  = get_or<float>(q, "hires_upscale", 1.0f);
+    // Finding C: the post-hires-upscale edge must also stay within bounds so
+    // width*hires (and width*height*channels at the hires resolution) can't
+    // overflow. A normal hires (e.g. 1024 * 2.0 = 2048) passes; a hostile
+    // combination (huge width * large upscale) is rejected here.
+    if (g.hires_upscale > 1.001f) {
+        const double up = static_cast<double>(g.hires_upscale);
+        if (up <= 0.0 ||
+            g.width  * up > static_cast<double>(kMaxOutputEdge) ||
+            g.height * up > static_cast<double>(kMaxOutputEdge)) {
+            throw BadParamError("hires_upscale",
+                "hires output edge exceeds max (" + std::to_string(kMaxOutputEdge) + ")", 0);
+        }
+    }
     g.hires_steps    = get_or<int>(q, "hires_steps", 0);
     g.hires_denoise  = get_or<float>(q, "hires_denoise", 0.5f);
     g.hires_upscaler = get_or<std::string>(q, "hires_upscaler", "");
@@ -2946,6 +3014,12 @@ void handle_one_request(
                 spdlog::warn("http[{}] read: {}", conn_id, ec.message());
                 break;
             }
+
+            // Finding A: route processing may parse malformed numeric query
+            // params (width=abc, seed=xyz, …). Catch BadParamError here so a
+            // bad value yields a clean HTTP 400 with a JSON envelope instead of
+            // escaping to the outer catch and tearing down the connection.
+            try {
 
             std::string target = std::string(req.target());
             spdlog::debug("http[{}] req: {} {}", conn_id, std::string(req.method_string()), target);
@@ -3697,7 +3771,25 @@ void handle_one_request(
                             // was retired in favour of the single name.)
                             int gpu_pin = -1;
                             if (auto it = q.find("gpu"); it != q.end()) {
-                                try { gpu_pin = std::stoi(it->second); } catch (...) {}
+                                gpu_pin = guarded_stoi("gpu", it->second);
+                            }
+                            // Finding D: bound ?gpu=N to the enabled-GPU count.
+                            // An out-of-range pin previously made gpu_config()
+                            // throw inside the deny-op check, which was swallowed
+                            // to op_denied=false — silently bypassing the gate and
+                            // then pinning to a nonexistent worker. Reject up front.
+                            if (gpu_pin >= 0 &&
+                                gpu_pin >= static_cast<int>(dispatcher.worker_count())) {
+                                auto r = make_error_response(req.version(), req.keep_alive(),
+                                    http::status::bad_request,
+                                    "gpu index " + std::to_string(gpu_pin) +
+                                    " out of range (0.." +
+                                    std::to_string(dispatcher.worker_count() == 0
+                                        ? 0 : dispatcher.worker_count() - 1) + ")",
+                                    "bad_param");
+                                http::write(socket, r, ec);
+                                if (ec || !req.keep_alive()) break;
+                                continue;
                             }
                             if (gpu_pin >= 0) {
                                 // Finding 3: a ?gpu=N pin must NOT override the
@@ -3710,10 +3802,14 @@ void handle_one_request(
                                     {"generate", "unet_sample"}, {"img2img", "unet_sample"}};
                                 bool op_denied = false;
                                 if (auto oit = kKindOp.find(kind_str); oit != kKindOp.end()) {
+                                    // Index is now validated above, so a throw here
+                                    // is a genuine internal error: surface it (treat
+                                    // as denied / fail closed) rather than swallowing
+                                    // it into op_denied=false (fail open).
                                     try {
                                         op_denied = !foxburrow::gpu_allows_op(
                                             dispatcher.gpu_config(gpu_pin), oit->second);
-                                    } catch (const std::exception&) { op_denied = false; }
+                                    } catch (const std::exception&) { op_denied = true; }
                                 }
                                 if (op_denied) {
                                     http::response<http::string_body> r{
@@ -4366,6 +4462,15 @@ void handle_one_request(
                 http::write(socket, r, ec);
             }
             if (ec || !req.keep_alive()) break;
+
+            }  // end Finding-A guard try
+            catch (const BadParamError& bpe) {
+                auto r = make_error_response(req.version(), req.keep_alive(),
+                    http::status::bad_request, bpe.what(), "bad_param");
+                http::write(socket, r, ec);
+                if (ec || !req.keep_alive()) break;
+                continue;
+            }
         }
     } catch (const std::exception& e) {
         spdlog::warn("http[{}] connection error: {}", conn_id, e.what());

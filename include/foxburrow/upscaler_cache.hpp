@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/device_module_cache.hpp"
 #include "foxburrow/evictable_cache.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/vram_registry.hpp"
@@ -12,7 +13,6 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -20,10 +20,11 @@ namespace foxburrow {
 
 // One slot in the cache — holds the libtorch RRDBNet for an upscaler
 // model on a specific device. All upscale forwards go through
-// `rrdbnet_tiled_forward` against `slot.net`.
+// `rrdbnet_tiled_forward` against `slot.net`. The RRDBNet forward is read-only
+// on its weights (NoGradGuard, no parameter mutation), so concurrent forwards
+// against one shared net are safe — no per-slot mutex needed.
 struct UpscalerSlot {
     RRDBNet net{nullptr};                       // libtorch model
-    std::shared_ptr<std::mutex> mu = std::make_shared<std::mutex>();
     VRAMRegistry::Token registry_token = VRAMRegistry::kInvalidToken;
 };
 
@@ -63,20 +64,16 @@ public:
     UpscalerSlot get_slot(const std::string& name, torch::Device device);
 
 private:
-    mutable std::shared_mutex mu_;
+    // GPU-resident load/register/evict bookkeeping (single-flight + register-
+    // before-publish DECLINE). Value = UpscalerSlot ⇒ get_slot() hands back a
+    // value-copy out of the cache's shared_ptr<UpscalerSlot>. The STEP-0 per-key
+    // cold-load lock now lives inside the template.
+    DeviceModuleCache<std::string, UpscalerSlot> cache_;
+
+    mutable std::shared_mutex meta_mu_;
     std::vector<std::filesystem::path> dirs_;
-    // Key: name|device-string.
-    std::unordered_map<std::string, UpscalerSlot> by_key_;
     // Set of pinned "name|device" keys.
     std::unordered_set<std::string> pinned_;
-
-    // Per-key single-flight: serializes concurrent COLD loads of the same
-    // (name|device) key so two callers don't both build_rrdbnet + register_entry
-    // (two registry tokens for one model; the 2nd emplace no-ops, leaking the
-    // slot's GPU net + token). by_key_ stays the source of truth — this only
-    // bounds duplicate cold builds; the key space (models × devices) is small.
-    mutable std::mutex load_mu_;
-    std::unordered_map<std::string, std::shared_ptr<std::mutex>> load_locks_;
 };
 
 // Process-global singleton accessor.

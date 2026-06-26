@@ -344,7 +344,6 @@ torch::Tensor op_esrgan(
     opts.tile_pad      = 10;
     opts.tile_batch    = up_tile_batch;
     opts.channels_last = true;
-    std::lock_guard<std::mutex> lk(*slot.mu);
     return rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
 }
 

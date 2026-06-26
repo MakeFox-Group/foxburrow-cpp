@@ -33,17 +33,17 @@ bool slot_on_device(const std::string& key, torch::Device device) {
 }  // namespace
 
 void UpscalerCache::set_dirs(std::vector<std::filesystem::path> dirs) {
-    std::unique_lock lk(mu_);
+    std::unique_lock lk(meta_mu_);
     dirs_ = std::move(dirs);
 }
 
 std::vector<std::filesystem::path> UpscalerCache::dirs() const {
-    std::shared_lock lk(mu_);
+    std::shared_lock lk(meta_mu_);
     return dirs_;
 }
 
 std::vector<std::string> UpscalerCache::available_names() const {
-    std::shared_lock lk(mu_);
+    std::shared_lock lk(meta_mu_);
     std::set<std::string> uniq;
     for (const auto& d : dirs_) {
         std::error_code ec;
@@ -58,7 +58,7 @@ std::vector<std::string> UpscalerCache::available_names() const {
 }
 
 std::filesystem::path UpscalerCache::resolve(const std::string& name) const {
-    std::shared_lock lk(mu_);
+    std::shared_lock lk(meta_mu_);
     for (const auto& d : dirs_) {
         for (const char* ext : {".pth", ".pt", ".safetensors"}) {
             auto cand = d / (name + ext);
@@ -70,20 +70,13 @@ std::filesystem::path UpscalerCache::resolve(const std::string& name) const {
 }
 
 UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device device) {
-    // Fast path: already loaded under the requested name.
-    {
-        std::shared_lock rl(mu_);
-        auto it = by_key_.find(key_of(requested, device));
-        if (it != by_key_.end()) return it->second;
-    }
-
-    // Resolve to an installed, loadable (.pth/.pt) file.
+    // Graceful-fallback resolve runs IN FRONT of the cache get: resolve the
+    // requested name to an installed, loadable (.pth/.pt) file, degrading to the
+    // first installed upscaler if the requested one is missing/unsupported. Only
+    // then does the load/register/publish bookkeeping run (in the template).
     std::string name = requested;
     auto path = resolve(name);
     if (path.empty() || (path.extension() != ".pth" && path.extension() != ".pt")) {
-        // Requested upscaler is missing or an unsupported format — fall back to
-        // the first installed, loadable upscaler so /upscale degrades
-        // gracefully instead of failing the whole job.
         std::string fb;
         std::filesystem::path fb_path;
         for (const auto& cand : available_names()) {
@@ -95,8 +88,10 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
             }
         }
         if (fb.empty()) {
+            std::size_t ndirs;
+            { std::shared_lock lk(meta_mu_); ndirs = dirs_.size(); }
             throw std::runtime_error("upscaler not found: " + requested +
-                " (checked " + std::to_string(dirs_.size()) + " dir(s)); no "
+                " (checked " + std::to_string(ndirs) + " dir(s)); no "
                 "installed .pth/.pt upscaler to fall back to");
         }
         if (fb != requested) {
@@ -105,92 +100,55 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
         }
         name = fb;
         path = fb_path;
-
-        // The fallback may already be loaded under its own key.
-        std::shared_lock rl(mu_);
-        auto it = by_key_.find(key_of(name, device));
-        if (it != by_key_.end()) return it->second;
     }
 
     const std::string k = key_of(name, device);
+    bool is_pinned = false;
+    { std::shared_lock lk(meta_mu_); is_pinned = pinned_.count(k) > 0; }
 
-    // Single-flight: serialize concurrent cold loads of THIS key, then re-check
-    // by_key_ (another thread may have published while we waited for the lock).
-    // Without this, two cold get_slot(name,dev) both build + both register_entry
-    // (double token) and the 2nd emplace below no-ops, leaking a GPU net + token.
-    std::shared_ptr<std::mutex> load_lock;
-    {
-        std::lock_guard llg(load_mu_);
-        auto& m = load_locks_[k];
-        if (!m) m = std::make_shared<std::mutex>();
-        load_lock = m;
-    }
-    std::lock_guard load_guard(*load_lock);
-    {
-        std::shared_lock rl(mu_);
-        auto it = by_key_.find(k);
-        if (it != by_key_.end()) return it->second;
-    }
-
-    // Time the cold ESRGAN load as its own LOAD_ESRGAN row so it's not folded into the ESRGAN stage.
-    // No-op outside a stage run (e.g. prewarm); on the stage thread when the op_esrgan stage loads it.
-    ComponentLoadScope load_scope(StageKind::LOAD_ESRGAN, name);
-    UpscalerSlot slot;
-    slot.net = build_rrdbnet_from_pth(path);
-    // Bracket the on-device materialisation with the allocator's per-process
-    // allocated_bytes counter; floor with the exact storage footprint.
-    const auto before_bytes = allocated_bytes_on(device);
-    slot.net->to(device);
-    slot.net->eval();
-    if (device.is_cuda()) {
-        slot.net->to(torch::kHalf);
-        for (auto& kv : slot.net->named_parameters()) {
-            if (kv.value().dim() == 4) {
-                kv.value().set_data(
-                    kv.value().contiguous(at::MemoryFormat::ChannelsLast));
-            }
-        }
-        c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
-    }
-    const auto after_bytes = allocated_bytes_on(device);
-    const std::size_t measured = std::max(
-        (after_bytes > before_bytes) ? (after_bytes - before_bytes) : std::size_t{0},
-        resident_module_bytes(*slot.net, device));
-    spdlog::info("UpscalerCache: loaded {} on {} (fp16, channels_last, {:.1f} MiB)",
-                 name, device.str(), measured / (1024.0 * 1024.0));
-
-    // Register the libtorch RRDBNet with the per-device VRAMRegistry so it
-    // shows up in /vram and participates in cross-cache LRU + placement.
-    if (auto* reg = vram_registry_for(device)) {
-        const bool is_pinned = pinned_.count(k) > 0;
+    auto meta = [&]() -> VRAMRegistry::Entry {
         VRAMRegistry::Entry re;
         re.family  = "upscaler";
         re.subkind = "rrdbnet";
         re.label   = name;
-        re.bytes   = measured;
         re.pinned  = is_pinned;
-        re.unload  = [this, k]() -> bool {
-            std::unique_lock wl(mu_);
-            auto it = by_key_.find(k);
-            // audit: slot not yet published into by_key_ (register_entry ran before the emplace
-            // below) — the model IS still resident, so DECLINE (false) and let the registry keep
-            // tracking it. Returning true here debited the bytes + erased the token mid-window,
-            // leaving the about-to-be-inserted slot holding a dead token (orphan + under-count).
-            if (it == by_key_.end()) return false;
-            spdlog::info("UpscalerCache: registry-unload '{}'",
-                         k.substr(0, k.find('|')));
-            by_key_.erase(it);
-            return true;
-        };
-        slot.registry_token = reg->register_entry(std::move(re));
-    }
+        return re;
+    };
 
+    auto load = [&](torch::Device dev, std::size_t& footprint)
+        -> std::shared_ptr<UpscalerSlot>
     {
-        std::unique_lock wl(mu_);
-        auto [it, _] = by_key_.emplace(k, std::move(slot));
-        return it->second;
-    }
+        // Time the cold ESRGAN load as its own LOAD_ESRGAN row so it's not folded
+        // into the ESRGAN stage. No-op outside a stage run (e.g. prewarm); on the
+        // stage thread when the op_esrgan stage loads it.
+        ComponentLoadScope load_scope(StageKind::LOAD_ESRGAN, name);
+        auto slot = std::make_shared<UpscalerSlot>();
+        slot->net = build_rrdbnet_from_pth(path);
+        slot->net->to(dev);
+        slot->net->eval();
+        if (dev.is_cuda()) {
+            slot->net->to(torch::kHalf);
+            for (auto& kv : slot->net->named_parameters()) {
+                if (kv.value().dim() == 4) {
+                    kv.value().set_data(
+                        kv.value().contiguous(at::MemoryFormat::ChannelsLast));
+                }
+            }
+        }
+        footprint = resident_module_bytes(*slot->net, dev);
+        spdlog::info("UpscalerCache: loaded {} on {} (fp16, channels_last, {:.1f} MiB)",
+                     name, dev.str(), footprint / (1024.0 * 1024.0));
+        return slot;
+    };
+
+    auto slot_ptr = cache_.get(k, device, meta, load);
+    // Return a COPY with the registry token stamped on, so callers (upscale_op /
+    // sdxl_helpers / op_esrgan) keep their reserve_aux/keep-set wiring working.
+    // (The shared cached instance is never mutated — the token is read off the
+    // template's published Entry.)
+    UpscalerSlot out = *slot_ptr;
+    out.registry_token = cache_.token_of(k);
+    return out;
 }
 
 RRDBNet UpscalerCache::get(const std::string& name, torch::Device device) {
@@ -202,30 +160,35 @@ RRDBNet UpscalerCache::get(const std::string& name, torch::Device device) {
 // ---------------------------------------------------------------------------
 
 std::size_t UpscalerCache::bytes_on_device(torch::Device device) const {
-    std::shared_lock rl(mu_);
-    std::size_t total = 0;
-    for (const auto& [key, slot] : by_key_) {
-        if (!slot_on_device(key, device)) continue;
-        total += (slot.net ? resident_module_bytes(*slot.net, device) : std::size_t{0});
-    }
-    return total;
+    auto on_dev   = [](const std::string& key, torch::Device d) {
+        return slot_on_device(key, d);
+    };
+    auto bytes_of = [](const UpscalerSlot& s, torch::Device d) {
+        return s.net ? resident_module_bytes(*s.net, d) : std::size_t{0};
+    };
+    return cache_.bytes_on_device(device, bytes_of, on_dev);
 }
 
 std::size_t UpscalerCache::evict_from(torch::Device device) {
-    std::unique_lock wl(mu_);
-    std::size_t freed = 0;
+    auto on_dev   = [](const std::string& key, torch::Device d) {
+        return slot_on_device(key, d);
+    };
+    auto bytes_of = [](const UpscalerSlot& s, torch::Device d) {
+        return s.net ? resident_module_bytes(*s.net, d) : std::size_t{0};
+    };
+    auto pinned   = [&](const std::string& key) {
+        std::shared_lock lk(meta_mu_);
+        return pinned_.count(key) > 0;
+    };
+
     std::size_t skipped_pinned = 0;
-    for (auto& [key, slot] : by_key_) {
-        if (!slot_on_device(key, device)) continue;
-        const bool slot_pinned = pinned_.count(key) > 0;
-        if (slot_pinned) {
-            skipped_pinned += (slot.net ? resident_module_bytes(*slot.net, device) : std::size_t{0});
-            continue;
-        }
-        freed += (slot.net ? resident_module_bytes(*slot.net, device) : std::size_t{0});
-        slot.net = RRDBNet{nullptr};
-    }
-    {
+    auto to_unload = cache_.evictable_tokens(device, bytes_of, on_dev, pinned,
+                                             skipped_pinned);
+    std::size_t freed = 0;
+    if (auto* reg = vram_registry_for(device)) {
+        for (auto t : to_unload) freed += reg->unload(t);
+    } else {
+        freed = cache_.erase_on_device(device, bytes_of, on_dev, pinned);
         c10::cuda::CUDAGuard g(device);
         c10::cuda::CUDACachingAllocator::emptyCache();
     }
@@ -241,18 +204,24 @@ std::size_t UpscalerCache::evict_from(torch::Device device) {
 }
 
 void UpscalerCache::pin_model(const std::string& name, torch::Device device) {
-    std::unique_lock wl(mu_);
-    pinned_.insert(key_of(name, device));
+    const std::string k = key_of(name, device);
+    {
+        std::unique_lock wl(meta_mu_);
+        pinned_.insert(k);
+    }
+    VRAMRegistry::Token token = cache_.token_of(k);
+    if (token != VRAMRegistry::kInvalidToken) {
+        if (auto* reg = vram_registry_for(device)) reg->pin(token, true);
+    }
 }
 
 bool UpscalerCache::is_pinned(const std::string& name, torch::Device device) const {
-    std::shared_lock rl(mu_);
+    std::shared_lock rl(meta_mu_);
     return pinned_.count(key_of(name, device)) > 0;
 }
 
 bool UpscalerCache::has(const std::string& name, torch::Device device) const {
-    std::shared_lock rl(mu_);
-    return by_key_.find(key_of(name, device)) != by_key_.end();
+    return cache_.has(key_of(name, device));
 }
 
 UpscalerCache& global_upscaler_cache() {

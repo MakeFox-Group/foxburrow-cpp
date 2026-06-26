@@ -1,0 +1,301 @@
+#pragma once
+
+// device_module_cache.hpp — shared get-or-load engine for the GPU-resident AUX
+// caches (TaggerCache, BgremoverCache, UpscalerCache).
+//
+// These three caches all repeated the SAME load/register/evict dance:
+//   1. fast-path hit under a shared lock (+ registry touch);
+//   2. miss → per-key single-flight load lock (so two concurrent same-key
+//      requests serialize on the build without serialising unrelated keys);
+//   3. re-check under the load lock;
+//   4. still-miss → run the loader OUT OF LOCK, measure bytes, register ONE
+//      VRAMRegistry entry with an unload hook, then publish into by_key_ +
+//      erase the load lock atomically.
+//
+// The subtle part is the unload hook's two DECLINE rules, lifted VERBATIM from
+// ComponentModuleCache (include/foxburrow/component_module_cache.hpp — the
+// CANONICAL reference). Getting them wrong leaks an off-ledger immortal module
+// OR frees one out from under a live holder, so the contract lives here ONCE and
+// every caller inherits it:
+//
+//   • register-before-publish DECLINE: the registry's unload hook can fire in
+//     the window between register_entry() (which the loader calls) and the
+//     by_key_ publish below. The entry is genuinely becoming resident, so if we
+//     returned true the registry would debit our bytes + drop the token while
+//     the module is still loading → an off-ledger immortal module. If the key is
+//     ABSENT from by_key_ we are inside that window → DECLINE (false); the
+//     registry keeps the entry tracked and reclaims it on a later pass.
+//
+//   • use_count>1 DECLINE: a live caller may still hold the returned value (the
+//     cache holds a shared_ptr<Value>; a HIT hands callers a COPY of that
+//     shared_ptr). If use_count>1 the module is still in use → DECLINE; the
+//     registry keeps the entry and reclaims it once the last holder releases.
+//     For caches whose callers take a value-COPY out of the shared_ptr (so they
+//     don't retain the shared_ptr) use_count stays 1 and eviction proceeds —
+//     byte-identical to the pre-template aux behaviour.
+//
+// VRAMRegistry remains the SOLE evictor: this template never decides what to
+// drop, it only owns the register/publish/decline bookkeeping. The retained
+// per-device tagger MemPool and the upscaler graceful-fallback resolve() stay in
+// their own caches — they are orthogonal to this bookkeeping.
+
+#include "foxburrow/module_bytes.hpp"
+#include "foxburrow/vram_registry.hpp"
+
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/torch.h>
+
+#include <chrono>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace foxburrow {
+
+template <class Key, class Value>
+class DeviceModuleCache {
+public:
+    using ValuePtr = std::shared_ptr<Value>;
+
+    // The caller fills the registry Entry's identity/accounting fields (family,
+    // subkind, label, pinned, evict_priority). bytes + the unload hook are filled
+    // in by get() — the caller must NOT set them.
+    using RegisterMeta = std::function<VRAMRegistry::Entry()>;
+
+    // Build the Value on `device`. Throwing is safe: the load lock is released
+    // and no half-entry is published. `footprint` is the caller's exact resident
+    // weight floor for the just-built value (it knows the module type); get()
+    // floors the measured allocator delta with it.
+    using LoadFn = std::function<ValuePtr(torch::Device device, std::size_t& footprint)>;
+
+    // Get-or-load the value for `key` on `device`. On a HIT the cached shared_ptr
+    // is returned (registry touched). On a MISS the loader runs once (single-
+    // flight per key) and the result is registered + published.
+    ValuePtr get(const Key& key, torch::Device device,
+                 const RegisterMeta& meta, const LoadFn& load)
+    {
+        // Fast path: already resident.
+        {
+            std::shared_lock rl(mu_);
+            auto it = by_key_.find(key);
+            if (it != by_key_.end()) {
+                if (auto* reg = vram_registry_for(device); reg && it->second.token)
+                    reg->touch(it->second.token);
+                return it->second.value;
+            }
+        }
+
+        // Per-key load lock so two concurrent same-key requests serialize on the
+        // load without serialising unrelated loads.
+        std::shared_ptr<std::mutex> lock_ptr;
+        {
+            std::unique_lock wl(mu_);
+            auto& slot = load_locks_[key];
+            if (!slot) slot = std::make_shared<std::mutex>();
+            lock_ptr = slot;
+        }
+        std::lock_guard load_guard(*lock_ptr);
+
+        // Bound load_locks_ on the throw / early-return paths. The SUCCESS path
+        // erases the lock atomically inside the by_key_ publish critical section,
+        // so a new entrant's fast path sees either the published entry or this
+        // lock.
+        bool load_published = false;
+        struct LoadLockGuard {
+            DeviceModuleCache* self; const Key& key; const bool& published;
+            ~LoadLockGuard() {
+                if (published) return;
+                std::unique_lock wl(self->mu_);
+                self->load_locks_.erase(key);
+            }
+        } load_lock_guard{this, key, load_published};
+
+        // Re-check under the load lock (another thread may have loaded already).
+        {
+            std::shared_lock rl(mu_);
+            auto it = by_key_.find(key);
+            if (it != by_key_.end()) {
+                if (auto* reg = vram_registry_for(device); reg && it->second.token)
+                    reg->touch(it->second.token);
+                return it->second.value;
+            }
+        }
+
+        // Run the loader OUT OF LOCK. Bracket it with the per-process
+        // allocated_bytes counter (NOT cudaMemGetInfo — system-wide + races other
+        // procs); floor the delta with the caller-provided footprint so a pool
+        // with free blocks can't undercount.
+        std::size_t footprint = 0;
+        const auto before = allocated_bytes_on(device);
+        ValuePtr value = load(device, footprint);
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard g(device);
+            torch::cuda::synchronize(device.index());
+        }
+        const auto after = allocated_bytes_on(device);
+        const std::size_t delta_bytes = (after > before) ? (after - before) : 0;
+        const std::size_t measured    = std::max(delta_bytes, footprint);
+
+        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+        if (auto* reg = vram_registry_for(device)) {
+            VRAMRegistry::Entry re = meta();
+            re.bytes  = measured;
+            re.unload = [this, key, device]() -> bool {
+                // Registry-driven unload/eviction. Returns true iff we physically
+                // freed. Mirrors ComponentModuleCache::get's hook precisely.
+                {
+                    std::unique_lock wl(mu_);
+                    auto it = by_key_.find(key);
+                    if (it == by_key_.end()) return false;  // register-before-publish
+                        // DECLINE: not yet in by_key_ → we are inside the
+                        // register_entry()→by_key_ publish window (the Entry was
+                        // registered just above, the cache insert below hasn't run
+                        // yet). If we returned true the registry would debit our
+                        // bytes + drop the token while the module is becoming
+                        // resident → an off-ledger immortal module. The hook fires
+                        // once per entry, so a genuine post-erase double-call can't
+                        // reach here.
+                    if (it->second.value.use_count() > 1) return false;  // still shared
+                    by_key_.erase(it);   // last cache ref dropped → the module frees
+                }
+                if (device.is_cuda()) {
+                    c10::cuda::CUDAGuard g(device);
+                    c10::cuda::CUDACachingAllocator::emptyCache();
+                }
+                return true;
+            };
+            token = reg->register_entry(std::move(re));
+        }
+
+        {
+            std::unique_lock wl(mu_);
+            Entry ent;
+            ent.value  = value;
+            ent.token  = token;
+            ent.device = device;
+            by_key_[key] = std::move(ent);
+            // Erase the load lock atomically with the publish.
+            load_locks_.erase(key);
+        }
+        load_published = true;
+
+        return value;
+    }
+
+    // Force-drop the (key) entry — routes through the registry unload hook
+    // (register-before-publish + use_count recheck), so a copy a live holder
+    // still keeps stays resident; otherwise the module frees and emptyCache
+    // returns blocks to the driver. No-op if absent.
+    void drop(const Key& key, torch::Device device) {
+        VRAMRegistry::Token tok = VRAMRegistry::kInvalidToken;
+        bool have = false;
+        {
+            std::shared_lock rl(mu_);
+            auto it = by_key_.find(key);
+            if (it != by_key_.end()) { tok = it->second.token; have = true; }
+        }
+        if (!have) return;
+        if (tok != VRAMRegistry::kInvalidToken) {
+            if (auto* reg = vram_registry_for(device)) reg->unload(tok);
+        } else {
+            std::unique_lock wl(mu_);
+            by_key_.erase(key);
+        }
+    }
+
+    // True iff a published entry exists for `key`.
+    bool has(const Key& key) const {
+        std::shared_lock rl(mu_);
+        return by_key_.find(key) != by_key_.end();
+    }
+
+    // The registry token for `key`, or kInvalidToken if absent.
+    VRAMRegistry::Token token_of(const Key& key) const {
+        std::shared_lock rl(mu_);
+        auto it = by_key_.find(key);
+        return it != by_key_.end() ? it->second.token : VRAMRegistry::kInvalidToken;
+    }
+
+    // ---- Bookkeeping helpers the EvictableCache surface needs ----------------
+    //
+    // The template owns by_key_, so the caches' bytes_on_device / evict_from go
+    // through these instead of reaching into the map directly. `bytes_of` lets a
+    // caller compute a per-entry size from its Value (param bytes for taggers,
+    // recorded bytes for bgremovers, module bytes for upscalers).
+
+    // Sum of bytes_of(value) over entries whose key matches `on_device(key)`.
+    template <class BytesOf, class OnDevice>
+    std::size_t bytes_on_device(torch::Device device, BytesOf&& bytes_of,
+                                OnDevice&& on_device) const
+    {
+        std::shared_lock rl(mu_);
+        std::size_t total = 0;
+        for (const auto& [k, ent] : by_key_) {
+            if (!on_device(k, device)) continue;
+            if (ent.value) total += bytes_of(*ent.value, device);
+        }
+        return total;
+    }
+
+    // Collect (token, bytes) of every on-device, non-pinned entry — the caller
+    // then unloads the tokens through the registry (outside our lock, since the
+    // unload hook re-acquires mu_). `is_pinned(key)` returns true to keep an
+    // entry; its bytes are summed into `skipped_pinned`. With no registry, the
+    // caller falls back to direct erasure via erase_on_device().
+    template <class BytesOf, class OnDevice, class IsPinned>
+    std::vector<VRAMRegistry::Token> evictable_tokens(
+        torch::Device device, BytesOf&& bytes_of, OnDevice&& on_device,
+        IsPinned&& is_pinned, std::size_t& skipped_pinned) const
+    {
+        std::vector<VRAMRegistry::Token> out;
+        std::shared_lock rl(mu_);
+        skipped_pinned = 0;
+        for (const auto& [k, ent] : by_key_) {
+            if (!on_device(k, device)) continue;
+            if (is_pinned(k)) {
+                if (ent.value) skipped_pinned += bytes_of(*ent.value, device);
+                continue;
+            }
+            if (ent.token) out.push_back(ent.token);
+        }
+        return out;
+    }
+
+    // Registry-less fallback for evict_from: erase every on-device, non-pinned
+    // entry directly and return the bytes freed. Used only on test paths where no
+    // VRAMRegistry is installed.
+    template <class BytesOf, class OnDevice, class IsPinned>
+    std::size_t erase_on_device(torch::Device device, BytesOf&& bytes_of,
+                                OnDevice&& on_device, IsPinned&& is_pinned)
+    {
+        std::unique_lock wl(mu_);
+        std::size_t freed = 0;
+        for (auto it = by_key_.begin(); it != by_key_.end(); ) {
+            if (!on_device(it->first, device)) { ++it; continue; }
+            if (is_pinned(it->first)) { ++it; continue; }
+            if (it->second.value) freed += bytes_of(*it->second.value, device);
+            it = by_key_.erase(it);
+        }
+        return freed;
+    }
+
+private:
+    struct Entry {
+        ValuePtr            value;
+        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+        torch::Device       device{torch::kCPU};
+    };
+
+    mutable std::shared_mutex mu_;
+    std::unordered_map<Key, Entry> by_key_;
+    std::unordered_map<Key, std::shared_ptr<std::mutex>> load_locks_;
+};
+
+}  // namespace foxburrow

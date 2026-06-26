@@ -1,6 +1,7 @@
 #pragma once
 
 #include "foxburrow/birefnet.hpp"
+#include "foxburrow/device_module_cache.hpp"
 #include "foxburrow/evictable_cache.hpp"
 #include "foxburrow/vram_registry.hpp"
 
@@ -11,7 +12,6 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -45,15 +45,13 @@ public:
     bool is_pinned(const std::string& name, torch::Device device) const;
 
 private:
-    struct Entry {
-        LoadedBiRefNet loaded;
-        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
-    };
+    // GPU-resident load/register/evict bookkeeping (single-flight + register-
+    // before-publish DECLINE). Value = LoadedBiRefNet ⇒ public get() hands back
+    // a value-copy out of the cache's shared_ptr<LoadedBiRefNet>.
+    DeviceModuleCache<std::string, LoadedBiRefNet> cache_;
 
-    mutable std::shared_mutex mu_;
+    mutable std::shared_mutex meta_mu_;
     std::vector<std::filesystem::path> dirs_;
-    std::unordered_map<std::string, Entry> by_key_;
-    std::unordered_map<std::string, std::shared_ptr<std::mutex>> load_locks_;
     std::unordered_set<std::string> pinned_;
 };
 

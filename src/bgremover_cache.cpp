@@ -32,18 +32,18 @@ std::filesystem::path resolve(const std::vector<std::filesystem::path>& dirs,
 }  // namespace
 
 void BgremoverCache::set_dirs(std::vector<std::filesystem::path> dirs) {
-    std::unique_lock lk(mu_);
+    std::unique_lock lk(meta_mu_);
     dirs_ = std::move(dirs);
 }
 
 std::vector<std::filesystem::path> BgremoverCache::dirs() const {
-    std::shared_lock lk(mu_);
+    std::shared_lock lk(meta_mu_);
     return dirs_;
 }
 
 std::vector<std::string> BgremoverCache::available_names() const {
     namespace fs = std::filesystem;
-    std::shared_lock lk(mu_);
+    std::shared_lock lk(meta_mu_);
     std::set<std::string> uniq;
     for (const auto& d : dirs_) {
         std::error_code ec;
@@ -64,93 +64,44 @@ LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device
                                    c10::ScalarType dtype)
 {
     const std::string k = make_key(name, device);
-    {
-        std::shared_lock rl(mu_);
-        auto it = by_key_.find(k);
-        if (it != by_key_.end()) {
-            if (auto* reg = vram_registry_for(device); reg && it->second.token) {
-                reg->touch(it->second.token);
-            }
-            return it->second.loaded;
-        }
-    }
-    std::shared_ptr<std::mutex> lock_ptr;
-    {
-        std::unique_lock wl(mu_);
-        auto& slot = load_locks_[k];
-        if (!slot) slot = std::make_shared<std::mutex>();
-        lock_ptr = slot;
-    }
-    std::lock_guard load_guard(*lock_ptr);
 
-    // Bound load_locks_ WITHOUT breaking per-key serialization. `name` is
-    // request-controlled (unknown ?model= throws below), so the error path
-    // must erase to stay bounded; the SUCCESS path erases inside the by_key_
-    // publish critical section so a concurrent waiter / new entrant's fast
-    // path never re-creates the lock and two loads can't race. This guard
-    // covers only the throw / early-return paths.
-    bool load_published = false;
-    struct LoadLockGuard {
-        BgremoverCache* self; const std::string& key; const bool& published;
-        ~LoadLockGuard() {
-            if (published) return;
-            std::unique_lock wl(self->mu_);
-            self->load_locks_.erase(key);
-        }
-    } load_lock_guard{this, k, load_published};
-
+    // Snapshot discovery dirs + pin state for this load (the template runs the
+    // loader out of its own lock; dirs_/pinned_ are our state under meta_mu_).
+    std::vector<std::filesystem::path> dirs_snapshot;
+    bool is_pinned = false;
     {
-        std::shared_lock rl(mu_);
-        auto it = by_key_.find(k);
-        if (it != by_key_.end()) {
-            if (auto* reg = vram_registry_for(device); reg && it->second.token) {
-                reg->touch(it->second.token);
-            }
-            return it->second.loaded;
-        }
+        std::shared_lock lk(meta_mu_);
+        dirs_snapshot = dirs_;
+        is_pinned     = pinned_.count(k) > 0;
     }
 
-    auto path = resolve(dirs_, name);
+    // Resolve up front so a missing model throws before we touch the load lock.
+    auto path = resolve(dirs_snapshot, name);
     if (path.empty()) {
         throw std::runtime_error("bgremover not found: '" + name +
-            "' (checked " + std::to_string(dirs_.size()) + " dir(s))");
+            "' (checked " + std::to_string(dirs_snapshot.size()) + " dir(s))");
     }
-    spdlog::info("BgremoverCache: loading '{}' on {}", name, device.str());
-    ComponentLoadScope load_scope(StageKind::LOAD_BGREMOVE, stage_model_or(name));
-    auto loaded = build_birefnet(path, device, dtype);
 
-    VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
-    if (auto* reg = vram_registry_for(device)) {
-        const bool is_pinned = pinned_.count(k) > 0;
+    auto meta = [&]() -> VRAMRegistry::Entry {
         VRAMRegistry::Entry re;
         re.family  = "bgremover";
         re.subkind = "birefnet";
         re.label   = name;
-        re.bytes   = loaded.bytes;
         re.pinned  = is_pinned;
-        re.unload  = [this, k]() -> bool {
-            std::unique_lock wl(mu_);
-            auto it = by_key_.find(k);
-            // audit: slot not yet published into by_key_ (register_entry runs before the emplace) —
-            // DECLINE so the registry keeps tracking the still-resident model instead of orphaning it.
-            if (it == by_key_.end()) return false;
-            spdlog::info("BgremoverCache: registry-unload '{}' on {}",
-                         k.substr(0, k.find('|')), k.substr(k.find('|') + 1));
-            by_key_.erase(it);
-            return true;
-        };
-        token = reg->register_entry(std::move(re));
-    }
+        return re;
+    };
+
+    auto load = [&](torch::Device dev, std::size_t& footprint)
+        -> std::shared_ptr<LoadedBiRefNet>
     {
-        std::unique_lock wl(mu_);
-        Entry ent;
-        ent.loaded = loaded;
-        ent.token  = token;
-        by_key_[k] = std::move(ent);
-        load_locks_.erase(k);   // erase atomically with publish
-        load_published = true;
-        return loaded;
-    }
+        spdlog::info("BgremoverCache: loading '{}' on {}", name, dev.str());
+        ComponentLoadScope load_scope(StageKind::LOAD_BGREMOVE, stage_model_or(name));
+        auto loaded = build_birefnet(path, dev, dtype);
+        footprint = loaded.bytes;
+        return std::make_shared<LoadedBiRefNet>(std::move(loaded));
+    };
+
+    return *cache_.get(k, device, meta, load);
 }
 
 // ---------- EvictableCache surface ----------
@@ -163,40 +114,33 @@ std::string device_of_key(const std::string& key) {
 }  // namespace
 
 std::size_t BgremoverCache::bytes_on_device(torch::Device device) const {
-    std::shared_lock rl(mu_);
     const std::string dev_str = device.str();
-    std::size_t total = 0;
-    for (const auto& [key, ent] : by_key_) {
-        if (device_of_key(key) != dev_str) continue;
-        total += ent.loaded.bytes;
-    }
-    return total;
+    auto on_dev   = [&](const std::string& key, torch::Device) {
+        return device_of_key(key) == dev_str;
+    };
+    auto bytes_of = [](const LoadedBiRefNet& l, torch::Device) { return l.bytes; };
+    return cache_.bytes_on_device(device, bytes_of, on_dev);
 }
 
 std::size_t BgremoverCache::evict_from(torch::Device device) {
-    std::vector<VRAMRegistry::Token> to_unload;
+    const std::string dev_str = device.str();
+    auto on_dev   = [&](const std::string& key, torch::Device) {
+        return device_of_key(key) == dev_str;
+    };
+    auto bytes_of = [](const LoadedBiRefNet& l, torch::Device) { return l.bytes; };
+    auto pinned   = [&](const std::string& key) {
+        std::shared_lock lk(meta_mu_);
+        return pinned_.count(key) > 0;
+    };
+
     std::size_t skipped_pinned = 0;
-    {
-        std::shared_lock rl(mu_);
-        const std::string dev_str = device.str();
-        for (const auto& [key, ent] : by_key_) {
-            if (device_of_key(key) != dev_str) continue;
-            if (pinned_.count(key)) { skipped_pinned += ent.loaded.bytes; continue; }
-            if (ent.token) to_unload.push_back(ent.token);
-        }
-    }
+    auto to_unload = cache_.evictable_tokens(device, bytes_of, on_dev, pinned,
+                                             skipped_pinned);
     std::size_t freed = 0;
     if (auto* reg = vram_registry_for(device)) {
         for (auto t : to_unload) freed += reg->unload(t);
     } else {
-        std::unique_lock wl(mu_);
-        const std::string dev_str = device.str();
-        for (auto it = by_key_.begin(); it != by_key_.end(); ) {
-            if (device_of_key(it->first) != dev_str) { ++it; continue; }
-            if (pinned_.count(it->first)) { ++it; continue; }
-            freed += it->second.loaded.bytes;
-            it = by_key_.erase(it);
-        }
+        freed = cache_.erase_on_device(device, bytes_of, on_dev, pinned);
     }
     if (skipped_pinned > 0) {
         spdlog::info("BgremoverCache: evicted {:.1f} MiB from {} ({:.1f} MiB pinned, kept)",
@@ -211,20 +155,18 @@ std::size_t BgremoverCache::evict_from(torch::Device device) {
 
 void BgremoverCache::pin_model(const std::string& name, torch::Device device) {
     const std::string k = make_key(name, device);
-    VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
     {
-        std::unique_lock wl(mu_);
+        std::unique_lock wl(meta_mu_);
         pinned_.insert(k);
-        auto it = by_key_.find(k);
-        if (it != by_key_.end()) token = it->second.token;
     }
+    VRAMRegistry::Token token = cache_.token_of(k);
     if (token != VRAMRegistry::kInvalidToken) {
         if (auto* reg = vram_registry_for(device)) reg->pin(token, true);
     }
 }
 
 bool BgremoverCache::is_pinned(const std::string& name, torch::Device device) const {
-    std::shared_lock rl(mu_);
+    std::shared_lock rl(meta_mu_);
     return pinned_.count(make_key(name, device)) > 0;
 }
 

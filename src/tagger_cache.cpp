@@ -234,18 +234,18 @@ ResolvedTaggerFiles resolve_tagger(const std::vector<std::filesystem::path>& dir
 }  // namespace
 
 void TaggerCache::set_dirs(std::vector<std::filesystem::path> dirs) {
-    std::unique_lock lk(mu_);
+    std::unique_lock lk(meta_mu_);
     dirs_ = std::move(dirs);
 }
 
 std::vector<std::filesystem::path> TaggerCache::dirs() const {
-    std::shared_lock lk(mu_);
+    std::shared_lock lk(meta_mu_);
     return dirs_;
 }
 
 std::vector<std::string> TaggerCache::available_names() const {
     namespace fs = std::filesystem;
-    std::shared_lock lk(mu_);
+    std::shared_lock lk(meta_mu_);
     std::set<std::string> uniq;
     for (const auto& d : dirs_) {
         std::error_code ec;
@@ -283,111 +283,55 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
                                           c10::ScalarType /*dtype*/)
 {
     const std::string k = make_key(name, device);
-    {
-        std::shared_lock rl(mu_);
-        auto it = by_key_.find(k);
-        if (it != by_key_.end()) {
-            // Touch the registry entry on hit so it doesn't drift to the back
-            // of the LRU just because we haven't reloaded the model.
-            if (auto* reg = vram_registry_for(device); reg && it->second.token) {
-                reg->touch(it->second.token);
-            }
-            return it->second.tagger;
-        }
-    }
-    std::shared_ptr<std::mutex> lock_ptr;
-    {
-        std::unique_lock wl(mu_);
-        auto& slot = load_locks_[k];
-        if (!slot) slot = std::make_shared<std::mutex>();
-        lock_ptr = slot;
-    }
-    std::lock_guard load_guard(*lock_ptr);
 
-    // Bound load_locks_ WITHOUT breaking per-key serialization. `name` is
-    // request-controlled (unknown ?model= throws below), so the error path
-    // must erase to stay bounded; the SUCCESS path erases inside the by_key_
-    // publish critical section so a concurrent waiter / new entrant's fast
-    // path never re-creates the lock and two loads can't race. This guard
-    // covers only the throw / early-return paths.
-    bool load_published = false;
-    struct LoadLockGuard {
-        TaggerCache* self; const std::string& key; const bool& published;
-        ~LoadLockGuard() {
-            if (published) return;
-            std::unique_lock wl(self->mu_);
-            self->load_locks_.erase(key);
-        }
-    } load_lock_guard{this, k, load_published};
-
+    // Snapshot the discovery dirs + pin state for this load (the template runs
+    // the loader out of its own lock; dirs_/pinned_ are our state under meta_mu_).
+    std::vector<std::filesystem::path> dirs_snapshot;
+    bool is_pinned = false;
     {
-        std::shared_lock rl(mu_);
-        auto it = by_key_.find(k);
-        if (it != by_key_.end()) {
-            if (auto* reg = vram_registry_for(device); reg && it->second.token) {
-                reg->touch(it->second.token);
-            }
-            return it->second.tagger;
-        }
+        std::shared_lock lk(meta_mu_);
+        dirs_snapshot = dirs_;
+        is_pinned     = pinned_.count(k) > 0;
     }
 
-    auto resolved = resolve_tagger(dirs_, name);
+    // Resolve the on-disk files up front. The kind ("pilot2"/"jtp3") is the
+    // registry Entry's subkind (meta() runs before the loader), and resolving
+    // here also lets a missing tagger throw before we touch the load lock.
+    auto resolved = resolve_tagger(dirs_snapshot, name);
     if (resolved.kind.empty()) {
         throw std::runtime_error("tagger not found: '" + name +
-            "' (checked " + std::to_string(dirs_.size()) + " dir(s))");
+            "' (checked " + std::to_string(dirs_snapshot.size()) + " dir(s))");
     }
 
-    spdlog::info("TaggerCache: loading '{}' ({}) on {}", name, resolved.kind, device.str());
-
-    std::shared_ptr<Tagger> tagger;
-    if (resolved.kind == "pilot2") {
-        auto loaded = build_jtp_tagger(resolved.weights, resolved.tags_json, device, c10::kHalf);
-        tagger = std::make_shared<PILOT2Tagger>(std::move(loaded));
-    } else if (resolved.kind == "jtp3") {
-        auto loaded = build_jtp3_tagger(resolved.weights, device, c10::kBFloat16);
-        tagger = std::make_shared<JTP3Tagger>(std::move(loaded));
-    } else {
-        throw std::runtime_error("internal: unknown tagger kind '" + resolved.kind + "'");
-    }
-
-    // Register with the per-device VRAMRegistry so cross-cache eviction sees
-    // taggers in its LRU view. The unload hook drops our map entry; we use
-    // weak_ptr-by-name to avoid capturing `this` lifetime issues (the
-    // TaggerCache is a process-wide singleton).
-    VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
-    if (auto* reg = vram_registry_for(device)) {
-        const bool is_pinned = pinned_.count(k) > 0;
+    auto meta = [&]() -> VRAMRegistry::Entry {
         VRAMRegistry::Entry re;
         re.family  = "tagger";
-        re.subkind = resolved.kind;       // "pilot2" or "jtp3"
+        re.subkind = resolved.kind;   // "pilot2" or "jtp3"
         re.label   = name;
-        re.bytes   = tagger->parameter_bytes();
         re.pinned  = is_pinned;
-        re.unload  = [this, k]() -> bool {
-            std::unique_lock wl(mu_);
-            auto it = by_key_.find(k);
-            // audit: slot not yet published into by_key_ (register_entry runs before the emplace) —
-            // DECLINE so the registry keeps tracking the still-resident model instead of orphaning it.
-            if (it == by_key_.end()) return false;
-            spdlog::info("TaggerCache: registry-unload '{}' on {}",
-                         k.substr(0, k.find('|')), k.substr(k.find('|') + 1));
-            by_key_.erase(it);
-            return true;
-        };
-        token = reg->register_entry(std::move(re));
-    }
+        return re;
+    };
 
+    auto load = [&](torch::Device dev, std::size_t& footprint)
+        -> std::shared_ptr<Tagger>
     {
-        std::unique_lock wl(mu_);
-        Entry ent;
-        ent.tagger = tagger;
-        ent.token  = token;
-        ent.device = device;
-        by_key_[k] = std::move(ent);
-        load_locks_.erase(k);   // erase atomically with publish
-        load_published = true;
+        spdlog::info("TaggerCache: loading '{}' ({}) on {}", name, resolved.kind,
+                     dev.str());
+        std::shared_ptr<Tagger> tagger;
+        if (resolved.kind == "pilot2") {
+            auto loaded = build_jtp_tagger(resolved.weights, resolved.tags_json, dev, c10::kHalf);
+            tagger = std::make_shared<PILOT2Tagger>(std::move(loaded));
+        } else if (resolved.kind == "jtp3") {
+            auto loaded = build_jtp3_tagger(resolved.weights, dev, c10::kBFloat16);
+            tagger = std::make_shared<JTP3Tagger>(std::move(loaded));
+        } else {
+            throw std::runtime_error("internal: unknown tagger kind '" + resolved.kind + "'");
+        }
+        footprint = tagger->parameter_bytes();
         return tagger;
-    }
+    };
+
+    return cache_.get(k, device, meta, load);
 }
 
 // ---------- EvictableCache surface ----------
@@ -401,47 +345,36 @@ std::string device_of_key(const std::string& key) {
 }  // namespace
 
 std::size_t TaggerCache::bytes_on_device(torch::Device device) const {
-    std::shared_lock rl(mu_);
     const std::string dev_str = device.str();
-    std::size_t total = 0;
-    for (const auto& [key, ent] : by_key_) {
-        if (device_of_key(key) != dev_str) continue;
-        if (!ent.tagger) continue;
-        total += ent.tagger->parameter_bytes();
-    }
-    return total;
+    auto on_dev   = [&](const std::string& key, torch::Device) {
+        return device_of_key(key) == dev_str;
+    };
+    auto bytes_of = [](const Tagger& t, torch::Device) { return t.parameter_bytes(); };
+    return cache_.bytes_on_device(device, bytes_of, on_dev);
 }
 
 std::size_t TaggerCache::evict_from(torch::Device device) {
-    // Collect tokens to unload BEFORE we touch the map — the registry's
-    // unload hook acquires our mu_ and would deadlock if we held it.
-    std::vector<VRAMRegistry::Token> to_unload;
+    const std::string dev_str = device.str();
+    auto on_dev   = [&](const std::string& key, torch::Device) {
+        return device_of_key(key) == dev_str;
+    };
+    auto bytes_of = [](const Tagger& t, torch::Device) { return t.parameter_bytes(); };
+    auto pinned   = [&](const std::string& key) {
+        std::shared_lock lk(meta_mu_);
+        return pinned_.count(key) > 0;
+    };
+
+    // Collect tokens to unload BEFORE we touch the map — the registry's unload
+    // hook acquires the template's mu_ and would deadlock if held under it.
     std::size_t skipped_pinned = 0;
-    {
-        std::shared_lock rl(mu_);
-        const std::string dev_str = device.str();
-        for (const auto& [key, ent] : by_key_) {
-            if (device_of_key(key) != dev_str) continue;
-            if (pinned_.count(key)) {
-                if (ent.tagger) skipped_pinned += ent.tagger->parameter_bytes();
-                continue;
-            }
-            if (ent.token) to_unload.push_back(ent.token);
-        }
-    }
+    auto to_unload = cache_.evictable_tokens(device, bytes_of, on_dev, pinned,
+                                             skipped_pinned);
     std::size_t freed = 0;
     if (auto* reg = vram_registry_for(device)) {
         for (auto t : to_unload) freed += reg->unload(t);
     } else {
         // No registry installed — fall back to direct erasure (test paths).
-        std::unique_lock wl(mu_);
-        const std::string dev_str = device.str();
-        for (auto it = by_key_.begin(); it != by_key_.end(); ) {
-            if (device_of_key(it->first) != dev_str) { ++it; continue; }
-            if (pinned_.count(it->first)) { ++it; continue; }
-            if (it->second.tagger) freed += it->second.tagger->parameter_bytes();
-            it = by_key_.erase(it);
-        }
+        freed = cache_.erase_on_device(device, bytes_of, on_dev, pinned);
     }
     if (skipped_pinned > 0) {
         spdlog::info("TaggerCache: evicted {:.1f} MiB from {} ({:.1f} MiB pinned, kept)",
@@ -456,20 +389,18 @@ std::size_t TaggerCache::evict_from(torch::Device device) {
 
 void TaggerCache::pin_model(const std::string& name, torch::Device device) {
     const std::string k = make_key(name, device);
-    VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
     {
-        std::unique_lock wl(mu_);
+        std::unique_lock wl(meta_mu_);
         pinned_.insert(k);
-        auto it = by_key_.find(k);
-        if (it != by_key_.end()) token = it->second.token;
     }
+    VRAMRegistry::Token token = cache_.token_of(k);
     if (token != VRAMRegistry::kInvalidToken) {
         if (auto* reg = vram_registry_for(device)) reg->pin(token, true);
     }
 }
 
 bool TaggerCache::is_pinned(const std::string& name, torch::Device device) const {
-    std::shared_lock rl(mu_);
+    std::shared_lock rl(meta_mu_);
     return pinned_.count(make_key(name, device)) > 0;
 }
 

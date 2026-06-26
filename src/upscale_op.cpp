@@ -131,7 +131,6 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     const auto t2 = std::chrono::steady_clock::now();
     torch::Tensor up;
     {
-        std::lock_guard<std::mutex> fwd_lock(*slot.mu);
         // Same OOM handling as generation/tagger: on a full GPU the tiled
         // ESRGAN forward can still OOM (cuDNN workspace / a tile that won't
         // fit). Wrap it so OOM drains the cache + evicts NON-pinned residents

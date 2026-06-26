@@ -175,9 +175,10 @@ torch::Tensor op_unet_sample(
 // Pixel-space ops
 // ===========================================================================
 
-// op_esrgan — RealESRGAN tile-batched upscale. The slot holds the
-// upscaler model + per-slot mutex (multiple jobs can't share the same
-// loaded net — RRDBNet has internal scratch).
+// op_esrgan — RealESRGAN tile-batched upscale. The slot holds the upscaler
+// model. The RRDBNet forward is read-only on its weights (pure conv/leaky_relu/
+// cat composition, no mutable internal scratch), so concurrent jobs may share
+// one loaded net safely — no per-slot mutex.
 torch::Tensor op_esrgan(
     UpscalerSlot& slot,
     const torch::Tensor& img01,

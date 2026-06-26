@@ -469,7 +469,6 @@ EsrganResult sdxl_esrgan_upscale(
                  esrgan_budget / (1024.0 * 1024.0));
     torch::Tensor up;
     {
-        std::lock_guard<std::mutex> fwd_lock(*slot.mu);
         // Backstop: pick_rrdbnet_tile_size can fall back to tile=128 even when that
         // won't fit, so guard the forward. keep = the upscaler + the resident SDXL
         // components on THIS card, so a backstop OOM evicts only OTHER (stale)

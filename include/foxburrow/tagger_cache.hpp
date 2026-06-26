@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/device_module_cache.hpp"
 #include "foxburrow/evictable_cache.hpp"
 #include "foxburrow/jtp3.hpp"
 #include "foxburrow/tagger.hpp"
@@ -12,7 +13,6 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -101,16 +101,15 @@ public:
     bool is_pinned(const std::string& name, torch::Device device) const;
 
 private:
-    struct Entry {
-        std::shared_ptr<Tagger> tagger;
-        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
-        torch::Device device{torch::kCPU};
-    };
+    // GPU-resident load/register/evict bookkeeping (single-flight + register-
+    // before-publish DECLINE). Value = Tagger ⇒ cache holds shared_ptr<Tagger>,
+    // which is exactly the public get() return type.
+    DeviceModuleCache<std::string, Tagger> cache_;
 
-    mutable std::shared_mutex mu_;
+    // dirs_ + pinned_ are this cache's own state, guarded by meta_mu_. The
+    // retained per-device tagger MemPool lives in the .cpp (orthogonal to caching).
+    mutable std::shared_mutex meta_mu_;
     std::vector<std::filesystem::path> dirs_;
-    std::unordered_map<std::string, Entry> by_key_;
-    std::unordered_map<std::string, std::shared_ptr<std::mutex>> load_locks_;
     std::unordered_set<std::string> pinned_;   // "name|device" keys
 };
 

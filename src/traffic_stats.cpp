@@ -82,7 +82,17 @@ void TrafficStats::on_cancelled(TrafficKind k) {
 
 void TrafficStats::on_complete(TrafficKind k, const std::string& model,
                                int worker_index, double runtime_ms) {
-    in_flight_[kind_index(k)].fetch_sub(1, std::memory_order_relaxed);
+    // Saturating decrement of in_flight_: only the terminal completion path is
+    // currently wired (on_assigned, which increments in_flight_, is not), so a
+    // bare fetch_sub on a zero counter would wrap to SIZE_MAX and surface a
+    // garbage "in_flight" in /status. Compare-exchange down to 0 floor keeps it
+    // honest until/unless the assign path is wired symmetrically.
+    auto& inflight = in_flight_[kind_index(k)];
+    std::size_t cur = inflight.load(std::memory_order_relaxed);
+    while (cur > 0 &&
+           !inflight.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {
+        // cur reloaded by compare_exchange_weak on failure; retry.
+    }
     completed_lifetime_[kind_index(k)].fetch_add(1, std::memory_order_relaxed);
 
     const auto now = std::chrono::steady_clock::now();

@@ -460,6 +460,17 @@ int main(int argc, char** argv) {
     // through the allocator and gets exact per-allocation attribution.
     std::vector<std::size_t> per_device_free_post(cfg.devices.size(), 0);
     std::vector<std::size_t> per_device_ctx_bytes(cfg.devices.size(), 0);
+    // Capture the CUDA device index for each ENABLED position now, while
+    // cfg.devices is still alive (it is std::move'd into the Dispatcher below).
+    // On a partially-enabled box cfg.devices is a SUBSET of all CUDA devices, so
+    // the enabled-position index i (which also keys per_device_* and
+    // dispatcher.vram_registry(i)) is NOT the same as the position in the
+    // Gpus collection — Gpus::init enumerates ALL CUDA devices. This vector lets
+    // the per-card wiring loop below resolve the matching Gpu by UUID (the shared
+    // identity), never by raw position. Identical to i when every card is enabled.
+    std::vector<int> enabled_cuda_index(cfg.devices.size(), -1);
+    for (std::size_t i = 0; i < cfg.devices.size(); ++i)
+        enabled_cuda_index[i] = cfg.devices[i].index();
     for (std::size_t i = 0; i < cfg.devices.size(); ++i) {
         const auto& dev = cfg.devices[i];
         if (!dev.is_cuda()) continue;
@@ -709,8 +720,26 @@ int main(int argc, char** argv) {
     // overhead. ComponentManager already has its own cuDNN budget;
     // this exposes the same numbers at the Gpu level for
     // EvictionPlanner + status callers.
-    for (std::size_t i = 0; i < foxburrow::Gpus::instance().count(); ++i) {
-        auto& g = foxburrow::Gpus::instance()[static_cast<int>(i)];
+    // Iterate the ENABLED positions (the index i that also keys per_device_* and
+    // dispatcher.vram_registry(i)) and resolve the matching Gpu by UUID — NOT by
+    // positional index into the Gpus collection, which enumerates ALL CUDA
+    // devices and so is mis-aligned on a partially-enabled box. On a fully-enabled
+    // box enabled_cuda_index[i] == i == the Gpus position, so this is unchanged.
+    for (std::size_t i = 0; i < enabled_cuda_index.size(); ++i) {
+        std::string g_uuid;
+        try { g_uuid = foxburrow::cuda_device_uuid(enabled_cuda_index[i]); }
+        catch (const std::exception& e) {
+            spdlog::warn("per-card wiring: cuda_device_uuid({}) failed: {} — skipping",
+                         enabled_cuda_index[i], e.what());
+            continue;
+        }
+        foxburrow::Gpu* gp = foxburrow::Gpus::instance().by_uuid(g_uuid);
+        if (!gp) {
+            spdlog::warn("per-card wiring: enabled device cuda:{} ({}) not found in "
+                         "Gpus collection — skipping", enabled_cuda_index[i], g_uuid);
+            continue;
+        }
+        auto& g = *gp;
         g.start_nvml_probe();
 
         // §7.6.1 PCIe topology: per-GPU leaf width/gen (NVML, by canonical UUID) +

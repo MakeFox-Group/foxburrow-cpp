@@ -157,7 +157,13 @@ void Gpu::go_offline(std::string reason) {
     Power prev = power_.exchange(Power::Offline, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
-        offline_reason_ = std::move(reason);
+        // First reason wins: only the transition INTO Offline records the root
+        // cause. A later/concurrent go_offline (prev already Offline) is a
+        // cascade — overwriting offline_reason_ here would lose the meaningful
+        // original. error_count_/last_error_at_ still track every call.
+        if (prev != Power::Offline) {
+            offline_reason_ = std::move(reason);
+        }
         last_error_at_  = std::chrono::steady_clock::now();
     }
     error_count_.fetch_add(1, std::memory_order_acq_rel);

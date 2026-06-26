@@ -1,6 +1,7 @@
 #include "foxburrow/work_queue.hpp"
 
 #include "foxburrow/stage.hpp"
+#include "foxburrow/traffic_stats.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -442,6 +443,16 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
     std::size_t result_bytes = 0;
     EventBus* bus = nullptr;
     bool became_done = false;
+    // Per-kind TrafficStats recording fields — captured under mu_, recorded
+    // AFTER it is released (TrafficStats takes its own lock; keep it off our
+    // mu_ to avoid any lock-ordering coupling). Only populated when THIS call
+    // performed the Done transition (became_done) so each real completion is
+    // recorded exactly once.
+    bool record_traffic = false;
+    TrafficKind tk = TrafficKind::Generate;
+    std::string tk_model;
+    int tk_worker = -1;
+    double tk_runtime_ms = 0.0;
     {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
@@ -456,11 +467,42 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
         if (it->second->state() != JobState::Failed
             && it->second->state() != JobState::Cancelled) {
             it->second->set_result(std::move(result));
-            it->second->set_state(JobState::Done);
+            it->second->set_state(JobState::Done);   // stamps completed_at
             became_done = true;
+
+            // Map the JobKind to a TrafficKind. Unknown has no traffic kind →
+            // leave record_traffic false. set_state(Done) above stamped
+            // completed_at, so the wall-execution runtime is completed−started
+            // (fall back to completed−submitted if the job never reached Running,
+            // e.g. an instantly-finalised atomic).
+            const Job& j = *it->second;
+            bool kind_ok = true;
+            switch (j.kind()) {
+                case JobKind::Generate: tk = TrafficKind::Generate; break;
+                case JobKind::Upscale:  tk = TrafficKind::Upscale;  break;
+                case JobKind::Tag:      tk = TrafficKind::Tag;      break;
+                case JobKind::Bgremove: tk = TrafficKind::Bgremove; break;
+                case JobKind::Caption:  tk = TrafficKind::Caption;  break;
+                default:                kind_ok = false;            break;
+            }
+            if (kind_ok) {
+                const auto& t = j.timings();
+                const auto start = (t.started_at.time_since_epoch().count() != 0)
+                    ? t.started_at : t.submitted_at;
+                if (t.completed_at >= start) {
+                    tk_runtime_ms = std::chrono::duration<double, std::milli>(
+                        t.completed_at - start).count();
+                }
+                tk_model  = j.primary_model().label;
+                tk_worker = j.home_gpu();
+                record_traffic = true;
+            }
         }
         result_bytes = it->second->result().bytes.size();
         bus = bus_;
+    }
+    if (record_traffic) {
+        global_traffic_stats().on_complete(tk, tk_model, tk_worker, tk_runtime_ms);
     }
     if (bus && became_done) bus->publish(JobDone{id, result_bytes});
 }

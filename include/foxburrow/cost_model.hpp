@@ -103,6 +103,18 @@ inline constexpr double kZImageDitGateBpp     = 600.0;
 inline constexpr double kFlux2DitGateBpp      = 1100.0;
 inline constexpr double kEsrganGateBpp        = 4500.0;
 
+// Per-family "one kept model component" reserve the per-card pixel gate carves
+// out of total VRAM before dividing the remainder by the family Bpp. For SDXL
+// this is the resident UNet (~5 GiB, kept through denoise). Z-Image and Flux2
+// BLOCK-STREAM their DiT via the BlockPrefetcher — only a window of in-flight
+// blocks is co-resident — so the kept reserve is the STREAMED RESIDENT PEAK, not
+// the full DiT file. These mirror stage_decomposers.cpp's streamed-DiT
+// feasibility sizing (kFlux2DitStreamPeakBytes) so the placement gate and the
+// stage feasibility math agree on what a Z-Image/Flux2 job actually occupies.
+inline constexpr std::size_t kSdxlUnetReserveBytes  = 5100ull * 1024 * 1024; // == ComponentSizes::unet_bytes
+inline constexpr std::size_t kZImageDitReserveBytes = 1057ull * 1024 * 1024; // resident DiT weights (not streamed)
+inline constexpr std::size_t kFlux2DitReserveBytes  = 3400ull * 1024 * 1024; // klein-9b streamed resident peak
+
 }  // namespace vram_coeff
 
 // Canonical key for caching measurements / formula results. Each Stage

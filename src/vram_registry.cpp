@@ -81,22 +81,6 @@ double score_entry(const VRAMRegistry::Entry& e,
          * reload_cost_factor(e.bytes);
 }
 
-// Physical pool footprint (reserved_bytes) the caching allocator currently
-// holds from the driver on this device — the REAL bytes that any new
-// allocation must coexist with. This is the Honest-Ledger admission
-// denominator: unlike the registry's resident_bytes_ sum it includes EVERY
-// live byte (registered components, cuBLAS/cuDNN workspace, cross-stage
-// intermediates, even a leaked module's storage), so admission can never
-// over-promise VRAM that is physically gone. getDeviceStats is per-process
-// exact and index-parameterised (no current-device requirement).
-std::size_t device_pool_bytes(torch::Device dev) {
-    if (!dev.is_cuda()) return 0;
-    try {
-        auto s = c10::cuda::CUDACachingAllocator::getDeviceStats(dev.index());
-        return static_cast<std::size_t>(s.reserved_bytes[0].current);
-    } catch (...) { return 0; }
-}
-
 // Live bytes (allocated_bytes) the caching allocator has handed to tensors on
 // this device. Unlike pool (reserved_bytes), this drops IMMEDIATELY when a
 // tensor's last reference is released — no emptyCache required. The
@@ -110,6 +94,33 @@ std::size_t device_live_bytes(torch::Device dev) {
         auto s = c10::cuda::CUDACachingAllocator::getDeviceStats(dev.index());
         return static_cast<std::size_t>(s.allocated_bytes[0].current);
     } catch (...) { return 0; }
+}
+
+// Combined pool+live read from ONE getDeviceStats call.
+//   pool = reserved_bytes: the physical pool footprint the caching allocator
+//          currently holds from the driver — the REAL bytes any new allocation
+//          must coexist with (the Honest-Ledger admission denominator; includes
+//          registered components, cuBLAS/cuDNN workspace, cross-stage
+//          intermediates, even a leaked module's storage).
+//   live = allocated_bytes: bytes handed to live tensors; drops IMMEDIATELY on a
+//          tensor's last-ref release (no emptyCache required).
+// These two are almost always needed together (available_bytes,
+// cached_available_bytes, the admission/aux reclaim steps), and getDeviceStats is
+// a non-trivial per-process aggregate walk — calling it twice for the same struct
+// is pure waste. Byte-identical to two separate calls (same struct, two fields),
+// only cheaper and atomic (both fields come from one snapshot, so a concurrent
+// alloc can't slip between the pool and live reads). getDeviceStats is per-process
+// exact and index-parameterised (no current-device requirement).
+struct PoolLive { std::size_t pool = 0; std::size_t live = 0; };
+PoolLive device_pool_live_bytes(torch::Device dev) {
+    PoolLive pl;
+    if (!dev.is_cuda()) return pl;
+    try {
+        auto s = c10::cuda::CUDACachingAllocator::getDeviceStats(dev.index());
+        pl.pool = static_cast<std::size_t>(s.reserved_bytes[0].current);
+        pl.live = static_cast<std::size_t>(s.allocated_bytes[0].current);
+    } catch (...) { /* leave zero — callers fall back to the pool view */ }
+    return pl;
 }
 
 // Driver-visible FREE bytes on this device via cudaMemGetInfo — the ONLY view
@@ -1068,8 +1079,9 @@ std::size_t VRAMRegistry::available_bytes() const {
     // prefetch landing event recorded against an OLDER generation stays held until
     // a poll has actually re-observed its landed bytes (closes the D1 OOM window).
     honest_floor::poll_generation().bump();
-    const std::size_t pool     = device_pool_bytes(device_);
-    const std::size_t live     = device_live_bytes(device_);
+    const PoolLive pl          = device_pool_live_bytes(device_);
+    const std::size_t pool     = pl.pool;
+    const std::size_t live     = pl.live;
     const int inflight = inflight_.load(std::memory_order_relaxed);
 
     std::shared_lock lk(mu_);
@@ -1132,8 +1144,9 @@ std::size_t VRAMRegistry::cached_available_bytes() const {
     // syscall) — for the scheduler's per-candidate first-pass ranking + the
     // placement-time DEFER pre-check. The winning card is re-checked fresh.
     const std::size_t drv_free = drv_free_cached_bytes_.load(std::memory_order_relaxed);
-    const std::size_t pool = device_pool_bytes(device_);
-    const std::size_t live = device_live_bytes(device_);
+    const PoolLive pl = device_pool_live_bytes(device_);
+    const std::size_t pool = pl.pool;
+    const std::size_t live = pl.live;
     std::shared_lock lk(mu_);
     if (budget_bytes_ == 0) return SIZE_MAX;
     const int inflight = inflight_.load(std::memory_order_relaxed);
@@ -1274,9 +1287,8 @@ AdmissionResult VRAMRegistry::admit_activation(
         // co-located sibling's about-to-be-reused pool is never stolen). No weight
         // is touched; this just realizes fragmented free pool as physical room.
         if (inflight_.load(std::memory_order_relaxed) == 0) {
-            const std::size_t pool = device_pool_bytes(device_);
-            const std::size_t live = device_live_bytes(device_);
-            const std::size_t cached_free = (pool > live) ? (pool - live) : 0;
+            const PoolLive pl = device_pool_live_bytes(device_);
+            const std::size_t cached_free = (pl.pool > pl.live) ? (pl.pool - pl.live) : 0;
             if (cached_free >= kEmptyCacheMinReclaim) {
                 c10::cuda::CUDAGuard g(device_);
                 c10::cuda::CUDACachingAllocator::emptyCache();
@@ -1364,8 +1376,9 @@ AdmissionResult VRAMRegistry::admit_activation(
             { std::shared_lock lk(mu_); held = reserved_bytes_ + pinned_workspace_bytes_; }
             const std::size_t phys_room = (drv > held) ? (drv - held) : 0;
             if (room_needed > phys_room) {
-                const std::size_t pool = device_pool_bytes(device_);
-                const std::size_t live = device_live_bytes(device_);
+                const PoolLive pl = device_pool_live_bytes(device_);
+                const std::size_t pool = pl.pool;
+                const std::size_t live = pl.live;
                 if (pool > live && (pool - live) >= kEmptyCacheMinReclaim) {
                     spdlog::info("[{}] vram-registry: defrag — physical {:.1f} MiB < "
                                  "needed {:.1f} MiB; returning {:.1f} MiB cached-free "
@@ -1429,9 +1442,8 @@ VRAMReservation VRAMRegistry::reserve_aux(
     if (bytes > avail) {
         // Reclaim our own cached-free first (single-occupant), then evict.
         if (inflight_.load(std::memory_order_relaxed) == 0) {
-            const std::size_t pool = device_pool_bytes(device_);
-            const std::size_t live = device_live_bytes(device_);
-            const std::size_t cached_free = (pool > live) ? (pool - live) : 0;
+            const PoolLive pl = device_pool_live_bytes(device_);
+            const std::size_t cached_free = (pl.pool > pl.live) ? (pl.pool - pl.live) : 0;
             if (cached_free >= g_emptycache_min_reclaim.load(std::memory_order_relaxed)) {
                 c10::cuda::CUDAGuard g(device_);
                 c10::cuda::CUDACachingAllocator::emptyCache();

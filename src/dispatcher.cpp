@@ -476,11 +476,26 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
     std::function<bool(torch::Device)> is_resident,
     std::optional<torch::Device> preferred_local) const
 {
-    auto free_on = [](torch::Device d) -> std::size_t {
+    // Honest-floor physical free per device. cudaMemGetInfo is a fresh physical
+    // query so off-ledger usage from OTHER processes is caught — this is
+    // INTENTIONALLY re-sampled on every find_placement_for invocation (the
+    // freshness-per-DECISION contract). The only optimization is collapsing
+    // duplicate samples WITHIN this one call: the per-call cache below queries each
+    // device at most ONCE even if several candidates resolve to it, instead of a
+    // cudaMemGetInfo (sync + driver call) per candidate. The cache is a local —
+    // it is born and dies inside this single decision, so the next placement
+    // decision re-queries from scratch.
+    std::unordered_map<int, std::size_t> free_cache;
+    auto free_on = [&free_cache](torch::Device d) -> std::size_t {
         if (!d.is_cuda()) return SIZE_MAX;
-        c10::cuda::CUDAGuard guard(d);
+        const int di = d.index();
+        if (auto it = free_cache.find(di); it != free_cache.end()) return it->second;
         std::size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
+        {
+            c10::cuda::CUDAGuard guard(d);
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) free_b = 0;
+        }
+        free_cache.emplace(di, free_b);
         return free_b;
     };
 

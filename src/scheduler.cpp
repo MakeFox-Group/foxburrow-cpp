@@ -318,27 +318,64 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
 
     // Per-card pixel ceiling — SAME basis as the submit-time wont_fit gate
     // (Dispatcher::pixel_limits): output pixels a GPU can host after full
-    // eviction (minus pinned), keeping ONE resident UNet. Mirrored per-card so
-    // placement and admission agree — a job the submit gate accepted (it fits
-    // the biggest card) is always placeable on that card (no deadlock).
+    // eviction (minus pinned), keeping ONE resident model component. PER-FAMILY:
+    // a Z-Image / Flux2 job must be sized with the DiT Bpp + the DiT resident
+    // reserve, NOT SDXL's UNet Bpp + 5 GiB UNet reserve — applying SDXL's
+    // ~5 GiB carve-out and 1280 Bpp to a streamed-DiT job under-counted the
+    // pixels a card could host and falsely hard-skipped cards that fit (an
+    // own-family deadlock on small cards). The family is read once from the
+    // stage op_tag prefix; the resident-component match + the keep-reserve +
+    // the Bpp all switch together. Mirrors stage_decomposers.cpp's per-family
+    // streamed-DiT feasibility sizing so the gate and stage math agree.
+    //
+    //   family       keep-reserve component            Bpp
+    //   sdxl         resident UNet (or 5 GiB fallback)  kSdxlUnetGateBpp
+    //   zimage       resident s3_dit (or fallback)      kZImageDitGateBpp
+    //   flux2        streamed DiT peak (flux2_dit)      kFlux2DitGateBpp
+    enum class GateFam { Sdxl, ZImage, Flux2 };
+    const GateFam gate_fam =
+        (sch.op_tag.rfind("zimage_", 0) == 0) ? GateFam::ZImage
+      : (sch.op_tag.rfind("flux2_", 0)  == 0) ? GateFam::Flux2
+                                              : GateFam::Sdxl;
+    const char* keep_family =
+        (gate_fam == GateFam::ZImage) ? "zimage"
+      : (gate_fam == GateFam::Flux2)  ? "flux2"
+                                      : "sdxl";
+    const char* keep_subkind =
+        (gate_fam == GateFam::ZImage) ? "s3_dit"
+      : (gate_fam == GateFam::Flux2)  ? "flux2_dit"
+                                      : "unet";
+    const std::size_t keep_fallback =
+        (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitReserveBytes
+      : (gate_fam == GateFam::Flux2)  ? vram_coeff::kFlux2DitReserveBytes
+                                      : vram_coeff::kSdxlUnetReserveBytes;
+    const double gate_bpp =
+        (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitGateBpp
+      : (gate_fam == GateFam::Flux2)  ? vram_coeff::kFlux2DitGateBpp
+                                      : vram_coeff::kSdxlUnetGateBpp;
     auto gpu_pixel_capacity = [&](int idx) -> std::size_t {
         auto& gg = gpus[idx];
         auto* reg = vram_registry_for(gg.device());
         if (!reg) return SIZE_MAX;                 // unconfigured → no gate
         const std::size_t total = reg->total_vram();
         if (total == 0) return SIZE_MAX;
-        std::size_t unet_reserve = 0;
+        std::size_t keep_reserve = 0;
         std::size_t pinned = reg->pinned_workspace_bytes();
         for (const auto& e : reg->snapshot()) {
-            if (e.family == "sdxl" && e.subkind == "unet")
-                unet_reserve = std::max(unet_reserve, e.bytes);
+            // For Flux2 the DiT is block-streamed (resident bytes << file), so the
+            // streamed-peak constant is the right keep-reserve — don't ratchet it
+            // up from the (small) resident window. For SDXL/Z-Image the DiT/UNet is
+            // fully resident, so the real resident bytes are the truth when present.
+            if (gate_fam != GateFam::Flux2
+                && e.family == keep_family && e.subkind == keep_subkind)
+                keep_reserve = std::max(keep_reserve, e.bytes);
             if (e.pinned) pinned += e.bytes;
         }
-        if (unet_reserve == 0) unet_reserve = ComponentSizes::unet_bytes;
-        const std::size_t fixed = gg.reserved_vram_bytes() + unet_reserve + pinned;
+        if (keep_reserve == 0) keep_reserve = keep_fallback;
+        const std::size_t fixed = gg.reserved_vram_bytes() + keep_reserve + pinned;
         if (total <= fixed) return 0;
         return static_cast<std::size_t>(
-            static_cast<double>(total - fixed) / vram_coeff::kSdxlUnetGateBpp);
+            static_cast<double>(total - fixed) / gate_bpp);
     };
     // A pixel-bounded job is placed ONLY on a GPU big enough to host it; a
     // too-small GPU is hard-skipped (never OOM'd). output_pixels==0 (text

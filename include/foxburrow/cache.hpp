@@ -250,6 +250,26 @@ public:
         return nullptr;
     }
 
+    // Drop a single entry by key — symmetric with get_if_present. Fires on_evict
+    // out-of-lock for the erased path; no-op if absent. External shared_ptr
+    // holders keep the value alive until their last reference dies. For an
+    // authoritative external owner (e.g. a VRAMRegistry unload hook that has
+    // freed the underlying GPU module) that must also drop the cache's handle.
+    void erase(const std::filesystem::path& path) {
+        const auto key = std::filesystem::weakly_canonical(path).string();
+        std::filesystem::path evicted;
+        {
+            std::lock_guard lock(mu_);
+            auto it = entries_.find(key);
+            if (it == entries_.end()) return;
+            evicted = it->second.path;
+            resident_bytes_ -= it->second.size_bytes;
+            lru_.erase(it->second.lru_it);
+            entries_.erase(it);
+        }
+        fire_on_evict_out_of_lock({evicted});
+    }
+
     // Drop entries down to budget. Useful for `set_max_bytes` and any
     // external pressure-driven eviction.
     void trim_to_budget() {

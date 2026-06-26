@@ -69,6 +69,14 @@ private:
     std::unordered_map<std::string, UpscalerSlot> by_key_;
     // Set of pinned "name|device" keys.
     std::unordered_set<std::string> pinned_;
+
+    // Per-key single-flight: serializes concurrent COLD loads of the same
+    // (name|device) key so two callers don't both build_rrdbnet + register_entry
+    // (two registry tokens for one model; the 2nd emplace no-ops, leaking the
+    // slot's GPU net + token). by_key_ stays the source of truth — this only
+    // bounds duplicate cold builds; the key space (models × devices) is small.
+    mutable std::mutex load_mu_;
+    std::unordered_map<std::string, std::shared_ptr<std::mutex>> load_locks_;
 };
 
 // Process-global singleton accessor.

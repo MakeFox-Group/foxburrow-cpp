@@ -114,6 +114,24 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
 
     const std::string k = key_of(name, device);
 
+    // Single-flight: serialize concurrent cold loads of THIS key, then re-check
+    // by_key_ (another thread may have published while we waited for the lock).
+    // Without this, two cold get_slot(name,dev) both build + both register_entry
+    // (double token) and the 2nd emplace below no-ops, leaking a GPU net + token.
+    std::shared_ptr<std::mutex> load_lock;
+    {
+        std::lock_guard llg(load_mu_);
+        auto& m = load_locks_[k];
+        if (!m) m = std::make_shared<std::mutex>();
+        load_lock = m;
+    }
+    std::lock_guard load_guard(*load_lock);
+    {
+        std::shared_lock rl(mu_);
+        auto it = by_key_.find(k);
+        if (it != by_key_.end()) return it->second;
+    }
+
     // Time the cold ESRGAN load as its own LOAD_ESRGAN row so it's not folded into the ESRGAN stage.
     // No-op outside a stage run (e.g. prewarm); on the stage thread when the op_esrgan stage loads it.
     ComponentLoadScope load_scope(StageKind::LOAD_ESRGAN, name);

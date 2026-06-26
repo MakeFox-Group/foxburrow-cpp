@@ -171,7 +171,13 @@ public:
                 {
                     std::unique_lock wl(mu_);
                     auto it = by_key_.find(k);
-                    if (it == by_key_.end()) return true;   // already gone — safe to erase
+                    if (it == by_key_.end()) return false;  // not yet in by_key_ → we are inside the
+                        // register_entry()→by_key_ publish window (the Entry was registered just above,
+                        // the cache insert below hasn't run yet). DECLINE: if we returned true here the
+                        // registry would debit our bytes + drop the token while the module is becoming
+                        // resident → an off-ledger immortal module. The hook fires once per entry, so a
+                        // genuine post-erase double-call can't reach here. (Matches the aux caches'
+                        // decline-on-absent contract.)
                     if (it->second.model.ptr().use_count() > 1) return false;  // still shared
                     by_key_.erase(it);   // last cache ref dropped → the module frees
                 }

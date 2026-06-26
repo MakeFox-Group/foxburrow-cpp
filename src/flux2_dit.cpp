@@ -525,6 +525,23 @@ void Flux2DiTImpl::stream_unload_block(torch::nn::Module& block) {
 // immediately before its forward and unloaded immediately after. This is the
 // exact loop the pipeline used to run as Impl::dit_forward_streamed; the module
 // now drives it off its own streamer_ (file/device/dtype) and params_.
+// FINDING E: compute the step-INVARIANT inputs once. txt_in(ctx) and the two
+// RoPE embeds depend only on ctx / x_ids / ctx_ids — constant across a denoise
+// loop. Pulling them here lets the pipeline hoist them out of the per-step loop;
+// the math is byte-identical to computing them inline every step.
+Flux2DiTImpl::StreamedPrecompute Flux2DiTImpl::precompute_streamed(
+    const torch::Tensor& x_ids,
+    const torch::Tensor& ctx,
+    const torch::Tensor& ctx_ids)
+{
+    StreamedPrecompute pre;
+    pre.num_txt = ctx.size(1);
+    pre.txt     = txt_in->forward(ctx);
+    pre.pe_x    = pe_embedder.forward(x_ids);
+    pre.pe_ctx  = pe_embedder.forward(ctx_ids);
+    return pre;
+}
+
 torch::Tensor Flux2DiTImpl::forward_streamed(
     const torch::Tensor& x,
     const torch::Tensor& x_ids,
@@ -533,9 +550,21 @@ torch::Tensor Flux2DiTImpl::forward_streamed(
     const torch::Tensor& ctx_ids,
     const torch::Tensor& guidance)
 {
+    // Byte-identical legacy entry: precompute the step-invariant tensors in the
+    // SAME order they were computed inline before, then run the per-step body.
+    auto pre = precompute_streamed(x_ids, ctx, ctx_ids);
+    return forward_streamed(x, timesteps, guidance, pre);
+}
+
+torch::Tensor Flux2DiTImpl::forward_streamed(
+    const torch::Tensor& x,
+    const torch::Tensor& timesteps,
+    const torch::Tensor& guidance,
+    const StreamedPrecompute& pre)
+{
     TORCH_CHECK(streamer_.enabled(),
                 "Flux2DiT::forward_streamed called without a streaming source");
-    const int64_t num_txt = ctx.size(1);
+    const int64_t num_txt = pre.num_txt;
     auto time_emb = timestep_embedding(timesteps, 256);
     auto vec = time_in->forward(time_emb);
     if (params_.use_guidance_embed) {
@@ -547,19 +576,24 @@ torch::Tensor Flux2DiTImpl::forward_streamed(
     auto mod_sgl = single_stream_modulation->forward(vec).first;
 
     auto img = img_in->forward(x);
-    auto txt = txt_in->forward(ctx);
-    auto pe_x   = pe_embedder.forward(x_ids);
-    auto pe_ctx = pe_embedder.forward(ctx_ids);
+    const auto& txt    = pre.txt;
+    const auto& pe_x   = pre.pe_x;
+    const auto& pe_ctx = pre.pe_ctx;
 
+    // txt is mutated by the double-stream blocks below (r.second). Work on a
+    // shallow copy of the precomputed handle so the per-step loop never
+    // clobbers the hoisted constant (the original inline code computed a fresh
+    // txt each step; this preserves that semantics while sharing the compute).
+    auto txt_run = txt;
     for (size_t i = 0; i < double_blocks->size(); ++i) {
         auto* blk = double_blocks[i]->as<DoubleStreamBlockImpl>();
         const std::string prefix = "double_blocks." + std::to_string(i) + ".";
         stream_load_block(*blk, prefix);
-        auto r = blk->forward(img, txt, pe_x, pe_ctx, mod_img, mod_txt);
-        img = r.first; txt = r.second;
+        auto r = blk->forward(img, txt_run, pe_x, pe_ctx, mod_img, mod_txt);
+        img = r.first; txt_run = r.second;
         stream_unload_block(*blk);
     }
-    auto stream = torch::cat({txt, img}, /*dim=*/1);
+    auto stream = torch::cat({txt_run, img}, /*dim=*/1);
     auto pe_full = torch::cat({pe_ctx, pe_x}, /*dim=*/2);
     for (size_t i = 0; i < single_blocks->size(); ++i) {
         auto* blk = single_blocks[i]->as<SingleStreamBlockImpl>();

@@ -453,6 +453,28 @@ struct Flux2DiTImpl : torch::nn::Cloneable<Flux2DiTImpl> {
                                    const torch::Tensor& ctx_ids,
                                    const torch::Tensor& guidance);
 
+    // FINDING E: step-INVARIANT inputs to forward_streamed(). In a rectified-flow
+    // denoise loop only `x` (the latent) and `timesteps` change per step; `ctx`,
+    // `x_ids`, `ctx_ids` are fixed for the whole loop. The text projection
+    // (txt_in->forward(ctx)) and the RoPE positional embeds (pe_embedder over
+    // x_ids / ctx_ids) therefore yield the identical tensors every step. This
+    // bundle lets the caller compute them ONCE (precompute_streamed) and feed
+    // them to the per-step overload below — byte-identical (same ops, same
+    // inputs, same order; only the call site moves out of the loop).
+    struct StreamedPrecompute {
+        torch::Tensor txt;     // txt_in->forward(ctx)
+        torch::Tensor pe_x;    // pe_embedder.forward(x_ids)
+        torch::Tensor pe_ctx;  // pe_embedder.forward(ctx_ids)
+        int64_t       num_txt = 0;
+    };
+    StreamedPrecompute precompute_streamed(const torch::Tensor& x_ids,
+                                           const torch::Tensor& ctx,
+                                           const torch::Tensor& ctx_ids);
+    torch::Tensor forward_streamed(const torch::Tensor& x,
+                                   const torch::Tensor& timesteps,
+                                   const torch::Tensor& guidance,
+                                   const StreamedPrecompute& pre);
+
     // Install a streaming source. When set, forward_streamed() streams block
     // weights in/out around each block forward instead of holding them resident.
     void set_streaming_source(Flux2DiTStreamingSource src) {

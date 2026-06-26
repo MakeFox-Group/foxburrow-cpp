@@ -81,14 +81,21 @@ inline constexpr double kEsrganSeedBpp        = 4500.0;  // per OUTPUT pixel
 // Z-Image still hits the flux-VAE tiling-degradation >1152² — a real tile/gate
 // fix is needed before Z-Image high-res is production-quality.
 inline constexpr double kFluxVaeDecodeSeedBpp = 5300.0;  // Z-Image VAE, per image pixel
-// Flux2 VAE decode seed — SEPARATE from the Z-Image constant. At full frame the
-// 4500 B/px Z-Image value yields ~18 GiB on a 2048² Flux2 output: an
-// impossible-to-satisfy cold admission that evicted the whole card on every
-// cold Flux2 job (caught only by the runner backstop → ~200 recovered OOMs on
-// the live daemon). Flux2's VAE decode tiles and its real peak is far smaller;
-// 1400 B/px is a measured-conservative seed StagePeakMeter overrides after the
-// first run. The reserve-site budget clamp is the belt-and-suspenders.
-inline constexpr double kFlux2VaeDecodeSeedBpp = 1400.0;
+// Flux2 VAE decode seed — SEPARATE from the Z-Image constant, but the SAME
+// magnitude because it is the SAME problem. AUDIT-CORRECTED: Flux2VAEImpl::decode
+// (flux2_vae.cpp) runs the decoder WHOLE-IMAGE — it does NOT tile. The prior
+// 1400 B/px seed was justified by a "Flux2's VAE decode tiles" comment that was
+// simply false, so it UNDER-reserved at hi-res and a large untiled decode OOM'd.
+// Because the decode is untiled, the seed must scale with the FULL H*W footprint
+// (the reserve site already multiplies by req.width*req.height — full frame, no
+// tile divisor). This is the SAME flux-family VAE topology as Z-Image's untiled
+// decode (ch=128, ch_mult=[1,2,4,4]) which MEASURED ~5090 B/px on a real
+// high-res decode; the Flux2 decoder is if anything slightly heavier (3 res
+// blocks/level vs 2). 5300 B/px = that measured value + ~4% — a guaranteed
+// over-estimate StagePeakMeter ratchets down after the first real run. This is a
+// RESERVATION-ONLY change: decode pixels are untouched (no tiling added); only
+// the reserved byte estimate now matches the real untiled footprint.
+inline constexpr double kFlux2VaeDecodeSeedBpp = 5300.0;
 
 // Capability/placement gate coefficients (steady-state).
 inline constexpr double kSdxlUnetGateBpp      = 1280.0;  // 600 MiB / (640×768)

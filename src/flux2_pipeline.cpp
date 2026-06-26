@@ -42,6 +42,21 @@ namespace {
 constexpr int kMaxLength      = 512;
 constexpr int kVaeStride      = 16;   // 8× conv downsample × 2 patch shuffle
 constexpr int kInChannels     = 128;  // DiT in_channels = 32 × 2×2
+
+// FINDING D: width/height MUST be a multiple of kVaeStride (16). Every spatial
+// derivation below is `req.height / kVaeStride` — integer truncation that
+// silently floors a non-/16 request (e.g. 1020 -> 1008px) with no signal.
+// Validate explicitly so an invalid size is a loud error instead of a quiet
+// pixel drop. For already-/16 inputs (1024, 1536, ...) this is a pure no-op,
+// so output stays byte-identical for every valid size.
+inline void check_stride_aligned(int width, int height) {
+    TORCH_CHECK(width  > 0 && width  % kVaeStride == 0,
+        "Flux2: width must be a positive multiple of ", kVaeStride,
+        " (got ", width, ")");
+    TORCH_CHECK(height > 0 && height % kVaeStride == 0,
+        "Flux2: height must be a positive multiple of ", kVaeStride,
+        " (got ", height, ")");
+}
 constexpr int kQwenLayer1     = 8;    // HF hidden_states[9]  (0-idx)
 constexpr int kQwenLayer2     = 17;
 constexpr int kQwenLayer3     = 26;
@@ -438,10 +453,28 @@ struct Flux2Pipeline::Impl {
         return dit->forward_streamed(x, x_ids, t_in, ctx_in, ctx_ids, guidance);
     }
 
+    // FINDING E: precompute the step-invariant DiT inputs (txt projection +
+    // RoPE embeds) ONCE before the denoise loop. Identical math to the inline
+    // path; only hoisted out of the per-step loop.
+    Flux2DiTImpl::StreamedPrecompute dit_precompute_streamed(
+        const torch::Tensor& x_ids, const torch::Tensor& ctx_in,
+        const torch::Tensor& ctx_ids)
+    {
+        return dit->precompute_streamed(x_ids, ctx_in, ctx_ids);
+    }
+    torch::Tensor dit_forward_streamed_step(
+        const torch::Tensor& x, const torch::Tensor& t_in,
+        const torch::Tensor& guidance,
+        const Flux2DiTImpl::StreamedPrecompute& pre)
+    {
+        return dit->forward_streamed(x, t_in, guidance, pre);
+    }
+
     // ---- End-to-end generate ----
     GeneratedImage generate(const GenerateParams& req) {
         c10::cuda::CUDAGuard g(device);
         torch::NoGradGuard ng;
+        check_stride_aligned(req.width, req.height);   // FINDING D
         // Resolve the seed once. -1 means "pick a random seed" (A1111
         // convention). Any other value — including negative ints from the
         // bot's signed-int32 GetRandomInt32 — is a valid seed and must
@@ -490,16 +523,17 @@ struct Flux2Pipeline::Impl {
 
         // ---- DiT sample ----
         load_dit();
-        Klein9BParams params;
         auto img_lat = noise;
         auto guidance = torch::Tensor{};   // klein 9b: use_guidance_embed=false
+        // FINDING E: txt projection + RoPE embeds depend only on ctx/img_ids/
+        // txt_ids — constant across the loop. Hoist them out (byte-identical).
+        auto pre = dit_precompute_streamed(img_ids, ctx, txt_ids);
         for (int step = 0; step < steps; ++step) {
             const double t_curr = schedule[step];
             const double t_prev = schedule[step + 1];
             auto t_vec = torch::full({1}, t_curr,
                 torch::TensorOptions().dtype(inference_dtype).device(device));
-            auto pred = dit_forward_streamed(
-                img_lat, img_ids, t_vec, ctx, txt_ids, guidance, params);
+            auto pred = dit_forward_streamed_step(img_lat, t_vec, guidance, pre);
             img_lat = img_lat + (t_prev - t_curr) * pred;
         }
 
@@ -596,15 +630,21 @@ torch::Tensor Flux2Pipeline::stage_init_latent(const GenerateParams& req)
     c10::cuda::CUDAGuard g(impl_->device);
     torch::NoGradGuard ng;
     const auto device = impl_->device;
+    check_stride_aligned(req.width, req.height);   // FINDING D
     int64_t effective_seed = req.seed;
     if (effective_seed == -1) {
         std::random_device rd;
         effective_seed = (static_cast<int64_t>(rd()) << 32) | rd();
         if (effective_seed < 0) effective_seed = -effective_seed;
     }
-    torch::manual_seed(static_cast<uint64_t>(effective_seed));
-    if (device.is_cuda()) torch::cuda::manual_seed(
-        static_cast<uint64_t>(effective_seed));
+    // audit (FINDING A): do NOT seed the process-global torch RNG here. The
+    // init noise below is drawn from the per-call `gen` (make_job_generator →
+    // torch::randn(shape, gen, opts)); the global generator is never read on
+    // this path. The manual_seed/cuda::manual_seed that used to live here only
+    // mutated process-global RNG state, so two concurrent Flux2 jobs raced on
+    // it. Removing it is byte-identical for any single job (nothing consumed
+    // that state) and eliminates the cross-job race. Mirrors the monolithic
+    // generate() path, which already dropped the global seeding.
     const int Hlat = req.height / kVaeStride;
     const int Wlat = req.width  / kVaeStride;
     const int L_img = Hlat * Wlat;
@@ -646,16 +686,18 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     auto txt_ids = make_txt_ids(/*B=*/1, kMaxLength, device);
     const int steps = std::max(1, req.steps > 0 ? req.steps : 4);
     auto schedule = get_schedule(steps, L_img);
-    Klein9BParams params;
     auto img_lat = init_noise;
     auto guidance = torch::Tensor{};
+    // FINDING E: hoist the step-invariant txt projection + RoPE embeds out of
+    // the denoise loop (byte-identical to the inline per-step computation).
+    auto pre = impl_->dit_precompute_streamed(img_ids, text_ctx, txt_ids);
     for (int step = 0; step < steps; ++step) {
         const double t_curr = schedule[step];
         const double t_prev = schedule[step + 1];
         auto t_vec = torch::full({1}, t_curr,
             torch::TensorOptions().dtype(impl_->inference_dtype).device(device));
-        auto pred = impl_->dit_forward_streamed(
-            img_lat, img_ids, t_vec, text_ctx, txt_ids, guidance, params);
+        auto pred = impl_->dit_forward_streamed_step(
+            img_lat, t_vec, guidance, pre);
         img_lat = img_lat + (t_prev - t_curr) * pred;
     }
     return img_lat;

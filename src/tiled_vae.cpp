@@ -166,11 +166,20 @@ torch::Tensor tiled_vae_decode(AutoencoderKL& vae, const torch::Tensor& z,
 
 torch::Tensor tiled_vae_decode(FluxAutoencoderKL& vae, const torch::Tensor& z,
                                int tile_size, int overlap, int tile_batch) {
-    auto dev = vae->parameters().begin()->device();
+    auto params = vae->parameters();   // keep the vector alive
+    auto dev = params.front().device();
+    auto dt  = params.front().scalar_type();   // use the VAE's REAL dtype, not a
+                                               // hardcoded kFloat. The Z-Image/Flux
+                                               // VAE loads fp32 today (zimage_vae_cache
+                                               // .get(..., c10::kFloat, ...)), so dt ==
+                                               // kFloat here and the result is
+                                               // byte-identical; this just stops the
+                                               // tiled path silently forcing fp32 if the
+                                               // VAE is ever loaded at another dtype.
     return tiled_vae_decode_impl(
         z, tile_size, overlap,
         [&](const torch::Tensor& t) { return vae->decode(t); },
-        dev, tile_batch);
+        dev, tile_batch, dt);
 }
 
 torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img,

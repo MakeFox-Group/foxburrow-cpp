@@ -260,18 +260,19 @@ std::string JoyCaption::caption_from_tensor(
 
     // Per-call generator so CUDA multinomial is deterministic when the caller
     // asks for it WITHOUT touching the global default generator — two captions
-    // can run concurrently on this shared (immutable) instance. A negative seed
-    // means nondeterministic: a fresh generator with a random seed.
+    // can run concurrently on this shared (immutable) instance. ONLY seed == -1
+    // is the random sentinel; every other value (including other negatives) is a
+    // valid signed seed, reinterpreted into uint64 exactly like the other pipes.
     std::optional<at::Generator> gen;
     if (device_.is_cuda()) {
         auto g = at::cuda::detail::createCUDAGenerator(device_.index());
-        if (opts.seed >= 0) g.set_current_seed(static_cast<uint64_t>(opts.seed));
-        else                g.seed();   // random nondeterministic seed
+        if (opts.seed != -1) g.set_current_seed(static_cast<uint64_t>(opts.seed));
+        else                 g.seed();   // random nondeterministic seed
         gen = g;
     } else {
         auto g = at::detail::createCPUGenerator();
-        if (opts.seed >= 0) g.set_current_seed(static_cast<uint64_t>(opts.seed));
-        else                g.seed();
+        if (opts.seed != -1) g.set_current_seed(static_cast<uint64_t>(opts.seed));
+        else                 g.seed();
         gen = g;
     }
 

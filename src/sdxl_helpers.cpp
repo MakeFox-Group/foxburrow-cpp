@@ -457,7 +457,7 @@ EsrganResult sdxl_esrgan_upscale(
     const int up_tile_batch = std::max(1, tile_batch);
     const int auto_tile = pick_rrdbnet_tile_size(
         net->scale_, img_h, img_w, up_tile_batch,
-        esrgan_budget, /*tile_pad=*/10);
+        esrgan_budget, /*tile_pad=*/10, net->num_feat_);
     RrdbnetTiledOptions up_opts;
     up_opts.tile_size     = auto_tile;
     up_opts.tile_pad      = 10;

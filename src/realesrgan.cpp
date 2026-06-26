@@ -66,7 +66,7 @@ torch::Tensor pixel_unshuffle(const torch::Tensor& x, int scale) {
 
 RRDBNetImpl::RRDBNetImpl(int scale, int num_in_ch, int num_out_ch,
                          int num_feat, int num_block, int num_grow_ch)
-    : scale_(scale)
+    : scale_(scale), num_feat_(num_feat)
 {
     // The first conv sees pre-unshuffled channels for scale=2.
     int conv_first_in = num_in_ch;
@@ -162,6 +162,12 @@ RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path) {
     else throw std::runtime_error("rrdbnet: unexpected conv_first in-channels " +
                                   std::to_string(in_ch));
 
+    // num_feat = conv_first out-channels. The standard x2/x4plus is 64, but
+    // compact/anime RRDBNet variants use a different width — read it from the
+    // weights so the VRAM estimate budgets the real channel count (audit: the
+    // tile picker used to assume 64 unconditionally).
+    const int num_feat = static_cast<int>(it->second.size(0));
+
     // num_block from highest body.N
     int num_block = 0;
     for (const auto& [k, _] : sd) {
@@ -173,11 +179,11 @@ RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path) {
     }
     if (num_block == 0) num_block = 23;
 
-    spdlog::info("RRDBNet: loading {} (scale={}, num_block={}, params={})",
-                 path.filename().string(), scale, num_block, sd.size());
+    spdlog::info("RRDBNet: loading {} (scale={}, num_feat={}, num_block={}, params={})",
+                 path.filename().string(), scale, num_feat, num_block, sd.size());
 
     auto net = RRDBNet(scale, /*num_in_ch=*/3, /*num_out_ch=*/3,
-                       /*num_feat=*/64, num_block, /*num_grow_ch=*/32);
+                       num_feat, num_block, /*num_grow_ch=*/32);
 
     // Copy weights into the freshly-constructed module by name. We didn't go
     // through ComponentManager — this is a small standalone net.
@@ -354,12 +360,12 @@ std::size_t estimate_rrdbnet_peak_bytes(int tile_in, int batch, int scale,
 {
     // RRDBNet's TRUE peak is the conv5 concat (num_feat + 4*num_grow_ch = 192 ch for the default
     // 64/32 config) at the UN-upsampled tile resolution. We model it with an equivalent calibrated
-    // PROXY — internal_ch (= num_feat = 64) channels at the post-upsample
-    // [batch, ch, scale*tile, scale*tile] shape — and let kFudge absorb the difference plus
-    // input/output liveness and cuDNN 3×3 workspace. fp16 = 2 bytes. The proxy + fudge are
-    // calibrated (scripts/bench_tile_size.sh) for the ONLY instantiated config (num_feat=64,
-    // num_grow_ch=32); a different RRDBNet config would need re-calibration (audit: estimate is
-    // structurally tied to 64/3× rather than the real channel arithmetic).
+    // PROXY — internal_ch (= num_feat, derived from the loaded conv_first) channels at the
+    // post-upsample [batch, ch, scale*tile, scale*tile] shape — and let kFudge absorb the
+    // difference plus input/output liveness and cuDNN 3×3 workspace. fp16 = 2 bytes. The proxy +
+    // fudge are calibrated (scripts/bench_tile_size.sh) for the standard config (num_feat=64,
+    // num_grow_ch=32); other widths scale linearly with internal_ch here, which is the right
+    // first-order correction (a non-64 net would still benefit from re-calibration of kFudge).
     constexpr double kBytesPerElem = 2.0;   // fp16
     constexpr double kFudge        = 3.0;
     const double out_spatial = double(scale) * double(tile_in);
@@ -370,7 +376,7 @@ std::size_t estimate_rrdbnet_peak_bytes(int tile_in, int batch, int scale,
 }
 
 int pick_rrdbnet_tile_size(int scale, int img_h, int img_w, int batch,
-                           std::size_t budget_bytes, int tile_pad)
+                           std::size_t budget_bytes, int tile_pad, int num_feat)
 {
     if (batch < 1) batch = 1;
     const int max_img = std::max(img_h, img_w);
@@ -391,7 +397,8 @@ int pick_rrdbnet_tile_size(int scale, int img_h, int img_w, int batch,
         const int total_tiles = tiles_x * tiles_y;
         const int eff_batch = std::min(batch, total_tiles);
 
-        const auto peak = estimate_rrdbnet_peak_bytes(tile_in, eff_batch, scale);
+        const auto peak = estimate_rrdbnet_peak_bytes(tile_in, eff_batch, scale,
+                                                      num_feat);
         if (peak <= budget_bytes) return tile;
     }
     // Image smaller than 128 OR even tile=128 doesn't fit the budget —

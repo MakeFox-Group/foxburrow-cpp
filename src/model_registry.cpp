@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 
 namespace foxburrow {
 
@@ -119,7 +120,16 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
     // (a raw std::thread entry point) -> std::terminate. One bad dropped-in .safetensors must not
     // crash the daemon, so guard the element type too.
     if (!s[idx].is_number_integer()) return -1;
-    return s[idx].get<int>();
+    // audit (hostile-file misclassify): a safetensors header dim is int64. Reading
+    // it straight into `int` truncates the high bits, so a crafted out-of-range dim
+    // (e.g. 2^32 + 128) would wrap to a small value and spoof a shape probe
+    // (== 128, == 2048, ...). Read the full int64 and reject anything outside int
+    // range so it can never match a probe constant. Valid models (normal dims) are
+    // far below INT_MAX and are unchanged.
+    const std::int64_t v = s[idx].get<std::int64_t>();
+    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max())
+        return -1;
+    return static_cast<int>(v);
 }
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +

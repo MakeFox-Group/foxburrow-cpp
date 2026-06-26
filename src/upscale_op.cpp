@@ -117,7 +117,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
         }
         tile_size = pick_rrdbnet_tile_size(
             out.model_scale, out.input_h, out.input_w,
-            eff_tile_batch, budget, params.tile_pad);
+            eff_tile_batch, budget, params.tile_pad, net->num_feat_);
     }
     out.tile_size = tile_size;
 

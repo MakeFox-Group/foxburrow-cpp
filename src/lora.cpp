@@ -567,18 +567,38 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
     }
 
     // ---- IA³: W' = W ⊙ v → D = W ⊙ (v-1). 2-D only ----
-    if (has(stem + ".on_input") || has(stem + ".weight")) {
-        if (!is2d) return false;
+    // A true IA³ `.weight` is a per-channel *vector* (numel == one target dim),
+    // OR is accompanied by an `.on_input` flag. A bare 2-D `.weight` whose numel
+    // equals target.numel() is NOT IA³ — it's a full-replacement weight, handled
+    // below. Only enter this branch for the genuine IA³ shape so we don't
+    // misclassify (and drop) a full-replacement LoRA.
+    if (has(stem + ".weight")) {
         auto v = mat(stem + ".weight").flatten();
-        bool on_input = false;
-        if (has(stem + ".on_input"))
-            on_input = mat(stem + ".on_input").to(torch::kCPU).item<float>() != 0.0f;
-        if ((on_input  && v.size(0) == target.size(1)) ||
-            (!on_input && v.size(0) == target.size(0))) {
-            auto Wf  = target.to(torch::kFloat32);
-            auto vm1 = (v - 1.0).to(torch::kFloat32);
-            rec.D = (on_input ? (Wf * vm1.reshape({1, -1}))
-                              : (Wf * vm1.reshape({-1, 1}))).to(run_dtype);
+        const bool has_on_input = has(stem + ".on_input");
+        const bool is_ia3_vec =
+            is2d && (has_on_input ||
+                     v.size(0) == target.size(0) ||
+                     v.size(0) == target.size(1)) &&
+            v.size(0) != target.numel();
+        if (is_ia3_vec) {
+            bool on_input = false;
+            if (has_on_input)
+                on_input = mat(stem + ".on_input").to(torch::kCPU).item<float>() != 0.0f;
+            if ((on_input  && v.size(0) == target.size(1)) ||
+                (!on_input && v.size(0) == target.size(0))) {
+                auto Wf  = target.to(torch::kFloat32);
+                auto vm1 = (v - 1.0).to(torch::kFloat32);
+                rec.D = (on_input ? (Wf * vm1.reshape({1, -1}))
+                                  : (Wf * vm1.reshape({-1, 1}))).to(run_dtype);
+                rec.scale = scale;
+                lora_bytes += rec.D.numel()*rec.D.element_size();
+                return true;
+            }
+        } else if (v.size(0) == target.numel()) {
+            // Full-replacement weight: D = W_new - W (additive delta form).
+            auto Wf    = target.to(torch::kFloat32);
+            auto W_new = v.reshape(target.sizes());
+            rec.D = (W_new - Wf).to(run_dtype);
             rec.scale = scale;
             lora_bytes += rec.D.numel()*rec.D.element_size();
             return true;

@@ -50,6 +50,7 @@ struct RRDBNetImpl : torch::nn::Module {
     torch::Tensor forward(const torch::Tensor& x);
 
     int scale_;
+    int num_feat_;   // internal channel width (conv_first out-channels)
     foxburrow::nn::Conv2d conv_first{nullptr};
     torch::nn::Sequential body{nullptr};
     foxburrow::nn::Conv2d conv_body{nullptr};
@@ -129,6 +130,7 @@ std::size_t estimate_rrdbnet_peak_bytes(int tile_in, int batch, int scale,
 // Returns 128 as a last resort if even that doesn't fit — caller can still
 // try, will OOM cleanly if the budget really is too small.
 int pick_rrdbnet_tile_size(int scale, int img_h, int img_w, int batch,
-                           std::size_t budget_bytes, int tile_pad = 10);
+                           std::size_t budget_bytes, int tile_pad = 10,
+                           int num_feat = 64);
 
 }  // namespace foxburrow

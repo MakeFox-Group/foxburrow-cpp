@@ -620,6 +620,12 @@ BrownianNoiseSampler make_brownian_tree_noise_sampler(
     auto tree = std::make_shared<BatchedBrownianTree>(x32, sigma_min, sigma_max, seeds);
     return [tree, out_dtype](double a, double b) -> torch::Tensor {
         auto w = (*tree)(a, b);
+        // a == b is a zero-width interval: the Brownian increment is 0 and the
+        // unit-variance normalization 1/sqrt(|a-b|) would be 1/0 = inf, turning
+        // 0*inf into NaN. No current caller hits a==b, but guard the limit
+        // (return 0) so it can never poison the SDE re-noise term. a!=b is
+        // numerically identical to before.
+        if (a == b) return torch::zeros_like(w).to(out_dtype);
         const double scale = 1.0 / std::sqrt(std::abs(a - b));
         return (w * scale).to(out_dtype);
     };

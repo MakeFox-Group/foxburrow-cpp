@@ -77,17 +77,20 @@ EncodedSideG op_clip_g_encode(
     auto chunks = build_chunks(frags, bpe, PadTokenPolicy::Zero);
     std::vector<torch::Tensor> seq_pieces;
     seq_pieces.reserve(chunks.size());
-    // SDXL convention: pooled comes from the LAST chunk only. Forge / A1111
-    // align on this.
-    torch::Tensor last_pooled;
+    // A1111/Forge SDXL convention: the pooled embed comes from the FIRST chunk
+    // only (see the live encode path in pipeline.cpp `first_pooled`). The old
+    // comment here claimed LAST-chunk pooling, which directly contradicted the
+    // live contract — corrected so this (currently un-wired) operator can't
+    // reintroduce that divergence if it is ever hooked into a stage.
+    torch::Tensor first_pooled;
     for (std::size_t i = 0; i < chunks.size(); ++i) {
         auto [seq, pooled] = encode_clip_g_chunk_op(clip_g, chunks[i], device, out_dtype);
         seq_pieces.push_back(std::move(seq));
-        if (i + 1 == chunks.size()) last_pooled = std::move(pooled);
+        if (i == 0) first_pooled = std::move(pooled);
     }
     EncodedSideG out;
     out.sequence   = torch::cat(seq_pieces, /*dim=*/1);   // [1, 77*N, 1280]
-    out.pooled     = last_pooled;                          // [1, 1280]
+    out.pooled     = first_pooled;                         // [1, 1280]
     out.num_chunks = static_cast<int>(chunks.size());
     return out;
 }
@@ -338,7 +341,7 @@ torch::Tensor op_esrgan(
     const int up_tile_batch = std::max(1, tile_batch);
     const int auto_tile = pick_rrdbnet_tile_size(
         net->scale_, img_h, img_w, up_tile_batch,
-        budget_bytes, /*tile_pad=*/10);
+        budget_bytes, /*tile_pad=*/10, net->num_feat_);
     RrdbnetTiledOptions opts;
     opts.tile_size     = auto_tile;
     opts.tile_pad      = 10;

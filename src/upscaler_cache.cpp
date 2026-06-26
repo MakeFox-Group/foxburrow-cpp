@@ -4,8 +4,6 @@
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_ESRGAN timing)
 
-#include <c10/cuda/CUDACachingAllocator.h>
-#include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -22,12 +20,6 @@ bool is_upscaler_file(const std::filesystem::path& p) {
 
 std::string key_of(const std::string& name, torch::Device device) {
     return name + "|" + device.str();
-}
-
-bool slot_on_device(const std::string& key, torch::Device device) {
-    auto suffix = "|" + device.str();
-    return key.size() >= suffix.size() &&
-           key.compare(key.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
 }  // namespace
@@ -153,54 +145,6 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
 
 RRDBNet UpscalerCache::get(const std::string& name, torch::Device device) {
     return get_slot(name, device).net;
-}
-
-// ---------------------------------------------------------------------------
-// EvictableCache hooks.
-// ---------------------------------------------------------------------------
-
-std::size_t UpscalerCache::bytes_on_device(torch::Device device) const {
-    auto on_dev   = [](const std::string& key, torch::Device d) {
-        return slot_on_device(key, d);
-    };
-    auto bytes_of = [](const UpscalerSlot& s, torch::Device d) {
-        return s.net ? resident_module_bytes(*s.net, d) : std::size_t{0};
-    };
-    return cache_.bytes_on_device(device, bytes_of, on_dev);
-}
-
-std::size_t UpscalerCache::evict_from(torch::Device device) {
-    auto on_dev   = [](const std::string& key, torch::Device d) {
-        return slot_on_device(key, d);
-    };
-    auto bytes_of = [](const UpscalerSlot& s, torch::Device d) {
-        return s.net ? resident_module_bytes(*s.net, d) : std::size_t{0};
-    };
-    auto pinned   = [&](const std::string& key) {
-        std::shared_lock lk(meta_mu_);
-        return pinned_.count(key) > 0;
-    };
-
-    std::size_t skipped_pinned = 0;
-    auto to_unload = cache_.evictable_tokens(device, bytes_of, on_dev, pinned,
-                                             skipped_pinned);
-    std::size_t freed = 0;
-    if (auto* reg = vram_registry_for(device)) {
-        for (auto t : to_unload) freed += reg->unload(t);
-    } else {
-        freed = cache_.erase_on_device(device, bytes_of, on_dev, pinned);
-        c10::cuda::CUDAGuard g(device);
-        c10::cuda::CUDACachingAllocator::emptyCache();
-    }
-    if (skipped_pinned > 0) {
-        spdlog::info("UpscalerCache: evicted {:.1f} MiB from {} ({:.1f} MiB pinned, kept)",
-                     freed / (1024.0 * 1024.0), device.str(),
-                     skipped_pinned / (1024.0 * 1024.0));
-    } else {
-        spdlog::info("UpscalerCache: evicted {:.1f} MiB from {}",
-                     freed / (1024.0 * 1024.0), device.str());
-    }
-    return freed;
 }
 
 void UpscalerCache::pin_model(const std::string& name, torch::Device device) {

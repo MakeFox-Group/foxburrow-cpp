@@ -1,7 +1,6 @@
 #pragma once
 
 #include "foxburrow/device_module_cache.hpp"
-#include "foxburrow/evictable_cache.hpp"
 #include "foxburrow/jtp3.hpp"
 #include "foxburrow/tagger.hpp"
 #include "foxburrow/vram_registry.hpp"
@@ -33,8 +32,8 @@ public:
                                         torch::Device device,
                                         c10::ScalarType dtype) = 0;
 
-    // Total parameter bytes resident on the GPU. Used by EvictableCache so
-    // the cross-cache evictor knows how much memory tagging is holding.
+    // Total parameter bytes resident on the GPU. Used to size the load
+    // footprint and to report per-device tagger residency.
     virtual std::size_t parameter_bytes() const = 0;
 };
 
@@ -76,14 +75,11 @@ private:
 //   <dir>/<name>/model.safetensors + tags.json       → PILOT2 (legacy layout)
 //   <dir>/<name>/jtp-3-hydra.safetensors             → JTP-3
 //   <dir>/<name>/*.safetensors with naflex metadata  → JTP-3
-class TaggerCache : public EvictableCache {
+class TaggerCache {
 public:
-    // EvictableCache surface — wired into the cross-cache evictor so a UNet
-    // or VAE allocation can free tagger weights when VRAM is tight.
-    std::string cache_name() const override     { return "tagger"; }
-    int         eviction_priority() const override { return 20; }
-    std::size_t bytes_on_device(torch::Device device) const override;
-    std::size_t evict_from(torch::Device device) override;
+    // Total tagger bytes resident on `device` (0 if none). Used as a
+    // residency proxy (TaggerModel::resident_on).
+    std::size_t bytes_on_device(torch::Device device) const;
 
     void set_dirs(std::vector<std::filesystem::path> dirs);
     std::vector<std::filesystem::path> dirs() const;
@@ -95,8 +91,9 @@ public:
     std::shared_ptr<Tagger> get(const std::string& name, torch::Device device,
                                 c10::ScalarType dtype = c10::kHalf);
 
-    // Per-device pinning — pinned (name, device) pairs are not evicted by
-    // evict_from. Wired from each GpuConfig::pinned_models at startup.
+    // Per-device pinning — pinned (name, device) pairs are marked
+    // non-evictable in the VRAMRegistry. Wired from each
+    // GpuConfig::pinned_models at startup.
     void pin_model(const std::string& name, torch::Device device);
     bool is_pinned(const std::string& name, torch::Device device) const;
 

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "foxburrow/device_module_cache.hpp"
-#include "foxburrow/evictable_cache.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/vram_registry.hpp"
 
@@ -30,17 +29,13 @@ struct UpscalerSlot {
 
 // Process-wide cache of loaded RRDBNet upscalers, indexed by stem-name
 // (e.g. "RealESRGAN_x2plus") and device. Lazily loads on first request.
-class UpscalerCache : public EvictableCache {
+class UpscalerCache {
 public:
-    std::string cache_name() const override     { return "upscaler"; }
-    int         eviction_priority() const override { return 30; }
-    std::size_t bytes_on_device(torch::Device device) const override;
-    std::size_t evict_from(torch::Device device) override;
-
     void set_dirs(std::vector<std::filesystem::path> dirs);
     std::vector<std::filesystem::path> dirs() const;
 
-    // Per-device pinning — pinned slots survive evict_from().
+    // Per-device pinning — pinned slots are marked non-evictable in the
+    // VRAMRegistry so the registry's LRU eviction never drops them.
     void pin_model(const std::string& name, torch::Device device);
     bool is_pinned(const std::string& name, torch::Device device) const;
 

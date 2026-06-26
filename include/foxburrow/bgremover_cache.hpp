@@ -2,7 +2,6 @@
 
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/device_module_cache.hpp"
-#include "foxburrow/evictable_cache.hpp"
 #include "foxburrow/vram_registry.hpp"
 
 #include <torch/torch.h>
@@ -22,13 +21,11 @@ namespace foxburrow {
 // directory layout:
 //   <root>/<name>/model.safetensors    (BiRefNet single-file)
 // Lazy-loaded on first /bgremove request; one copy per (name, device).
-class BgremoverCache : public EvictableCache {
+class BgremoverCache {
 public:
-    // EvictableCache surface.
-    std::string cache_name() const override     { return "bgremover"; }
-    int         eviction_priority() const override { return 10; }
-    std::size_t bytes_on_device(torch::Device device) const override;
-    std::size_t evict_from(torch::Device device) override;
+    // Total bgremover bytes resident on `device` (0 if none). Used as a
+    // residency proxy (BgremoverModel::resident_on).
+    std::size_t bytes_on_device(torch::Device device) const;
 
     void set_dirs(std::vector<std::filesystem::path> dirs);
     std::vector<std::filesystem::path> dirs() const;

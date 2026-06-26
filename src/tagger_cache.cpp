@@ -334,7 +334,7 @@ std::shared_ptr<Tagger> TaggerCache::get(const std::string& name,
     return cache_.get(k, device, meta, load);
 }
 
-// ---------- EvictableCache surface ----------
+// ---------- Residency + pinning ----------
 
 namespace {
 // Extract the device half of a "name|device" cache key.
@@ -351,40 +351,6 @@ std::size_t TaggerCache::bytes_on_device(torch::Device device) const {
     };
     auto bytes_of = [](const Tagger& t, torch::Device) { return t.parameter_bytes(); };
     return cache_.bytes_on_device(device, bytes_of, on_dev);
-}
-
-std::size_t TaggerCache::evict_from(torch::Device device) {
-    const std::string dev_str = device.str();
-    auto on_dev   = [&](const std::string& key, torch::Device) {
-        return device_of_key(key) == dev_str;
-    };
-    auto bytes_of = [](const Tagger& t, torch::Device) { return t.parameter_bytes(); };
-    auto pinned   = [&](const std::string& key) {
-        std::shared_lock lk(meta_mu_);
-        return pinned_.count(key) > 0;
-    };
-
-    // Collect tokens to unload BEFORE we touch the map — the registry's unload
-    // hook acquires the template's mu_ and would deadlock if held under it.
-    std::size_t skipped_pinned = 0;
-    auto to_unload = cache_.evictable_tokens(device, bytes_of, on_dev, pinned,
-                                             skipped_pinned);
-    std::size_t freed = 0;
-    if (auto* reg = vram_registry_for(device)) {
-        for (auto t : to_unload) freed += reg->unload(t);
-    } else {
-        // No registry installed — fall back to direct erasure (test paths).
-        freed = cache_.erase_on_device(device, bytes_of, on_dev, pinned);
-    }
-    if (skipped_pinned > 0) {
-        spdlog::info("TaggerCache: evicted {:.1f} MiB from {} ({:.1f} MiB pinned, kept)",
-                     freed / (1024.0 * 1024.0), device.str(),
-                     skipped_pinned / (1024.0 * 1024.0));
-    } else {
-        spdlog::info("TaggerCache: evicted {:.1f} MiB from {}",
-                     freed / (1024.0 * 1024.0), device.str());
-    }
-    return freed;
 }
 
 void TaggerCache::pin_model(const std::string& name, torch::Device device) {

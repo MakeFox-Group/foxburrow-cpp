@@ -87,9 +87,9 @@ void TaggerModel::load_to(Gpu& g, c10::ScalarType dtype) {
 }
 
 void TaggerModel::unload_from(Gpu& g) {
-    // The cache exposes evict_from(device) (drops every non-pinned
-    // entry on that device) but no per-(name, device) evict. The
-    // per-name unload arrives with the native impl in Step 1.C.
+    // Tagger residency is released through the VRAMRegistry (reserve_aux
+    // eviction), not a per-model unload. The per-name unload arrives with
+    // the native impl in Step 1.C.
     (void)g;
     note_unload();
 }

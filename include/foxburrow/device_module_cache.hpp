@@ -286,12 +286,12 @@ public:
         for (const auto& k : keys) by_key_.erase(k);
     }
 
-    // ---- Bookkeeping helpers the EvictableCache surface needs ----------------
+    // ---- Residency accounting helper ----------------------------------------
     //
-    // The template owns by_key_, so the caches' bytes_on_device / evict_from go
-    // through these instead of reaching into the map directly. `bytes_of` lets a
-    // caller compute a per-entry size from its Value (param bytes for taggers,
-    // recorded bytes for bgremovers, module bytes for upscalers).
+    // The template owns by_key_, so a cache's bytes_on_device goes through this
+    // instead of reaching into the map directly. `bytes_of` lets a caller
+    // compute a per-entry size from its Value (param bytes for taggers, recorded
+    // bytes for bgremovers, module bytes for upscalers).
 
     // Sum of bytes_of(value) over entries whose key matches `on_device(key)`.
     template <class BytesOf, class OnDevice>
@@ -305,48 +305,6 @@ public:
             if (ent.value) total += bytes_of(*ent.value, device);
         }
         return total;
-    }
-
-    // Collect (token, bytes) of every on-device, non-pinned entry — the caller
-    // then unloads the tokens through the registry (outside our lock, since the
-    // unload hook re-acquires mu_). `is_pinned(key)` returns true to keep an
-    // entry; its bytes are summed into `skipped_pinned`. With no registry, the
-    // caller falls back to direct erasure via erase_on_device().
-    template <class BytesOf, class OnDevice, class IsPinned>
-    std::vector<VRAMRegistry::Token> evictable_tokens(
-        torch::Device device, BytesOf&& bytes_of, OnDevice&& on_device,
-        IsPinned&& is_pinned, std::size_t& skipped_pinned) const
-    {
-        std::vector<VRAMRegistry::Token> out;
-        std::shared_lock rl(mu_);
-        skipped_pinned = 0;
-        for (const auto& [k, ent] : by_key_) {
-            if (!on_device(k, device)) continue;
-            if (is_pinned(k)) {
-                if (ent.value) skipped_pinned += bytes_of(*ent.value, device);
-                continue;
-            }
-            if (ent.token) out.push_back(ent.token);
-        }
-        return out;
-    }
-
-    // Registry-less fallback for evict_from: erase every on-device, non-pinned
-    // entry directly and return the bytes freed. Used only on test paths where no
-    // VRAMRegistry is installed.
-    template <class BytesOf, class OnDevice, class IsPinned>
-    std::size_t erase_on_device(torch::Device device, BytesOf&& bytes_of,
-                                OnDevice&& on_device, IsPinned&& is_pinned)
-    {
-        std::unique_lock wl(mu_);
-        std::size_t freed = 0;
-        for (auto it = by_key_.begin(); it != by_key_.end(); ) {
-            if (!on_device(it->first, device)) { ++it; continue; }
-            if (is_pinned(it->first)) { ++it; continue; }
-            if (it->second.value) freed += bytes_of(*it->second.value, device);
-            it = by_key_.erase(it);
-        }
-        return freed;
     }
 
 private:

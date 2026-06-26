@@ -104,7 +104,7 @@ LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device
     return *cache_.get(k, device, meta, load);
 }
 
-// ---------- EvictableCache surface ----------
+// ---------- Residency + pinning ----------
 
 namespace {
 std::string device_of_key(const std::string& key) {
@@ -120,37 +120,6 @@ std::size_t BgremoverCache::bytes_on_device(torch::Device device) const {
     };
     auto bytes_of = [](const LoadedBiRefNet& l, torch::Device) { return l.bytes; };
     return cache_.bytes_on_device(device, bytes_of, on_dev);
-}
-
-std::size_t BgremoverCache::evict_from(torch::Device device) {
-    const std::string dev_str = device.str();
-    auto on_dev   = [&](const std::string& key, torch::Device) {
-        return device_of_key(key) == dev_str;
-    };
-    auto bytes_of = [](const LoadedBiRefNet& l, torch::Device) { return l.bytes; };
-    auto pinned   = [&](const std::string& key) {
-        std::shared_lock lk(meta_mu_);
-        return pinned_.count(key) > 0;
-    };
-
-    std::size_t skipped_pinned = 0;
-    auto to_unload = cache_.evictable_tokens(device, bytes_of, on_dev, pinned,
-                                             skipped_pinned);
-    std::size_t freed = 0;
-    if (auto* reg = vram_registry_for(device)) {
-        for (auto t : to_unload) freed += reg->unload(t);
-    } else {
-        freed = cache_.erase_on_device(device, bytes_of, on_dev, pinned);
-    }
-    if (skipped_pinned > 0) {
-        spdlog::info("BgremoverCache: evicted {:.1f} MiB from {} ({:.1f} MiB pinned, kept)",
-                     freed / (1024.0 * 1024.0), device.str(),
-                     skipped_pinned / (1024.0 * 1024.0));
-    } else {
-        spdlog::info("BgremoverCache: evicted {:.1f} MiB from {}",
-                     freed / (1024.0 * 1024.0), device.str());
-    }
-    return freed;
 }
 
 void BgremoverCache::pin_model(const std::string& name, torch::Device device) {

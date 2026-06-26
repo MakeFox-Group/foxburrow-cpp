@@ -200,14 +200,14 @@ constexpr std::size_t kZImageVaeWeightsBytes  = 189ull  * kMiB;
 //
 // Both the Qwen3-8B text encoder and the klein-9b DiT are BLOCK-STREAMED via
 // the BlockPrefetcher: only the persistent head/tail params stay resident, plus
-// a window of (prefetch_depth + 1) in-flight blocks (default depth 2 -> conc 3,
-// matching streaming_footprint() in flux2_pipeline.cpp). The full file is NEVER
-// co-resident, so the placement GATE must size by the streamed peak — sizing it
-// by the full ~27/34 GiB file made EVERY card fail whole-DAG feasibility and the
-// scheduler returned cold_infeasible for a job that actually runs in ~3-4 GiB and
-// has run on a 12 GiB card. The runtime ledger (register_flux2_bytes) registers
-// the same resident+(conc)*block math from the loaded model, and the never-OOM
-// runner backstop is the real safety net; this gate just has to reflect the true
+// a window of (prefetch_depth + 1) in-flight blocks (default depth 2 -> conc 3).
+// The full file is NEVER co-resident, so the placement GATE must size by the
+// streamed peak — sizing it by the full ~27/34 GiB file made EVERY card fail
+// whole-DAG feasibility and the scheduler returned cold_infeasible for a job
+// that actually runs in ~3-4 GiB and has run on a 12 GiB card. The runtime
+// ledger now measures the real resident footprint via the content-addressed
+// caches (qwen_module_cache() / flux2_dit_cache(), 3c), and the never-OOM runner
+// backstop is the real safety net; this gate just has to reflect the true
 // streamed peak, not the file size.
 //
 //   Qwen3-8B fp8-mixed: resident ~1187 MiB x2 (bf16 inflate) + 3 x ~232 MiB x2

@@ -27,6 +27,7 @@
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/qwen3_encoder.hpp"   // for foxburrow::RMSNorm
+#include "foxburrow/safetensors.hpp"     // SafetensorsFile* for the streaming source
 
 #include <torch/torch.h>
 
@@ -34,6 +35,23 @@
 #include <vector>
 
 namespace foxburrow {
+
+// ---------------------------------------------------------------------------
+// Streaming source for Flux2 DiT block weights. When installed, the DiT does
+// NOT keep its double_blocks.* / single_blocks.* weights resident on the GPU.
+// Instead each block's params are copied from the host safetensors buffer to
+// GPU immediately before its forward and freed afterwards — exactly the
+// synchronous set_data + copy_ + sync trick the pipeline used to drive
+// externally, now owned by the module (mirroring S3-DiT's DiTStreamingSource
+// and Qwen3StreamingSource). The `file` is a RAW pointer kept alive by the
+// component cache's src_pin (the bundle's DiT SafetensorsFile shared_ptr).
+// Flux2 has NO LoRA path, so there is no per-block LoRA merge here.
+struct Flux2DiTStreamingSource {
+    SafetensorsFile* file = nullptr;
+    torch::Device    device{torch::kCPU};
+    c10::ScalarType  dtype = c10::kBFloat16;
+    bool enabled() const { return file != nullptr; }
+};
 
 // ---------------------------------------------------------------------------
 // Klein-9B model parameters (and the KV variant — identical weights/shape;
@@ -395,7 +413,11 @@ TORCH_MODULE(SingleStreamBlock);
 //   final_layer.{norm_final, linear, adaLN_modulation.1}
 // ---------------------------------------------------------------------------
 struct Flux2DiTImpl : torch::nn::Cloneable<Flux2DiTImpl> {
-    Flux2DiTImpl(const Klein9BParams& params) : params_(params) {
+    // Default-constructible (klein-9b-kv params) so the holder works with
+    // ComponentModuleCache<Flux2DiT>, which default-constructs HolderT() before
+    // the loader closure reassigns it via `m = Flux2DiT(params)`. Mirrors
+    // S3DiTImpl / Qwen3ModelImpl which both default all ctor args.
+    Flux2DiTImpl(const Klein9BParams& params = Klein9BParams{}) : params_(params) {
         Flux2DiTImpl::reset();
     }
     void reset() override;
@@ -416,6 +438,27 @@ struct Flux2DiTImpl : torch::nn::Cloneable<Flux2DiTImpl> {
                           const torch::Tensor& ctx_ids,
                           const torch::Tensor& guidance);
 
+    // Streamed forward — identical numerics to forward(), but each
+    // double_blocks.* / single_blocks.* is streamed in (set_data + copy_ +
+    // sync) immediately before its block forward and unloaded (set_data → CPU
+    // 1-elem) immediately after. Requires a streaming source installed via
+    // set_streaming_source(); the module reads its OWN streamer_ (file/device/
+    // dtype) instead of depending on the pipeline Impl. This is the exact body
+    // the pipeline used to drive externally, moved onto the module so the
+    // CACHED, content-shared DiT streams its own blocks.
+    torch::Tensor forward_streamed(const torch::Tensor& x,
+                                   const torch::Tensor& x_ids,
+                                   const torch::Tensor& timesteps,
+                                   const torch::Tensor& ctx,
+                                   const torch::Tensor& ctx_ids,
+                                   const torch::Tensor& guidance);
+
+    // Install a streaming source. When set, forward_streamed() streams block
+    // weights in/out around each block forward instead of holding them resident.
+    void set_streaming_source(Flux2DiTStreamingSource src) {
+        streamer_ = std::move(src);
+    }
+
     foxburrow::nn::Linear img_in{nullptr};
     foxburrow::nn::Linear txt_in{nullptr};
     Flux2MLPEmbedder      time_in{nullptr};
@@ -435,6 +478,23 @@ struct Flux2DiTImpl : torch::nn::Cloneable<Flux2DiTImpl> {
     EmbedND pe_embedder{0, 0, {}};
 
     Klein9BParams params_;
+
+    // Block-streaming state (mirrors S3-DiT::streamer_ / Qwen3::streamer_).
+    // Null file → not streaming (forward_streamed would assert).
+    Flux2DiTStreamingSource streamer_;
+
+private:
+    // Stream one block's params GPU-resident from streamer_.file under
+    // `block_prefix` (e.g. "double_blocks.3."). set_data to a fresh GPU empty
+    // of the file shape then a single non-blocking H2D copy_, dtype-cast on the
+    // host side, finished with a device-guarded sync. Identical to the body the
+    // pipeline used to run as Impl::stream_load_block.
+    void stream_load_block(torch::nn::Module& block,
+                           const std::string& block_prefix);
+    // Release one block's GPU storage by set_data'ing every param to a 1-elem
+    // CPU tensor (the caching allocator defers the actual free until in-flight
+    // ops on the storage complete). Identical to Impl::stream_unload_block.
+    void stream_unload_block(torch::nn::Module& block);
 };
 TORCH_MODULE(Flux2DiT);
 

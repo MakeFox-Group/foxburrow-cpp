@@ -19,6 +19,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cmath>
+#include <string>
 
 #include <spdlog/spdlog.h>
 
@@ -481,6 +482,93 @@ torch::Tensor Flux2DiTImpl::forward(
     auto img_out = stream.slice(/*dim=*/1, num_txt_tokens);
 
     // Final LayerNorm + adaLN-shift/scale + project to in_channels (velocity).
+    return final_layer->forward(img_out, vec);
+}
+
+// ---------------------------------------------------------------------------
+// Block streaming — moved verbatim off Flux2Pipeline::Impl so the CACHED,
+// content-shared DiT streams its OWN blocks during forward_streamed(). The
+// load/unload order, the set_data + non_blocking copy_, the per-call sync, and
+// the CPU 1-elem release are byte-identical to the old Impl methods.
+// ---------------------------------------------------------------------------
+void Flux2DiTImpl::stream_load_block(torch::nn::Module& block,
+                                     const std::string& block_prefix) {
+    torch::NoGradGuard ng;
+    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
+        auto& dst = kv.value();
+        if (!dst.defined()) continue;
+        const std::string fkey = block_prefix + kv.key();
+        auto entry = streamer_.file->get(fkey);
+        if (!entry) { spdlog::warn("flux2 dit block missing: {}", fkey); continue; }
+        std::vector<int64_t> sizes(entry->shape.begin(), entry->shape.end());
+        dst.set_data(at::empty(sizes,
+            at::TensorOptions().device(streamer_.device).dtype(streamer_.dtype)));
+        auto cpu = streamer_.file->materialize(fkey);
+        if (cpu.scalar_type() != streamer_.dtype) cpu = cpu.to(streamer_.dtype);
+        dst.data().copy_(cpu, /*non_blocking=*/true);
+    }
+    c10::cuda::CUDAGuard g(streamer_.device);
+    torch::cuda::synchronize(streamer_.device.index());
+}
+
+void Flux2DiTImpl::stream_unload_block(torch::nn::Module& block) {
+    torch::NoGradGuard ng;
+    for (auto& kv : block.named_parameters(/*recurse=*/true)) {
+        auto& dst = kv.value();
+        if (!dst.defined()) continue;
+        dst.set_data(at::empty({1},
+            at::TensorOptions().device(torch::kCPU).dtype(dst.scalar_type())));
+    }
+}
+
+// Streamed forward — same numerics as forward(), but each block is streamed in
+// immediately before its forward and unloaded immediately after. This is the
+// exact loop the pipeline used to run as Impl::dit_forward_streamed; the module
+// now drives it off its own streamer_ (file/device/dtype) and params_.
+torch::Tensor Flux2DiTImpl::forward_streamed(
+    const torch::Tensor& x,
+    const torch::Tensor& x_ids,
+    const torch::Tensor& timesteps,
+    const torch::Tensor& ctx,
+    const torch::Tensor& ctx_ids,
+    const torch::Tensor& guidance)
+{
+    TORCH_CHECK(streamer_.enabled(),
+                "Flux2DiT::forward_streamed called without a streaming source");
+    const int64_t num_txt = ctx.size(1);
+    auto time_emb = timestep_embedding(timesteps, 256);
+    auto vec = time_in->forward(time_emb);
+    if (params_.use_guidance_embed) {
+        auto g_emb = timestep_embedding(guidance, 256);
+        vec = vec + guidance_in->forward(g_emb);
+    }
+    auto mod_img = double_stream_modulation_img->forward(vec);
+    auto mod_txt = double_stream_modulation_txt->forward(vec);
+    auto mod_sgl = single_stream_modulation->forward(vec).first;
+
+    auto img = img_in->forward(x);
+    auto txt = txt_in->forward(ctx);
+    auto pe_x   = pe_embedder.forward(x_ids);
+    auto pe_ctx = pe_embedder.forward(ctx_ids);
+
+    for (size_t i = 0; i < double_blocks->size(); ++i) {
+        auto* blk = double_blocks[i]->as<DoubleStreamBlockImpl>();
+        const std::string prefix = "double_blocks." + std::to_string(i) + ".";
+        stream_load_block(*blk, prefix);
+        auto r = blk->forward(img, txt, pe_x, pe_ctx, mod_img, mod_txt);
+        img = r.first; txt = r.second;
+        stream_unload_block(*blk);
+    }
+    auto stream = torch::cat({txt, img}, /*dim=*/1);
+    auto pe_full = torch::cat({pe_ctx, pe_x}, /*dim=*/2);
+    for (size_t i = 0; i < single_blocks->size(); ++i) {
+        auto* blk = single_blocks[i]->as<SingleStreamBlockImpl>();
+        const std::string prefix = "single_blocks." + std::to_string(i) + ".";
+        stream_load_block(*blk, prefix);
+        stream = blk->forward(stream, pe_full, mod_sgl);
+        stream_unload_block(*blk);
+    }
+    auto img_out = stream.slice(/*dim=*/1, num_txt);
     return final_layer->forward(img_out, vec);
 }
 

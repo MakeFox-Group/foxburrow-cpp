@@ -96,6 +96,19 @@ ComponentModuleCache<Flux2VAE>& flux2_vae_cache() {
     return inst;
 }
 
+// §7.6.2 process-wide content-addressed Flux2 DiT cache (mirrors zimage_dit_cache()).
+// The DiT mutates only the per-block streaming window during forward_streamed();
+// one-task-per-GPU means each per-device cached module is touched by exactly one
+// forward at a time, so the in-place streaming mutation cannot race — the share is
+// safe. A byte-identical Flux2 DiT resolves to ONE refcounted GPU copy keyed by
+// content payload, keeping the scheduler residency credit ("flux2_dit" subkind,
+// "flux2" family) sound. (Flux2 has NO LoRA path, so there is no streamer-LoRA
+// leak to guard against, unlike the S3-DiT.)
+ComponentModuleCache<Flux2DiT>& flux2_dit_cache() {
+    static ComponentModuleCache<Flux2DiT> inst;
+    return inst;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -117,8 +130,9 @@ struct Flux2Pipeline::Impl {
     bool             vae_loaded = false;
     VRAMRegistry::Token tok_vae = VRAMRegistry::kInvalidToken;
 
-    // Per-block streaming state — set up at load_dit time, used by sample().
-    std::shared_ptr<SafetensorsFile> dit_file;
+    // (dit_file removed in 3c: the DiT's block-streaming source now lives ON the
+    // Flux2DiT module — its raw SafetensorsFile* is kept alive by the cache's
+    // src_pin, not a pipeline member.)
 
     int dit_prefetch_depth = 0;
 
@@ -138,20 +152,17 @@ struct Flux2Pipeline::Impl {
 
     ~Impl() {
         // Block any in-flight eviction hook + make future ones no-op, then
-        // forget our registry entries so the ledger's resident_bytes_ is
-        // decremented (else each family switch leaks admission capacity)
-        // and no dangling hook points at freed members.
+        // drop our holder refs so no dangling hooks point at freed members.
         { std::lock_guard<std::mutex> lk(life_->m); life_->alive = false; }
-        if (auto* reg = vram_registry_for(device)) {
-            if (tok_qwen != VRAMRegistry::kInvalidToken) reg->forget(tok_qwen);
-            if (tok_dit  != VRAMRegistry::kInvalidToken) reg->forget(tok_dit);
-            // tok_vae is NOT forgotten: the VAE's registry entry belongs to the
-            // content-addressed flux2_vae_cache(), not this pipeline. Dropping the
-            // `vae` holder member below releases our use_count ref; the cache's
-            // eviction hook reclaims the entry once the last holder releases.
-        }
-        // Release our shared VAE ref so the cache use_count can fall to 1.
-        vae = Flux2VAE(nullptr);
+        // No registry tokens are forgotten here: the Qwen3 / Flux2 DiT / VAE registry
+        // entries now ALL belong to the content-addressed caches (qwen_module_cache(),
+        // flux2_dit_cache(), flux2_vae_cache()), not this pipeline (3c). Dropping the
+        // holder members below releases our use_count refs; each cache's own eviction
+        // hook reclaims the GPU copy once the last holder releases. Calling reg->forget
+        // here would yank a cache's entry out from under it.
+        qwen = Qwen3Model(nullptr);
+        dit  = Flux2DiT(nullptr);
+        vae  = Flux2VAE(nullptr);
     }
 
     void empty_cache() {
@@ -161,52 +172,34 @@ struct Flux2Pipeline::Impl {
         }
     }
 
-    // Sum the on-disk (serialized) bytes of every file key starting with
-    // `prefix`. Used to size ONE streamed layer/block at its real file dtype
-    // (fp8/nvfp4/bf16) — the basis for the streaming-peak budget. Mirrors
-    // zimage's sum_file_bytes_with_prefix.
-    static std::size_t sum_file_bytes_with_prefix(const SafetensorsFile& f,
-                                                  const std::string& prefix) {
-        std::size_t total = 0;
-        for (const auto& k : f.keys()) {
-            if (k.compare(0, prefix.size(), prefix) == 0) {
-                if (auto e = f.get(k)) total += e->bytes;
-            }
-        }
-        return total;
-    }
-
-    // Streaming footprint = resident head/tail (device-guarded, excludes the
-    // CPU-resident streamed blocks) + (prefetch_depth + 1) × one streamed
-    // block's file bytes. dit_prefetch_depth==0 means auto (BlockPrefetcher
-    // caps ≤ D); assume 2 (→ conc 3) to be defensive, matching zimage.
-    std::size_t streaming_footprint(std::size_t resident_bytes,
-                                    std::size_t one_block_file_bytes) const {
-        const int conc = (dit_prefetch_depth > 0 ? dit_prefetch_depth : 2) + 1;
-        return resident_bytes
-             + static_cast<std::size_t>(conc) * one_block_file_bytes;
-    }
+    // (sum_file_bytes_with_prefix / streaming_footprint removed in 3c: the
+    // per-instance streaming-peak file-byte math is dead — the content-addressed
+    // caches measure the real resident footprint (allocated_bytes delta floored
+    // by resident_module_bytes) and own the registry entry + unload hook. Stage
+    // admission still uses the unchanged vram_coeff seeds / StagePeakMeter probes
+    // in stage_dit_sample / stage_vae_decode.)
 
     void unload_qwen_inner() {
         if (qwen_loaded) {
             spdlog::info("[{}] unloading Flux2 Qwen3-8B", device.str());
-            if (tok_qwen != VRAMRegistry::kInvalidToken) {
-                if (auto* reg = vram_registry_for(device)) reg->forget(tok_qwen);
-                tok_qwen = VRAMRegistry::kInvalidToken;
-            }
+            // Qwen3-8B is now content-shared in qwen_module_cache(): the registry
+            // token + entry belong to the CACHE, not this pipeline (3c). Drop our
+            // holder ref only (clear our token reference WITHOUT touching the
+            // registry); the cache's eviction hook reclaims the GPU copy once the
+            // last holder (use_count) releases. reg->forget here would yank the
+            // cache's entry.
+            tok_qwen = VRAMRegistry::kInvalidToken;
             qwen = Qwen3Model(nullptr); qwen_loaded = false; empty_cache();
         }
     }
     void unload_dit_inner() {
         if (dit_loaded) {
             spdlog::info("[{}] unloading Flux2 DiT", device.str());
-            if (tok_dit != VRAMRegistry::kInvalidToken) {
-                if (auto* reg = vram_registry_for(device)) reg->forget(tok_dit);
-                tok_dit = VRAMRegistry::kInvalidToken;
-            }
-            dit = Flux2DiT(nullptr); dit_loaded = false;
-            dit_file.reset();
-            empty_cache();
+            // Flux2 DiT is now content-shared in flux2_dit_cache(): the registry token
+            // + entry belong to the CACHE, not this pipeline (3c). Drop our holder ref
+            // only; the cache's eviction hook reclaims the GPU copy once use_count falls.
+            tok_dit = VRAMRegistry::kInvalidToken;
+            dit = Flux2DiT(nullptr); dit_loaded = false; empty_cache();
         }
     }
     void unload_vae_inner() {
@@ -222,92 +215,91 @@ struct Flux2Pipeline::Impl {
         }
     }
 
-    VRAMRegistry::Token register_flux2_bytes(const char* subkind,
-                                             const std::string& label,
-                                             std::size_t bytes,
-                                             std::function<void()> unload_hook)
-    {
-        auto* reg = vram_registry_for(device);
-        if (!reg) return VRAMRegistry::kInvalidToken;
-        VRAMRegistry::Entry e;
-        e.family  = "flux2";
-        e.subkind = subkind;
-        e.label   = label;
-        e.bytes   = bytes;
-        // Flux2 components are single-owner — wrap the void hook to always report freed.
-        e.unload  = [h = std::move(unload_hook)]() -> bool { if (h) h(); return true; };
-        return reg->register_entry(std::move(e));
-    }
+    // (register_flux2_bytes removed in 3c: Qwen3-8B / Flux2 DiT now register
+    // through their content-addressed ComponentModuleCache, which measures the
+    // real resident footprint and owns the registry entry + unload hook. The VAE
+    // already routed through flux2_vae_cache().)
 
     // ---- Qwen3-8B (streamed) ----
-    // Allocate GPU storage ONLY for non-`layers.*` params (embed_tokens
-    // + final norm). Layers are CPU-empty until the streaming forward
-    // copies them in. Same pattern z-image uses for Qwen3-4B.
+    // Routed through the SHARED qwen_module_cache(); GPU storage is allocated
+    // ONLY for non-`layers.*` params (embed_tokens + final norm) inside the
+    // loader closure. Layers are CPU-empty until the streaming forward copies
+    // them in. Same pattern z-image uses for Qwen3-4B.
     Qwen3Model& load_qwen() {
         if (qwen_loaded) return qwen;
         if (!bundle.text_encoder) throw std::runtime_error("Flux2: no text encoder");
-        const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading Flux2 Qwen3-8B (streaming layers)", device.str());
         ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Qwen3-8B"));
-        qwen = Qwen3Model(
-            /*vocab=*/151936, /*hidden=*/4096, /*num_layers=*/36,
-            /*num_heads=*/32, /*num_kv=*/8, /*head_dim=*/128,
-            /*intermediate=*/12288, /*rope_theta=*/1000000.0, /*max_pos=*/40960);
-        {
-            torch::NoGradGuard ng;
-            for (auto& kv : qwen->named_parameters(/*recurse=*/true)) {
-                auto& t = kv.value();
-                if (!t.defined() || t.numel() == 0) continue;
-                if (kv.key().rfind("layers.", 0) == 0) continue;
-                const auto tdt = at::isFloatingType(t.scalar_type())
-                    ? inference_dtype : t.scalar_type();
-                t.set_data(at::empty(t.sizes(),
-                    at::TensorOptions().device(device).dtype(tdt)));
-            }
-            // Load embed + norm
-            for (auto& kv : qwen->named_parameters(/*recurse=*/true)) {
-                auto& dst = kv.value();
-                if (!dst.defined() || dst.numel() == 0) continue;
-                if (kv.key().rfind("layers.", 0) == 0) continue;
-                const std::string file_key = "model." + kv.key();
-                auto entry = bundle.text_encoder->get(file_key);
-                if (!entry) { spdlog::warn("Qwen3-8B missing: {}", file_key); continue; }
-                auto cpu = bundle.text_encoder->materialize(file_key);
-                if (cpu.scalar_type() != dst.scalar_type()) cpu = cpu.to(dst.scalar_type());
-                dst.data().copy_(cpu, /*non_blocking=*/true);
-            }
-            if (device.is_cuda()) {
-                c10::cuda::CUDAGuard g(device);
-                torch::cuda::synchronize(device.index());
-            }
-        }
-        // Streaming source — layers load per-forward through BlockPrefetcher.
-        Qwen3StreamingSource src;
-        src.file = bundle.text_encoder.get();
-        src.is_fp8_mixed = bundle.text_encoder->get(
-            "model.layers.0.mlp.gate_proj.weight_scale").has_value();
-        src.device = device;
-        src.dtype = inference_dtype;
-        src.prefetch_depth = dit_prefetch_depth;
-        qwen->set_streaming_source(std::move(src));
-        qwen_loaded = true;
 
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        // Real footprint: GPU-resident embed/norm (device-guarded; the streamed
-        // layers sit CPU-side, excluded) + a streaming-peak window for the
-        // layers in flight. NOT the full declared 8B footprint — that would
-        // make the ledger evict Qwen3 after every encode.
-        const std::size_t resident = resident_module_bytes(*qwen, device);
-        const std::size_t layer0 = sum_file_bytes_with_prefix(
-            *bundle.text_encoder, "model.layers.0.");
-        const auto bytes = streaming_footprint(resident, layer0);
-        spdlog::info("[{}] Flux2 Qwen3-8B loaded in {} ms (resident={:.1f} MiB + "
-                     "stream-peak over {:.1f} MiB/layer = {:.1f} MiB)",
-                     device.str(), ms, resident / (1024.0 * 1024.0),
-                     layer0 / (1024.0 * 1024.0), bytes / (1024.0 * 1024.0));
-        tok_qwen = register_flux2_bytes("qwen3_8b", "klein-9b",
-            bytes, [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_qwen_inner(); });
+        // §7.6.2 content-addressed SHARED Qwen3 cache (qwen_module_cache(), defined in
+        // zimage_pipeline.cpp). Z-Image's 4B and Flux2's 8B are DIFFERENT files →
+        // DIFFERENT content_tag → DISTINCT cache entries; no aliasing. src_pin = the
+        // bundle's text_encoder SafetensorsFile shared_ptr: the Qwen3StreamingSource
+        // below holds a RAW SafetensorsFile* into it, so the pin MUST be that
+        // shared_ptr or the streaming source dangles. subkind "qwen3" matches the
+        // Z-Image entry (the DiT residency credit reads a *dit subkind, not this).
+        const int prefetch_depth = dit_prefetch_depth;
+        const auto payload = payload_hash_of(
+            content_tag(bundle.text_encoder->path()) + ":qwen");
+        auto loaded = qwen_module_cache().get(
+            payload, device, inference_dtype, "qwen3",
+            stage_model_or("Qwen3-8B"), /*evict_priority=*/1.0,
+            bundle.text_encoder,   // src_pin (type-erased; lifetime only)
+            [src = bundle.text_encoder, prefetch_depth](
+                Qwen3Model& m, torch::Device dev, c10::ScalarType dt) {
+                m = Qwen3Model(
+                    /*vocab=*/151936, /*hidden=*/4096, /*num_layers=*/36,
+                    /*num_heads=*/32, /*num_kv=*/8, /*head_dim=*/128,
+                    /*intermediate=*/12288, /*rope_theta=*/1000000.0, /*max_pos=*/40960);
+                const auto t0 = std::chrono::steady_clock::now();
+                torch::NoGradGuard ng;
+                for (auto& kv : m->named_parameters(/*recurse=*/true)) {
+                    auto& t = kv.value();
+                    if (!t.defined() || t.numel() == 0) continue;
+                    if (kv.key().rfind("layers.", 0) == 0) continue;
+                    const auto tdt = at::isFloatingType(t.scalar_type())
+                        ? dt : t.scalar_type();
+                    t.set_data(at::empty(t.sizes(),
+                        at::TensorOptions().device(dev).dtype(tdt)));
+                }
+                // Load embed + norm.
+                std::size_t resident_bytes = 0, resident_count = 0;
+                for (auto& kv : m->named_parameters(/*recurse=*/true)) {
+                    auto& dst = kv.value();
+                    if (!dst.defined() || dst.numel() == 0) continue;
+                    if (kv.key().rfind("layers.", 0) == 0) continue;
+                    const std::string file_key = "model." + kv.key();
+                    auto entry = src->get(file_key);
+                    if (!entry) { spdlog::warn("Qwen3-8B missing: {}", file_key); continue; }
+                    auto cpu = src->materialize(file_key);
+                    if (cpu.scalar_type() != dst.scalar_type()) cpu = cpu.to(dst.scalar_type());
+                    dst.data().copy_(cpu, /*non_blocking=*/true);
+                    resident_bytes += entry->bytes;
+                    ++resident_count;
+                }
+                if (dev.is_cuda()) {
+                    c10::cuda::CUDAGuard g(dev);
+                    torch::cuda::synchronize(dev.index());
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                spdlog::info("  [Qwen3-8B] resident-load {}ms (params={}, MB={:.1f}); layers streamed on demand",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
+                             resident_count, resident_bytes / (1024.0 * 1024.0));
+
+                // Streaming source — layers load per-forward through BlockPrefetcher.
+                Qwen3StreamingSource ssrc;
+                ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
+                ssrc.is_fp8_mixed = src->get(
+                    "model.layers.0.mlp.gate_proj.weight_scale").has_value();
+                ssrc.device = dev;
+                ssrc.dtype = dt;
+                ssrc.prefetch_depth = prefetch_depth;
+                m->set_streaming_source(std::move(ssrc));
+            },
+            /*family=*/"flux2");
+        qwen        = loaded.model;
+        tok_qwen    = loaded.token;
+        qwen_loaded = true;
         return qwen;
     }
 
@@ -318,59 +310,78 @@ struct Flux2Pipeline::Impl {
     Flux2DiT& load_dit() {
         if (dit_loaded) return dit;
         if (!bundle.primary) throw std::runtime_error("Flux2: no DiT");
-        const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading Flux2 DiT (streaming blocks)", device.str());
         ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Flux2 DiT"));
-        Klein9BParams params;   // klein-9b-kv has identical arch to klein-9b
-        dit = Flux2DiT(params);
-        dit_file = bundle.primary;
-        auto is_block = [](const std::string& k) {
-            return k.rfind("double_blocks.", 0) == 0
-                || k.rfind("single_blocks.", 0) == 0;
-        };
-        {
-            torch::NoGradGuard ng;
-            for (auto& kv : dit->named_parameters(/*recurse=*/true)) {
-                auto& t = kv.value();
-                if (!t.defined() || t.numel() == 0) continue;
-                if (is_block(kv.key())) continue;
-                const auto tdt = at::isFloatingType(t.scalar_type())
-                    ? inference_dtype : t.scalar_type();
-                t.set_data(at::empty(t.sizes(),
-                    at::TensorOptions().device(device).dtype(tdt)));
-            }
-            for (auto& kv : dit->named_parameters(/*recurse=*/true)) {
-                auto& dst = kv.value();
-                if (!dst.defined() || dst.numel() == 0) continue;
-                if (is_block(kv.key())) continue;
-                auto entry = dit_file->get(kv.key());
-                if (!entry) { spdlog::warn("Flux2 DiT missing resident: {}", kv.key()); continue; }
-                auto cpu = dit_file->materialize(kv.key());
-                if (cpu.scalar_type() != dst.scalar_type()) cpu = cpu.to(dst.scalar_type());
-                dst.data().copy_(cpu, /*non_blocking=*/true);
-            }
-            if (device.is_cuda()) {
-                c10::cuda::CUDAGuard g(device);
-                torch::cuda::synchronize(device.index());
-            }
-        }
+
+        // §7.6.2 content-addressed SHARED Flux2 DiT cache (flux2_dit_cache()). Key on
+        // the DiT file's content_tag — a byte-identical DiT resolves to ONE refcounted
+        // GPU copy, keeping the scheduler residency credit ("flux2_dit" subkind,
+        // "flux2" family) sound. src_pin = the bundle's DiT SafetensorsFile shared_ptr:
+        // the Flux2DiTStreamingSource installed below holds a RAW SafetensorsFile* into
+        // it, so the pin MUST be that shared_ptr or the streaming source dangles.
+        const auto payload = payload_hash_of(
+            content_tag(bundle.primary->path()) + ":dit");
+        auto loaded = flux2_dit_cache().get(
+            payload, device, inference_dtype, "flux2_dit",
+            stage_model_or("Flux2 DiT"), /*evict_priority=*/1.0,
+            bundle.primary,   // src_pin (type-erased; lifetime only)
+            [src = bundle.primary](Flux2DiT& m, torch::Device dev, c10::ScalarType dt) {
+                Klein9BParams params;   // klein-9b-kv has identical arch to klein-9b
+                m = Flux2DiT(params);
+                auto is_block = [](const std::string& k) {
+                    return k.rfind("double_blocks.", 0) == 0
+                        || k.rfind("single_blocks.", 0) == 0;
+                };
+                // PARTIAL load: GPU-resident head/tail (img_in, txt_in, time_in,
+                // modulations, final_layer); the double/single blocks stay CPU-empty
+                // and stream in/out per block during forward_streamed().
+                const auto t0 = std::chrono::steady_clock::now();
+                {
+                    torch::NoGradGuard ng;
+                    for (auto& kv : m->named_parameters(/*recurse=*/true)) {
+                        auto& t = kv.value();
+                        if (!t.defined() || t.numel() == 0) continue;
+                        if (is_block(kv.key())) continue;
+                        const auto tdt = at::isFloatingType(t.scalar_type())
+                            ? dt : t.scalar_type();
+                        t.set_data(at::empty(t.sizes(),
+                            at::TensorOptions().device(dev).dtype(tdt)));
+                    }
+                    std::size_t resident_count = 0;
+                    for (auto& kv : m->named_parameters(/*recurse=*/true)) {
+                        auto& dst = kv.value();
+                        if (!dst.defined() || dst.numel() == 0) continue;
+                        if (is_block(kv.key())) continue;
+                        auto entry = src->get(kv.key());
+                        if (!entry) { spdlog::warn("Flux2 DiT missing resident: {}", kv.key()); continue; }
+                        auto cpu = src->materialize(kv.key());
+                        if (cpu.scalar_type() != dst.scalar_type()) cpu = cpu.to(dst.scalar_type());
+                        dst.data().copy_(cpu, /*non_blocking=*/true);
+                        ++resident_count;
+                    }
+                    if (dev.is_cuda()) {
+                        c10::cuda::CUDAGuard g(dev);
+                        torch::cuda::synchronize(dev.index());
+                    }
+                    auto t1 = std::chrono::steady_clock::now();
+                    spdlog::info("  [Flux2 DiT] resident-load {}ms (params={}); blocks streamed on demand",
+                                 std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),
+                                 resident_count);
+                }
+
+                // Install the block-streaming source ONTO the module. The raw
+                // SafetensorsFile* is kept alive by the cache's src_pin (= the same
+                // bundle.primary shared_ptr passed above).
+                Flux2DiTStreamingSource ssrc;
+                ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
+                ssrc.device = dev;
+                ssrc.dtype = dt;
+                m->set_streaming_source(std::move(ssrc));
+            },
+            /*family=*/"flux2");
+        dit        = loaded.model;
+        tok_dit    = loaded.token;
         dit_loaded = true;
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        // Real footprint: GPU-resident head/tail (device-guarded; the streamed
-        // double/single blocks sit CPU-side, excluded) + a streaming-peak
-        // window sized off the LARGER of one double- vs one single-block.
-        const std::size_t resident = resident_module_bytes(*dit, device);
-        const std::size_t db0 = sum_file_bytes_with_prefix(*dit_file, "double_blocks.0.");
-        const std::size_t sb0 = sum_file_bytes_with_prefix(*dit_file, "single_blocks.0.");
-        const std::size_t block0 = std::max(db0, sb0);
-        const auto bytes = streaming_footprint(resident, block0);
-        spdlog::info("[{}] Flux2 DiT loaded in {} ms (resident={:.1f} MiB + "
-                     "stream-peak over {:.1f} MiB/block = {:.1f} MiB, blocks streamed)",
-                     device.str(), ms, resident / (1024.0 * 1024.0),
-                     block0 / (1024.0 * 1024.0), bytes / (1024.0 * 1024.0));
-        tok_dit = register_flux2_bytes("flux2_dit", "klein-9b",
-            bytes, [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_dit_inner(); });
         return dit;
     }
 
@@ -406,80 +417,25 @@ struct Flux2Pipeline::Impl {
         return vae;
     }
 
-    // ---- DiT block streaming helpers (replicate test_flux2's lambdas) ----
-    void stream_load_block(torch::nn::Module& block,
-                           const std::string& block_prefix) {
-        torch::NoGradGuard ng;
-        for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-            auto& dst = kv.value();
-            if (!dst.defined()) continue;
-            const std::string fkey = block_prefix + kv.key();
-            auto entry = dit_file->get(fkey);
-            if (!entry) { spdlog::warn("flux2 dit block missing: {}", fkey); continue; }
-            std::vector<int64_t> sizes(entry->shape.begin(), entry->shape.end());
-            dst.set_data(at::empty(sizes,
-                at::TensorOptions().device(device).dtype(inference_dtype)));
-            auto cpu = dit_file->materialize(fkey);
-            if (cpu.scalar_type() != inference_dtype) cpu = cpu.to(inference_dtype);
-            dst.data().copy_(cpu, /*non_blocking=*/true);
-        }
-        c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
-    }
-    void stream_unload_block(torch::nn::Module& block) {
-        torch::NoGradGuard ng;
-        for (auto& kv : block.named_parameters(/*recurse=*/true)) {
-            auto& dst = kv.value();
-            if (!dst.defined()) continue;
-            dst.set_data(at::empty({1},
-                at::TensorOptions().device(torch::kCPU).dtype(dst.scalar_type())));
-        }
-    }
-
-    // ---- Full streamed DiT forward (mirrors test_flux2's logic) ----
+    // ---- Full streamed DiT forward ----
+    // The block-streaming state now lives ON the Flux2DiT module (3c): the
+    // cached, content-shared DiT streams its OWN double/single blocks during
+    // forward_streamed() off its installed Flux2DiTStreamingSource. A CACHED
+    // module cannot depend on a specific pipeline Impl for its blocks, so the
+    // old Impl-driven stream_load_block / stream_unload_block / dit_forward_
+    // streamed loop moved verbatim onto the module (see flux2_dit.cpp). This
+    // thin wrapper preserves the existing call sites (generate / stage_dit_
+    // sample); `params` is unused now (the module reads its own params_, which
+    // is constructed from the identical Klein9BParams at load).
     torch::Tensor dit_forward_streamed(const torch::Tensor& x,
                                        const torch::Tensor& x_ids,
                                        const torch::Tensor& t_in,
                                        const torch::Tensor& ctx_in,
                                        const torch::Tensor& ctx_ids,
                                        const torch::Tensor& guidance,
-                                       const Klein9BParams& params)
+                                       const Klein9BParams& /*params*/)
     {
-        const int64_t num_txt = ctx_in.size(1);
-        auto time_emb = timestep_embedding(t_in, 256);
-        auto vec = dit->time_in->forward(time_emb);
-        if (params.use_guidance_embed) {
-            auto g_emb = timestep_embedding(guidance, 256);
-            vec = vec + dit->guidance_in->forward(g_emb);
-        }
-        auto mod_img = dit->double_stream_modulation_img->forward(vec);
-        auto mod_txt = dit->double_stream_modulation_txt->forward(vec);
-        auto mod_sgl = dit->single_stream_modulation->forward(vec).first;
-
-        auto img = dit->img_in->forward(x);
-        auto txt = dit->txt_in->forward(ctx_in);
-        auto pe_x   = dit->pe_embedder.forward(x_ids);
-        auto pe_ctx = dit->pe_embedder.forward(ctx_ids);
-
-        for (size_t i = 0; i < dit->double_blocks->size(); ++i) {
-            auto* blk = dit->double_blocks[i]->as<DoubleStreamBlockImpl>();
-            const std::string prefix = "double_blocks." + std::to_string(i) + ".";
-            stream_load_block(*blk, prefix);
-            auto r = blk->forward(img, txt, pe_x, pe_ctx, mod_img, mod_txt);
-            img = r.first; txt = r.second;
-            stream_unload_block(*blk);
-        }
-        auto stream = torch::cat({txt, img}, /*dim=*/1);
-        auto pe_full = torch::cat({pe_ctx, pe_x}, /*dim=*/2);
-        for (size_t i = 0; i < dit->single_blocks->size(); ++i) {
-            auto* blk = dit->single_blocks[i]->as<SingleStreamBlockImpl>();
-            const std::string prefix = "single_blocks." + std::to_string(i) + ".";
-            stream_load_block(*blk, prefix);
-            stream = blk->forward(stream, pe_full, mod_sgl);
-            stream_unload_block(*blk);
-        }
-        auto img_out = stream.slice(/*dim=*/1, num_txt);
-        return dit->final_layer->forward(img_out, vec);
+        return dit->forward_streamed(x, x_ids, t_in, ctx_in, ctx_ids, guidance);
     }
 
     // ---- End-to-end generate ----

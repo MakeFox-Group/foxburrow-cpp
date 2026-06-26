@@ -74,7 +74,7 @@ public:
 
     // Which Flux2 component a stage wants resident for the duration of
     // its run. Maps 1:1 to VRAMRegistry entries on the pipeline's device
-    // (subkinds qwen3_8b / flux2_dit / flux2_vae).
+    // (content-addressed-cache subkinds qwen3 / flux2_dit / vae).
     enum class Component { Qwen3, DiT, VAE };
 
     [[nodiscard]] VRAMReservation ensure_vram_for_stage(

@@ -2,6 +2,7 @@
 #include "foxburrow/scheduler_driver.hpp"   // §S.6 ReadyPool size -> drain-before-pull backpressure
 
 #include "foxburrow/clip_g.hpp"
+#include "foxburrow/component_id.hpp"   // content_tag / payload_hash_of (shared payload-key helpers)
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/oom_recovery.hpp"   // terminal OOM drop-all-pipelines hook
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_LORA / BAKE_LORA timing)
@@ -778,18 +779,12 @@ std::shared_ptr<SafetensorsFile> cached_open(Cache<CachedSafetensors>& cache,
 }
 
 // §7.6.2 .fpcache-persisted per-component payloads, keyed by component + load dtype
-// + the file's size/mtime. The size/mtime tag means an IN-PLACE checkpoint
-// replacement (same filename, different bytes) yields a NEW key, so the stale
-// content-derived payload is never reused — which, with the content-addressed CLIP
-// cache live, would otherwise serve the WRONG CLIP (#7/#13). An fp8-vs-bf16 load of
-// the same file is also a different key. Orphaned old-tag keys are harmless cruft.
-std::string content_tag(const std::filesystem::path& path) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(path, ec);
-    const auto mt = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
-    return std::to_string(static_cast<unsigned long long>(ec ? 0 : sz)) + "_"
-         + std::to_string(static_cast<long long>(mt));
-}
+// + the file's size/mtime. The size/mtime tag (foxburrow::content_tag, shared with
+// the Z-Image / Flux2 VAE caches) means an IN-PLACE checkpoint replacement (same
+// filename, different bytes) yields a NEW key, so the stale content-derived payload
+// is never reused — which, with the content-addressed CLIP cache live, would
+// otherwise serve the WRONG CLIP (#7/#13). An fp8-vs-bf16 load of the same file is
+// also a different key. Orphaned old-tag keys are harmless cruft.
 std::string payload_key(const char* comp, c10::ScalarType dt, const std::string& ctag) {
     return std::string("fox_pl_") + comp + "_" + std::to_string(static_cast<int>(dt))
          + "_" + ctag;

@@ -8,6 +8,8 @@
 #include "foxburrow/flux2_pipeline.hpp"
 
 #include "foxburrow/flux2_dit.hpp"
+#include "foxburrow/component_id.hpp"            // content_tag / payload_hash_of
+#include "foxburrow/component_module_cache.hpp"  // content-addressed shared VAE cache
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
 #include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/module_bytes.hpp"
@@ -84,6 +86,16 @@ std::vector<double> get_schedule(int num_steps, int image_seq_len) {
     return ts;
 }
 
+// §7.6.2 process-wide content-addressed Flux2 VAE cache, mirroring the SDXL
+// CLIP-L/CLIP-G caches and zimage_vae_cache(). The Flux2VAE is stateless across
+// forwards (read-only weights), so a byte-identical VAE across checkpoints resolves
+// to ONE refcounted GPU copy keyed by content payload. (global_vae_cache() is NOT
+// reusable: it hard-codes the AutoencoderKL holder and keys on a source pointer.)
+ComponentModuleCache<Flux2VAE>& flux2_vae_cache() {
+    static ComponentModuleCache<Flux2VAE> inst;
+    return inst;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -133,8 +145,13 @@ struct Flux2Pipeline::Impl {
         if (auto* reg = vram_registry_for(device)) {
             if (tok_qwen != VRAMRegistry::kInvalidToken) reg->forget(tok_qwen);
             if (tok_dit  != VRAMRegistry::kInvalidToken) reg->forget(tok_dit);
-            if (tok_vae  != VRAMRegistry::kInvalidToken) reg->forget(tok_vae);
+            // tok_vae is NOT forgotten: the VAE's registry entry belongs to the
+            // content-addressed flux2_vae_cache(), not this pipeline. Dropping the
+            // `vae` holder member below releases our use_count ref; the cache's
+            // eviction hook reclaims the entry once the last holder releases.
         }
+        // Release our shared VAE ref so the cache use_count can fall to 1.
+        vae = Flux2VAE(nullptr);
     }
 
     void empty_cache() {
@@ -195,10 +212,12 @@ struct Flux2Pipeline::Impl {
     void unload_vae_inner() {
         if (vae_loaded) {
             spdlog::info("[{}] unloading Flux2 VAE", device.str());
-            if (tok_vae != VRAMRegistry::kInvalidToken) {
-                if (auto* reg = vram_registry_for(device)) reg->forget(tok_vae);
-                tok_vae = VRAMRegistry::kInvalidToken;
-            }
+            // The VAE is now content-shared in flux2_vae_cache(): the registry token
+            // + entry belong to the CACHE, not this pipeline. Just drop our holder ref
+            // (and forget our token reference WITHOUT touching the registry) — the
+            // cache's eviction hook reclaims the GPU copy once the last holder
+            // (use_count) releases. reg->forget here would yank the cache's entry.
+            tok_vae = VRAMRegistry::kInvalidToken;
             vae = Flux2VAE(nullptr); vae_loaded = false; empty_cache();
         }
     }
@@ -359,28 +378,31 @@ struct Flux2Pipeline::Impl {
     Flux2VAE& load_vae() {
         if (vae_loaded) return vae;
         if (!bundle.vae) throw std::runtime_error("Flux2: no VAE");
-        const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading Flux2 VAE", device.str());
         ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Flux2 VAE"));
-        vae = Flux2VAE();
-        vae->to(device);
-        auto stats = load_state_dict_with_prefix(
-            *vae, *bundle.vae, /*prefix=*/"", device, torch::kFloat32);
-        for (const auto& m : stats.missing) {
-            spdlog::warn("Flux2 VAE missing: {}", m);
-        }
+
+        // §7.6.2 content-addressed shared VAE. Key on the source file's size/mtime
+        // fingerprint (content_tag) — a byte-identical VAE across checkpoints resolves
+        // to ONE refcounted GPU copy. src_pin = the bundle's VAE SafetensorsFile so the
+        // raw source can't dangle while the module is cached. The Flux2 VAE loads fp32.
+        const auto payload = payload_hash_of(
+            content_tag(bundle.vae->path()) + ":vae");
+        auto loaded = flux2_vae_cache().get(
+            payload, device, torch::kFloat32, "vae",
+            stage_model_or("Flux2 VAE"), /*evict_priority=*/1.0,
+            bundle.vae,   // src_pin (type-erased; lifetime only)
+            [src = bundle.vae](Flux2VAE& m, torch::Device dev, c10::ScalarType dt) {
+                m = Flux2VAE();
+                m->to(dev);
+                auto stats = load_state_dict_with_prefix(
+                    *m, *src, /*prefix=*/"", dev, dt);
+                for (const auto& miss : stats.missing)
+                    spdlog::warn("Flux2 VAE missing: {}", miss);
+            },
+            /*family=*/"flux2");
+        vae        = loaded.model;
+        tok_vae    = loaded.token;
         vae_loaded = true;
-        if (device.is_cuda()) {
-            c10::cuda::CUDAGuard g(device);
-            torch::cuda::synchronize(device.index());
-        }
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        const auto bytes = resident_module_bytes(*vae, device);
-        spdlog::info("[{}] Flux2 VAE loaded in {} ms ({:.1f} MiB)",
-                     device.str(), ms, bytes / (1024.0 * 1024.0));
-        tok_vae = register_flux2_bytes("flux2_vae", "klein-9b",
-            bytes, [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_vae_inner(); });
         return vae;
     }
 

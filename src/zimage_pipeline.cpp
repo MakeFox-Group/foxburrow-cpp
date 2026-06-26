@@ -3,6 +3,8 @@
 #include <memory>
 #include <mutex>
 
+#include "foxburrow/component_id.hpp"          // content_tag / payload_hash_of
+#include "foxburrow/component_module_cache.hpp"  // content-addressed shared VAE cache
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
 #include "foxburrow/flow_match_sampler.hpp"
@@ -220,6 +222,18 @@ void load_with_mapper(ModuleT& m, SafetensorsFile& w,
     return stats;
 }
 
+// §7.6.2 process-wide content-addressed Z-Image VAE cache, mirroring the SDXL
+// CLIP-L/CLIP-G caches in component_manager.cpp. The Flux AutoencoderKL VAE is
+// stateless across forwards (read-only weights), so a byte-identical VAE shared by
+// two Z-Image checkpoints resolves to ONE refcounted GPU copy keyed by content
+// payload — re-loading per pipeline is avoided and the scheduler's residency credit
+// reflects a real reuse. (global_vae_cache() is NOT reusable here: it hard-codes the
+// AutoencoderKL holder and keys on a source pointer, not content.)
+ComponentModuleCache<FluxAutoencoderKL>& zimage_vae_cache() {
+    static ComponentModuleCache<FluxAutoencoderKL> inst;
+    return inst;
+}
+
 }  // namespace
 
 struct ZImagePipeline::Impl {
@@ -282,8 +296,13 @@ struct ZImagePipeline::Impl {
         if (auto* reg = vram_registry_for(device)) {
             if (tok_qwen != VRAMRegistry::kInvalidToken) reg->forget(tok_qwen);
             if (tok_dit  != VRAMRegistry::kInvalidToken) reg->forget(tok_dit);
-            if (tok_vae  != VRAMRegistry::kInvalidToken) reg->forget(tok_vae);
+            // tok_vae is NOT forgotten: the VAE's registry entry belongs to the
+            // content-addressed zimage_vae_cache(), not this pipeline. Dropping the
+            // `vae` holder member below releases our use_count ref; the cache's
+            // eviction hook reclaims the entry once the last holder releases.
         }
+        // Release our shared VAE ref so the cache use_count can fall to 1.
+        vae = FluxAutoencoderKL(nullptr);
     }
 
     void empty_cache() {
@@ -315,10 +334,13 @@ struct ZImagePipeline::Impl {
     void unload_vae() {
         if (vae_loaded) {
             spdlog::info("[{}] unloading VAE", device.str());
-            if (tok_vae != VRAMRegistry::kInvalidToken) {
-                if (auto* reg = vram_registry_for(device)) reg->forget(tok_vae);
-                tok_vae = VRAMRegistry::kInvalidToken;
-            }
+            // The VAE is now content-shared in zimage_vae_cache(): the registry
+            // token + entry belong to the CACHE, not this pipeline. Just drop our
+            // holder ref (and forget our token reference WITHOUT touching the
+            // registry) — the cache's own eviction hook reclaims the GPU copy once
+            // the last holder (use_count) releases. Calling reg->forget here would
+            // yank the cache's entry out from under it.
+            tok_vae = VRAMRegistry::kInvalidToken;
             vae = FluxAutoencoderKL(nullptr); vae_loaded = false; empty_cache();
         }
     }
@@ -690,15 +712,29 @@ struct ZImagePipeline::Impl {
         if (!bundle.vae) throw std::runtime_error("Z-Image: no VAE bundle");
         spdlog::info("[{}] loading Flux VAE (fp32)", device.str());
         ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Z-Image VAE"));
-        vae = FluxAutoencoderKL();
-        // No prefix — Flux VAE keys are bare `decoder.*` etc.
-        auto mapper = [](const std::string& name) -> std::optional<std::string> {
-            return name;
-        };
-        load_with_mapper(vae, *bundle.vae, mapper, device, c10::kFloat, "Flux-VAE");
+
+        // §7.6.2 content-addressed shared VAE. Key on the source file's size/mtime
+        // fingerprint (content_tag) — a byte-identical VAE across checkpoints resolves
+        // to ONE refcounted GPU copy. src_pin = the bundle's VAE SafetensorsFile so the
+        // raw source can't dangle while the module is cached. The Flux VAE loads fp32.
+        const auto payload = payload_hash_of(
+            content_tag(bundle.vae->path()) + ":vae");
+        auto loaded = zimage_vae_cache().get(
+            payload, device, c10::kFloat, "vae",
+            stage_model_or("Z-Image VAE"), /*evict_priority=*/1.0,
+            bundle.vae,   // src_pin (type-erased; lifetime only)
+            [src = bundle.vae](FluxAutoencoderKL& m, torch::Device dev,
+                               c10::ScalarType dt) {
+                m = FluxAutoencoderKL();
+                // No prefix — Flux VAE keys are bare `decoder.*` etc.
+                auto mapper = [](const std::string& name)
+                    -> std::optional<std::string> { return name; };
+                load_with_mapper(m, *src, mapper, dev, dt, "Flux-VAE");
+            },
+            /*family=*/"zimage");
+        vae        = loaded.model;
+        tok_vae    = loaded.token;
         vae_loaded = true;
-        tok_vae = register_zimage("flux_vae", "zimage", vae,
-            [this, life = life_]{ std::lock_guard<std::mutex> lk(life->m); if (!life->alive) return; unload_vae(); });
         return vae;
     }
 };

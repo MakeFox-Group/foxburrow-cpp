@@ -17,8 +17,14 @@
 // payload STAMPED (the scheduler reads it for the credit), measured bytes, and an
 // unload hook that drops the cache entry on registry eviction — but only when no
 // live holder remains (use_count recheck), exactly like VAECache. The pinned
-// shared_ptr<const SDXLCheckpoint> keeps the source Weights bag alive even after the
-// dispatcher's Cache<SDXLCheckpoint> evicts the checkpoint the module came from.
+// `src_pin` (a type-erased shared_ptr<const void>) keeps the source bytes alive while the
+// module is cached: for SDXL CLIP it is the shared_ptr<const SDXLCheckpoint> whose
+// Weights bag the module was loaded from (kept alive even after the dispatcher's
+// Cache<SDXLCheckpoint> evicts that checkpoint); for the Z-Image / Flux2 VAEs it is
+// the bundle's SafetensorsFile shared_ptr backing the streamed source. The pin is
+// HELD for lifetime only — the cache NEVER dereferences it — so shared_ptr<const
+// void> is sufficient and the SDXL behaviour is byte-identical to the prior
+// ckpt_pin slot (shared_ptr<const SDXLCheckpoint> converts straight into it).
 
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
 #include "foxburrow/component_id.hpp"    // §7.6.2 ComponentPayloadHash
@@ -58,17 +64,21 @@ public:
 
     // Get-or-load the component whose content is `payload`, on `device` at `dtype`.
     // On a HIT the existing shared module + its registry token are returned (and
-    // touched). `ckpt_pin` keeps the source checkpoint's Weights alive while the
-    // module is resident; `subkind` / `label` / `evict_priority` shape the registry
-    // entry exactly as ComponentManager::register_load did.
+    // touched). `src_pin` (type-erased; HELD for lifetime only, never dereferenced)
+    // keeps the source bytes alive while the module is resident — the SDXLCheckpoint
+    // for CLIP, the bundle's SafetensorsFile for the Z-Image / Flux2 VAEs. `family` /
+    // `subkind` / `label` / `evict_priority` shape the registry entry exactly as
+    // ComponentManager::register_load did (`family` defaults to "sdxl" so the CLIP
+    // call sites stay byte-identical).
     Loaded get(const ComponentPayloadHash& payload,
                torch::Device device,
                c10::ScalarType dtype,
                const char* subkind,
                std::string label,
                double evict_priority,
-               std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
-               const LoadFn& loader)
+               std::shared_ptr<const void> src_pin,
+               const LoadFn& loader,
+               const char* family = "sdxl")
     {
         Key k{payload.digest.hi, payload.digest.lo, device.str(),
               static_cast<int>(dtype)};
@@ -155,7 +165,7 @@ public:
         VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
         if (auto* reg = vram_registry_for(device)) {
             VRAMRegistry::Entry re;
-            re.family         = "sdxl";
+            re.family         = family;
             re.subkind        = subkind;
             re.label          = label;
             re.payload        = payload;          // §7.6.2 CRITICAL — scheduler credit key
@@ -193,11 +203,11 @@ public:
         {
             std::unique_lock wl(mu_);
             Entry ent;
-            ent.model    = model;
-            ent.token    = token;
-            ent.label    = std::move(label);
-            ent.ckpt_pin = std::move(ckpt_pin);
-            by_key_[k]   = std::move(ent);
+            ent.model   = model;
+            ent.token   = token;
+            ent.label   = std::move(label);
+            ent.src_pin = std::move(src_pin);
+            by_key_[k]  = std::move(ent);
             // Erase the load lock atomically with the publish.
             load_locks_.erase(k);
         }
@@ -250,10 +260,12 @@ private:
         }
     };
     struct Entry {
-        HolderT                               model{nullptr};
-        VRAMRegistry::Token                   token = VRAMRegistry::kInvalidToken;
-        std::string                           label;
-        std::shared_ptr<const SDXLCheckpoint> ckpt_pin;   // keeps source Weights alive
+        HolderT             model{nullptr};
+        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+        std::string         label;
+        // Type-erased source pin — SDXLCheckpoint (CLIP) or SafetensorsFile (VAE).
+        // HELD for lifetime only; never dereferenced by the cache.
+        std::shared_ptr<const void> src_pin;
     };
 
     mutable std::shared_mutex mu_;

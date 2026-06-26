@@ -17,9 +17,11 @@
 //                        DELIVERY. NEVER unified with the residency hash.
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace foxburrow {
 
@@ -82,6 +84,20 @@ inline std::string Digest128::hex() const {
 
 inline ComponentPayloadHash payload_hash_of(std::string_view component_bytes_or_digest) noexcept {
     return ComponentPayloadHash{fold_digest(component_bytes_or_digest)};
+}
+
+// Size/mtime fingerprint of a source file — the SAME helper the dispatcher uses
+// to derive the .fpcache-persisted SDXL component payload key (§7.6.2). An
+// in-place file replacement (same path, different bytes) yields a NEW tag, so a
+// content-addressed cache keyed off it never serves a stale module. Used by the
+// Z-Image / Flux2 VAE caches (which lack a precomputed BLAKE3 payload) to mint a
+// stable residency key: payload_hash_of(content_tag(path) + ":vae").
+inline std::string content_tag(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    const auto mt = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
+    return std::to_string(static_cast<unsigned long long>(ec ? 0 : sz)) + "_"
+         + std::to_string(static_cast<long long>(mt));
 }
 
 // Inverse of Digest128::hex() — parse 32 hex chars back to a digest (for the

@@ -277,6 +277,14 @@ bool VRAMRegistry::is_pinned(Token t) {
     return it != entries_.end() && it->second.e.pinned;
 }
 
+std::unordered_set<VRAMRegistry::Token> VRAMRegistry::pinned_tokens() const {
+    std::unordered_set<Token> out;
+    std::shared_lock lk(mu_);
+    for (const auto& [tok, ie] : entries_)
+        if (ie.e.pinned) out.insert(tok);
+    return out;
+}
+
 void VRAMRegistry::forget(Token t) {
     std::unique_lock lk(mu_);
     auto it = entries_.find(t);
@@ -293,6 +301,11 @@ std::size_t VRAMRegistry::unload(Token t) {
         std::unique_lock lk(mu_);
         auto it = entries_.find(t);
         if (it == entries_.end()) return 0;
+        // Single-shot guard: if another thread already claimed this entry for
+        // unload and is running its hook outside the lock, do NOT invoke the
+        // hook again (double-free of a single-owner module) or re-debit. Bail.
+        if (it->second.unloading) return 0;
+        it->second.unloading = true;   // claim — released on decline, erased on free
         freed = it->second.e.bytes;
         hook  = it->second.e.unload;   // COPY — if the hook DECLINES (a still-shared
                                        // content-addressed module) we must leave the
@@ -308,7 +321,15 @@ std::size_t VRAMRegistry::unload(Token t) {
     // take the owning cache's mutex without lock-order inversion against get()/register.
     // Returns true iff it physically freed; false iff a shared module declined.
     const bool released = hook ? hook() : true;
-    if (!released) return 0;   // shared module kept by another holder — entry stays tracked.
+    if (!released) {
+        // Shared module kept by another holder — entry stays tracked. Clear the
+        // single-shot claim so a LATER unload (once the other holder releases)
+        // can retry. Guarded re-lookup: the entry may have raced away.
+        std::unique_lock lk(mu_);
+        auto it = entries_.find(t);
+        if (it != entries_.end()) it->second.unloading = false;
+        return 0;
+    }
 
     // Freed: now debit resident_bytes_, log, erase the entry, and publish ModelEvicted.
     {
@@ -586,8 +607,14 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
         // low), and the self-heal still works — a stale-holder unload that frees
         // nothing shows a ~0 delta and the loop moves to the next victim.
         const std::size_t live_before = device_live_bytes(device_);
-        unload(c->token);                       // drops the holder → live falls
-        (c->soft_active ? evicted_soft : evicted_stale).push_back(c->label);
+        const std::size_t hook_freed = unload(c->token);   // drops the holder → live falls
+        // Only TALLY this victim as evicted if the unload hook actually released
+        // the storage. A still-shared content-addressed module DECLINES (hook
+        // returns false → unload returns 0): it stays resident, so reporting it
+        // as 'evicted' (and logging it in the evicted list) is a lie (audit LOW).
+        // The live-delta credit below already self-heals a 0-free unload.
+        if (hook_freed > 0)
+            (c->soft_active ? evicted_soft : evicted_stale).push_back(c->label);
         const std::size_t live_after = device_live_bytes(device_);
         const std::size_t delta = (live_before > live_after)
                                       ? (live_before - live_after) : 0;

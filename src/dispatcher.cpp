@@ -424,64 +424,15 @@ VRAMRegistry* Dispatcher::vram_registry(int worker_index) {
     return workers_[worker_index]->vram.get();
 }
 
-torch::Device Dispatcher::pick_device_for(EndpointKind ep,
-                                           const std::string& model_name,
-                                           int* out_worker_index) const
-{
-    // Preference order per endpoint:
-    //   Generate            : primary → mixed → aux
-    //   Upscale/Tag/Bgremove: aux → mixed → primary
-    const bool is_generate = (ep == EndpointKind::Generate);
-    auto rank = [&](GpuRole r) {
-        if (is_generate) {
-            return r == GpuRole::Primary ? 0 : (r == GpuRole::Mixed ? 1 : 2);
-        } else {
-            return r == GpuRole::Aux ? 0 : (r == GpuRole::Mixed ? 1 : 2);
-        }
-    };
-
-    int best = -1;
-    int best_rank = 99;
-    std::size_t best_load = std::numeric_limits<std::size_t>::max();
-    bool best_pinned = false;
-    for (std::size_t i = 0; i < workers_.size(); ++i) {
-        const auto& w = workers_[i];
-        if (w->warming_up.load()) continue;
-
-        const int r = rank(w->gpu.role);
-        const bool pinned_here = !model_name.empty()
-            && w->gpu.pinned_models.count(model_name) > 0;
-        // Real busy + queued count from the live runner state.
-        const auto& wg = Gpus::instance()[w->index];
-        const std::size_t load =
-            (wg.busy_status() == Gpu::Busy::Busy ? 1 : 0) + wg.pending_work();
-        // Picking order: pinned-for-this-model first, then preferred tier,
-        // then shortest queue.
-        const bool better =
-            (pinned_here && !best_pinned)
-            || (pinned_here == best_pinned && r < best_rank)
-            || (pinned_here == best_pinned && r == best_rank && load < best_load);
-        if (better) {
-            best = static_cast<int>(i);
-            best_rank = r;
-            best_load = load;
-            best_pinned = pinned_here;
-        }
-    }
-    if (best < 0) {
-        // All warming up — fall back to worker 0. Caller will queue and wait.
-        best = 0;
-    }
-    if (out_worker_index) *out_worker_index = best;
-    return workers_[best]->device;
-}
-
 std::optional<torch::Device> Dispatcher::find_aux_for_model(
     const std::string& model_name) const
 {
     if (model_name.empty()) return std::nullopt;
     for (const auto& w : workers_) {
         if (w->warming_up.load()) continue;
+        // Never hand an aux/handoff target to a quarantined card (audit MED).
+        if (w->health.load(std::memory_order_relaxed)
+                == Worker::Health::Quarantined) continue;
         if (w->gpu.role != GpuRole::Aux && w->gpu.role != GpuRole::Mixed) continue;
         if (w->gpu.pinned_models.count(model_name) == 0) continue;
         return w->device;
@@ -491,12 +442,17 @@ std::optional<torch::Device> Dispatcher::find_aux_for_model(
 
 namespace {
 
-// Bytes that COULD be freed on a device by evicting non-pinned entries —
-// excludes those marked as the target model so the algo doesn't propose
-// evicting what we're trying to use.
+// Bytes that COULD genuinely be freed on a device to make room for a NEW
+// placement. Counts only entries the eviction planner (reserve_for) is actually
+// allowed to drop — non-pinned (a pinned entry is an in-flight/just-claimed
+// component a runner holds; reserve_for skips it) — and excludes the TARGET
+// model being placed when it is already resident here (`target_resident`): its
+// bytes are not headroom we can reclaim to fit itself, so counting them
+// over-credits the card's evict-to-fit capacity (audit MED). The snapshot only
+// ever contains genuinely-resident entries, so every counted entry is real.
 std::size_t evictable_bytes_on(const VRAMRegistry* reg,
-                               const std::function<bool(torch::Device)>& /*unused*/,
-                               torch::Device /*device*/)
+                               bool target_resident,
+                               std::size_t target_resident_bytes)
 {
     if (!reg) return 0;
     std::size_t evictable = 0;
@@ -504,6 +460,11 @@ std::size_t evictable_bytes_on(const VRAMRegistry* reg,
         if (e.pinned) continue;
         evictable += e.bytes;
     }
+    // Don't propose evicting the model we're trying to place: subtract its
+    // resident footprint so the evict-to-fit math can't claim to "make room"
+    // by dropping the very weights it needs.
+    if (target_resident)
+        evictable -= std::min(evictable, target_resident_bytes);
     return evictable;
 }
 
@@ -535,28 +496,41 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
     std::vector<Cand> cands;
     cands.reserve(workers_.size());
 
+    auto& gpus = Gpus::instance();
     for (std::size_t i = 0; i < workers_.size(); ++i) {
         const auto& w = workers_[i];
         if (!w->device.is_cuda()) continue;
         if (w->warming_up.load()) continue;
+        // A quarantined card must never be picked as a placement / handoff
+        // target — it has been masked out of capacity for a reason (audit MED).
+        if (w->health.load(std::memory_order_relaxed)
+                == Worker::Health::Quarantined) continue;
         if (!required_capability.empty() &&
             !gpu_has_capability(w->gpu, required_capability)) continue;
 
+        // Guard the Gpus index: a stale/out-of-range worker index must not throw
+        // an unhandled exception on the dispatch path — skip the candidate
+        // (audit LOW). Gpus is vector-backed; bounds-check before operator[].
+        if (w->index < 0 || w->index >= static_cast<int>(gpus.count())) continue;
+
         const std::size_t free_now = free_on(w->device);
+        const bool resident = is_resident && is_resident(w->device);
         // Evictable bytes are only safely reclaimable if the worker is
         // currently IDLE. A busy worker has live tensors in those
         // non-pinned entries — yanking them would crash the in-flight job.
         // Live runner state: fully idle = not running a stage AND nothing
         // queued. A busy worker has live tensors in non-pinned residency
         // that we MUST NOT yank — that would crash the in-flight job.
-        const auto& wg2 = Gpus::instance()[w->index];
+        const auto& wg2 = gpus[w->index];
         const bool truly_idle =
             (wg2.busy_status() == Gpu::Busy::Ready) && (wg2.pending_work() == 0);
+        // When the target is already resident here, don't count its own
+        // footprint as evict-to-fit headroom (we won't drop the weights we're
+        // placing). predicted_bytes is the conservative footprint cap.
         const std::size_t evictable = (w->vram && truly_idle)
-            ? evictable_bytes_on(w->vram.get(), is_resident, w->device)
+            ? evictable_bytes_on(w->vram.get(), resident, predicted_bytes)
             : 0;
         const std::size_t queue = 0;   // no per-worker queue anymore
-        const bool resident = is_resident && is_resident(w->device);
         const bool is_local = preferred_local && *preferred_local == w->device;
 
         // Tiering for placement. Resident is a HUGE win because it saves
@@ -639,8 +613,23 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         for (std::size_t i = 0; i < workers_.size(); ++i) {
             if (workers_[i]->device != winner.device) continue;
             if (auto* reg = workers_[i]->vram.get()) {
+                // CRITICAL (audit HIGH): pass a REAL active keep-set, never an
+                // empty one. This runs on a FOREIGN thread (the cross-GPU
+                // placement caller), concurrent with the winner's own runner.
+                // An empty active set lets reserve_for evict every NON-pinned
+                // resident entry — including a component a runner just claimed
+                // and is about to forward on — a TOCTOU eviction-vs-inflight
+                // UAF. pinned_tokens() is the genuinely in-use / just-claimed
+                // set: the legitimate admission path pins its keep-set (+ at-
+                // output LoRA) BEFORE reserving and the VRAMReservation RAII
+                // unpins at stage end, so any tensor a live stage holds is
+                // pinned here and stays non-evictable. reserve_for additionally
+                // skips pinned entries, so this is belt-and-suspenders; the
+                // explicit hard_active also keeps soft-active same-model
+                // components (the target being placed) from being yanked.
                 std::size_t freed = reg->reserve_for(
-                    winner.eviction_needed, /*active=*/{});
+                    winner.eviction_needed,
+                    /*hard_active=*/reg->pinned_tokens(), /*soft_active=*/{});
                 spdlog::info("placement: evicted {:.0f} MiB on {} to make room",
                              freed / (1024.0 * 1024.0), winner.device.str());
             }

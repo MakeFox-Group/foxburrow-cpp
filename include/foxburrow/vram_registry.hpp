@@ -179,6 +179,15 @@ public:
     // Lets a caller decide whether an idle pipeline's components are safe to shed.
     bool is_pinned(Token t);
 
+    // The set of tokens currently pinned — i.e. the genuinely in-use /
+    // just-claimed components a running stage holds (the legitimate admission
+    // path pins its keep-set + at-output LoRA BEFORE reserving, and the
+    // VRAMReservation RAII unpins them at stage end). A foreign-thread eviction
+    // caller (cross-GPU placement) passes this as the hard_active keep-set so it
+    // cannot evict a tensor a runner is mid-forward on (audit HIGH: placement
+    // eviction-vs-inflight UAF). Empty when nothing is pinned.
+    std::unordered_set<Token> pinned_tokens() const;
+
     // Unregister WITHOUT calling unload (caller already dropped the state).
     void forget(Token t);
 
@@ -508,6 +517,13 @@ private:
     // generation counters; the snapshot reads them sorted by `last_used`.
     struct InternalEntry {
         Entry e;
+        // Single-shot unload guard. Set under mu_ by the FIRST unload(token)
+        // that claims this entry; a concurrent second unload(token) sees it set
+        // and returns 0 WITHOUT re-invoking the hook (which would double-free a
+        // single-owner module) or re-debiting the bytes (audit MED: concurrent
+        // unload double-invokes the hook). The hook runs outside the lock, so
+        // this flag is what serializes the at-most-once invocation.
+        bool unloading = false;
     };
 
     mutable std::shared_mutex mu_;

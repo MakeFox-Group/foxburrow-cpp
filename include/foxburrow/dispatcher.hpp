@@ -212,21 +212,6 @@ public:
     const DefaultsConfig& defaults() const { return config_.defaults; }
     const Config& config() const { return config_; }
 
-    // Endpoint-aware best-device picker for cross-GPU handoffs.
-    // Returns the device of the least-loaded worker whose role matches the
-    // request type, falling back across tiers: aux → mixed → primary (for
-    // /upscale and friends), or primary → mixed → aux (for /generate).
-    // If `model_name` is non-empty, the picker additionally prefers cards
-    // that have it pinned (so the hires-fix handoff lands on a card where
-    // the upscaler is guaranteed to be warm).
-    //
-    // Returns torch::Device(kCUDA, worker_index) and worker_index via
-    // `out_worker_index` (so the caller can record activity on that worker).
-    enum class EndpointKind { Generate, Upscale, Tag, Bgremove };
-    torch::Device pick_device_for(EndpointKind ep,
-                                  const std::string& model_name = "",
-                                  int* out_worker_index = nullptr) const;
-
     // Find an AUX-or-mixed device that has `model_name` listed in its
     // pinned_models. Returns std::nullopt if no such card exists; caller
     // should run locally on its current device.

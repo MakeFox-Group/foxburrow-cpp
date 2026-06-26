@@ -47,15 +47,17 @@ torch::Tensor VAEAttnBlockImpl::forward(const torch::Tensor& x) {
     const auto W = qv.size(3);
     const auto HW = H * W;
 
-    auto qr = qv.reshape({B, C, HW}).permute({0, 2, 1});  // [B, HW, C]
-    auto kr = kv.reshape({B, C, HW});                      // [B, C, HW]
-    auto vr = vv.reshape({B, C, HW});                      // [B, C, HW]
+    // Single-head self-attention over the channel dim C. SDPA expects
+    // [B, heads=1, L, E] with E == last dim; it applies softmax(Q@K^T/sqrt(E))@V.
+    // Reshape q/k/v from [B, C, HW] to [B, 1, HW, C] so E == C: SDPA's internal
+    // 1/sqrt(E) reproduces the manual 1/sqrt(C) scale exactly. No mask (self-attn).
+    auto qr = qv.reshape({B, C, HW}).permute({0, 2, 1}).unsqueeze(1);  // [B, 1, HW, C]
+    auto kr = kv.reshape({B, C, HW}).permute({0, 2, 1}).unsqueeze(1);  // [B, 1, HW, C]
+    auto vr = vv.reshape({B, C, HW}).permute({0, 2, 1}).unsqueeze(1);  // [B, 1, HW, C]
 
-    auto attn = torch::bmm(qr, kr);                        // [B, HW, HW]
-    attn = attn * (1.0 / std::sqrt(static_cast<double>(C)));
-    attn = torch::softmax(attn, /*dim=*/-1);
+    auto attn_out = at::scaled_dot_product_attention(qr, kr, vr);      // [B, 1, HW, C]
 
-    auto out = torch::bmm(vr, attn.permute({0, 2, 1}));   // [B, C, HW]
+    auto out = attn_out.squeeze(1).permute({0, 2, 1});   // [B, C, HW]
     out = out.reshape({B, C, H, W});
     out = proj_out->forward(out);
     return x + out;

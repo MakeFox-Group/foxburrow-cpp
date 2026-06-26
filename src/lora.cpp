@@ -341,6 +341,14 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
     auto mat = [&](const std::string& k) {
         return lora.materialize(k).to(dev, torch::kFloat32);
     };
+    // Scalar reads (alpha, on_input, …) must NOT round-trip through `mat`:
+    // mat() pushes the (CPU-resident) tensor to the device, and the callers
+    // then .to(kCPU).item<float>() it straight back — a pointless H2D+D2H per
+    // apply. Read the scalar straight off the materialized CPU tensor in fp32.
+    // Byte-identical: same source bytes, same fp32 cast, no device hop.
+    auto host_scalar = [&](const std::string& k) -> float {
+        return lora.materialize(k).to(torch::kFloat32).item<float>();
+    };
 
     // Forge weight_decompose (DoRA). `add` = α·Δ reshaped to W. Output axis uses
     // the ORIGINAL weight norm; input axis uses (W+αΔ). eps = finfo(f32).eps.
@@ -401,7 +409,7 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
             auto up   = mat(up_k);
             float aor = 1.0f;
             if (has(stem + ".alpha")) {
-                float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+                float a = host_scalar(stem + ".alpha");
                 const float rank = static_cast<float>(down.size(0));
                 if (rank > 0.0f) aor = a / rank;
             }
@@ -449,7 +457,7 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
         auto w2a = mat(stem + ".hada_w2_a"), w2b = mat(stem + ".hada_w2_b");
         float aor = 1.0f;
         if (has(stem + ".alpha")) {
-            float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+            float a = host_scalar(stem + ".alpha");
             const float r = static_cast<float>(w1b.size(0));
             if (r > 0.0f) aor = a / r;
         }
@@ -483,7 +491,7 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
         if (w2.dim() == 4) w1 = w1.unsqueeze(2).unsqueeze(2);
         float aor = 1.0f;
         if (has(stem + ".alpha") && dim > 0) {
-            float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+            float a = host_scalar(stem + ".alpha");
             aor = a / static_cast<float>(dim);
         }
         return finalize(at::kron(w1, w2), aor);
@@ -498,7 +506,7 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
         auto b2 = mat(stem + ".b2.weight").flatten(1);
         float aor = 1.0f;
         if (has(stem + ".alpha")) {
-            float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+            float a = host_scalar(stem + ".alpha");
             const float r = static_cast<float>(a2.size(0));
             if (r > 0.0f) aor = a / r;
         }
@@ -520,7 +528,7 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
             } else {
                 auto Q = oft - oft.transpose(-1, -2);
                 if (has(stem + ".alpha")) {
-                    float a = mat(stem + ".alpha").to(torch::kCPU).item<float>();
+                    float a = host_scalar(stem + ".alpha");
                     float constraint = a * static_cast<float>(out_dim);
                     float nrm = Q.norm().item<float>();
                     if (constraint != 0.0f)
@@ -583,7 +591,7 @@ bool reconstruct_lora(SafetensorsFile& lora, const std::string& stem,
         if (is_ia3_vec) {
             bool on_input = false;
             if (has_on_input)
-                on_input = mat(stem + ".on_input").to(torch::kCPU).item<float>() != 0.0f;
+                on_input = host_scalar(stem + ".on_input") != 0.0f;
             if ((on_input  && v.size(0) == target.size(1)) ||
                 (!on_input && v.size(0) == target.size(0))) {
                 auto Wf  = target.to(torch::kFloat32);

@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <random>
 #include <stdexcept>
 
@@ -1279,6 +1280,20 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         return image_interp * scale_t;
     };
 
+    // sigma->t is a pure deterministic function of sigma. The DDPM schedule is
+    // step-invariant, so memoize per exact sigma value: every step that revisits
+    // a sigma skips the searchsorted/interp and (crucially) the per-step .item()
+    // D2H sync. Byte-identical: same double sigma -> same float t.
+    std::map<double, float> sigma_t_cache;
+    auto sigma_to_t_f = [&](double sigma) -> float {
+        auto it = sigma_t_cache.find(sigma);
+        if (it != sigma_t_cache.end()) return it->second;
+        auto sigma_t = torch::tensor({sigma}, torch::kFloat32);
+        float t = schedule.sigma_to_t(sigma_t).item<float>();
+        sigma_t_cache.emplace(sigma, t);
+        return t;
+    };
+
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
         report_step(progress_step, progress_total);
         ++progress_step;
@@ -1300,9 +1315,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         const double c_in = 1.0 / std::sqrt(sigma * sigma + 1.0);
         auto x_scaled = x_eff * c_in;
 
-        // sigma -> continuous t via DDPM schedule.
-        auto sigma_t = torch::tensor({sigma}, torch::kFloat32);
-        auto t = schedule.sigma_to_t(sigma_t).item<float>();
+        // sigma -> continuous t via DDPM schedule (memoized; see sigma_to_t_f).
+        float t = sigma_to_t_f(sigma);
         // FRACTIONAL timestep (k-diffusion/Forge): sigma_to_t interpolates in
         // log-sigma space, so t carries a fractional part. timestep_embedding
         // floats it anyway; truncating to kLong here dropped the interpolation
@@ -2202,14 +2216,24 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // Live progress (batched path).
     int progress_step = 0;
     const int progress_total = static_cast<int>(sigmas.size(0)) - 1;
+    // Memoized sigma->t (see note on the single-shot path above). Byte-identical:
+    // same double sigma -> same float t, minus the per-step searchsorted + D2H.
+    std::map<double, float> sigma_t_cache;
+    auto sigma_to_t_f = [&](double sigma) -> float {
+        auto it = sigma_t_cache.find(sigma);
+        if (it != sigma_t_cache.end()) return it->second;
+        auto sigma_t = torch::tensor({sigma}, torch::kFloat32);
+        float t = schedule.sigma_to_t(sigma_t).item<float>();
+        sigma_t_cache.emplace(sigma, t);
+        return t;
+    };
     auto denoise = [&](const torch::Tensor& x_in, double sigma) -> torch::Tensor {
         report_step(progress_step, progress_total);
         ++progress_step;
         const double c_in = 1.0 / std::sqrt(sigma * sigma + 1.0);
         auto x_scaled = x_in * c_in;                       // [N, 4, H, W]
         auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);  // [2N, 4, H, W]
-        auto sigma_t = torch::tensor({sigma}, torch::kFloat32);
-        auto t = schedule.sigma_to_t(sigma_t).item<float>();
+        float t = sigma_to_t_f(sigma);
         auto t_batched = torch::full({2 * N}, t,
                                      torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
 

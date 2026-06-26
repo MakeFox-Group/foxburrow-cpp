@@ -393,11 +393,16 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
         clip_l_        = loaded.model;
         tok_clip_l_    = loaded.token;
         clip_l_loaded_ = true;
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        spdlog::info("[{}] CLIP-L ({}) ready in {} ms ({:.1f} MiB, shared)",
-                     device_.str(), label_, ms,
-                     resident_module_bytes(*clip_l_, device_) / (1024.0 * 1024.0));
+        if (spdlog::should_log(spdlog::level::info)) {
+            // resident_module_bytes walks every parameter; it's needed here
+            // ONLY for this log line, so skip the walk when info is off.
+            // Byte-identical: pure logging-side read, no state touched.
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            spdlog::info("[{}] CLIP-L ({}) ready in {} ms ({:.1f} MiB, shared)",
+                         device_.str(), label_, ms,
+                         resident_module_bytes(*clip_l_, device_) / (1024.0 * 1024.0));
+        }
     }
     if (tok_clip_l_) registry_->touch(tok_clip_l_);
     return clip_l_;
@@ -425,11 +430,14 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
         clip_g_        = loaded.model;
         tok_clip_g_    = loaded.token;
         clip_g_loaded_ = true;
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        spdlog::info("[{}] CLIP-G ({}) ready in {} ms ({:.1f} MiB, shared)",
-                     device_.str(), label_, ms,
-                     resident_module_bytes(*clip_g_, device_) / (1024.0 * 1024.0));
+        if (spdlog::should_log(spdlog::level::info)) {
+            // Skip the param walk unless info logging is on (see CLIP-L note).
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            spdlog::info("[{}] CLIP-G ({}) ready in {} ms ({:.1f} MiB, shared)",
+                         device_.str(), label_, ms,
+                         resident_module_bytes(*clip_g_, device_) / (1024.0 * 1024.0));
+        }
     }
     if (tok_clip_g_) registry_->touch(tok_clip_g_);
     return clip_g_;
@@ -462,11 +470,14 @@ SDXLUNet& ComponentManager::get_unet() {
             },
             [this]{ return resident_module_bytes(*unet_, device_); });
         unet_loaded_ = true;
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        spdlog::info("[{}] loaded UNet ({}) in {} ms ({:.1f} MiB)",
-                     device_.str(), label_, ms,
-                     resident_module_bytes(*unet_, device_) / (1024.0 * 1024.0));
+        if (spdlog::should_log(spdlog::level::info)) {
+            // Skip the param walk unless info logging is on (see CLIP-L note).
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            spdlog::info("[{}] loaded UNet ({}) in {} ms ({:.1f} MiB)",
+                         device_.str(), label_, ms,
+                         resident_module_bytes(*unet_, device_) / (1024.0 * 1024.0));
+        }
     }
     if (tok_unet_) registry_->touch(tok_unet_);
     return unet_;
@@ -719,10 +730,15 @@ std::size_t ComponentManager::available_for_activations(
     if (budget == 0) return SIZE_MAX;   // ledger unconfigured → treat as unlimited
 
     std::size_t keep_bytes = 0;
+    // Snapshot the registry ONCE: bytes_of is invoked up to 4× below and each
+    // snapshot() takes a lock and deep-copies + scores every entry. We only read
+    // `bytes` (constant across these calls within one ensure), so a single
+    // snapshot is byte-identical to four.
+    const auto reg_snap = registry_->snapshot();
     auto bytes_of = [&](ComponentKind k, VRAMRegistry::Token t) -> std::size_t {
         if (t != VRAMRegistry::kInvalidToken) {
             // Loaded — its measured bytes are in the registry entry.
-            for (const auto& e : registry_->snapshot()) {
+            for (const auto& e : reg_snap) {
                 if (e.token == t) return e.bytes;
             }
         }

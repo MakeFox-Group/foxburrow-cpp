@@ -1002,7 +1002,12 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
         // opposite direction; without this flip the schedule moves AWAY from
         // clean and v_std grows step-over-step instead of converging.
         auto v = (-raw).to(torch::kFloat32);
-        if (step_counter < 2 || step_counter == 7) {
+        if ((step_counter < 2 || step_counter == 7)
+            && spdlog::should_log(spdlog::level::info)) {
+            // Gate the per-step .item() D2H syncs behind the log level: this is
+            // a pure diagnostic, so when info logging is off it must not stall
+            // the denoise hot path on a host readback. Byte-identical: only a
+            // logging-side read, no effect on v or the Euler step.
             auto v32 = v.to(torch::kFloat32);
             spdlog::info("  step={} sigma={:.4f} t={:.1f}  v mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
                          step_counter, sigma, t_val,

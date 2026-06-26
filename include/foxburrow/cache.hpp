@@ -389,13 +389,21 @@ private:
     // ephemeral seen is the one closest to the LRU tail. Returns lru_.end() only
     // when lru_ is empty.
     typename std::list<std::string>::iterator pick_evict_victim_() {
-        auto victim = lru_.end();
-        for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+        if (lru_.empty()) return lru_.end();
+        // Identical selection to the old front→back scan that kept the LAST
+        // ephemeral seen (i.e. the ephemeral closest to the LRU tail), falling
+        // back to the tail when none are ephemeral — but walk back→front and
+        // return on the FIRST ephemeral hit. The first ephemeral encountered
+        // from the tail IS the last one in front→back order, so the chosen
+        // victim (and thus eviction order) is byte-identical; this just lets the
+        // common case (ephemeral near the tail) stop early instead of always
+        // scanning the whole list, cutting the pre-evict loop from O(k·n).
+        for (auto it = lru_.end(); it != lru_.begin();) {
+            --it;
             auto e = entries_.find(*it);
-            if (e != entries_.end() && e->second.ephemeral) victim = it;
+            if (e != entries_.end() && e->second.ephemeral) return it;
         }
-        if (victim == lru_.end() && !lru_.empty()) victim = std::prev(lru_.end());
-        return victim;
+        return std::prev(lru_.end());   // no ephemeral → oldest overall (LRU tail)
     }
 
     void fire_on_evict_out_of_lock(const std::vector<std::filesystem::path>& evicted) {

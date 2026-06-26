@@ -53,7 +53,9 @@ NaFlexEmbedsImpl::NaFlexEmbedsImpl() {
 }
 
 torch::Tensor NaFlexEmbedsImpl::forward(const torch::Tensor& patches,
-                                        const torch::Tensor& patch_coord)
+                                        const torch::Tensor& patch_coord,
+                                        int grid_h,
+                                        int grid_w)
 {
     // patches: [B, S, 768]  (S = max_seq_len, padded with zeros)
     // patch_coord: [B, S, 2] (y, x); padding is (0, 0).
@@ -66,15 +68,25 @@ torch::Tensor NaFlexEmbedsImpl::forward(const torch::Tensor& patches,
     // Compute grid sizes (Hp, Wp) per batch — max coord + 1. For padding
     // entries the coord is (0, 0); they don't influence the max as long as
     // there's at least one valid patch (which is always true).
-    auto gs = patch_coord.amax(/*dim=*/1).add_(1).to(torch::kLong).cpu();  // [B, 2]
-    auto* gs_ptr = gs.data_ptr<int64_t>();
+    //
+    // Fast path: the single-image tagger already knows (Hp, Wp) on the host
+    // from preprocess, so it passes them in and we skip the device amax + the
+    // blocking D2H (`.cpu()`) entirely. By construction the coords run
+    // 0..Hp-1 × 0..Wp-1, so amax+1 == (Hp, Wp) exactly — byte-identical.
+    torch::Tensor gs;          // only materialised on the device-derived path
+    const int64_t* gs_ptr = nullptr;
+    const bool host_grid = (grid_h > 0 && grid_w > 0 && B == 1);
+    if (!host_grid) {
+        gs = patch_coord.amax(/*dim=*/1).add_(1).to(torch::kLong).cpu();  // [B, 2]
+        gs_ptr = gs.data_ptr<int64_t>();
+    }
 
     // Apply pos_embed per batch element. We add to the first y*x rows of x[b]
     // and leave the padded tail untouched (zero-pos_embed for padding).
     auto pe_chw = pos_embed.permute({0, 3, 1, 2});   // [1, 1152, 16, 16]
     for (int64_t b = 0; b < B; ++b) {
-        const int64_t y = gs_ptr[2 * b + 0];
-        const int64_t x_grid = gs_ptr[2 * b + 1];
+        const int64_t y      = host_grid ? grid_h : gs_ptr[2 * b + 0];
+        const int64_t x_grid = host_grid ? grid_w : gs_ptr[2 * b + 1];
         const int64_t n = y * x_grid;
         if (n <= 0) continue;
         torch::Tensor pe_interp;
@@ -263,12 +275,14 @@ NaFlexViTHydraImpl::NaFlexViTHydraImpl(const HydraPoolConfig& head_cfg) {
 
 torch::Tensor NaFlexViTHydraImpl::forward(const torch::Tensor& patches,
                                           const torch::Tensor& patch_coord,
-                                          const torch::Tensor& patch_valid)
+                                          const torch::Tensor& patch_valid,
+                                          int grid_h,
+                                          int grid_w)
 {
     // patches: [B, S, 768]
     // patch_coord: [B, S, 2]
     // patch_valid: [B, S] bool
-    auto x = embeds->forward(patches, patch_coord);   // [B, S, 1152]
+    auto x = embeds->forward(patches, patch_coord, grid_h, grid_w);   // [B, S, 1152]
 
     // Build attention mask [B, 1, 1, S]
     auto attn_mask = patch_valid.unsqueeze(1).unsqueeze(2);

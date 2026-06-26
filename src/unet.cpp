@@ -9,8 +9,11 @@
 
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -451,10 +454,32 @@ torch::Tensor timestep_embedding(const torch::Tensor& t, int dim, double max_per
     if (dim % 2 != 0) throw std::invalid_argument("timestep_embedding dim must be even");
     const int half = dim / 2;
     auto t_float = t.to(torch::kFloat32);
-    auto freqs = torch::exp(
-        -std::log(max_period) *
-        torch::arange(half, torch::TensorOptions().dtype(torch::kFloat32).device(t.device())) /
-        static_cast<float>(half));
+    // The frequency table depends only on (half, max_period, device) — it is
+    // invariant across denoise steps and shapes, yet was rebuilt (arange + exp)
+    // every call. Cache it per key. The cached tensor is only ever read (the
+    // multiply below is out-of-place), so sharing it is safe. Byte-identical:
+    // same arange/exp -> bit-identical freqs -> same embedding.
+    static std::mutex freqs_mu;
+    static std::map<std::tuple<int, double, int8_t, int8_t>, torch::Tensor> freqs_cache;
+    const auto fdev = t.device();
+    const std::tuple<int, double, int8_t, int8_t> key{
+        half, max_period,
+        static_cast<int8_t>(fdev.type()),
+        static_cast<int8_t>(fdev.has_index() ? fdev.index() : -1)};
+    torch::Tensor freqs;
+    {
+        std::lock_guard<std::mutex> lk(freqs_mu);
+        auto it = freqs_cache.find(key);
+        if (it != freqs_cache.end()) {
+            freqs = it->second;
+        } else {
+            freqs = torch::exp(
+                -std::log(max_period) *
+                torch::arange(half, torch::TensorOptions().dtype(torch::kFloat32).device(fdev)) /
+                static_cast<float>(half));
+            freqs_cache.emplace(key, freqs);
+        }
+    }
     auto args = t_float.unsqueeze(-1) * freqs.unsqueeze(0);
     auto emb = torch::cat({torch::cos(args), torch::sin(args)}, /*dim=*/-1);
     return emb;

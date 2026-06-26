@@ -185,7 +185,8 @@ torch::Tensor JTP3Tagger::forward_image(const torch::Tensor& rgba_u8_hwc,
     torch::Tensor logits;
     {
         torch::NoGradGuard ng;
-        logits = model_->forward(p.patches, p.patch_coord, p.patch_valid)[0];
+        logits = model_->forward(p.patches, p.patch_coord, p.patch_valid,
+                                 /*grid_h=*/p.Hp, /*grid_w=*/p.Wp)[0];
         // Fence the TAGGER's device explicitly (see PILOT2 path): a bare
         // synchronize() syncs the current device, which off the runner thread
         // may not be the tagger's device → the forward's stream isn't fenced.

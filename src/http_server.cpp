@@ -1893,7 +1893,12 @@ void StatusBroadcaster::loop() {
             }();
             const std::uint64_t ge =
                 grant_epoch.fetch_add(1, std::memory_order_relaxed);
-            const auto slots = build_slots_json(*dispatcher_);
+            // Reuse the slot table already built into this iteration's snapshot
+            // (status_snapshot_json set snap["slots"] = build_slots_json) instead
+            // of rebuilding it — the design note above mandates credit derive
+            // from the SAME slot table the push gate used, so reuse is the
+            // intended behavior and byte-identical (pure read of the same json).
+            const auto& slots = snap.at("slots");
             for (auto it = slots.begin(); it != slots.end(); ++it) {
                 if (it.key() == "main_lane") continue;   // aggregate, not a capability
                 const long freec = it.value().value("free", 0);

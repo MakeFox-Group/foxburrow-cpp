@@ -72,8 +72,15 @@ struct NaFlexEmbedsImpl : torch::nn::Module {
     // patch_coord: [B, S, 2] int (y, x) coordinates
     // Returns positionally-embedded patches [B, S, 1152].
     // Bilinearly interpolates pos_embed from 16×16 to (max_y+1, max_x+1) grid.
+    // grid_h/grid_w: if both > 0, the per-batch (Hp, Wp) grid is taken as
+    // given (the host already knows it from preprocess), skipping the device
+    // amax + D2H sync. Equivalent: Hp==amax_y+1, Wp==amax_x+1 by construction.
+    // Only valid for B==1 (the single-image tagger path); pass <=0 for the
+    // generic device-derived path.
     torch::Tensor forward(const torch::Tensor& patches,
-                          const torch::Tensor& patch_coord);
+                          const torch::Tensor& patch_coord,
+                          int grid_h = -1,
+                          int grid_w = -1);
 
     torch::Tensor               pos_embed;       // [1, 16, 16, 1152] parameter
     foxburrow::nn::Linear       proj{nullptr};   // 768 → 1152
@@ -179,10 +186,14 @@ struct NaFlexViTHydraImpl : torch::nn::Module {
     //         the caller has already converted [0, 1] floats.
     // patch_coord: [B, S, 2] int (y, x) of each patch within the source grid
     // patch_valid: [B, S] bool, true = real patch, false = padding
+    // grid_h/grid_w: optional host-known (Hp, Wp) for B==1 — lets the embed
+    // skip the device amax + D2H. Pass <=0 to derive from patch_coord.
     // Returns logits [B, n_classes]. Apply sigmoid externally.
     torch::Tensor forward(const torch::Tensor& patches,
                           const torch::Tensor& patch_coord,
-                          const torch::Tensor& patch_valid);
+                          const torch::Tensor& patch_valid,
+                          int grid_h = -1,
+                          int grid_w = -1);
 
     NaFlexEmbeds              embeds{nullptr};
     torch::nn::ModuleList     blocks{nullptr};   // 27 × NaFlexBlock

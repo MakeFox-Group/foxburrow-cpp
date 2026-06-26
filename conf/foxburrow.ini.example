@@ -76,11 +76,13 @@ vae_gib        =  4
 # that may stream from disk concurrently. Caps disk-loader fan-out so
 # the storage pool isn't saturated by GPU workers all faulting in
 # different files at once. ZFS-on-SAS-SSDs degrades past ~3-4 parallel
-# streams (ARC churn + queue interactions). Default 3; range 1-64.
-# Same-key dedup (one disk read per checkpoint regardless of how many
-# GPUs want it) is enforced separately by each cache's single-flight
-# latch — this knob bounds DIFFERENT-key concurrency only.
-max_parallel_loads = 3
+# streams (ARC churn + queue interactions), and the fleet's pool tops out
+# at ~440 MiB/s aggregate — 2 concurrent cold reads (~220 MiB/s each) keep
+# each load moving rather than thrashing to the ~245 MiB/s 3-way contention
+# we measured. Default 2; range 1-64. Same-key dedup (one disk read per
+# checkpoint regardless of how many GPUs want it) is enforced separately by
+# each cache's single-flight latch — this knob bounds DIFFERENT-key only.
+max_parallel_loads = 2
 
 # Worker threads used during SDXL load PHASE 2 (per-tensor dtype convert +
 # clone). Phase 2 runs AFTER the disk-loader gate releases, so this can

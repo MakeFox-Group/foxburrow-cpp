@@ -108,14 +108,17 @@ struct CachesConfig {
     // Bounds disk-loader fan-out so the storage pool isn't saturated by
     // GPU workers all faulting in different checkpoints at once. ZFS-on-
     // SAS-SSDs degrades sharply past ~3-4 parallel sequential streams
-    // (ARC churn + queue interactions); a small cap also keeps the pool
-    // responsive for mariadb/logs. Default 3. Range 1–64.
+    // (ARC churn + queue interactions). The fleet's storage tops out at
+    // ~440 MiB/s aggregate, so 2 concurrent cold reads (~220 MiB/s each)
+    // keep each load moving without thrashing the disk into the ~245 MiB/s
+    // 3-way contention we measured; a small cap also keeps the pool
+    // responsive for mariadb/logs. Default 2. Range 1–64.
     //
     // This is SEPARATE from each cache's per-key single-flight latch —
     // same-key dedup still pins concurrent same-checkpoint requests to
     // one shared loader. This cap bounds DIFFERENT-key concurrent cold
     // loads.
-    int max_parallel_loads = 3;
+    int max_parallel_loads = 2;
 
     // Worker threads used for parallel tensor materialisation (dtype
     // convert + clone) in load_sdxl_checkpoint's PHASE 2. Phase 2 runs

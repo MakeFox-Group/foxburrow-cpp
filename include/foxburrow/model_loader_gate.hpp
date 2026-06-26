@@ -12,7 +12,8 @@
 // across the WHOLE daemon — both the new `Cache<T>::get_or_load` (typed
 // SDXLCheckpoint cache) and the legacy `FileCache::get` (ZImage/Flux2/
 // LoRA/standalone VAE/aux). Permit count is configured at startup from
-// `[caches] max_parallel_loads`; default 3.
+// `[caches] max_parallel_loads`; default 2 (the fleet's storage tops out
+// ~440 MiB/s — 2 concurrent cold reads keep each moving without thrash).
 //
 // IMPORTANT: this is SEPARATE from each cache's per-key single-flight
 // latch. Same-key dedup ensures one disk read per checkpoint; this gate

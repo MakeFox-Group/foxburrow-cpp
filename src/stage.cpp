@@ -361,24 +361,23 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         const torch::Device source_device = t.device();
         const std::size_t bytes = static_cast<std::size_t>(t.nbytes());
         lk.unlock();
-        // FINDING C: fence the SOURCE stream before the cross-device copy.
-        // StageBus::publish() only stores the tensor pointer + notifies; it does
-        // NOT wait for the producing kernels to finish. The destination-device
-        // sync below only orders work that follows the copy on the dest stream —
-        // it does NOT guarantee the producer's kernels on `source_device`
-        // completed before the D2D copy reads their output. Without this, a
-        // cross-GPU handoff (Flux2's mobile stages route results across the
-        // burrow's GPUs) could copy a still-in-flight tensor. This is a
-        // strictly-ADDITIONAL fence: a sync never alters tensor *values*, it
-        // only blocks until the producer's writes are complete — so it is
-        // byte-identical for every family (SDXL / Z-Image / Flux2). It is a
-        // no-op in the common case where the producer already finished, and it
-        // only ever executes on the cross-device branch (same-device takes are
-        // untouched → SDXL/Z-Image same-GPU paths unchanged).
-        if (source_device.is_cuda()) {
-            c10::cuda::CUDAGuard sg(source_device);
-            torch::cuda::synchronize(source_device.index());
-        }
+        // Cross-GPU source ordering: NO explicit source-stream fence is needed
+        // here, and a full-device sync would be actively harmful. ATen's
+        // cross-device copy (copy_device_to_device, aten/src/ATen/native/cuda/
+        // Copy.cu) issues the D2D memcpy on `getCurrentCUDAStream(src_device)`
+        // — the SAME current stream the producer's kernels ran on (no stage
+        // compute is wrapped in a CUDAStreamGuard; the only side stream in the
+        // tree is BlockPrefetcher's H2D load stream, which is re-joined into the
+        // current compute stream via wait_for_next() before compute). CUDA
+        // stream FIFO ordering therefore guarantees the producer completes
+        // before the copy reads its output — the source is fenced for free.
+        // (ATen additionally records src/dst events around the copy for the
+        // two-way barrier, so the dst stream is correctly ordered too.) An
+        // explicit torch::cuda::synchronize(source_device) here would be a
+        // FULL-device host stall draining every stream on the source GPU —
+        // including unrelated concurrent jobs' stages — for zero correctness
+        // gain. Removing it is byte-identical (a redundant sync never altered
+        // values) and only ever affected the cross-device branch.
         t = t.to(want_device, /*non_blocking=*/true);
         if (want_device.is_cuda()) {
             c10::cuda::CUDAGuard g(want_device);

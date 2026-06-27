@@ -484,6 +484,27 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             }
         }
     }
+    // §B2 accept-pin leak fix: the pooled-jobs sweep above ONLY reaches a terminal job that still has a
+    // live ready_pool_ entry. A job whose ACCEPTED root never reached the pool — its first ready stage is
+    // a Prep (sdxl_bake / *_load → CPU lane, NOT admitted to ready_pool_) — gets accept_pins_[home]++ at
+    // ACCEPT but is invisible to pooled_jobs(); if it then goes terminal (the prep fails, or a WS/REST
+    // cancel / GpuOffline lands) BEFORE any Head/Denoise is pooled and firms the pin, its accept bump is
+    // never undone. The phantom bump permanently inflates that GPU's accept pressure (~6 GiB each,
+    // home-pressure scorer), biasing placement off the card and eventually wedging admission. Sweep the
+    // terminal jobs directly and undo any still-un-firmed accept bump. release_pin() zeroes home_gpu so
+    // this is idempotent across ticks (a re-visit sees home_gpu<0 and skips) and disjoint from the pooled
+    // sweep above (which already release_pin()'d the jobs it handled). Firmed jobs already had their bump
+    // undone at first CLAIM, so the !pin_firmed() guard keeps the decrement exactly-once.
+    for (auto st : {JobState::Done, JobState::Failed, JobState::Cancelled}) {
+        for (auto& pj : wq.list_jobs(st)) {
+            if (!pj) continue;
+            const int h = pj->home_gpu();
+            if (h < 0) continue;   // already released (pooled sweep, or a prior tick of this sweep)
+            if (!pj->pin_firmed() && h < static_cast<int>(accept_pins_.size()))
+                accept_pins_[h]--;   // §B2 accepted-but-never-pooled, never firmed -> undo the bump
+            pj->release_pin();
+        }
+    }
 
     for (auto& s : wq.ready_stages()) {
         // §S.2 Finding-4: ready_stages() is a snapshot taken this tick; an ACCEPT failure below cascade-

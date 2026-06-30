@@ -1873,48 +1873,9 @@ void StatusBroadcaster::loop() {
         snap["seq"]  = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
         WSManager::get().broadcast({"status"}, snap.dump());
 
-        // PULL/CREDIT redesign: advertise per-capability CREDIT alongside the
-        // status snapshot. The burrow grants only headroom_ms it can honestly
-        // honor (free slots * nominal job time — derived from the SAME slot
-        // table the push gate used, so it never over-grants); the bot fulfills
-        // against outstanding = granted - max(cumulative_revoked_ms). grant_epoch
-        // is restart-monotone (seeded from wall-clock) so a daemon restart's
-        // grants always sort above the pre-restart ones (§7.1.6).
-        {
-            static std::atomic<std::uint64_t> grant_epoch{
-                static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::system_clock::now().time_since_epoch())
-                    .count()) * 1000ULL};
-            static const std::string burrow_id = []{
-                char h[256]{};
-                if (gethostname(h, sizeof(h) - 1) != 0) return std::string("burrow");
-                return std::string(h);
-            }();
-            const std::uint64_t ge =
-                grant_epoch.fetch_add(1, std::memory_order_relaxed);
-            // Reuse the slot table already built into this iteration's snapshot
-            // (status_snapshot_json set snap["slots"] = build_slots_json) instead
-            // of rebuilding it — the design note above mandates credit derive
-            // from the SAME slot table the push gate used, so reuse is the
-            // intended behavior and byte-identical (pure read of the same json).
-            const auto& slots = snap.at("slots");
-            for (auto it = slots.begin(); it != slots.end(); ++it) {
-                if (it.key() == "main_lane") continue;   // aggregate, not a capability
-                const long freec = it.value().value("free", 0);
-                if (freec <= 0) continue;
-                nlohmann::json g;
-                g["type"]        = "credit_grant";
-                g["burrow_id"]   = burrow_id;
-                g["grant_epoch"] = ge;
-                g["capability"]  = it.key();
-                g["headroom_ms"] = static_cast<double>(freec) * 8000.0;  // ~8 s nominal/job
-                g["topology"]    = nlohmann::json{
-                    {"topology_epoch", 0},
-                    {"resident_logical_ids", nlohmann::json::array()}};
-                WSManager::get().broadcast({"status"}, g.dump());
-            }
-        }
+        // Credit advertisement REMOVED (push-scheduler redesign): the bot makes ALL placement
+        // decisions from the burrow ledger it builds out of status_update; no credit_grant frames
+        // are emitted. The claim/accept path + the per-job_id g_claim_fence (exactly-once) are unchanged.
 
         // Speculation pre-warm REMOVED (operator decision): models load on demand
         // when a job needs them and stay resident until evicted for a real need —

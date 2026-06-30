@@ -1582,6 +1582,7 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher) {
         // omits pending_work/warming, so the bot can't derive this — hence a
         // dedicated bool. This mirrors max_concurrent_main_lane's per-card term.
         g["idle"]       = !wst.warming_up && wst.health != "quarantined"
+                          && wst.online   // B3: a card taken offline locally (power=Offline) is not idle-admittable
                           && !wst.busy && wst.queue_depth == 0;
         g["online"]     = wst.online;
         g["queue"]      = wst.queue_depth;

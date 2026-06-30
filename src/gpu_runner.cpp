@@ -6,6 +6,7 @@
 #include "foxburrow/stage_bus.hpp"      // set/clear_stage_load_context (loading <component> events)
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/events.hpp"       // classify_error / ErrorClass::GpuFault (#66 hardware-fault offline)
 
 #include <chrono>
 #include <string>
@@ -281,6 +282,22 @@ void GpuRunner::loop() {
                         spdlog::warn("[gpu-{}] OOM backstop: dropped all pipelines, freed {:.0f} MiB — "
                                      "card cleared for the re-queued run",
                                      gpu_.index(), dropped / (1024.0 * 1024.0));
+                }
+                // #66: a genuine HARDWARE fault (device-lost / ECC / Xid / driver / PCIe — classify_error
+                // == GpuFault, which the round-3 classifier distinguishes from a job-induced CUDA crash
+                // [→ ParamInvalid, job-level] and from OOM [its own evict-retry path above]) means THIS
+                // card is bad. Take it offline so the scheduler stops placing on it — otherwise the bot
+                // downs the burrow, reconnects, the daemon re-advertises the still-broken card, and it
+                // re-faults → whole-burrow flap. start_recovery_probe auto-go_online()s it once a later
+                // alloc test passes (transient fault), or leaves it offline if persistently dead (operator
+                // pulls the card). Narrow by design: GpuFault only — never OOM (own path) or an
+                // unclassified error.
+                if (!is_oom(e)
+                    && foxburrow::classify_error(e.what()) == foxburrow::ErrorClass::GpuFault) {
+                    spdlog::error("[gpu-{}] HARDWARE fault — taking GPU offline + starting recovery "
+                                  "probe: {}", gpu_.index(), e.what());
+                    gpu_.go_offline(std::string("gpu_fault: ") + e.what());
+                    gpu_.start_recovery_probe(/*probe_interval_s=*/30);
                 }
             }
         } catch (...) {

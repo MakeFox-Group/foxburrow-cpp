@@ -315,7 +315,17 @@ void GpuRunner::loop() {
                                   hardware ? " (announced + recovery probe)" : " (local-only, no broadcast)",
                                   e.what());
                     gpu_.go_offline(std::string("gpu_fault: ") + e.what(), /*announce=*/hardware);
-                    if (hardware) gpu_.start_recovery_probe(/*probe_interval_s=*/30);
+                    if (hardware) {
+                        gpu_.start_recovery_probe(/*probe_interval_s=*/30);
+                    } else {
+                        // E#66 (operator clarity): a sticky context fault poisons the device's primary CUDA
+                        // context, which CANNOT be cleared in-process (cudaDeviceReset would corrupt
+                        // libtorch's caching allocator). The card therefore stays OFFLINE until foxburrowd is
+                        // restarted, which fully recovers it; the burrow keeps serving on its other GPUs.
+                        spdlog::error("[gpu-{}] OPERATOR ACTION: this GPU is offline until foxburrowd is "
+                                      "restarted (a sticky CUDA context fault can't be cleared in-process).",
+                                      gpu_.index());
+                    }
                 }
             }
         } catch (...) {

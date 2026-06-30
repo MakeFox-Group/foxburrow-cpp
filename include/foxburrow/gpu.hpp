@@ -200,7 +200,11 @@ public:
     double              current_op_running_ms() const;   // 0 when idle
 
     // ------- Lifecycle (publishes events) -------
-    void                go_offline(std::string reason);
+    // announce=true (default): publish GpuOffline → the bot MarkBurrowDowns the whole burrow (correct for
+    // a genuine HARDWARE fault). announce=false: mark the card Offline locally (the scheduler stops placing
+    // on it) WITHOUT the broadcast — for a sticky context-corrupting fault on one card of a healthy burrow,
+    // so the bot fails just the one job (via the ParamInvalid result) and the burrow stays up (audit B3).
+    void                go_offline(std::string reason, bool announce = true);
     void                go_online();
     void                set_busy();
     void                set_ready();

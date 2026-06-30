@@ -294,19 +294,28 @@ void GpuRunner::loop() {
                 //     card). But the card's primary context is now poisoned, so if we DON'T offline it here
                 //     it stays Online, idle-preferred, and terminally eats every subsequent job (the
                 //     blackhole, audit B3).
-                // Either way: go_offline so the scheduler stops placing on it. start_recovery_probe
-                // re-onlines it once a 16 MiB alloc test passes (a transient / false-positive assert); a
-                // genuinely poisoned context keeps failing the probe and stays offline until a daemon
-                // recycle (an in-process cudaDeviceReset / worker-recycle to recover without a full restart
-                // is a noted follow-on). Never on OOM (its own evict-retry path above) or an unclassified
-                // error (a wrongful offline self-heals via the probe, but stay conservative).
+                // HARDWARE → go_offline ANNOUNCED (publishes GpuOffline → the bot MarkBurrowDowns the whole
+                // burrow; also redundantly triggered by the GpuFault result) + a recovery probe (a transient
+                // hardware glitch can re-online via a passing 16 MiB alloc test). STICKY context fault →
+                // go_offline LOCAL-ONLY (announce=false): the bot already fails just the one job via the
+                // ParamInvalid result, so we must NOT down/flap the whole burrow or cap-exempt-re-queue
+                // (which would WALK a deterministically-faulting input across the fleet) — only exclude the
+                // bricked card from the local scheduler so it stops eating jobs (the blackhole). No probe
+                // for sticky: a poisoned primary context can't recover in-process (a cudaDeviceReset /
+                // worker-recycle is the noted follow-on), so probing is futile; a rare false-positive sticky
+                // offline simply recovers on the next daemon restart. Never on OOM (its own evict-retry path
+                // above) or an unclassified error.
                 if (!is_oom(e)
                     && (foxburrow::classify_error(e.what()) == foxburrow::ErrorClass::GpuFault
                         || foxburrow::is_sticky_gpu_fault(e.what()))) {
-                    spdlog::error("[gpu-{}] device/context fault — taking GPU offline + starting recovery "
-                                  "probe: {}", gpu_.index(), e.what());
-                    gpu_.go_offline(std::string("gpu_fault: ") + e.what());
-                    gpu_.start_recovery_probe(/*probe_interval_s=*/30);
+                    const bool hardware =
+                        (foxburrow::classify_error(e.what()) == foxburrow::ErrorClass::GpuFault);
+                    spdlog::error("[gpu-{}] {} fault — taking GPU offline{}: {}",
+                                  gpu_.index(), hardware ? "HARDWARE" : "sticky-context",
+                                  hardware ? " (announced + recovery probe)" : " (local-only, no broadcast)",
+                                  e.what());
+                    gpu_.go_offline(std::string("gpu_fault: ") + e.what(), /*announce=*/hardware);
+                    if (hardware) gpu_.start_recovery_probe(/*probe_interval_s=*/30);
                 }
             }
         } catch (...) {

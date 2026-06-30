@@ -153,7 +153,7 @@ std::size_t Gpu::resident_model_bytes() const {
     return reg ? reg->bytes_resident() : 0;
 }
 
-void Gpu::go_offline(std::string reason) {
+void Gpu::go_offline(std::string reason, bool announce) {
     Power prev = power_.exchange(Power::Offline, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -167,7 +167,11 @@ void Gpu::go_offline(std::string reason) {
         last_error_at_  = std::chrono::steady_clock::now();
     }
     error_count_.fetch_add(1, std::memory_order_acq_rel);
-    if (prev != Power::Offline && bus_) {
+    // announce=false → a LOCAL sticky-fault card exclusion: the card is Offline (scheduler_driver skips
+    // non-Online) but we do NOT publish GpuOffline, which the bot would treat as a whole-burrow-down
+    // (MarkBurrowDown + re-queue every job on the burrow's healthy cards). The bot instead picks up the
+    // reduced capacity on the next status_update. (audit B3 — a sticky context fault bricks ONE card.)
+    if (prev != Power::Offline && bus_ && announce) {
         bus_->publish(GpuOffline{index_, offline_reason()});
     }
 }

@@ -634,6 +634,23 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
             it = jobs_.erase(it);
             ++reaped;
         }
+        // B2 follow-up: a FAILED composite has its decomposition index erased at the failure door
+        // (on_stage_failed / on_job_failed, so a re-claim of the same id re-decomposes), so the index-based
+        // cleanup above never reaches its stages_ records — they would leak (host-side bookkeeping; the
+        // heavy CUDA tensors were already freed via clear_stages at the failure door). Sweep any stages_
+        // record whose owning job is no longer in jobs_ (an orphan — reaped just now or otherwise gone) and
+        // drop it. A live or re-claimed job (id still in jobs_) keeps its records (a re-claim overwrites the
+        // stale ones by id). clear_stages on the drained ids is a defensive no-op if already freed.
+        std::vector<StageId> orphan_sids;
+        for (auto sit = stages_.begin(); sit != stages_.end(); ) {
+            if (jobs_.find(sit->second.stage->job_id()) == jobs_.end()) {
+                orphan_sids.push_back(sit->first);
+                sit = stages_.erase(sit);
+            } else {
+                ++sit;
+            }
+        }
+        if (!orphan_sids.empty()) drained.push_back(std::move(orphan_sids));
     }
     // Drain the shared StageBus outside our lock (StageBus has its own).
     // Safe: a job terminal for >= ttl has no Stage still publishing/taking.

@@ -121,8 +121,15 @@ void GpuRunner::loop() {
         // Fire the start transition exactly once (NOT inside the retryable
         // body below — re-firing on_*_started would double-count in WorkQueue).
         if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-            (*jp)->set_state(JobState::Running);
-            WorkQueue::instance().on_job_started((*jp)->id(), gpu_.index());
+            // #6: a bot cancel can flip this job to Cancelled (under WorkQueue mu_) between placement and
+            // this run-start. Do NOT overwrite Cancelled->Running — that loses the cancel (on_job_complete
+            // would then observe Running, not Cancelled, and publish a spurious JobDone). If it already
+            // went Cancelled, leave the terminal state intact and skip the start transition; on_job_complete
+            // already guards Done behind a non-Cancelled check, so the (now-moot) result is not published.
+            if ((*jp)->state() != JobState::Cancelled) {
+                (*jp)->set_state(JobState::Running);
+                WorkQueue::instance().on_job_started((*jp)->id(), gpu_.index());
+            }
         } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
             (*sp)->set_state(StageState::Running);
             WorkQueue::instance().on_stage_started((*sp)->id(), gpu_.index());

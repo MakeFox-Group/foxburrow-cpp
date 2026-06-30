@@ -103,6 +103,16 @@ void WorkQueue::cancel(const JobId& id) {
         std::lock_guard lk(mu_);
         auto it = jobs_.find(id);
         if (it == jobs_.end()) return;
+        // #7: only cancel a job that is in a cancellable (non-terminal) state. An already Done/Failed/
+        // Cancelled job must NOT be overwritten to Cancelled nor re-publish JobCancelled (that
+        // contradicts the only-live contract and double-publishes a terminal). This STILL force-cancels
+        // Queued / Assigned / RUNNING jobs — the GpuOffline force-cancel of running composites (#58)
+        // depends on that, so the only-terminal check is the correct narrowing.
+        {
+            const JobState cur = it->second->state();
+            if (cur == JobState::Done || cur == JobState::Failed || cur == JobState::Cancelled)
+                return;
+        }
         job_was_present = true;
         it->second->set_state(JobState::Cancelled);
         auto sit = stages_by_job_.find(id);
@@ -118,6 +128,13 @@ void WorkQueue::cancel(const JobId& id) {
                 }
             }
         }
+        // #67: drop this job's decomposition INDEX so a later re-submit of the same id re-decomposes
+        // cleanly (jobs_needing_decomposition skips an id that still has a stages_by_job_ entry; without
+        // this a gpu_offline-cancelled composite that gets re-claimed wedges forever — the re-install
+        // overwrites the Job but the stale index hides it from decomposition). INDEX only — the stages_
+        // records linger so a stage still finishing on a GPU keeps its record and its terminal still
+        // releases the lane; a later re-admit overwrites the stale records by id.
+        stages_by_job_.erase(id);
         bus = bus_;
         sb = stage_bus_;
     }

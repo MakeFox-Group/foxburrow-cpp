@@ -76,7 +76,9 @@ inline ErrorClass classify_error(const std::string& s) {
     if (s.find("cancel") != std::string::npos)            return ErrorClass::Cancelled;
     if (s.find("out of memory") != std::string::npos
      || s.find("OOM") != std::string::npos
-     || s.find("CUDA out of memory") != std::string::npos) return ErrorClass::OutOfMemoryHard;
+     || s.find("CUDA out of memory") != std::string::npos
+     || s.find("ALLOC_FAILED") != std::string::npos
+     || s.find("alloc failed") != std::string::npos)       return ErrorClass::OutOfMemoryHard;
     // Deterministic "the named model can't be resolved" — terminal. Covers
     // the dispatcher's resolve throws: "unknown checkpoint: X",
     // "unknown lora: X", "lora failed: X", and the bundle-resolve misses
@@ -89,13 +91,33 @@ inline ErrorClass classify_error(const std::string& s) {
      || s.find("not found") != std::string::npos
      || s.find("no VAE") != std::string::npos
      || s.find("no text encoder") != std::string::npos)  return ErrorClass::ModelNotFound;
-    // GPU/driver faults BEFORE the generic param check (a CUDA dimension
-    // assert message can contain "size"/"match" yet be a fault, but a clean
-    // device fault carries CUDA/driver/PCIe).
-    if (s.find("CUDA") != std::string::npos
-     || s.find("cuda") != std::string::npos
+    // Distinguish a HARDWARE/device fault (whole-burrow-FATAL — the bot takes the burrow
+    // down) from a CUDA error provoked by a SPECIFIC JOB's input (JOB-level — failing that
+    // one job must NOT down a healthy burrow). Job-attributable kernel faults FIRST →
+    // ParamInvalid; then the clear hardware signatures → GpuFault; any other CUDA-tagged
+    // string is treated CONSERVATIVELY as job-level, because a wrongful GpuFault kills a
+    // healthy burrow (a genuinely-recurring hardware fault is caught by the bot's planned
+    // per-job distinct-burrow tracking — a separate hardening). Hardware faults usually
+    // carry an explicit device signature (device-lost / ECC / Xid / driver / no device).
+    if (s.find("device-side assert") != std::string::npos
+     || s.find("illegal memory access") != std::string::npos
+     || s.find("misaligned address") != std::string::npos
+     || s.find("invalid configuration argument") != std::string::npos
+     || s.find("invalid device function") != std::string::npos
+     || s.find("invalid argument") != std::string::npos
+     || s.find("unspecified launch failure") != std::string::npos) return ErrorClass::ParamInvalid;
+    if (s.find("device-lost") != std::string::npos
+     || s.find("device lost") != std::string::npos
+     || s.find("ECC") != std::string::npos
+     || s.find("uncorrectable") != std::string::npos
+     || s.find("no CUDA-capable device") != std::string::npos
+     || s.find("busy or unavailable") != std::string::npos
+     || s.find("not responding") != std::string::npos
+     || s.find("Xid") != std::string::npos
      || s.find("driver") != std::string::npos
      || s.find("PCIe") != std::string::npos)              return ErrorClass::GpuFault;
+    if (s.find("CUDA") != std::string::npos
+     || s.find("cuda") != std::string::npos)              return ErrorClass::ParamInvalid;
     // Deterministic bad request — terminal. Re-running won't change the
     // outcome (arch mismatch, malformed dims, out-of-range params).
     if (s.find("invalid") != std::string::npos

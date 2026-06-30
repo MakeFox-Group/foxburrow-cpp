@@ -16,6 +16,11 @@
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 
+#ifdef FOX_DEBUG
+#include <cstdlib>   // FOX_DEBUG opt-in fault-injection harness (getenv/atoi)
+#include <atomic>
+#endif
+
 namespace foxburrow {
 
 GpuRunner::GpuRunner(Gpu& gpu, foxburrow::StageBus& bus)
@@ -140,6 +145,23 @@ void GpuRunner::loop() {
         // (inputs → outputs), so on an OOM we can free the card and run it
         // again from scratch.
         auto run_and_finish = [&]() {
+#ifdef FOX_DEBUG
+            // ===== TEST INJECTION (FOX_DEBUG) — opt-in one-shot fault injector =====
+            // FOXBURROW_TEST_INJECT: 1=sticky-context fault, 2=hardware fault, 3=stage failure, 4=OOM.
+            // Fires on the FIRST stage/job after start (exchange→0), then clears. Compiled out unless the
+            // build defines FOX_DEBUG (cmake -DFOX_DEBUG=ON). Proves the round-3 fault paths at runtime
+            // (B3 sticky-local-offline, E#66 hardware-offline+probe, B2 re-decompose, OOM backstop).
+            {
+                static std::atomic<int> g_inject{ []{ const char* e = std::getenv("FOXBURROW_TEST_INJECT"); return e ? std::atoi(e) : 0; }() };
+                if (int inj = g_inject.exchange(0)) {
+                    if (inj == 1) throw std::runtime_error("CUDA error: an illegal memory access was encountered [TEST]");
+                    if (inj == 2) throw std::runtime_error("CUDA error: device-lost [TEST]");
+                    if (inj == 3) throw std::runtime_error("simulated stage failure [TEST]");
+                    if (inj == 4) throw std::runtime_error("CUDA out of memory [TEST]");
+                }
+            }
+            // ===== END TEST INJECTION =====
+#endif
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 auto& job = **jp;
                 job.run(gpu_);

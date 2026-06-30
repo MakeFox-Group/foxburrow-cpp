@@ -72,6 +72,24 @@ inline const char* to_string(ErrorClass ec) {
 // strings below must track the real messages thrown at the deterministic
 // failure sites (dispatcher.cpp resolve, tiled_vae dim checks, etc.) so a
 // doomed job fails-fast instead of looping through the bot's retry path.
+// A CUDA fault that CORRUPTS the device's primary context — the card is unusable until the process
+// is recycled — as opposed to a recoverable bad-arg/bad-shape job error. classify_error() still
+// reports these as ParamInvalid on the WIRE (audit B3): the bot fails just the one offending job and
+// does NOT down / flap the whole burrow, and crucially does NOT cap-exempt-re-queue it (a GpuFault
+// would, and a deterministically-faulting input would then WALK the fleet, offlining card after card).
+// But the daemon runner uses THIS predicate to ALSO take the bricked card offline locally — otherwise
+// the still-Online card stays idle-preferred and terminally eats every subsequent job (a blackhole).
+// The recovery probe re-onlines it if a later alloc test passes (a false-positive / transient assert);
+// a genuinely context-corrupted card keeps failing the probe and stays offline until a daemon recycle.
+inline bool is_sticky_gpu_fault(const std::string& s) {
+    return s.find("illegal memory access")     != std::string::npos
+        || s.find("device-side assert")        != std::string::npos
+        || s.find("misaligned address")        != std::string::npos
+        || s.find("unspecified launch failure") != std::string::npos
+        || s.find("launch timed out")          != std::string::npos
+        || s.find("the launch timed out")      != std::string::npos;
+}
+
 inline ErrorClass classify_error(const std::string& s) {
     if (s.find("cancel") != std::string::npos)            return ErrorClass::Cancelled;
     if (s.find("out of memory") != std::string::npos

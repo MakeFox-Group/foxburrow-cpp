@@ -424,6 +424,14 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
                 j->second->set_state(JobState::Failed);
                 err_copy = j->second->error_message();
                 job_now_failed = true;
+                // B2: drop this job's decomposition INDEX (mirroring cancel()/reap_terminal) so a later
+                // re-submit of the SAME job_id re-decomposes cleanly. Without it, jobs_needing_
+                // decomposition() skips the re-claimed (fresh Queued) job because the stale index still
+                // lists this failed run's stage ids → it never decomposes/runs/terminates = silent wedge
+                // (audit B2). INDEX only: stages_ records linger so an in-flight sibling keeps its record +
+                // its terminal still releases the lane; the re-admit overwrites the stale records by id.
+                // job_stage_ids was already copied (above) so the cascade + clear_stages are unaffected.
+                stages_by_job_.erase(job_id);
             }
         }
         bus = bus_;
@@ -546,7 +554,14 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
             it->second->set_state(JobState::Failed);
             became_failed = true;
             auto sit = stages_by_job_.find(id);
-            if (sit != stages_by_job_.end()) job_stage_ids = sit->second;
+            if (sit != stages_by_job_.end()) {
+                job_stage_ids = sit->second;   // copy for clear_stages below
+                // B2: drop the decomposition INDEX (mirroring cancel()/on_stage_failed) so a re-submit of
+                // the SAME job_id re-decomposes instead of being skipped by jobs_needing_decomposition()
+                // and silently wedged forever (audit B2). INDEX only — the stages_ records linger so an
+                // in-flight stage keeps its record; a re-admit overwrites the stale records by id.
+                stages_by_job_.erase(sit);
+            }
         }
         err_copy = it->second->error_message();
         bus = bus_;

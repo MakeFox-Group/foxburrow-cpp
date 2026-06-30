@@ -283,18 +283,27 @@ void GpuRunner::loop() {
                                      "card cleared for the re-queued run",
                                      gpu_.index(), dropped / (1024.0 * 1024.0));
                 }
-                // #66: a genuine HARDWARE fault (device-lost / ECC / Xid / driver / PCIe — classify_error
-                // == GpuFault, which the round-3 classifier distinguishes from a job-induced CUDA crash
-                // [→ ParamInvalid, job-level] and from OOM [its own evict-retry path above]) means THIS
-                // card is bad. Take it offline so the scheduler stops placing on it — otherwise the bot
-                // downs the burrow, reconnects, the daemon re-advertises the still-broken card, and it
-                // re-faults → whole-burrow flap. start_recovery_probe auto-go_online()s it once a later
-                // alloc test passes (transient fault), or leaves it offline if persistently dead (operator
-                // pulls the card). Narrow by design: GpuFault only — never OOM (own path) or an
-                // unclassified error.
+                // #66 + B3: take THIS card offline when the fault means the card itself is bad. Two cases:
+                //   • a genuine HARDWARE fault (device-lost / ECC / Xid / driver / PCIe → classify_error
+                //     == GpuFault): the bot also MarkBurrowDowns the whole burrow on the GpuFault result.
+                //   • a STICKY context-corrupting CUDA fault (illegal memory access / device-side assert /
+                //     misaligned / unspecified launch failure / launch timeout → is_sticky_gpu_fault):
+                //     classify_error reports these as ParamInvalid on the WIRE, so the bot fails just the
+                //     one job and leaves the burrow UP (no MarkBurrowDown, no cap-exempt re-queue that
+                //     would WALK a deterministically-faulting input across the fleet, offlining card after
+                //     card). But the card's primary context is now poisoned, so if we DON'T offline it here
+                //     it stays Online, idle-preferred, and terminally eats every subsequent job (the
+                //     blackhole, audit B3).
+                // Either way: go_offline so the scheduler stops placing on it. start_recovery_probe
+                // re-onlines it once a 16 MiB alloc test passes (a transient / false-positive assert); a
+                // genuinely poisoned context keeps failing the probe and stays offline until a daemon
+                // recycle (an in-process cudaDeviceReset / worker-recycle to recover without a full restart
+                // is a noted follow-on). Never on OOM (its own evict-retry path above) or an unclassified
+                // error (a wrongful offline self-heals via the probe, but stay conservative).
                 if (!is_oom(e)
-                    && foxburrow::classify_error(e.what()) == foxburrow::ErrorClass::GpuFault) {
-                    spdlog::error("[gpu-{}] HARDWARE fault — taking GPU offline + starting recovery "
+                    && (foxburrow::classify_error(e.what()) == foxburrow::ErrorClass::GpuFault
+                        || foxburrow::is_sticky_gpu_fault(e.what()))) {
+                    spdlog::error("[gpu-{}] device/context fault — taking GPU offline + starting recovery "
                                   "probe: {}", gpu_.index(), e.what());
                     gpu_.go_offline(std::string("gpu_fault: ") + e.what());
                     gpu_.start_recovery_probe(/*probe_interval_s=*/30);

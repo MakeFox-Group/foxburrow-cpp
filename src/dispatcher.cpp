@@ -715,8 +715,9 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
         // the health string.
         s.online = (h != Worker::Health::Quarantined)
             && (!Gpus::initialised()
-                || w->index >= static_cast<int>(Gpus::instance().count())
-                || Gpus::instance()[w->index].power_status() == Gpu::Power::Online);
+                || w->device.index() < 0   // non-CUDA (cpu-lane) worker → no Gpus[] entry; treat as online
+                || w->device.index() >= static_cast<int>(Gpus::instance().count())
+                || Gpus::instance()[w->device.index()].power_status() == Gpu::Power::Online);
 
         // Active-model signal (cold-load visibility): the checkpoint the GPU's
         // current unit of work is on + how long it's been running. The bot
@@ -1649,8 +1650,8 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
         // B3: a card taken offline locally (sticky-fault exclusion: power=Offline but Ready/Healthy) is
         // already refused by placement (scheduler_driver:49), so don't count it as capacity either (else
         // the bot over-advertises a slot the daemon can't fill). Applies to ALL kinds incl tag.
-        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())
-            && Gpus::instance()[w->index].power_status() != Gpu::Power::Online) continue;
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
+            && Gpus::instance()[w->device.index()].power_status() != Gpu::Power::Online) continue;
         std::shared_lock lk(w->gpu_mu);
         if (!is_tag && w->index >= 0
             && w->index < static_cast<int>(Gpus::instance().count())) {
@@ -1687,8 +1688,8 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
         // status_update read. See [foxburrow Worker::Health].
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())
-            && Gpus::instance()[w->index].power_status() != Gpu::Power::Online) continue;
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
+            && Gpus::instance()[w->device.index()].power_status() != Gpu::Power::Online) continue;
         std::shared_lock lk(w->gpu_mu);
         // Honest-capacity contract: only count workers IMMEDIATELY
         // available, matching max_concurrent(kind).
@@ -1746,8 +1747,8 @@ std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
         if (w->health.load(std::memory_order_relaxed)
             == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())
-            && Gpus::instance()[w->index].power_status() != Gpu::Power::Online) continue;
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
+            && Gpus::instance()[w->device.index()].power_status() != Gpu::Power::Online) continue;
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
         // main_lane is synthetic (no literal "main_lane" capability) — a card
@@ -1795,8 +1796,8 @@ std::size_t Dispatcher::total_main_lane() const {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())
-            && Gpus::instance()[w->index].power_status() != Gpu::Power::Online) continue;
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
+            && Gpus::instance()[w->device.index()].power_status() != Gpu::Power::Online) continue;
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
         if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")
@@ -1815,8 +1816,8 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())
-            && Gpus::instance()[w->index].power_status() != Gpu::Power::Online) continue;
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
+            && Gpus::instance()[w->device.index()].power_status() != Gpu::Power::Online) continue;
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
         if (kind == "generate" || kind == "img2img") {
@@ -1841,8 +1842,8 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())
-            && Gpus::instance()[w->index].power_status() != Gpu::Power::Online) continue;
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
+            && Gpus::instance()[w->device.index()].power_status() != Gpu::Power::Online) continue;
         std::shared_lock lk(w->gpu_mu);
         if (w->gpu.capabilities_derived.count(cap)) ++n;
     }
@@ -1868,8 +1869,8 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())
-            && Gpus::instance()[w->index].power_status() != Gpu::Power::Online) continue;
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
+            && Gpus::instance()[w->device.index()].power_status() != Gpu::Power::Online) continue;
         std::shared_lock lk(w->gpu_mu);
         if (w->index >= 0 && w->index < static_cast<int>(Gpus::instance().count())) {
             const auto& g = Gpus::instance()[w->index];

@@ -525,8 +525,10 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
 
         // Guard the Gpus index: a stale/out-of-range worker index must not throw
         // an unhandled exception on the dispatch path — skip the candidate
-        // (audit LOW). Gpus is vector-backed; bounds-check before operator[].
-        if (w->index < 0 || w->index >= static_cast<int>(gpus.count())) continue;
+        // (audit LOW). Gpus is vector-backed; bounds-check before operator[]. Index by the
+        // Gpus-ordinal device.index(), NOT the enabled-position w->index — same misindex class as
+        // 1a; a cpu-lane worker (device.index()==-1) is skipped by the <0 guard.
+        if (w->device.index() < 0 || w->device.index() >= static_cast<int>(gpus.count())) continue;
 
         const std::size_t free_now = free_on(w->device);
         const bool resident = is_resident && is_resident(w->device);
@@ -536,7 +538,7 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         // Live runner state: fully idle = not running a stage AND nothing
         // queued. A busy worker has live tensors in non-pinned residency
         // that we MUST NOT yank — that would crash the in-flight job.
-        const auto& wg2 = gpus[w->index];
+        const auto& wg2 = gpus[w->device.index()];
         const bool truly_idle =
             (wg2.busy_status() == Gpu::Busy::Ready) && (wg2.pending_work() == 0);
         // When the target is already resident here, don't count its own

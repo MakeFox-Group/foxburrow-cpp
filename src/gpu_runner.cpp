@@ -29,8 +29,14 @@ void GpuRunner::push(Work w) {
     {
         std::lock_guard lk(mu_);
         inbox_.push(std::move(w));
+        // bump_pending(+1) MUST happen INSIDE the lock, before the item becomes poppable. If it
+        // ran after the unlock, the runner could pop the item and run bump_pending(-1) while the
+        // counter is still 0 — and bump_pending clamps decrements at 0 (pending_work_ is unsigned),
+        // so that -1 is SILENTLY DROPPED and the later +1 sticks forever: phantom pending_work_=1
+        // with an empty inbox and busy=false, which makes one-task-per-GPU defer ALL placement
+        // ("all capable GPUs have queued work") until a restart re-zeroes it. Atomic enqueue+inc.
+        gpu_.bump_pending(+1);
     }
-    gpu_.bump_pending(+1);
     cv_.notify_one();
 }
 
@@ -73,8 +79,11 @@ void GpuRunner::loop() {
                 && stop_.load(std::memory_order_acquire)) return;
             w = std::move(inbox_.front());
             inbox_.pop();
+            // Symmetric to push(): decrement INSIDE the lock, right after the pop. The matching
+            // +1 was applied under this same lock before the item became poppable, so the counter
+            // is guaranteed >= 1 here — the clamp-at-0 in bump_pending can never mask this -1.
+            gpu_.bump_pending(-1);
         }
-        gpu_.bump_pending(-1);
         gpu_.set_busy();
         // Record the checkpoint this unit of work is on so the status frame can
         // expose "GPU is loading model M" (active_model + not-yet-resident) to

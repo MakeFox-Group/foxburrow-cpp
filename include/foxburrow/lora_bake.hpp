@@ -20,10 +20,12 @@ namespace foxburrow {
 // VAE + metadata are shared/copied verbatim. `stack_signature` (canonical
 // "name:scale|…") is stored on the result's `baked_lora_sig`.
 //
-// The merge runs on CPU (parallel across cores) regardless of `device` — measured faster than GPU
-// offload (it's per-module-dispatch + memory-bandwidth bound, not matmul-bound) and fp32 is the
-// fleet-wide fast path (Broadwell/Skylake have no fast bf16). `device` is accepted for API symmetry.
-// Host-resident result for the cache. SDXL (bf16) only — fp8 families (Z-Image/Flux2) keep at-output.
+// The merge backend is chosen by set_bake_backend / bake_on_gpu(): CPU (parallel across cores, fp32 —
+// the fleet fast path on AVX512 CPUs) or GPU (staged on `device`, then pulled back to host). Either way
+// the RESULT is host-resident so the SDXLCheckpoint caches identically. When GPU-baking, `device` must be
+// the CUDA device to merge on (the inline path passes w->device); a CPU `device` always merges on CPU.
+// GPU vs CPU f32 GEMM differ in reduction order → NOT bit-identical across backends (visually identical).
+// SDXL (bf16) only — fp8 families (Z-Image/Flux2) keep at-output.
 SDXLCheckpoint bake_loras_into_weights(
     const SDXLCheckpoint& clean,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
@@ -34,5 +36,22 @@ SDXLCheckpoint bake_loras_into_weights(
 // concurrent bakes (floor(cores/N)) so they don't oversubscribe. 0 = auto (min(hardware_concurrency,16)).
 // Set once at startup by SchedulerDriver from cpu_bake_slots.
 void set_bake_thread_budget(unsigned threads);
+
+// LoRA bake backend (daemon-global, set once at startup from config `bake_backend`):
+//   Cpu  — parallel host merge. Fast on AVX512 CPUs (Silver); ~20s/LoRA on old CPUs without it.
+//   Gpu  — merge on the worker GPU, then pull the baked weights back to host so the SDXLCheckpoint
+//          caches byte-for-byte the same way as the CPU path.
+//   Auto — Gpu iff the host CPU lacks AVX512 (the CPU merge's fast f32-GEMM path), else Cpu.
+enum class BakeBackend { Cpu, Gpu, Auto };
+void set_bake_backend(BakeBackend backend);
+
+// Resolved decision for THIS host (Auto is checked against CPU AVX512 support once). The GPU-bake path
+// runs INLINE on the job's own busy card (prepare_pipeline_for_generate); the CPU-bake path runs on the
+// off-GPU cpu_bake prep lane — so the stage decomposer consults this to decide whether to emit the
+// off-GPU bake prep stage at all.
+bool bake_on_gpu();
+
+// Parse a config string ("cpu"/"gpu"/"auto", case-insensitive) → BakeBackend (unknown → Auto).
+BakeBackend parse_bake_backend(const std::string& s);
 
 }  // namespace foxburrow

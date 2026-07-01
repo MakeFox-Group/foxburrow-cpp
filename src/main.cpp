@@ -19,6 +19,7 @@
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
+#include "foxburrow/lora_bake.hpp"
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/sdxl_checkpoint_loader.hpp"
 #include "foxburrow/dtype.hpp"
@@ -918,6 +919,11 @@ int main(int argc, char** argv) {
         std::chrono::seconds(ini.scheduler.job_stall_deadline_seconds),
         ini.scheduler.cpu_bake_slots,
         ini.scheduler.cpu_load_slots);
+    // LoRA bake backend (cpu / gpu / auto). auto → GPU on hosts whose CPU lacks AVX512 (old prod boxes
+    // that host-merge at ~20s/LoRA), CPU on AVX512 hosts (Silver). Resolved once here for the whole daemon.
+    foxburrow::set_bake_backend(foxburrow::parse_bake_backend(ini.scheduler.bake_backend));
+    spdlog::info("lora-bake backend: config='{}' → {}", ini.scheduler.bake_backend,
+                 foxburrow::bake_on_gpu() ? "GPU (inline on worker card)" : "CPU (off-GPU bake lane)");
     foxburrow::set_use_predicted_free_ms(ini.scheduler.use_predicted_free_ms);   // §S.3.1 (default off)
     foxburrow::set_imminent_free_wait_ms(ini.scheduler.imminent_free_wait_ms);   // §S.3.1 look-ahead (0=off)
     // §U.7 SLA force budgets → urgency broker (no premium > 2 min, no free > 5 min by default).

@@ -5,6 +5,7 @@
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/stage_bus.hpp"   // lora_read_gate_active / add_lora_read_us (bake read timing)
 
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/fmt/fmt.h>
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -938,6 +940,39 @@ static unsigned bake_threads() {
     return std::max(1u, std::min(hw ? hw : 4u, 16u));
 }
 
+// ---- Bake backend: CPU parallel host merge (fast on AVX512) vs GPU merge (old-CPU hosts) -----------
+static std::atomic<int> g_bake_backend{static_cast<int>(BakeBackend::Auto)};
+void set_bake_backend(BakeBackend backend) {
+    g_bake_backend.store(static_cast<int>(backend), std::memory_order_relaxed);
+}
+BakeBackend parse_bake_backend(const std::string& s) {
+    std::string t;
+    for (char c : s) t.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (t == "cpu") return BakeBackend::Cpu;
+    if (t == "gpu") return BakeBackend::Gpu;
+    return BakeBackend::Auto;
+}
+// AVX512F drives torch's fast f32 CPU GEMM; hosts without it (old prod CPUs) merge ~10x slower
+// (~20s/LoRA), so Auto routes them to the GPU. Checked once (cheap builtin) and cached.
+static bool cpu_has_avx512() {
+    static const bool has = [] {
+#if defined(__x86_64__) || defined(_M_X64)
+        return __builtin_cpu_supports("avx512f") != 0;
+#else
+        return false;
+#endif
+    }();
+    return has;
+}
+bool bake_on_gpu() {
+    switch (static_cast<BakeBackend>(g_bake_backend.load(std::memory_order_relaxed))) {
+        case BakeBackend::Cpu: return false;
+        case BakeBackend::Gpu: return true;
+        case BakeBackend::Auto:
+        default:               return !cpu_has_avx512();
+    }
+}
+
 // at::set_num_threads is process-global; the bounded CPU bake lane runs up to N bakes concurrently, so
 // ref-count the intra-op=1 window: the FIRST active bake forces 1 (saving the prior value), the LAST
 // restores it. RAII-guards only the brief set/restore, not the bake — concurrent bakes still run parallel.
@@ -1032,7 +1067,10 @@ static bool bake_module_into(
                                      /*allow_factored=*/false, rec, scratch)) {
                     if (rec.D.defined()) {
                         ensure();
-                        running.add_(rec.D.to(running.scalar_type()), rec.scale);
+                        // Device-safe: reconstruct_lora built rec.D on `running`'s device AT CALL TIME
+                        // (host if this module wasn't staged yet); ensure() may have since moved running to
+                        // the GPU, so land the delta on running's CURRENT device. No-op for the CPU path.
+                        running.add_(rec.D.to(running.device(), running.scalar_type()), rec.scale);
                         touched = true;
                     }
                     break;
@@ -1105,16 +1143,89 @@ static Weights bake_component_cpu(
     return baked;
 }
 
-// Bake `stack` into one UNet/CLIP-L component. The bottleneck is the per-module
-// CPU dispatch (materialising + reconstructing ~thousands of LoRA deltas), NOT
-// the matmul — so GPU offload (per-module, chunked, and bulk were all measured)
-// is slower than parallel CPU, which spreads the dispatch across cores. `device`
-// is accepted for API symmetry but the bake runs on CPU.
+// GPU merge: stage each LoRA-TOUCHED module on `device` and run the IDENTICAL bake_module_into math there,
+// then pull the result back to host (bf16) so the cached SDXLCheckpoint is host-resident exactly like the
+// CPU path. Single-threaded — GPU ops serialise on the stream and one issuing thread keeps the CUDA
+// context clean (the prior multi-thread GPU experiments thrashed). Staging is LAZY (ensure() fires only
+// when a LoRA actually lands), so ~half the UNet — the untouched modules — never crosses the bus; the
+// stage is bf16 H2D + an on-card f32 upcast (half the bytes of a host f32 upcast), and the pull-back
+// downcasts on-card before the D2H (half again). This wins on hosts whose CPU lacks the AVX512 f32-GEMM
+// fast path: the merge compute (reconstruct Δ + addmm) runs on the GPU instead of the ~10x-slower CPU.
+static Weights bake_component_gpu(
+    const Weights& clean, const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
+    torch::Device device)
+{
+    c10::cuda::CUDAGuard guard(device);
+    torch::NoGradGuard nograd;
+    Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
+    const std::vector<std::string> keys = clean.keys();
+    std::vector<torch::Tensor> out(keys.size());
+    std::size_t scratch = 0;
+
+    // VRAM cap. Each touched module is staged as a DISTINCT-shaped f32 buffer that the caching allocator
+    // can't reuse across shapes, so freed stagings pile up as reserved cache — for a broad LoRA stack
+    // (union of targets ≈ the whole UNet) that climbs to the entire component in f32 (~10 GiB for SDXL,
+    // measured), OOMing the fleet's 8-12 GiB cards. So release the cache to the OS once the f32 bytes
+    // staged since the last release exceed a budget, capping the bake's extra footprint at ~budget + one
+    // module. Budget = half the currently-free VRAM (clamped 1..4 GiB) so big cards release rarely (fast)
+    // and tight cards release often (safe). This is the "bake a chunk, evict, continue" idea per-module.
+    std::size_t free_b = 0, total_b = 0;
+    (void)cudaMemGetInfo(&free_b, &total_b);
+    const std::size_t budget = std::clamp<std::size_t>(free_b / 2,
+                                   1024ull * 1024 * 1024, 4096ull * 1024 * 1024);
+    std::size_t staged_since_release = 0;
+
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const std::string& key = keys[i];
+        const torch::Tensor* tp = clean.get(key);
+        if (!tp || !tp->defined()) { if (tp) out[i] = *tp; continue; }
+        const torch::Tensor& t0 = *tp;
+        const bool is_w  = suffix_eq(key, ".weight");
+        const bool is_b  = suffix_eq(key, ".bias");
+        const bool is_wt = is_w && (t0.dim() == 2 || t0.dim() == 4);
+        const bool is_nw = is_w && t0.dim() == 1;
+        if (!is_wt && !is_nw && !is_b) { out[i] = t0; continue; }
+        // running starts as the shared host bf16 tensor; ensure() stages it to the card (bf16 H2D → f32
+        // upcast on-device) the first time a LoRA lands, so untouched modules never leave host.
+        torch::Tensor running = t0;
+        bool staged = false;
+        auto ensure = [&]{ if (!staged) { running = t0.to(device).to(torch::kFloat32); staged = true; } };
+        const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch, ensure);
+        if (!touched) { out[i] = t0; continue; }
+        // Pull back to host: downcast to the original dtype on-card (halves the D2H), then the blocking
+        // D2H copy (contiguous for the cache).
+        staged_since_release += static_cast<std::size_t>(running.numel()) * sizeof(float);
+        out[i] = running.to(t0.scalar_type()).to(torch::kCPU).contiguous();
+        running = torch::Tensor();   // drop the GPU f32 now so the release below can reclaim it
+        if (staged_since_release >= budget) {
+            c10::cuda::CUDACachingAllocator::emptyCache();
+            staged_since_release = 0;
+        }
+    }
+    for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
+    baked.finalize();
+    return baked;
+}
+
+// Bake `stack` into one UNet/CLIP-L component. Dispatches to the GPU merge (bake_on_gpu() AND a CUDA
+// `device`) or the parallel CPU merge. A CUDA OOM in the GPU path falls back to CPU for THIS component
+// (same output modulo GEMM reduction order). Both share bake_module_into so the math never diverges.
 static Weights bake_component(
     const Weights& clean, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
-    torch::Device /*device*/)
+    torch::Device device)
 {
+    if (device.is_cuda() && bake_on_gpu()) {
+        try {
+            return bake_component_gpu(clean, prefix, stack, device);
+        } catch (const c10::Error& e) {
+            spdlog::warn("lora-bake: GPU merge of '{}' failed ({}) — falling back to CPU",
+                         clean.label(), e.what());
+            c10::cuda::CUDACachingAllocator::emptyCache();
+            return bake_component_cpu(clean, prefix, stack);
+        }
+    }
     return bake_component_cpu(clean, prefix, stack);
 }
 
@@ -1268,8 +1379,10 @@ SDXLCheckpoint bake_loras_into_weights(
     baked.baked_lora_sig = stack_signature;
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
-    spdlog::info("lora-bake: baked {} LoRA(s) into '{}' on {} in {:.0f}ms (sig={})",
-                 stack.size(), clean.unet.label(), device.str(), ms, stack_signature);
+    const bool used_gpu = device.is_cuda() && bake_on_gpu();
+    spdlog::info("lora-bake: baked {} LoRA(s) into '{}' on {} ({}) in {:.0f}ms (sig={})",
+                 stack.size(), clean.unet.label(), device.str(), used_gpu ? "GPU" : "CPU",
+                 ms, stack_signature);
     return baked;
 }
 

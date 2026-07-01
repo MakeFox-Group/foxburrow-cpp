@@ -446,3 +446,12 @@ max_output_edge = 2048
 # # Or via deny:
 # # deny_ops     = clip_l_encode, clip_g_encode, unet_sample
 # # deny_models  = sdxl_checkpoints, sd15_checkpoints, loras
+
+[scheduler]
+# LoRA bake backend. When a job uses LoRAs, foxburrow bakes them into a checkpoint variant
+# (W += scale·Δ) which is then cached like any checkpoint.
+#   cpu  — parallel host merge. Fast on AVX512 CPUs (fp32 GEMM fast path); ~20s/LoRA on old CPUs without it.
+#   gpu  — merge on the worker GPU (inline on the job's own busy card), then pull the baked weights back to
+#          host and cache identically. For hosts whose CPUs are too old to merge quickly.
+#   auto — gpu iff the host CPU lacks AVX512, else cpu. (default)
+# bake_backend = auto

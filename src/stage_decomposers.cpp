@@ -3,6 +3,7 @@
 #include "foxburrow/cost_model.hpp"   // vram_coeff coefficient home
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/image_io.hpp"     // decode_image_bytes (Enhance source stage)
+#include "foxburrow/lora_bake.hpp"    // bake_on_gpu (gate the off-GPU CPU bake prep stage)
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/stage_decomposer.hpp"
 #include "foxburrow/png_writer.hpp"
@@ -738,7 +739,11 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1));
     const OutputRef load_ref{load_prep, kSlotSdxlLoadReady};
     OutputRef prep_ref = load_ref;   // non-LoRA: text_encode orders after the load prep directly
-    if (baked) {
+    // The off-GPU CPU bake prep is emitted ONLY when this host CPU-bakes. On a GPU-bake host the merge
+    // runs INLINE on the job's own busy card (prepare_pipeline_for_generate on w->device) — a fast burst
+    // that needs no pre-warm ahead of text_encode — so the cpu_bake lane stays entirely free and
+    // text_encode orders after the load prep directly.
+    if (baked && !foxburrow::bake_on_gpu()) {
         const int prep = push(std::make_shared<SdxlBakePrepStage>(
             jid, g.sched_class(), mk(ModelSubkind::SdxlUnet), /*consumers=*/1, load_ref));
         prep_ref = OutputRef{prep, kSlotSdxlBakeReady};

@@ -410,6 +410,7 @@ int main(int argc, char** argv) {
     cfg.batch_max = batch_max;
     cfg.per_gpu = std::move(per_gpu);
     cfg.defaults = ini.defaults;
+    cfg.overprovision_slots = ini.scheduler.overprovision_slots;
     if (batch_window_ms > 0 && batch_max > 1) {
         spdlog::info("batching: window={}ms, max={}", batch_window_ms, batch_max);
     }

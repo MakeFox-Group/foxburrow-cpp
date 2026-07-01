@@ -104,6 +104,9 @@ public:
         // implicitly granted, matching pre-config behaviour.
         std::vector<GpuConfig> per_gpu;
         DefaultsConfig defaults;
+        // Flat per-burrow claim-ahead overprovision ([scheduler] overprovision_slots). Advertised as the
+        // main_lane overprovision so the bot caps total in-flight at (gpu_count + this). NOT per-GPU.
+        int overprovision_slots = 2;
         c10::ScalarType inference_dtype = c10::kHalf;
 
         // Baked-LoRA (SDXL) knob — mirrored from CachesConfig.

@@ -317,6 +317,14 @@ hires_cache_interval = 5
 overprovision_resident = 2
 overprovision_cold     = 0
 
+# BURROW-LEVEL claim-ahead overprovision — a FLAT per-burrow buffer, NOT per-GPU. This is what the bot's
+# dispatch loop actually gates on: it caps the number of jobs in-flight on this whole burrow at
+# (gpu_count + overprovision_slots). The buffer keeps a card from sitting idle across the dispatch
+# round-trip. The per-lane overprovision_resident/cold above only shape the individual per-capability
+# lanes (which all share the same physical cards and are NEVER summed for the dispatch ceiling); this
+# single number is the real per-burrow cap. Default 2. 0 disables claim-ahead (dispatch idle GPUs only).
+overprovision_slots = 2
+
 # -----------------------------------------------------------------------------
 # Per-GPU policy: allow_ops / deny_ops / allow_models / deny_models.
 #

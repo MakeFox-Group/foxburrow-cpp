@@ -145,6 +145,13 @@ public:
     // AND no result) still expires so the bot reclaims it. The lease thus tracks real daemon ownership.
     std::vector<JobId> active_job_ids() const;
 
+    // Count of NON-TERMINAL jobs (Queued/Assigned/Running) that occupy the shared main GPU lane — i.e.
+    // every scheduling class EXCEPT Tag, which runs on the separate tagger thread. This is the burrow's
+    // authoritative in-flight occupancy of the physical GPU pool; the claim accept path caps it at
+    // (main-lane GPU count + overprovision_slots) so a burrow can never be over-subscribed regardless of
+    // any transient skew in the bot's distributed claim-ahead accounting.
+    std::size_t main_lane_in_flight() const;
+
 private:
     WorkQueue() = default;
 

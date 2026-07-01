@@ -1518,6 +1518,27 @@ void ws_handle_claim(WSSession& session,
                     : "job infeasible on this burrow (feasibility lattice)");
     }
 
+    // BURROW CAPACITY BACKSTOP (hard per-burrow cap). The bot's main_lane slot gate is the primary
+    // limiter, but its distributed claim-ahead accounting can transiently skew — the bot clears a job
+    // from its in-flight set at result-RECEIVE, while the daemon still owns that job until it EMITS the
+    // terminal, so during a claim-ahead refill a stray extra claim can slip through. The burrow is the
+    // authoritative owner of its physical GPU pool, so it hard-caps accepted main-lane jobs at
+    // (main-lane GPU count + overprovision_slots) — a FLAT per-burrow ceiling, never per-GPU. Tag is
+    // off-lane (own tagger thread) and exempt. A transient reject: the bot backs off + re-offers (and,
+    // multi-burrow, tries a less-loaded burrow first), so the job is never lost — just never
+    // over-subscribed onto a full burrow. This is what makes "gpu_count + overprovision_slots" a HARD
+    // invariant regardless of any bot-side timing race.
+    if (job->sched_class() != foxburrow::SchedulingClass::Tag) {
+        const int ovp = dispatcher.config().overprovision_slots;
+        const std::size_t cap = dispatcher.total_main_lane()
+            + static_cast<std::size_t>(ovp > 0 ? ovp : 0);
+        const std::size_t inflight = foxburrow::WorkQueue::instance().main_lane_in_flight();
+        if (inflight >= cap)
+            return err("wont_fit",
+                "burrow at capacity (" + std::to_string(inflight) + " main-lane jobs in flight, cap "
+                + std::to_string(cap) + ")");
+    }
+
     // §U.7 service tier (premium/free) from the bot's claim frame — drives the urgency
     // coupled-quad (premium forces @30s, free @300s). Absent => Premium (in-memory, no DB).
     job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"

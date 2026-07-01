@@ -545,6 +545,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<std::string>(*s, "bake_backend", c.scheduler.bake_backend);
         c.scheduler.cpu_load_slots =
             get_or<int>(*s, "cpu_load_slots", c.scheduler.cpu_load_slots);
+        c.scheduler.overprovision_slots =
+            get_or<int>(*s, "overprovision_slots", c.scheduler.overprovision_slots);
         {
             auto v = get_or<std::string>(*s, "use_predicted_free_ms", "false");
             c.scheduler.use_predicted_free_ms = (v == "true" || v == "1" || v == "on" || v == "yes");

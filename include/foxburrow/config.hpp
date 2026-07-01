@@ -358,6 +358,16 @@ struct SchedulerConfig {
     // here. Advertised as the "cpu_load" slot lane (free = limit − in-flight). 0 → treated as 1.
     int cpu_load_slots = 2;
 
+    // BURROW-LEVEL claim-ahead overprovision — a FLAT per-burrow buffer, NOT per-GPU. This is the extra
+    // number of jobs the bot may hold in-flight on this burrow beyond its idle GPUs, so a card never sits
+    // idle waiting for the dispatch round-trip to deliver its next job. It is advertised as the
+    // "main_lane" lane's ovp_resident (the single honest GPU-pool lane; the per-capability lanes all share
+    // the SAME physical cards, so they must never be summed) and the bot caps total in-flight at
+    // (gpu_count + overprovision_slots). Default 2. Cold (model-not-resident) jobs get 0 of this buffer so
+    // a cold checkpoint is never queued behind a multi-second PCIe reload (preserves the no-thrash
+    // eviction design). Set to 0 to disable claim-ahead entirely (idle-GPUs-only dispatch).
+    int overprovision_slots = 2;
+
     // §S.3.1 use predicted_free_ms (real per-GPU remaining = expected op runtime − ms run) for
     // busy-card pricing in value(), instead of the flat 1500 ms guess. DEFAULT FALSE; its benefit
     // (and the look-ahead deferral built on it) is measured on the 8-10 GPU / 8-12 GB fleet.

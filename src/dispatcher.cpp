@@ -1753,6 +1753,17 @@ bool Dispatcher::unet_resident_anywhere(ModelFamily fam,
 std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
                                                   bool resident) const {
     if (cap.empty()) return 0;
+    // main_lane is the ONE honest single-GPU-pool lane the bot's dispatch ceiling gates on (every
+    // per-capability lane is backed by the SAME physical cards, so summing per-card budgets across them
+    // over-provisions Nx). Its overprovision is therefore a FLAT per-burrow buffer from the INI
+    // ([scheduler] overprovision_slots, default 2) — NOT the per-card sum below. Resident jobs may burst
+    // up to this buffer to hide the dispatch RTT; cold jobs get 0 so a cold checkpoint is never queued
+    // behind a multi-second PCIe reload (the no-thrash eviction contract).
+    if (cap == "main_lane") {
+        if (!resident) return 0;
+        const int v = config_.overprovision_slots;
+        return v > 0 ? static_cast<std::size_t>(v) : std::size_t{0};
+    }
     std::size_t budget = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;

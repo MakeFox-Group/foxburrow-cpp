@@ -756,4 +756,18 @@ std::vector<JobId> WorkQueue::active_job_ids() const {
     return out;
 }
 
+std::size_t WorkQueue::main_lane_in_flight() const {
+    std::lock_guard lk(mu_);
+    std::size_t n = 0;
+    for (const auto& [id, job] : jobs_) {
+        if (!job) continue;
+        // Tag runs on the separate tagger thread — off the shared main GPU lane — so it doesn't count.
+        if (job->sched_class() == SchedulingClass::Tag) continue;
+        const JobState st = job->state();
+        if (st != JobState::Done && st != JobState::Failed && st != JobState::Cancelled)
+            ++n;   // Queued / Assigned / Running on the main GPU pool
+    }
+    return n;
+}
+
 }  // namespace foxburrow

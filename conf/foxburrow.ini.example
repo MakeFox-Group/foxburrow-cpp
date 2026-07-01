@@ -449,9 +449,9 @@ max_output_edge = 2048
 
 [scheduler]
 # LoRA bake backend. When a job uses LoRAs, foxburrow bakes them into a checkpoint variant
-# (W += scale·Δ) which is then cached like any checkpoint.
-#   cpu  — parallel host merge. Fast on AVX512 CPUs (fp32 GEMM fast path); ~20s/LoRA on old CPUs without it.
+# (W += scale·Δ) which is then cached like any checkpoint. The CPU merge is per-module-dispatch-bound
+# (scales with CORE COUNT, not AVX512): fast on many-core boxes, slow (~20s/LoRA) on low-core ones.
+#   cpu  — parallel host merge. (default)
 #   gpu  — merge on the worker GPU (inline on the job's own busy card), then pull the baked weights back to
-#          host and cache identically. For hosts whose CPUs are too old to merge quickly.
-#   auto — gpu iff the host CPU lacks AVX512, else cpu. (default)
-# bake_backend = auto
+#          host and cache identically. Set this on hosts too slow / low-core to CPU-bake.
+# bake_backend = cpu

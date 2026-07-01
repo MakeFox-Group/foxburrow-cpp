@@ -346,12 +346,11 @@ struct SchedulerConfig {
     // in-flight − queued) as the "cpu_bake" slot lane so the bot won't over-send bake-needing jobs.
     int cpu_bake_slots = 2;
 
-    // LoRA bake backend: "cpu" (parallel host merge — fast on AVX512 CPUs like Silver), "gpu" (merge on
-    // the worker GPU, then pull the baked weights back to host + cache identically — for hosts whose CPUs
-    // lack AVX512, where the host merge is ~20s/LoRA), or "auto" (GPU iff the host CPU lacks AVX512, else
-    // CPU). GPU baking runs INLINE on the job's own busy card; on a GPU-bake host the off-GPU cpu_bake
-    // prep stage is not emitted (the cpu_bake slot lane then stays fully free).
-    std::string bake_backend = "auto";
+    // LoRA bake backend: "cpu" (parallel host merge — the default) or "gpu" (merge on the worker GPU,
+    // inline on the job's own busy card, then pull the baked weights back to host + cache identically —
+    // set this on hosts whose CPUs are too slow / low-core to bake quickly). On a "gpu" host the off-GPU
+    // cpu_bake prep stage is not emitted (the cpu_bake slot lane then stays fully free).
+    std::string bake_backend = "cpu";
 
     // Bounded PARALLEL CPU clean-checkpoint disk-load lane width (daemon-global): at most this many cold
     // checkpoint disk reads run concurrently off-GPU; the rest wait. Symmetric to cpu_bake_slots. A WARM

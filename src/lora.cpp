@@ -940,37 +940,38 @@ static unsigned bake_threads() {
     return std::max(1u, std::min(hw ? hw : 4u, 16u));
 }
 
-// ---- Bake backend: CPU parallel host merge (fast on AVX512) vs GPU merge (old-CPU hosts) -----------
-static std::atomic<int> g_bake_backend{static_cast<int>(BakeBackend::Auto)};
+// ---- Bake backend: CPU parallel host merge (default) vs GPU merge (low-core hosts) -----------------
+static std::atomic<int> g_bake_backend{static_cast<int>(BakeBackend::Cpu)};
 void set_bake_backend(BakeBackend backend) {
     g_bake_backend.store(static_cast<int>(backend), std::memory_order_relaxed);
 }
 BakeBackend parse_bake_backend(const std::string& s) {
     std::string t;
     for (char c : s) t.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    if (t == "cpu") return BakeBackend::Cpu;
-    if (t == "gpu") return BakeBackend::Gpu;
-    return BakeBackend::Auto;
-}
-// AVX512F drives torch's fast f32 CPU GEMM; hosts without it (old prod CPUs) merge ~10x slower
-// (~20s/LoRA), so Auto routes them to the GPU. Checked once (cheap builtin) and cached.
-static bool cpu_has_avx512() {
-    static const bool has = [] {
-#if defined(__x86_64__) || defined(_M_X64)
-        return __builtin_cpu_supports("avx512f") != 0;
-#else
-        return false;
-#endif
-    }();
-    return has;
+    return (t == "gpu") ? BakeBackend::Gpu : BakeBackend::Cpu;
 }
 bool bake_on_gpu() {
-    switch (static_cast<BakeBackend>(g_bake_backend.load(std::memory_order_relaxed))) {
-        case BakeBackend::Cpu: return false;
-        case BakeBackend::Gpu: return true;
-        case BakeBackend::Auto:
-        default:               return !cpu_has_avx512();
-    }
+    return static_cast<BakeBackend>(g_bake_backend.load(std::memory_order_relaxed)) == BakeBackend::Gpu;
+}
+
+// ---- Bake phase instrumentation (ALWAYS ON — logged at INFO so a slow / low-core prod bake shows WHERE
+// the time goes). Buckets, summed across the parallel workers per bake_loras_into_weights call:
+//   read    = LoRA-factor materialize (file → RAM → tensor)
+//   compute = reconstruct Δ + the W += Δ / addmm math
+//   stage   = the base weight's bf16↔f32 up/down casts
+//   thread  = summed wall of ALL workers → thread/wall ≈ effective parallelism (low on few-core hosts)
+//   touched / modules = LoRA-hit modules / total weight+bias modules scanned
+// Folded from a per-worker thread_local so the hot loop never contends on the atomics.
+struct BakeStats {
+    std::atomic<unsigned long long> read_ns{0}, compute_ns{0}, stage_ns{0}, thread_ns{0}, touched{0}, modules{0};
+    void reset() { read_ns = 0; compute_ns = 0; stage_ns = 0; thread_ns = 0; touched = 0; modules = 0; }
+};
+static BakeStats g_bake_stats;
+struct TlBake { unsigned long long read_ns = 0, compute_ns = 0; };
+static thread_local TlBake g_tl_bake;
+static inline unsigned long long ns_elapsed(std::chrono::steady_clock::time_point t0) {
+    return static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 }
 
 // at::set_num_threads is process-global; the bounded CPU bake lane runs up to N bakes concurrently, so
@@ -1021,8 +1022,10 @@ static bool try_plain_addmm(torch::Tensor& running, SafetensorsFile& lora,
         }
     if (up_k.empty()) return false;
     ensure();   // a plain LoRA lands on this module → upcast running to f32 NOW (lazy: untouched skip it)
+    auto _rd0 = std::chrono::steady_clock::now();
     auto up   = lora.materialize(up_k).to(running.device(), running.scalar_type());
     auto down = lora.materialize(down_k).to(running.device(), running.scalar_type());
+    g_tl_bake.read_ns += ns_elapsed(_rd0);
     if (up.dim() != 2 || down.dim() != 2) return false;
     if (up.size(0) != running.size(0) || down.size(1) != running.size(1) ||
         up.size(1) != down.size(0)) return false;
@@ -1032,7 +1035,9 @@ static bool try_plain_addmm(torch::Tensor& running, SafetensorsFile& lora,
         const float r = static_cast<float>(down.size(0));
         if (r > 0.0f) aor = a / r;
     }
+    auto _mm0 = std::chrono::steady_clock::now();
     running.addmm_(up, down, /*beta=*/1.0, /*alpha=*/static_cast<double>(scale * aor));
+    g_tl_bake.compute_ns += ns_elapsed(_mm0);
     return true;
 }
 
@@ -1063,14 +1068,19 @@ static bool bake_module_into(
                 // reconstruct_lora reads `running` const + upcasts to f32 INTERNALLY (Wf = target.to(f32)),
                 // so passing the bf16 t0 yields the IDENTICAL delta as passing a pre-upcast f32 copy; we
                 // only need running itself in f32 for the in-place add below, hence ensure() after a match.
-                if (reconstruct_lora(*lf, cands[ci], running, ls,
-                                     /*allow_factored=*/false, rec, scratch)) {
+                auto _rc0 = std::chrono::steady_clock::now();
+                bool _matched = reconstruct_lora(*lf, cands[ci], running, ls,
+                                                 /*allow_factored=*/false, rec, scratch);
+                g_tl_bake.compute_ns += ns_elapsed(_rc0);
+                if (_matched) {
                     if (rec.D.defined()) {
                         ensure();
                         // Device-safe: reconstruct_lora built rec.D on `running`'s device AT CALL TIME
                         // (host if this module wasn't staged yet); ensure() may have since moved running to
                         // the GPU, so land the delta on running's CURRENT device. No-op for the CPU path.
+                        auto _ad0 = std::chrono::steady_clock::now();
                         running.add_(rec.D.to(running.device(), running.scalar_type()), rec.scale);
+                        g_tl_bake.compute_ns += ns_elapsed(_ad0);
                         touched = true;
                     }
                     break;
@@ -1111,6 +1121,8 @@ static Weights bake_component_cpu(
     auto worker = [&]() {
         torch::NoGradGuard nograd;
         std::size_t scratch = 0;
+        auto _w0 = std::chrono::steady_clock::now();          // per-worker wall (→ thread_ns)
+        unsigned long long l_stage = 0, l_mods = 0, l_tch = 0;
         for (std::size_t i = next.fetch_add(1); i < keys.size(); i = next.fetch_add(1)) {
             const std::string& key = keys[i];
             const torch::Tensor* tp = clean.get(key);
@@ -1121,6 +1133,7 @@ static Weights bake_component_cpu(
             const bool is_wt = is_w && (t0.dim() == 2 || t0.dim() == 4);
             const bool is_nw = is_w && t0.dim() == 1;
             if (!is_wt && !is_nw && !is_b) { out[i] = t0; continue; }
+            ++l_mods;
             // Lazy + touched-only f32 upcast: share t0 (bf16) and convert to a private f32 buffer ONLY when
             // a LoRA actually lands on this module. ~half the UNet's weights carry no LoRA, so the old eager
             // t0.to(f32) for EVERY module was ~9.9 GiB of wasted convert traffic. Touched modules run the
@@ -1130,10 +1143,28 @@ static Weights bake_component_cpu(
             // uses AVX512 and is the fast path on this fleet; the "halve the working set" idea regressed.
             torch::Tensor running = t0;
             bool converted = false;
-            auto ensure = [&]{ if (!converted) { running = t0.to(torch::kFloat32); converted = true; } };
+            auto ensure = [&]{ if (!converted) { auto _s = std::chrono::steady_clock::now();
+                                                 running = t0.to(torch::kFloat32);
+                                                 l_stage += ns_elapsed(_s); converted = true; } };
             const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch, ensure);
-            out[i] = touched ? running.to(t0.scalar_type()).contiguous() : t0;
+            if (touched) {
+                ++l_tch;
+                auto _s = std::chrono::steady_clock::now();
+                out[i] = running.to(t0.scalar_type()).contiguous();   // f32 → bf16 downcast (→ stage)
+                l_stage += ns_elapsed(_s);
+            } else {
+                out[i] = t0;
+            }
         }
+        // Fold this worker's buckets into the global once (no per-op atomic contention). read/compute come
+        // from the thread_local set by bake_module_into's plain/generic paths on THIS worker thread.
+        g_bake_stats.stage_ns   += l_stage;
+        g_bake_stats.modules    += l_mods;
+        g_bake_stats.touched    += l_tch;
+        g_bake_stats.thread_ns  += ns_elapsed(_w0);
+        g_bake_stats.read_ns    += g_tl_bake.read_ns;
+        g_bake_stats.compute_ns += g_tl_bake.compute_ns;
+        g_tl_bake = {};
     };
     std::vector<std::thread> pool;
     for (unsigned t = 0; t < bake_threads(); ++t) pool.emplace_back(worker);
@@ -1158,6 +1189,8 @@ static Weights bake_component_gpu(
 {
     c10::cuda::CUDAGuard guard(device);
     torch::NoGradGuard nograd;
+    g_tl_bake = {};                                       // instrumentation: this thread's read/compute
+    auto _w0 = std::chrono::steady_clock::now();
     Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
     const std::vector<std::string> keys = clean.keys();
     std::vector<torch::Tensor> out(keys.size());
@@ -1203,6 +1236,10 @@ static Weights bake_component_gpu(
             staged_since_release = 0;
         }
     }
+    g_bake_stats.read_ns    += g_tl_bake.read_ns;         // fold this bake's buckets (single-threaded path)
+    g_bake_stats.compute_ns += g_tl_bake.compute_ns;
+    g_bake_stats.thread_ns  += ns_elapsed(_w0);
+    g_tl_bake = {};
     for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
     baked.finalize();
     return baked;
@@ -1362,6 +1399,7 @@ SDXLCheckpoint bake_loras_into_weights(
     // Force torch's intra-op pool to 1 for the bake so our inter-op worker threads don't each spawn an
     // intra-op pool (N×N thrash). Ref-counted across concurrent bakes on the bounded CPU lane (see guard).
     BakeIntraopGuard intraop_guard;
+    g_bake_stats.reset();   // phase-timer buckets for THIS bake (folded by the component workers)
     SDXLCheckpoint baked = clean;   // copies Weights (shares tensors) + metadata/flags
     baked.unet   = bake_component(clean.unet,   "lora_unet_",            stack, device);
     baked.clip_l = bake_component(clean.clip_l, "lora_te1_text_model_",  stack, device);
@@ -1383,6 +1421,18 @@ SDXLCheckpoint bake_loras_into_weights(
     spdlog::info("lora-bake: baked {} LoRA(s) into '{}' on {} ({}) in {:.0f}ms (sig={})",
                  stack.size(), clean.unet.label(), device.str(), used_gpu ? "GPU" : "CPU",
                  ms, stack_signature);
+    // Phase breakdown (unet + clip_l; clip_g excluded — small): shows WHERE a slow / low-core host spends
+    // the bake. read = LoRA-factor materialize, compute = reconstruct Δ + W += Δ math, stage = base-weight
+    // bf16↔f32 casts. Σthread = summed worker wall; par = Σthread/wall ≈ effective parallelism (→1 means
+    // core-bound, the reason low-core prod is slow).
+    constexpr double kNsToMs = 1e-6;
+    const auto& bs = g_bake_stats;
+    spdlog::info("lora-bake breakdown: read={:.0f}ms compute={:.0f}ms stage={:.0f}ms | Sthread={:.0f}ms "
+                 "par={:.1f}x | touched={}/{} modules",
+                 bs.read_ns.load()    * kNsToMs, bs.compute_ns.load() * kNsToMs,
+                 bs.stage_ns.load()   * kNsToMs, bs.thread_ns.load()  * kNsToMs,
+                 ms > 0.0 ? (bs.thread_ns.load() * kNsToMs) / ms : 0.0,
+                 bs.touched.load(), bs.modules.load());
     return baked;
 }
 

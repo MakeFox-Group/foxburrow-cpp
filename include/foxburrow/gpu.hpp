@@ -116,21 +116,6 @@ public:
     bool                defragging() const { return defragging_.load(std::memory_order_acquire); }
     void                set_defragging(bool on) { defragging_.store(on, std::memory_order_release); }
 
-    // Exclusive-GPU hint (EXPECTATIONS §7). Soft reservation: the
-    // scheduler's reservation_penalty consults `reserved_until()` and
-    // adds a strong placement penalty while the timestamp is in the
-    // future. Not a hard exclusion — the GPU still accepts work if
-    // nothing else fits, matching the "soft hint, not hard contract"
-    // wording in EXPECTATIONS. Set via the WS `reserve_gpu` frame,
-    // cleared automatically when the timestamp elapses; explicit
-    // `clear_reservation()` also works (set to time_point{}).
-    std::chrono::steady_clock::time_point reserved_until() const;
-    void                set_reserved_until(std::chrono::steady_clock::time_point t);
-    void                clear_reservation()
-    {
-        set_reserved_until(std::chrono::steady_clock::time_point{});
-    }
-
     // ------- Memory (true values via CUDA APIs) -------
     std::size_t         total_vram_bytes()       const;
     std::size_t         free_vram_bytes()        const;
@@ -249,7 +234,6 @@ private:
     std::string         offline_reason_;
     std::chrono::steady_clock::time_point last_error_at_{};
     std::chrono::steady_clock::time_point last_teardown_at_{};
-    std::chrono::steady_clock::time_point reserved_until_{};
 
     static GpuArch arch_from_cc(int major, int minor);
     static int     read_numa_node(int cuda_index);

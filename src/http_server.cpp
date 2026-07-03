@@ -2785,49 +2785,6 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["model_label"]     = label;
         a["upcoming_count"]  = upcoming;
         session->push_json(a);
-    } else if (type == "reserve_gpu") {
-        // EXPECTATIONS §7 — soft exclusive-GPU
-        // hint. Bot asks the daemon to reserve
-        // a GPU for a long-running campaign
-        // (training run, eval sweep, etc.).
-        // Soft: scheduler adds a heavy placement
-        // penalty for the duration, but the GPU
-        // still takes overflow if nothing else
-        // can satisfy the request. Caller passes
-        // `gpu` (CUDA index) + `duration_s`
-        // (seconds); `duration_s = 0` clears
-        // any active reservation.
-        const int gpu_idx = j.value("gpu", -1);
-        const int dur_s   = j.value("duration_s", 0);
-        bool ok = false;
-        std::string reason;
-        if (gpu_idx < 0) {
-            reason = "missing gpu index";
-        } else if (!foxburrow::Gpus::initialised()) {
-            reason = "Gpus singleton not initialised";
-        } else {
-            try {
-                auto& g = foxburrow::Gpus::instance()[gpu_idx];
-                if (dur_s <= 0) {
-                    g.clear_reservation();
-                } else {
-                    g.set_reserved_until(
-                        std::chrono::steady_clock::now()
-                        + std::chrono::seconds(dur_s));
-                }
-                ok = true;
-            } catch (const std::exception& e) {
-                reason = e.what();
-            }
-        }
-        nlohmann::json a;
-        a["type"]       = "ack";
-        a["of"]         = "reserve_gpu";
-        a["gpu"]        = gpu_idx;
-        a["duration_s"] = dur_s;
-        a["ok"]         = ok;
-        if (!ok) a["reason"] = reason;
-        session->push_json(a);
     } else if (type == "result_ack") {
         // Bot confirms it received the binary
         // result intact. Daemon frees the bytes

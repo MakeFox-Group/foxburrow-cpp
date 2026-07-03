@@ -113,16 +113,6 @@ void Gpu::record_teardown() {
     last_teardown_at_ = std::chrono::steady_clock::now();
 }
 
-std::chrono::steady_clock::time_point Gpu::reserved_until() const {
-    std::lock_guard<std::mutex> lk(state_mu_);
-    return reserved_until_;
-}
-
-void Gpu::set_reserved_until(std::chrono::steady_clock::time_point t) {
-    std::lock_guard<std::mutex> lk(state_mu_);
-    reserved_until_ = t;
-}
-
 std::size_t Gpu::total_vram_bytes() const {
     return static_cast<std::size_t>(props_.totalGlobalMem);
 }

@@ -1123,19 +1123,27 @@ static bool bake_module_into(
 int bake_module_inplace(
     torch::nn::Module& module, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
-    torch::Device device)
+    torch::Device device,
+    std::size_t staging_budget)
 {
     torch::NoGradGuard nograd;
     int patched = 0;
+    int flushes = 0;
     std::size_t scratch = 0;
-    std::size_t free_b = 0, total_b = 0, staged_since_release = 0;
-    std::size_t budget = 1024ull * 1024 * 1024;
-    if (device.is_cuda()) {
+    std::size_t staged_since_release = 0;
+    // The caller passes the flush threshold (how many f32 bytes of per-module bake staging may accumulate
+    // before the caching allocator is released), derived from the VRAMRegistry's honest available headroom
+    // so the bake never stages into VRAM a concurrent stage has reserved. 0 = fall back to a self-contained
+    // cudaMemGetInfo free/2 (clamped 1..4 GiB) for callers without a ledger.
+    std::size_t budget = staging_budget;
+    if (budget == 0 && device.is_cuda()) {
         c10::cuda::CUDAGuard guard(device);
+        std::size_t free_b = 0, total_b = 0;
         (void)cudaMemGetInfo(&free_b, &total_b);
         budget = std::clamp<std::size_t>(free_b / 2,
                      1024ull * 1024 * 1024, 4096ull * 1024 * 1024);
     }
+    if (budget == 0) budget = 1024ull * 1024 * 1024;   // CPU / no-ledger floor
 
     // Merge one live tensor in place: running aliases the weight until ensure() stages a DETACHED f32 copy
     // (bake_module_into always ensure()s before any in-place op, so the live weight is only ever mutated by
@@ -1156,6 +1164,7 @@ int bake_module_inplace(
         if (device.is_cuda() && staged_since_release >= budget) {
             c10::cuda::CUDACachingAllocator::emptyCache();
             staged_since_release = 0;
+            ++flushes;
         }
     };
 
@@ -1173,6 +1182,8 @@ int bake_module_inplace(
             merge(ln ? ln->bias   : gn->bias,   name + ".bias",   /*is_wt=*/false, /*is_nw=*/false);
         }
     }
+    spdlog::debug("bake_module_inplace: {} modules merged, staging budget {:.0f} MiB → {} cache release(s)",
+                  patched, budget / (1024.0 * 1024.0), flushes);
     return patched;
 }
 

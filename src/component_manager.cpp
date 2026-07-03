@@ -477,13 +477,27 @@ SDXLUNet& ComponentManager::get_unet() {
                 // the resident denoise module. register_load (this same frame) tags the entry with
                 // baked_label(sig) + baked_evict_priority_ via pending_bake_sig_ (shorter lifespan).
                 if (!pending_bake_stack_.empty()) {
+                    // Ledger-honest, adaptive f32 staging budget: derive the bake's cache-flush threshold
+                    // from the registry's HONEST available headroom (respecting bytes concurrent stages have
+                    // reserved — never a raw cudaMemGetInfo poll that could race them), minus a safety
+                    // margin, and cap it so the transient peak stays modest on big cards. It scales DOWN
+                    // automatically on tight/shared cards (more frequent flushes — cheap) so the bake can't
+                    // OOM regardless of card size or LoRA count (the per-module walk already keeps the stack
+                    // itself off-VRAM). 0 → bake_module_inplace self-derives from cudaMemGetInfo.
+                    const std::size_t kMargin = 512ull * 1024 * 1024;
+                    const std::size_t kCap    = 2048ull * 1024 * 1024;
+                    const std::size_t avail   = registry_ ? registry_->available_bytes() : 0;
+                    const std::size_t budget  = (avail > kMargin)
+                        ? std::min<std::size_t>(avail - kMargin, kCap) : 0;
                     const auto b0 = std::chrono::steady_clock::now();
                     const int n = foxburrow::bake_module_inplace(
-                        *unet_, "lora_unet_", pending_bake_stack_, device_);
+                        *unet_, "lora_unet_", pending_bake_stack_, device_, budget);
                     const auto bms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - b0).count();
-                    spdlog::info("[{}] resident-baked {} UNet module(s) from {} LoRA(s) in {} ms (sig={})",
-                                 device_.str(), n, pending_bake_stack_.size(), bms, pending_bake_sig_);
+                    spdlog::info("[{}] resident-baked {} UNet module(s) from {} LoRA(s) in {} ms "
+                                 "(staging budget {:.0f} MiB, sig={})",
+                                 device_.str(), n, pending_bake_stack_.size(), bms,
+                                 budget / (1024.0 * 1024.0), pending_bake_sig_);
                 }
             },
             [this, life = life_]{

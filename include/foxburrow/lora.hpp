@@ -64,10 +64,16 @@ int clear_loras(torch::nn::Module& module);
 // apply_lora this DIRTIES the base weight, so switching LoRA sets requires reloading the clean UNet first.
 // Returns modules touched. Used by the GPU-resident bake path (bake into get_unet's live UNet on the
 // denoise card). `device` is the card the module already lives on.
+// `staging_budget` is the f32 bake-staging flush threshold in bytes: per-module f32 copies accumulate up
+// to this before the caching allocator is released, capping the bake's transient VRAM at ~budget + one
+// module. Pass the VRAMRegistry's honest available headroom (minus a safety margin) so the bake never
+// stages into VRAM a concurrent stage has reserved, and the peak scales with real free VRAM. 0 → the
+// function self-derives it from cudaMemGetInfo free/2 (clamped 1..4 GiB) for callers without a ledger.
 int bake_module_inplace(
     torch::nn::Module& module,
     const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
-    torch::Device device);
+    torch::Device device,
+    std::size_t staging_budget = 0);
 
 }  // namespace foxburrow

@@ -44,24 +44,40 @@ Job::Job(JobId id, JobKind kind, SchedulingClass sc)
 
 Job::~Job() = default;
 
-void Job::set_state(JobState s) {
-    const auto now = std::chrono::steady_clock::now();
-    switch (s) {
-        case JobState::Assigned:  timings_.assigned_at  = now; break;
-        case JobState::Running:   timings_.started_at   = now; break;
-        case JobState::Done:
-        case JobState::Failed:
-        case JobState::Cancelled: timings_.completed_at = now; break;
-        default: break;
+bool Job::set_state(JobState s) {
+    // D#6 terminal guard: a terminal state (Cancelled / Failed / Done) is FINAL. A bot cancel that lands
+    // during the scheduler's decompose→admit or place→assign window sets Cancelled under WorkQueue::mu_,
+    // while THIS transition to a live state (Running/Assigned) runs OUTSIDE that lock. The CAS below lets
+    // the cancel win — a terminal state is never overwritten by a live one — and the driver checks the
+    // return to skip the now-moot admit/push. Without it, set_state(Running/Assigned) would clobber
+    // Cancelled → the job runs after the bot already got JobCancelled (lost cancel / double-run).
+    JobState cur = state_.load(std::memory_order_acquire);
+    for (;;) {
+        if (cur == JobState::Cancelled || cur == JobState::Failed || cur == JobState::Done) {
+            // Already terminal: an idempotent re-store of the SAME terminal state is a harmless no-op
+            // (return true so callers like on_job_complete's set_state(Done) still see success); any
+            // OTHER target — especially a live one — is refused so a terminal job can't be resurrected.
+            return cur == s;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        switch (s) {
+            case JobState::Assigned:  timings_.assigned_at  = now; break;
+            case JobState::Running:   timings_.started_at   = now; break;
+            case JobState::Done:
+            case JobState::Failed:
+            case JobState::Cancelled: timings_.completed_at = now; break;
+            default: break;
+        }
+        // Release-store state_ LAST (the CAS IS the release): the timing writes above must be published
+        // to any thread (the WorkQueue reaper) that reads completed_at after an acquire-load of state().
+        // For atomic jobs set_state(Done) runs on the runner thread OUTSIDE WorkQueue::mu_, so without
+        // this ordering the reaper could observe state()==Done with a stale (epoch) completed_at, compute
+        // a huge age, and reap the job before on_job_complete publishes JobDone — losing the result and
+        // hanging the client. On CAS failure `cur` is reloaded and the loop re-checks the terminal guard.
+        if (state_.compare_exchange_weak(cur, s,
+                std::memory_order_release, std::memory_order_acquire))
+            return true;
     }
-    // Release-store state_ LAST: the timing writes above must be published to
-    // any thread (the WorkQueue reaper) that reads completed_at after an
-    // acquire-load of state(). For atomic jobs set_state(Done) runs on the
-    // runner thread OUTSIDE WorkQueue::mu_, so without this ordering the
-    // reaper could observe state()==Done with a stale (epoch) completed_at,
-    // compute a huge age, and reap the job before on_job_complete publishes
-    // JobDone — losing the result and hanging the client.
-    state_.store(s, std::memory_order_release);
 }
 
 void Job::set_progress(double pct) {

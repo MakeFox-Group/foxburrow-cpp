@@ -127,7 +127,11 @@ public:
 
     // State (atomic atomic — observable from any thread).
     JobState         state()        const { return state_.load(std::memory_order_acquire); }
-    void             set_state(JobState s);
+    // Returns true if the transition was applied (or is an idempotent no-op onto the same state),
+    // false if REFUSED because the job is already terminal (Cancelled/Failed/Done) — a terminal state
+    // is final and can never be overwritten by a live one (D#6). Callers moving a job to a LIVE state
+    // (Running/Assigned) check the return and skip the now-moot admit/push when it comes back false.
+    bool             set_state(JobState s);
     double           progress_pct() const { return progress_.load(std::memory_order_acquire); }
     void             set_progress(double pct);
     std::string      error_message() const;

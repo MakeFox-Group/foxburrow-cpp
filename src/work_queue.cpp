@@ -153,10 +153,23 @@ void WorkQueue::cancel(const JobId& id) {
     }
 }
 
-void WorkQueue::admit_stage_dag(const JobId& job_id,
+bool WorkQueue::admit_stage_dag(const JobId& job_id,
                                 std::vector<std::shared_ptr<Stage>> stages)
 {
     std::lock_guard lk(mu_);
+    // D#6: re-check the job's terminal state UNDER mu_ (cancel() also holds mu_, so this is race-free
+    // against it) — decompose() ran OUTSIDE the lock, so a bot cancel can have flipped the job to
+    // Cancelled in the meantime. Installing its stages + marking roots Ready here would run a cancelled
+    // job's DAG (and the caller's set_state(Running) would clobber Cancelled). Install nothing, signal
+    // the caller to skip the Running transition. cancel() already erased any stages_by_job_ index for it.
+    {
+        auto jit = jobs_.find(job_id);
+        if (jit != jobs_.end()) {
+            const JobState js = jit->second->state();
+            if (js == JobState::Cancelled || js == JobState::Failed || js == JobState::Done)
+                return false;
+        }
+    }
     // POSITIONAL IDENTITY: a stage's index in `stages` IS its identity. Mint each id as
     // job_id + "#" + index, then resolve every input/after OutputRef.producer_index → the producer's id.
     std::vector<StageId> index_to_id(stages.size());
@@ -208,6 +221,7 @@ void WorkQueue::admit_stage_dag(const JobId& job_id,
             if (bus_) bus_->publish(StageReady{s->id(), s->job_id()});
         }
     }
+    return true;
 }
 
 std::shared_ptr<Job> WorkQueue::get_job(const JobId& id) const {

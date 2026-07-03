@@ -311,11 +311,17 @@ void SchedulerDriver::loop() {
                 // (upscale / bgremove / caption) self-decompose into their single stage.
                 auto stages = gj ? pipe->decompose(*j, ctx)
                                  : j->decompose(ctx);
-                wq.admit_stage_dag(j->id(), std::move(stages));
-                // Job moves from Queued to Running once stages are
-                // admitted; the JobDone event fires when the final
-                // stage marks the Job done.
-                j->set_state(JobState::Running);
+                // D#6: decompose() ran outside the queue lock; admit_stage_dag re-checks the job's
+                // terminal state under mu_ and returns false (installing nothing) if a cancel landed in
+                // that window. Only promote to Running when the DAG was actually admitted — otherwise a
+                // cancelled composite would be clobbered back to Running with no live stages.
+                if (wq.admit_stage_dag(j->id(), std::move(stages))) {
+                    // Job moves from Queued to Running once stages are
+                    // admitted; the JobDone event fires when the final
+                    // stage marks the Job done. (set_state also refuses a
+                    // terminal→Running overwrite, so this is doubly safe.)
+                    j->set_state(JobState::Running);
+                }
             } catch (const std::exception& e) {
                 wq.on_job_failed(j->id(),
                     std::string("decompose failed: ") + e.what());
@@ -353,7 +359,14 @@ void SchedulerDriver::loop() {
         for (auto& j : atomic_pending) {
             auto decision = scheduler_.place(*j);
             if (auto* p = std::get_if<Placement>(&decision)) {
-                j->set_state(JobState::Assigned);
+                // D#6: place() ran outside the queue lock — a cancel can have flipped this job to
+                // Cancelled meanwhile. set_state refuses a terminal→Assigned overwrite; if it comes back
+                // false the job was cancelled, so do NOT publish JobAssigned or push it to a runner (that
+                // would run + deliver a job the bot already got JobCancelled for).
+                if (!j->set_state(JobState::Assigned)) {
+                    spdlog::debug("scheduler: job {} cancelled during placement — skipping assign", j->id());
+                    continue;
+                }
                 events_.publish(JobAssigned{j->id(), p->gpu_index});
                 if (p->gpu_index >= 0
                     && p->gpu_index < static_cast<int>(runners_.size())) {
@@ -548,12 +561,8 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 in_flight.fetch_add(1, std::memory_order_acq_rel);
                 s->set_state(StageState::Assigned);   // leaves ready_stages() — not lost, not re-dispatched
                 std::shared_ptr<Stage> ps = s;
-                spdlog::warn("[JOBTRACE] prep dispatch: job={} stage={} lane={}",
-                             ps->job_id(), ps->op_tag(), is_load ? "cpu_load" : "cpu_bake");
                 std::thread([this, ps, is_load] {
                     run_prep_on_cpu(ps);
-                    spdlog::warn("[JOBTRACE] prep DONE: job={} stage={} lane={}",
-                                 ps->job_id(), ps->op_tag(), is_load ? "cpu_load" : "cpu_bake");
                     (is_load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
                     wake();
                 }).detach();
@@ -593,16 +602,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         auto decision = scheduler_.place(*ps.stage);
         auto* pl = std::get_if<Placement>(&decision);
         if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) {
-            // [JOBTRACE] TEMP DEBUG: a pooled (head/denoise) stage that place() keeps rejecting stays
-            // Pooled and is retried EVERY tick with NO log — so a job stalls invisibly at its last
-            // completed stage (the bot shows "Maltose · CPU" forever). Surface WHY: the reject text and
-            // whether it's transient (busy, will clear) vs structural (never placeable → should fail out).
-            if (auto* rj = std::get_if<RejectReason>(&decision))
-                spdlog::warn("[JOBTRACE] pooled stage NOT placed: job={} stage={} reject='{}' transient={}",
-                             ps.job_id, ps.stage->op_tag(), rj->text, rj->transient);
-            else
-                spdlog::warn("[JOBTRACE] pooled stage NOT placed: job={} stage={} (Placement with bad gpu_index)",
-                             ps.job_id, ps.stage->op_tag());
+            // A pooled (head/denoise) stage that place() keeps rejecting stays Pooled and is re-evaluated
+            // next tick (transient reject: best GPU busy). A structural reject would eventually fail out
+            // via the stall watchdog; nothing to do here but leave it pooled for the next tick.
             continue;
         }
         const int g = pl->gpu_index;

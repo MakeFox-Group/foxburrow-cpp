@@ -62,7 +62,10 @@ public:
     void cancel(const JobId& id);
 
     // ------- Stage admission (called by StageDecomposer::decompose) -------
-    void admit_stage_dag(const JobId& job_id,
+    // Returns false WITHOUT installing anything if the job went terminal (a cancel landed during the
+    // out-of-lock decompose() that precedes this call) — the caller then skips set_state(Running) so a
+    // cancelled composite is never resurrected + its stages never run (D#6). Returns true on success.
+    bool admit_stage_dag(const JobId& job_id,
                          std::vector<std::shared_ptr<Stage>> stages);
 
     // ------- Lookups -------

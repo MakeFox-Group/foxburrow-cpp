@@ -1043,8 +1043,14 @@ void ws_push_result_ready(WSSession& session,
     meta["kind"]   = std::string(foxburrow::to_string(j->kind()));
     const auto state = j->state();
     if (state == foxburrow::JobState::Failed) {
+        const std::string err = j->error_message();
         meta["ok"]    = false;
-        meta["error"] = j->error_message();
+        meta["error"] = err;
+        // E#32: carry error_class on result_ready too (job_event{failed} already does). The bot's
+        // GpuFault branch on the result path was otherwise dead — a result_ready-first failure (no
+        // preceding job_event) would classify as retryable and never trip burrow-down. Derived from the
+        // message the same way on_job_failed classifies it, so both wires agree.
+        meta["error_class"] = std::string(foxburrow::to_string(foxburrow::classify_error(err)));
         session.push_json(meta);
         return;
     }

@@ -4,7 +4,10 @@
 
 #include <torch/torch.h>
 
+#include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace foxburrow {
 
@@ -52,5 +55,19 @@ int apply_lora_clip_g(torch::nn::Module& module,
 // the base weight is untouched). Returns the number of factors cleared.
 // Call before applying a new LoRA set and from the residency eviction hook.
 int clear_loras(torch::nn::Module& module);
+
+// Bake `stack` IN-PLACE into an already-resident device module tree (W+=Δ merged straight into each
+// module's live device weight), so the baked module IS the resident denoise module — no host Weights bag,
+// no D2H/H2D round-trip (unlike bake_component_gpu). Numerically identical to the off-card bake (same
+// per-module f32 stage + reconstruct_lora + bf16 downcast) with the same emptyCache VRAM discipline, so it
+// merges any number of LoRAs in one module walk without holding them all resident. UNLIKE at-output
+// apply_lora this DIRTIES the base weight, so switching LoRA sets requires reloading the clean UNet first.
+// Returns modules touched. Used by the GPU-resident bake path (bake into get_unet's live UNet on the
+// denoise card). `device` is the card the module already lives on.
+int bake_module_inplace(
+    torch::nn::Module& module,
+    const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
+    torch::Device device);
 
 }  // namespace foxburrow

@@ -1460,13 +1460,24 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         // inline and prep-stage bake paths can't diverge on payloads / embedded-VAE choice).
         Cache<SDXLCheckpoint>::Loader clean_loader =
             make_clean_sdxl_loader(base_path, target_dtype, want_embedded_vae);
-        if (!req.resolved_loras.empty()) {
-            // Baked path via the shared helper. For an inline gen the bake runs here on w->device; for a
-            // baked-LoRA job the off-GPU prep stage already warmed this EXACT key on the CPU bake lane, so
-            // this is a cache hit.
+        if (!req.resolved_loras.empty() && foxburrow::bake_on_gpu()) {
+            // GPU-RESIDENT bake: bind the CLEAN checkpoint and stage the stack to be merged W+=Δ straight
+            // into the resident device UNet in get_unet, on the DENOISE card (get_unet is lazy — only the
+            // denoise stage calls it — so bake + denoise co-locate naturally, with no host Weights bag and
+            // no D2H/H2D round-trip). resolved_loras is KEPT so CLIP LoRAs still apply at-output in
+            // encode_prompts_only (the content-shared text encoders are NOT baked in place); the pipeline
+            // skips the at-output UNet apply via ComponentManager::has_pending_bake() so the merged deltas
+            // are never doubled.
+            bundle.sdxl_ckpt          = ckpt_cache->get_or_load(base_path, clean_loader);
+            bundle.pending_bake_stack = req.resolved_loras;
+            bundle.pending_bake_sig   = canonical_stack_sig(req.loras);
+        } else if (!req.resolved_loras.empty()) {
+            // CPU host bake (unchanged): a whole baked SDXLCheckpoint variant, cached host-side. For an
+            // inline gen the bake runs here on w->device; for a baked-LoRA job the off-GPU prep stage
+            // already warmed this EXACT key on the CPU bake lane, so this is a cache hit. Deltas are
+            // pre-merged into the variant → the pipeline must NOT re-apply them at-output.
             bundle.sdxl_ckpt = bake_sdxl_variant(
                 base_path, clean_loader, req.resolved_loras, req.loras, w->device);
-            // Deltas are pre-merged into this variant → the pipeline must NOT re-apply them at-output.
             req.resolved_loras.clear();
         } else {
             bundle.sdxl_ckpt = ckpt_cache->get_or_load(base_path, clean_loader);

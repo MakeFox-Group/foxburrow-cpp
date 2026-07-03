@@ -346,7 +346,13 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
     // BAKED variant: tag the residency with the stack-encoded label (so the
     // scheduler's residency bonus only rewards same-stack jobs) and a lower
     // evict priority (evicted before clean checkpoints — low reuse value).
-    if (sdxl_ckpt_ && !sdxl_ckpt_->baked_lora_sig.empty()) {
+    // Two sources: a host-bag baked SDXLCheckpoint (baked_lora_sig set, cpu path)
+    // OR a GPU-RESIDENT in-place bake merged straight into unet_ (pending_bake_sig_,
+    // gpu path — the CM binds the CLEAN checkpoint so baked_lora_sig is empty).
+    if (std::string(subkind) == "unet" && !pending_bake_sig_.empty()) {
+        e.label          = baked_label(label_, pending_bake_sig_);
+        e.evict_priority = baked_evict_priority_;
+    } else if (sdxl_ckpt_ && !sdxl_ckpt_->baked_lora_sig.empty()) {
         e.label          = baked_label(label_, sdxl_ckpt_->baked_lora_sig);
         e.evict_priority = baked_evict_priority_;
     }
@@ -444,6 +450,15 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
 }
 
 SDXLUNet& ComponentManager::get_unet() {
+    // GPU-RESIDENT bake: if the stack pending for this request differs from what is currently merged into
+    // the resident unet_ (a different LoRA set, or clean vs baked), the resident weights are dirty for this
+    // job — drop them so the block below reloads the CLEAN UNet and re-bakes. A matching sig reuses the
+    // resident baked UNet with NO reload and NO re-bake (the whole point of keeping it resident + tracked).
+    if (unet_loaded_ && pending_bake_sig_ != unet_baked_sig_) {
+        spdlog::info("[{}] UNet bake sig changed ('{}' -> '{}') — reloading clean + rebaking",
+                     device_.str(), unet_baked_sig_, pending_bake_sig_);
+        unload_unet();
+    }
     if (!unet_loaded_) {
         const auto t0 = std::chrono::steady_clock::now();
         spdlog::info("[{}] loading UNet ({})", device_.str(), label_);
@@ -457,6 +472,19 @@ SDXLUNet& ComponentManager::get_unet() {
                 }
                 load_module_from_weights(unet_, sdxl_ckpt_->unet,
                                          device_, inference_dtype_, "UNet");
+                // GPU-RESIDENT LoRA bake: merge the pending stack W+=Δ straight into the freshly-loaded
+                // CLEAN UNet, on THIS card. No host Weights bag, no D2H/H2D round-trip — the baked UNet IS
+                // the resident denoise module. register_load (this same frame) tags the entry with
+                // baked_label(sig) + baked_evict_priority_ via pending_bake_sig_ (shorter lifespan).
+                if (!pending_bake_stack_.empty()) {
+                    const auto b0 = std::chrono::steady_clock::now();
+                    const int n = foxburrow::bake_module_inplace(
+                        *unet_, "lora_unet_", pending_bake_stack_, device_);
+                    const auto bms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - b0).count();
+                    spdlog::info("[{}] resident-baked {} UNet module(s) from {} LoRA(s) in {} ms (sig={})",
+                                 device_.str(), n, pending_bake_stack_.size(), bms, pending_bake_sig_);
+                }
             },
             [this, life = life_]{
                 std::lock_guard<std::mutex> lk(life->m);
@@ -465,10 +493,12 @@ SDXLUNet& ComponentManager::get_unet() {
                     spdlog::info("[{}] unloading UNet ({})", device_.str(), label_);
                     unet_ = SDXLUNet(nullptr);
                     unet_loaded_ = false;
+                    unet_baked_sig_.clear();   // resident bake is gone with the module
                     tok_unet_ = VRAMRegistry::kInvalidToken;
                 }
             },
             [this]{ return resident_module_bytes(*unet_, device_); });
+        unet_baked_sig_ = pending_bake_sig_;   // record what is now merged into the resident unet_
         unet_loaded_ = true;
         if (spdlog::should_log(spdlog::level::info)) {
             // Skip the param walk unless info logging is on (see CLIP-L note).

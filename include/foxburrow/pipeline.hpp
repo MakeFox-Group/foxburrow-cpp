@@ -273,6 +273,11 @@ public:
         std::shared_ptr<SafetensorsFile>        vae;           // ZImage/Flux2 VAE — OR — SDXL standalone override
         std::shared_ptr<SafetensorsFile>        text_encoder;  // ZImage/Flux2 only
         std::shared_ptr<const SDXLCheckpoint>   sdxl_ckpt;     // SDXL only; const is load-bearing
+        // GPU-RESIDENT bake (bake_backend=gpu): the LoRA stack (+ canonical sig) to merge W+=Δ straight
+        // into the resident device UNet in get_unet, on the denoise card — no host bag, no D2H/H2D
+        // round-trip. Empty = clean UNet (no LoRAs) or a cpu-baked variant already folded into sdxl_ckpt.
+        std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> pending_bake_stack;
+        std::string                             pending_bake_sig;
     };
     virtual void set_bundle(Bundle bundle) = 0;
 

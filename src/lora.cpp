@@ -1109,6 +1109,73 @@ static bool bake_module_into(
     return touched;
 }
 
+// Bake `stack` IN-PLACE into an already-resident device module tree (SDXL UNet / CLIP-L). Walks the live
+// module tree exactly like apply_lora, but instead of pushing at-output factors it MERGES the delta
+// straight into each module's live device weight (W+=Δ) via the shared bake_module_into helper — so the
+// baked module IS the resident denoise module: no host Weights bag, no D2H, no re-H2D (the ~5s round-trip
+// bake_component_gpu pays is gone). Accuracy + math are identical to bake_component_gpu (same per-module
+// lazy f32 stage → reconstruct_lora → bf16 downcast), and it mirrors that path's VRAM discipline: each
+// touched module's f32 staging is dropped and the caching allocator released once the staged f32 bytes
+// exceed ~half the free VRAM, so a broad stack (union of targets ≈ the whole UNet) never grows to the
+// whole UNet in f32. The transient is bounded to ~one module regardless of stack size, so 20+ LoRAs merge
+// in a SINGLE module walk without ever holding them all resident. Returns modules touched. GPU-resident
+// bake path: called from ComponentManager on the denoise card's live UNet.
+int bake_module_inplace(
+    torch::nn::Module& module, const std::string& prefix,
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
+    torch::Device device)
+{
+    torch::NoGradGuard nograd;
+    int patched = 0;
+    std::size_t scratch = 0;
+    std::size_t free_b = 0, total_b = 0, staged_since_release = 0;
+    std::size_t budget = 1024ull * 1024 * 1024;
+    if (device.is_cuda()) {
+        c10::cuda::CUDAGuard guard(device);
+        (void)cudaMemGetInfo(&free_b, &total_b);
+        budget = std::clamp<std::size_t>(free_b / 2,
+                     1024ull * 1024 * 1024, 4096ull * 1024 * 1024);
+    }
+
+    // Merge one live tensor in place: running aliases the weight until ensure() stages a DETACHED f32 copy
+    // (bake_module_into always ensure()s before any in-place op, so the live weight is only ever mutated by
+    // our explicit copy_ below — never corrupted mid-merge). On a match, downcast the f32 result back into
+    // the live device weight (no D2H — it stays on-card).
+    auto merge = [&](torch::Tensor& w, const std::string& key, bool is_wt, bool is_nw) {
+        if (!w.defined()) return;
+        torch::Tensor running = w;
+        bool staged = false;
+        auto ensure = [&]{ if (!staged) { running = w.to(torch::kFloat32); staged = true; } };
+        const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch, ensure);
+        if (touched && staged) {
+            w.copy_(running.to(w.scalar_type()));
+            ++patched;
+            staged_since_release += static_cast<std::size_t>(running.numel()) * sizeof(float);
+        }
+        running = torch::Tensor();
+        if (device.is_cuda() && staged_since_release >= budget) {
+            c10::cuda::CUDACachingAllocator::emptyCache();
+            staged_since_release = 0;
+        }
+    };
+
+    for (auto& kv : module.named_modules(/*name_prefix=*/std::string(), /*recurse=*/true)) {
+        auto* lin = dynamic_cast<foxburrow::nn::LinearImpl*>(kv.value().get());
+        auto* cv  = dynamic_cast<foxburrow::nn::Conv2dImpl*>(kv.value().get());
+        auto* ln  = dynamic_cast<foxburrow::nn::LayerNormImpl*>(kv.value().get());
+        auto* gn  = dynamic_cast<foxburrow::nn::GroupNormImpl*>(kv.value().get());
+        if (!lin && !cv && !ln && !gn) continue;
+        const std::string& name = kv.key();
+        if (lin || cv) {
+            merge(lin ? lin->weight : cv->weight, name + ".weight", /*is_wt=*/true, /*is_nw=*/false);
+        } else {   // LayerNorm / GroupNorm: affine weight (w_norm) + bias (b_norm), no matmul fold
+            merge(ln ? ln->weight : gn->weight, name + ".weight", /*is_wt=*/false, /*is_nw=*/true);
+            merge(ln ? ln->bias   : gn->bias,   name + ".bias",   /*is_wt=*/false, /*is_nw=*/false);
+        }
+    }
+    return patched;
+}
+
 // CPU-parallel fallback (used if the GPU bulk bake OOMs).
 static Weights bake_component_cpu(
     const Weights& clean, const std::string& prefix,
@@ -1208,6 +1275,7 @@ static Weights bake_component_gpu(
     const std::size_t budget = std::clamp<std::size_t>(free_b / 2,
                                    1024ull * 1024 * 1024, 4096ull * 1024 * 1024);
     std::size_t staged_since_release = 0;
+    unsigned long long l_stage = 0;   // H2D (ensure) + D2H (pull-back) device-transfer time → stage bucket
 
     for (std::size_t i = 0; i < keys.size(); ++i) {
         const std::string& key = keys[i];
@@ -1220,16 +1288,20 @@ static Weights bake_component_gpu(
         const bool is_nw = is_w && t0.dim() == 1;
         if (!is_wt && !is_nw && !is_b) { out[i] = t0; continue; }
         // running starts as the shared host bf16 tensor; ensure() stages it to the card (bf16 H2D → f32
-        // upcast on-device) the first time a LoRA lands, so untouched modules never leave host.
+        // upcast on-device) the first time a LoRA lands, so untouched modules never leave host. Time the
+        // H2D (blocking for a pageable host tensor) into the stage/transfer bucket.
         torch::Tensor running = t0;
         bool staged = false;
-        auto ensure = [&]{ if (!staged) { running = t0.to(device).to(torch::kFloat32); staged = true; } };
+        auto ensure = [&]{ if (!staged) { auto _hs = std::chrono::steady_clock::now();
+                                          running = t0.to(device).to(torch::kFloat32);
+                                          l_stage += ns_elapsed(_hs); staged = true; } };
         const bool touched = bake_module_into(running, key, prefix, stack, is_wt, is_nw, scratch, ensure);
         if (!touched) { out[i] = t0; continue; }
-        // Pull back to host: downcast to the original dtype on-card (halves the D2H), then the blocking
-        // D2H copy (contiguous for the cache).
+        // Pull back to host: downcast on-card (halves the D2H), then the blocking D2H copy (→ transfer).
         staged_since_release += static_cast<std::size_t>(running.numel()) * sizeof(float);
+        auto _ds = std::chrono::steady_clock::now();
         out[i] = running.to(t0.scalar_type()).to(torch::kCPU).contiguous();
+        l_stage += ns_elapsed(_ds);
         running = torch::Tensor();   // drop the GPU f32 now so the release below can reclaim it
         if (staged_since_release >= budget) {
             c10::cuda::CUDACachingAllocator::emptyCache();
@@ -1238,6 +1310,7 @@ static Weights bake_component_gpu(
     }
     g_bake_stats.read_ns    += g_tl_bake.read_ns;         // fold this bake's buckets (single-threaded path)
     g_bake_stats.compute_ns += g_tl_bake.compute_ns;
+    g_bake_stats.stage_ns   += l_stage;                   // H2D + D2H device transfers (GPU path)
     g_bake_stats.thread_ns  += ns_elapsed(_w0);
     g_tl_bake = {};
     for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
@@ -1390,11 +1463,14 @@ SDXLCheckpoint bake_loras_into_weights(
     // the per-tensor reads inside the multi-threaded bake_component are interleaved across worker threads
     // with async H2D, so they can't be timed there. A cold file pays its disk read here; a warm file is a
     // fast RAM read; an already-resident/pinned file is a no-op. The bake's reads below then run warm.
+    double prefetch_ms = 0.0;   // upfront file-load (LOAD_LORA) — surfaced in the breakdown below
     {
         const auto r0 = std::chrono::steady_clock::now();
         for (const auto& sf : stack) if (sf.first) sf.first->prefetch_data();
-        foxburrow::add_lora_read_us(std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - r0).count());
+        const auto rus = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - r0).count();
+        prefetch_ms = static_cast<double>(rus) / 1000.0;
+        foxburrow::add_lora_read_us(rus);
     }
     // Force torch's intra-op pool to 1 for the bake so our inter-op worker threads don't each spawn an
     // intra-op pool (N×N thrash). Ref-counted across concurrent bakes on the bounded CPU lane (see guard).
@@ -1421,16 +1497,16 @@ SDXLCheckpoint bake_loras_into_weights(
     spdlog::info("lora-bake: baked {} LoRA(s) into '{}' on {} ({}) in {:.0f}ms (sig={})",
                  stack.size(), clean.unet.label(), device.str(), used_gpu ? "GPU" : "CPU",
                  ms, stack_signature);
-    // Phase breakdown (unet + clip_l; clip_g excluded — small): shows WHERE a slow / low-core host spends
-    // the bake. read = LoRA-factor materialize, compute = reconstruct Δ + W += Δ math, stage = base-weight
-    // bf16↔f32 casts. Σthread = summed worker wall; par = Σthread/wall ≈ effective parallelism (→1 means
-    // core-bound, the reason low-core prod is slow).
+    // Phase breakdown (unet + clip_l; clip_g excluded — small). fileLoad = upfront prefetch of the LoRA
+    // files; read = per-module factor materialize; compute = reconstruct Δ + W += Δ math; stage = the
+    // base-weight bf16↔f32 casts (CPU path) OR the H2D+D2H device transfers (GPU path). Σthread = summed
+    // worker wall; par = Σthread/wall ≈ effective parallelism (→1 = core-bound, why low-core prod is slow).
     constexpr double kNsToMs = 1e-6;
     const auto& bs = g_bake_stats;
-    spdlog::info("lora-bake breakdown: read={:.0f}ms compute={:.0f}ms stage={:.0f}ms | Sthread={:.0f}ms "
-                 "par={:.1f}x | touched={}/{} modules",
-                 bs.read_ns.load()    * kNsToMs, bs.compute_ns.load() * kNsToMs,
-                 bs.stage_ns.load()   * kNsToMs, bs.thread_ns.load()  * kNsToMs,
+    spdlog::info("lora-bake breakdown: fileLoad={:.0f}ms read={:.0f}ms compute={:.0f}ms "
+                 "stage({})={:.0f}ms | Sthread={:.0f}ms par={:.1f}x | touched={}/{} modules",
+                 prefetch_ms, bs.read_ns.load() * kNsToMs, bs.compute_ns.load() * kNsToMs,
+                 used_gpu ? "xfer" : "cast", bs.stage_ns.load() * kNsToMs, bs.thread_ns.load() * kNsToMs,
                  ms > 0.0 ? (bs.thread_ns.load() * kNsToMs) / ms : 0.0,
                  bs.touched.load(), bs.modules.load());
     return baked;

@@ -647,9 +647,14 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                       || (neg_sched0.size() > 1);
     }
 
+    // resolved_loras being non-empty no longer blocks the pre fast-path: the SdxlTextEncodeStage's
+    // encode_prompts_only already applied the CLIP LoRAs at-output into `pre` (GPU-resident bake keeps
+    // resolved_loras populated precisely so CLIP is applied there — only the UNet is baked in place). So a
+    // valid `pre` already carries this request's exact CLIP LoRA stack; re-encoding locally would just drop
+    // it (the local encode block applies no LoRAs). Regional/advanced-cond paths still re-encode (guarded
+    // below) and would need a local CLIP apply for LoRAs — not exercised by the simple denoise path.
     const bool can_use_pre = pre && pre->valid()
         && !detect_regional_keywords(req.positive_prompt)
-        && req.resolved_loras.empty()
         && !advanced_cond;
     CLIPLEncoder* clip_l_ptr = nullptr;
     CLIPGEncoder* clip_g_ptr = nullptr;
@@ -1861,9 +1866,10 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                                  /*batch=*/1, /*hires=*/true),
                 {ComponentKind::UNet});
             (void)mgr.get_unet();   // rebind the lambda's UNet reference
-            // Re-apply LoRAs onto the reloaded UNet (the unload/reload cycle
-            // lost the prior in-place patch).
-            if (use_esrgan) {
+            // Re-apply LoRAs onto the reloaded UNet (the unload/reload cycle lost the prior in-place patch).
+            // SKIP when GPU-resident baking: the get_unet() above already reloaded the CLEAN UNet and
+            // re-merged the stack W+=Δ in place, so applying them again at-output would double them.
+            if (use_esrgan && !mgr.has_pending_bake()) {
                 foxburrow::clear_loras(*unet);  // no stacking onto a reused UNet
                 for (const auto& [lfile, lscale] : req.resolved_loras) {
                     if (!lfile) continue;
@@ -2196,11 +2202,15 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                          /*batch=*/N, /*hires=*/false),
         {ComponentKind::UNet});
     auto& unet = mgr.get_unet();
-    foxburrow::clear_loras(*unet);  // apply exactly this batch's set
-    for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
-        if (!lfile) continue;
-        int n = apply_lora(*unet, *lfile, "lora_unet_", lscale);
-        spdlog::info("[batch] lora: applied {} UNet params (scale={:.2f})", n, lscale);
+    // SKIP the at-output UNet apply under GPU-resident baking: get_unet() above already merged this stack
+    // W+=Δ into the resident UNet, so applying it again at-output would double the deltas.
+    if (!mgr.has_pending_bake()) {
+        foxburrow::clear_loras(*unet);  // apply exactly this batch's set
+        for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
+            if (!lfile) continue;
+            int n = apply_lora(*unet, *lfile, "lora_unet_", lscale);
+            spdlog::info("[batch] lora: applied {} UNet params (scale={:.2f})", n, lscale);
+        }
     }
 
     // Per-sample CFG scales broadcast to [N, 1, 1, 1].
@@ -2360,6 +2370,11 @@ void SDXLPipeline::set_bundle(Bundle bundle) {
             "populate bundle.sdxl_ckpt via sdxl_checkpoint_cache().get_or_load)");
     }
     mgr_.set_sdxl_checkpoint(std::move(bundle.sdxl_ckpt));
+    // GPU-RESIDENT bake: hand the LoRA stack + sig to the CM so get_unet merges it W+=Δ into the resident
+    // UNet on the denoise card (order matters: set AFTER set_sdxl_checkpoint, which may have kept the
+    // resident unet_ when rebinding the same clean checkpoint — get_unet then compares this sig against
+    // what's currently baked in and reloads+rebakes only on a mismatch). Empty for clean / cpu-baked jobs.
+    mgr_.set_pending_bake(std::move(bundle.pending_bake_stack), std::move(bundle.pending_bake_sig));
     // bundle.vae is optional — null means "use the VAE embedded in the
     // checkpoint", non-null means a standalone VAE file (e.g.
     // sdxl-vae-fp16-fix) supplied by the dispatcher per request.

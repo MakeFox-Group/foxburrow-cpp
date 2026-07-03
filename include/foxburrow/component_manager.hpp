@@ -225,6 +225,22 @@ public:
     // caches.sdxl_baked_evict_priority by the dispatcher.
     void set_baked_evict_priority(double p) { baked_evict_priority_ = p; }
 
+    // GPU-RESIDENT bake: stage the LoRA `stack` (+ its canonical `sig`) to be merged W+=Δ into the
+    // resident device UNet the next time get_unet (re)loads it — so the bake happens on the denoise card
+    // with no host round-trip. Empty stack/sig = clean UNet (no bake). If the new sig differs from what is
+    // currently merged into the resident unet_, get_unet reloads the clean UNet and re-bakes.
+    void set_pending_bake(
+        std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
+        std::string sig) {
+        pending_bake_stack_ = std::move(stack);
+        pending_bake_sig_   = std::move(sig);
+    }
+
+    // True when a GPU-resident UNet bake is in effect for this request (the LoRA stack is merged W+=Δ into
+    // the resident unet_ by get_unet). The pipeline uses this to SKIP the at-output UNet LoRA apply — the
+    // deltas are already in the weights, so applying them again at-output would double them.
+    bool has_pending_bake() const { return !pending_bake_sig_.empty(); }
+
 private:
     // Measure cudaMemGetInfo deltas around `load_fn`, register the freshly-
     // loaded component with the registry, return the assigned token.
@@ -258,6 +274,15 @@ private:
     std::optional<c10::ScalarType>   vae_dtype_override_;
     std::string label_;   // e.g. checkpoint short-name
     double baked_evict_priority_ = 1.0;   // <1.0 → baked variants evict first
+
+    // GPU-RESIDENT LoRA bake state (bake_backend=gpu). Instead of baking into a host Weights bag and
+    // re-H2D'ing it (the round-trip), the LoRA stack is merged W+=Δ straight into the resident device UNet
+    // in get_unet, on the denoise card. The CM binds the CLEAN checkpoint and records here what stack is
+    // pending (to bake on the next unet load) and what is currently merged into the resident unet_, so a
+    // repeat same-stack request REUSES the resident baked UNet and a different stack reloads clean + rebakes.
+    std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> pending_bake_stack_;
+    std::string pending_bake_sig_;   // sig to bake into unet_ on next (re)load ("" = clean, no bake)
+    std::string unet_baked_sig_;     // sig currently merged into the resident unet_ ("" = clean)
 
     // Module holders. Null when unloaded; populated by get_*(). VAE no
     // longer lives here — it's served by the global VAECache (whether

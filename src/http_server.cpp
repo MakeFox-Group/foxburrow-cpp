@@ -573,15 +573,6 @@ public:
         for (auto& s : sinks) s->push_text(frame);
     }
 
-    // Same fanout but for a binary blob (e.g. server-pushed image bytes).
-    // Used by point-to-point result_ready delivery via lookup_submitter
-    // rather than topic broadcast — callers pass a single session.
-    static void send_binary_to(const std::shared_ptr<WSSession>& s,
-                               std::string bytes)
-    {
-        s->push_binary(std::move(bytes));
-    }
-
     // Track which session submitted which job (and the client's req_id),
     // so when the job completes we can deliver the result point-to-point
     // back to that specific session. HTTP-submitted jobs never register,
@@ -3120,17 +3111,6 @@ void handle_one_request(
                         // immediately, not just on the next status_update.
                         // Same shape as status_update's gpus[].
                         welcome["gpus"] = build_gpus_json(dispatcher);
-                        // PULL/CREDIT reconcile-on-restart: report the highest
-                        // attempt-epoch gen this burrow is currently fencing, so a
-                        // restarted bot re-seeds its pool gen strictly above the
-                        // fleet's in-flight epochs (no collision, no lease-wait churn).
-                        {
-                            std::uint32_t mg = 0;
-                            std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-                            for (const auto& kv : g_claim_fence)
-                                if (kv.second.gen > mg) mg = kv.second.gen;
-                            welcome["max_attempt_gen"] = mg;
-                        }
                         // RESTART RECONCILIATION (steady-state resilience, not a
                         // one-time migration): report the jobs this burrow is
                         // currently running so a RESTARTED BOT re-attaches to live

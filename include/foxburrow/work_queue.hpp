@@ -70,7 +70,6 @@ public:
 
     // ------- Lookups -------
     std::shared_ptr<Job>   get_job(const JobId& id) const;
-    std::shared_ptr<Stage> get_stage(const StageId& id) const;
     int                    stage_exec_gpu(const StageId& id) const;  // GPU a stage ran on; -1 if unknown
 
     // All known jobs (admin / status endpoints). Optional filters: any
@@ -140,7 +139,6 @@ public:
 
     // Stats (for /api/v1/status).
     std::size_t job_count() const;
-    std::size_t stage_count() const;
 
     // Liveness: the ids of every job the daemon STILL OWNS (non-terminal — Queued/Accepted/Running). The
     // status_update carries this so the bot renews each owned job's lease: a long render the daemon is

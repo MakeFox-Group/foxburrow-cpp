@@ -230,12 +230,6 @@ std::shared_ptr<Job> WorkQueue::get_job(const JobId& id) const {
     return it == jobs_.end() ? nullptr : it->second;
 }
 
-std::shared_ptr<Stage> WorkQueue::get_stage(const StageId& id) const {
-    std::lock_guard lk(mu_);
-    auto it = stages_.find(id);
-    return it == stages_.end() ? nullptr : it->second.stage;
-}
-
 std::vector<std::shared_ptr<Job>> WorkQueue::list_jobs(
     std::optional<JobState> state_filter,
     std::optional<JobKind>  kind_filter) const
@@ -750,11 +744,6 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
 std::size_t WorkQueue::job_count() const {
     std::lock_guard lk(mu_);
     return jobs_.size();
-}
-
-std::size_t WorkQueue::stage_count() const {
-    std::lock_guard lk(mu_);
-    return stages_.size();
 }
 
 std::vector<JobId> WorkQueue::active_job_ids() const {

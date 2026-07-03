@@ -1182,6 +1182,13 @@ int bake_module_inplace(
             merge(ln ? ln->bias   : gn->bias,   name + ".bias",   /*is_wt=*/false, /*is_nw=*/false);
         }
     }
+    // Release the f32 staging accumulated since the last budget-triggered flush, so the bake leaves no
+    // retained transient behind (matters most on the tightest cards, where the tail can be well under budget
+    // yet still ~hundreds of MiB the resident baked UNet must now share the card with).
+    if (device.is_cuda() && staged_since_release > 0) {
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        ++flushes;
+    }
     spdlog::debug("bake_module_inplace: {} modules merged, staging budget {:.0f} MiB → {} cache release(s)",
                   patched, budget / (1024.0 * 1024.0), flushes);
     return patched;

@@ -664,6 +664,27 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
         clip_l_ptr = &mgr.get_clip_l();
         clip_g_ptr = &mgr.get_clip_g();
+        // GPU-RESIDENT bake keeps req.resolved_loras (only the UNet is baked; the clean checkpoint's CLIP
+        // is unbaked), on the contract that CLIP LoRAs apply at-output. That normally happens in
+        // encode_prompts_only and rides in via `pre` — but regional / advanced-cond prompts force this
+        // LOCAL re-encode (can_use_pre=false), and without this block the local encode would use CLEAN CLIP
+        // and silently drop the CLIP-side LoRA contribution. Apply the stack at-output now, before any local
+        // encode below (covers regional + advanced-cond + plain fallback). clear_loras first so a shared
+        // cached CLIP module never carries a prior request's factors. (cpu-bake clears resolved_loras, so
+        // this is a no-op there; the UNet at-output apply stays skipped via has_pending_bake().)
+        if (!req.resolved_loras.empty()) {
+            foxburrow::clear_loras(**clip_l_ptr);   // ptr -> holder -> Impl& (torch::nn::Module&)
+            foxburrow::clear_loras(**clip_g_ptr);
+            int nl = 0, ng = 0;
+            for (const auto& [lfile, lscale] : req.resolved_loras) {
+                if (!lfile) continue;
+                nl += apply_lora(**clip_l_ptr, *lfile, "lora_te1_text_model_", lscale);
+                ng += apply_lora_clip_g(**clip_g_ptr, *lfile, lscale);
+            }
+            spdlog::info("sdxl: applied CLIP LoRAs at-output for local encode (te1={} + te2={} modules, "
+                         "{} lora(s)) — gpu-resident bake / regional / advanced-cond path", nl, ng,
+                         req.resolved_loras.size());
+        }
     } else {
         spdlog::info("sdxl: using upstream-encoded prompts (pos_chunks={}, neg_chunks={})",
                      pre->pos_chunks, pre->neg_chunks);

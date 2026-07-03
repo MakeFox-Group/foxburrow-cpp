@@ -486,9 +486,18 @@ SDXLUNet& ComponentManager::get_unet() {
                     // itself off-VRAM). 0 → bake_module_inplace self-derives from cudaMemGetInfo.
                     const std::size_t kMargin = 512ull * 1024 * 1024;
                     const std::size_t kCap    = 2048ull * 1024 * 1024;
-                    const std::size_t avail   = registry_ ? registry_->available_bytes() : 0;
-                    const std::size_t budget  = (avail > kMargin)
-                        ? std::min<std::size_t>(avail - kMargin, kCap) : 0;
+                    const std::size_t kFloor  = 128ull * 1024 * 1024;
+                    // budget==0 is bake_module_inplace's "no ledger" sentinel (it self-derives a LARGE
+                    // cudaMemGetInfo free/2). Reserve 0 STRICTLY for registry_ == nullptr — do NOT let a
+                    // small honest availability collapse to it, or the TIGHTEST cards would get the LARGEST
+                    // (≥1 GiB) staging (the inversion). With a ledger, always pass the honest headroom
+                    // clamped to [kFloor, kCap], so tight cards flush more often with a small transient.
+                    std::size_t budget = 0;
+                    if (registry_) {
+                        const std::size_t avail = registry_->available_bytes();
+                        const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
+                        budget = std::clamp<std::size_t>(hdr, kFloor, kCap);
+                    }
                     const auto b0 = std::chrono::steady_clock::now();
                     const int n = foxburrow::bake_module_inplace(
                         *unet_, "lora_unet_", pending_bake_stack_, device_, budget);

@@ -254,17 +254,37 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         };
         m["sdxl"] = sdxl;
         m["sd15"] = sdxl;
-        // Flow-match DiT families run a fixed Euler; the field is not
-        // user-selectable, so a single canonical entry is offered.
+        // Anima (flow-match DiT). Only the DETERMINISTIC k-diffusion samplers are
+        // convention-independent and correct here (they use just denoised + sigmas).
+        // The ancestral/SDE variants need the rectified-flow noise scaling
+        // (alpha = 1 - sigma) — NOT ported yet — so they are NOT offered; Euler A
+        // maps to Euler in the pipeline. The sigma schedule is the family's fixed
+        // rectified-flow schedule (not user-selectable), so scheduler = "".
+        const std::vector<SamplerOption> anima = {
+            {"euler",    "", "Euler",    false},
+            {"heun",     "", "Heun",     false},
+            {"dpmpp_2m", "", "DPM++ 2M", false},
+        };
+        m["anima"] = anima;
+        // Z-Image / Flux2 still run a fixed Euler (sampler choice not wired yet).
         const std::vector<SamplerOption> flow = {
             {"euler", "", "Euler", false},
         };
         m["zimage"] = flow;
-        m["anima"]  = flow;
         m["flux2"]  = flow;
         return m;
     }();
     return kMenu;
+}
+
+bool sampler_supported(const std::string& family, const std::string& sampler) {
+    const auto& menu = sampler_menu();
+    auto it = menu.find(family);
+    if (it == menu.end()) return true;   // family not sampler-gated (legacy) → allow
+    const std::string want = normalize_sampler_key(sampler);
+    for (const auto& o : it->second)
+        if (normalize_sampler_key(o.sampler) == want) return true;
+    return false;
 }
 
 bool sampler_is_stochastic(Sampler s) {

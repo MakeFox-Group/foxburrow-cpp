@@ -21,10 +21,12 @@
 #include "foxburrow/cost_model.hpp"             // vram_coeff::kAnimaDitGateBpp
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/lora.hpp"                    // bake_module_inplace (GPU-resident LoRA bake)
+#include "foxburrow/noise_blend.hpp"            // make_job_generator (per-job stochastic sampler RNG)
 #include "foxburrow/qwen3_encoder.hpp"          // Qwen3Model + qwen_module_cache()
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/qwenimage_vae.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/sampler.hpp"                // sample()/parse_sampler/sampler_supported — flow-match reuse
 #include "foxburrow/stage_bus.hpp"              // stage_model_or, LoraBakeScope, ComponentLoadScope
 #include "foxburrow/stage_kind.hpp"             // StageKind::LOAD_DIT / LOAD_VAE / APPLY_LORA
 #include "foxburrow/t5_tokenizer.hpp"
@@ -481,24 +483,63 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     const int steps = req.steps > 0 ? req.steps : 30;
     const float cfg = req.cfg_scale;
     const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
-    auto sig = make_sigmas(steps);
-    torch::Tensor x = x_init;
+
+    // Sampler selection. The DETERMINISTIC k-diffusion samplers (Euler / Heun /
+    // DPM++ 2M) are convention-independent and correct on a flow-match model —
+    // they use only denoised + sigmas (denoised = x - sigma*v, the rectified-flow
+    // x0 estimate), exactly how ComfyUI runs flow-match models — so we reuse the
+    // tested sampler.cpp implementations. The ancestral/SDE variants instead need
+    // the rectified-flow noise scaling (alpha = 1 - sigma), which is NOT ported
+    // yet and produces garbage with the eps-convention noise; so Euler A maps to
+    // deterministic Euler for now, and any OTHER stochastic sampler is rejected
+    // with a clean TERMINAL error ('invalid' → ParamInvalid, never retried — so a
+    // permanent mismatch can't drive a re-queue loop).
+    Sampler sampler_choice;
+    const auto parsed = parse_sampler(req.sampler);
+    if (parsed && (*parsed == Sampler::EulerA || *parsed == Sampler::Euler)) {
+        sampler_choice = Sampler::Euler;   // ancestral RF not ported → deterministic Euler
+    } else if (parsed && sampler_supported("anima", req.sampler)) {
+        sampler_choice = *parsed;
+    } else {
+        throw std::runtime_error("invalid sampler '" + req.sampler +
+                                 "' for Anima models");
+    }
+
+    // Rectified-flow sigma trajectory (shift=3.0), [steps+1] fp32 with the trailing
+    // 0.0 the k-diffusion samplers expect at the terminal step. sigmas[0] ==
+    // time_snr_shift(3,1) == 1.0, matching the unit-scale init noise.
+    const auto sig = make_sigmas(steps);
+    const std::vector<float> sigf(sig.begin(), sig.end());
+    auto sigmas = torch::tensor(sigf, torch::TensorOptions()
+                                          .dtype(torch::kFloat32).device(impl_->device));
+
     torch::Tensor t5w;   // empty → weights 1.0 (v1: no prompt weighting)
 
-    for (int i = 0; i < steps; ++i) {
-        auto s = torch::full({1}, sig[i],
-                             torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
-        auto v_c = dit->forward(x, s, cond.qh_pos, cond.t5_pos, t5w);   // velocity
+    // Flow-match denoiser: DiT velocity (CFG-combined) → x0 estimate. multiplier=1.0
+    // means the DiT is fed t == sigma directly.
+    DenoiseFn denoise = [&](const torch::Tensor& xt, double sigma) -> torch::Tensor {
+        auto s = torch::full({1}, sigma, torch::TensorOptions()
+                                             .dtype(torch::kFloat32).device(impl_->device));
+        auto v_c = dit->forward(xt, s, cond.qh_pos, cond.t5_pos, t5w);
         torch::Tensor v;
         if (guided) {
-            auto v_u = dit->forward(x, s, cond.qh_neg, cond.t5_neg, t5w);
+            auto v_u = dit->forward(xt, s, cond.qh_neg, cond.t5_neg, t5w);
             v = v_u + cfg * (v_c - v_u);
         } else {
             v = v_c;
         }
-        x = x + static_cast<float>(sig[i + 1] - sig[i]) * v;   // model output used DIRECTLY
-    }
-    return x;
+        return xt - static_cast<float>(sigma) * v;
+    };
+
+    // Per-job RNG for the ancestral/SDE samplers (deterministic ones ignore it).
+    // Resolve -1 → random like stage_init_latent so a fixed seed is reproducible
+    // and -1 is fresh each run.
+    int64_t sampler_seed = req.seed == -1
+        ? static_cast<int64_t>(std::random_device{}()) : req.seed;
+    auto gen = make_job_generator(impl_->device, static_cast<uint64_t>(sampler_seed));
+
+    return sample(sampler_choice, x_init, sigmas, denoise, &gen,
+                  /*eta=*/1.0, /*s_noise=*/1.0);
 }
 
 torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& /*req*/,

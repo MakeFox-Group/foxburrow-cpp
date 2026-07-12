@@ -1355,6 +1355,10 @@ constexpr int kSlotAnimaT5Neg   = 3;
 constexpr int kSlotAnimaInit    = 0;   // init_latent output
 constexpr int kSlotAnimaXFinal  = 0;   // dit_sample output
 constexpr int kSlotAnimaImage   = 0;   // vae_decode output
+constexpr int kSlotAnimaBasePix  = 0;  // enhance-source / base-decode pixels [-1,1]
+constexpr int kSlotAnimaUpPix    = 0;  // esrgan upscaled pixels [-1,1]
+constexpr int kSlotAnimaXHrInit  = 0;  // hires_encode output (re-noised hires latent)
+constexpr int kSlotAnimaXFinalHr = 0;  // dit_sample_hires output
 
 constexpr std::size_t kAnimaQwenBytes = 1400ull * kMiB;   // Qwen3-0.6B bf16 + activations
 constexpr std::size_t kAnimaDitBytes  = 4400ull * kMiB;   // Anima DiT bf16 (incl. llm_adapter)
@@ -1469,7 +1473,13 @@ public:
     }
     StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
-        return kAnimaVaeBytes + activation_bytes_for(width_, height_, 4500.0);
+        // The Wan/Qwen VAE decode is NOT tiled (full-frame decoder->forward), so the activation
+        // scales with the frame: the decoder tail is ~1.2 GB at a 1024² image (~1150 B/px). 2048
+        // B/px (~1.8× that, generous margin) is realistic; the old 4500 B/px estimated ~18 GB at
+        // 2048² and false-rejected (cold_infeasible) a decode that actually peaks near ~5 GB. The
+        // gate over-reserves at every size (gate > real), and run_dit_sampler's ensure_stage_vram
+        // + the never-OOM runner backstop catch any surprise, so this can't drive a hard OOM.
+        return kAnimaVaeBytes + activation_bytes_for(width_, height_, 2048.0);
     }
 private:
     int width_, height_;
@@ -1508,6 +1518,192 @@ public:
     }
 };
 
+// ─────────────────────────── hires / enhance stages ─────────────────────────
+// Enhance-source: the supplied image IS the base (no base sampling). Independent
+// DAG root — decodes req.init_image to pixels and runs in PARALLEL with text_encode.
+class AnimaEnhanceSourceStage : public Stage {
+public:
+    AnimaEnhanceSourceStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid, std::move(op), sc, std::move(m))
+    {
+        declare_output({kSlotAnimaBasePix, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }  // CPU decode
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        bus.publish(id(), kSlotAnimaBasePix, pipe->stage_decode_init_pixels(req), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+// RealESRGAN pixel upscale of the base image + resize to the hires target. Tiles to
+// fit (activation bounded by ONE tile, not the full frame), so cost a single ~1024²
+// tile — else a 2048²+ hires would be falsely rejected even though it runs tiled.
+class AnimaEsrganStage : public Stage {
+public:
+    AnimaEsrganStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                     OutputRef base_pix, int consumers, int hr_width, int hr_height)
+        : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
+    {
+        declare_input(base_pix);
+        declare_output({kSlotAnimaUpPix, consumers});
+    }
+    StageRole role() const override { return StageRole::Atomic; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        constexpr long long kTilePx = 1024LL * 1024LL;
+        const long long px = std::min<long long>(
+            1LL * std::max(1, hr_w_) * std::max(1, hr_h_), kTilePx);
+        return 512ull * kMiB   // RRDBNet weights + cuDNN scratch (kept resident by token)
+             + static_cast<std::size_t>(64.0 * static_cast<double>(px));  // ~one-tile activation
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto base = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        bus.publish(id(), kSlotAnimaUpPix, pipe->stage_esrgan_upscale(req, base), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int hr_w_, hr_h_;
+};
+
+// VAE-encode the upscaled image back to the DiT latent + re-noise at the hires start
+// sigma (stage_hires_encode). Sized by the hires pixels (fp32 encode activation).
+class AnimaHiresEncodeStage : public Stage {
+public:
+    AnimaHiresEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                          OutputRef up_pix, int consumers, int hr_width, int hr_height)
+        : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
+    {
+        declare_input(up_pix);
+        declare_output({kSlotAnimaXHrInit, consumers});
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return kAnimaVaeBytes + activation_bytes_for(hr_w_, hr_h_, 4500.0 / 4.0);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto up = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_encode(req, up), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int hr_w_, hr_h_;
+};
+
+// Hires denoise: identical to AnimaDitSampleStage but at hires dims and reading the
+// re-noised hires latent (stage_dit_sample_hires walks the hires_denoise-truncated
+// schedule from the mix's sigma_start).
+class AnimaDitSampleHiresStage : public Stage {
+public:
+    AnimaDitSampleHiresStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                             OutputRef qh_pos, OutputRef qh_neg,
+                             OutputRef t5_pos, OutputRef t5_neg,
+                             OutputRef x_hr_init, int consumers, int hr_width, int hr_height)
+        : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
+    {
+        declare_input(qh_pos);
+        declare_input(qh_neg);
+        declare_input(t5_pos);
+        declare_input(t5_neg);
+        declare_input(x_hr_init);
+        declare_output({kSlotAnimaXFinalHr, consumers});
+    }
+    StageRole role() const override { return StageRole::Denoise; }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(std::max(0, hr_w_))
+             * static_cast<std::size_t>(std::max(0, hr_h_));
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // Resident-during-denoise working set = DiT + VAE (the VAE is kept warm for the very
+        // next stage, the final decode). The Qwen MODEL is NOT counted: it's used only in
+        // text_encode, and run_dit_sampler drops it from the keep-set so the allocator evicts it
+        // IFF the big-latent activation needs the room (base gens keep it warm — no reload). The
+        // full ~6.4 GB stack (as the base stage counts for its fast small DAG) made 2048² hires
+        // fail whole-DAG feasibility (cold_infeasible) on a 15 GB card after its ~1.4 GB pinned
+        // tagger — the "size by the real working set, not the whole pipeline" rule the Flux2
+        // stream-peak gate follows.
+        return kAnimaDitBytes + kAnimaVaeBytes
+             + activation_bytes_for(hr_w_, hr_h_, vram_coeff::kAnimaDitGateBpp);
+    }
+private:
+    int hr_w_, hr_h_;
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        foxburrow::AnimaPipeline::TextCond cond;
+        cond.qh_pos = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        cond.qh_neg = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
+        cond.t5_pos = bus.take(inputs()[2].producer_stage_id, inputs()[2].slot, g.device());
+        cond.t5_neg = bus.take(inputs()[3].producer_stage_id, inputs()[3].slot, g.device());
+        auto x_hr_init = bus.take(inputs()[4].producer_stage_id, inputs()[4].slot, g.device());
+        auto x_final = pipe->stage_dit_sample_hires(req, cond, x_hr_init);
+        bus.publish(id(), kSlotAnimaXFinalHr, std::move(x_final), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+// ─────────────────────── LATENT-upscale hires stages ────────────────────────
+// Enhance base (LATENT path): encode req.init_image → z0 latent (no denoise). Independent
+// DAG root — runs in PARALLEL with text_encode. AnimaHiresLatentStage then interpolates z0.
+class AnimaEnhanceEncodeStage : public Stage {
+public:
+    AnimaEnhanceEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid, std::move(op), sc, std::move(m))
+    {
+        declare_output({kSlotAnimaInit, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return kAnimaVaeBytes; }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        bus.publish(id(), kSlotAnimaInit, pipe->stage_encode_init_only(req), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+// LATENT hires: bilinear-upscale a base latent (txt2img x_base OR enhance z0) to hires
+// dims + re-noise (stage_hires_init). Cheap latent op — the ESRGAN alternative is
+// AnimaEsrganStage + AnimaHiresEncodeStage.
+class AnimaHiresLatentStage : public Stage {
+public:
+    AnimaHiresLatentStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                          OutputRef base_latent, int consumers, int hr_width, int hr_height)
+        : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
+    {
+        declare_input(base_latent);
+        declare_output({kSlotAnimaXHrInit, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        const std::size_t latent_bytes =
+            static_cast<std::size_t>(16) *
+            static_cast<std::size_t>(std::max(1, hr_w_) / 8) *
+            static_cast<std::size_t>(std::max(1, hr_h_) / 8) * 4;
+        return std::max<std::size_t>(latent_bytes * 4, 16ull * kMiB);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto x_base = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_init(req, x_base), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int hr_w_, hr_h_;
+};
+
 }  // namespace
 
 std::vector<std::shared_ptr<Stage>>
@@ -1533,21 +1729,110 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         stages.push_back(std::move(s));
         return static_cast<int>(stages.size()) - 1;
     };
-    const int te  = push(std::make_shared<AnimaTextEncodeStage>(
-        jid, "anima_text_encode", g.sched_class(), mk(ModelSubkind::AnimaQwen3), /*consumers=*/1));
-    const int il  = push(std::make_shared<AnimaInitLatentStage>(
-        jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
-    const int dit = push(std::make_shared<AnimaDitSampleStage>(
-        jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+    // Hires / enhance discriminators (mirror SDXL): hires adds an ESRGAN-upscale +
+    // re-denoise pass above native res; enhance is hires where the SUPPLIED image is
+    // the base (no base sampling). hr dims snap to /16 pixels (even latent).
+    const bool hires   = g.params().hires_upscale > 1.001f;
+    const bool enhance = hires && !g.params().init_image.empty()
+                               &&  g.params().init_mask.empty();
+    const int hr_w = static_cast<int>(std::lround(w * g.params().hires_upscale / 16.0) * 16);
+    const int hr_h = static_cast<int>(std::lround(h * g.params().hires_upscale / 16.0) * 16);
+
+    // text_encode conditioning is consumed by the base dit_sample AND, in txt2img-hires,
+    // the hires dit_sample (2 consumers); enhance has no base pass (1).
+    const int te_consumers = (hires && !enhance) ? 2 : 1;
+    const int te = push(std::make_shared<AnimaTextEncodeStage>(
+        jid, "anima_text_encode", g.sched_class(), mk(ModelSubkind::AnimaQwen3), te_consumers));
+
+    if (!hires) {
+        // txt2img / img2img base — init_latent + dit_sample read req.init_image
+        // themselves, so one linear chain serves both (no branch).
+        const int il  = push(std::make_shared<AnimaInitLatentStage>(
+            jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
+        const int dit = push(std::make_shared<AnimaDitSampleStage>(
+            jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+            OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
+            OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
+            OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
+        const int vae = push(std::make_shared<AnimaVaeDecodeStage>(
+            jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
+            OutputRef{dit, kSlotAnimaXFinal}, /*consumers=*/1, w, h));
+        push(std::make_shared<AnimaFinalizeStage>(
+            jid, "anima_finalize", g.sched_class(), mk(ModelSubkind::AnimaDit),
+            OutputRef{vae, kSlotAnimaImage}));
+        return stages;
+    }
+
+    // Upscale mode (mirror SDXL): ESRGAN pixel-upscale unless hires_upscaler is empty or
+    // "latent". The bot always sends RealESRGAN_x2plus, so ESRGAN is the primary path; the
+    // latent path (bilinear-interpolate the base LATENT) is the cheaper/softer fallback.
+    const bool use_esrgan = !g.params().hires_upscaler.empty()
+                          &&  g.params().hires_upscaler != "latent";
+
+    // Build the x_hr_init producer (slot kSlotAnimaXHrInit) for the shared hires tail.
+    int hr_init;
+    if (use_esrgan) {
+        // Base PIXELS: enhance decodes the supplied image (no base sampling); txt2img-hires
+        // generates a base image then VAE-decodes it. Then ESRGAN → hires VAE-encode + re-noise.
+        int base_pix, base_pix_slot;
+        if (enhance) {
+            base_pix = push(std::make_shared<AnimaEnhanceSourceStage>(
+                jid, "anima_enhance_source", g.sched_class(), mk(ModelSubkind::AnimaVae), /*consumers=*/1));
+            base_pix_slot = kSlotAnimaBasePix;
+        } else {
+            const int il  = push(std::make_shared<AnimaInitLatentStage>(
+                jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
+            const int dit = push(std::make_shared<AnimaDitSampleStage>(
+                jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+                OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
+                OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
+                OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
+            base_pix = push(std::make_shared<AnimaVaeDecodeStage>(
+                jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
+                OutputRef{dit, kSlotAnimaXFinal}, /*consumers=*/1, w, h));
+            base_pix_slot = kSlotAnimaImage;
+        }
+        const int esr = push(std::make_shared<AnimaEsrganStage>(
+            jid, "anima_esrgan", g.sched_class(), mk(ModelSubkind::AnimaVae),
+            OutputRef{base_pix, base_pix_slot}, /*consumers=*/1, hr_w, hr_h));
+        hr_init = push(std::make_shared<AnimaHiresEncodeStage>(
+            jid, "anima_hires_encode", g.sched_class(), mk(ModelSubkind::AnimaVae),
+            OutputRef{esr, kSlotAnimaUpPix}, /*consumers=*/1, hr_w, hr_h));
+    } else {
+        // Base LATENT: enhance encodes the supplied image → z0; txt2img-hires uses the base
+        // dit_sample latent. Then bilinear-interpolate to hires dims + re-noise.
+        int base_lat, base_lat_slot;
+        if (enhance) {
+            base_lat = push(std::make_shared<AnimaEnhanceEncodeStage>(
+                jid, "anima_enhance_encode", g.sched_class(), mk(ModelSubkind::AnimaVae), /*consumers=*/1));
+            base_lat_slot = kSlotAnimaInit;
+        } else {
+            const int il  = push(std::make_shared<AnimaInitLatentStage>(
+                jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
+            base_lat = push(std::make_shared<AnimaDitSampleStage>(
+                jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+                OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
+                OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
+                OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
+            base_lat_slot = kSlotAnimaXFinal;
+        }
+        hr_init = push(std::make_shared<AnimaHiresLatentStage>(
+            jid, "anima_hires_latent", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
+            OutputRef{base_lat, base_lat_slot}, /*consumers=*/1, hr_w, hr_h));
+    }
+
+    // Shared hires tail: hires denoise (reads text cond + x_hr_init) → decode → finalize.
+    const int dh = push(std::make_shared<AnimaDitSampleHiresStage>(
+        jid, "anima_dit_sample_hires", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
         OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
         OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
-        OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
-    const int vae = push(std::make_shared<AnimaVaeDecodeStage>(
+        OutputRef{hr_init, kSlotAnimaXHrInit}, /*consumers=*/1, hr_w, hr_h));
+    const int fvae = push(std::make_shared<AnimaVaeDecodeStage>(
         jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
-        OutputRef{dit, kSlotAnimaXFinal}, /*consumers=*/1, w, h));
+        OutputRef{dh, kSlotAnimaXFinalHr}, /*consumers=*/1, hr_w, hr_h));
     push(std::make_shared<AnimaFinalizeStage>(
         jid, "anima_finalize", g.sched_class(), mk(ModelSubkind::AnimaDit),
-        OutputRef{vae, kSlotAnimaImage}));
+        OutputRef{fvae, kSlotAnimaImage}));
     return stages;
 }
 

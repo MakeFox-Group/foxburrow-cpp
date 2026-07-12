@@ -92,7 +92,42 @@ public:
     GeneratedImage stage_pack_image(const GenerateParams& req,
                                     const torch::Tensor& img);
 
+    // ─────────────────────── hires (ESRGAN pixel-upscale) pass ──────────────────
+    // Anima hires mirrors SDXL: RealESRGAN-upscale the base image in PIXELS, resize
+    // to the hires target, VAE-encode back to the DiT latent, re-noise at the
+    // hires_denoise start sigma, then denoise at hires resolution. All pixel tensors
+    // are [1,3,H,W] fp32 in [-1,1] (the stage_vae_decode / stage_pack_image convention).
+    //   stage_esrgan_upscale : base pixels [-1,1] → upscaled pixels [-1,1] at hires dims
+    //   stage_hires_encode   : upscaled pixels → VAE-encode + re-noise → x_hr_init
+    //   stage_dit_sample_hires: denoise x_hr_init at hires res → x_final
+    torch::Tensor stage_esrgan_upscale(const GenerateParams& req,
+                                       const torch::Tensor& base_pm1);
+    torch::Tensor stage_hires_encode(const GenerateParams& req,
+                                     const torch::Tensor& up_pm1);
+    torch::Tensor stage_dit_sample_hires(const GenerateParams& req,
+                                         const TextCond& cond,
+                                         const torch::Tensor& x_hr_init);
+
+    // Enhance base pixels: decode req.init_image → [1,3,H,W] [-1,1] at native size (NO
+    // VAE). The supplied image IS the base; stage_esrgan_upscale scales it to hires.
+    torch::Tensor stage_decode_init_pixels(const GenerateParams& req);
+
+    // LATENT-upscale alternative (hires_upscaler empty/"latent"): stage_hires_init
+    // bilinear-upscales a base LATENT (txt2img x_base OR enhance z0) to hires dims and
+    // re-noises it; stage_encode_init_only encodes req.init_image → z0 for enhance+latent.
+    torch::Tensor stage_hires_init(const GenerateParams& req,
+                                   const torch::Tensor& x_base);
+    torch::Tensor stage_encode_init_only(const GenerateParams& req);
+
 private:
+    // Shared flow-match sampling core for the base + hires denoise passes: load the
+    // DiT, reserve its working set (sized by act_w×act_h), and run the selected
+    // sampler over the supplied sigma schedule. Returns the final normalized latent.
+    torch::Tensor run_dit_sampler(const GenerateParams& req, const TextCond& cond,
+                                  const torch::Tensor& x_init,
+                                  const std::vector<double>& sig,
+                                  int act_w, int act_h);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -115,10 +115,14 @@ inline constexpr double kEsrganGateBpp        = 4500.0;
 inline constexpr std::size_t kSdxlUnetReserveBytes  = 5100ull * 1024 * 1024; // == ComponentSizes::unet_bytes
 inline constexpr std::size_t kZImageDitReserveBytes = 1057ull * 1024 * 1024; // resident DiT weights (not streamed)
 inline constexpr std::size_t kFlux2DitReserveBytes  = 3400ull * 1024 * 1024; // klein-9b streamed resident peak
-// Anima (Cosmos-Predict2-2B) is a RESIDENT-load pipeline: DiT (4.4 GiB) + Qwen3-0.6B
-// (1.4 GiB) + Qwen-Image VAE (0.6 GiB) all stay co-resident through the whole DAG (no
-// block-streaming, no per-stage evict), so the kept reserve is the FULL stack, not just the DiT.
-inline constexpr std::size_t kAnimaStackReserveBytes = 6400ull * 1024 * 1024; // resident DiT+Qwen+VAE stack
+// Anima (Cosmos-Predict2-2B) is a RESIDENT-load pipeline: DiT (4.4 GiB) + Qwen3-0.6B (1.4 GiB) +
+// Qwen-Image VAE (0.6 GiB). During the pixel-BOUND stage (DiT sampling) the working set kept
+// resident alongside the activation is DiT + VAE (~5 GiB): the Qwen MODEL is evicted by
+// run_dit_sampler when a large hires activation needs the room (only its precomputed hidden states
+// are used in the forward, not its weights). So the per-card pixel-capacity keep-reserve is
+// DiT+VAE, NOT the full stack — counting the whole 6.4 GiB dropped a 15 GiB card's Anima ceiling
+// below 2048² even though the denoise fits there once Qwen is evicted.
+inline constexpr std::size_t kAnimaStackReserveBytes = 5000ull * 1024 * 1024; // DiT+VAE kept during DiT-sample
 
 }  // namespace vram_coeff
 

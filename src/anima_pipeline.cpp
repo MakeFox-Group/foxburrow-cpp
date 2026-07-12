@@ -23,6 +23,8 @@
 #include "foxburrow/image_io.hpp"                // decode_image_bytes / lanczos_resize_u8 (img2img)
 #include "foxburrow/lora.hpp"                    // bake_module_inplace (GPU-resident LoRA bake)
 #include "foxburrow/noise_blend.hpp"            // make_job_generator (per-job stochastic sampler RNG)
+#include "foxburrow/oom_recovery.hpp"           // with_oom_recovery (ESRGAN hires forward)
+#include "foxburrow/realesrgan.hpp"             // rrdbnet_tiled_forward / pick_rrdbnet_tile_size (hires)
 #include "foxburrow/qwen3_encoder.hpp"          // Qwen3Model + qwen_module_cache()
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/qwenimage_vae.hpp"
@@ -31,6 +33,7 @@
 #include "foxburrow/stage_bus.hpp"              // stage_model_or, LoraBakeScope, ComponentLoadScope
 #include "foxburrow/stage_kind.hpp"             // StageKind::LOAD_DIT / LOAD_VAE / APPLY_LORA
 #include "foxburrow/t5_tokenizer.hpp"
+#include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
 #include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
 
 #include <ATen/ATen.h>
@@ -131,28 +134,44 @@ std::vector<double> make_beta57_sigmas(int steps) {
     return sig;
 }
 
-// The rectified-flow sigma trajectory the DiT sampling walks, honoring req.scheduler
+// The rectified-flow sigma trajectory the DiT sampling walks, honoring `scheduler`
 // (beta57 vs default) AND — for img2img/hires — truncated to start partway down the
-// schedule per denoising_strength. Both the init-latent mix (which needs sigma_start)
-// and the sampler (which walks the whole vector) call this so they agree by
-// construction. txt2img (no init_image) returns the full [steps+1] schedule; img2img
-// keeps the low-noise SUFFIX: strength=1 → full schedule, strength=0.5 → start at the
-// midpoint. Forge t_enc math: start_idx = round((1-strength)*(N-1)); denoise from
-// sigmas[start_idx] down to the trailing 0.0.
-std::vector<double> build_anima_schedule(const GenerateParams& req, int steps) {
+// schedule per `strength`. Both the init-latent mix (which needs sigma_start) and the
+// sampler (which walks the whole vector) call this so they agree by construction.
+// `truncate=false` returns the full [steps+1] schedule; truncate keeps the low-noise
+// SUFFIX: strength=1 → full schedule, strength=0.5 → start at the midpoint. Forge
+// t_enc math: start_idx = round((1-strength)*(N-1)); denoise from sigmas[start_idx]
+// down to the trailing 0.0.
+std::vector<double> build_anima_schedule_core(const std::string& scheduler, int steps,
+                                              float strength, bool truncate) {
     std::string sched_norm;
-    for (char c : req.scheduler)
+    for (char c : scheduler)
         if (c != ' ' && c != '-' && c != '_')
             sched_norm += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     auto sig = (sched_norm == "beta57") ? make_beta57_sigmas(steps) : make_sigmas(steps);
-    if (!req.init_image.empty()) {
-        const float strength = std::clamp(req.denoising_strength, 0.0f, 1.0f);
+    if (truncate) {
+        const float s = std::clamp(strength, 0.0f, 1.0f);
         const int   N = static_cast<int>(sig.size());   // steps + 1
         const int   start_idx =
-            std::clamp(static_cast<int>(std::lround((1.0 - strength) * (N - 1))), 0, N - 1);
+            std::clamp(static_cast<int>(std::lround((1.0 - s) * (N - 1))), 0, N - 1);
         sig.erase(sig.begin(), sig.begin() + start_idx);
     }
     return sig;
+}
+
+// Base pass: truncate only for img2img (init_image present), keyed on denoising_strength.
+std::vector<double> build_anima_schedule(const GenerateParams& req, int steps) {
+    return build_anima_schedule_core(req.scheduler, steps, req.denoising_strength,
+                                     /*truncate=*/!req.init_image.empty());
+}
+
+// Hires pass: ALWAYS truncated — the hires pass is an img2img on the upscaled base
+// latent — keyed on hires_denoise + hires_steps (falls back to steps, then 30).
+std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
+    const int steps = req.hires_steps > 0 ? req.hires_steps
+                                          : (req.steps > 0 ? req.steps : 30);
+    return build_anima_schedule_core(req.scheduler, steps, req.hires_denoise,
+                                     /*truncate=*/true);
 }
 
 // Generic resident load: copy every named parameter from `file` (under `prefix`)
@@ -586,6 +605,21 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
 torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
                                               const TextCond& cond,
                                               const torch::Tensor& x_init) {
+    const int steps = req.steps > 0 ? req.steps : 30;
+    // Base pass: full schedule for txt2img, denoising_strength-truncated for img2img.
+    // Activation sized by the base request dims.
+    return run_dit_sampler(req, cond, x_init, build_anima_schedule(req, steps),
+                           req.width, req.height);
+}
+
+// Shared flow-match sampling core (see header). `sig` is the already-built sigma
+// schedule (full for txt2img, truncated for img2img/hires); act_w/act_h size the DiT
+// working-set reservation. x_init MUST already sit at the sig.front() noise level.
+torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
+                                             const TextCond& cond,
+                                             const torch::Tensor& x_init,
+                                             const std::vector<double>& sig,
+                                             int act_w, int act_h) {
     torch::NoGradGuard ng;
     // LoRA is BAKED into a per-stack DiT variant (W+=Δ merged once), so the sampling forwards
     // below run at base speed — no per-step at-output fold. load_dit returns the clean DiT when
@@ -596,15 +630,21 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     // components (the swapped-in variant is active; the outgoing clean/variant DiT released above is
     // the natural LRU victim). Evicts only if it doesn't already fit; fails cleanly if it truly can't.
     {
+        // Keep the DiT (running) + VAE (needed by the very next stage, the final decode) resident;
+        // the Qwen MODEL is deliberately LEFT OUT of the keep-set — only its precomputed hidden-state
+        // tensors (cond.qh_*) are used here, NOT its weights, so the allocator may evict the ~1.4 GiB
+        // model IFF the activation needs the room (a large hires). Base gens fit without eviction so
+        // Qwen stays warm; only a big hires pays the (content-cached, cheap) text-encoder reload next
+        // job. This is what lets a 2048² hires denoise (DiT 4.4 + VAE 0.6 + ~8 GiB activation) fit a
+        // 15 GiB card behind its ~1.4 GiB pinned tagger, instead of OOMing on the full 6.4 GiB stack.
         std::unordered_set<VRAMRegistry::Token> active;
-        for (auto t : {impl_->dit_token, impl_->qwen_token, impl_->vae_token})
+        for (auto t : {impl_->dit_token, impl_->vae_token})
             if (t != VRAMRegistry::kInvalidToken) active.insert(t);
         const std::size_t act = static_cast<std::size_t>(
-            vram_coeff::kAnimaDitGateBpp * static_cast<double>(req.width) * static_cast<double>(req.height));
+            vram_coeff::kAnimaDitGateBpp * static_cast<double>(act_w) * static_cast<double>(act_h));
         ensure_stage_vram(impl_->device, act, active, "dit_sample");
     }
 
-    const int steps = req.steps > 0 ? req.steps : 30;
     const float cfg = req.cfg_scale;
     const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
 
@@ -626,13 +666,9 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     const bool is_er_sde = (samp_norm == "ersde");
     const Sampler sampler_choice = parse_sampler(req.sampler).value_or(Sampler::Euler);
 
-    // Rectified-flow sigma trajectory (shift=3.0), honoring req.scheduler (beta57 front-loads the
-    // low-noise steps; else the default schedule) and — for img2img/hires — TRUNCATED to start
-    // partway down per denoising_strength. build_anima_schedule is the single source this walk and
-    // stage_init_latent's noise mix share, so sigmas[0] == the mix's sigma_start by construction.
-    // The trailing 0.0 is the terminal step the k-diffusion samplers expect; for txt2img
-    // sigmas[0] == time_snr_shift(3,1) == 1.0, matching the unit-scale init noise.
-    const auto sig = build_anima_schedule(req, steps);
+    // The trailing 0.0 is the terminal step the k-diffusion samplers expect; for a full
+    // (txt2img) schedule sig[0] == time_snr_shift(3,1) == 1.0, matching the unit-scale
+    // init noise; a truncated (img2img/hires) schedule starts at the mix's sigma_start.
     const std::vector<float> sigf(sig.begin(), sig.end());
     auto sigmas = torch::tensor(sigf, torch::TensorOptions()
                                           .dtype(torch::kFloat32).device(impl_->device));
@@ -672,6 +708,208 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
                                          /*eta=*/1.0, /*s_noise=*/1.0);
     return sample(sampler_choice, x_init, sigmas, denoise, &gen,
                   /*eta=*/1.0, /*s_noise=*/1.0);
+}
+
+// ─────────────────────── hires (ESRGAN pixel-upscale) pass ──────────────────
+// The hires pass mirrors SDXL: RealESRGAN-upscale the base image in PIXELS (real
+// detail — the bot forces RealESRGAN_x2plus and documents the latent-bicubic path
+// as detail-softening), resize to the hires target, VAE-encode back to the DiT
+// latent, re-noise at the hires_denoise start sigma, and denoise at hires res.
+// Anima pixel tensors are uniformly [1,3,H,W] fp32 in [-1,1] (matching
+// stage_vae_decode / stage_pack_image); the RRDBNet wants [0,1], converted here.
+torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
+                                                  const torch::Tensor& base_pm1) {
+    torch::NoGradGuard ng;
+    const auto dev = impl_->device;
+    // Hires target: even latent ⇒ pixels a multiple of 16 (patch_spatial=2).
+    const int hr_w = static_cast<int>(std::lround(req.width  * req.hires_upscale / 16.0) * 16);
+    const int hr_h = static_cast<int>(std::lround(req.height * req.hires_upscale / 16.0) * 16);
+
+    // [-1,1] → [0,1] for the RRDBNet.
+    auto img01 = ((base_pm1.to(dev, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
+    const int in_h = static_cast<int>(img01.size(2)), in_w = static_cast<int>(img01.size(3));
+
+    const std::string up_name = (req.hires_upscaler.empty() || req.hires_upscaler == "latent")
+        ? std::string("RealESRGAN_x2plus") : req.hires_upscaler;
+    auto slot = global_upscaler_cache().get_slot(up_name, dev);
+    auto& net = slot.net;
+
+    // Tile size: evict-before-size then HOLD the freed room through the forward (mirrors
+    // upscale_op) so the first tile mallocs against room we own and the adaptive tiler
+    // never OOMs. The upscaler slot stays resident via its registry token.
+    VRAMReservation aux_resv;
+    std::size_t budget = SIZE_MAX;
+    if (auto* reg = dev.is_cuda() ? vram_registry_for(dev) : nullptr) {
+        std::size_t evictable = 0;
+        for (const auto& e : reg->snapshot()) {
+            if (e.pinned || e.token == slot.registry_token) continue;
+            evictable += e.bytes;
+        }
+        const std::size_t avail0 = reg->available_bytes();
+        if (avail0 != SIZE_MAX) {
+            budget = static_cast<std::size_t>(double(avail0 + evictable) * 0.90);
+            std::unordered_set<VRAMRegistry::Token> keep;
+            if (slot.registry_token != VRAMRegistry::kInvalidToken) keep.insert(slot.registry_token);
+            aux_resv = reg->reserve_aux(budget, keep);
+        }
+    }
+    RrdbnetTiledOptions opts;
+    opts.tile_size  = pick_rrdbnet_tile_size(net->scale_, in_h, in_w, /*batch=*/1,
+                                             budget, /*tile_pad=*/10, net->num_feat_);
+    opts.tile_pad   = 10;
+    opts.tile_batch = 1;
+
+    torch::Tensor up01;
+    {
+        std::unordered_set<VRAMRegistry::Token> keep;
+        if (slot.registry_token != VRAMRegistry::kInvalidToken) keep.insert(slot.registry_token);
+        if (auto* reg = dev.is_cuda() ? vram_registry_for(dev) : nullptr)
+            up01 = with_oom_recovery(dev, *reg, keep, [&] {
+                return rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
+            });
+        else
+            up01 = rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
+    }
+
+    // Resize the ESRGAN result (scale·in) to the exact hires target, then back to [-1,1].
+    if (static_cast<int>(up01.size(2)) != hr_h || static_cast<int>(up01.size(3)) != hr_w) {
+        namespace F = torch::nn::functional;
+        up01 = F::interpolate(up01,
+                   F::InterpolateFuncOptions()
+                       .size(std::vector<int64_t>{hr_h, hr_w})
+                       .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f);
+    }
+    return up01.mul(2.0f).sub(1.0f);   // [1,3,hr_h,hr_w] in [-1,1]
+}
+
+// Hires encode + re-noise: VAE-encode the upscaled image (already [-1,1]) into the DiT
+// z-space and mix with fresh noise at the hires_denoise start sigma — the img2img mix of
+// stage_init_latent, but on a supplied hires pixel tensor. Returns x_hr_init at the hires
+// latent dims for stage_dit_sample_hires.
+torch::Tensor AnimaPipeline::stage_hires_encode(const GenerateParams& req,
+                                                const torch::Tensor& up_pm1) {
+    torch::NoGradGuard ng;
+    const auto dev = impl_->device;
+    auto img_pm1 = up_pm1.to(dev, torch::kFloat32).contiguous();
+    const int Himg = static_cast<int>(img_pm1.size(2)), Wimg = static_cast<int>(img_pm1.size(3));
+
+    auto& vae = load_vae();
+    {   // check-and-evict for the encode activation (fp32, ~hires-pixel-scaled).
+        std::unordered_set<VRAMRegistry::Token> active;
+        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
+        ensure_stage_vram(dev,
+                          static_cast<std::size_t>(2048.0 * static_cast<double>(Himg) * Wimg),
+                          active, "hires_vae_encode");
+    }
+    auto opt  = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
+    auto std  = torch::tensor(kLatStd,  opt).reshape({1, 16, 1, 1});
+    auto z_hr = (vae->encode(img_pm1).to(torch::kFloat32) - mean) / std;   // [1,16,Himg/8,Wimg/8]
+
+    // Re-noise at the hires-schedule start sigma. Seed distinct from the base pass so the
+    // added detail isn't a correlated re-draw; -1 → random like the base init.
+    int64_t seed = req.seed;
+    if (seed == -1) seed = static_cast<int64_t>(std::random_device{}());
+    auto gen = make_job_generator(dev, static_cast<uint64_t>(seed) ^ 0x9E3779B97F4A7C15ULL);
+    auto noise = torch::randn(z_hr.sizes(), gen, opt);
+
+    const double sigma_start = build_anima_hires_schedule(req).front();
+    return static_cast<float>(sigma_start) * noise
+         + static_cast<float>(1.0 - sigma_start) * z_hr;
+}
+
+torch::Tensor AnimaPipeline::stage_dit_sample_hires(const GenerateParams& req,
+                                                    const TextCond& cond,
+                                                    const torch::Tensor& x_hr_init) {
+    // Activation sized by the hires latent dims (x_hr_init is /8 latent → *8 pixels).
+    const int act_w = static_cast<int>(x_hr_init.size(3)) * 8;
+    const int act_h = static_cast<int>(x_hr_init.size(2)) * 8;
+    return run_dit_sampler(req, cond, x_hr_init, build_anima_hires_schedule(req),
+                           act_w, act_h);
+}
+
+// Enhance base pixels: decode req.init_image → [1,3,H,W] fp32 in [-1,1] at the input's
+// NATIVE size (NO VAE). The supplied image IS the base — stage_esrgan_upscale scales it
+// to the hires target, so there's no base sampling pass and no pre-resize here.
+torch::Tensor AnimaPipeline::stage_decode_init_pixels(const GenerateParams& req) {
+    torch::NoGradGuard ng;
+    if (req.init_image.empty())
+        throw std::runtime_error("anima enhance: no init_image");
+    auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
+    if (img_hwc.size(2) == 4)
+        img_hwc = img_hwc.slice(2, 0, 3).contiguous();
+    else if (img_hwc.size(2) == 1)
+        img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
+    return img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+                  .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+}
+
+// ─────────────────────── hires (LATENT-upscale) pass ────────────────────────
+// The latent alternative to the ESRGAN pass (selected when hires_upscaler is empty or
+// "latent"): bilinear-upscale the base LATENT to the hires dims and re-noise it at the
+// hires_denoise start sigma. Cheaper (no VAE round-trip / RRDBNet) but softer than ESRGAN
+// — the bot forces RealESRGAN_x2plus, so this is the fallback. Serves both txt2img-hires
+// (x_base = base dit_sample) and enhance (z0 = stage_encode_init_only).
+torch::Tensor AnimaPipeline::stage_hires_init(const GenerateParams& req,
+                                              const torch::Tensor& x_base) {
+    torch::NoGradGuard ng;
+    const int hr_w = static_cast<int>(std::lround(req.width  * req.hires_upscale / 16.0) * 16);
+    const int hr_h = static_cast<int>(std::lround(req.height * req.hires_upscale / 16.0) * 16);
+    const int Hlat_hr = hr_h / 8, Wlat_hr = hr_w / 8;
+
+    namespace F = torch::nn::functional;
+    auto x_up = F::interpolate(
+        x_base.to(torch::kFloat32),
+        F::InterpolateFuncOptions()
+            .size(std::vector<int64_t>{Hlat_hr, Wlat_hr})
+            .mode(torch::kBilinear).align_corners(false));   // [1,16,Hlat_hr,Wlat_hr]
+
+    // Re-noise at the hires start sigma; seed distinct from the base pass so the added
+    // detail isn't a correlated re-draw; -1 → random like the base init.
+    int64_t seed = req.seed;
+    if (seed == -1) seed = static_cast<int64_t>(std::random_device{}());
+    auto gen = make_job_generator(impl_->device,
+                                  static_cast<uint64_t>(seed) ^ 0x9E3779B97F4A7C15ULL);
+    auto noise = torch::randn({1, 16, Hlat_hr, Wlat_hr}, gen,
+                              torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
+
+    const double sigma_start = build_anima_hires_schedule(req).front();
+    return static_cast<float>(sigma_start) * noise
+         + static_cast<float>(1.0 - sigma_start) * x_up;
+}
+
+// Enhance base (LATENT path): VAE-encode req.init_image → clean normalized latent (NO
+// noise, NO denoise) at the base req dims. stage_hires_init then interpolates it to the
+// hires dims. (The ESRGAN enhance path uses stage_decode_init_pixels + stage_esrgan_upscale.)
+torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
+    torch::NoGradGuard ng;
+    if (req.init_image.empty())
+        throw std::runtime_error("anima enhance: no init_image");
+    int Hlat = req.height / 8, Wlat = req.width / 8;
+    if (Hlat & 1) ++Hlat;
+    if (Wlat & 1) ++Wlat;
+    auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
+    if (img_hwc.size(2) == 4)
+        img_hwc = img_hwc.slice(2, 0, 3).contiguous();
+    else if (img_hwc.size(2) == 1)
+        img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
+    const int Himg = Hlat * 8, Wimg = Wlat * 8;
+    if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
+        img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
+    auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+                       .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+    auto& vae = load_vae();
+    {   // check-and-evict for the encode activation (fp32, ~input-pixel-scaled).
+        std::unordered_set<VRAMRegistry::Token> active;
+        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
+        ensure_stage_vram(impl_->device,
+                          static_cast<std::size_t>(2048.0 * static_cast<double>(Himg) * Wimg),
+                          active, "vae_encode");
+    }
+    auto opt  = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
+    auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
+    auto std  = torch::tensor(kLatStd,  opt).reshape({1, 16, 1, 1});
+    return (vae->encode(img_pm1).to(torch::kFloat32) - mean) / std;   // [1,16,Hlat,Wlat]
 }
 
 torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& /*req*/,

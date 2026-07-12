@@ -101,7 +101,12 @@ inline constexpr double kFlux2VaeDecodeSeedBpp = 5300.0;
 inline constexpr double kSdxlUnetGateBpp      = 1280.0;  // 600 MiB / (640×768)
 inline constexpr double kZImageDitGateBpp     = 600.0;
 inline constexpr double kFlux2DitGateBpp      = 1100.0;
-inline constexpr double kAnimaDitGateBpp      = 2048.0;  // Cosmos-Predict2-2B DiT activation working set / output px
+// Cosmos-Predict2-2B DiT activation working set / output px. MEASURED (caching-allocator
+// peak − baseline, CFG double-forward) at ~264 B/px and near-perfectly LINEAR: 263/263/263/282
+// B/px across 1024²/1280²/1536²/1792². The old 2048.0 guess over-reserved ~8× — it alone made
+// 2048² 'cold_infeasible' (reserved ~8 GiB for a ~1.1 GiB real activation). 512 = ~2× the
+// measured peak (fragmentation + margin); still only ~2.1 GiB reserved at 2048².
+inline constexpr double kAnimaDitGateBpp      = 512.0;
 inline constexpr double kEsrganGateBpp        = 4500.0;
 
 // Per-family "one kept model component" reserve the per-card pixel gate carves

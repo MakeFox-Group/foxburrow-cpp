@@ -33,6 +33,7 @@
 #include "foxburrow/stage_bus.hpp"              // stage_model_or, LoraBakeScope, ComponentLoadScope
 #include "foxburrow/stage_kind.hpp"             // StageKind::LOAD_DIT / LOAD_VAE / APPLY_LORA
 #include "foxburrow/t5_tokenizer.hpp"
+#include "foxburrow/tiled_vae.hpp"               // tiled_vae_decode / tiled_vae_encode_mean (Wan/Qwen)
 #include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
 #include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
 
@@ -258,6 +259,24 @@ void ensure_stage_vram(torch::Device dev, std::size_t need,
             std::string("CUDA out of memory: anima ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
             + " even after full eviction");
+}
+
+// Adaptive VAE tile edge (LATENT units) so the tiled decode/encode transient fits the
+// card's HONEST-free budget at this moment. 0 ⇒ no tiling (the whole frame fits). Mirrors
+// Z-Image's rule: tile only when the full frame won't fit, then the largest square latent
+// tile that fits ~85% of the free budget, rounded down to a multiple of 8 latent, floored
+// at 32 latent (256 px) and capped at 128 latent (1024 px, matching SDXL's kMaxVaeTileLatent).
+// bpp_pixels = conservative bytes of transient activation per decoded/input pixel.
+int anima_vae_tile_latent(torch::Device dev, int Hlat, int Wlat, double bpp_pixels) {
+    auto* reg = vram_registry_for(dev);
+    if (!reg) return 0;                                  // no ledger → trust full-frame
+    const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
+    const double budget  = static_cast<double>(reg->available_bytes()) * 0.85;
+    if (bpp_pixels * full_px <= budget) return 0;        // fits whole-frame
+    const double tile_px = budget / std::max(1.0, bpp_pixels);
+    const int    edge_img = static_cast<int>(std::floor(std::sqrt(tile_px)));
+    const int    edge_lat = (edge_img / 8 / 8) * 8;      // → latent, rounded to a multiple of 8
+    return std::clamp(edge_lat, 32, 128);
 }
 
 }  // namespace
@@ -580,20 +599,9 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
                        .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
 
-    // 2. VAE-encode → raw latent mean, then normalize to the DiT z-space: the exact inverse of the
-    //    decode's z_vae = x_final*std + mean, i.e. z0 = (encode(img) - mean) / std.
-    auto& vae = load_vae();
-    {   // check-and-evict for the encode activation (fp32, ~input-pixel-scaled), mirroring decode.
-        std::unordered_set<VRAMRegistry::Token> active;
-        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
-        ensure_stage_vram(impl_->device,
-                          static_cast<std::size_t>(2048.0 * static_cast<double>(Himg) * Wimg),
-                          active, "vae_encode");
-    }
-    auto opt  = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
-    auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
-    auto std  = torch::tensor(kLatStd,  opt).reshape({1, 16, 1, 1});
-    auto z0   = (vae->encode(img_pm1).to(torch::kFloat32) - mean) / std;   // [1,16,Hlat,Wlat]
+    // 2. TILED VAE-encode → normalize to the DiT z-space (inverse of the decode's
+    //    z_vae = x_final*std + mean): z0 = (encode(img) - mean) / std.
+    auto z0 = encode_image_to_latent(img_pm1, "vae_encode");   // [1,16,Hlat,Wlat]
 
     // 3. Mix noise + encoded latent at the truncated-schedule start sigma.
     const int steps = req.steps > 0 ? req.steps : 30;
@@ -791,23 +799,11 @@ torch::Tensor AnimaPipeline::stage_hires_encode(const GenerateParams& req,
     torch::NoGradGuard ng;
     const auto dev = impl_->device;
     auto img_pm1 = up_pm1.to(dev, torch::kFloat32).contiguous();
-    const int Himg = static_cast<int>(img_pm1.size(2)), Wimg = static_cast<int>(img_pm1.size(3));
-
-    auto& vae = load_vae();
-    {   // check-and-evict for the encode activation (fp32, ~hires-pixel-scaled).
-        std::unordered_set<VRAMRegistry::Token> active;
-        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
-        ensure_stage_vram(dev,
-                          static_cast<std::size_t>(2048.0 * static_cast<double>(Himg) * Wimg),
-                          active, "hires_vae_encode");
-    }
-    auto opt  = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-    auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
-    auto std  = torch::tensor(kLatStd,  opt).reshape({1, 16, 1, 1});
-    auto z_hr = (vae->encode(img_pm1).to(torch::kFloat32) - mean) / std;   // [1,16,Himg/8,Wimg/8]
+    auto z_hr = encode_image_to_latent(img_pm1, "hires_vae_encode");   // tiled encode + normalize
 
     // Re-noise at the hires-schedule start sigma. Seed distinct from the base pass so the
     // added detail isn't a correlated re-draw; -1 → random like the base init.
+    auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
     int64_t seed = req.seed;
     if (seed == -1) seed = static_cast<int64_t>(std::random_device{}());
     auto gen = make_job_generator(dev, static_cast<uint64_t>(seed) ^ 0x9E3779B97F4A7C15ULL);
@@ -898,38 +894,59 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
         img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
     auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
                        .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+    return encode_image_to_latent(img_pm1, "vae_encode");   // tiled encode + normalize [1,16,Hlat,Wlat]
+}
+
+torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1,
+                                                    const char* stage) {
+    torch::NoGradGuard ng;
     auto& vae = load_vae();
-    {   // check-and-evict for the encode activation (fp32, ~input-pixel-scaled).
+    const int Himg = static_cast<int>(img_pm1.size(2));
+    const int Wimg = static_cast<int>(img_pm1.size(3));
+    // Tiled encode: bound the transient to a latent tile that fits the honest-free budget.
+    const int tile = anima_vae_tile_latent(impl_->device, Himg / 8, Wimg / 8, /*bpp=*/1024.0);
+    {   // reserve the per-TILE encode activation + the latent blend accumulator only.
         std::unordered_set<VRAMRegistry::Token> active;
         if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
+        const double full_px = static_cast<double>(Himg) * static_cast<double>(Wimg);
+        const double tile_px = (tile <= 0) ? full_px
+            : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
         ensure_stage_vram(impl_->device,
-                          static_cast<std::size_t>(2048.0 * static_cast<double>(Himg) * Wimg),
-                          active, "vae_encode");
+                          static_cast<std::size_t>(1024.0 * tile_px + 4.0 * full_px),
+                          active, stage);
     }
     auto opt  = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
     auto std  = torch::tensor(kLatStd,  opt).reshape({1, 16, 1, 1});
-    return (vae->encode(img_pm1).to(torch::kFloat32) - mean) / std;   // [1,16,Hlat,Wlat]
+    auto z    = tiled_vae_encode_mean(vae, img_pm1, tile, /*overlap=*/8, /*tile_batch=*/1);
+    return (z.to(torch::kFloat32) - mean) / std;   // [1,16,Himg/8,Wimg/8]
 }
 
 torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& /*req*/,
                                               const torch::Tensor& x_final) {
     torch::NoGradGuard ng;
     auto& vae = load_vae();
-    // Per-stage check-and-evict for the VAE decode activation working set (fp32; ~decoded-pixel-scaled).
-    {
+    const int Hlat = static_cast<int>(x_final.size(2));
+    const int Wlat = static_cast<int>(x_final.size(3));
+    // Tiled decode: pick a latent tile that fits the honest-free budget so the transient is
+    // bounded to ONE tile, not the full frame (the SDXL/Z-Image concept). 0 ⇒ whole-frame fits.
+    const int tile = anima_vae_tile_latent(impl_->device, Hlat, Wlat, /*bpp=*/2048.0);
+    {   // Reserve the per-TILE decode activation + the full-frame fp32 blend accumulator ONLY —
+        // not the whole-frame decode, so a 2048² decode admits on a card a full-frame decode wouldn't.
         std::unordered_set<VRAMRegistry::Token> active;
         if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
-        const int64_t px = x_final.size(2) * 8 * x_final.size(3) * 8;   // latent /8 → decoded pixels
+        const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
+        const double tile_px = (tile <= 0) ? full_px
+            : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
         ensure_stage_vram(impl_->device,
-                          static_cast<std::size_t>(2048.0 * static_cast<double>(px)),
+                          static_cast<std::size_t>(2048.0 * tile_px + 16.0 * full_px),
                           active, "vae_decode");
     }
     auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
     auto std  = torch::tensor(kLatStd, opt).reshape({1, 16, 1, 1});
     auto z_vae = x_final.to(torch::kFloat32) * std + mean;   // Wan21 process_out
-    return vae->decode(z_vae);                               // [1,3,H,W] ~[-1,1]
+    return tiled_vae_decode(vae, z_vae, tile, /*overlap=*/8, /*tile_batch=*/1);   // [1,3,H,W] ~[-1,1]
 }
 
 GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,

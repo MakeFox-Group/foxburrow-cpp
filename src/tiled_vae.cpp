@@ -182,14 +182,27 @@ torch::Tensor tiled_vae_decode(FluxAutoencoderKL& vae, const torch::Tensor& z,
         dev, tile_batch, dt);
 }
 
-torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img,
-                                    int tile_size, int overlap, int tile_batch)
+torch::Tensor tiled_vae_decode(QwenImageVAE& vae, const torch::Tensor& z,
+                               int tile_size, int overlap, int tile_batch) {
+    auto params = vae->parameters();   // keep the vector alive
+    auto dev = params.front().device();
+    auto dt  = params.front().scalar_type();   // Wan/Qwen VAE loads fp32
+    return tiled_vae_decode_impl(
+        z, tile_size, overlap,
+        [&](const torch::Tensor& t) { return vae->decode(t); },
+        dev, tile_batch, dt);
+}
+
+// ── generic tiled encode-mean core (shared by AutoencoderKL 4-ch + Wan/Qwen 16-ch) ──
+namespace {
+template <typename EncodeFn>
+torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size, int overlap,
+                                         EncodeFn&& encode_fn, torch::Device dev,
+                                         c10::ScalarType vae_dtype, int tile_batch,
+                                         int latent_channels)
 {
     if (img.dim() != 4) throw std::invalid_argument("tiled_vae_encode_mean: img must be 4-D");
     if (tile_batch < 1) tile_batch = 1;
-    auto params = vae->parameters();   // keep alive; avoid dangling iterator
-    auto dev = params.front().device();
-    auto vae_dtype = params.front().scalar_type();
     auto x = img.to(vae_dtype);        // match the VAE's compute dtype
     if (x.device() != dev) x = x.to(dev);
 
@@ -213,7 +226,7 @@ torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img
 
     // No tiling — a tile spanning the whole latent ⇒ single encode.
     if (tile_size <= 0 || (tile_size >= Hi / 8 && tile_size >= Wi / 8)) {
-        return vae->encode_mean(x);
+        return encode_fn(x);
     }
 
     // Latent → pixels. A latent edge is always a clean multiple of 8 px, so no
@@ -250,7 +263,7 @@ torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img
     auto starts_w = compute_starts(Wi, tile_w);
 
     const int Hl = Hi / 8, Wl = Wi / 8;
-    auto accum   = torch::zeros({B, 4, Hl, Wl},
+    auto accum   = torch::zeros({B, latent_channels, Hl, Wl},
                                 torch::TensorOptions().dtype(torch::kFloat32).device(dev));
     auto weights = torch::zeros({1, 1, Hl, Wl},
                                 torch::TensorOptions().dtype(torch::kFloat32).device(dev));
@@ -279,7 +292,7 @@ torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img
                 x.slice(2, sh, sh + tile_h).slice(3, sw, sw + tile_w));
         }
         auto x_group = torch::cat(x_tiles, /*dim=*/0).contiguous();   // [B*K, 3, tile_h, tile_w]
-        auto z_group = vae->encode_mean(x_group);                     // [B*K, 4, tile_h/8, tile_w/8]
+        auto z_group = encode_fn(x_group);                            // [B*K, C, tile_h/8, tile_w/8]
 
         for (size_t t = i; t < end; ++t) {
             const size_t k = t - i;
@@ -293,6 +306,31 @@ torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img
         }
     }
     return accum / weights.clamp_min(1e-6f);
+}
+}  // namespace
+
+torch::Tensor tiled_vae_encode_mean(AutoencoderKL& vae, const torch::Tensor& img,
+                                    int tile_size, int overlap, int tile_batch)
+{
+    auto params = vae->parameters();   // keep alive; avoid dangling iterator
+    auto dev = params.front().device();
+    auto dt  = params.front().scalar_type();
+    return tiled_vae_encode_mean_impl(
+        img, tile_size, overlap,
+        [&](const torch::Tensor& t) { return vae->encode_mean(t); },
+        dev, dt, tile_batch, /*latent_channels=*/4);
+}
+
+torch::Tensor tiled_vae_encode_mean(QwenImageVAE& vae, const torch::Tensor& img,
+                                    int tile_size, int overlap, int tile_batch)
+{
+    auto params = vae->parameters();   // keep alive
+    auto dev = params.front().device();
+    auto dt  = params.front().scalar_type();   // Wan/Qwen VAE loads fp32
+    return tiled_vae_encode_mean_impl(
+        img, tile_size, overlap,
+        [&](const torch::Tensor& t) { return vae->encode(t); },
+        dev, dt, tile_batch, /*latent_channels=*/16);
 }
 
 }  // namespace foxburrow

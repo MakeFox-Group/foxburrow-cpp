@@ -2,6 +2,7 @@
 
 #include "foxburrow/vae.hpp"
 #include "foxburrow/flux_vae.hpp"
+#include "foxburrow/qwenimage_vae.hpp"   // Anima (Wan/Qwen 16-ch VAE) tiled decode+encode
 
 #include <torch/torch.h>
 
@@ -28,6 +29,16 @@ torch::Tensor tiled_vae_decode(
     int overlap   = 8,
     int tile_batch = 1);
 
+// Anima's Wan/Qwen VAE — 16-channel latent, spatial /8, still-image (T=1). Same
+// latent-unit tiling + feather blend as the AutoencoderKL path (the decode core is
+// channel-agnostic on its 3-channel RGB output).
+torch::Tensor tiled_vae_decode(
+    QwenImageVAE& vae,
+    const torch::Tensor& z,
+    int tile_size = 64,
+    int overlap   = 8,
+    int tile_batch = 1);
+
 // Encode an image with optional tiling. tile_size is in IMAGE pixels (image
 // shape [B, 3, H, W]; output latent [B, 4, H/8, W/8]). Overlap is in image
 // pixels as well; the latent-space overlap is overlap/8 (rounded). Returns
@@ -39,6 +50,15 @@ torch::Tensor tiled_vae_encode_mean(
     const torch::Tensor& img,
     int tile_size = 512,
     int overlap   = 64,
+    int tile_batch = 1);
+
+// Anima's Wan/Qwen VAE encode (16-channel latent mean). tile_size/overlap are LATENT
+// units, same contract as the AutoencoderKL overload.
+torch::Tensor tiled_vae_encode_mean(
+    QwenImageVAE& vae,
+    const torch::Tensor& img,
+    int tile_size = 64,
+    int overlap   = 8,
     int tile_batch = 1);
 
 }  // namespace foxburrow

@@ -128,6 +128,11 @@ private:
                                   const std::vector<double>& sig,
                                   int act_w, int act_h);
 
+    // TILED VAE-encode of a [-1,1] image → normalized DiT latent z0=(encode-mean)/std,
+    // bounding the transient to a tile that fits the honest-free budget. Shared by the
+    // img2img init, enhance-encode, and hires-encode paths. `stage` labels the reserve.
+    torch::Tensor encode_image_to_latent(const torch::Tensor& img_pm1, const char* stage);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

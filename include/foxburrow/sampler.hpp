@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -48,6 +49,27 @@ enum class SigmaScheduler { Normal, Karras };
 
 const char* to_string(SigmaScheduler s);
 std::optional<SigmaScheduler> parse_scheduler(const std::string& s);
+
+// ---------------------------------------------------------------------------
+// Sampler MENU — the (sampler, scheduler) combos this burrow OFFERS per model
+// family, advertised to the bot so its /sampler list and queue routing reflect
+// real burrow capability instead of a static DB table. SDXL/SD15 expose the
+// full k-diffusion menu; the flow-match DiT families (Z-Image / Anima / Flux2)
+// expose their single Euler. `sampler`/`scheduler` are the canonical strings
+// the bot echoes back in the generate payload (SDXL parses them via
+// parse_sampler/parse_scheduler; the DiT families ignore them and always run
+// flow-match Euler). `label` is the user-facing name; `nn_seed` marks combos
+// whose stochastic Brownian tree requires a non-negative seed.
+// ---------------------------------------------------------------------------
+struct SamplerOption {
+    std::string sampler;
+    std::string scheduler;   // "" = none / family default
+    std::string label;
+    bool        nn_seed = false;
+};
+
+// family kind ("sdxl","sd15","zimage","anima","flux2") → offered combos.
+const std::map<std::string, std::vector<SamplerOption>>& sampler_menu();
 
 // Build a sigma trajectory of length `steps + 1` (with sigma=0 sentinel
 // appended). The DDPMSchedule provides the underlying sigma table; any

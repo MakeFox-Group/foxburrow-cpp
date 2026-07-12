@@ -15,6 +15,7 @@
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
+#include "foxburrow/sampler.hpp"   // sampler_menu() — per-family sampler advertisement
 #include "foxburrow/tagger.hpp"
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/traffic_stats.hpp"
@@ -197,6 +198,29 @@ void lane_release_job(const std::string& job_id) {
 // mirrors — emitted in both the welcome frame and every status_update, plus
 // the /api/v1/status REST snapshot. The cap set MUST stay consistent with the
 // lane keys minted in lane_keys_for_job (family_to_string caps + "_hires").
+// Per-family sampler menu the bot ingests (into its real-time in-memory
+// inventory) for the /sampler list + sampler-aware queue routing. Emitted
+// identically in the welcome frame, every status_update, and the REST status
+// snapshot so the bot's mirror stays current. Static menu today (same on every
+// burrow), but per-burrow by construction so a differently-configured burrow
+// advertises its own set. See foxburrow::sampler_menu().
+nlohmann::json build_samplers_available_json() {
+    nlohmann::json out = nlohmann::json::object();
+    for (const auto& [family, opts] : foxburrow::sampler_menu()) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& o : opts) {
+            nlohmann::json e;
+            e["sampler"]   = o.sampler;
+            e["scheduler"] = o.scheduler;
+            e["label"]     = o.label;
+            e["nn_seed"]   = o.nn_seed;
+            arr.push_back(std::move(e));
+        }
+        out[family] = std::move(arr);
+    }
+    return out;
+}
+
 nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
     auto& stats = foxburrow::global_traffic_stats();
     // `idle` is the gate's real admission term (idle GPUs that can take work
@@ -1813,6 +1837,8 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         pl["generate"]        = lim.generate_pixels;
         pl["generate_hires"]  = lim.generate_hires_pixels;
         out["pixel_limits"] = std::move(pl);
+
+        out["samplers_available"] = build_samplers_available_json();
     }
 
     // Per-GPU snapshot — names, free/used VRAM, the resident model set, the
@@ -3190,6 +3216,8 @@ void handle_one_request(
                             pl["generate"]       = lim.generate_pixels;
                             pl["generate_hires"] = lim.generate_hires_pixels;
                             welcome["pixel_limits"] = std::move(pl);
+
+                            welcome["samplers_available"] = build_samplers_available_json();
                         }
                         session->push_json(welcome);
                     }
@@ -4354,6 +4382,8 @@ void handle_one_request(
                     pl["generate"]       = lim.generate_pixels;
                     pl["generate_hires"] = lim.generate_hires_pixels;
                     out["pixel_limits"]  = std::move(pl);
+
+                    out["samplers_available"] = build_samplers_available_json();
                 }
 
                 // Per-stage timing histograms (PLAN.md Step 2.L). Every

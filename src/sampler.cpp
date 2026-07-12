@@ -234,6 +234,39 @@ std::optional<Sampler> parse_sampler(const std::string& s) {
     return std::nullopt;
 }
 
+const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
+    static const std::map<std::string, std::vector<SamplerOption>> kMenu = [] {
+        std::map<std::string, std::vector<SamplerOption>> m;
+        // SDXL / SD1.5 — the k-diffusion menu. Canonical names round-trip
+        // through parse_sampler / parse_scheduler; nn_seed marks the SDE combos
+        // whose Brownian tree needs a non-negative seed.
+        const std::vector<SamplerOption> sdxl = {
+            {"euler_a",      "",       "Euler a",             false},
+            {"euler_a",      "karras", "Euler a Karras",      false},
+            {"euler",        "",       "Euler",               false},
+            {"heun",         "",       "Heun",                false},
+            {"dpmpp_2m",     "karras", "DPM++ 2M Karras",     false},
+            {"dpmpp_2m_sde", "karras", "DPM++ 2M SDE Karras", true},
+            {"dpmpp_sde",    "karras", "DPM++ SDE Karras",    true},
+            {"dpmpp_2s_a",   "karras", "DPM++ 2S a Karras",   false},
+            {"unipc",        "",       "UniPC",               false},
+            {"ddim",         "",       "DDIM",                false},
+        };
+        m["sdxl"] = sdxl;
+        m["sd15"] = sdxl;
+        // Flow-match DiT families run a fixed Euler; the field is not
+        // user-selectable, so a single canonical entry is offered.
+        const std::vector<SamplerOption> flow = {
+            {"euler", "", "Euler", false},
+        };
+        m["zimage"] = flow;
+        m["anima"]  = flow;
+        m["flux2"]  = flow;
+        return m;
+    }();
+    return kMenu;
+}
+
 bool sampler_is_stochastic(Sampler s) {
     switch (s) {
         case Sampler::EulerA:

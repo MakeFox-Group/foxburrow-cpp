@@ -261,6 +261,7 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         // maps to Euler in the pipeline. The sigma schedule is the family's fixed
         // rectified-flow schedule (not user-selectable), so scheduler = "".
         const std::vector<SamplerOption> anima = {
+            {"er_sde",   "", "ER SDE",   false},
             {"euler",    "", "Euler",    false},
             {"euler_a",  "", "Euler a",  false},
             {"heun",     "", "Heun",     false},
@@ -455,6 +456,80 @@ torch::Tensor sample_euler_ancestral_rf(
             auto noise = randn_like_gen(x, generator);
             x = (alpha_ip1 / alpha_down) * x + noise * (s_noise * renoise_coeff);
         }
+    }
+    return x;
+}
+
+// Extended Reverse-time SDE solver (ER-SDE-Solver-3) for RECTIFIED-FLOW models —
+// ComfyUI's sample_er_sde, ported 1:1. It is flow-match-native: half-logSNR uses
+// logit() (CONST model sampling), so er_lambda = sigma/(1-sigma) = sigma/alpha,
+// and every update is expressed via alpha_t = 1 - sigma. max_stage 1/2/3 selects
+// Euler / 2nd- / 3rd-order (the 3rd/2nd terms need 1/2 history steps, so early
+// steps fall back to lower order). Deterministic-part + a variance-preserving
+// noise term. `noise_scaler(x) = x*(e^{x^0.3}+10)` is ComfyUI's default.
+torch::Tensor sample_er_sde_rf(
+    const torch::Tensor& x_init,
+    const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator,
+    double s_noise,
+    int max_stage)
+{
+    auto x = x_init.clone();
+    const int64_t N = sigmas.size(0) - 1;
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
+    std::vector<double> s(N + 1);
+    for (int64_t i = 0; i <= N; ++i) s[i] = sig_cpu[i].item<double>();
+    // offset_first_sigma_for_snr: sigma=1 → logit(1)=+inf; nudge it just below 1.
+    if (s[0] >= 1.0) s[0] = 1.0 - 1e-4;
+    // er_lambda = exp(-half_log_snr) = sigma/(1-sigma) for CONST model sampling.
+    std::vector<double> el(N + 1);
+    for (int64_t i = 0; i <= N; ++i)
+        el[i] = (s[i] <= 0.0) ? 0.0 : (s[i] >= 1.0 ? 1e12 : s[i] / (1.0 - s[i]));
+    auto ns = [](double v) { return v * (std::exp(std::pow(v, 0.3)) + 10.0); };
+    const int P = 200;
+
+    torch::Tensor old_denoised, old_denoised_d;
+    for (int64_t i = 0; i < N; ++i) {
+        auto denoised = denoise(x, s[i]);
+        const int stage_used = std::min<int>(max_stage, static_cast<int>(i) + 1);
+        if (s[i + 1] == 0.0) { x = denoised; old_denoised = denoised; continue; }
+
+        const double el_s = el[i], el_t = el[i + 1];
+        const double alpha_s = s[i]     / el_s;       // = 1 - s[i]
+        const double alpha_t = s[i + 1] / el_t;       // = 1 - s[i+1]
+        const double r_alpha = alpha_t / alpha_s;
+        const double r = ns(el_t) / ns(el_s);
+        x = (r_alpha * r) * x + (alpha_t * (1.0 - r)) * denoised;
+
+        if (stage_used >= 2 && old_denoised.defined()) {
+            const double dt = el_t - el_s;
+            const double step = -dt / P;
+            double sum_s = 0.0;
+            for (int k = 0; k < P; ++k) sum_s += 1.0 / ns(el_t + k * step);
+            sum_s *= step;
+            auto denoised_d = (denoised - old_denoised) / (el_s - el[i - 1]);
+            x = x + (alpha_t * (dt + sum_s * ns(el_t))) * denoised_d;
+
+            if (stage_used >= 3 && old_denoised_d.defined()) {
+                double sum_u = 0.0;
+                for (int k = 0; k < P; ++k) {
+                    const double lp = el_t + k * step;
+                    sum_u += (lp - el_s) / ns(lp);
+                }
+                sum_u *= step;
+                auto denoised_u = (denoised_d - old_denoised_d) / ((el_s - el[i - 2]) / 2.0);
+                x = x + (alpha_t * ((dt * dt) / 2.0 + sum_u * ns(el_t))) * denoised_u;
+            }
+            old_denoised_d = denoised_d;
+        }
+
+        if (s_noise > 0.0) {
+            const double noise_term = std::sqrt(std::max(0.0, el_t * el_t - el_s * el_s * r * r));
+            auto noise = randn_like_gen(x, generator);
+            x = x + (alpha_t * s_noise * noise_term) * noise;
+        }
+        old_denoised = denoised;
     }
     return x;
 }

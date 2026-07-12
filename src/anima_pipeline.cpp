@@ -493,6 +493,13 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     // retried — so a permanent mismatch can't drive a re-queue loop).
     if (!sampler_supported("anima", req.sampler))
         throw std::runtime_error("invalid sampler '" + req.sampler + "' for Anima models");
+    // er_sde is a flow-match-native SDE that isn't in the k-diffusion Sampler enum,
+    // so detect it by normalized name.
+    std::string samp_norm;
+    for (char c : req.sampler)
+        if (c != ' ' && c != '-' && c != '_')
+            samp_norm += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool is_er_sde = (samp_norm == "ersde");
     const Sampler sampler_choice = parse_sampler(req.sampler).value_or(Sampler::Euler);
 
     // Rectified-flow sigma trajectory (shift=3.0), [steps+1] fp32 with the trailing
@@ -528,8 +535,11 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
         ? static_cast<int64_t>(std::random_device{}()) : req.seed;
     auto gen = make_job_generator(impl_->device, static_cast<uint64_t>(sampler_seed));
 
-    // Euler A → rectified-flow ancestral (the eps-convention noise blows up on a
+    // Flow-match-native samplers (their eps-convention counterparts blow up on a
     // flow-match model); the deterministic samplers reuse the shared dispatcher.
+    if (is_er_sde)
+        return sample_er_sde_rf(x_init, sigmas, denoise, &gen,
+                                /*s_noise=*/1.0, /*max_stage=*/3);
     if (sampler_choice == Sampler::EulerA)
         return sample_euler_ancestral_rf(x_init, sigmas, denoise, &gen,
                                          /*eta=*/1.0, /*s_noise=*/1.0);

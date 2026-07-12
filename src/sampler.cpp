@@ -262,6 +262,7 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         // rectified-flow schedule (not user-selectable), so scheduler = "".
         const std::vector<SamplerOption> anima = {
             {"euler",    "", "Euler",    false},
+            {"euler_a",  "", "Euler a",  false},
             {"heun",     "", "Heun",     false},
             {"dpmpp_2m", "", "DPM++ 2M", false},
         };
@@ -413,6 +414,46 @@ torch::Tensor sample_euler_ancestral(
         if (sigma_next > 0.0) {
             auto noise = randn_like_gen(x, generator);
             x = x + noise * (sigma_up * s_noise);
+        }
+    }
+    return x;
+}
+
+// Euler ancestral for RECTIFIED-FLOW (flow-match) models — ComfyUI's
+// sample_euler_ancestral_RF. The plain (eps-convention) ancestral above adds
+// noise scaled by sigma_up, which is variance-EXPLODING and blows up on a
+// flow-match model (x_t = (1-sigma)*x0 + sigma*eps is variance-preserving); the
+// RF variant instead rescales x by the alpha ratio (alpha = 1 - sigma) before
+// re-noising. Ported 1:1 from ComfyUI. Used only by the flow-match families.
+torch::Tensor sample_euler_ancestral_rf(
+    const torch::Tensor& x_init,
+    const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator,
+    double eta,
+    double s_noise)
+{
+    auto x = x_init.clone();
+    const int64_t N = sigmas.size(0) - 1;
+    const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
+    for (int64_t i = 0; i < N; ++i) {
+        const double sigma      = sig_cpu[i].item<double>();
+        const double sigma_next = sig_cpu[i + 1].item<double>();
+        auto denoised = denoise(x, sigma);
+        if (sigma_next == 0.0) { x = denoised; continue; }
+        const double downstep_ratio = 1.0 + (sigma_next / sigma - 1.0) * eta;
+        const double sigma_down = sigma_next * downstep_ratio;
+        const double alpha_ip1  = 1.0 - sigma_next;
+        const double alpha_down = 1.0 - sigma_down;
+        const double renoise_coeff = std::sqrt(std::max(0.0,
+            sigma_next * sigma_next
+            - sigma_down * sigma_down * (alpha_ip1 * alpha_ip1) / (alpha_down * alpha_down)));
+        // Euler step to sigma_down (identical to the eps euler in denoised form).
+        const double sdr = sigma_down / sigma;
+        x = sdr * x + (1.0 - sdr) * denoised;
+        if (eta > 0.0) {
+            auto noise = randn_like_gen(x, generator);
+            x = (alpha_ip1 / alpha_down) * x + noise * (s_noise * renoise_coeff);
         }
     }
     return x;

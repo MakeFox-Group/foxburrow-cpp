@@ -484,26 +484,16 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     const float cfg = req.cfg_scale;
     const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
 
-    // Sampler selection. The DETERMINISTIC k-diffusion samplers (Euler / Heun /
-    // DPM++ 2M) are convention-independent and correct on a flow-match model —
-    // they use only denoised + sigmas (denoised = x - sigma*v, the rectified-flow
-    // x0 estimate), exactly how ComfyUI runs flow-match models — so we reuse the
-    // tested sampler.cpp implementations. The ancestral/SDE variants instead need
-    // the rectified-flow noise scaling (alpha = 1 - sigma), which is NOT ported
-    // yet and produces garbage with the eps-convention noise; so Euler A maps to
-    // deterministic Euler for now, and any OTHER stochastic sampler is rejected
-    // with a clean TERMINAL error ('invalid' → ParamInvalid, never retried — so a
-    // permanent mismatch can't drive a re-queue loop).
-    Sampler sampler_choice;
-    const auto parsed = parse_sampler(req.sampler);
-    if (parsed && (*parsed == Sampler::EulerA || *parsed == Sampler::Euler)) {
-        sampler_choice = Sampler::Euler;   // ancestral RF not ported → deterministic Euler
-    } else if (parsed && sampler_supported("anima", req.sampler)) {
-        sampler_choice = *parsed;
-    } else {
-        throw std::runtime_error("invalid sampler '" + req.sampler +
-                                 "' for Anima models");
-    }
+    // Sampler selection. denoised = x - sigma*v is the rectified-flow x0 estimate,
+    // exactly how ComfyUI runs flow-match models, so the DETERMINISTIC k-diffusion
+    // samplers (Euler / Heun / DPM++ 2M) are convention-independent and reuse the
+    // shared implementations. Euler A needs the rectified-flow ancestral noise
+    // (alpha = 1 - sigma) — dispatched below. A sampler not offered for Anima is
+    // rejected with a clean TERMINAL error ('invalid' → ParamInvalid, never
+    // retried — so a permanent mismatch can't drive a re-queue loop).
+    if (!sampler_supported("anima", req.sampler))
+        throw std::runtime_error("invalid sampler '" + req.sampler + "' for Anima models");
+    const Sampler sampler_choice = parse_sampler(req.sampler).value_or(Sampler::Euler);
 
     // Rectified-flow sigma trajectory (shift=3.0), [steps+1] fp32 with the trailing
     // 0.0 the k-diffusion samplers expect at the terminal step. sigmas[0] ==
@@ -538,6 +528,11 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
         ? static_cast<int64_t>(std::random_device{}()) : req.seed;
     auto gen = make_job_generator(impl_->device, static_cast<uint64_t>(sampler_seed));
 
+    // Euler A → rectified-flow ancestral (the eps-convention noise blows up on a
+    // flow-match model); the deterministic samplers reuse the shared dispatcher.
+    if (sampler_choice == Sampler::EulerA)
+        return sample_euler_ancestral_rf(x_init, sigmas, denoise, &gen,
+                                         /*eta=*/1.0, /*s_noise=*/1.0);
     return sample(sampler_choice, x_init, sigmas, denoise, &gen,
                   /*eta=*/1.0, /*s_noise=*/1.0);
 }

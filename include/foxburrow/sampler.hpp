@@ -190,6 +190,15 @@ torch::Tensor sample_euler_ancestral(
     at::Generator* generator = nullptr,
     double eta = 1.0, double s_noise = 1.0);
 
+// Euler ancestral for RECTIFIED-FLOW models (ComfyUI sample_euler_ancestral_RF):
+// re-noises with the alpha-ratio rescale (alpha = 1 - sigma) instead of the
+// eps-convention sigma_up, which blows up on a flow-match model. Flow-match only.
+torch::Tensor sample_euler_ancestral_rf(
+    const torch::Tensor& x_init, const torch::Tensor& sigmas,
+    const DenoiseFn& denoise,
+    at::Generator* generator = nullptr,
+    double eta = 1.0, double s_noise = 1.0);
+
 // Heun's method (Karras et al. 2022, Algorithm 2). Same churn parameters as
 // sample_euler; no-op at A1111's defaults.
 torch::Tensor sample_heun(

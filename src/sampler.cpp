@@ -260,12 +260,18 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         // (alpha = 1 - sigma) — NOT ported yet — so they are NOT offered; Euler A
         // maps to Euler in the pipeline. The sigma schedule is the family's fixed
         // rectified-flow schedule (not user-selectable), so scheduler = "".
+        // Each offered with the default rectified-flow schedule and the beta57
+        // schedule (Beta(0.5,0.7), the model author's recommended painterly curve).
         const std::vector<SamplerOption> anima = {
-            {"er_sde",   "", "ER SDE",   false},
-            {"euler",    "", "Euler",    false},
-            {"euler_a",  "", "Euler a",  false},
-            {"heun",     "", "Heun",     false},
-            {"dpmpp_2m", "", "DPM++ 2M", false},
+            {"er_sde",   "",       "ER SDE",            false},
+            {"er_sde",   "beta57", "ER SDE (beta57)",   false},
+            {"euler",    "",       "Euler",             false},
+            {"euler",    "beta57", "Euler (beta57)",    false},
+            {"euler_a",  "",       "Euler a",           false},
+            {"euler_a",  "beta57", "Euler a (beta57)",  false},
+            {"heun",     "",       "Heun",              false},
+            {"dpmpp_2m", "",       "DPM++ 2M",          false},
+            {"dpmpp_2m", "beta57", "DPM++ 2M (beta57)", false},
         };
         m["anima"] = anima;
         // Z-Image / Flux2 still run a fixed Euler (sampler choice not wired yet).

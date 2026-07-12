@@ -76,6 +76,60 @@ std::vector<double> make_sigmas(int steps) {
     return sig;
 }
 
+// Regularized incomplete beta I_x(a,b) — Numerical Recipes continued fraction.
+double betacf(double a, double b, double x) {
+    const int MAXIT = 200; const double EPS = 3e-12, FPMIN = 1e-300;
+    const double qab = a + b, qap = a + 1.0, qam = a - 1.0;
+    double c = 1.0, d = 1.0 - qab * x / qap;
+    if (std::abs(d) < FPMIN) d = FPMIN;
+    d = 1.0 / d; double h = d;
+    for (int m = 1; m <= MAXIT; ++m) {
+        const int m2 = 2 * m;
+        double aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d; if (std::abs(d) < FPMIN) d = FPMIN;
+        c = 1.0 + aa / c; if (std::abs(c) < FPMIN) c = FPMIN;
+        d = 1.0 / d; h *= d * c;
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d; if (std::abs(d) < FPMIN) d = FPMIN;
+        c = 1.0 + aa / c; if (std::abs(c) < FPMIN) c = FPMIN;
+        d = 1.0 / d; const double del = d * c; h *= del;
+        if (std::abs(del - 1.0) < EPS) break;
+    }
+    return h;
+}
+double reg_betainc(double a, double b, double x) {
+    if (x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+    const double bt = std::exp(std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b)
+                               + a * std::log(x) + b * std::log(1.0 - x));
+    return (x < (a + 1.0) / (a + b + 2.0)) ? bt * betacf(a, b, x) / a
+                                           : 1.0 - bt * betacf(b, a, 1.0 - x) / b;
+}
+// Inverse regularized incomplete beta (= scipy.stats.beta.ppf) via bisection.
+double betaincinv(double a, double b, double p) {
+    if (p <= 0.0) return 0.0;
+    if (p >= 1.0) return 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int it = 0; it < 80; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (reg_betainc(a, b, mid) < p) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+// beta57 schedule: ComfyUI's beta_scheduler with alpha=0.5, beta=0.7 mapped onto
+// the rectified-flow sigma curve. Front-loaded decay → more low-noise steps.
+std::vector<double> make_beta57_sigmas(int steps) {
+    std::vector<double> sig;
+    sig.reserve(steps + 1);
+    for (int i = 0; i < steps; ++i) {
+        const double u = 1.0 - static_cast<double>(i) / steps;   // 1 - linspace(0,1,steps,endpoint=False)
+        const double frac = betaincinv(0.5, 0.7, u);             // inverse beta CDF → schedule fraction
+        sig.push_back(time_snr_shift(3.0, frac));                // flow sigma at that fraction
+    }
+    sig.push_back(0.0);
+    return sig;
+}
+
 // Generic resident load: copy every named parameter from `file` (under `prefix`)
 // into GPU storage of `dtype`; non-float tensors keep their file dtype. Buffers
 // (rope tables etc. are computed, not stored) are only copied if present.
@@ -505,7 +559,13 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     // Rectified-flow sigma trajectory (shift=3.0), [steps+1] fp32 with the trailing
     // 0.0 the k-diffusion samplers expect at the terminal step. sigmas[0] ==
     // time_snr_shift(3,1) == 1.0, matching the unit-scale init noise.
-    const auto sig = make_sigmas(steps);
+    // Scheduler: beta57 (Beta(0.5,0.7)) front-loads the low-noise steps; anything
+    // else uses the default rectified-flow schedule. Anima honors req.scheduler.
+    std::string sched_norm;
+    for (char c : req.scheduler)
+        if (c != ' ' && c != '-' && c != '_')
+            sched_norm += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const auto sig = (sched_norm == "beta57") ? make_beta57_sigmas(steps) : make_sigmas(steps);
     const std::vector<float> sigf(sig.begin(), sig.end());
     auto sigmas = torch::tensor(sigf, torch::TensorOptions()
                                           .dtype(torch::kFloat32).device(impl_->device));

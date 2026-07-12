@@ -118,6 +118,26 @@ ComponentModuleCache<QwenImageVAE>& anima_vae_cache() {
     return inst;
 }
 
+// Per-stage check-and-evict (mirrors SDXL's ensure_vram_for_stage). Reserve `need` activation
+// bytes on `dev`, evicting LRU NON-active registry entries ONLY IF it doesn't already fit — so a
+// roomy card evicts nothing and stays warm, a tight card frees the exact deficit. If it still
+// can't fit after evicting everything evictable, FAIL CLEANLY (throw) so the runner turns it into
+// JobFailed → the bot SetErrors it — NEVER let the forward crawl the allocator to a hang. `active`
+// holds THIS stage's live component tokens so they're never the eviction victim.
+void ensure_stage_vram(torch::Device dev, std::size_t need,
+                       const std::unordered_set<VRAMRegistry::Token>& active,
+                       const char* stage) {
+    if (need == 0) return;
+    auto* reg = vram_registry_for(dev);
+    if (!reg) return;
+    reg->reserve_for(need, active);
+    if (reg->available_bytes() < need)
+        throw std::runtime_error(
+            std::string("anima ") + stage + ": working set ("
+            + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
+            + " even after full eviction");
+}
+
 }  // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -376,6 +396,13 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
         }
     }
 
+    // Per-stage check-and-evict for the Qwen3 forward (sequence-bounded → modest working set).
+    {
+        std::unordered_set<VRAMRegistry::Token> active;
+        if (impl_->qwen_token != VRAMRegistry::kInvalidToken) active.insert(impl_->qwen_token);
+        ensure_stage_vram(impl_->device, 512ull * 1024 * 1024, active, "text_encode");
+    }
+
     // Qwen: RAW encode (no chat template, no BOS). T5: unigram + trailing </s>.
     auto qids_pos = impl_->ids_to_tensor(impl_->qtok->encode(req.positive_prompt));
     auto qids_neg = impl_->ids_to_tensor(impl_->qtok->encode(req.negative_prompt));
@@ -417,26 +444,16 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     // the stack is empty, else the cached baked variant (built + BAKE_LORA-staged on first use).
     auto& dit = load_dit(req.resolved_loras, req.loras);
 
-    // ── Per-stage check-and-evict (mirrors SDXL's ensure_vram_for_stage) ─────────────────────────
-    // Reserve the dit_sample ACTIVATION working set on this card, evicting LRU non-active registry
-    // entries ONLY IF it doesn't already fit. The just-swapped outgoing DiT (released above → use_count
-    // 1) is the natural LRU victim, so a LoRA job reclaims the clean DiT's 4.4 GB — but on a roomy card
-    // (or when the idle sibling holds the other components) nothing is evicted and everything stays
-    // warm. If the working set can't fit even after evicting everything evictable, FAIL CLEANLY here so
-    // the runner turns it into JobFailed → the bot SetErrors it — NEVER let the forward crawl the
-    // allocator to a hang (the 92% lock-up).
-    if (auto* reg = vram_registry_for(impl_->device)) {
+    // Per-stage check-and-evict: reserve the DiT-sample activation working set, keeping THIS job's
+    // components (the swapped-in variant is active; the outgoing clean/variant DiT released above is
+    // the natural LRU victim). Evicts only if it doesn't already fit; fails cleanly if it truly can't.
+    {
         std::unordered_set<VRAMRegistry::Token> active;
-        if (impl_->dit_token  != VRAMRegistry::kInvalidToken) active.insert(impl_->dit_token);
-        if (impl_->qwen_token != VRAMRegistry::kInvalidToken) active.insert(impl_->qwen_token);
-        if (impl_->vae_token  != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
+        for (auto t : {impl_->dit_token, impl_->qwen_token, impl_->vae_token})
+            if (t != VRAMRegistry::kInvalidToken) active.insert(t);
         const std::size_t act = static_cast<std::size_t>(
             vram_coeff::kAnimaDitGateBpp * static_cast<double>(req.width) * static_cast<double>(req.height));
-        reg->reserve_for(act, active);
-        if (reg->available_bytes() < act)
-            throw std::runtime_error(
-                "anima dit_sample: activation working set (" + std::to_string(act >> 20) +
-                " MiB) does not fit on " + impl_->device.str() + " even after full eviction");
+        ensure_stage_vram(impl_->device, act, active, "dit_sample");
     }
 
     const int steps = req.steps > 0 ? req.steps : 30;
@@ -466,6 +483,15 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& /*req*/,
                                               const torch::Tensor& x_final) {
     torch::NoGradGuard ng;
     auto& vae = load_vae();
+    // Per-stage check-and-evict for the VAE decode activation working set (fp32; ~decoded-pixel-scaled).
+    {
+        std::unordered_set<VRAMRegistry::Token> active;
+        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
+        const int64_t px = x_final.size(2) * 8 * x_final.size(3) * 8;   // latent /8 → decoded pixels
+        ensure_stage_vram(impl_->device,
+                          static_cast<std::size_t>(2048.0 * static_cast<double>(px)),
+                          active, "vae_decode");
+    }
     auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
     auto std  = torch::tensor(kLatStd, opt).reshape({1, 16, 1, 1});

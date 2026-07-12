@@ -1516,6 +1516,16 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const auto& jid = ctx.job_id;
     const auto& label = g.params().model;
     auto mk = [&](ModelSubkind sk) { return ModelRef{ModelFamily::Anima, sk, label}; };
+    // The DiT-sample stage BAKES the LoRA stack into a per-stack DiT variant, so its residency
+    // identity is the checkpoint PLUS the LoRA stack — NOT the bare checkpoint. Without a distinct
+    // label the scheduler credits the CLEAN DiT (same label) to a LoRA job → routes it onto whichever
+    // card already holds the clean DiT and then evicts+re-bakes there, instead of an idle/roomy card
+    // where nothing has to move. Mirrors SDXL's baked_label(sig). A REPEAT of the same stack still
+    // matches its own warm variant (dit_label unchanged), so residency reuse is preserved.
+    std::string dit_label = label;
+    for (const auto& lr : g.params().loras)
+        dit_label += "#lora:" + lr.name + "@" + std::to_string(lr.scale);
+    auto mk_dit = [&](ModelSubkind sk) { return ModelRef{ModelFamily::Anima, sk, dit_label}; };
     const int w = g.params().width;
     const int h = g.params().height;
     std::vector<std::shared_ptr<Stage>> stages;
@@ -1528,7 +1538,7 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const int il  = push(std::make_shared<AnimaInitLatentStage>(
         jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
     const int dit = push(std::make_shared<AnimaDitSampleStage>(
-        jid, "anima_dit_sample", g.sched_class(), mk(ModelSubkind::AnimaDit),
+        jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
         OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
         OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
         OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));

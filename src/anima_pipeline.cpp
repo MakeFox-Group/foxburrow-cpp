@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <unordered_set>
 #include <vector>
@@ -648,8 +649,18 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         std::unordered_set<VRAMRegistry::Token> active;
         for (auto t : {impl_->dit_token, impl_->vae_token})
             if (t != VRAMRegistry::kInvalidToken) active.insert(t);
-        const std::size_t act = static_cast<std::size_t>(
+        // CLAIRVOYANT reserve: the StagePeakMeter's measured worst-case activation for THIS exact
+        // (w,h) — committed by the Probe below — RATCHETS the reservation; the kAnimaDitGateBpp formula
+        // is only the cold-start FLOOR for a never-seen shape (a guaranteed over-estimate: measured
+        // ~264-348 B/px, seed 512). So the ledger's min-subset reserve_for evicts exactly the REAL
+        // working set, self-correcting per shape instead of trusting one hardcoded number forever.
+        const std::size_t seed = static_cast<std::size_t>(
             vram_coeff::kAnimaDitGateBpp * static_cast<double>(act_w) * static_cast<double>(act_h));
+        std::size_t act = seed;
+        if (auto* reg = vram_registry_for(impl_->device))
+            act = vram_cost::resolve(reg->peaks(),
+                      {"anima:dit_sample", hash_shape({act_w, act_h})}, seed, /*weight_bytes=*/0)
+                  .transient_bytes;
         ensure_stage_vram(impl_->device, act, active, "dit_sample");
     }
 
@@ -708,6 +719,14 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
 
     // Flow-match-native samplers (their eps-convention counterparts blow up on a
     // flow-match model); the deterministic samplers reuse the shared dispatcher.
+    // Bracket the sampling in a StagePeakMeter Probe: it resets the allocator's peak
+    // counter on construction and commits (peak − baseline) as the measured activation
+    // for this (stage, shape) on destruction (any return path) — the ratchet the reserve
+    // above reads on the next run of the same shape.
+    std::optional<StagePeakMeter::Probe> probe;
+    if (auto* reg = vram_registry_for(impl_->device))
+        probe.emplace(reg->peaks(),
+                      StagePeakMeter::Key{"anima:dit_sample", hash_shape({act_w, act_h})});
     if (is_er_sde)
         return sample_er_sde_rf(x_init, sigmas, denoise, &gen,
                                 /*s_noise=*/1.0, /*max_stage=*/3);

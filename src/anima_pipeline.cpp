@@ -124,16 +124,38 @@ ComponentModuleCache<QwenImageVAE>& anima_vae_cache() {
 // can't fit after evicting everything evictable, FAIL CLEANLY (throw) so the runner turns it into
 // JobFailed → the bot SetErrors it — NEVER let the forward crawl the allocator to a hang. `active`
 // holds THIS stage's live component tokens so they're never the eviction victim.
+// Churn-avoidance headroom kept free (beyond the stage's own activation) so the
+// caching allocator ALWAYS has room to cache freed blocks. Near the budget ceiling
+// the allocator can't cache, so every activation alloc/free degrades to a raw
+// cudaMalloc/cudaFree syscall — the forward still completes but ~100× slower (the
+// job-223 "12-minute DiT_SAMPLE" that never OOM'd and never tripped the fence). We
+// pass need+floor to reserve_for so eviction leaves this margin; a job-233-style
+// coexisting clean DiT is the natural victim and gets reclaimed here.
+constexpr std::size_t kStageChurnFloorBytes = 1024ull * 1024 * 1024;   // 1 GiB
+
+// Per-stage check-and-evict. Reserves the stage's activation working set PLUS a
+// churn-avoidance floor, evicting LRU non-active entries only as far as needed to
+// reach that target (never over-evicting past it). If the activation itself can't
+// fit even after full eviction, throw an OOM-WORDED error: the gpu_runner's is_oom
+// backstop hard-evicts everything-but-this-model and fails the stage, and the bot
+// re-queues it (bounded by MaxOomRetries) so it can retry on a roomier burrow, then
+// terminalizes — a clean fatal, NEVER a silent allocator thrash.
 void ensure_stage_vram(torch::Device dev, std::size_t need,
                        const std::unordered_set<VRAMRegistry::Token>& active,
                        const char* stage) {
     if (need == 0) return;
     auto* reg = vram_registry_for(dev);
     if (!reg) return;
-    reg->reserve_for(need, active);
+    // Target need + churn floor so the forward runs with caching headroom (prevents
+    // the near-ceiling syscall thrash). reserve_for still evicts only if the card is
+    // actually short of the target, and stops the instant it reaches it.
+    reg->reserve_for(need + kStageChurnFloorBytes, active);
+    // Hard requirement is the activation alone: proceed if that fits (the floor is a
+    // best-effort margin, not a gate — rejecting a tight-but-fittable job would be
+    // worse than a slightly smaller cache). Only a genuine won't-fit throws.
     if (reg->available_bytes() < need)
         throw std::runtime_error(
-            std::string("anima ") + stage + ": working set ("
+            std::string("CUDA out of memory: anima ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
             + " even after full eviction");
 }

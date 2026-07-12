@@ -694,14 +694,41 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
 
     torch::Tensor t5w;   // empty → weights 1.0 (v1: no prompt weighting)
 
+    // Guidance-INTERVAL CFG skip (training-free, often a small quality GAIN — NVIDIA
+    // arXiv 2404.07724): CFG is harmful at high noise (schedule start) and unnecessary
+    // at low noise (schedule end) — it only shapes semantics/composition in the middle.
+    // So run the SECOND (uncond) forward + apply CFG ONLY on the middle fraction of the
+    // STEP schedule, skipping it on the first ~15% and last ~25% of steps → deletes
+    // ~40% of the uncond forwards for free. Gated on the step-INDEX fraction (NOT the
+    // sigma value: the rectified-flow schedule is front-loaded, so a sigma-proportional
+    // gate would mis-place the interval). ANIMA_CFG_INTERVAL=0 restores full CFG (A/B).
+    const int Nsig = static_cast<int>(sig.size());
+    static const bool cfg_interval = [] {
+        const char* e = std::getenv("ANIMA_CFG_INTERVAL");
+        return !(e && (*e == '0' || *e == 'f' || *e == 'F'));   // default ON
+    }();
+    constexpr double kCfgLo = 0.15, kCfgHi = 0.75;
     // Flow-match denoiser: DiT velocity (CFG-combined) → x0 estimate. multiplier=1.0
     // means the DiT is fed t == sigma directly.
     DenoiseFn denoise = [&](const torch::Tensor& xt, double sigma) -> torch::Tensor {
         auto s = torch::full({1}, sigma, torch::TensorOptions()
                                              .dtype(torch::kFloat32).device(impl_->device));
         auto v_c = dit->forward(xt, s, cond.qh_pos, cond.t5_pos, t5w);
+        // Step fraction from this sigma's position in the schedule: 0 at the noisiest
+        // sigma (start) → ~1 near the end. Nearest-sigma lookup so samplers that eval at
+        // intermediate sigmas (heun/dpmpp) still land in the right bucket.
+        double frac = 0.0;
+        if (Nsig > 1) {
+            int idx = 0; double best = 1e300;
+            for (int i = 0; i < Nsig; ++i) {
+                const double d = std::abs(sig[i] - sigma);
+                if (d < best) { best = d; idx = i; }
+            }
+            frac = static_cast<double>(idx) / static_cast<double>(Nsig - 1);
+        }
+        const bool apply_cfg = guided && (!cfg_interval || (frac >= kCfgLo && frac <= kCfgHi));
         torch::Tensor v;
-        if (guided) {
+        if (apply_cfg) {
             auto v_u = dit->forward(xt, s, cond.qh_neg, cond.t5_neg, t5w);
             v = v_u + cfg * (v_c - v_u);
         } else {

@@ -1,0 +1,100 @@
+#pragma once
+
+#include "foxburrow/pipeline.hpp"
+
+#include <torch/torch.h>
+
+#include <memory>
+
+namespace foxburrow {
+
+// Forward declarations (real definitions in their own headers).
+struct Qwen3Tokenizer;
+struct T5Tokenizer;
+class  Qwen3ModelImpl;    struct Qwen3Model;
+class  AnimaDiTImpl;      struct AnimaDiT;
+class  QwenImageVAEImpl;  struct QwenImageVAE;
+
+// Anima (NVIDIA Cosmos-Predict2-2B) family pipeline. Owns its three components:
+//   - Qwen3-0.6B text encoder (bf16)  — LAST hidden state WITH final RMSNorm
+//   - Anima DiT (bf16, includes the in-DiT llm_adapter)
+//   - Qwen-Image VAE (fp32, = Wan 2.1 VAE)
+// and references to the Qwen3 + T5 tokenizers (Anima tokenizes each prompt with
+// BOTH). Rectified-flow sampling with CFG (shift=3.0, multiplier=1.0).
+//
+// Bundle layout (same slots as Z-Image / Flux2):
+//   primary      → Anima DiT safetensors           (prefix model.diffusion_model.)
+//   vae          → Qwen-Image VAE safetensors       (bare keys)
+//   text_encoder → Qwen3-0.6B safetensors           (prefix model.)
+//
+// NOTE (vs ZImagePipeline): this is a RESIDENT-LOAD pipeline — it does NOT use
+// the VRAMRegistry / BlockPrefetcher streaming / ComponentManager machinery.
+// The full stack is only ~5.5 GB, so all three components load resident. LoRA,
+// variation-seed slerp, img2img and hires are NOT implemented (TODO). See .cpp.
+class AnimaPipeline : public Pipeline {
+public:
+    AnimaPipeline(torch::Device device,
+                  c10::ScalarType inference_dtype,
+                  const Qwen3Tokenizer& qwen_tokenizer,
+                  const T5Tokenizer& t5_tokenizer);
+    ~AnimaPipeline() override;
+
+    ModelFamily family() const override { return ModelFamily::Anima; }
+    void set_bundle(Bundle bundle) override;
+    void invalidate_loaded() override;
+    GeneratedImage generate(const GenerateParams& req) override;
+
+    // ──────────────────────── stage-DAG accessors ────────────────────────
+    torch::Device   device()          const;
+    c10::ScalarType inference_dtype() const;
+    const Bundle&   current_bundle()  const;
+
+    Qwen3Model&    load_qwen();  void unload_qwen();  bool qwen_loaded() const;
+    // load_dit resolves the DiT for this job's LoRA stack: an empty stack returns the
+    // clean cached DiT; a non-empty stack returns a BAKED variant (W+=Δ merged once,
+    // cached by model+lora-signature) so the sampling forwards run at base speed instead
+    // of folding the LoRA at-output on every step. `lora_reqs` supplies the per-LoRA names
+    // for the LOAD_LORA/BAKE_LORA stage rows (parallel to `loras`).
+    AnimaDiT&      load_dit(
+        const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& loras = {},
+        const std::vector<LoraRequest>& lora_reqs = {});
+    void unload_dit();   bool dit_loaded()  const;
+    QwenImageVAE&  load_vae();   void unload_vae();   bool vae_loaded()  const;
+
+    // Anima uses classifier-free guidance, so the text-encode stage must carry
+    // BOTH the positive and negative conditioning (Qwen3 hidden + T5 ids) to the
+    // dit-sample stage. (Z-Image is guidance-distilled and needs only one.)
+    struct TextCond {
+        torch::Tensor qh_pos;   // [1, Nq_pos, 1024]  inference dtype
+        torch::Tensor qh_neg;   // [1, Nq_neg, 1024]
+        torch::Tensor t5_pos;   // [1, Nt_pos]  int64
+        torch::Tensor t5_neg;   // [1, Nt_neg]  int64
+    };
+
+    // Tokenize (qwen raw + t5) and run Qwen3-0.6B for pos & neg, applying the
+    // final RMSNorm. load_qwen() is invoked internally.
+    TextCond stage_text_encode(const GenerateParams& req);
+
+    // Initial noise latent [1, 16, H/8, W/8] fp32 on the pipeline's device.
+    torch::Tensor stage_init_latent(const GenerateParams& req);
+
+    // Rectified-flow Euler sampler with CFG. load_dit() invoked internally.
+    // Returns the final NORMALIZED latent (fp32).
+    torch::Tensor stage_dit_sample(const GenerateParams& req,
+                                   const TextCond& cond,
+                                   const torch::Tensor& x_init);
+
+    // Wan2.1 latent un-normalize + VAE decode → image [1, 3, H, W] fp32 in ~[-1,1].
+    torch::Tensor stage_vae_decode(const GenerateParams& req,
+                                   const torch::Tensor& x_final);
+
+    // CPU pack: NCHW float [-1,1] → HWC uint8 RGB.
+    GeneratedImage stage_pack_image(const GenerateParams& req,
+                                    const torch::Tensor& img);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace foxburrow

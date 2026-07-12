@@ -85,6 +85,16 @@ model_groups_for(const ModelRegistry& registry) {
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::Flux2TextEncoder)) {
         out["flux2_components"].insert(e.name);
     }
+    // Anima components (Cosmos-Predict2-2B: DiT + Qwen-Image VAE + Qwen3-0.6B).
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaDiT)) {
+        out["anima_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaVAE)) {
+        out["anima_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaTextEncoder)) {
+        out["anima_components"].insert(e.name);
+    }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LoRA)) {
         out["loras"].insert(e.name);
     }
@@ -164,6 +174,11 @@ void compute_derived_caps(GpuConfig& g) {
         // vae_decode). A worker that runs Z-Image runs Flux2 by default —
         // operators can still deny it explicitly per-GPU.
         g.capabilities_derived.insert("flux2");
+        // Anima (Cosmos-Predict2-2B) shares the same op-set (text_encode,
+        // dit_sample, vae_decode). A worker that runs Z-Image runs Anima by
+        // default; deny per-GPU with deny_capabilities = anima.
+        g.capabilities_derived.insert("anima");
+        g.capabilities_derived.insert("anima_hires");
         if (allows({"vae_encode", "esrgan", "bicubic"})) {
             g.capabilities_derived.insert("sdxl_hires");
             g.capabilities_derived.insert("flux2_hires");
@@ -197,7 +212,7 @@ void compute_derived_caps(GpuConfig& g) {
     // drop the hires variant too. Without this, deny_capabilities=zimage left
     // zimage_hires advertised (zimage:0 / zimage_hires:N), and the same latent
     // inconsistency existed for sdxl/flux2.
-    for (const char* fam : {"sdxl", "sd15", "zimage", "flux2"}) {
+    for (const char* fam : {"sdxl", "sd15", "zimage", "flux2", "anima"}) {
         if (!g.capabilities_derived.count(fam))
             g.capabilities_derived.erase(std::string(fam) + "_hires");
     }
@@ -213,6 +228,7 @@ const std::set<std::string>& known_capabilities() {
         "sd15", "sd15_hires",
         "zimage", "zimage_hires",
         "flux2", "flux2_hires",
+        "anima", "anima_hires",
         "upscale", "tag", "tags", "bgremove", "vlm",
     };
     return caps;
@@ -432,6 +448,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("loras");       it != s->end()) c.dirs.loras       = it->second;
         if (auto it = s->find("zimage");      it != s->end()) c.dirs.zimage      = it->second;
         if (auto it = s->find("flux2");       it != s->end()) c.dirs.flux2       = it->second;
+        if (auto it = s->find("anima");       it != s->end()) c.dirs.anima       = it->second;
         if (auto it = s->find("upscalers");   it != s->end()) c.dirs.upscalers   = it->second;
         if (auto it = s->find("taggers");     it != s->end()) c.dirs.taggers     = it->second;
         if (auto it = s->find("bgremovers");  it != s->end()) c.dirs.bgremovers  = it->second;
@@ -461,6 +478,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     if (auto* s = find_section(ini, "tokenizers")) {
         if (auto it = s->find("clip");  it != s->end()) c.tokenizers.clip  = it->second;
         if (auto it = s->find("qwen3"); it != s->end()) c.tokenizers.qwen3 = it->second;
+        if (auto it = s->find("t5");    it != s->end()) c.tokenizers.t5    = it->second;
     }
 
     if (auto* s = find_section(ini, "caches")) {

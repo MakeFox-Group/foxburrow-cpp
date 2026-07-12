@@ -55,6 +55,7 @@ public:
         std::vector<std::filesystem::path> lora_dirs;
         std::vector<std::filesystem::path> zimage_dirs;
         std::vector<std::filesystem::path> flux2_dirs;
+        std::vector<std::filesystem::path> anima_dirs;
         // RealESRGAN-style .pth (or .safetensors) upscalers. Looked up by file
         // stem in the hires-fix path (e.g. `?hires_upscaler=RealESRGAN_x2plus`).
         std::vector<std::filesystem::path> upscaler_dirs;
@@ -116,6 +117,9 @@ public:
         // Z-Image (Qwen3) tokenizer file. Optional — only required when
         // Z-Image generation is requested.
         std::filesystem::path qwen3_tokenizer_json;
+        // T5 unigram tokenizer file — Anima tokenizes each prompt with the Qwen3
+        // tokenizer AND this one (feeds the DiT's llm_adapter). Optional.
+        std::filesystem::path t5_tokenizer_json;
     };
 
     explicit Dispatcher(Config config);
@@ -524,6 +528,7 @@ private:
     Config config_;
     std::unique_ptr<ClipBPE> bpe_;
     std::unique_ptr<struct Qwen3Tokenizer> qwen_tok_;
+    std::unique_ptr<struct T5Tokenizer>    t5_tok_;
     std::unique_ptr<ModelRegistry> registry_;
     std::unique_ptr<Cache<CachedSafetensors>> ckpt_cache_;
     std::unique_ptr<Cache<CachedSafetensors>> lora_cache_;

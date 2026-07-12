@@ -50,6 +50,10 @@ enum class ModelSubkind : std::uint8_t {
     Flux2Qwen3     = 40,
     Flux2Dit       = 41,
     Flux2Vae       = 42,
+    // Anima (Cosmos-Predict2-2B)
+    AnimaQwen3     = 43,
+    AnimaDit       = 44,
+    AnimaVae       = 45,
     // VLM (JoyCaption)
     JoyCapLlama3   = 50,
     JoyCapProjector= 51,

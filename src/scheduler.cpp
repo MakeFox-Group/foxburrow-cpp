@@ -233,7 +233,8 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
     // inputs). A -1 producer (not yet started / unknown) falls into transfer_ms's host-pinned branch —
     // harmless, never a false peer-penalty or same-GPU bonus.
     const bool real_bus_payload =
-        s.op_tag.rfind("zimage_", 0) == 0 || s.op_tag.rfind("flux2_", 0) == 0;
+        s.op_tag.rfind("zimage_", 0) == 0 || s.op_tag.rfind("flux2_", 0) == 0 ||
+        s.op_tag.rfind("anima_", 0) == 0;
     const std::size_t latent_bytes =
         s.output_pixels > 0 ? (16ull * (s.output_pixels / 64) * 4)
                             : (8ull * 1024 * 1024);
@@ -332,26 +333,36 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     //   sdxl         resident UNet (or 5 GiB fallback)  kSdxlUnetGateBpp
     //   zimage       resident s3_dit (or fallback)      kZImageDitGateBpp
     //   flux2        streamed DiT peak (flux2_dit)      kFlux2DitGateBpp
-    enum class GateFam { Sdxl, ZImage, Flux2 };
+    // Anima (Cosmos-Predict2-2B) is a RESIDENT-load family (no block-streaming): the
+    // whole DiT+Qwen+VAE stack stays co-resident, so it gets its OWN keep-reserve
+    // (the full stack) + Bpp. Without this branch anima_* op_tags fell through to
+    // GateFam::Sdxl — a 5 GiB phantom-UNet reserve + SDXL Bpp — which mis-sized the
+    // per-card pixel ceiling and could hard-skip cards that actually fit (the wedge).
+    enum class GateFam { Sdxl, ZImage, Flux2, Anima };
     const GateFam gate_fam =
         (sch.op_tag.rfind("zimage_", 0) == 0) ? GateFam::ZImage
       : (sch.op_tag.rfind("flux2_", 0)  == 0) ? GateFam::Flux2
+      : (sch.op_tag.rfind("anima_", 0)  == 0) ? GateFam::Anima
                                               : GateFam::Sdxl;
     const char* keep_family =
         (gate_fam == GateFam::ZImage) ? "zimage"
       : (gate_fam == GateFam::Flux2)  ? "flux2"
+      : (gate_fam == GateFam::Anima)  ? "anima"
                                       : "sdxl";
     const char* keep_subkind =
         (gate_fam == GateFam::ZImage) ? "s3_dit"
       : (gate_fam == GateFam::Flux2)  ? "flux2_dit"
+      : (gate_fam == GateFam::Anima)  ? "anima_dit"
                                       : "unet";
     const std::size_t keep_fallback =
         (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitReserveBytes
       : (gate_fam == GateFam::Flux2)  ? vram_coeff::kFlux2DitReserveBytes
+      : (gate_fam == GateFam::Anima)  ? vram_coeff::kAnimaStackReserveBytes
                                       : vram_coeff::kSdxlUnetReserveBytes;
     const double gate_bpp =
         (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitGateBpp
       : (gate_fam == GateFam::Flux2)  ? vram_coeff::kFlux2DitGateBpp
+      : (gate_fam == GateFam::Anima)  ? vram_coeff::kAnimaDitGateBpp
                                       : vram_coeff::kSdxlUnetGateBpp;
     auto gpu_pixel_capacity = [&](int idx) -> std::size_t {
         auto& gg = gpus[idx];

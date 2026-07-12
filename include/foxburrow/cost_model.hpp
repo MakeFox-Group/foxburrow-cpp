@@ -101,6 +101,7 @@ inline constexpr double kFlux2VaeDecodeSeedBpp = 5300.0;
 inline constexpr double kSdxlUnetGateBpp      = 1280.0;  // 600 MiB / (640×768)
 inline constexpr double kZImageDitGateBpp     = 600.0;
 inline constexpr double kFlux2DitGateBpp      = 1100.0;
+inline constexpr double kAnimaDitGateBpp      = 2048.0;  // Cosmos-Predict2-2B DiT activation working set / output px
 inline constexpr double kEsrganGateBpp        = 4500.0;
 
 // Per-family "one kept model component" reserve the per-card pixel gate carves
@@ -114,6 +115,10 @@ inline constexpr double kEsrganGateBpp        = 4500.0;
 inline constexpr std::size_t kSdxlUnetReserveBytes  = 5100ull * 1024 * 1024; // == ComponentSizes::unet_bytes
 inline constexpr std::size_t kZImageDitReserveBytes = 1057ull * 1024 * 1024; // resident DiT weights (not streamed)
 inline constexpr std::size_t kFlux2DitReserveBytes  = 3400ull * 1024 * 1024; // klein-9b streamed resident peak
+// Anima (Cosmos-Predict2-2B) is a RESIDENT-load pipeline: DiT (4.4 GiB) + Qwen3-0.6B
+// (1.4 GiB) + Qwen-Image VAE (0.6 GiB) all stay co-resident through the whole DAG (no
+// block-streaming, no per-stage evict), so the kept reserve is the FULL stack, not just the DiT.
+inline constexpr std::size_t kAnimaStackReserveBytes = 6400ull * 1024 * 1024; // resident DiT+Qwen+VAE stack
 
 }  // namespace vram_coeff
 

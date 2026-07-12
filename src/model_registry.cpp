@@ -156,6 +156,7 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     bool zi_qwen3_embed    = false;     // model.embed_tokens.weight present
     int  zi_qwen3_vocab    = -1;        // from model.embed_tokens.weight shape[0]
     bool zi_lora_keys      = false;     // diffusion_model.layers.N.<x>.lora_A/B.weight
+    bool anima_lora_keys   = false;     // lora_unet_blocks_N_{adaln_modulation,{self,cross}_attn_*_proj}
 
     // Flux2 (klein 9b/4b) signatures.
     bool flux2_dit_doubleblocks = false;   // double_blocks.0.img_attn.qkv.weight
@@ -164,7 +165,11 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     bool flux2_vae_bn           = false;   // bn.running_mean (128-d, post-shuffle)
     bool flux2_vae_z32          = false;   // decoder.conv_in.weight with z_channels=32
     bool flux2_vae_quant_conv   = false;   // quant_conv [64,64,1,1]
-    int  qwen3_hidden           = 0;       // distinguishes 4B (2560) from 8B (4096)
+    int  qwen3_hidden           = 0;       // distinguishes 4B (2560), 8B (4096), 0.6B (1024)
+
+    // Anima (Cosmos-Predict2-2B) signatures.
+    bool anima_dit_llm_adapter = false;    // model.diffusion_model.llm_adapter.* (unique to Anima)
+    bool anima_vae_conv2       = false;    // bare top-level conv2.weight (Wan 2.1 VAE root)
 
     for (auto it = header.begin(); it != header.end(); ++it) {
         const std::string& k = it.key();
@@ -260,6 +265,19 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
             flux2_vae_quant_conv = true;
         }
 
+        // ---- Anima (Cosmos-Predict2-2B) signatures ----
+        // The in-DiT llm_adapter is unique to Anima and rides under the
+        // model.diffusion_model. prefix (so the DiT must be classified BEFORE
+        // the SDXL has_unet_keys fallback).
+        if (k.rfind("model.diffusion_model.llm_adapter.", 0) == 0) {
+            anima_dit_llm_adapter = true;
+        }
+        // Qwen-Image VAE (= Wan 2.1) has bare-key conv1/conv2 at the root — no
+        // other VAE in the tree has a top-level conv2.weight.
+        if (k == "conv2.weight") {
+            anima_vae_conv2 = true;
+        }
+
         // Z-Image LoRA: diffusion_model.layers.N.<target>.lora_A/B.weight
         // (No `model.` prefix, no `lora_unet_` prefix — distinguishes from SDXL.)
         if (k.rfind("diffusion_model.layers.", 0) == 0 &&
@@ -267,6 +285,19 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
              k.find(".lora_B.weight") != std::string::npos))
         {
             zi_lora_keys = true;
+        }
+
+        // Anima (Cosmos-Predict2) LoRA: kohya `lora_unet_blocks_N_<mod>` where <mod> is a
+        // Cosmos DiT module. It shares the `lora_unet_` prefix with SDXL LoRAs, so it is
+        // told apart by the Cosmos-UNIQUE module names — `adaln_modulation` (no SDXL UNet
+        // LoRA has it) and the `{self,cross}_attn_*_proj` split (SDXL keys on to_q/attn1/
+        // attn2 / input_blocks). Matching q_proj alone is enough of a fingerprint.
+        if (k.rfind("lora_unet_blocks_", 0) == 0 &&
+            (k.find("_adaln_modulation_") != std::string::npos ||
+             k.find("_cross_attn_q_proj") != std::string::npos ||
+             k.find("_self_attn_q_proj")  != std::string::npos))
+        {
+            anima_lora_keys = true;
         }
     }
 
@@ -293,6 +324,21 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
         return;
     }
 
+    // ---- Anima (Cosmos-Predict2-2B) classification — before Z-Image and the
+    // SDXL has_unet_keys fallback (the DiT lives under model.diffusion_model.). ----
+    if (anima_dit_llm_adapter) {
+        out.kind = ModelKind::AnimaDiT;
+        return;
+    }
+    if (anima_vae_conv2) {
+        out.kind = ModelKind::AnimaVAE;
+        return;
+    }
+    if (zi_qwen3_embed && zi_qwen3_vocab == 151936 && qwen3_hidden == 1024) {
+        out.kind = ModelKind::AnimaTextEncoder;
+        return;
+    }
+
     // ---- Z-Image classification ----
     if (zi_dit_x_embedder || zi_dit_refiner) {
         out.kind = ModelKind::ZImageDiT;
@@ -304,6 +350,16 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     }
     if (zi_qwen3_embed && zi_qwen3_vocab == 151936) {
         out.kind = ModelKind::ZImageTextEncoder;
+        return;
+    }
+
+    // ---- Anima (Cosmos DiT) LoRA — a `lora_unet_` LoRA whose modules are Cosmos DiT
+    // (adaln_modulation / {self,cross}_attn_*_proj). MUST precede the generic
+    // has_lora_keys → SDXL fallback below, which would otherwise stamp it arch=sdxl and
+    // the dispatcher's arch gate would reject it on an Anima model. ----
+    if (anima_lora_keys && has_lora_keys && !has_unet_keys) {
+        out.kind = ModelKind::LoRA;
+        out.lora_arch = "anima";
         return;
     }
 
@@ -393,6 +449,7 @@ void ModelRegistry::start() {
     for (const auto& d : cfg_.lora_dirs)       scan_directory(d, ModelKind::LoRA);
     for (const auto& d : cfg_.zimage_dirs)     scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.flux2_dirs)      scan_directory(d, ModelKind::Unknown);
+    for (const auto& d : cfg_.anima_dirs)      scan_directory(d, ModelKind::Unknown);
     auto t1 = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
 
@@ -451,6 +508,7 @@ void ModelRegistry::start() {
         seed(cfg_.lora_dirs);
         seed(cfg_.zimage_dirs);
         seed(cfg_.flux2_dirs);
+        seed(cfg_.anima_dirs);
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
     } else {
         spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
@@ -760,6 +818,9 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                     else if (kk->second == "f2_dit") e->kind = ModelKind::Flux2DiT;
                     else if (kk->second == "f2_vae") e->kind = ModelKind::Flux2VAE;
                     else if (kk->second == "f2_te")  e->kind = ModelKind::Flux2TextEncoder;
+                    else if (kk->second == "an_dit") e->kind = ModelKind::AnimaDiT;
+                    else if (kk->second == "an_vae") e->kind = ModelKind::AnimaVAE;
+                    else if (kk->second == "an_te")  e->kind = ModelKind::AnimaTextEncoder;
                 }
                 e->status = HashStatus::Ready;
                 cached_ready = true;
@@ -776,8 +837,9 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             } else if (e->kind == ModelKind::SDXLCheckpoint ||
                        e->kind == ModelKind::SD15Checkpoint ||
                        e->kind == ModelKind::ZImageDiT ||
-                       e->kind == ModelKind::Flux2DiT) {
-                // The DiT is the user-visible "checkpoint" for Z-Image / Flux2;
+                       e->kind == ModelKind::Flux2DiT ||
+                       e->kind == ModelKind::AnimaDiT) {
+                // The DiT is the user-visible "checkpoint" for Z-Image / Flux2 / Anima;
                 // VAE/text_encoder are auto-discovered separately.
                 ckpt_by_lname_[lname] = e;
             }
@@ -967,6 +1029,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         else if (e->kind == ModelKind::Flux2DiT)          r.extras["kind"] = "f2_dit";
         else if (e->kind == ModelKind::Flux2VAE)          r.extras["kind"] = "f2_vae";
         else if (e->kind == ModelKind::Flux2TextEncoder)  r.extras["kind"] = "f2_te";
+        else if (e->kind == ModelKind::AnimaDiT)          r.extras["kind"] = "an_dit";
+        else if (e->kind == ModelKind::AnimaVAE)          r.extras["kind"] = "an_vae";
+        else if (e->kind == ModelKind::AnimaTextEncoder)  r.extras["kind"] = "an_te";
         if (e->sdxl_v_pred) r.extras["v_pred"] = "1";
         if (e->sdxl_ztsnr)  r.extras["ztsnr"]  = "1";
         if (!e->lora_arch.empty()) r.extras["lora_arch"] = e->lora_arch;
@@ -988,7 +1053,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         if (e->kind == ModelKind::SDXLCheckpoint ||
             e->kind == ModelKind::SD15Checkpoint ||
             e->kind == ModelKind::ZImageDiT ||
-            e->kind == ModelKind::Flux2DiT) {
+            e->kind == ModelKind::Flux2DiT ||
+            e->kind == ModelKind::AnimaDiT) {
             ckpt_by_lname_[lname] = e;
             lora_by_lname_.erase(lname);
         } else if (e->kind == ModelKind::LoRA) {
@@ -1020,6 +1086,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         case ModelKind::Flux2DiT:          kind_str = "flux2/dit"; break;
         case ModelKind::Flux2VAE:          kind_str = "flux2/vae"; break;
         case ModelKind::Flux2TextEncoder:  kind_str = "flux2/qwen3-8b"; break;
+        case ModelKind::AnimaDiT:          kind_str = "anima/dit"; break;
+        case ModelKind::AnimaVAE:          kind_str = "anima/vae"; break;
+        case ModelKind::AnimaTextEncoder:  kind_str = "anima/qwen3-0.6b"; break;
         case ModelKind::LoRA:
             kind_str = e->lora_arch.empty() ? "lora" : "lora/" + e->lora_arch;
             break;
@@ -1352,6 +1421,44 @@ std::vector<ModelEntry> ModelRegistry::list_flux2_dits() const {
     std::shared_lock lock(mu_);
     for (const auto& [_, e] : ckpt_by_lname_) {
         if (e->kind == ModelKind::Flux2DiT) out.push_back(*e);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
+    return out;
+}
+
+// ---- Anima helpers ----
+std::optional<ModelEntry> ModelRegistry::find_anima_dit(std::string_view name) const {
+    const std::string lname = to_lower(std::string(name));
+    std::shared_lock lock(mu_);
+    auto it = ckpt_by_lname_.find(lname);
+    if (it == ckpt_by_lname_.end()) return std::nullopt;
+    if (it->second->kind != ModelKind::AnimaDiT) return std::nullopt;
+    return *it->second;
+}
+std::optional<ModelEntry> ModelRegistry::first_anima_vae() const {
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind == ModelKind::AnimaVAE && e->status == HashStatus::Ready) {
+            return *e;
+        }
+    }
+    return std::nullopt;
+}
+std::optional<ModelEntry> ModelRegistry::first_anima_text_encoder() const {
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind == ModelKind::AnimaTextEncoder && e->status == HashStatus::Ready) {
+            return *e;
+        }
+    }
+    return std::nullopt;
+}
+std::vector<ModelEntry> ModelRegistry::list_anima_dits() const {
+    std::vector<ModelEntry> out;
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : ckpt_by_lname_) {
+        if (e->kind == ModelKind::AnimaDiT) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });

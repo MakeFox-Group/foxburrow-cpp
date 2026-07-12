@@ -255,7 +255,8 @@ const char* to_string(StageKind k) {
 
 StageKind stage_kind_from_op_tag(std::string_view op) {
     for (std::string_view p : {std::string_view{"sdxl_"}, std::string_view{"zimage_"},
-                               std::string_view{"flux2_"}, std::string_view{"sd15_"}}) {
+                               std::string_view{"flux2_"}, std::string_view{"sd15_"},
+                               std::string_view{"anima_"}}) {
         if (op.size() >= p.size() && op.substr(0, p.size()) == p) {
             op.remove_prefix(p.size());
             break;

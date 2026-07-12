@@ -12,6 +12,7 @@
 #include "foxburrow/job.hpp"
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
+#include "foxburrow/anima_pipeline.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -116,6 +117,24 @@ ensure_flux2_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
             "Flux2 stage: prepared pipeline is not a Flux2StageDecomposer");
     }
     return f2;
+}
+
+foxburrow::AnimaPipeline*
+ensure_anima_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
+{
+    auto* disp = dispatcher_for_generate();
+    if (!disp) {
+        throw std::runtime_error(
+            "Anima stage: no Dispatcher set "
+            "(set_dispatcher_for_generate not called from main)");
+    }
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    auto* an = dynamic_cast<foxburrow::AnimaPipeline*>(p);
+    if (!an) {
+        throw std::runtime_error(
+            "Anima stage: prepared pipeline is not an AnimaPipeline");
+    }
+    return an;
 }
 
 // Pack a GeneratedImage (H*W*3 packed uint8 RGB) into a CPU uint8
@@ -1320,6 +1339,209 @@ Flux2StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
 }
 
 // ============================================================================
+// Anima (Cosmos-Predict2-2B) — real Stage subclasses. Mirrors Z-Image
+// (text_encode → init_latent → dit_sample → vae_decode → finalize) but the
+// text-encode stage publishes FOUR tensors (pos+neg Qwen3 hidden + pos+neg T5
+// ids) across four bus slots because Anima uses classifier-free guidance.
+// The AnimaPipeline is resident-load (no streaming); costs reflect the resident
+// footprint (~5.5 GB) so the VRAM gate reserves enough on the sampling stage.
+// ============================================================================
+namespace {
+
+constexpr int kSlotAnimaQhPos   = 0;   // text_encode outputs
+constexpr int kSlotAnimaQhNeg   = 1;
+constexpr int kSlotAnimaT5Pos   = 2;
+constexpr int kSlotAnimaT5Neg   = 3;
+constexpr int kSlotAnimaInit    = 0;   // init_latent output
+constexpr int kSlotAnimaXFinal  = 0;   // dit_sample output
+constexpr int kSlotAnimaImage   = 0;   // vae_decode output
+
+constexpr std::size_t kAnimaQwenBytes = 1400ull * kMiB;   // Qwen3-0.6B bf16 + activations
+constexpr std::size_t kAnimaDitBytes  = 4400ull * kMiB;   // Anima DiT bf16 (incl. llm_adapter)
+constexpr std::size_t kAnimaVaeBytes  =  600ull * kMiB;   // Qwen-Image VAE fp32 + decode scratch
+
+class AnimaTextEncodeStage : public Stage {
+public:
+    AnimaTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid, std::move(op), sc, std::move(m))
+    {
+        declare_output({kSlotAnimaQhPos, consumers});
+        declare_output({kSlotAnimaQhNeg, consumers});
+        declare_output({kSlotAnimaT5Pos, consumers});
+        declare_output({kSlotAnimaT5Neg, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return kAnimaQwenBytes;   // sequence-bounded; no per-pixel scaling
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto cond = pipe->stage_text_encode(req);
+        bus.publish(id(), kSlotAnimaQhPos, std::move(cond.qh_pos), g.device());
+        bus.publish(id(), kSlotAnimaQhNeg, std::move(cond.qh_neg), g.device());
+        bus.publish(id(), kSlotAnimaT5Pos, std::move(cond.t5_pos), g.device());
+        bus.publish(id(), kSlotAnimaT5Neg, std::move(cond.t5_neg), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+class AnimaInitLatentStage : public Stage {
+public:
+    AnimaInitLatentStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                         int consumers, int width, int height)
+        : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
+    {
+        declare_output({kSlotAnimaInit, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        const std::size_t latent_bytes =
+            static_cast<std::size_t>(16) *
+            static_cast<std::size_t>(std::max(1, width_) / 8) *
+            static_cast<std::size_t>(std::max(1, height_) / 8) * 4;
+        return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        bus.publish(id(), kSlotAnimaInit, pipe->stage_init_latent(req), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int width_, height_;
+};
+
+class AnimaDitSampleStage : public Stage {
+public:
+    AnimaDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                        OutputRef qh_pos, OutputRef qh_neg,
+                        OutputRef t5_pos, OutputRef t5_neg,
+                        OutputRef init_latent, int consumers, int width, int height)
+        : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
+    {
+        declare_input(qh_pos);
+        declare_input(qh_neg);
+        declare_input(t5_pos);
+        declare_input(t5_neg);
+        declare_input(init_latent);
+        declare_output({kSlotAnimaXFinal, consumers});
+    }
+    StageRole role() const override { return StageRole::Denoise; }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(std::max(0, width_))
+             * static_cast<std::size_t>(std::max(0, height_));
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // Whole resident stack is live during sampling (qwen hidden held for CFG,
+        // DiT resident, VAE loads next); plus modest per-pixel activations.
+        return kAnimaQwenBytes + kAnimaDitBytes + kAnimaVaeBytes
+             + activation_bytes_for(width_, height_, vram_coeff::kAnimaDitGateBpp);
+    }
+private:
+    int width_, height_;
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        foxburrow::AnimaPipeline::TextCond cond;
+        cond.qh_pos = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        cond.qh_neg = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
+        cond.t5_pos = bus.take(inputs()[2].producer_stage_id, inputs()[2].slot, g.device());
+        cond.t5_neg = bus.take(inputs()[3].producer_stage_id, inputs()[3].slot, g.device());
+        auto x_init = bus.take(inputs()[4].producer_stage_id, inputs()[4].slot, g.device());
+        auto x_final = pipe->stage_dit_sample(req, cond, x_init);
+        bus.publish(id(), kSlotAnimaXFinal, std::move(x_final), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+class AnimaVaeDecodeStage : public Stage {
+public:
+    AnimaVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                        OutputRef x_final, int consumers, int width, int height)
+        : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
+    {
+        declare_input(x_final);
+        declare_output({kSlotAnimaImage, consumers});
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return kAnimaVaeBytes + activation_bytes_for(width_, height_, 4500.0);
+    }
+private:
+    int width_, height_;
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto x_final = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        bus.publish(id(), kSlotAnimaImage, pipe->stage_vae_decode(req, x_final), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+class AnimaFinalizeStage : public Stage {
+public:
+    AnimaFinalizeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, OutputRef img)
+        : Stage(jid, std::move(op), sc, std::move(m))
+    {
+        declare_input(img);
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto img_t = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        auto img = pipe->stage_pack_image(req, img_t);
+        JobResult r;
+        r.content_type = "image/png";
+        r.bytes = foxburrow::encode_png_rgb(
+            img.width, img.height,
+            std::span<const std::uint8_t>(img.rgb.data(), img.rgb.size()));
+        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        set_state(StageState::Done);
+    }
+};
+
+}  // namespace
+
+std::vector<std::shared_ptr<Stage>>
+AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
+    const auto& g  = as_generate(job);
+    const auto& jid = ctx.job_id;
+    const auto& label = g.params().model;
+    auto mk = [&](ModelSubkind sk) { return ModelRef{ModelFamily::Anima, sk, label}; };
+    const int w = g.params().width;
+    const int h = g.params().height;
+    std::vector<std::shared_ptr<Stage>> stages;
+    auto push = [&](std::shared_ptr<Stage> s) {
+        stages.push_back(std::move(s));
+        return static_cast<int>(stages.size()) - 1;
+    };
+    const int te  = push(std::make_shared<AnimaTextEncodeStage>(
+        jid, "anima_text_encode", g.sched_class(), mk(ModelSubkind::AnimaQwen3), /*consumers=*/1));
+    const int il  = push(std::make_shared<AnimaInitLatentStage>(
+        jid, "anima_init_latent", g.sched_class(), mk(ModelSubkind::AnimaDit), /*consumers=*/1, w, h));
+    const int dit = push(std::make_shared<AnimaDitSampleStage>(
+        jid, "anima_dit_sample", g.sched_class(), mk(ModelSubkind::AnimaDit),
+        OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
+        OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
+        OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
+    const int vae = push(std::make_shared<AnimaVaeDecodeStage>(
+        jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
+        OutputRef{dit, kSlotAnimaXFinal}, /*consumers=*/1, w, h));
+    push(std::make_shared<AnimaFinalizeStage>(
+        jid, "anima_finalize", g.sched_class(), mk(ModelSubkind::AnimaDit),
+        OutputRef{vae, kSlotAnimaImage}));
+    return stages;
+}
+
+// ============================================================================
 // Registration
 // ============================================================================
 
@@ -1328,6 +1550,7 @@ void register_all_stage_decomposers() {
     reg.register_pipeline(std::make_shared<SdxlStageDecomposer>());
     reg.register_pipeline(std::make_shared<ZImageStageDecomposer>());
     reg.register_pipeline(std::make_shared<Flux2StageDecomposer>());
+    reg.register_pipeline(std::make_shared<AnimaStageDecomposer>());
 }
 
 void sdxl_release_base_context(const JobId& jid) {

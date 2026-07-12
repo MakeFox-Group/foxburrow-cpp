@@ -1,0 +1,439 @@
+// cosmos_dit.cpp — Anima (Cosmos-Predict2-2B MiniTrainDIT + llm_adapter). See cosmos_dit.hpp.
+//
+// Faithful port of comfy/ldm/cosmos/predict2.py + comfy/ldm/anima/model.py.
+// Image-only (temporal patch T=1). Runs in bf16; returns fp32 velocity.
+
+#include "foxburrow/cosmos_dit.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace foxburrow {
+
+// ----------------------------------------------------------------------------
+// Free helpers
+// ----------------------------------------------------------------------------
+
+torch::Tensor cosmos_timestep_sincos(const torch::Tensor& t, int dim) {
+    // Cosmos `Timesteps`: half = dim/2, exponent = -log(10000)*arange(half)/half,
+    // emb = t ⊗ exp(exponent), out = cat[cos, sin]  (cos first).
+    auto tf = t.flatten().to(torch::kFloat32);            // [N]
+    const int half = dim / 2;
+    auto exponent = torch::arange(
+        half, torch::TensorOptions().dtype(torch::kFloat32).device(t.device()));
+    exponent = exponent.mul(-std::log(10000.0) / static_cast<double>(half));
+    auto freqs = torch::exp(exponent);                    // [half]
+    auto emb = tf.unsqueeze(1) * freqs.unsqueeze(0);      // [N, half]
+    return torch::cat({torch::cos(emb), torch::sin(emb)}, -1);   // [N, dim]
+}
+
+// Split-half (NeoX) rotary: out = x*cos + rotate_half(x)*sin, rotate_half([a,b])=[-b,a].
+// x: [B, L, H, Dh]; cos/sin: [L, Dh] (already duplicated across the two halves).
+torch::Tensor cosmos_apply_rope_split_half(const torch::Tensor& x,
+                                           const torch::Tensor& cos,
+                                           const torch::Tensor& sin) {
+    const auto orig = x.scalar_type();
+    auto xf = x.to(torch::kFloat32);
+    const int64_t Dh = xf.size(-1);
+    auto x1 = xf.narrow(-1, 0, Dh / 2);
+    auto x2 = xf.narrow(-1, Dh / 2, Dh / 2);
+    auto rot = torch::cat({-x2, x1}, -1);                 // rotate_half
+    auto c = cos.to(torch::kFloat32).unsqueeze(0).unsqueeze(2);   // [1, L, 1, Dh]
+    auto s = sin.to(torch::kFloat32).unsqueeze(0).unsqueeze(2);
+    return (xf * c + rot * s).to(orig);
+}
+
+// Affine-free LayerNorm (elementwise_affine=false), eps 1e-6 — no params.
+// Explicit implementation (not at::layer_norm with empty weight) so normalization
+// is unambiguous; runs the reduction in fp32.
+static inline torch::Tensor ln_noaffine(const torch::Tensor& x, int64_t D) {
+    (void)D;
+    auto xf = x.to(torch::kFloat32);
+    auto mu = xf.mean(-1, /*keepdim=*/true);
+    auto var = xf.var(-1, /*unbiased=*/false, /*keepdim=*/true);
+    return ((xf - mu) * torch::rsqrt(var + 1e-6)).to(x.scalar_type());
+}
+
+// ----------------------------------------------------------------------------
+// Attention
+// ----------------------------------------------------------------------------
+
+CosmosAttentionImpl::CosmosAttentionImpl(int query_dim, int context_dim, int n_heads,
+                                         int head_dim, const std::string& out_name)
+    : n_heads_(n_heads), head_dim_(head_dim) {
+    const int inner = n_heads * head_dim;
+    q_proj   = register_module("q_proj", foxburrow::nn::Linear(query_dim, inner, /*bias=*/false));
+    k_proj   = register_module("k_proj", foxburrow::nn::Linear(context_dim, inner, /*bias=*/false));
+    v_proj   = register_module("v_proj", foxburrow::nn::Linear(context_dim, inner, /*bias=*/false));
+    out_proj = register_module(out_name, foxburrow::nn::Linear(inner, query_dim, /*bias=*/false));
+    q_norm   = register_module("q_norm", RMSNorm(head_dim));
+    k_norm   = register_module("k_norm", RMSNorm(head_dim));
+}
+
+torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
+                                           const torch::Tensor& context,
+                                           const torch::Tensor& q_cos, const torch::Tensor& q_sin,
+                                           const torch::Tensor& k_cos, const torch::Tensor& k_sin) {
+    const auto& kv = context.defined() ? context : x;
+    const int64_t B = x.size(0), Lq = x.size(1), Lk = kv.size(1);
+    auto q = q_proj->forward(x).view({B, Lq, n_heads_, head_dim_});
+    auto k = k_proj->forward(kv).view({B, Lk, n_heads_, head_dim_});
+    auto v = v_proj->forward(kv).view({B, Lk, n_heads_, head_dim_});
+    q = q_norm->forward(q);   // per-head RMSNorm over head_dim
+    k = k_norm->forward(k);
+    if (q_cos.defined()) q = cosmos_apply_rope_split_half(q, q_cos, q_sin);
+    if (k_cos.defined()) k = cosmos_apply_rope_split_half(k, k_cos, k_sin);
+    // [B, L, H, Dh] -> [B, H, L, Dh] for SDPA
+    q = q.transpose(1, 2);
+    k = k.transpose(1, 2);
+    v = v.transpose(1, 2);
+    auto o = at::scaled_dot_product_attention(q, k, v);   // [B, H, Lq, Dh]
+    o = o.transpose(1, 2).reshape({B, Lq, static_cast<int64_t>(n_heads_) * head_dim_});
+    return out_proj->forward(o);
+}
+
+// ----------------------------------------------------------------------------
+// Small modules
+// ----------------------------------------------------------------------------
+
+CosmosMlpImpl::CosmosMlpImpl(int dim, int ffn) {
+    layer1 = register_module("layer1", foxburrow::nn::Linear(dim, ffn, /*bias=*/false));
+    layer2 = register_module("layer2", foxburrow::nn::Linear(ffn, dim, /*bias=*/false));
+}
+torch::Tensor CosmosMlpImpl::forward(const torch::Tensor& x) {
+    return layer2->forward(torch::gelu(layer1->forward(x)));
+}
+
+CosmosAdalnImpl::CosmosAdalnImpl(int dim, int lora_dim, int out_dim) {
+    l1 = register_module("1", foxburrow::nn::Linear(dim, lora_dim, /*bias=*/false));
+    l2 = register_module("2", foxburrow::nn::Linear(lora_dim, out_dim, /*bias=*/false));
+}
+torch::Tensor CosmosAdalnImpl::forward(const torch::Tensor& x) {
+    // Reference: nn.Sequential(SiLU, Linear1, Linear2) => Linear2(Linear1(SiLU(x))).
+    // The SiLU is applied to the conditioning FIRST (not between the two Linears — that
+    // is the TimestepEmbedding pattern, which is a different module).
+    return l2->forward(l1->forward(torch::silu(x)));
+}
+
+CosmosTimeEmbedImpl::CosmosTimeEmbedImpl(int dim) {
+    linear_1 = register_module("linear_1", foxburrow::nn::Linear(dim, dim, /*bias=*/false));
+    linear_2 = register_module("linear_2", foxburrow::nn::Linear(dim, 3 * dim, /*bias=*/false));
+}
+torch::Tensor CosmosTimeEmbedImpl::forward(const torch::Tensor& sincos) {
+    return linear_2->forward(torch::silu(linear_1->forward(sincos)));
+}
+
+CosmosTEmbedImpl::CosmosTEmbedImpl(int dim) {
+    one = register_module("1", CosmosTimeEmbed(dim));
+}
+
+CosmosProjImpl::CosmosProjImpl(int in_features, int out_features) {
+    one = register_module("1", foxburrow::nn::Linear(in_features, out_features, /*bias=*/false));
+}
+
+// ----------------------------------------------------------------------------
+// Patch embed
+// ----------------------------------------------------------------------------
+
+CosmosPatchEmbedImpl::CosmosPatchEmbedImpl(int in_channels_patched, int dim, int patch_spatial)
+    : patch_spatial_(patch_spatial) {
+    proj = register_module("proj", CosmosProj(in_channels_patched, dim));
+}
+
+// Rearrange "b c (t r)(h m)(w n) -> b t h w (c r m n)" (r=1) then Linear.
+torch::Tensor CosmosPatchEmbedImpl::forward(const torch::Tensor& x,
+                                            int64_t& out_Hp, int64_t& out_Wp) {
+    const int64_t B = x.size(0), C = x.size(1), T = x.size(2), H = x.size(3), W = x.size(4);
+    const int64_t ps = patch_spatial_;
+    const int64_t Hp = H / ps, Wp = W / ps;
+    out_Hp = Hp; out_Wp = Wp;
+    // [B, C, T, Hp, ps, Wp, ps]  (dims b0 c1 t2 hp3 m4 wp5 n6)
+    auto v = x.view({B, C, T, Hp, ps, Wp, ps});
+    // -> [B, T, Hp, Wp, C, m, n]  (gather order c,r(=t),m,n)
+    v = v.permute({0, 2, 3, 5, 1, 4, 6}).contiguous();
+    auto tokens = v.view({B, T * Hp * Wp, C * ps * ps});   // [B, L, 68]
+    return proj->forward(tokens);
+}
+
+// ----------------------------------------------------------------------------
+// DiT block
+// ----------------------------------------------------------------------------
+
+CosmosBlockImpl::CosmosBlockImpl(int dim, int context_dim, int num_heads, int ffn, int adaln_lora_dim)
+    : dim_(dim) {
+    const int head_dim = dim / num_heads;
+    self_attn  = register_module("self_attn",
+        CosmosAttention(dim, dim, num_heads, head_dim, "output_proj"));
+    cross_attn = register_module("cross_attn",
+        CosmosAttention(dim, context_dim, num_heads, head_dim, "output_proj"));
+    mlp = register_module("mlp", CosmosMlp(dim, ffn));
+    adaln_modulation_self_attn  = register_module("adaln_modulation_self_attn",
+        CosmosAdaln(dim, adaln_lora_dim, 3 * dim));
+    adaln_modulation_cross_attn = register_module("adaln_modulation_cross_attn",
+        CosmosAdaln(dim, adaln_lora_dim, 3 * dim));
+    adaln_modulation_mlp = register_module("adaln_modulation_mlp",
+        CosmosAdaln(dim, adaln_lora_dim, 3 * dim));
+}
+
+torch::Tensor CosmosBlockImpl::forward(const torch::Tensor& x_in,
+                                       const torch::Tensor& emb,
+                                       const torch::Tensor& adaln_lora,
+                                       const torch::Tensor& context,
+                                       const torch::Tensor& rope_cos,
+                                       const torch::Tensor& rope_sin) {
+    const int64_t D = dim_;
+    torch::Tensor x = x_in;
+    torch::Tensor undef;
+
+    // self-attention
+    {
+        auto mod = (adaln_modulation_self_attn->forward(emb) + adaln_lora).chunk(3, -1);
+        auto y = ln_noaffine(x, D) * (mod[1] + 1.0) + mod[0];
+        auto attn = self_attn->forward(y, undef, rope_cos, rope_sin, rope_cos, rope_sin);
+        x = at::addcmul(x, mod[2], attn);
+    }
+    // cross-attention (no RoPE)
+    {
+        auto mod = (adaln_modulation_cross_attn->forward(emb) + adaln_lora).chunk(3, -1);
+        auto y = ln_noaffine(x, D) * (mod[1] + 1.0) + mod[0];
+        auto attn = cross_attn->forward(y, context, undef, undef, undef, undef);
+        x = at::addcmul(x, mod[2], attn);
+    }
+    // MLP
+    {
+        auto mod = (adaln_modulation_mlp->forward(emb) + adaln_lora).chunk(3, -1);
+        auto y = ln_noaffine(x, D) * (mod[1] + 1.0) + mod[0];
+        x = at::addcmul(x, mod[2], mlp->forward(y));
+    }
+    return x;
+}
+
+// ----------------------------------------------------------------------------
+// Final layer
+// ----------------------------------------------------------------------------
+
+CosmosFinalLayerImpl::CosmosFinalLayerImpl(int dim, int adaln_lora_dim, int out_features)
+    : dim_(dim) {
+    adaln_modulation = register_module("adaln_modulation",
+        CosmosAdaln(dim, adaln_lora_dim, 2 * dim));
+    linear = register_module("linear", foxburrow::nn::Linear(dim, out_features, /*bias=*/false));
+}
+
+torch::Tensor CosmosFinalLayerImpl::forward(const torch::Tensor& x,
+                                            const torch::Tensor& emb,
+                                            const torch::Tensor& adaln_lora) {
+    auto lora2 = adaln_lora.narrow(-1, 0, 2 * dim_);
+    auto mod = (adaln_modulation->forward(emb) + lora2).chunk(2, -1);   // shift, scale
+    auto y = ln_noaffine(x, dim_) * (mod[1] + 1.0) + mod[0];
+    return linear->forward(y);
+}
+
+// ----------------------------------------------------------------------------
+// llm_adapter
+// ----------------------------------------------------------------------------
+
+AdapterMlpImpl::AdapterMlpImpl(int dim, int ffn) {
+    l0 = register_module("0", foxburrow::nn::Linear(dim, ffn, /*bias=*/true));
+    l2 = register_module("2", foxburrow::nn::Linear(ffn, dim, /*bias=*/true));
+}
+torch::Tensor AdapterMlpImpl::forward(const torch::Tensor& x) {
+    return l2->forward(torch::gelu(l0->forward(x)));
+}
+
+AdapterBlockImpl::AdapterBlockImpl(int model_dim, int source_dim, int num_heads, int head_dim) {
+    norm_self_attn  = register_module("norm_self_attn", RMSNorm(model_dim));
+    self_attn  = register_module("self_attn",
+        CosmosAttention(model_dim, model_dim, num_heads, head_dim, "o_proj"));
+    norm_cross_attn = register_module("norm_cross_attn", RMSNorm(model_dim));
+    cross_attn = register_module("cross_attn",
+        CosmosAttention(model_dim, source_dim, num_heads, head_dim, "o_proj"));
+    norm_mlp = register_module("norm_mlp", RMSNorm(model_dim));
+    mlp = register_module("mlp", AdapterMlp(model_dim, model_dim * 4));
+}
+
+torch::Tensor AdapterBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
+                                        const torch::Tensor& t_cos, const torch::Tensor& t_sin,
+                                        const torch::Tensor& s_cos, const torch::Tensor& s_sin) {
+    torch::Tensor x = x_in;
+    // self-attn: q & k both on target grid
+    x = x + self_attn->forward(norm_self_attn->forward(x), torch::Tensor{},
+                               t_cos, t_sin, t_cos, t_sin);
+    // cross-attn: q on target grid, k on source grid
+    x = x + cross_attn->forward(norm_cross_attn->forward(x), context,
+                                t_cos, t_sin, s_cos, s_sin);
+    x = x + mlp->forward(norm_mlp->forward(x));
+    return x;
+}
+
+LLMAdapterImpl::LLMAdapterImpl(int source_dim, int target_dim, int model_dim,
+                               int num_layers, int num_heads, double rope_theta, int pad_to)
+    : model_dim_(model_dim), num_heads_(num_heads),
+      head_dim_(model_dim / num_heads), pad_to_(pad_to), rope_theta_(rope_theta) {
+    embed  = register_module("embed", foxburrow::nn::Embedding(32128, target_dim));
+    blocks = register_module("blocks", torch::nn::ModuleList());
+    for (int i = 0; i < num_layers; ++i)
+        blocks->push_back(AdapterBlock(model_dim, source_dim, num_heads, head_dim_));
+    out_proj = register_module("out_proj", foxburrow::nn::Linear(model_dim, target_dim, /*bias=*/true));
+    norm = register_module("norm", RMSNorm(target_dim));
+}
+
+// 1-D rotate_half RoPE (theta 1e4), duplicated -> [L, head_dim].
+void LLMAdapterImpl::build_rope(int64_t L, torch::Device device,
+                                torch::Tensor& cos, torch::Tensor& sin) const {
+    const int Dh = head_dim_;
+    auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(device);
+    auto inv = torch::arange(0, Dh, 2, opts).div(static_cast<double>(Dh));   // [Dh/2]
+    inv = torch::pow(rope_theta_, inv).reciprocal();
+    auto pos = torch::arange(L, opts);
+    auto freqs = pos.unsqueeze(1) * inv.unsqueeze(0);    // [L, Dh/2]
+    auto emb = torch::cat({freqs, freqs}, -1);           // [L, Dh]
+    cos = torch::cos(emb).to(torch::kFloat32);
+    sin = torch::sin(emb).to(torch::kFloat32);
+}
+
+torch::Tensor LLMAdapterImpl::forward(const torch::Tensor& qwen_hidden,
+                                      const torch::Tensor& t5_ids,
+                                      const torch::Tensor& t5_weights) {
+    auto context = qwen_hidden;                          // [B, Nq, source_dim]
+    auto x = embed->forward(t5_ids);                     // [B, Nt, model_dim]
+    const int64_t Nt = x.size(1), Nq = context.size(1);
+    torch::Tensor tc, ts, sc, ss;
+    build_rope(Nt, x.device(), tc, ts);
+    build_rope(Nq, x.device(), sc, ss);
+    for (int64_t i = 0; i < static_cast<int64_t>(blocks->size()); ++i) {
+        auto blk = blocks->ptr<AdapterBlockImpl>(i);
+        x = blk->forward(x, context, tc, ts, sc, ss);
+    }
+    x = norm->forward(out_proj->forward(x));             // [B, Nt, target_dim]
+    if (t5_weights.defined())
+        x = x * t5_weights.unsqueeze(-1).to(x.dtype());
+    if (Nt < pad_to_) {
+        auto pad = torch::zeros({x.size(0), pad_to_ - Nt, x.size(2)}, x.options());
+        x = torch::cat({x, pad}, 1);                     // pad tokens up to 512
+    }
+    return x;
+}
+
+// ----------------------------------------------------------------------------
+// Full Anima DiT
+// ----------------------------------------------------------------------------
+
+AnimaDiTImpl::AnimaDiTImpl(int model_channels, int num_blocks, int num_heads,
+                           int in_channels, int out_channels, int patch_spatial,
+                           int crossattn_emb_channels, double mlp_ratio, int adaln_lora_dim,
+                           bool concat_padding_mask, double rope_h_ratio, double rope_w_ratio)
+    : model_channels_(model_channels), num_heads_(num_heads),
+      head_dim_(model_channels / num_heads), in_channels_(in_channels),
+      out_channels_(out_channels), patch_spatial_(patch_spatial),
+      adaln_lora_dim_(adaln_lora_dim), concat_padding_mask_(concat_padding_mask),
+      rope_h_ratio_(rope_h_ratio), rope_w_ratio_(rope_w_ratio) {
+    const int patch_in = (in_channels + (concat_padding_mask ? 1 : 0))
+                         * patch_spatial * patch_spatial;   // 17*2*2 = 68
+    const int ffn = static_cast<int>(model_channels * mlp_ratio);
+    const int out_features = patch_spatial * patch_spatial * out_channels;   // 2*2*16 = 64
+
+    x_embedder = register_module("x_embedder",
+        CosmosPatchEmbed(patch_in, model_channels, patch_spatial));
+    t_embedder = register_module("t_embedder", CosmosTEmbed(model_channels));
+    t_embedding_norm = register_module("t_embedding_norm", RMSNorm(model_channels));
+    blocks = register_module("blocks", torch::nn::ModuleList());
+    for (int i = 0; i < num_blocks; ++i)
+        blocks->push_back(CosmosBlock(model_channels, crossattn_emb_channels,
+                                      num_heads, ffn, adaln_lora_dim));
+    final_layer = register_module("final_layer",
+        CosmosFinalLayer(model_channels, adaln_lora_dim, out_features));
+    llm_adapter = register_module("llm_adapter", LLMAdapter(crossattn_emb_channels));
+}
+
+// 3-D RoPE (VideoRopePosition3DEmb) for a single frame (T=1). Freq order [t,h,w];
+// t angles are 0 (identity) for T=1. Returns duplicated [L, head_dim] cos/sin in fp32.
+void AnimaDiTImpl::build_rope(int64_t Hp, int64_t Wp, torch::Device device,
+                              torch::Tensor& cos, torch::Tensor& sin) const {
+    const int dim = head_dim_;               // 128
+    const int dim_h = dim / 6 * 2;           // 42
+    const int dim_w = dim_h;                 // 42
+    const int dim_t = dim - 2 * dim_h;       // 44
+    auto opts = torch::TensorOptions().dtype(torch::kFloat64).device(device);
+
+    auto sp_range = torch::arange(0, dim_h, 2, opts).slice(0, 0, dim_h / 2)
+                        .div(static_cast<double>(dim_h));            // [21]
+    auto tp_range = torch::arange(0, dim_t, 2, opts).slice(0, 0, dim_t / 2)
+                        .div(static_cast<double>(dim_t));            // [22]
+
+    const double h_ntk = std::pow(rope_h_ratio_, static_cast<double>(dim_h) / (dim_h - 2));
+    const double w_ntk = std::pow(rope_w_ratio_, static_cast<double>(dim_w) / (dim_w - 2));
+    const double h_theta = 10000.0 * h_ntk;
+    const double w_theta = 10000.0 * w_ntk;
+    // t_theta = 10000 * (1.0 ** ...) = 10000; t angles are 0 for T=1 anyway.
+
+    auto h_freqs = torch::pow(h_theta, sp_range).reciprocal();       // [21]
+    auto w_freqs = torch::pow(w_theta, sp_range).reciprocal();       // [21]
+
+    auto h_pos = torch::arange(Hp, opts);
+    auto w_pos = torch::arange(Wp, opts);
+    auto h_ang = h_pos.unsqueeze(1) * h_freqs.unsqueeze(0);          // [Hp, 21]
+    auto w_ang = w_pos.unsqueeze(1) * w_freqs.unsqueeze(0);          // [Wp, 21]
+
+    auto tt = torch::zeros({Hp, Wp, dim_t / 2}, opts);              // t=0 -> 0
+    auto hh = h_ang.unsqueeze(1).expand({Hp, Wp, dim_h / 2});
+    auto ww = w_ang.unsqueeze(0).expand({Hp, Wp, dim_w / 2});
+    auto ang = torch::cat({tt, hh, ww}, -1).reshape({Hp * Wp, dim / 2});   // [L, 64], order [t,h,w]
+    auto emb = torch::cat({ang, ang}, -1);                          // [L, 128] duplicated
+    cos = torch::cos(emb).to(torch::kFloat32);
+    sin = torch::sin(emb).to(torch::kFloat32);
+}
+
+torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,
+                                    const torch::Tensor& sigma,
+                                    const torch::Tensor& qwen_hidden,
+                                    const torch::Tensor& t5_ids,
+                                    const torch::Tensor& t5_weights) {
+    const auto device = x.device();
+    const int64_t B = x.size(0), H = x.size(2), W = x.size(3);
+    // Compute dtype follows the loaded weights (bf16 file, or fp32 for the
+    // precision-safe path — this model's residual stream reaches ~1e3 and needs
+    // fp32 to stay coherent, per the ComfyUI note).
+    const auto cdt = final_layer->linear->weight.scalar_type();
+
+    // text context via the in-DiT adapter
+    auto context = llm_adapter->forward(qwen_hidden.to(cdt), t5_ids,
+                                        t5_weights.defined() ? t5_weights : torch::Tensor{});
+
+    // patchify: [B,16,H,W] -> [B,17,1,H,W] (concat padding-mask channel) -> tokens
+    auto x5 = x.unsqueeze(2);                                        // [B,16,1,H,W]
+    if (concat_padding_mask_) {
+        auto mask = torch::zeros({B, 1, 1, H, W}, x5.options());
+        x5 = torch::cat({x5, mask}, 1);                             // [B,17,1,H,W]
+    }
+    x5 = x5.to(cdt);
+    int64_t Hp = 0, Wp = 0;
+    auto tokens = x_embedder->forward(x5, Hp, Wp);                  // [B, Hp*Wp, D]
+
+    // timestep embedding (fed sigma directly): normed sincos + adaLN-LoRA
+    auto sincos = cosmos_timestep_sincos(sigma, model_channels_).to(cdt);   // [B, D]
+    auto emb = t_embedding_norm->forward(sincos).unsqueeze(1);      // [B,1,D]
+    auto adaln_lora = t_embedder->forward(sincos).unsqueeze(1);     // [B,1,3D]
+
+    // 3-D RoPE tables for the latent grid
+    torch::Tensor rc, rs;
+    build_rope(Hp, Wp, device, rc, rs);                            // [L, head_dim] fp32
+
+    for (int64_t i = 0; i < static_cast<int64_t>(blocks->size()); ++i) {
+        auto blk = blocks->ptr<CosmosBlockImpl>(i);
+        tokens = blk->forward(tokens, emb, adaln_lora, context, rc, rs);
+    }
+
+    auto out = final_layer->forward(tokens, emb, adaln_lora);       // [B, L, 64]
+
+    // unpatchify: [B, Hp*Wp, (p1 p2 t C)] -> [B, C, H, W]
+    const int64_t ps = patch_spatial_;
+    auto v = out.view({B, Hp, Wp, ps, ps, 1, static_cast<int64_t>(out_channels_)});
+    // -> [B, C, t, Hp, p1, Wp, p2]
+    v = v.permute({0, 6, 5, 1, 3, 2, 4}).contiguous();
+    v = v.reshape({B, static_cast<int64_t>(out_channels_), H, W});
+    return v.to(torch::kFloat32);
+}
+
+}  // namespace foxburrow

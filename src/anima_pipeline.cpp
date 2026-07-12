@@ -1,0 +1,498 @@
+// anima_pipeline.cpp — production pipeline for the Anima (Cosmos-Predict2-2B) family.
+//
+// Mirrors ZImagePipeline's stage structure, but:
+//   * RESIDENT load (no VRAMRegistry / BlockPrefetcher / ComponentManager) — the
+//     whole stack is ~5.5 GB (DiT 3.9 + Qwen 1.1 + VAE 0.25), so all three
+//     components stay resident on the pipeline's device.
+//   * Classifier-free guidance: the text-encode stage carries BOTH pos and neg
+//     conditioning (Qwen3 hidden + T5 ids) forward to dit-sample.
+//
+// The recipe here is byte-for-byte the one validated in test_anima.cpp against
+// ComfyUI (DiT cos=1.0 every stage; qwen post-final-norm cos>0.9998).
+//
+// TODO(anima): LoRA, variation-seed slerp, img2img, hires — none implemented.
+// TODO(anima): per-call CUDA generator (currently global manual_seed; fine under
+//              foxburrow's one-task-per-GPU model but not concurrency-safe).
+
+#include "foxburrow/anima_pipeline.hpp"
+
+#include "foxburrow/component_id.hpp"           // payload_hash_of / content_tag
+#include "foxburrow/component_module_cache.hpp" // ComponentModuleCache (SDXL/CLIP tier)
+#include "foxburrow/cost_model.hpp"             // vram_coeff::kAnimaDitGateBpp
+#include "foxburrow/cosmos_dit.hpp"
+#include "foxburrow/lora.hpp"                    // bake_module_inplace (GPU-resident LoRA bake)
+#include "foxburrow/qwen3_encoder.hpp"          // Qwen3Model + qwen_module_cache()
+#include "foxburrow/qwen3_tokenizer.hpp"
+#include "foxburrow/qwenimage_vae.hpp"
+#include "foxburrow/safetensors.hpp"
+#include "foxburrow/stage_bus.hpp"              // stage_model_or, LoraBakeScope, ComponentLoadScope
+#include "foxburrow/stage_kind.hpp"             // StageKind::LOAD_DIT / LOAD_VAE / APPLY_LORA
+#include "foxburrow/t5_tokenizer.hpp"
+#include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
+
+#include <ATen/ATen.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <random>
+#include <unordered_set>
+#include <vector>
+
+namespace foxburrow {
+
+namespace {
+
+// Wan2.1 per-channel latent normalization (latent_formats.Wan21, scale_factor=1.0).
+// The DiT works in the normalized z-space; the VAE wants the raw latent:
+//   process_out (DiT -> VAE):  x_vae = z * std + mean
+const std::vector<float> kLatMean = {
+    -0.7571f, -0.7089f, -0.9113f,  0.1075f, -0.1745f,  0.9653f, -0.1517f,  1.5508f,
+     0.4134f, -0.0715f,  0.5517f, -0.3632f, -0.1922f, -0.9497f,  0.2503f, -0.2921f};
+const std::vector<float> kLatStd = {
+     2.8184f,  1.4541f,  2.3275f,  2.6558f,  1.2196f,  1.7708f,  2.6052f,  2.0743f,
+     3.2687f,  2.1526f,  2.8652f,  1.5579f,  1.6382f,  1.1253f,  2.8251f,  1.9160f};
+
+double time_snr_shift(double a, double t) { return a * t / (1.0 + (a - 1.0) * t); }
+
+// Rectified-flow SGM-uniform schedule for ModelSamplingDiscreteFlow(shift=3.0,
+// multiplier=1.0): timesteps = linspace(1.0, sigma_min, steps+1)[:-1], sigmas =
+// time_snr_shift(3, t) for each, then a trailing 0.0. multiplier=1.0 => the DiT
+// is fed t == sigma directly.
+std::vector<double> make_sigmas(int steps) {
+    const double shift   = 3.0;
+    const double t_start = 1.0;
+    const double t_end   = time_snr_shift(shift, 0.001);
+    std::vector<double> sig;
+    sig.reserve(steps + 1);
+    for (int i = 0; i < steps; ++i) {
+        const double t = t_start + (t_end - t_start) * static_cast<double>(i) / steps;
+        sig.push_back(time_snr_shift(shift, t));
+    }
+    sig.push_back(0.0);
+    return sig;
+}
+
+// Generic resident load: copy every named parameter from `file` (under `prefix`)
+// into GPU storage of `dtype`; non-float tensors keep their file dtype. Buffers
+// (rope tables etc. are computed, not stored) are only copied if present.
+int load_resident(torch::nn::Module& m, SafetensorsFile& file,
+                  const std::string& prefix, torch::Device device, c10::ScalarType dtype) {
+    torch::NoGradGuard ng;
+    int n = 0, miss = 0;
+    for (auto& kv : m.named_parameters(/*recurse=*/true)) {
+        const std::string fkey = prefix + kv.key();
+        auto entry = file.get(fkey);
+        if (!entry) { spdlog::warn("[anima] missing param: {}", fkey); ++miss; continue; }
+        auto cpu = file.materialize(fkey);
+        const auto tdt = at::isFloatingType(cpu.scalar_type()) ? dtype : cpu.scalar_type();
+        std::vector<int64_t> sizes(entry->shape.begin(), entry->shape.end());
+        kv.value().set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
+        kv.value().data().copy_(cpu.to(tdt), /*non_blocking=*/true);
+        ++n;
+    }
+    for (auto& kv : m.named_buffers(/*recurse=*/true)) {
+        const std::string fkey = prefix + kv.key();
+        auto entry = file.get(fkey);
+        if (!entry) continue;
+        kv.value().set_data(file.materialize(fkey).to(device));
+    }
+    if (miss) spdlog::warn("[anima] {} missing params under '{}'", miss, prefix);
+    return n;
+}
+
+// Content-addressed, VRAMRegistry-registered GPU caches — the SAME tier SDXL uses
+// for CLIP (ComponentModuleCache). Each anima checkpoint's DiT is unique content →
+// its own entry; the Qwen3-0.6B text encoder reuses the shared qwen_module_cache()
+// (a byte-identical Qwen file across models resolves to ONE refcounted GPU copy).
+// Registering here is what makes anima's residency VISIBLE to the scheduler credit
+// + eviction ledger (the old bare load_resident was off-ledger → the placement
+// wedge). family="anima" tags every entry.
+ComponentModuleCache<AnimaDiT>& anima_dit_cache() {
+    static ComponentModuleCache<AnimaDiT> inst;
+    return inst;
+}
+ComponentModuleCache<QwenImageVAE>& anima_vae_cache() {
+    static ComponentModuleCache<QwenImageVAE> inst;
+    return inst;
+}
+
+}  // namespace
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct AnimaPipeline::Impl {
+    torch::Device        device;
+    c10::ScalarType      dtype;
+    const Qwen3Tokenizer* qtok;
+    const T5Tokenizer*    ttok;
+    Bundle               bundle;
+
+    Qwen3Model    qwen{nullptr};  bool qwen_loaded = false;
+    AnimaDiT      dit{nullptr};   bool dit_loaded  = false;
+    QwenImageVAE  vae{nullptr};   bool vae_loaded  = false;
+    // Registry tokens for the three tracked components (kInvalidToken when unloaded).
+    VRAMRegistry::Token qwen_token = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token dit_token  = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token vae_token  = VRAMRegistry::kInvalidToken;
+    // LoRA signature of the currently-held DiT ("" = clean, no LoRA baked). load_dit
+    // re-resolves from the cache when the requested stack's signature differs.
+    std::string dit_lora_sig;
+
+    Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& q, const T5Tokenizer& t)
+        : device(d), dtype(dt), qtok(&q), ttok(&t) {}
+
+    torch::Tensor ids_to_tensor(const std::vector<int64_t>& v) const {
+        return torch::tensor(v, torch::TensorOptions().dtype(torch::kInt64))
+                   .reshape({1, static_cast<long>(v.size())}).to(device);
+    }
+};
+
+AnimaPipeline::AnimaPipeline(torch::Device device, c10::ScalarType inference_dtype,
+                             const Qwen3Tokenizer& qwen_tokenizer, const T5Tokenizer& t5_tokenizer)
+    : impl_(std::make_unique<Impl>(device, inference_dtype, qwen_tokenizer, t5_tokenizer)) {}
+
+AnimaPipeline::~AnimaPipeline() = default;
+
+torch::Device            AnimaPipeline::device()          const { return impl_->device; }
+c10::ScalarType          AnimaPipeline::inference_dtype() const { return impl_->dtype; }
+const Pipeline::Bundle&  AnimaPipeline::current_bundle()  const { return impl_->bundle; }
+
+void AnimaPipeline::set_bundle(Bundle bundle) {
+    // WARM FAST-PATH (mirrors ZImagePipeline::set_bundle): there is ONE Anima pipeline
+    // per worker (dispatcher keeps `pipelines[family]`), so set_bundle() is called on
+    // EVERY job. If the three source files are the same shared_ptr as the current
+    // bundle (same model — the dispatcher's FileCache hands back the identical handle),
+    // do NOT invalidate: keep the resident DiT/Qwen/VAE warm instead of cold-reloading
+    // the ~6 GB stack per generation. Only a genuine model switch invalidates.
+    const auto& cur = impl_->bundle;
+    const bool same = cur.primary.get()      == bundle.primary.get()
+                   && cur.vae.get()          == bundle.vae.get()
+                   && cur.text_encoder.get() == bundle.text_encoder.get();
+    impl_->bundle = std::move(bundle);
+    if (!same) invalidate_loaded();
+}
+
+void AnimaPipeline::invalidate_loaded() {
+    // Drop THIS pipeline's holders + tokens. The GPU modules live in the content-
+    // addressed ComponentModuleCaches (refcounted); releasing our holder just drops a
+    // use_count — the registry keeps the entry resident + reusable until another model
+    // needs the room, then its eviction hook reclaims it (use_count recheck).
+    impl_->qwen = Qwen3Model{nullptr};   impl_->qwen_loaded = false; impl_->qwen_token = VRAMRegistry::kInvalidToken;
+    impl_->dit  = AnimaDiT{nullptr};     impl_->dit_loaded  = false; impl_->dit_token  = VRAMRegistry::kInvalidToken;
+    impl_->vae  = QwenImageVAE{nullptr}; impl_->vae_loaded  = false; impl_->vae_token  = VRAMRegistry::kInvalidToken;
+    impl_->dit_lora_sig.clear();
+}
+
+// ─────────────────────────── component loaders ──────────────────────────────
+
+Qwen3Model& AnimaPipeline::load_qwen() {
+    if (!impl_->qwen_loaded) {
+        if (!impl_->bundle.text_encoder) throw std::runtime_error("anima: no text_encoder in bundle");
+        // Content-addressed SHARED Qwen3 cache. Key on the file's content_tag — a
+        // byte-identical Qwen3-0.6B resolves to ONE refcounted GPU copy. label =
+        // stage_model_or(...) so the registry entry's label == the stage's
+        // model_ref.label and the scheduler's resident-weight credit fires.
+        const auto payload = payload_hash_of(
+            content_tag(impl_->bundle.text_encoder->path()) + ":qwen");
+        auto loaded = qwen_module_cache().get(
+            payload, impl_->device, impl_->dtype, "qwen3",
+            stage_model_or("Anima-Qwen3"), /*evict_priority=*/1.0,
+            impl_->bundle.text_encoder,   // src_pin (type-erased; lifetime only)
+            [src = impl_->bundle.text_encoder](Qwen3Model& m, torch::Device dev, c10::ScalarType dt) {
+                // Qwen3-0.6B config; FULL resident load (the 0.6B encoder is small —
+                // no per-layer streaming like Z-Image's 4B).
+                m = Qwen3Model(/*vocab=*/151936, /*hidden=*/1024, /*num_layers=*/28,
+                               /*num_heads=*/16, /*num_kv=*/8, /*head_dim=*/128,
+                               /*intermediate=*/3072, /*rope_theta=*/1000000.0, /*max_pos=*/40960);
+                // LOAD_TEXT_ENCODER queue_stages row: the Qwen3 disk-read + H2D (cold miss only).
+                ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Anima-Qwen3"));
+                load_resident(*m, *src, "model.", dev, dt);
+            },
+            /*family=*/"anima");
+        impl_->qwen        = loaded.model;
+        impl_->qwen_token  = loaded.token;
+        impl_->qwen_loaded = true;
+    }
+    return impl_->qwen;
+}
+void AnimaPipeline::unload_qwen() {
+    impl_->qwen = Qwen3Model{nullptr}; impl_->qwen_loaded = false;
+    impl_->qwen_token = VRAMRegistry::kInvalidToken;
+}
+bool AnimaPipeline::qwen_loaded() const { return impl_->qwen_loaded; }
+
+AnimaDiT& AnimaPipeline::load_dit(
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& loras,
+    const std::vector<LoraRequest>& lora_reqs)
+{
+    if (!impl_->bundle.primary) throw std::runtime_error("anima: no primary (DiT) in bundle");
+
+    // LoRA-stack signature — deterministic over (content, scale), so an identical stack
+    // hits the SAME baked variant. "" = clean DiT.
+    std::string lora_sig;
+    for (const auto& [f, s] : loras)
+        if (f) lora_sig += content_tag(f->path()) + "@" + std::to_string(s) + ";";
+
+    // Already holding the DiT for this exact stack (warm) → reuse.
+    if (impl_->dit_loaded && impl_->dit_lora_sig == lora_sig) return impl_->dit;
+
+    // Switching variants: release our hold on the outgoing DiT so it becomes EVICTABLE (use_count→1 in
+    // the cache). We do NOT drop it — the per-stage check-and-evict in stage_dit_sample reclaims it
+    // ONLY IF the incoming DiT + activations don't otherwise fit, so on a roomy card (or the idle
+    // sibling GPU) it stays warm for reuse. The content-addressed cache keeps each distinct stack, so
+    // an iterating LoRA user's repeat hits the warm baked variant with zero reload.
+    if (impl_->dit_loaded) {
+        impl_->dit        = AnimaDiT{nullptr};
+        impl_->dit_loaded = false;
+        impl_->dit_token  = VRAMRegistry::kInvalidToken;
+    }
+
+    // Per-LoRA (name, on-disk bytes) for the LOAD_LORA / BAKE_LORA stage rows.
+    std::vector<std::pair<std::string, std::size_t>> lora_named;
+    for (std::size_t i = 0; i < loras.size(); ++i) {
+        std::string nm = (i < lora_reqs.size() && !lora_reqs[i].name.empty())
+                             ? lora_reqs[i].name : ("lora#" + std::to_string(i));
+        std::size_t by = 0;
+        if (loras[i].first) {
+            std::error_code ec;
+            by = static_cast<std::size_t>(
+                std::filesystem::file_size(loras[i].first->path(), ec));
+            if (ec) by = 0;
+        }
+        lora_named.emplace_back(std::move(nm), by);
+    }
+
+    // Baked variants get their OWN content-addressed cache entry (model DiT + lora-sig), so
+    // the clean DiT and each distinct LoRA stack coexist / evict independently and a REPEAT
+    // of the same stack reuses the already-baked module (no re-bake).
+    const std::string tag = std::string("anima_dit")
+                          + (lora_sig.empty() ? std::string() : (":lora:" + lora_sig));
+    const auto payload = payload_hash_of(content_tag(impl_->bundle.primary->path()) + ":" + tag);
+    auto loaded = anima_dit_cache().get(
+        payload, impl_->device, impl_->dtype, "anima_dit",
+        stage_model_or("Anima-DiT"), /*evict_priority=*/1.0,
+        impl_->bundle.primary,   // src_pin
+        [src = impl_->bundle.primary, loras, lora_named](
+            AnimaDiT& m, torch::Device dev, c10::ScalarType dt) {
+            m = AnimaDiT();
+            {   // LOAD_DIT queue_stages row: the DiT disk-read + H2D (only on a cold cache miss).
+                ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
+                load_resident(*m, *src, "model.diffusion_model.", dev, dt);
+            }
+            if (!loras.empty()) {
+                // GPU-resident bake: merge the stack W+=Δ straight into the freshly-loaded
+                // clean DiT on THIS card (no host bag, no D2H/H2D). kohya `lora_unet_blocks_N_*`
+                // keys map 1:1 to the Cosmos module names. LoraBakeScope emits the LOAD_LORA
+                // (delta read) + BAKE_LORA (merge) queue_stages rows so the LoRA work is visible.
+                LoraBakeScope bake_scope(lora_named);
+                std::size_t budget = 0;
+                if (auto* reg = vram_registry_for(dev)) {
+                    const std::size_t kMargin = 512ull * 1024 * 1024;
+                    const std::size_t avail = reg->available_bytes();
+                    const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
+                    budget = std::clamp<std::size_t>(hdr, 128ull * 1024 * 1024,
+                                                          2048ull * 1024 * 1024);
+                }
+                foxburrow::bake_module_inplace(*m, "lora_unet_", loras, dev, budget);
+            }
+        },
+        /*family=*/"anima");
+    impl_->dit          = loaded.model;
+    impl_->dit_token    = loaded.token;
+    impl_->dit_lora_sig = lora_sig;
+    impl_->dit_loaded   = true;
+    return impl_->dit;
+}
+void AnimaPipeline::unload_dit() {
+    impl_->dit = AnimaDiT{nullptr}; impl_->dit_loaded = false;
+    impl_->dit_token = VRAMRegistry::kInvalidToken;
+    impl_->dit_lora_sig.clear();
+}
+bool AnimaPipeline::dit_loaded() const { return impl_->dit_loaded; }
+
+QwenImageVAE& AnimaPipeline::load_vae() {
+    if (!impl_->vae_loaded) {
+        if (!impl_->bundle.vae) throw std::runtime_error("anima: no vae in bundle");
+        // The Wan2.1 VAE is ALWAYS fp32 — key the cache on kFloat32 so it never
+        // collides with a hypothetical bf16 entry of the same file.
+        const auto payload = payload_hash_of(
+            content_tag(impl_->bundle.vae->path()) + ":vae");
+        auto loaded = anima_vae_cache().get(
+            payload, impl_->device, torch::kFloat32, "anima_vae",
+            stage_model_or("Anima-VAE"), /*evict_priority=*/1.0,
+            impl_->bundle.vae,   // src_pin
+            [src = impl_->bundle.vae](QwenImageVAE& m, torch::Device dev, c10::ScalarType /*dt*/) {
+                m = QwenImageVAE();
+                // LOAD_VAE queue_stages row: the Qwen-Image VAE disk-read + H2D (cold miss only).
+                ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Anima-VAE"));
+                m->load(*src, dev, torch::kFloat32);
+            },
+            /*family=*/"anima");
+        impl_->vae        = loaded.model;
+        impl_->vae_token  = loaded.token;
+        impl_->vae_loaded = true;
+    }
+    return impl_->vae;
+}
+void AnimaPipeline::unload_vae() {
+    impl_->vae = QwenImageVAE{nullptr}; impl_->vae_loaded = false;
+    impl_->vae_token = VRAMRegistry::kInvalidToken;
+}
+bool AnimaPipeline::vae_loaded() const { return impl_->vae_loaded; }
+
+// ───────────────────────────── stage methods ────────────────────────────────
+
+AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& req) {
+    torch::NoGradGuard ng;
+    auto& q = load_qwen();
+
+    // ── Text-encoder LoRA (at-output) ───────────────────────────────────────────────
+    // A LoRA stack may carry `lora_te_layers_N_*` factors for the Qwen3 encoder ON TOP OF
+    // the `lora_unet_` DiT half (baked in stage_dit_sample). The `lora_te_` keys map 1:1
+    // onto the Qwen module names (layers.N.self_attn.{q,k,v,o}_proj, layers.N.mlp.{gate,up,
+    // down}_proj). The TE runs only 2 forwards/gen, so at-output is cheap and — unlike the
+    // DiT — avoids a baked Qwen variant of the CONTENT-SHARED encoder: a RAII guard clears
+    // the factors on every exit so the next job's Qwen is byte-identical. apply_lora with
+    // prefix "lora_te_" is a no-op on a DiT-only LoRA (te_patched stays 0).
+    struct TeLoraClearGuard {
+        Qwen3ModelImpl* q;
+        ~TeLoraClearGuard() { if (q) foxburrow::clear_loras(*q); }
+    } te_guard{ nullptr };
+    if (!req.resolved_loras.empty()) {
+        foxburrow::clear_loras(*q);   // defensive: drop factors an aborted prior TE-LoRA job left
+        // APPLY_LORA queue_stages row: the TE LoRA delta read-from-disk + at-output attach on the
+        // Qwen3 encoder (a DiT-only LoRA no-ops here → a tiny row; a TE LoRA shows the real cost).
+        int te_patched = 0;
+        {
+            ComponentLoadScope te_scope(StageKind::APPLY_LORA, stage_model_or("Anima-Qwen3"));
+            for (const auto& [lfile, lscale] : req.resolved_loras)
+                if (lfile) te_patched += foxburrow::apply_lora(*q, *lfile, "lora_te_", lscale);
+        }
+        if (te_patched > 0) {
+            te_guard.q = &*q;
+            spdlog::info("[anima] text-encoder LoRA: patched {} Qwen3 module(s) at-output", te_patched);
+        }
+    }
+
+    // Qwen: RAW encode (no chat template, no BOS). T5: unigram + trailing </s>.
+    auto qids_pos = impl_->ids_to_tensor(impl_->qtok->encode(req.positive_prompt));
+    auto qids_neg = impl_->ids_to_tensor(impl_->qtok->encode(req.negative_prompt));
+    // Anima uses the LAST hidden state WITH the model's final RMSNorm applied.
+    TextCond c;
+    c.qh_pos = q->norm->forward(q->encode_penultimate(qids_pos));
+    c.qh_neg = q->norm->forward(q->encode_penultimate(qids_neg));
+    c.t5_pos = impl_->ids_to_tensor(impl_->ttok->encode(req.positive_prompt));
+    c.t5_neg = impl_->ids_to_tensor(impl_->ttok->encode(req.negative_prompt));
+    return c;
+}
+
+torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
+    // Cosmos DiT patchifies the latent by patch_spatial=2, so BOTH latent dims
+    // must be even (⇒ pixel dims a multiple of 16, not just /8). A /8-but-not-/16
+    // request — e.g. 744px → latent 93 (odd) — would otherwise crash the patchify
+    // view() with a shape mismatch (`[…,46,2,46,2]` vs input of size 17·93·93).
+    // Snap each odd latent UP to the next even value; the VAE then decodes the
+    // even latent to width/height rounded up to the /16 grid. Every downstream
+    // stage (dit_sample, vae_decode, pack) derives its size from THIS tensor's
+    // shape, so snapping here alone keeps the whole pipeline self-consistent.
+    int Hlat = req.height / 8, Wlat = req.width / 8;
+    if (Hlat & 1) ++Hlat;
+    if (Wlat & 1) ++Wlat;
+    // Seed: per feedback, ONLY -1 means random; every other value is a valid seed.
+    int64_t seed = req.seed;
+    if (seed == -1) seed = static_cast<int64_t>(std::random_device{}());
+    torch::manual_seed(static_cast<uint64_t>(seed));   // seeds CPU + all CUDA device generators
+    return torch::randn({1, 16, Hlat, Wlat},
+                        torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
+}
+
+torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
+                                              const TextCond& cond,
+                                              const torch::Tensor& x_init) {
+    torch::NoGradGuard ng;
+    // LoRA is BAKED into a per-stack DiT variant (W+=Δ merged once), so the sampling forwards
+    // below run at base speed — no per-step at-output fold. load_dit returns the clean DiT when
+    // the stack is empty, else the cached baked variant (built + BAKE_LORA-staged on first use).
+    auto& dit = load_dit(req.resolved_loras, req.loras);
+
+    // ── Per-stage check-and-evict (mirrors SDXL's ensure_vram_for_stage) ─────────────────────────
+    // Reserve the dit_sample ACTIVATION working set on this card, evicting LRU non-active registry
+    // entries ONLY IF it doesn't already fit. The just-swapped outgoing DiT (released above → use_count
+    // 1) is the natural LRU victim, so a LoRA job reclaims the clean DiT's 4.4 GB — but on a roomy card
+    // (or when the idle sibling holds the other components) nothing is evicted and everything stays
+    // warm. If the working set can't fit even after evicting everything evictable, FAIL CLEANLY here so
+    // the runner turns it into JobFailed → the bot SetErrors it — NEVER let the forward crawl the
+    // allocator to a hang (the 92% lock-up).
+    if (auto* reg = vram_registry_for(impl_->device)) {
+        std::unordered_set<VRAMRegistry::Token> active;
+        if (impl_->dit_token  != VRAMRegistry::kInvalidToken) active.insert(impl_->dit_token);
+        if (impl_->qwen_token != VRAMRegistry::kInvalidToken) active.insert(impl_->qwen_token);
+        if (impl_->vae_token  != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
+        const std::size_t act = static_cast<std::size_t>(
+            vram_coeff::kAnimaDitGateBpp * static_cast<double>(req.width) * static_cast<double>(req.height));
+        reg->reserve_for(act, active);
+        if (reg->available_bytes() < act)
+            throw std::runtime_error(
+                "anima dit_sample: activation working set (" + std::to_string(act >> 20) +
+                " MiB) does not fit on " + impl_->device.str() + " even after full eviction");
+    }
+
+    const int steps = req.steps > 0 ? req.steps : 30;
+    const float cfg = req.cfg_scale;
+    const bool guided = std::abs(cfg - 1.0f) > 1e-3f;
+    auto sig = make_sigmas(steps);
+    torch::Tensor x = x_init;
+    torch::Tensor t5w;   // empty → weights 1.0 (v1: no prompt weighting)
+
+    for (int i = 0; i < steps; ++i) {
+        auto s = torch::full({1}, sig[i],
+                             torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
+        auto v_c = dit->forward(x, s, cond.qh_pos, cond.t5_pos, t5w);   // velocity
+        torch::Tensor v;
+        if (guided) {
+            auto v_u = dit->forward(x, s, cond.qh_neg, cond.t5_neg, t5w);
+            v = v_u + cfg * (v_c - v_u);
+        } else {
+            v = v_c;
+        }
+        x = x + static_cast<float>(sig[i + 1] - sig[i]) * v;   // model output used DIRECTLY
+    }
+    return x;
+}
+
+torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& /*req*/,
+                                              const torch::Tensor& x_final) {
+    torch::NoGradGuard ng;
+    auto& vae = load_vae();
+    auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
+    auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
+    auto std  = torch::tensor(kLatStd, opt).reshape({1, 16, 1, 1});
+    auto z_vae = x_final.to(torch::kFloat32) * std + mean;   // Wan21 process_out
+    return vae->decode(z_vae);                               // [1,3,H,W] ~[-1,1]
+}
+
+GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,
+                                               const torch::Tensor& img) {
+    auto t = ((img.clamp(-1.0, 1.0) + 1.0) * 127.5).clamp(0.0, 255.0).to(torch::kByte).cpu();
+    t = t.squeeze(0).permute({1, 2, 0}).contiguous();   // [H, W, 3]
+    GeneratedImage out;
+    out.height = static_cast<int>(t.size(0));
+    out.width  = static_cast<int>(t.size(1));
+    out.rgb.assign(t.data_ptr<uint8_t>(), t.data_ptr<uint8_t>() + t.numel());
+    return out;
+}
+
+// ────────────────────────────── generate() ──────────────────────────────────
+
+GeneratedImage AnimaPipeline::generate(const GenerateParams& req) {
+    torch::NoGradGuard ng;
+    auto cond    = stage_text_encode(req);
+    auto x_init  = stage_init_latent(req);
+    auto x_final = stage_dit_sample(req, cond, x_init);
+    auto img     = stage_vae_decode(req, x_final);
+    return stage_pack_image(req, img);
+}
+
+}  // namespace foxburrow

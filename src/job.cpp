@@ -379,6 +379,7 @@ ModelRef GenerateJob::primary_model() const {
         case ModelFamily::SD15:   sk = ModelSubkind::Sd15Unet;    break;
         case ModelFamily::ZImage: sk = ModelSubkind::ZImageS3Dit; break;
         case ModelFamily::Flux2:  sk = ModelSubkind::Flux2Dit;    break;
+        case ModelFamily::Anima:  sk = ModelSubkind::AnimaDit;    break;
         default:                  sk = ModelSubkind::Unknown;     break;
     }
     return ModelRef{family_, sk, params_.model};
@@ -438,7 +439,8 @@ bool GenerateJob::decomposes() const {
     switch (family_) {
         case ModelFamily::SDXL:
         case ModelFamily::ZImage:
-        case ModelFamily::Flux2:  return true;
+        case ModelFamily::Flux2:
+        case ModelFamily::Anima:  return true;   // Anima decomposes into the same stage DAG (AnimaStageDecomposer)
         default:                  return false;
     }
 }

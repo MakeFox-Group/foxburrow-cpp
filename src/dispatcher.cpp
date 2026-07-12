@@ -27,6 +27,8 @@
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/flux2_pipeline.hpp"
+#include "foxburrow/anima_pipeline.hpp"
+#include "foxburrow/t5_tokenizer.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -57,6 +59,13 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                      config_.qwen3_tokenizer_json.string());
         qwen_tok_ = std::make_unique<Qwen3Tokenizer>(
             Qwen3Tokenizer::load(config_.qwen3_tokenizer_json));
+    }
+
+    if (!config_.t5_tokenizer_json.empty()) {
+        spdlog::info("dispatcher: loading T5 tokenizer from {}",
+                     config_.t5_tokenizer_json.string());
+        t5_tok_ = std::make_unique<T5Tokenizer>(
+            T5Tokenizer::load(config_.t5_tokenizer_json));
     }
 
     // All file-backed caches are now the typed Cache<T>. The non-SDXL families
@@ -134,6 +143,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     rcfg.lora_dirs       = config_.lora_dirs;
     rcfg.zimage_dirs     = config_.zimage_dirs;
     rcfg.flux2_dirs      = config_.flux2_dirs;
+    rcfg.anima_dirs      = config_.anima_dirs;
     rcfg.hasher_threads  = config_.hasher_threads;
     registry_ = std::make_unique<ModelRegistry>(std::move(rcfg));
     registry_->start();
@@ -835,6 +845,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                           c10::ScalarType dtype,
                           const ClipBPE* bpe,
                           const Qwen3Tokenizer* qwen_tok,
+                          const T5Tokenizer* t5_tok,
                           std::size_t cudnn_workspace_bytes,
                           double baked_evict_priority = 1.0,
                           AuxDeviceFinder aux_finder = {})
@@ -994,6 +1005,13 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 fp->set_dit_prefetch_depth(
                     eff_prefetch_depth(w->gpu, w->parent->config().defaults));
                 p = std::move(fp);
+                break;
+            }
+            case ModelFamily::Anima: {
+                if (!qwen_tok) throw std::runtime_error("Anima requested but Qwen3 tokenizer not loaded");
+                if (!t5_tok)   throw std::runtime_error("Anima requested but T5 tokenizer not loaded");
+                // Resident-load pipeline (no DiT streaming/prefetch).
+                p = std::make_unique<AnimaPipeline>(w->device, c10::kBFloat16, *qwen_tok, *t5_tok);
                 break;
             }
             default:
@@ -1353,7 +1371,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     };
     Pipeline* pipe = ensure_pipeline(w, family, entry->name,
                                      config_.inference_dtype,
-                                     bpe_.get(), qwen_tok_.get(),
+                                     bpe_.get(), qwen_tok_.get(), t5_tok_.get(),
                                      cudnn_ws_bytes,
                                      config_.sdxl_baked_evict_priority,
                                      std::move(aux));
@@ -1365,6 +1383,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     const std::string want_arch =
         (family == ModelFamily::ZImage) ? "zimage"
       : (family == ModelFamily::Flux2)  ? "flux2"
+      : (family == ModelFamily::Anima)  ? "anima"
       : "sdxl";
     {
         std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> loras_resolved;
@@ -1427,6 +1446,14 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         auto te_e  = registry_->first_flux2_text_encoder();
         if (!vae_e) throw std::runtime_error("Flux2: no VAE file in registry");
         if (!te_e)  throw std::runtime_error("Flux2: no text encoder in registry");
+        bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
+        bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
+    } else if (family == ModelFamily::Anima) {
+        bundle.primary = cached_open(*ckpt_cache_, entry->path);
+        auto vae_e = registry_->first_anima_vae();
+        auto te_e  = registry_->first_anima_text_encoder();
+        if (!vae_e) throw std::runtime_error("Anima: no Qwen-Image VAE file in registry");
+        if (!te_e)  throw std::runtime_error("Anima: no Qwen3-0.6B text encoder in registry");
         bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
         bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
     } else if (family == ModelFamily::SDXL) {
@@ -2191,6 +2218,18 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::Flux2TextEncoder)) {
             add_if_allowed("flux2_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::AnimaDiT)) {
+            add_if_allowed("anima_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::AnimaVAE)) {
+            add_if_allowed("anima_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::AnimaTextEncoder)) {
+            add_if_allowed("anima_components", e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LoRA)) {

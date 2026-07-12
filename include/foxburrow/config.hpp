@@ -73,6 +73,7 @@ struct DirsConfig {
     std::filesystem::path loras;
     std::filesystem::path zimage;
     std::filesystem::path flux2;
+    std::filesystem::path anima;
     std::filesystem::path upscalers;
     std::filesystem::path taggers;
     std::filesystem::path bgremovers;
@@ -86,6 +87,7 @@ struct DirsConfig {
 struct TokenizersConfig {
     std::filesystem::path clip;    // dir with vocab.json + merges.txt
     std::filesystem::path qwen3;   // dir with tokenizer.json
+    std::filesystem::path t5;      // dir with tokenizer.json (Anima's T5 unigram)
 };
 
 struct CachesConfig {

@@ -15,6 +15,7 @@ enum class ModelFamily {
     SD15,
     ZImage,
     Flux2,        // FLUX.2-klein (9B and 4B), rectified-flow DiT + BFL AE + Qwen3
+    Anima,        // NVIDIA Cosmos-Predict2-2B DiT + llm_adapter + Qwen3-0.6B + Qwen-Image VAE
 };
 
 inline std::string_view family_to_string(ModelFamily f) {
@@ -23,6 +24,7 @@ inline std::string_view family_to_string(ModelFamily f) {
         case ModelFamily::SD15:   return "sd15";
         case ModelFamily::ZImage: return "zimage";
         case ModelFamily::Flux2:  return "flux2";
+        case ModelFamily::Anima:  return "anima";
         case ModelFamily::Unknown:
         default:                  return "unknown";
     }
@@ -33,6 +35,7 @@ inline ModelFamily family_from_string(std::string_view s) {
     if (s == "sd15")   return ModelFamily::SD15;
     if (s == "zimage") return ModelFamily::ZImage;
     if (s == "flux2")  return ModelFamily::Flux2;
+    if (s == "anima")  return ModelFamily::Anima;
     return ModelFamily::Unknown;
 }
 

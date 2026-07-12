@@ -17,6 +17,9 @@ std::string_view to_string(ModelSubkind k) {
         case ModelSubkind::Flux2Qwen3:      return "flux2_qwen3";
         case ModelSubkind::Flux2Dit:        return "flux2_dit";
         case ModelSubkind::Flux2Vae:        return "flux2_vae";
+        case ModelSubkind::AnimaQwen3:      return "anima_qwen3";
+        case ModelSubkind::AnimaDit:        return "anima_dit";
+        case ModelSubkind::AnimaVae:        return "anima_vae";
         case ModelSubkind::JoyCapLlama3:    return "joycap_llama3";
         case ModelSubkind::JoyCapProjector: return "joycap_projector";
         case ModelSubkind::JoyCapSiglip:    return "joycap_siglip";

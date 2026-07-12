@@ -685,8 +685,15 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
         const auto now = std::chrono::steady_clock::now();
         for (auto& [id, job] : jobs_) {
             const JobState st = job->state();
-            // Only jobs the runner currently "owns" can stall mid-execution.
-            if (st != JobState::Running && st != JobState::Assigned) continue;
+            if (st == JobState::Done || st == JobState::Failed || st == JobState::Cancelled) continue;
+            // A job stalls either mid-execution (Running/Assigned) OR after being ACCEPTED onto this
+            // burrow (home_gpu pinned) but before any stage ran: a composite job whose head/denoise stage
+            // the pool claim-drain kept STRUCTURALLY rejecting sits in Queued with home_gpu>=0 forever.
+            // The old filter (only Running/Assigned) let that accepted-but-Queued wedge escape the
+            // watchdog entirely, so it never self-healed — the bot's 5-minute lease timeout was the only
+            // backstop. Reap any non-terminal job that is runner-owned OR home-pinned. A still-Queued job
+            // with NO home pin (home_gpu<0) is legitimately awaiting admission, not wedged — leave it.
+            if (st != JobState::Running && st != JobState::Assigned && job->home_gpu() < 0) continue;
             const auto& t = job->timings();
             // Effective start: prefer the moment work actually began; fall
             // back to assignment, then submission, so a job wedged before its

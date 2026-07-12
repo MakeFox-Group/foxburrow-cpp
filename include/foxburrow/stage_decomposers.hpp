@@ -44,6 +44,13 @@ public:
         decompose(const Job& job, const StageDecomposerCtx& ctx) override;
 };
 
+class AnimaStageDecomposer : public StageDecomposer {
+public:
+    ModelFamily family() const override { return ModelFamily::Anima; }
+    std::vector<std::shared_ptr<Stage>>
+        decompose(const Job& job, const StageDecomposerCtx& ctx) override;
+};
+
 void register_all_stage_decomposers();
 
 // Release the per-job SDXL base context (CPU latents + hires host RGB)

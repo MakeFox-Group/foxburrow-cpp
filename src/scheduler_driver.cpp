@@ -599,12 +599,35 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // re-evaluates next tick so it tracks the current best free card.
     for (auto& ps : ready_pool_.all_claimable()) {
         if (!ps.stage) continue;
+        // Skip + evict a pooled stage whose DAG already went terminal (a sibling structural-reject below
+        // can cascade-fail the WHOLE job while its other stages are still pooled) or that is no longer
+        // Ready — never place/run a dead stage (its latent may be freed → "proper Tensor but got None").
+        if (ps.stage->state() != StageState::Ready) { ready_pool_.withdraw(ps.stage->id()); continue; }
+        if (auto cj0 = wq.get_job(ps.job_id);
+            !cj0 || cj0->state() == JobState::Failed || cj0->state() == JobState::Cancelled
+                 || cj0->state() == JobState::Done) {
+            ready_pool_.withdraw(ps.stage->id());
+            continue;
+        }
         auto decision = scheduler_.place(*ps.stage);
         auto* pl = std::get_if<Placement>(&decision);
         if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) {
-            // A pooled (head/denoise) stage that place() keeps rejecting stays Pooled and is re-evaluated
-            // next tick (transient reject: best GPU busy). A structural reject would eventually fail out
-            // via the stall watchdog; nothing to do here but leave it pooled for the next tick.
+            // A pooled (head/denoise) stage place() rejects is EITHER transient (best GPU busy right now →
+            // leave it Pooled, re-evaluated next tick when a card frees) OR structural (won't fit on ANY
+            // card even after full eviction / op denied everywhere / all offline → transient=false). The
+            // old code treated EVERY reject as transient and left the stage Pooled forever; a STRUCTURAL
+            // reject then wedged the whole job in Queued indefinitely — reap_stalled only reaps Running/
+            // Assigned jobs, never a never-placed Queued one, so nothing on the burrow ever failed it and
+            // the bot only noticed via its own 5-minute lease timeout. FAIL a structural reject at once
+            // (mirrors the atomic place() path above): on_stage_failed cascades the job Failed and
+            // publishes JobFailed{error_class}, so makefoxsrv is told immediately and re-routes.
+            auto* rj = std::get_if<RejectReason>(&decision);
+            if (rj && !rj->transient) {
+                spdlog::warn("scheduler: pooled stage {} ({}) not placeable on this burrow: {} — failing job {}",
+                             ps.stage->id(), ps.stage->op_tag(), rj->text, ps.job_id);
+                ready_pool_.withdraw(ps.stage->id());
+                wq.on_stage_failed(ps.stage->id(), "place: " + rj->text);
+            }
             continue;
         }
         const int g = pl->gpu_index;

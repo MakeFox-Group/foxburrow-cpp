@@ -232,7 +232,8 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
     // Same cap set as max_concurrent_caps/total_caps in status_snapshot_json.
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "zimage_hires",
-                            "flux2", "flux2_hires", "upscale",
+                            "flux2", "flux2_hires",
+                            "anima", "anima_hires", "upscale",
                             "bgremove", "vlm"}) {
         slots[cap] = entry(cap, dispatcher.total_for_capability(cap),
                            dispatcher.max_concurrent_for_capability(cap),
@@ -951,7 +952,8 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // because only one card is big enough to do the hires denoise.
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "zimage_hires",
-                            "flux2", "flux2_hires", "upscale",
+                            "flux2", "flux2_hires",
+                            "anima", "anima_hires", "upscale",
                             "bgremove", "vlm"})
     {
         mc[cap] = dispatcher.max_concurrent_for_capability(cap);
@@ -969,6 +971,9 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
         ckpts.push_back(entry_to_slim_json(e));
     }
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::Flux2DiT)) {
+        ckpts.push_back(entry_to_slim_json(e));
+    }
+    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::AnimaDiT)) {
         ckpts.push_back(entry_to_slim_json(e));
     }
     head["checkpoints"] = std::move(ckpts);
@@ -2050,6 +2055,7 @@ const char* model_kind_wire(ModelKind k) {
         case ModelKind::SD15Checkpoint: return "sd15";
         case ModelKind::ZImageDiT:      return "zimage";
         case ModelKind::Flux2DiT:       return "flux2";
+        case ModelKind::AnimaDiT:       return "anima";
         case ModelKind::LoRA:           return "lora";
         default:                        return "unknown";
     }
@@ -3317,6 +3323,10 @@ void handle_one_request(
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     for (auto& e : ckpts_of(ModelKind::ZImageDiT))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
+                    for (auto& e : ckpts_of(ModelKind::Flux2DiT))
+                        body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
+                    for (auto& e : ckpts_of(ModelKind::AnimaDiT))
+                        body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     body["loras"] = ser(loras_of(""));
                     if (!write_json(body)) break;
                     if (!req.keep_alive()) break;
@@ -3342,12 +3352,18 @@ void handle_one_request(
                     if (!req.keep_alive()) break;
                     continue;
                 }
+                if (path_only == "/models/anima") {
+                    if (!write_json(ser(ckpts_of(ModelKind::AnimaDiT)))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
                 if (path_only == "/models/all") {
                     std::vector<ModelEntry> all;
                     for (auto& e : ckpts_of(ModelKind::SDXLCheckpoint)) all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::SD15Checkpoint)) all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::ZImageDiT))      all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::Flux2DiT))       all.push_back(e);
+                    for (auto& e : ckpts_of(ModelKind::AnimaDiT))       all.push_back(e);
                     if (!write_json(ser(all))) break;
                     if (!req.keep_alive()) break;
                     continue;

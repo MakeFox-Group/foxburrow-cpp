@@ -185,6 +185,10 @@ add_library(foxburrow_core STATIC
     src/realesrgan.cpp
     src/regional.cpp
     src/qwen3_tokenizer.cpp
+    src/t5_tokenizer.cpp
+    src/cosmos_dit.cpp
+    src/qwenimage_vae.cpp
+    src/anima_pipeline.cpp
     src/s3_dit.cpp
     src/safetensors.cpp
     src/sdxl_checkpoint_loader.cpp
@@ -314,6 +318,13 @@ target_link_libraries(test_component_registry PRIVATE
 
 add_executable(test_flux2 src/test_flux2.cpp)
 target_link_libraries(test_flux2 PRIVATE
+    foxburrow_core
+    spdlog::spdlog_header_only
+    Threads::Threads
+)
+
+add_executable(test_anima src/test_anima.cpp)
+target_link_libraries(test_anima PRIVATE
     foxburrow_core
     spdlog::spdlog_header_only
     Threads::Threads

@@ -106,6 +106,10 @@ enum class ModelKind {
     Flux2DiT,          // rectified-flow DiT (Klein 9B/4B; in_channels=128)
     Flux2VAE,          // BFL AutoEncoder (z_channels=32 + BN normalize)
     Flux2TextEncoder,  // Qwen3-8B (hidden=4096, layers=36)
+    // Anima (Cosmos-Predict2-2B) split files:
+    AnimaDiT,          // MiniTrainDIT + llm_adapter (model.diffusion_model.*, has llm_adapter.*)
+    AnimaVAE,          // Qwen-Image VAE (= Wan 2.1; conv1/conv2 + encoder/decoder, 16-ch)
+    AnimaTextEncoder,  // Qwen3-0.6B (hidden=1024, layers=28)
 };
 
 // Map a ModelKind to its top-level family.
@@ -119,6 +123,9 @@ inline ModelFamily family_of(ModelKind k) {
         case ModelKind::Flux2DiT:
         case ModelKind::Flux2VAE:
         case ModelKind::Flux2TextEncoder:  return ModelFamily::Flux2;
+        case ModelKind::AnimaDiT:
+        case ModelKind::AnimaVAE:
+        case ModelKind::AnimaTextEncoder:  return ModelFamily::Anima;
         case ModelKind::LoRA:
         case ModelKind::Unknown:
         default:                            return ModelFamily::Unknown;
@@ -194,6 +201,9 @@ public:
         // text-encoder safetensors file. All three are auto-classified by
         // header inspection (see classify_safetensors).
         std::vector<std::filesystem::path> flux2_dirs;
+        // Anima bundle directories. Each holds a Cosmos-Predict2 DiT, Qwen-Image
+        // VAE, and Qwen3-0.6B TE — auto-classified by header inspection.
+        std::vector<std::filesystem::path> anima_dirs;
         // Number of background hasher threads. CPU-bound (~500 MB/s per core).
         int hasher_threads = 4;
     };
@@ -298,6 +308,13 @@ public:
     std::optional<ModelEntry> first_flux2_vae() const;
     std::optional<ModelEntry> first_flux2_text_encoder() const;
     std::vector<ModelEntry> list_flux2_dits() const;
+
+    // Anima (Cosmos-Predict2-2B) equivalents — split files (DiT + Qwen-Image VAE
+    // + Qwen3-0.6B TE), one of each; dispatcher picks first.
+    std::optional<ModelEntry> find_anima_dit(std::string_view name) const;
+    std::optional<ModelEntry> first_anima_vae() const;
+    std::optional<ModelEntry> first_anima_text_encoder() const;
+    std::vector<ModelEntry> list_anima_dits() const;
 
 private:
     void scan_directory(const std::filesystem::path& dir, ModelKind hint);

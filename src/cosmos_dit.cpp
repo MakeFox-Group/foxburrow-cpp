@@ -5,9 +5,14 @@
 
 #include "foxburrow/cosmos_dit.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace foxburrow {
@@ -434,6 +439,72 @@ torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,
     v = v.permute({0, 6, 5, 1, 3, 2, 4}).contiguous();
     v = v.reshape({B, static_cast<int64_t>(out_channels_), H, W});
     return v.to(torch::kFloat32);
+}
+
+namespace {
+// Persistent RAM calibration store: (payload | arch) → per-layer activation scales. Survives
+// DiT eviction/reload (a re-loaded fp8 DiT reuses its scales, no re-calibration); keyed by arch
+// so the 4070S (sm_89) and 5080 (sm_120) instances never cross-use scales.
+std::mutex& fp8_calib_mu() { static std::mutex m; return m; }
+std::unordered_map<std::string, std::vector<float>>& fp8_calib_store() {
+    static std::unordered_map<std::string, std::vector<float>> s; return s;
+}
+std::string fp8_calib_key(const std::string& payload, int arch) {
+    return payload + "|" + std::to_string(arch);
+}
+}  // namespace
+
+std::vector<foxburrow::nn::LinearImpl*> AnimaDiTImpl::fp8_layers() {
+    std::vector<foxburrow::nn::LinearImpl*> v;
+    v.reserve(static_cast<size_t>(blocks->size()) * 8);
+    for (int64_t i = 0; i < static_cast<int64_t>(blocks->size()); ++i) {
+        auto blk = blocks->ptr<CosmosBlockImpl>(i);
+        v.push_back(blk->self_attn->q_proj.get());
+        v.push_back(blk->self_attn->k_proj.get());
+        v.push_back(blk->self_attn->v_proj.get());
+        v.push_back(blk->self_attn->out_proj.get());
+        v.push_back(blk->cross_attn->q_proj.get());   // cross Q + out run on image tokens (large M)
+        v.push_back(blk->cross_attn->out_proj.get()); // cross K,V are small-M context → left bf16
+        v.push_back(blk->mlp->layer1.get());
+        v.push_back(blk->mlp->layer2.get());
+    }
+    return v;
+}
+
+void AnimaDiTImpl::quantize_fp8(const std::string& payload, int arch) {
+    fp8_active_  = true;
+    fp8_payload_ = payload;
+    fp8_arch_    = arch;
+    auto layers = fp8_layers();
+    std::vector<float> scales;
+    {
+        std::lock_guard<std::mutex> lk(fp8_calib_mu());
+        auto it = fp8_calib_store().find(fp8_calib_key(payload, arch));
+        if (it != fp8_calib_store().end() && it->second.size() == layers.size())
+            scales = it->second;
+    }
+    const bool have = !scales.empty();
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (have) layers[i]->set_fp8_act_scale(scales[i]);   // preload → skip calibration
+        layers[i]->quantize_to_fp8();                        // weight→fp8 (calibrating iff no preload)
+    }
+    fp8_needs_calib_ = !have;
+    spdlog::info("[anima] fp8 promoted {} projections (arch sm_{}) — {}",
+                 layers.size(), arch, have ? "reused RAM calibration" : "calibrating on first gen");
+}
+
+void AnimaDiTImpl::finalize_fp8_calibration() {
+    if (!fp8_active_ || !fp8_needs_calib_) return;
+    auto layers = fp8_layers();
+    std::vector<float> scales; scales.reserve(layers.size());
+    for (auto* l : layers) scales.push_back(l->finalize_fp8_calibration());
+    {
+        std::lock_guard<std::mutex> lk(fp8_calib_mu());
+        fp8_calib_store()[fp8_calib_key(fp8_payload_, fp8_arch_)] = scales;
+    }
+    fp8_needs_calib_ = false;
+    spdlog::info("[anima] fp8 calibration frozen + persisted to RAM ({} layers, arch sm_{})",
+                 scales.size(), fp8_arch_);
 }
 
 }  // namespace foxburrow

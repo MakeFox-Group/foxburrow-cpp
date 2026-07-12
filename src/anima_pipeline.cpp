@@ -38,6 +38,7 @@
 #include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
 
 #include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>   // at::cuda::getDeviceProperties (fp8 per-arch key)
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -436,7 +437,7 @@ AnimaDiT& AnimaPipeline::load_dit(
         payload, impl_->device, impl_->dtype, "anima_dit",
         stage_model_or("Anima-DiT"), /*evict_priority=*/1.0,
         impl_->bundle.primary,   // src_pin
-        [src = impl_->bundle.primary, loras, lora_named](
+        [src = impl_->bundle.primary, loras, lora_named, payload](
             AnimaDiT& m, torch::Device dev, c10::ScalarType dt) {
             m = AnimaDiT();
             {   // LOAD_DIT queue_stages row: the DiT disk-read + H2D (only on a cold cache miss).
@@ -458,6 +459,24 @@ AnimaDiT& AnimaPipeline::load_dit(
                                                           2048ull * 1024 * 1024);
                 }
                 foxburrow::bake_module_inplace(*m, "lora_unet_", loras, dev, budget);
+            }
+            // No-LoRA HOT PATH: promote the clean DiT's big projections to the native fp8 E4M3
+            // GEMM (compute-bound win on Ada). Per-arch first-gen calibration; the activation
+            // scales persist in RAM (survive DiT eviction). LoRA stacks stay bf16 — a baked Δ
+            // merges into the bf16 `weight`, which the fp8 GEMM bypasses. Toggle ANIMA_FP8=1.
+            if (loras.empty()) {
+                static const bool fp8_on = [] {
+                    const char* e = std::getenv("ANIMA_FP8");
+                    return !(e && (*e == '0' || *e == 'f' || *e == 'F'));   // default ON
+                }();
+                if (fp8_on) {
+                    int arch = 0;
+                    if (dev.is_cuda()) {
+                        auto p = at::cuda::getDeviceProperties(dev.index());
+                        arch = p->major * 10 + p->minor;
+                    }
+                    m->quantize_fp8(payload.digest.hex(), arch);
+                }
             }
         },
         /*family=*/"anima");
@@ -754,14 +773,21 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     if (auto* reg = vram_registry_for(impl_->device))
         probe.emplace(reg->peaks(),
                       StagePeakMeter::Key{"anima:dit_sample", hash_shape({act_w, act_h})});
+    torch::Tensor x_final;
     if (is_er_sde)
-        return sample_er_sde_rf(x_init, sigmas, denoise, &gen,
-                                /*s_noise=*/1.0, /*max_stage=*/3);
-    if (sampler_choice == Sampler::EulerA)
-        return sample_euler_ancestral_rf(x_init, sigmas, denoise, &gen,
-                                         /*eta=*/1.0, /*s_noise=*/1.0);
-    return sample(sampler_choice, x_init, sigmas, denoise, &gen,
-                  /*eta=*/1.0, /*s_noise=*/1.0);
+        x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen,
+                                   /*s_noise=*/1.0, /*max_stage=*/3);
+    else if (sampler_choice == Sampler::EulerA)
+        x_final = sample_euler_ancestral_rf(x_init, sigmas, denoise, &gen,
+                                            /*eta=*/1.0, /*s_noise=*/1.0);
+    else
+        x_final = sample(sampler_choice, x_init, sigmas, denoise, &gen,
+                         /*eta=*/1.0, /*s_noise=*/1.0);
+    // If this was the first gen after fp8-enable, the sampling loop just calibrated the
+    // per-layer activation scales — freeze + persist them so every later gen takes the cheap
+    // static path. No-op once calibrated (or when fp8 is off).
+    dit->finalize_fp8_calibration();
+    return x_final;
 }
 
 // ─────────────────────── hires (ESRGAN pixel-upscale) pass ──────────────────

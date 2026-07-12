@@ -97,14 +97,18 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     };
 
     torch::Tensor forward(const torch::Tensor& input) {
-        // Per-tensor fp8 (weight_fp8 populated) ends up going through
-        // at::linear too — the BlockPrefetcher dequants fp8 → bf16 on
-        // the copy stream into the bf16 `weight` Parameter, which is
-        // what at::linear reads. Per-tensor native fp8 GEMM at B=1 is
-        // measurably slower than the bf16 path on the cards we target,
-        // so install_block_fp8_weights deliberately does NOT promote
-        // (see s3_dit.cpp). MXFP8 was removed 2026-05-22.
-        torch::Tensor out = at::linear(input, weight, bias);
+        torch::Tensor out;
+        if (fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel() > 0) {
+            // Native fp8 E4M3 GEMM (Anima DiT large-M compute-bound path). See fp8_forward:
+            // calibration gen records the per-layer activation scale, steady state uses a
+            // frozen RAM scale + a single-pass bf16→fp8 cast (the win). Toggled by the loader.
+            out = fp8_forward(input);
+        } else {
+            // Streamed models keep weight_fp8 as STORAGE only — the BlockPrefetcher dequants
+            // fp8→bf16 into `weight`, which at::linear reads (fp8_gemm_ stays false, no native
+            // GEMM). Per-tensor native fp8 at B=1 loses on our cards; MXFP8 removed 2026-05-22.
+            out = at::linear(input, weight, bias);
+        }
 
         // At-output LoRA: each record adds `scale * (x @ A.T) @ B.T` to
         // the relevant rows of `out`. Mathematically identical to the
@@ -148,6 +152,77 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         return out;
     }
 
+    // Native fp8 (E4M3) GEMM. PER-TENSOR everywhere (Ada sm_89 has no rowwise _scaled_mm).
+    //  • CALIBRATION gen (fp8_calibrating_): dynamic per-tensor scale (amax) drives a correct
+    //    GEMM AND records the running MAX activation scale into act_scale_host_ (system RAM).
+    //  • STEADY state: quantize with the FROZEN RAM scale in a single bf16→fp8 pass (no amax,
+    //    no fp32 intermediate) — this is what makes fp8 a win instead of a loss. The scale's
+    //    source of truth is act_scale_host_ (RAM, survives GPU eviction of this layer);
+    //    act_scale_dev_ is a per-device scalar CACHE rebuilt from it on demand.
+    torch::Tensor fp8_forward(const torch::Tensor& input) {
+        const int64_t K = input.size(-1);
+        auto sizes = input.sizes().vec();
+        auto x = (input.scalar_type() == torch::kBFloat16 ? input : input.to(torch::kBFloat16))
+                     .reshape({-1, K});
+        at::Tensor x_scale, x_fp8;
+        if (fp8_calibrating_) {
+            auto amax = x.abs().amax().to(torch::kFloat32);          // scalar reduction (calib only)
+            float s = amax.item<float>() / static_cast<float>(foxburrow::fp8::kE4M3Max);
+            if (!(s > 0.0f)) s = 1.0f;
+            if (s > act_scale_host_) act_scale_host_ = s;            // record RAM max
+            x_scale = torch::full({1}, s, torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
+            x_fp8 = (x.to(torch::kFloat32) / x_scale)
+                        .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
+                        .to(torch::kFloat8_e4m3fn);
+        } else {
+            if (!act_scale_dev_.defined() || act_scale_dev_.device() != x.device())
+                act_scale_dev_ = torch::full({1}, act_scale_host_,
+                    torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
+            x_scale = act_scale_dev_;
+            const float inv = act_scale_host_ > 0.0f ? 1.0f / act_scale_host_ : 1.0f;
+            x_fp8 = x.mul(inv).clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
+                        .to(torch::kFloat8_e4m3fn);                  // single bf16 pass → fp8
+        }
+        std::optional<at::Tensor> bias_opt;
+        if (bias.defined() && bias.numel() > 0)
+            bias_opt = bias.scalar_type() == torch::kBFloat16 ? bias : bias.to(torch::kBFloat16);
+        auto out2 = at::_scaled_mm(x_fp8, weight_fp8.t(), x_scale,
+                                   weight_scale.reshape({1}).to(torch::kFloat32),
+                                   bias_opt, std::nullopt, torch::kBFloat16, /*use_fast_accum=*/false);
+        sizes.back() = weight_fp8.size(0);
+        return out2.reshape(sizes);
+    }
+
+    // Quantize the bf16 `weight` → E4M3 + per-tensor scale, enable the fp8 GEMM, and (unless a
+    // calibrated activation scale was already supplied via set_fp8_act_scale) enter CALIBRATION.
+    // Releases the bf16 weight storage (fp8 GEMM never reads it). Idempotent.
+    void quantize_to_fp8() {
+        if (fp8_gemm_ || !weight.defined() || weight.numel() == 0) return;
+        torch::NoGradGuard ng;
+        const auto dev = weight.device();
+        auto w32 = weight.to(torch::kFloat32);
+        const double absmax = w32.abs().max().item<double>();
+        const double scale  = (absmax > 0.0) ? absmax / foxburrow::fp8::kE4M3Max : 1.0;
+        weight_fp8   = (w32 / scale).clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
+                           .to(torch::kFloat8_e4m3fn).contiguous();
+        weight_scale = torch::full({1}, scale, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        weight_scale_host = static_cast<float>(scale);
+        fp8_gemm_ = true;
+        fp8_calibrating_ = (act_scale_host_ <= 0.0f);   // skip calibration if a scale was preloaded
+        weight.set_data(torch::empty({0}, torch::TensorOptions().dtype(weight.scalar_type()).device(dev)));
+    }
+    // Apply a persisted (RAM) activation scale — skips calibration on an evicted+reloaded DiT.
+    void set_fp8_act_scale(float s) { act_scale_host_ = s; fp8_calibrating_ = false; act_scale_dev_ = torch::Tensor(); }
+    // Freeze the recorded calibration scale (end of the first gen). Returns the RAM scale.
+    float finalize_fp8_calibration() { fp8_calibrating_ = false; act_scale_dev_ = torch::Tensor(); return act_scale_host_; }
+    bool  is_fp8()        const { return fp8_gemm_; }
+    bool  fp8_calibrating() const { return fp8_calibrating_; }
+    float fp8_act_scale() const { return act_scale_host_; }
+
+    bool  fp8_gemm_        = false;   // native fp8 GEMM path (set by quantize_to_fp8)
+    bool  fp8_calibrating_ = false;   // first-gen dynamic-scale calibration in progress
+    float act_scale_host_  = 0.0f;    // RAM source of truth for the activation scale (eviction-safe)
+    torch::Tensor act_scale_dev_;     // per-device scalar CACHE of act_scale_host_ (rebuilt on demand)
     torch::Tensor weight;
     torch::Tensor bias;
     // Unregistered fp8 storage. Loader sets these via direct module

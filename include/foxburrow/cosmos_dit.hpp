@@ -222,6 +222,16 @@ struct AnimaDiTImpl : torch::nn::Module {
     void build_rope(int64_t Hp, int64_t Wp, torch::Device device,
                     torch::Tensor& cos, torch::Tensor& sin) const;
 
+    // fp8 promotion of the big projections (self-attn q/k/v/out, cross-attn q/out, MLP both)
+    // to the native E4M3 GEMM, with FIRST-GEN activation calibration. `payload` (model content
+    // hash) + `arch` (compute capability, e.g. 89 vs 120) key a PERSISTENT RAM calibration store
+    // so an evicted+reloaded DiT reuses its scales without re-calibrating, and the sm_89 (4070S)
+    // and sm_120 (5080) instances never share scales. Call once after load (no-LoRA hot path).
+    void quantize_fp8(const std::string& payload, int arch);
+    // Freeze + persist the calibration after the first gen's sampling loop. No-op otherwise.
+    void finalize_fp8_calibration();
+    bool fp8_active() const { return fp8_active_; }
+
     CosmosPatchEmbed x_embedder{nullptr};
     CosmosTEmbed t_embedder{nullptr};             // registers child "1" = CosmosTimeEmbed
     RMSNorm t_embedding_norm{nullptr};
@@ -233,6 +243,13 @@ struct AnimaDiTImpl : torch::nn::Module {
     int patch_spatial_, adaln_lora_dim_;
     bool concat_padding_mask_;
     double rope_h_ratio_, rope_w_ratio_;
+
+    // fp8 calibration state.
+    bool fp8_active_ = false;         // fp8 GEMM enabled on this instance
+    bool fp8_needs_calib_ = false;    // first gen still calibrating (store had no scales)
+    std::string fp8_payload_;         // model content hash (persistent-store key)
+    int  fp8_arch_ = 0;               // compute capability (per-arch store key)
+    std::vector<foxburrow::nn::LinearImpl*> fp8_layers();   // ordered big-linear list
 };
 TORCH_MODULE(AnimaDiT);
 

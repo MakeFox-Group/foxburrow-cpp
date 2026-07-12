@@ -20,6 +20,7 @@
 #include "foxburrow/component_module_cache.hpp" // ComponentModuleCache (SDXL/CLIP tier)
 #include "foxburrow/cost_model.hpp"             // vram_coeff::kAnimaDitGateBpp
 #include "foxburrow/cosmos_dit.hpp"
+#include "foxburrow/image_io.hpp"                // decode_image_bytes / lanczos_resize_u8 (img2img)
 #include "foxburrow/lora.hpp"                    // bake_module_inplace (GPU-resident LoRA bake)
 #include "foxburrow/noise_blend.hpp"            // make_job_generator (per-job stochastic sampler RNG)
 #include "foxburrow/qwen3_encoder.hpp"          // Qwen3Model + qwen_module_cache()
@@ -127,6 +128,30 @@ std::vector<double> make_beta57_sigmas(int steps) {
         sig.push_back(time_snr_shift(3.0, frac));                // flow sigma at that fraction
     }
     sig.push_back(0.0);
+    return sig;
+}
+
+// The rectified-flow sigma trajectory the DiT sampling walks, honoring req.scheduler
+// (beta57 vs default) AND — for img2img/hires — truncated to start partway down the
+// schedule per denoising_strength. Both the init-latent mix (which needs sigma_start)
+// and the sampler (which walks the whole vector) call this so they agree by
+// construction. txt2img (no init_image) returns the full [steps+1] schedule; img2img
+// keeps the low-noise SUFFIX: strength=1 → full schedule, strength=0.5 → start at the
+// midpoint. Forge t_enc math: start_idx = round((1-strength)*(N-1)); denoise from
+// sigmas[start_idx] down to the trailing 0.0.
+std::vector<double> build_anima_schedule(const GenerateParams& req, int steps) {
+    std::string sched_norm;
+    for (char c : req.scheduler)
+        if (c != ' ' && c != '-' && c != '_')
+            sched_norm += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto sig = (sched_norm == "beta57") ? make_beta57_sigmas(steps) : make_sigmas(steps);
+    if (!req.init_image.empty()) {
+        const float strength = std::clamp(req.denoising_strength, 0.0f, 1.0f);
+        const int   N = static_cast<int>(sig.size());   // steps + 1
+        const int   start_idx =
+            std::clamp(static_cast<int>(std::lround((1.0 - strength) * (N - 1))), 0, N - 1);
+        sig.erase(sig.begin(), sig.begin() + start_idx);
+    }
     return sig;
 }
 
@@ -509,8 +534,53 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     int64_t seed = req.seed;
     if (seed == -1) seed = static_cast<int64_t>(std::random_device{}());
     torch::manual_seed(static_cast<uint64_t>(seed));   // seeds CPU + all CUDA device generators
-    return torch::randn({1, 16, Hlat, Wlat},
-                        torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
+    auto noise = torch::randn({1, 16, Hlat, Wlat},
+                              torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
+
+    // txt2img: pure noise (the sampler scales it by sigmas[0] ≈ 1). img2img/hires: VAE-encode the
+    // input image into the DiT latent space and mix it with the noise per the rectified-flow
+    // (ComfyUI CONST) noise schedule — x = sigma_start*noise + (1-sigma_start)*z0 — where
+    // sigma_start is the truncated-schedule start picked from denoising_strength. The sampler then
+    // walks the SAME truncated schedule (build_anima_schedule) from sigma_start, so the two agree by
+    // construction. This is the ONLY init difference between txt2img and img2img; every downstream
+    // stage is identical, which is why the img2img base needs no new stage or DAG branch.
+    if (req.init_image.empty())
+        return noise;
+
+    torch::NoGradGuard ng;
+    // 1. Decode the input bytes → drop alpha / expand gray → resize to the (snapped) pixel dims so
+    //    the /8 VAE latent lands exactly on {Hlat, Wlat} → [-1,1] NCHW fp32.
+    auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
+    if (img_hwc.size(2) == 4)
+        img_hwc = img_hwc.slice(2, 0, 3).contiguous();
+    else if (img_hwc.size(2) == 1)
+        img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
+    const int Himg = Hlat * 8, Wimg = Wlat * 8;
+    if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
+        img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
+    auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+                       .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+
+    // 2. VAE-encode → raw latent mean, then normalize to the DiT z-space: the exact inverse of the
+    //    decode's z_vae = x_final*std + mean, i.e. z0 = (encode(img) - mean) / std.
+    auto& vae = load_vae();
+    {   // check-and-evict for the encode activation (fp32, ~input-pixel-scaled), mirroring decode.
+        std::unordered_set<VRAMRegistry::Token> active;
+        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
+        ensure_stage_vram(impl_->device,
+                          static_cast<std::size_t>(2048.0 * static_cast<double>(Himg) * Wimg),
+                          active, "vae_encode");
+    }
+    auto opt  = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
+    auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
+    auto std  = torch::tensor(kLatStd,  opt).reshape({1, 16, 1, 1});
+    auto z0   = (vae->encode(img_pm1).to(torch::kFloat32) - mean) / std;   // [1,16,Hlat,Wlat]
+
+    // 3. Mix noise + encoded latent at the truncated-schedule start sigma.
+    const int steps = req.steps > 0 ? req.steps : 30;
+    const double sigma_start = build_anima_schedule(req, steps).front();
+    return static_cast<float>(sigma_start) * noise
+         + static_cast<float>(1.0 - sigma_start) * z0;
 }
 
 torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
@@ -556,16 +626,13 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     const bool is_er_sde = (samp_norm == "ersde");
     const Sampler sampler_choice = parse_sampler(req.sampler).value_or(Sampler::Euler);
 
-    // Rectified-flow sigma trajectory (shift=3.0), [steps+1] fp32 with the trailing
-    // 0.0 the k-diffusion samplers expect at the terminal step. sigmas[0] ==
-    // time_snr_shift(3,1) == 1.0, matching the unit-scale init noise.
-    // Scheduler: beta57 (Beta(0.5,0.7)) front-loads the low-noise steps; anything
-    // else uses the default rectified-flow schedule. Anima honors req.scheduler.
-    std::string sched_norm;
-    for (char c : req.scheduler)
-        if (c != ' ' && c != '-' && c != '_')
-            sched_norm += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    const auto sig = (sched_norm == "beta57") ? make_beta57_sigmas(steps) : make_sigmas(steps);
+    // Rectified-flow sigma trajectory (shift=3.0), honoring req.scheduler (beta57 front-loads the
+    // low-noise steps; else the default schedule) and — for img2img/hires — TRUNCATED to start
+    // partway down per denoising_strength. build_anima_schedule is the single source this walk and
+    // stage_init_latent's noise mix share, so sigmas[0] == the mix's sigma_start by construction.
+    // The trailing 0.0 is the terminal step the k-diffusion samplers expect; for txt2img
+    // sigmas[0] == time_snr_shift(3,1) == 1.0, matching the unit-scale init noise.
+    const auto sig = build_anima_schedule(req, steps);
     const std::vector<float> sigf(sig.begin(), sig.end());
     auto sigmas = torch::tensor(sigf, torch::TensorOptions()
                                           .dtype(torch::kFloat32).device(impl_->device));

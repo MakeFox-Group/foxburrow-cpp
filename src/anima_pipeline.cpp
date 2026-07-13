@@ -745,6 +745,24 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                      rp.base_prompt.empty() ? "" : " + base");
     }
 
+    // ── Composable diffusion (AND): "cat AND dog:1.5" ────────────────────────────────
+    // Split the positive prompt on AND; each subprompt gets its OWN DiT forward and the
+    // velocities are blended by their normalized weights. N× the cond forward per step —
+    // the inherent opt-in cost of composable diffusion (A1111 does the same). Mutually
+    // exclusive with regional (which composites spatially in the cross-attn instead).
+    // Encoded up-front while Qwen is resident, like the scheduling/regional paths.
+    auto pos_subs = foxburrow::parse_composable(req.positive_prompt);
+    std::vector<std::pair<float, SingleCond>> composable_pos;   // {normalized weight, cond}
+    const bool composable = pos_subs.size() > 1 && !regional;
+    if (composable) {
+        float wsum = 0.0f;
+        for (auto& sub : pos_subs) wsum += sub.weight;
+        if (wsum <= 0.0f) wsum = 1.0f;
+        for (auto& sub : pos_subs)
+            composable_pos.emplace_back(sub.weight / wsum, encode_one(sub.text));
+        spdlog::info("[anima] composable AND: {} subprompt(s)", composable_pos.size());
+    }
+
     // Per-stage check-and-evict: reserve the DiT-sample activation working set, keeping THIS job's
     // components (the swapped-in variant is active; the outgoing clean/variant DiT released above is
     // the natural LRU victim). Evicts only if it doesn't already fit; fails cleanly if it truly can't.
@@ -854,8 +872,17 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
             const int step1 = idx + 1;
             for (auto& e : neg_conds) if (step1 <= e.first) { qhn = &e.second.qh; t5n = &e.second.t5; twn = &e.second.t5w; break; }
         }
-        if (regional) rstate.active = true;    // cond forward → per-region masked cross-attn
-        auto v_c = dit->forward(xt, s, *qhp, *t5p, *twp);
+        torch::Tensor v_c;
+        if (composable) {
+            // AND: a full DiT forward per subprompt, velocities blended by normalized weight.
+            for (auto& c : composable_pos) {
+                auto vi = dit->forward(xt, s, c.second.qh, c.second.t5, c.second.t5w);
+                v_c = v_c.defined() ? v_c + c.first * vi : c.first * vi;
+            }
+        } else {
+            if (regional) rstate.active = true;   // cond forward → per-region masked cross-attn
+            v_c = dit->forward(xt, s, *qhp, *t5p, *twp);
+        }
         const bool apply_cfg = guided && (!cfg_interval || (frac >= kCfgLo && frac <= kCfgHi));
         torch::Tensor v;
         if (apply_cfg) {

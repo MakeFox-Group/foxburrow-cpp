@@ -33,6 +33,7 @@
 #include "foxburrow/stage_bus.hpp"              // stage_model_or, LoraBakeScope, ComponentLoadScope
 #include "foxburrow/stage_kind.hpp"             // StageKind::LOAD_DIT / LOAD_VAE / APPLY_LORA
 #include "foxburrow/t5_tokenizer.hpp"
+#include "foxburrow/tokenization.hpp"            // parse_attention (A1111 emphasis) + PromptFragment
 #include "foxburrow/tiled_vae.hpp"               // tiled_vae_decode / tiled_vae_encode_mean (Wan/Qwen)
 #include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
 #include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
@@ -564,15 +565,50 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
         ensure_stage_vram(impl_->device, 512ull * 1024 * 1024, active, "text_encode");
     }
 
-    // Qwen: RAW encode (no chat template, no BOS). T5: unigram + trailing </s>.
-    auto qids_pos = impl_->ids_to_tensor(impl_->qtok->encode(req.positive_prompt));
-    auto qids_neg = impl_->ids_to_tensor(impl_->qtok->encode(req.negative_prompt));
+    // ── A1111 emphasis parse (full webui syntax: (x:2), (x), ((x)), [x], \( escapes) ──
+    // Strip the attention markup from BOTH encoder inputs — a raw `(cat:2)` used to
+    // tokenize the literal '(', ':', '2', ')' as CONTENT, polluting the conditioning —
+    // and turn the parsed per-fragment weights into a per-T5-token weight vector. The DiT
+    // scales its cross-attention context by these weights AFTER the adapter's RMSNorm
+    // (cosmos_dit.cpp), so the emphasis survives normalization. The Qwen hidden states
+    // feed the adapter as CONTEXT (cleaned but not per-token weighted — the T5-axis output
+    // the DiT actually attends to is the effective, normalization-surviving lever).
+    auto build_t5 = [&](const std::string& prompt, std::string& clean_out,
+                        std::vector<int64_t>& ids_out, std::vector<float>& w_out) {
+        clean_out.clear(); ids_out.clear(); w_out.clear();
+        for (const auto& frag : foxburrow::parse_attention(prompt)) {
+            if (frag.text == "BREAK") { clean_out += ' '; continue; }  // no 77-tok chunking here
+            clean_out += frag.text;
+            auto fids = impl_->ttok->encode(frag.text);       // unigram + trailing </s>
+            if (!fids.empty() && fids.back() == impl_->ttok->eos_id())
+                fids.pop_back();                              // strip the per-fragment EOS
+            for (auto id : fids) { ids_out.push_back(id); w_out.push_back(frag.weight); }
+        }
+        ids_out.push_back(impl_->ttok->eos_id());             // single trailing </s>, weight 1.0
+        w_out.push_back(1.0f);
+    };
+    auto w_to_tensor = [&](const std::vector<float>& w) {
+        return torch::tensor(w, torch::TensorOptions().dtype(torch::kFloat32))
+                   .reshape({1, static_cast<long>(w.size())}).to(impl_->device);
+    };
+
+    std::string clean_pos, clean_neg;
+    std::vector<int64_t> t5ids_pos, t5ids_neg;
+    std::vector<float>   t5wv_pos, t5wv_neg;
+    build_t5(req.positive_prompt, clean_pos, t5ids_pos, t5wv_pos);
+    build_t5(req.negative_prompt, clean_neg, t5ids_neg, t5wv_neg);
+
+    // Qwen: RAW encode of the CLEANED text (no chat template, no BOS).
+    auto qids_pos = impl_->ids_to_tensor(impl_->qtok->encode(clean_pos));
+    auto qids_neg = impl_->ids_to_tensor(impl_->qtok->encode(clean_neg));
     // Anima uses the LAST hidden state WITH the model's final RMSNorm applied.
     TextCond c;
-    c.qh_pos = q->norm->forward(q->encode_penultimate(qids_pos));
-    c.qh_neg = q->norm->forward(q->encode_penultimate(qids_neg));
-    c.t5_pos = impl_->ids_to_tensor(impl_->ttok->encode(req.positive_prompt));
-    c.t5_neg = impl_->ids_to_tensor(impl_->ttok->encode(req.negative_prompt));
+    c.qh_pos  = q->norm->forward(q->encode_penultimate(qids_pos));
+    c.qh_neg  = q->norm->forward(q->encode_penultimate(qids_neg));
+    c.t5_pos  = impl_->ids_to_tensor(t5ids_pos);
+    c.t5_neg  = impl_->ids_to_tensor(t5ids_neg);
+    c.t5w_pos = w_to_tensor(t5wv_pos);
+    c.t5w_neg = w_to_tensor(t5wv_neg);
     return c;
 }
 
@@ -711,7 +747,9 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     auto sigmas = torch::tensor(sigf, torch::TensorOptions()
                                           .dtype(torch::kFloat32).device(impl_->device));
 
-    torch::Tensor t5w;   // empty → weights 1.0 (v1: no prompt weighting)
+    // Per-T5-token A1111 emphasis weights: cond.t5w_pos / cond.t5w_neg (parsed in
+    // stage_text_encode). The DiT scales its post-RMSNorm cross-attn context by them,
+    // per branch, so `(word:2)` doubles that word's conditioning contribution.
 
     // Guidance-INTERVAL CFG skip (training-free, often a small quality GAIN — NVIDIA
     // arXiv 2404.07724): CFG is harmful at high noise (schedule start) and unnecessary
@@ -732,7 +770,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     DenoiseFn denoise = [&](const torch::Tensor& xt, double sigma) -> torch::Tensor {
         auto s = torch::full({1}, sigma, torch::TensorOptions()
                                              .dtype(torch::kFloat32).device(impl_->device));
-        auto v_c = dit->forward(xt, s, cond.qh_pos, cond.t5_pos, t5w);
+        auto v_c = dit->forward(xt, s, cond.qh_pos, cond.t5_pos, cond.t5w_pos);
         // Step fraction from this sigma's position in the schedule: 0 at the noisiest
         // sigma (start) → ~1 near the end. Nearest-sigma lookup so samplers that eval at
         // intermediate sigmas (heun/dpmpp) still land in the right bucket.
@@ -748,7 +786,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         const bool apply_cfg = guided && (!cfg_interval || (frac >= kCfgLo && frac <= kCfgHi));
         torch::Tensor v;
         if (apply_cfg) {
-            auto v_u = dit->forward(xt, s, cond.qh_neg, cond.t5_neg, t5w);
+            auto v_u = dit->forward(xt, s, cond.qh_neg, cond.t5_neg, cond.t5w_neg);
             v = v_u + cfg * (v_c - v_u);
         } else {
             v = v_c;

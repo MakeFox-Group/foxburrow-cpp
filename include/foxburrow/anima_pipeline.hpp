@@ -69,6 +69,8 @@ public:
         torch::Tensor qh_neg;   // [1, Nq_neg, 1024]
         torch::Tensor t5_pos;   // [1, Nt_pos]  int64
         torch::Tensor t5_neg;   // [1, Nt_neg]  int64
+        torch::Tensor t5w_pos;  // [1, Nt_pos]  float — A1111 per-token emphasis (empty ⇒ all 1.0)
+        torch::Tensor t5w_neg;  // [1, Nt_neg]  float
     };
 
     // Tokenize (qwen raw + t5) and run Qwen3-0.6B for pos & neg, applying the

@@ -1352,6 +1352,8 @@ constexpr int kSlotAnimaQhPos   = 0;   // text_encode outputs
 constexpr int kSlotAnimaQhNeg   = 1;
 constexpr int kSlotAnimaT5Pos   = 2;
 constexpr int kSlotAnimaT5Neg   = 3;
+constexpr int kSlotAnimaT5wPos  = 4;   // A1111 per-T5-token emphasis weights (pos)
+constexpr int kSlotAnimaT5wNeg  = 5;   // A1111 per-T5-token emphasis weights (neg)
 constexpr int kSlotAnimaInit    = 0;   // init_latent output
 constexpr int kSlotAnimaXFinal  = 0;   // dit_sample output
 constexpr int kSlotAnimaImage   = 0;   // vae_decode output
@@ -1373,6 +1375,8 @@ public:
         declare_output({kSlotAnimaQhNeg, consumers});
         declare_output({kSlotAnimaT5Pos, consumers});
         declare_output({kSlotAnimaT5Neg, consumers});
+        declare_output({kSlotAnimaT5wPos, consumers});
+        declare_output({kSlotAnimaT5wNeg, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override {
@@ -1387,6 +1391,8 @@ public:
         bus.publish(id(), kSlotAnimaQhNeg, std::move(cond.qh_neg), g.device());
         bus.publish(id(), kSlotAnimaT5Pos, std::move(cond.t5_pos), g.device());
         bus.publish(id(), kSlotAnimaT5Neg, std::move(cond.t5_neg), g.device());
+        bus.publish(id(), kSlotAnimaT5wPos, std::move(cond.t5w_pos), g.device());
+        bus.publish(id(), kSlotAnimaT5wNeg, std::move(cond.t5w_neg), g.device());
         set_state(StageState::Done);
     }
 };
@@ -1423,6 +1429,7 @@ public:
     AnimaDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                         OutputRef qh_pos, OutputRef qh_neg,
                         OutputRef t5_pos, OutputRef t5_neg,
+                        OutputRef t5w_pos, OutputRef t5w_neg,
                         OutputRef init_latent, int consumers, int width, int height)
         : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
     {
@@ -1430,6 +1437,8 @@ public:
         declare_input(qh_neg);
         declare_input(t5_pos);
         declare_input(t5_neg);
+        declare_input(t5w_pos);
+        declare_input(t5w_neg);
         declare_input(init_latent);
         declare_output({kSlotAnimaXFinal, consumers});
     }
@@ -1451,11 +1460,13 @@ private:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(g, req);
         foxburrow::AnimaPipeline::TextCond cond;
-        cond.qh_pos = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
-        cond.qh_neg = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
-        cond.t5_pos = bus.take(inputs()[2].producer_stage_id, inputs()[2].slot, g.device());
-        cond.t5_neg = bus.take(inputs()[3].producer_stage_id, inputs()[3].slot, g.device());
-        auto x_init = bus.take(inputs()[4].producer_stage_id, inputs()[4].slot, g.device());
+        cond.qh_pos  = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        cond.qh_neg  = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
+        cond.t5_pos  = bus.take(inputs()[2].producer_stage_id, inputs()[2].slot, g.device());
+        cond.t5_neg  = bus.take(inputs()[3].producer_stage_id, inputs()[3].slot, g.device());
+        cond.t5w_pos = bus.take(inputs()[4].producer_stage_id, inputs()[4].slot, g.device());
+        cond.t5w_neg = bus.take(inputs()[5].producer_stage_id, inputs()[5].slot, g.device());
+        auto x_init = bus.take(inputs()[6].producer_stage_id, inputs()[6].slot, g.device());
         auto x_final = pipe->stage_dit_sample(req, cond, x_init);
         bus.publish(id(), kSlotAnimaXFinal, std::move(x_final), g.device());
         set_state(StageState::Done);
@@ -1606,6 +1617,7 @@ public:
     AnimaDitSampleHiresStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                              OutputRef qh_pos, OutputRef qh_neg,
                              OutputRef t5_pos, OutputRef t5_neg,
+                             OutputRef t5w_pos, OutputRef t5w_neg,
                              OutputRef x_hr_init, int consumers, int hr_width, int hr_height)
         : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
     {
@@ -1613,6 +1625,8 @@ public:
         declare_input(qh_neg);
         declare_input(t5_pos);
         declare_input(t5_neg);
+        declare_input(t5w_pos);
+        declare_input(t5w_neg);
         declare_input(x_hr_init);
         declare_output({kSlotAnimaXFinalHr, consumers});
     }
@@ -1640,11 +1654,13 @@ private:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(g, req);
         foxburrow::AnimaPipeline::TextCond cond;
-        cond.qh_pos = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
-        cond.qh_neg = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
-        cond.t5_pos = bus.take(inputs()[2].producer_stage_id, inputs()[2].slot, g.device());
-        cond.t5_neg = bus.take(inputs()[3].producer_stage_id, inputs()[3].slot, g.device());
-        auto x_hr_init = bus.take(inputs()[4].producer_stage_id, inputs()[4].slot, g.device());
+        cond.qh_pos  = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        cond.qh_neg  = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
+        cond.t5_pos  = bus.take(inputs()[2].producer_stage_id, inputs()[2].slot, g.device());
+        cond.t5_neg  = bus.take(inputs()[3].producer_stage_id, inputs()[3].slot, g.device());
+        cond.t5w_pos = bus.take(inputs()[4].producer_stage_id, inputs()[4].slot, g.device());
+        cond.t5w_neg = bus.take(inputs()[5].producer_stage_id, inputs()[5].slot, g.device());
+        auto x_hr_init = bus.take(inputs()[6].producer_stage_id, inputs()[6].slot, g.device());
         auto x_final = pipe->stage_dit_sample_hires(req, cond, x_hr_init);
         bus.publish(id(), kSlotAnimaXFinalHr, std::move(x_final), g.device());
         set_state(StageState::Done);
@@ -1753,6 +1769,7 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
             jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
             OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
             OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
+            OutputRef{te, kSlotAnimaT5wPos}, OutputRef{te, kSlotAnimaT5wNeg},
             OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
         const int vae = push(std::make_shared<AnimaVaeDecodeStage>(
             jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
@@ -1786,6 +1803,7 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
                 jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
                 OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
                 OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
+                OutputRef{te, kSlotAnimaT5wPos}, OutputRef{te, kSlotAnimaT5wNeg},
                 OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
             base_pix = push(std::make_shared<AnimaVaeDecodeStage>(
                 jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),
@@ -1813,6 +1831,7 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
                 jid, "anima_dit_sample", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
                 OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
                 OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
+                OutputRef{te, kSlotAnimaT5wPos}, OutputRef{te, kSlotAnimaT5wNeg},
                 OutputRef{il, kSlotAnimaInit}, /*consumers=*/1, w, h));
             base_lat_slot = kSlotAnimaXFinal;
         }
@@ -1826,6 +1845,7 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         jid, "anima_dit_sample_hires", g.sched_class(), mk_dit(ModelSubkind::AnimaDit),
         OutputRef{te, kSlotAnimaQhPos}, OutputRef{te, kSlotAnimaQhNeg},
         OutputRef{te, kSlotAnimaT5Pos}, OutputRef{te, kSlotAnimaT5Neg},
+        OutputRef{te, kSlotAnimaT5wPos}, OutputRef{te, kSlotAnimaT5wNeg},
         OutputRef{hr_init, kSlotAnimaXHrInit}, /*consumers=*/1, hr_w, hr_h));
     const int fvae = push(std::make_shared<AnimaVaeDecodeStage>(
         jid, "anima_vae_decode", g.sched_class(), mk(ModelSubkind::AnimaVae),

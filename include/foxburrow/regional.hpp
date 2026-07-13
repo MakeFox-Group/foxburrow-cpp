@@ -59,13 +59,19 @@ bool detect_regional_keywords(const std::string& prompt);
 RegionalPromptResult parse_regional_prompt(const std::string& positive,
                                            const std::string& negative);
 
-// Build binary masks at latent resolution. Output shape [N, 1, lat_h, lat_w]
-// in `dtype` on `device`. Renormalised so every spatial position has
-// masks summing to 1.0; pixels not covered by any region (due to integer
-// rounding) get uniform 1/N.
+// Build per-region masks at latent resolution. Output shape [N, 1, lat_h, lat_w]
+// in `dtype` on `device`. Renormalised so every spatial position has masks
+// summing to 1.0; pixels not covered by any region (integer rounding) get 1/N.
+//
+// feather_frac feathers the region boundaries with a separable Gaussian of
+// sigma = feather_frac * min(lat_h, lat_w). This is what makes ATTENTION-mode
+// regional a SOFT spatial influence on the cross-attn conditioning (left→A,
+// right→B, blended across a wide seam) rather than a hard image split down the
+// middle. 0 ⇒ hard binary masks (legacy). Larger ⇒ wider, gentler blend.
 torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
                                  int64_t lat_h, int64_t lat_w,
-                                 torch::Device device, c10::ScalarType dtype);
+                                 torch::Device device, c10::ScalarType dtype,
+                                 float feather_frac = 0.12f);
 
 // Active regional state shared by all cross-attention layers in one denoise.
 //

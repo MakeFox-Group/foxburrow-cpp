@@ -261,9 +261,31 @@ RegionalPromptResult parse_regional_prompt(const std::string& positive,
 // Mask building
 // ---------------------------------------------------------------------------
 
+// Separable Gaussian blur over H,W of a [N,1,H,W] mask (each region blurred independently),
+// replicate-padded so edge regions keep their weight. sigma is in latent units.
+static torch::Tensor gaussian_blur_hw(const torch::Tensor& m, double sigma) {
+    const int64_t H = m.size(2), W = m.size(3);
+    int radius = static_cast<int>(std::ceil(3.0 * sigma));
+    radius = std::min<int>(radius, static_cast<int>(std::min(H, W)) - 1);
+    if (radius < 1 || sigma <= 0.0) return m;
+    const int k = 2 * radius + 1;
+    auto idx = torch::arange(-radius, radius + 1,
+                             torch::TensorOptions().dtype(torch::kFloat32).device(m.device()));
+    auto g = torch::exp(-(idx * idx) / (2.0 * sigma * sigma));
+    g = g / g.sum();
+    namespace F = torch::nn::functional;
+    auto mf = m.to(torch::kFloat32);
+    mf = F::conv2d(F::pad(mf, F::PadFuncOptions({0, 0, radius, radius}).mode(torch::kReplicate)),
+                   g.view({1, 1, k, 1}));
+    mf = F::conv2d(F::pad(mf, F::PadFuncOptions({radius, radius, 0, 0}).mode(torch::kReplicate)),
+                   g.view({1, 1, 1, k}));
+    return mf.to(m.scalar_type());
+}
+
 torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
                                  int64_t lat_h, int64_t lat_w,
-                                 torch::Device device, c10::ScalarType dtype)
+                                 torch::Device device, c10::ScalarType dtype,
+                                 float feather_frac)
 {
     TORCH_CHECK(!regions.empty(), "build_region_masks: regions empty");
     const int64_t N = static_cast<int64_t>(regions.size());
@@ -295,7 +317,15 @@ torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
         auto fill = gaps.expand({N, -1, -1, -1}) * (1.0 / static_cast<double>(N));
         masks = masks + fill;
     }
-    // Renormalise (handles any overlaps).
+    // Feather the boundaries so each region's cross-attn conditioning blends smoothly across the
+    // seam (a soft spatial INFLUENCE, not a hard image split). Renormalised below to a partition
+    // of unity, so a wide feather just widens the blend zone — the center mixes both prompts.
+    if (feather_frac > 0.0f) {
+        const double sigma = static_cast<double>(feather_frac) *
+                             static_cast<double>(std::min(lat_h, lat_w));
+        masks = gaussian_blur_hw(masks, sigma);
+    }
+    // Renormalise (handles overlaps + the feather spread).
     mask_sum = masks.sum(0, /*keepdim=*/true).clamp_min(1e-8);
     masks = masks / mask_sum;
     return masks;

@@ -36,6 +36,7 @@
 #include "foxburrow/tokenization.hpp"            // parse_attention (A1111 emphasis) + PromptFragment
 #include "foxburrow/regional.hpp"                // regional prompting (ADDCOL/ADDROW, attn mode)
 #include "foxburrow/tiled_vae.hpp"               // tiled_vae_decode / tiled_vae_encode_mean (Wan/Qwen)
+#include "foxburrow/vae_tile_selector.hpp"       // pick_vae_tile_encode/decode — cost-scored, driver-truth
 #include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
 #include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
 
@@ -279,46 +280,6 @@ void ensure_stage_vram(torch::Device dev, std::size_t need,
             std::string("CUDA out of memory: anima ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
             + " even after full eviction");
-}
-
-// Adaptive VAE tile edge (LATENT units) so the tiled decode/encode transient fits the
-// card's HONEST-free budget at this moment. 0 ⇒ no tiling (the whole frame fits). Mirrors
-// Z-Image's rule: tile only when the full frame won't fit, then the largest square latent
-// tile that fits ~85% of the free budget, rounded down to a multiple of 8 latent, floored
-// at 32 latent (256 px) and capped at 128 latent (1024 px, matching SDXL's kMaxVaeTileLatent).
-// bpp_pixels = conservative bytes of transient activation per decoded/input pixel.
-// contig_strict (VAE ENCODE path): NEVER take the whole-frame path. Always bound the encode to a
-// small tile (≤ max_tile_latent, ~256 MiB peak) sized off cudaMemGetInfo driver truth (free_vram),
-// so the allocation fits the driver window WITHOUT needing a ≥1.5 GiB contiguous block and WITHOUT
-// evicting any model. The OOM was never a capacity problem — the DiT + everything is ~5 GiB on a
-// 12 GiB card — it was a fragmentation problem: the reserved-but-free pool (bloated by prior-stage
-// activations) can serve small tiles fine but not one big contiguous run. Small tiles reuse that
-// cached pool; a small frame collapses to a single tile inside tiled_vae. Decode (contig_strict=
-// false) keeps the old available_bytes() whole-frame bypass.
-int anima_vae_tile_latent(torch::Device dev, int Hlat, int Wlat, double bpp_pixels,
-                          int max_tile_latent = 128, bool contig_strict = false) {
-    auto* reg = vram_registry_for(dev);
-    if (!reg) return 0;                                  // no ledger → trust full-frame
-    // Return any bloated reserved-but-free pool BEFORE sizing the tile, so the tile is sized to what
-    // the driver actually holds (available_bytes() would over-credit the fragmented free-in-pool).
-    reg->reclaim_pool_if_tight(0);
-    const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
-
-    if (contig_strict) {
-        const double budget   = static_cast<double>(reg->free_vram()) * 0.85;   // driver truth
-        const double tile_px  = budget / std::max(1.0, bpp_pixels);
-        const int    edge_img = static_cast<int>(std::floor(std::sqrt(tile_px)));
-        const int    edge_lat = (edge_img / 8 / 8) * 8;
-        return std::clamp(edge_lat, 32, max_tile_latent);   // always a bounded tile, never whole-frame
-    }
-
-    // Decode path: whole-frame when the ledger says it fits, else a tile.
-    const double budget = static_cast<double>(reg->available_bytes()) * 0.85;
-    if (bpp_pixels * full_px <= budget) return 0;
-    const double tile_px  = budget / std::max(1.0, bpp_pixels);
-    const int    edge_img = static_cast<int>(std::floor(std::sqrt(tile_px)));
-    const int    edge_lat = (edge_img / 8 / 8) * 8;      // → latent, rounded to a multiple of 8
-    return std::clamp(edge_lat, 32, max_tile_latent);
 }
 
 }  // namespace
@@ -1160,12 +1121,23 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     auto& vae = load_vae();
     const int Himg = static_cast<int>(img_pm1.size(2));
     const int Wimg = static_cast<int>(img_pm1.size(3));
-    // Tiled encode: cap the tile at kMaxEncodeTileLatent (≈256 MiB peak) and size off DRIVER truth
-    // (contig_strict). The encode NEVER issues a big contiguous alloc, so the fragmented reserved-
-    // but-free pool serves it fine — no model eviction needed. The DiT stays resident for the
-    // following dit_sample / dit_sample_hires (no wasteful evict-then-reload).
-    const int tile = anima_vae_tile_latent(impl_->device, Himg / 8, Wimg / 8, /*bpp=*/1024.0,
-                                           kMaxEncodeTileLatent, /*contig_strict=*/true);
+    // Smart tile selection (SDXL's cost-scored selector, now shared): pick the fastest tile that
+    // fits free_vram (DRIVER truth), NEVER whole-frame, capped at kMaxEncodeTileLatent — so the
+    // peak stays small and the fragmented reserved-but-free pool serves it without a big contiguous
+    // alloc. Anima's DiT/Qwen are HOT (is_hot_component), so the selector never evicts them; it
+    // shrinks the tile instead. The DiT stays resident for the following dit_sample.
+    int tile = kMaxEncodeTileLatent, enc_tile_batch = 1;
+    if (auto* reg = vram_registry_for(impl_->device)) {
+        reg->reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
+                                         // free_vram() reflects what a fresh alloc can actually get
+        std::unordered_set<VRAMRegistry::Token> active_sel;
+        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active_sel.insert(impl_->vae_token);
+        auto choice = pick_vae_tile_encode(*reg, reg->free_vram(), Himg, Wimg,
+                                           /*requested_tile_batch=*/1, active_sel,
+                                           kMaxEncodeTileLatent, /*allow_whole_frame=*/false);
+        tile = choice.tile_size;
+        enc_tile_batch = choice.tile_batch;
+    }
     {   // reserve the per-TILE encode activation + the latent blend accumulator only.
         std::unordered_set<VRAMRegistry::Token> active;
         if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
@@ -1179,7 +1151,7 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     auto opt  = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
     auto std  = torch::tensor(kLatStd,  opt).reshape({1, 16, 1, 1});
-    auto z    = tiled_vae_encode_mean(vae, img_pm1, tile, /*overlap=*/8, /*tile_batch=*/1);
+    auto z    = tiled_vae_encode_mean(vae, img_pm1, tile, /*overlap=*/8, enc_tile_batch);
     return (z.to(torch::kFloat32) - mean) / std;   // [1,16,Himg/8,Wimg/8]
 }
 
@@ -1189,9 +1161,22 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& /*req*/,
     auto& vae = load_vae();
     const int Hlat = static_cast<int>(x_final.size(2));
     const int Wlat = static_cast<int>(x_final.size(3));
-    // Tiled decode: pick a latent tile that fits the honest-free budget so the transient is
-    // bounded to ONE tile, not the full frame (the SDXL/Z-Image concept). 0 ⇒ whole-frame fits.
-    const int tile = anima_vae_tile_latent(impl_->device, Hlat, Wlat, /*bpp=*/2048.0);
+    // Smart tile selection (shared SDXL selector): fastest tile that fits free_vram (DRIVER truth).
+    // Whole-frame is allowed for decode (it's not the OOM path and is faster when it genuinely fits
+    // driver-free), capped at 96 latent. Anima DiT/Qwen are HOT so the selector never evicts them —
+    // it shrinks the tile under pressure. 0 ⇒ whole-frame.
+    int tile = 0, dec_tile_batch = 1;
+    if (auto* reg = vram_registry_for(impl_->device)) {
+        reg->reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
+                                         // free_vram() reflects what a fresh alloc can actually get
+        std::unordered_set<VRAMRegistry::Token> active_sel;
+        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active_sel.insert(impl_->vae_token);
+        auto choice = pick_vae_tile_decode(*reg, reg->free_vram(), Hlat * 8, Wlat * 8,
+                                           /*requested_tile_batch=*/1, active_sel,
+                                           /*max_tile_latent=*/96, /*allow_whole_frame=*/true);
+        tile = choice.tile_size;
+        dec_tile_batch = choice.tile_batch;
+    }
     {   // Reserve the per-TILE decode activation + the full-frame fp32 blend accumulator ONLY —
         // not the whole-frame decode, so a 2048² decode admits on a card a full-frame decode wouldn't.
         std::unordered_set<VRAMRegistry::Token> active;
@@ -1207,7 +1192,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& /*req*/,
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
     auto std  = torch::tensor(kLatStd, opt).reshape({1, 16, 1, 1});
     auto z_vae = x_final.to(torch::kFloat32) * std + mean;   // Wan21 process_out
-    return tiled_vae_decode(vae, z_vae, tile, /*overlap=*/8, /*tile_batch=*/1);   // [1,3,H,W] ~[-1,1]
+    return tiled_vae_decode(vae, z_vae, tile, /*overlap=*/8, dec_tile_batch);   // [1,3,H,W] ~[-1,1]
 }
 
 GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,

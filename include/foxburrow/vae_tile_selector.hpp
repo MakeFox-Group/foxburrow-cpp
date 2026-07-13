@@ -67,7 +67,9 @@ VAETileChoice pick_vae_tile_decode(
     int                 output_h,
     int                 output_w,
     int                 requested_tile_batch,
-    const std::unordered_set<VRAMRegistry::Token>& active_tokens);
+    const std::unordered_set<VRAMRegistry::Token>& active_tokens,
+    int                 max_tile_latent = 128,     // latent cap (128 = 1024 px)
+    bool                allow_whole_frame = true); // false ⇒ never untiled (encode safety)
 
 // Encode variant — input resolution is the IMAGE size, output is latent.
 // VAE encoder has different per-pixel memory profile than decoder
@@ -79,6 +81,8 @@ VAETileChoice pick_vae_tile_encode(
     int                 input_h,
     int                 input_w,
     int                 requested_tile_batch,
-    const std::unordered_set<VRAMRegistry::Token>& active_tokens);
+    const std::unordered_set<VRAMRegistry::Token>& active_tokens,
+    int                 max_tile_latent = 128,     // latent cap (128 = 1024 px)
+    bool                allow_whole_frame = true); // false ⇒ never untiled (encode safety)
 
 }  // namespace foxburrow

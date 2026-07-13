@@ -236,6 +236,10 @@ bool is_hot_component(const std::string& family, const std::string& subkind) {
     if (family == "sdxl" && (subkind == "clip_l" || subkind == "clip_g")) return true;
     // Z-Image DiT / Qwen text encoder — same logic.
     if (family == "zimage") return true;
+    // Anima (Cosmos DiT + Qwen3 + T5) and Flux2 — the DiT is needed again the very next stage
+    // (dit_sample_hires follows hires_encode), and it's small, so a VAE tile decision must NEVER
+    // evict it: shrink the tile instead. This is the "don't evict the DiT" invariant.
+    if (family == "anima" || family == "flux2") return true;
     return false;
 }
 
@@ -278,7 +282,9 @@ VAETileChoice pick_generic(
     const std::unordered_set<VRAMRegistry::Token>& active_tokens,
     PeakFn&&            peak_fn,
     TimeFn&&            time_fn,
-    const char*         op_label)
+    const char*         op_label,
+    int                 max_tile_latent,
+    bool                allow_whole_frame)
 {
     const int latent_h = out_h / 8;
     const int latent_w = out_w / 8;
@@ -309,20 +315,21 @@ VAETileChoice pick_generic(
 
     std::set<std::pair<int,int>> seen_rects;   // dedupe identical clamped tiles
     for (int T : candidate_tile_sizes()) {
-        // Max-tile cap: never exceed kMaxVaeTileLatent (1024 px). Skips untiled
-        // (T=0) and oversized tiles for images above the cap → forces <=1024 px
-        // tiling that fits without evicting the resident model on hires passes.
+        if (T <= 0 && !allow_whole_frame) continue;   // encode path forbids whole-frame
+        // Max-tile cap: never exceed max_tile_latent. Skips untiled (T=0) and oversized
+        // tiles for images above the cap → forces <=cap-px tiling that fits without
+        // evicting the resident model on hires passes.
         {
             const int eff_h = (T <= 0) ? latent_h : std::min(T, latent_h);
             const int eff_w = (T <= 0) ? latent_w : std::min(T, latent_w);
-            if (eff_h > kMaxVaeTileLatent || eff_w > kMaxVaeTileLatent) continue;
+            if (eff_h > max_tile_latent || eff_w > max_tile_latent) continue;
         }
-        // A tile that clamps to ≥ BOTH axes covers the whole image — that's
-        // the no-tile case (T=0), so skip the redundant candidate. Otherwise
-        // dedupe candidates that clamp to the same rectangle (e.g. T=256 and
-        // T=128 both → full image on a small input).
+        // A tile that clamps to ≥ BOTH axes covers the whole image. Skip it as redundant with
+        // the no-tile case (T=0) ONLY when whole-frame is allowed; when it's forbidden (encode
+        // safety) keep it so a small image still gets a valid single-tile option (dedup below
+        // collapses the several oversized T to one rect) instead of falling to the evict-fallback.
         if (T > 0) {
-            if (T >= latent_h && T >= latent_w) continue;
+            if (allow_whole_frame && T >= latent_h && T >= latent_w) continue;
             const auto rect = std::make_pair(std::min(T, latent_h),
                                              std::min(T, latent_w));
             if (!seen_rects.insert(rect).second) continue;
@@ -426,11 +433,14 @@ VAETileChoice pick_vae_tile_decode(
     int                 output_h,
     int                 output_w,
     int                 requested_tile_batch,
-    const std::unordered_set<VRAMRegistry::Token>& active_tokens)
+    const std::unordered_set<VRAMRegistry::Token>& active_tokens,
+    int                 max_tile_latent,
+    bool                allow_whole_frame)
 {
     return pick_generic(reg, free_vram, output_h, output_w,
                         requested_tile_batch, active_tokens,
-                        peak_decode_bytes, decode_time_ms, "decode");
+                        peak_decode_bytes, decode_time_ms, "decode",
+                        max_tile_latent, allow_whole_frame);
 }
 
 VAETileChoice pick_vae_tile_encode(
@@ -439,11 +449,14 @@ VAETileChoice pick_vae_tile_encode(
     int                 input_h,
     int                 input_w,
     int                 requested_tile_batch,
-    const std::unordered_set<VRAMRegistry::Token>& active_tokens)
+    const std::unordered_set<VRAMRegistry::Token>& active_tokens,
+    int                 max_tile_latent,
+    bool                allow_whole_frame)
 {
     return pick_generic(reg, free_vram, input_h, input_w,
                         requested_tile_batch, active_tokens,
-                        peak_encode_bytes, encode_time_ms, "encode");
+                        peak_encode_bytes, encode_time_ms, "encode",
+                        max_tile_latent, allow_whole_frame);
 }
 
 }  // namespace foxburrow

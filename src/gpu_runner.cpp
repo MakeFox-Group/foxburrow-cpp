@@ -301,10 +301,12 @@ void GpuRunner::loop() {
                                      (*sp)->oom_attempts(), e2.what());
                     }
                 } else {
-                    spdlog::warn("[gpu-{}] OOM on stage — hard-evicted ({:.0f} MiB "
-                                 "freed); not retrying in place — failing so the job "
-                                 "re-runs fresh",
-                                 gpu_.index(), freed / (1024.0 * 1024.0));
+                    spdlog::warn("[gpu-{}] OOM on stage {} — hard-evicted ({:.0f} MiB "
+                                 "freed); NOT retrying in place (retriable={}, attempts={}) "
+                                 "— failing so the job re-runs fresh",
+                                 gpu_.index(), sp ? (*sp)->op_tag() : std::string("<job>"),
+                                 freed / (1024.0 * 1024.0),
+                                 sp && (*sp)->retriable(), sp ? (*sp)->oom_attempts() : -1);
                 }
             }
             if (!recovered) {

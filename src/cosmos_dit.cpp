@@ -90,8 +90,16 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
     // small share of the block), so the perf cost is modest. The cross-attn has NO RoPE,
     // which keeps this a plain masked SDPA. Self-attention is untouched.
     if (context.defined()) {
+        // Regional applies ONLY to the DiT's IMAGE cross-attn, whose query length equals the
+        // published patch grid (grid_h*grid_w). The in-DiT LLM adapter ALSO cross-attends
+        // (T5 stream → Qwen context) through this SAME CosmosAttention, and it runs BEFORE the
+        // grid is published (llm_adapter->forward precedes set_grid) with a TEXT-length query
+        // (e.g. 8 or 138). Without this gate the adapter wrongly enters the regional branch and
+        // tries to fit its text tokens to an image-grid mask → "can't fit seq_len". Gate on
+        // grid==Lq so only the image cross-attn composites region masks.
         if (auto* rs = foxburrow::current_regional_state();
-            rs && rs->active && rs->region_embeds.defined()) {
+            rs && rs->active && rs->region_embeds.defined()
+            && rs->grid_h > 0 && rs->grid_h * rs->grid_w == x.size(1)) {
             const int64_t B = x.size(0), Lq = x.size(1);
             const auto& re = rs->region_embeds;                 // [N, Lk, dim]
             const int64_t N = re.size(0), Lk = re.size(1);

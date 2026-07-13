@@ -632,16 +632,18 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
         freed += std::min(delta, c->bytes);     // bounded, monotonic accumulate
     }
 
-    // Return the freed blocks to the driver — but ONLY when single-occupant.
-    // The physical-floor available_bytes() already credits the freed `live` drop
-    // the instant a tensor's last ref releases (off_ledger unchanged, live fell),
-    // so the room is visible to admission WITHOUT this emptyCache; its only job
-    // is to hand segments back to the driver. When a co-located sibling stage is
-    // in-flight, emptyCache would steal its about-to-be-reused cached-free and
-    // force a driver round-trip into the fence — so we skip it and let the freed
-    // segments stay as reusable cached-free for this device's next alloc.
-    if ((!evicted_stale.empty() || !evicted_soft.empty())
-        && inflight_.load(std::memory_order_relaxed) == 0) {
+    // Return the freed blocks to the driver whenever we actually evicted something.
+    // available_bytes() already credits the freed `live` drop, so admission SEES the
+    // room without this — but the STAGE's real allocations still need it CONTIGUOUS,
+    // and an evicted model's segment left trapped in the pool can be the wrong shape,
+    // so the alloc faults against a "full" driver (the untracked-VRAM/fragmentation
+    // OOM that the reactive backstop resolves after the fact). We evicted BECAUSE the
+    // card is short, so hand the segments back even under inflight: emptyCache returns
+    // ONLY fully-free segments (a co-located sibling's live tensors are untouched), and
+    // realizing the room we just freed outweighs a sibling's cheap driver re-alloc on
+    // the tight homogeneous fleet — the old `inflight==0` skip is what left evicted
+    // room pool-trapped and invisible to the physical allocator mid-contention.
+    if (!evicted_stale.empty() || !evicted_soft.empty()) {
         c10::cuda::CUDAGuard g(device_);
         c10::cuda::CUDACachingAllocator::emptyCache();
     }
@@ -790,9 +792,13 @@ VRAMRegistry::FragSample VRAMRegistry::sample_fragmentation() {
     // The cheap fix FIRST: return the default pool's fully-free segments to the
     // driver, then RE-SAMPLE. Only escalate to a full teardown if the wall
     // SURVIVES — i.e. the trapped free is pinned behind LIVE resident weights,
-    // which only an evict-all can release. Gate the emptyCache on inflight==0 so
-    // a co-located sibling's about-to-be-reused cached-free is never stolen.
-    if (inflight_.load(std::memory_order_relaxed) == 0) {
+    // which only an evict-all can release. We reach here ONLY past a real wall
+    // (largest free run < largest resident weight), so defrag even under inflight:
+    // emptyCache returns only fully-free segments (a sibling's live tensors are
+    // untouched), and resolving a genuine contiguity wall outweighs a sibling's
+    // cheap driver re-alloc — the old inflight==0 skip let a real wall persist and
+    // OOM the very next big allocation mid-contention.
+    {
         c10::cuda::CUDAGuard g(device_);
         cca::emptyCache();
     }
@@ -1283,10 +1289,19 @@ AdmissionResult VRAMRegistry::admit_activation(
         if (room_needed > avail)
             reserve_for(room_needed - avail, hard_active, soft_active);
     } else if (room_needed > avail) {
-        // STEP 1 — reclaim our OWN cached-free first (single-occupant only, so a
-        // co-located sibling's about-to-be-reused pool is never stolen). No weight
-        // is touched; this just realizes fragmented free pool as physical room.
-        if (inflight_.load(std::memory_order_relaxed) == 0) {
+        // STEP 1 — reclaim our OWN reserved-but-free pool as physical room. We are
+        // already in deficit, so that cached-free MUST be handed back to the driver or
+        // the stage's allocations fault against a fragmented pool while cudaMemGetInfo
+        // reports the card "full" — the untracked-VRAM OOM (the reactive backstop
+        // reclaims exactly this pool AFTER the fault, "freed N MiB dropped all
+        // pipelines"). emptyCache returns ONLY fully-free segments: a co-located
+        // sibling's LIVE tensors are never touched, and a sibling's cached-free that
+        // gets returned is simply re-obtained from the driver — a cheap round-trip that,
+        // on the tight homogeneous fleet, is strictly better than hoarding it into an
+        // OOM. So we reclaim even under inflight; the old `inflight==0` gate is precisely
+        // what let the pool hoard mid-contention. Bounded by kEmptyCacheMinReclaim so a
+        // trivial cached-free never triggers a pointless driver round-trip.
+        {
             const PoolLive pl = device_pool_live_bytes(device_);
             const std::size_t cached_free = (pl.pool > pl.live) ? (pl.pool - pl.live) : 0;
             if (cached_free >= kEmptyCacheMinReclaim) {

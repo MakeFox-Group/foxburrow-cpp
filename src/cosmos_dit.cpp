@@ -468,6 +468,9 @@ torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,
     x5 = x5.to(cdt);
     int64_t Hp = 0, Wp = 0;
     auto tokens = x_embedder->forward(x5, Hp, Wp);                  // [B, Hp*Wp, D]
+    // Publish the true patch grid so regional attn resizes its masks to this exact [Hp, Wp]
+    // (a non-square grid can't be recovered from the scalar seq_len). No-op when not regional.
+    if (auto* rs = foxburrow::current_regional_state()) rs->set_grid(Hp, Wp);
 
     // timestep embedding (fed sigma directly): normed sincos + adaLN-LoRA
     auto sincos = cosmos_timestep_sincos(sigma, model_channels_).to(cdt);   // [B, D]

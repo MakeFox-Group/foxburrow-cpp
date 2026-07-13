@@ -105,6 +105,14 @@ public:
     torch::Tensor       base_embeds;        // [1, S, embed_dim] — cond half only
     float               base_ratio = 0.0f;  // [0, 1]
 
+    // Actual DiT patch grid [grid_h, grid_w] for the CURRENT forward, published by the model
+    // right after patchify (Anima/Cosmos: AnimaDiTImpl::forward). mask_for_seq_len uses it to
+    // resize region_masks to the EXACT grid: the cross-attn only sees a scalar seq_len, and a
+    // NON-square grid (e.g. 6×23 = 138) can't be recovered from that scalar by uniform-downscale
+    // guessing. 0 ⇒ not published (e.g. SDXL) → fall back to the square-ish k-heuristic.
+    int64_t grid_h = 0, grid_w = 0;
+    void set_grid(int64_t h, int64_t w) { grid_h = h; grid_w = w; }
+
     // Get the per-region mask resized for an attention layer at the given
     // sequence length (lat_h × lat_w → some lh × lw such that lh*lw == seq_len).
     // The result is [N, 1, lh, lw], renormalised. Cached.

@@ -321,7 +321,19 @@ torch::Tensor RegionalAttnState::mask_for_seq_len(int64_t seq_len) {
     // both floor and ceil division to handle strided convs on odd dims.
     int64_t lh = full_h, lw = full_w;
     bool found = false;
+
+    // Preferred: the model published the EXACT patch grid for THIS forward (Anima/Cosmos —
+    // AnimaDiTImpl::forward calls set_grid after patchify). Resize straight to it, correct for
+    // ANY aspect ratio — including non-square grids the scalar seq_len can't disambiguate on its
+    // own (6×23, 2×69, 3×46 all = 138). This is what a non-square Anima gen needs; the mask grid
+    // and the DiT grid can differ, and only the DiT knows its true [Hp, Wp].
+    if (grid_h > 0 && grid_w > 0 && grid_h * grid_w == seq_len) {
+        lh = grid_h; lw = grid_w; found = true;
+    }
+
+    // Fallback (SDXL, no grid published): assume a square-ish uniform downscale of the mask.
     for (int k : {1, 2, 4, 8}) {
+        if (found) break;
         const int64_t a = full_h / k, b = full_w / k;
         if (a >= 1 && b >= 1 && a * b == seq_len) { lh = a; lw = b; found = true; break; }
         const int64_t aa = (full_h + k - 1) / k, bb = (full_w + k - 1) / k;
@@ -330,7 +342,8 @@ torch::Tensor RegionalAttnState::mask_for_seq_len(int64_t seq_len) {
     if (!found) {
         throw std::runtime_error(
             "RegionalAttnState: can't fit seq_len=" + std::to_string(seq_len) +
-            " to mask [" + std::to_string(full_h) + "," + std::to_string(full_w) + "]");
+            " to mask [" + std::to_string(full_h) + "," + std::to_string(full_w) + "]"
+            " (published grid " + std::to_string(grid_h) + "x" + std::to_string(grid_w) + ")");
     }
 
     auto resized = torch::nn::functional::interpolate(

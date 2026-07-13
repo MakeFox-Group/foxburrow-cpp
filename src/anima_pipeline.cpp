@@ -34,6 +34,7 @@
 #include "foxburrow/stage_kind.hpp"             // StageKind::LOAD_DIT / LOAD_VAE / APPLY_LORA
 #include "foxburrow/t5_tokenizer.hpp"
 #include "foxburrow/tokenization.hpp"            // parse_attention (A1111 emphasis) + PromptFragment
+#include "foxburrow/regional.hpp"                // regional prompting (ADDCOL/ADDROW, attn mode)
 #include "foxburrow/tiled_vae.hpp"               // tiled_vae_decode / tiled_vae_encode_mean (Wan/Qwen)
 #include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
 #include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
@@ -712,6 +713,38 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                      pos_conds.size(), neg_conds.size(), enc_cache.size(), nsteps);
     }
 
+    // ── Regional prompting (ATTENTION mode): ADDCOL/ADDROW/ADDBASE/ADDCOMM ────────────
+    // Encode each region's prompt and pre-run ONLY the in-DiT adapter (compute_context) →
+    // a per-region cross-attn context, while Qwen is still resident (like the scheduling
+    // path). The DiT trunk then runs ONCE per step; each block's cross-attn composites the
+    // regions by their spatial mask (self-attn untouched). The negative stays single (not
+    // regional). No ADDCOL/ADDROW keyword → not regional, hot path unchanged.
+    foxburrow::RegionalAttnState rstate;
+    const bool regional = foxburrow::detect_regional_keywords(req.positive_prompt);
+    if (regional) {
+        auto rp = foxburrow::parse_regional_prompt(req.positive_prompt, req.negative_prompt);
+        std::vector<torch::Tensor> ctxs;
+        ctxs.reserve(rp.regions.size());
+        for (const auto& rg : rp.regions) {
+            // ADDBASE/ADDCOMM common text is prepended to every region (parse_regional_prompt
+            // puts the shared prefix in base_prompt).
+            const std::string p = rp.base_prompt.empty() ? rg.prompt
+                                                         : (rp.base_prompt + " " + rg.prompt);
+            auto sc = encode_one(p);
+            ctxs.push_back(dit->compute_context(sc.qh, sc.t5, sc.t5w));   // [1, pad_to_, cross_dim]
+        }
+        rstate.region_embeds = torch::cat(ctxs, 0);                       // [N, pad_to_, cross_dim]
+        // Masks at the DiT query grid (patch_spatial=2 → latent/2); mask_for_seq_len resizes
+        // to the exact per-layer token count.
+        const int Hlat = static_cast<int>(x_init.size(2)), Wlat = static_cast<int>(x_init.size(3));
+        rstate.region_masks = foxburrow::build_region_masks(
+            rp.regions, std::max(1, Hlat / 2), std::max(1, Wlat / 2),
+            impl_->device, rstate.region_embeds.scalar_type());
+        rstate.active = false;   // toggled true ONLY for the cond forward (see denoise below)
+        spdlog::info("[anima] regional attn: {} region(s){}", rp.regions.size(),
+                     rp.base_prompt.empty() ? "" : " + base");
+    }
+
     // Per-stage check-and-evict: reserve the DiT-sample activation working set, keeping THIS job's
     // components (the swapped-in variant is active; the outgoing clean/variant DiT released above is
     // the natural LRU victim). Evicts only if it doesn't already fit; fails cleanly if it truly can't.
@@ -821,10 +854,12 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
             const int step1 = idx + 1;
             for (auto& e : neg_conds) if (step1 <= e.first) { qhn = &e.second.qh; t5n = &e.second.t5; twn = &e.second.t5w; break; }
         }
+        if (regional) rstate.active = true;    // cond forward → per-region masked cross-attn
         auto v_c = dit->forward(xt, s, *qhp, *t5p, *twp);
         const bool apply_cfg = guided && (!cfg_interval || (frac >= kCfgLo && frac <= kCfgHi));
         torch::Tensor v;
         if (apply_cfg) {
+            if (regional) rstate.active = false;  // uncond → single-negative (non-regional) cross-attn
             auto v_u = dit->forward(xt, s, *qhn, *t5n, *twn);
             v = v_u + cfg * (v_c - v_u);
         } else {
@@ -850,6 +885,9 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     if (auto* reg = vram_registry_for(impl_->device))
         probe.emplace(reg->peaks(),
                       StagePeakMeter::Key{"anima:dit_sample", hash_shape({act_w, act_h})});
+    // Regional attn active for the whole denoise: the DiT cross-attn reads this thread-local
+    // each forward, and the denoise lambda toggles rstate.active per cond/uncond half.
+    foxburrow::RegionalScope rscope(regional ? &rstate : nullptr);
     torch::Tensor x_final;
     if (is_er_sde)
         x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen,

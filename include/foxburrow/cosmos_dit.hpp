@@ -217,6 +217,14 @@ struct AnimaDiTImpl : torch::nn::Module {
                           const torch::Tensor& t5_ids,
                           const torch::Tensor& t5_weights);
 
+    // Regional prompting (attn mode): run ONLY the in-DiT LLM adapter for one region's
+    // conditioning → the cross-attention context [B, pad_to_, cross_dim]. run_dit_sampler
+    // stacks N of these into RegionalAttnState.region_embeds; each block's cross-attn then
+    // composites the regions by the spatial mask (self-attn / DiT trunk run once).
+    torch::Tensor compute_context(const torch::Tensor& qwen_hidden,
+                                  const torch::Tensor& t5_ids,
+                                  const torch::Tensor& t5_weights);
+
     // Build the [L, head_dim] duplicated cos/sin 3D-RoPE tables for a Hp x Wp
     // (T=1) latent grid, on `device`, in fp32.
     void build_rope(int64_t Hp, int64_t Wp, torch::Device device,

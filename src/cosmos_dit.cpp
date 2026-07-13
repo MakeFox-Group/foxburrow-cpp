@@ -4,6 +4,7 @@
 // Image-only (temporal patch T=1). Runs in bf16; returns fp32 velocity.
 
 #include "foxburrow/cosmos_dit.hpp"
+#include "foxburrow/regional.hpp"    // RegionalAttnState + current_regional_state (attn-mode regional)
 
 #include <spdlog/spdlog.h>
 
@@ -81,6 +82,34 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
                                            const torch::Tensor& context,
                                            const torch::Tensor& q_cos, const torch::Tensor& q_sin,
                                            const torch::Tensor& k_cos, const torch::Tensor& k_sin) {
+    // ── Regional prompting (ATTENTION mode) ─────────────────────────────────────────
+    // When a regional state is ACTIVE and this is a CROSS-attention (context defined —
+    // self-attention passes undef and so is never regional), attend the image queries to
+    // EACH region's text context and composite the per-region outputs by the spatial mask
+    // (Σ mask = 1 per query token). One batched SDPA over N regions (the cross-attn is a
+    // small share of the block), so the perf cost is modest. The cross-attn has NO RoPE,
+    // which keeps this a plain masked SDPA. Self-attention is untouched.
+    if (context.defined()) {
+        if (auto* rs = foxburrow::current_regional_state();
+            rs && rs->active && rs->region_embeds.defined()) {
+            const int64_t B = x.size(0), Lq = x.size(1);
+            const auto& re = rs->region_embeds;                 // [N, Lk, dim]
+            const int64_t N = re.size(0), Lk = re.size(1);
+            auto q = q_norm->forward(q_proj->forward(x).view({B, Lq, n_heads_, head_dim_}));
+            auto k = k_norm->forward(k_proj->forward(re).view({N, Lk, n_heads_, head_dim_}));
+            auto v = v_proj->forward(re).view({N, Lk, n_heads_, head_dim_});
+            q = q.expand({N, Lq, n_heads_, head_dim_}).transpose(1, 2).contiguous();  // [N,H,Lq,Dh]
+            k = k.transpose(1, 2).contiguous();
+            v = v.transpose(1, 2).contiguous();
+            auto o = at::scaled_dot_product_attention(q, k, v);                       // [N,H,Lq,Dh]
+            // spatial mask at the query grid → [N, Lq]; blend per query token.
+            auto mask = rs->mask_for_seq_len(Lq).reshape({N, Lq}).to(o.dtype());
+            auto composed = (o * mask.view({N, 1, Lq, 1})).sum(0, /*keepdim=*/true);   // [1,H,Lq,Dh]
+            composed = composed.transpose(1, 2)
+                           .reshape({B, Lq, static_cast<int64_t>(n_heads_) * head_dim_});
+            return out_proj->forward(composed);
+        }
+    }
     const auto& kv = context.defined() ? context : x;
     const int64_t B = x.size(0), Lq = x.size(1), Lk = kv.size(1);
     auto q = q_proj->forward(x).view({B, Lq, n_heads_, head_dim_});
@@ -388,6 +417,16 @@ void AnimaDiTImpl::build_rope(int64_t Hp, int64_t Wp, torch::Device device,
     auto emb = torch::cat({ang, ang}, -1);                          // [L, 128] duplicated
     cos = torch::cos(emb).to(torch::kFloat32);
     sin = torch::sin(emb).to(torch::kFloat32);
+}
+
+torch::Tensor AnimaDiTImpl::compute_context(const torch::Tensor& qwen_hidden,
+                                            const torch::Tensor& t5_ids,
+                                            const torch::Tensor& t5_weights) {
+    // Just the in-DiT adapter (Qwen hidden + T5 ids → cross-attn context), matching the
+    // forward() path below. Used to pre-build per-region contexts for regional attn mode.
+    const auto cdt = final_layer->linear->weight.scalar_type();
+    return llm_adapter->forward(qwen_hidden.to(cdt), t5_ids,
+                                t5_weights.defined() ? t5_weights : torch::Tensor{});
 }
 
 torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,

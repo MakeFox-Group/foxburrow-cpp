@@ -255,6 +255,13 @@ void ensure_stage_vram(torch::Device dev, std::size_t need,
     // the near-ceiling syscall thrash). reserve_for still evicts only if the card is
     // actually short of the target, and stops the instant it reaches it.
     reg->reserve_for(need + kStageChurnFloorBytes, active);
+    // The reserved-but-free caching pool bloats to nearly the whole card across stages/gens
+    // (freed tensors held as reserved, never returned) and FRAGMENTS — so a fresh contiguous
+    // alloc faults against a "full" driver (device_free tiny) even though available_bytes()
+    // credits that pool. This is the enhance/hires "OOM on a roomy card" (VRAM-DIAG: reserved
+    // 11.5 GB / live 5.7 GB / driver-free 157 MiB). Hand the free-in-pool back if the DRIVER's
+    // physical free is short of the need — fully-free-segment only, so it's safe + non-evicting.
+    reg->reclaim_pool_if_tight(need);
     // Hard requirement is the activation alone: proceed if that fits (the floor is a
     // best-effort margin, not a gate — rejecting a tight-but-fittable job would be
     // worse than a slightly smaller cache). Only a genuine won't-fit throws.
@@ -274,6 +281,12 @@ void ensure_stage_vram(torch::Device dev, std::size_t need,
 int anima_vae_tile_latent(torch::Device dev, int Hlat, int Wlat, double bpp_pixels) {
     auto* reg = vram_registry_for(dev);
     if (!reg) return 0;                                  // no ledger → trust full-frame
+    // Return any bloated reserved-but-free pool BEFORE sizing the tile. available_bytes()
+    // CREDITS that fragmented free-in-pool, so without this we'd size an oversized tile
+    // whose big contiguous alloc then faults against the fragmentation (the enhance/hires
+    // OOM-on-a-roomy-card). After the reclaim the driver actually holds the free, so the
+    // tile is sized to what will really allocate contiguously.
+    reg->reclaim_pool_if_tight(0);
     const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
     const double budget  = static_cast<double>(reg->available_bytes()) * 0.85;
     if (bpp_pixels * full_px <= budget) return 0;        // fits whole-frame

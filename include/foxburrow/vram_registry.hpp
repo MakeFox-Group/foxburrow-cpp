@@ -349,6 +349,13 @@ public:
     // segments — to hunt VRAM the ledger can't see (the enhance/2048² OOM-on-a-roomy-card).
     void log_vram_breakdown(const std::string& label) const;
 
+    // Proactive pool reclaim: if the DRIVER's physical free (not the pool-crediting
+    // available_bytes()) is below `need`, hand the reserved-but-free caching pool back to
+    // the driver via emptyCache so a fresh contiguous alloc doesn't fault against a bloated,
+    // fragmented pool the ledger thinks is "available". Fully-free-segment only (safe).
+    // No-op when the driver already has room or the reclaimable pool is trivial.
+    void reclaim_pool_if_tight(std::size_t need);
+
     // Generic single-cache locality: bytes of an entry matching the given
     // (family, label) — used for upscalers/taggers/bgremovers where each
     // request asks for exactly one model. Returns 0 if not found.

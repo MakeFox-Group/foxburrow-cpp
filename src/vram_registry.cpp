@@ -1248,6 +1248,42 @@ void VRAMRegistry::log_vram_breakdown(const std::string& label) const {
     }
 }
 
+void VRAMRegistry::reclaim_pool_if_tight(std::size_t need) {
+    if (!device_.is_cuda()) return;
+    const std::size_t drv_free = refresh_drv_free_();          // DRIVER physical free (fresh)
+    const PoolLive    pl        = device_pool_live_bytes(device_);
+    const std::size_t reclaimable = (pl.pool > pl.live) ? (pl.pool - pl.live) : 0;
+    constexpr double  M = 1024.0 * 1024.0;
+    // Fire on EITHER: the driver can't supply the alloc (tight), OR the reserved-but-free
+    // pool has bloated past a floor (bloat). The bloat gate is the important one — `need`
+    // is a reserve ESTIMATE that under-shoots the real peak tile/activation alloc, so a
+    // `drv_free < need` gate misses the very case that OOMs. emptyCache returns only
+    // fully-free segments, so this never touches live tensors.
+    const bool tight   = (need > 0 && drv_free < need);
+    const bool bloated = reclaimable >= (std::size_t{1536} << 20);   // >1.5 GiB free-in-pool
+    // DRIVER-PRESSURE gate — the decisive one for VAE tile/whole-frame allocs. `need` is a
+    // reserve estimate that badly under-shoots the real ~1.5–3 GiB VAE activation, and the
+    // pool can re-bloat AFTER a prior stage's reclaim (or a concurrent stage on the same card),
+    // so neither `tight` nor `bloated` may hold at the instant a big alloc is about to run. If
+    // the driver's physical free has dropped below a big-alloc safety margin AND the pool still
+    // holds returnable cache, hand it back NOW — the caching allocator won't return it on its
+    // own until the alloc has already faulted (its inline retry can't cross into other segments'
+    // trapped free). emptyCache returns only fully-free segments, so this never evicts live work.
+    const bool low_driver = drv_free < (std::size_t{2560} << 20)
+                            && reclaimable >= (std::size_t{256} << 20);
+    if (!tight && !bloated && !low_driver) return;
+    {
+        c10::cuda::CUDAGuard g(device_);
+        c10::cuda::CUDACachingAllocator::emptyCache();     // fully-free segments → back to driver
+    }
+    const std::size_t after = refresh_drv_free_();
+    const char* why = tight ? "tight" : (bloated ? "bloat" : "low-driver");
+    spdlog::info("[{}] pool reclaim ({}): driver-free {:.0f}->{:.0f} MiB; returned ~{:.0f} MiB "
+                 "(reserved {:.0f} / live {:.0f}); need {:.0f}",
+                 device_.str(), why, drv_free / M, after / M,
+                 reclaimable / M, pl.pool / M, pl.live / M, need / M);
+}
+
 void VRAMRegistry::reserve_pinned_workspace(std::size_t bytes) {
     std::unique_lock lk(mu_);
     if (bytes <= pinned_workspace_bytes_) return;   // keep the max
@@ -1314,6 +1350,12 @@ AdmissionResult VRAMRegistry::admit_activation(
     // evict stale→soft for whatever genuine deficit remains.
     const std::size_t kEmptyCacheMinReclaim =
         g_emptycache_min_reclaim.load(std::memory_order_relaxed);
+
+    // Before trusting available_bytes() (which CREDITS the reserved-but-free pool and so
+    // hides a bloated/fragmented pool), hand that pool back if the driver's physical free
+    // can't actually supply this alloc — otherwise admission over-admits and the real
+    // contiguous allocation faults against a "full" driver (the enhance/hires roomy-card OOM).
+    reclaim_pool_if_tight(hold_bytes);
 
     std::size_t avail = available_bytes();
 

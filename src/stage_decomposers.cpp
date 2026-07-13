@@ -1413,6 +1413,10 @@ public:
             static_cast<std::size_t>(std::max(1, height_) / 8) * 4;
         return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
     }
+    // img2img/enhance VAE-encodes the init image here (can allocate ~3 GiB); the cheap txt2img
+    // noise path can't OOM. Retriable so a fragmentation OOM re-runs deterministically (no bus
+    // input — re-reads req) instead of failing the job outright.
+    bool retriable() const override { return true; }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
@@ -1485,6 +1489,8 @@ public:
         declare_input(x_final);
         declare_output({kSlotAnimaImage, consumers});
     }
+    // Full-frame VAE decode can OOM against a fragmented pool; retry in place.
+    bool retriable() const override { return true; }
     StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // The Wan/Qwen VAE decode is NOT tiled (full-frame decoder->forward), so the activation
@@ -1501,7 +1507,7 @@ private:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(g, req);
-        auto x_final = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        auto x_final = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaImage, pipe->stage_vae_decode(req, x_final), g.device());
         set_state(StageState::Done);
     }
@@ -1565,6 +1571,8 @@ public:
         declare_input(base_pix);
         declare_output({kSlotAnimaUpPix, consumers});
     }
+    // Backstop retriable (the forward already has with_oom_recovery; this catches a re-throw).
+    bool retriable() const override { return true; }
     StageRole role() const override { return StageRole::Atomic; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         constexpr long long kTilePx = 1024LL * 1024LL;
@@ -1577,7 +1585,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(g, req);
-        auto base = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        auto base = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaUpPix, pipe->stage_esrgan_upscale(req, base), g.device());
         set_state(StageState::Done);
     }
@@ -1596,6 +1604,9 @@ public:
         declare_input(up_pix);
         declare_output({kSlotAnimaXHrInit, consumers});
     }
+    // VAE encode can OOM against a fragmented pool; retry in place (teardown frees the
+    // pool) instead of failing the whole job. Takes its input via take_or_cached.
+    bool retriable() const override { return true; }
     StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kAnimaVaeBytes + activation_bytes_for(hr_w_, hr_h_, 4500.0 / 4.0);
@@ -1604,7 +1615,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(g, req);
-        auto up = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        auto up = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_encode(req, up), g.device());
         set_state(StageState::Done);
     }
@@ -1685,6 +1696,7 @@ public:
     }
     StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override { return kAnimaVaeBytes; }
+    bool retriable() const override { return true; }   // VAE encode of the init image can OOM
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);

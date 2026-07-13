@@ -88,15 +88,51 @@ void usage() {
 }
 
 int main(int argc, char** argv) {
-    // NOTE: do NOT enable PYTORCH_CUDA_ALLOC_CONF=expandable_segments here.
-    // It backs device allocations with the CUDA VMM API, which is
-    // incompatible with this daemon's custom pinned-host → device
-    // cudaMemcpyAsync weight-load path (PinnedSlotPool): it triggers
-    // cudaErrorInvalidValue on the weight copies and escalates to "illegal
-    // memory access" that corrupts the context across all GPUs. The
-    // fragmentation it would address is instead handled by the deterministic
-    // VRAM ledger + targeted emptyCache, not by changing the allocator's
-    // segment strategy. (Verified failing on the live Silver daemon.)
+    // ── CUDA caching-allocator configuration (compiled-in, no launch-line env) ──
+    //
+    // Do NOT enable expandable_segments or backend:cudaMallocAsync:
+    //   • expandable_segments backs device allocations with the CUDA VMM API,
+    //     which is incompatible with this daemon's pinned-host → device
+    //     cudaMemcpyAsync weight-load path (PinnedSlotPool). It triggers
+    //     cudaErrorInvalidValue on the weight copies and escalates to an
+    //     "illegal memory access" that corrupts the context across all GPUs.
+    //     (Verified failing on the live Silver daemon; upstream RFC #165419.)
+    //   • cudaMallocAsync hard-fails attachOutOfMemoryObserver (TORCH_CHECK),
+    //     which our whole reactive OOM strategy depends on, and cannot be
+    //     switched on the compiled-in way (backend is locked post-init).
+    //
+    // The real problem is intra-pool fragmentation: the tiled-VAE encode carves
+    // ~1.5 GiB tile blocks that get split/interleaved with hundreds of small
+    // allocations, so a later 1.5 GiB contiguous tile alloc faults with GBs
+    // "free" — the free remainder is trapped inside segments still pinned by a
+    // live sub-block and cannot be cudaFree'd back to the driver at fault time.
+    //
+    // setAllocatorSettings() is a first-class runtime API: it re-parses the conf
+    // and OVERWRITES max_split_size / gc_threshold live (no once-guard), and the
+    // allocator reads those getters at every allocation decision — so a call here
+    // wins over the too-late load-time env parse, WITHOUT touching the segment
+    // backing (fully compatible with the pinned-host copy path). Must run once,
+    // single-threaded, before any CUDA tensor work / model load.
+    //
+    //   max_split_size_mb:512  — blocks ≥512 MiB are never split. Our ~1.5 GiB
+    //     tile blocks become non-splittable → a freed tile is cached and reused
+    //     WHOLE by the next tile, and small allocs can never carve into it. It
+    //     removes fragmentation in the GLOBAL pool and arms the targeted
+    //     release_available_cached_blocks reclaim rung (a no-op when unset). This
+    //     is the coarse safety net; the real fix is the per-encode ScopedEncodePool
+    //     in tiled_vae.cpp, which isolates the tile churn into a private, no-split
+    //     pool so it never touches the shared pool at all.
+    //   expandable_segments:False — defensive; keep the VMM path permanently OFF.
+    //   We deliberately OMIT garbage_collection_threshold: parseArgs resets it to 0
+    //     on entry, so this ALSO neutralizes any launch-line GC setting. GC only
+    //     arms behind setMemoryFraction() (a silent no-op otherwise — and calling
+    //     setMemoryFraction this early aborts with "Allocator not initialized"),
+    //     and even armed it can't free the intra-segment-trapped remainder and
+    //     risks an inactive-split wedge. Rejected.
+    if (!std::getenv("PYTORCH_CUDA_ALLOC_CONF")) {
+        c10::cuda::CUDACachingAllocator::setAllocatorSettings(
+            "max_split_size_mb:512,expandable_segments:False");
+    }
 
     spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] %v");
     // Default info; bump via FOXBURROW_LOG=debug for connection-level traces.

@@ -2,8 +2,14 @@
 
 #include <spdlog/spdlog.h>
 
+#include <ATen/cuda/MemPool.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace foxburrow {
@@ -27,6 +33,60 @@ torch::Tensor make_feather_1d(int n, int overlap, torch::Device device) {
     mask.slice(0, n - o, n) = ramp.flip({0});
     return mask;
 }
+
+// RAII: for the scope, route THIS thread's CUDA allocations into a TRANSIENT,
+// no-split private MemPool on `device`; on exit stop routing and hand every
+// segment the pool reserved back to the driver in one shot (emptyCache(id)).
+// Plain cudaMalloc backing (allocator=nullptr) — NOT the VMM/expandable path —
+// so the pinned-host → device weight-load copies are untouched. Thread-id filter
+// (same as tagger_cache.cpp's ScopedTaggerPool): the tiled VAE runs synchronously
+// on the runner thread and shares the device default stream, so a stream filter
+// would wrongly capture unrelated allocations.
+//
+// WHY this fixes the enhance/hires "OOM on a roomy card": the tiled VAE carves
+// ~1.5 GiB tile activations that, in the SHARED pool, interleave with the hundreds
+// of small allocations from resident weights + other stages. A small alloc splits a
+// freed 1.5 GiB block, so the next tile can no longer find a whole 1.5 GiB block and
+// faults with GBs "free" but fragmented. Routing the tile loop's allocations into a
+// private pool makes that interleaving physically impossible; with no_split the
+// uniform tiles reuse whole segments, and the entire pool is returned at scope exit.
+//
+// TRANSIENT (created + emptyCache'd every call) — unlike the tagger's RETAINED pool
+// it leaves NO residual private segment at rest, so the defrag §2 invariant (the
+// tagger is the ONLY retained private pool) and the default-pool ({0,0}) fragmentation
+// detector are both untouched. use_on_oom=false keeps the isolation clean: a genuine
+// driver-OOM stays a normal c10::OutOfMemoryError that the retriable-stage backstop
+// catches (hard-teardown frees the global pool, retry re-cudaMalloc's the tile).
+struct ScopedEncodePool {
+    c10::cuda::OptionalCUDAGuard guard_;         // dtor runs LAST: dev stays current
+    c10::DeviceIndex dev_{};                     //   while pool_ (below) releases
+    std::optional<at::cuda::MemPool> pool_;
+    c10::cuda::MempoolId_t id_{};
+    bool active_ = false;
+
+    explicit ScopedEncodePool(torch::Device device) {
+        if (!device.is_cuda()) return;
+        dev_ = static_cast<c10::DeviceIndex>(device.index());
+        guard_.set_index(dev_);                  // MemPool ctor pools on the CURRENT device
+        pool_.emplace(/*allocator=*/nullptr, /*is_user_created=*/true,
+                      /*use_on_oom=*/false, /*no_split=*/true);
+        id_ = pool_->id();
+        const auto tid = std::this_thread::get_id();
+        c10::cuda::CUDACachingAllocator::beginAllocateToPool(
+            dev_, id_, [tid](cudaStream_t) { return std::this_thread::get_id() == tid; });
+        active_ = true;
+    }
+    ~ScopedEncodePool() {
+        if (!active_) return;
+        c10::cuda::CUDACachingAllocator::endAllocateToPool(dev_, id_);
+        // Every loop local has been freed back into the pool, so this returns 100%
+        // of the pool's segments to the driver — done here (id_ still valid) BEFORE
+        // pool_ destructs (member dtor order: active_, id_, pool_, dev_, guard_).
+        c10::cuda::CUDACachingAllocator::emptyCache(id_);
+    }
+    ScopedEncodePool(const ScopedEncodePool&) = delete;
+    ScopedEncodePool& operator=(const ScopedEncodePool&) = delete;
+};
 
 // Generic tiled decode core, parameterized on the VAE decode call.
 //   tile_batch > 1: pack multiple tiles into the batch dim and call decode_fn
@@ -122,30 +182,37 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
 
     const int64_t tile_img_h = static_cast<int64_t>(tile_h) * image_scale;
     const int64_t tile_img_w = static_cast<int64_t>(tile_w) * image_scale;
-    for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
-        const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
-        // Gather B*tile_batch slices of the input.
-        std::vector<torch::Tensor> z_tiles;
-        z_tiles.reserve(end - i);
-        for (size_t t = i; t < end; ++t) {
-            const int sh = tiles[t].sh, sw = tiles[t].sw;
-            z_tiles.push_back(
-                z_in.slice(2, sh, sh + tile_h).slice(3, sw, sw + tile_w));
-        }
-        // cat on batch dim: [B*K, C, tile_h, tile_w]
-        auto z_group = torch::cat(z_tiles, /*dim=*/0).contiguous();
-        auto img_group = decode_fn(z_group);   // [B*K, 3, tile_h*8, tile_w*8]
+    {
+        // Route the tile loop's ~1.5 GiB activations into a transient private pool
+        // (see ScopedEncodePool) so they never fragment the shared pool. accum/
+        // weights/feathers (above) and the final division (below) stay on the MAIN
+        // pool — nothing pool-allocated escapes this scope.
+        ScopedEncodePool encode_pool(device);
+        for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
+            const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
+            // Gather B*tile_batch slices of the input.
+            std::vector<torch::Tensor> z_tiles;
+            z_tiles.reserve(end - i);
+            for (size_t t = i; t < end; ++t) {
+                const int sh = tiles[t].sh, sw = tiles[t].sw;
+                z_tiles.push_back(
+                    z_in.slice(2, sh, sh + tile_h).slice(3, sw, sw + tile_w));
+            }
+            // cat on batch dim: [B*K, C, tile_h, tile_w]
+            auto z_group = torch::cat(z_tiles, /*dim=*/0).contiguous();
+            auto img_group = decode_fn(z_group);   // [B*K, 3, tile_h*8, tile_w*8]
 
-        // Split back and scatter into accum/weights.
-        for (size_t t = i; t < end; ++t) {
-            const size_t k = t - i;
-            auto img_tile = img_group.slice(0, k * B, (k + 1) * B);
-            const int sh_i = tiles[t].sh * image_scale;
-            const int sw_i = tiles[t].sw * image_scale;
-            accum.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
-                 += img_tile * feather_4d;
-            weights.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
-                 += feather_4d;
+            // Split back and scatter into accum/weights.
+            for (size_t t = i; t < end; ++t) {
+                const size_t k = t - i;
+                auto img_tile = img_group.slice(0, k * B, (k + 1) * B);
+                const int sh_i = tiles[t].sh * image_scale;
+                const int sw_i = tiles[t].sw * image_scale;
+                accum.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
+                     += img_tile * feather_4d;
+                weights.slice(2, sh_i, sh_i + tile_img_h).slice(3, sw_i, sw_i + tile_img_w)
+                     += feather_4d;
+            }
         }
     }
     return accum / weights.clamp_min(1e-6f);
@@ -282,27 +349,34 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
 
     const int tile_lat_h = tile_h / 8;
     const int tile_lat_w = tile_w / 8;
-    for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
-        const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
-        std::vector<torch::Tensor> x_tiles;
-        x_tiles.reserve(end - i);
-        for (size_t t = i; t < end; ++t) {
-            const int sh = tiles[t].sh, sw = tiles[t].sw;
-            x_tiles.push_back(
-                x.slice(2, sh, sh + tile_h).slice(3, sw, sw + tile_w));
-        }
-        auto x_group = torch::cat(x_tiles, /*dim=*/0).contiguous();   // [B*K, 3, tile_h, tile_w]
-        auto z_group = encode_fn(x_group);                            // [B*K, C, tile_h/8, tile_w/8]
+    {
+        // Route the tile loop's ~1.5 GiB activations into a transient private pool
+        // (see ScopedEncodePool) so they never fragment the shared pool. accum/
+        // weights/feathers (above) and the final division (below) stay on the MAIN
+        // pool — nothing pool-allocated escapes this scope.
+        ScopedEncodePool encode_pool(dev);
+        for (size_t i = 0; i < tiles.size(); i += static_cast<size_t>(tile_batch)) {
+            const size_t end = std::min(tiles.size(), i + static_cast<size_t>(tile_batch));
+            std::vector<torch::Tensor> x_tiles;
+            x_tiles.reserve(end - i);
+            for (size_t t = i; t < end; ++t) {
+                const int sh = tiles[t].sh, sw = tiles[t].sw;
+                x_tiles.push_back(
+                    x.slice(2, sh, sh + tile_h).slice(3, sw, sw + tile_w));
+            }
+            auto x_group = torch::cat(x_tiles, /*dim=*/0).contiguous();   // [B*K, 3, tile_h, tile_w]
+            auto z_group = encode_fn(x_group);                            // [B*K, C, tile_h/8, tile_w/8]
 
-        for (size_t t = i; t < end; ++t) {
-            const size_t k = t - i;
-            auto z_tile = z_group.slice(0, k * B, (k + 1) * B);
-            const int sh_l = tiles[t].sh / 8;
-            const int sw_l = tiles[t].sw / 8;
-            accum.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)
-                 += z_tile * feather_4d;
-            weights.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)
-                 += feather_4d;
+            for (size_t t = i; t < end; ++t) {
+                const size_t k = t - i;
+                auto z_tile = z_group.slice(0, k * B, (k + 1) * B);
+                const int sh_l = tiles[t].sh / 8;
+                const int sw_l = tiles[t].sw / 8;
+                accum.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)
+                     += z_tile * feather_4d;
+                weights.slice(2, sh_l, sh_l + tile_lat_h).slice(3, sw_l, sw_l + tile_lat_w)
+                     += feather_4d;
+            }
         }
     }
     return accum / weights.clamp_min(1e-6f);

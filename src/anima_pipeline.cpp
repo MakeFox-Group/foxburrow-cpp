@@ -526,6 +526,37 @@ bool AnimaPipeline::vae_loaded() const { return impl_->vae_loaded; }
 
 // ───────────────────────────── stage methods ────────────────────────────────
 
+// Encode ONE already-resolved prompt (a single schedule segment / region — NO scheduling
+// or alternation left in it) → Qwen3 hidden context + T5 ids + per-T5-token A1111 weights.
+// Assumes the caller has loaded + (if needed) LoRA-patched Qwen. Reused by stage_text_encode
+// and run_dit_sampler's advanced-conditioning path.
+AnimaPipeline::SingleCond AnimaPipeline::encode_one(const std::string& prompt) {
+    torch::NoGradGuard ng;
+    auto& q = load_qwen();
+    // A1111 attention parse: strip the markup from BOTH encoder inputs + turn the parsed
+    // per-fragment weights into a per-T5-token weight vector (see stage_text_encode notes).
+    std::string clean;
+    std::vector<int64_t> t5ids;
+    std::vector<float>   t5wv;
+    for (const auto& frag : foxburrow::parse_attention(prompt)) {
+        if (frag.text == "BREAK") { clean += ' '; continue; }   // no 77-tok chunking here
+        clean += frag.text;
+        auto fids = impl_->ttok->encode(frag.text);             // unigram + trailing </s>
+        if (!fids.empty() && fids.back() == impl_->ttok->eos_id())
+            fids.pop_back();                                    // strip per-fragment EOS
+        for (auto id : fids) { t5ids.push_back(id); t5wv.push_back(frag.weight); }
+    }
+    t5ids.push_back(impl_->ttok->eos_id());                     // single trailing </s>, weight 1.0
+    t5wv.push_back(1.0f);
+    SingleCond c;
+    // Qwen: RAW encode of the CLEANED text (no chat template, no BOS) + final RMSNorm.
+    c.qh  = q->norm->forward(q->encode_penultimate(impl_->ids_to_tensor(impl_->qtok->encode(clean))));
+    c.t5  = impl_->ids_to_tensor(t5ids);
+    c.t5w = torch::tensor(t5wv, torch::TensorOptions().dtype(torch::kFloat32))
+                .reshape({1, static_cast<long>(t5wv.size())}).to(impl_->device);
+    return c;
+}
+
 AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard ng;
     auto& q = load_qwen();
@@ -565,50 +596,18 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
         ensure_stage_vram(impl_->device, 512ull * 1024 * 1024, active, "text_encode");
     }
 
-    // ── A1111 emphasis parse (full webui syntax: (x:2), (x), ((x)), [x], \( escapes) ──
-    // Strip the attention markup from BOTH encoder inputs — a raw `(cat:2)` used to
-    // tokenize the literal '(', ':', '2', ')' as CONTENT, polluting the conditioning —
-    // and turn the parsed per-fragment weights into a per-T5-token weight vector. The DiT
-    // scales its cross-attention context by these weights AFTER the adapter's RMSNorm
-    // (cosmos_dit.cpp), so the emphasis survives normalization. The Qwen hidden states
-    // feed the adapter as CONTEXT (cleaned but not per-token weighted — the T5-axis output
-    // the DiT actually attends to is the effective, normalization-surviving lever).
-    auto build_t5 = [&](const std::string& prompt, std::string& clean_out,
-                        std::vector<int64_t>& ids_out, std::vector<float>& w_out) {
-        clean_out.clear(); ids_out.clear(); w_out.clear();
-        for (const auto& frag : foxburrow::parse_attention(prompt)) {
-            if (frag.text == "BREAK") { clean_out += ' '; continue; }  // no 77-tok chunking here
-            clean_out += frag.text;
-            auto fids = impl_->ttok->encode(frag.text);       // unigram + trailing </s>
-            if (!fids.empty() && fids.back() == impl_->ttok->eos_id())
-                fids.pop_back();                              // strip the per-fragment EOS
-            for (auto id : fids) { ids_out.push_back(id); w_out.push_back(frag.weight); }
-        }
-        ids_out.push_back(impl_->ttok->eos_id());             // single trailing </s>, weight 1.0
-        w_out.push_back(1.0f);
-    };
-    auto w_to_tensor = [&](const std::vector<float>& w) {
-        return torch::tensor(w, torch::TensorOptions().dtype(torch::kFloat32))
-                   .reshape({1, static_cast<long>(w.size())}).to(impl_->device);
-    };
-
-    std::string clean_pos, clean_neg;
-    std::vector<int64_t> t5ids_pos, t5ids_neg;
-    std::vector<float>   t5wv_pos, t5wv_neg;
-    build_t5(req.positive_prompt, clean_pos, t5ids_pos, t5wv_pos);
-    build_t5(req.negative_prompt, clean_neg, t5ids_neg, t5wv_neg);
-
-    // Qwen: RAW encode of the CLEANED text (no chat template, no BOS).
-    auto qids_pos = impl_->ids_to_tensor(impl_->qtok->encode(clean_pos));
-    auto qids_neg = impl_->ids_to_tensor(impl_->qtok->encode(clean_neg));
-    // Anima uses the LAST hidden state WITH the model's final RMSNorm applied.
+    // Primary (fast-path) conditioning: encode the pos/neg prompts as given. encode_one
+    // resolves A1111 attention weighting ((x:2)/[x]/((x))). Prompt EDITING (scheduling
+    // [a:b:N] / alternation [a|b] / composable AND) and regional prompting are resolved
+    // LATER, in run_dit_sampler, which re-encodes per schedule-segment / per region with
+    // Qwen kept resident — the rare path. The common case rides this single pre-encoded
+    // cond (Qwen then evicts), so the fast path is unchanged.
+    (void)q;   // load_qwen() already warmed + LoRA-patched above; encode_one reuses it.
     TextCond c;
-    c.qh_pos  = q->norm->forward(q->encode_penultimate(qids_pos));
-    c.qh_neg  = q->norm->forward(q->encode_penultimate(qids_neg));
-    c.t5_pos  = impl_->ids_to_tensor(t5ids_pos);
-    c.t5_neg  = impl_->ids_to_tensor(t5ids_neg);
-    c.t5w_pos = w_to_tensor(t5wv_pos);
-    c.t5w_neg = w_to_tensor(t5wv_neg);
+    auto p = encode_one(req.positive_prompt);
+    auto n = encode_one(req.negative_prompt);
+    c.qh_pos = p.qh;  c.t5_pos = p.t5;  c.t5w_pos = p.t5w;
+    c.qh_neg = n.qh;  c.t5_neg = n.t5;  c.t5w_neg = n.t5w;
     return c;
 }
 
@@ -690,6 +689,29 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // the stack is empty, else the cached baked variant (built + BAKE_LORA-staged on first use).
     auto& dit = load_dit(req.resolved_loras, req.loras);
 
+    // ── A1111 prompt EDITING: scheduling [a:b:N] and alternation [a|b] ───────────────
+    // Resolve per-step conditioning NOW, before the VRAM reserve below evicts Qwen: parse
+    // the pos/neg schedules and encode each UNIQUE segment (Qwen is warm from text_encode;
+    // encode_one reloads it if a sibling stage evicted it — the once-per-gen advanced path).
+    // The common case (no editing markup) leaves pos_conds/neg_conds EMPTY and rides the
+    // single pre-encoded `cond`, so Qwen still evicts and nothing on the hot path changes.
+    const int nsteps = std::max(1, static_cast<int>(sig.size()) - 1);
+    auto pos_sched = parse_prompt_schedule(req.positive_prompt, nsteps);
+    auto neg_sched = parse_prompt_schedule(req.negative_prompt, nsteps);
+    std::vector<std::pair<int, SingleCond>> pos_conds, neg_conds;
+    if (pos_sched.size() > 1 || neg_sched.size() > 1) {
+        std::unordered_map<std::string, SingleCond> enc_cache;   // one encode per UNIQUE segment
+        auto enc = [&](const std::string& text) -> const SingleCond& {
+            auto it = enc_cache.find(text);
+            if (it == enc_cache.end()) it = enc_cache.emplace(text, encode_one(text)).first;
+            return it->second;
+        };
+        for (auto& e : pos_sched) pos_conds.push_back({e.end_at_step, enc(e.text)});
+        for (auto& e : neg_sched) neg_conds.push_back({e.end_at_step, enc(e.text)});
+        spdlog::info("[anima] prompt editing: {} pos + {} neg segment(s) ({} unique) over {} steps",
+                     pos_conds.size(), neg_conds.size(), enc_cache.size(), nsteps);
+    }
+
     // Per-stage check-and-evict: reserve the DiT-sample activation working set, keeping THIS job's
     // components (the swapped-in variant is active; the outgoing clean/variant DiT released above is
     // the natural LRU victim). Evicts only if it doesn't already fit; fails cleanly if it truly can't.
@@ -770,23 +792,37 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     DenoiseFn denoise = [&](const torch::Tensor& xt, double sigma) -> torch::Tensor {
         auto s = torch::full({1}, sigma, torch::TensorOptions()
                                              .dtype(torch::kFloat32).device(impl_->device));
-        auto v_c = dit->forward(xt, s, cond.qh_pos, cond.t5_pos, cond.t5w_pos);
-        // Step fraction from this sigma's position in the schedule: 0 at the noisiest
-        // sigma (start) → ~1 near the end. Nearest-sigma lookup so samplers that eval at
-        // intermediate sigmas (heun/dpmpp) still land in the right bucket.
-        double frac = 0.0;
+        // Step index (0-based) from this sigma's position in the schedule; nearest-sigma
+        // so heun/dpmpp intermediate evals still bucket right. Drives BOTH the CFG interval
+        // and the A1111 prompt-editing per-step segment selection.
+        int idx = 0; double frac = 0.0;
         if (Nsig > 1) {
-            int idx = 0; double best = 1e300;
+            double best = 1e300;
             for (int i = 0; i < Nsig; ++i) {
                 const double d = std::abs(sig[i] - sigma);
                 if (d < best) { best = d; idx = i; }
             }
             frac = static_cast<double>(idx) / static_cast<double>(Nsig - 1);
         }
+        // Prompt-editing: the conditioning segment in effect at this (1-based) step —
+        // A1111's rule is the FIRST entry whose end_at_step >= step. Empty schedule → the
+        // single primary cond (the hot path). Covers scheduling [a:b:N] AND alternation
+        // [a|b] (parse_prompt_schedule expands the latter into a per-step cycle).
+        const torch::Tensor* qhp = &cond.qh_pos; const torch::Tensor* t5p = &cond.t5_pos; const torch::Tensor* twp = &cond.t5w_pos;
+        const torch::Tensor* qhn = &cond.qh_neg; const torch::Tensor* t5n = &cond.t5_neg; const torch::Tensor* twn = &cond.t5w_neg;
+        if (!pos_conds.empty()) {
+            const int step1 = idx + 1;
+            for (auto& e : pos_conds) if (step1 <= e.first) { qhp = &e.second.qh; t5p = &e.second.t5; twp = &e.second.t5w; break; }
+        }
+        if (!neg_conds.empty()) {
+            const int step1 = idx + 1;
+            for (auto& e : neg_conds) if (step1 <= e.first) { qhn = &e.second.qh; t5n = &e.second.t5; twn = &e.second.t5w; break; }
+        }
+        auto v_c = dit->forward(xt, s, *qhp, *t5p, *twp);
         const bool apply_cfg = guided && (!cfg_interval || (frac >= kCfgLo && frac <= kCfgHi));
         torch::Tensor v;
         if (apply_cfg) {
-            auto v_u = dit->forward(xt, s, cond.qh_neg, cond.t5_neg, cond.t5w_neg);
+            auto v_u = dit->forward(xt, s, *qhn, *t5n, *twn);
             v = v_u + cfg * (v_c - v_u);
         } else {
             v = v_c;

@@ -61,6 +61,14 @@ public:
     void unload_dit();   bool dit_loaded()  const;
     QwenImageVAE&  load_vae();   void unload_vae();   bool vae_loaded()  const;
 
+    // One side's conditioning: Qwen3 hidden context + T5 ids + per-token A1111 weights.
+    // Produced by encode_one() from a single (already schedule/region-resolved) prompt.
+    struct SingleCond {
+        torch::Tensor qh;    // [1, Nq, 1024]  inference dtype
+        torch::Tensor t5;    // [1, Nt]  int64
+        torch::Tensor t5w;   // [1, Nt]  float — A1111 per-token emphasis
+    };
+
     // Anima uses classifier-free guidance, so the text-encode stage must carry
     // BOTH the positive and negative conditioning (Qwen3 hidden + T5 ids) to the
     // dit-sample stage. (Z-Image is guidance-distilled and needs only one.)
@@ -72,6 +80,13 @@ public:
         torch::Tensor t5w_pos;  // [1, Nt_pos]  float — A1111 per-token emphasis (empty ⇒ all 1.0)
         torch::Tensor t5w_neg;  // [1, Nt_neg]  float
     };
+
+    // Encode ONE resolved prompt (A1111 attention markup stripped + per-T5-token weights)
+    // → Qwen3 hidden context + T5 ids + weights. Reused by stage_text_encode (pos/neg) AND
+    // by run_dit_sampler's advanced-conditioning path (scheduling/alternation/AND/regional),
+    // which re-encodes per schedule-segment / per region with Qwen kept resident.
+    // load_qwen() is invoked internally.
+    SingleCond encode_one(const std::string& prompt);
 
     // Tokenize (qwen raw + t5) and run Qwen3-0.6B for pos & neg, applying the
     // final RMSNorm. load_qwen() is invoked internally.

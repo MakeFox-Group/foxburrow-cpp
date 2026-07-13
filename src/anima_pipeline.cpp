@@ -238,6 +238,17 @@ ComponentModuleCache<QwenImageVAE>& anima_vae_cache() {
 // coexisting clean DiT is the natural victim and gets reclaimed here.
 constexpr std::size_t kStageChurnFloorBytes = 1024ull * 1024 * 1024;   // 1 GiB
 
+// VAE-ENCODE OOM fix (hires_encode / init_latent / enhance). Two composed guarantees:
+//   • kMaxEncodeTileLatent caps the encode tile at 64 latent (512 px) ⇒ a single ~256 MiB peak
+//     conv activation, comfortably under max_split_size_mb:512. The allocator then never needs a
+//     ≥1.5 GiB CONTIGUOUS run, so the fragmentation fault (inactive-split, emptyCache-frees-0)
+//     cannot occur — the tile is served from a split block or a small driver hole.
+//   • kEncodeContigMarginBytes is fragmentation headroom: the holder-release / whole-frame gate
+//     trips BEFORE the driver is walled, using cudaMemGetInfo truth (free_vram()), not the
+//     ledger's available_bytes() which over-credits the reserved-but-free pool.
+constexpr std::size_t kEncodeContigMarginBytes = 512ull * 1024 * 1024;   // 512 MiB headroom
+constexpr int         kMaxEncodeTileLatent     = 64;                     // 512 px tile → ~256 MiB peak
+
 // Per-stage check-and-evict. Reserves the stage's activation working set PLUS a
 // churn-avoidance floor, evicting LRU non-active entries only as far as needed to
 // reach that target (never over-evicting past it). If the activation itself can't
@@ -278,7 +289,13 @@ void ensure_stage_vram(torch::Device dev, std::size_t need,
 // tile that fits ~85% of the free budget, rounded down to a multiple of 8 latent, floored
 // at 32 latent (256 px) and capped at 128 latent (1024 px, matching SDXL's kMaxVaeTileLatent).
 // bpp_pixels = conservative bytes of transient activation per decoded/input pixel.
-int anima_vae_tile_latent(torch::Device dev, int Hlat, int Wlat, double bpp_pixels) {
+// contig_strict (VAE ENCODE path): size the whole-frame decision off cudaMemGetInfo DRIVER truth
+// (free_vram), NOT the ledger's available_bytes() which over-credits the fragmented reserved-but-
+// free pool — that over-credit is exactly what green-lights a whole-frame ≥1.5 GiB alloc that then
+// faults. max_tile_latent hard-caps the tile so the encode's peak conv activation stays ~256 MiB.
+// Decode keeps the old available_bytes() budget + 128 cap (contig_strict=false default).
+int anima_vae_tile_latent(torch::Device dev, int Hlat, int Wlat, double bpp_pixels,
+                          int max_tile_latent = 128, bool contig_strict = false) {
     auto* reg = vram_registry_for(dev);
     if (!reg) return 0;                                  // no ledger → trust full-frame
     // Return any bloated reserved-but-free pool BEFORE sizing the tile. available_bytes()
@@ -288,12 +305,23 @@ int anima_vae_tile_latent(torch::Device dev, int Hlat, int Wlat, double bpp_pixe
     // tile is sized to what will really allocate contiguously.
     reg->reclaim_pool_if_tight(0);
     const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
-    const double budget  = static_cast<double>(reg->available_bytes()) * 0.85;
-    if (bpp_pixels * full_px <= budget) return 0;        // fits whole-frame
+    const double whole_alloc = bpp_pixels * full_px;
+    double budget;
+    if (contig_strict) {
+        const std::size_t drv_free = reg->free_vram();                    // physical driver free
+        budget = static_cast<double>(drv_free) * 0.85;
+        // Whole-frame ONLY if it fits the credited budget AND leaves a real contiguous margin.
+        if (whole_alloc <= budget &&
+            whole_alloc + static_cast<double>(kEncodeContigMarginBytes) <= static_cast<double>(drv_free))
+            return 0;
+    } else {
+        budget = static_cast<double>(reg->available_bytes()) * 0.85;
+        if (whole_alloc <= budget) return 0;             // fits whole-frame (decode path unchanged)
+    }
     const double tile_px = budget / std::max(1.0, bpp_pixels);
     const int    edge_img = static_cast<int>(std::floor(std::sqrt(tile_px)));
     const int    edge_lat = (edge_img / 8 / 8) * 8;      // → latent, rounded to a multiple of 8
-    return std::clamp(edge_lat, 32, 128);
+    return std::clamp(edge_lat, 32, max_tile_latent);
 }
 
 }  // namespace
@@ -1135,8 +1163,28 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     auto& vae = load_vae();
     const int Himg = static_cast<int>(img_pm1.size(2));
     const int Wimg = static_cast<int>(img_pm1.size(3));
-    // Tiled encode: bound the transient to a latent tile that fits the honest-free budget.
-    const int tile = anima_vae_tile_latent(impl_->device, Himg / 8, Wimg / 8, /*bpp=*/1024.0);
+    // ROOT-CAUSE OOM fix: the DiT (4 GiB) + Qwen (1.1 GiB) are STILL held resident here from the
+    // preceding stage — the pipeline's impl_->dit/impl_->qwen keep the module cache use_count >1,
+    // so reserve_for's eviction hook (component_module_cache: use_count>1 → declines) can NEVER
+    // free them and the VAE encode faults against a card the ledger wrongly reports as roomy. When
+    // the DRIVER (not the over-crediting available_bytes()) is short of the whole-frame footprint,
+    // drop those holders so reserve_for CAN reclaim ~5 GiB, then return the freed segments to the
+    // driver. dit_sample / dit_sample_hires reloads the DiT warm from the staging ring afterward.
+    if (auto* reg = vram_registry_for(impl_->device)) {
+        const double full_px_ws = static_cast<double>(Himg) * static_cast<double>(Wimg);
+        const std::size_t need_ws =                                   // WHOLE-frame footprint
+            static_cast<std::size_t>(1024.0 * full_px_ws + 4.0 * full_px_ws);
+        if (reg->free_vram() < need_ws + kEncodeContigMarginBytes) {
+            unload_qwen();
+            unload_dit();
+            reg->reclaim_pool_if_tight(need_ws);
+        }
+    }
+    // Tiled encode: cap the tile at kMaxEncodeTileLatent (≈256 MiB peak) and size the whole-frame
+    // decision off DRIVER truth (contig_strict) so the encode never issues a ≥1.5 GiB contiguous
+    // alloc that a fragmented pool can't serve.
+    const int tile = anima_vae_tile_latent(impl_->device, Himg / 8, Wimg / 8, /*bpp=*/1024.0,
+                                           kMaxEncodeTileLatent, /*contig_strict=*/true);
     {   // reserve the per-TILE encode activation + the latent blend accumulator only.
         std::unordered_set<VRAMRegistry::Token> active;
         if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);

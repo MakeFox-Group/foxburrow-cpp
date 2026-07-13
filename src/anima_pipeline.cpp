@@ -716,16 +716,19 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // components (the swapped-in variant is active; the outgoing clean/variant DiT released above is
     // the natural LRU victim). Evicts only if it doesn't already fit; fails cleanly if it truly can't.
     {
-        // Keep the DiT (running) + VAE (needed by the very next stage, the final decode) resident;
-        // the Qwen MODEL is deliberately LEFT OUT of the keep-set — only its precomputed hidden-state
-        // tensors (cond.qh_*) are used here, NOT its weights, so the allocator may evict the ~1.4 GiB
-        // model IFF the activation needs the room (a large hires). Base gens fit without eviction so
-        // Qwen stays warm; only a big hires pays the (content-cached, cheap) text-encoder reload next
-        // job. This is what lets a 2048² hires denoise (DiT 4.4 + VAE 0.6 + ~8 GiB activation) fit a
-        // 15 GiB card behind its ~1.4 GiB pinned tagger, instead of OOMing on the full 6.4 GiB stack.
+        // Keep ONLY the DiT (running) resident. The VAE and the Qwen MODEL are deliberately
+        // LEFT OUT of the keep-set: neither is used by THIS forward — the DiT-sample consumes
+        // the DiT weights + the precomputed cond tensors (cond.qh_*), while the VAE is the NEXT
+        // stage's (decode) and Qwen already produced its hidden states. So the eviction ladder
+        // may reclaim the VAE (~0.5 GiB) and Qwen (~1.4 GiB) IFF the activation needs the room,
+        // and the decode reloads the VAE (~73ms) only when that happened. This is the fix for the
+        // enhance/hires "always fails once": pinning the VAE used to put DiT (4 GiB) + a big hires
+        // activation (~5 GiB) + VAE (0.5 GiB) ~300 MiB over a 12 GiB card, so the first attempt
+        // OOM'd (hard_teardown "nothing to free" — the VAE was protected) and only the pipeline-
+        // drop backstop + re-run recovered. Base gens still fit without evicting anything, so they
+        // keep the VAE + Qwen warm; only a genuinely tight hires pays the cheap reload.
         std::unordered_set<VRAMRegistry::Token> active;
-        for (auto t : {impl_->dit_token, impl_->vae_token})
-            if (t != VRAMRegistry::kInvalidToken) active.insert(t);
+        if (impl_->dit_token != VRAMRegistry::kInvalidToken) active.insert(impl_->dit_token);
         // CLAIRVOYANT reserve: the StagePeakMeter's measured worst-case activation for THIS exact
         // (w,h) — committed by the Probe below — RATCHETS the reservation; the kAnimaDitGateBpp formula
         // is only the cold-start FLOOR for a never-seen shape (a guaranteed over-estimate: measured

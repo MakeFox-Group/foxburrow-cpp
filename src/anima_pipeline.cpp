@@ -726,14 +726,19 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         std::vector<torch::Tensor> ctxs;
         ctxs.reserve(rp.regions.size());
         for (const auto& rg : rp.regions) {
-            // ADDBASE/ADDCOMM common text is prepended to every region (parse_regional_prompt
-            // puts the shared prefix in base_prompt).
-            const std::string p = rp.base_prompt.empty() ? rg.prompt
-                                                         : (rp.base_prompt + " " + rg.prompt);
-            auto sc = encode_one(p);
+            // Each region's OWN prompt (ADDCOMM common text is already folded into every
+            // region by parse_regional_prompt — that one IS per-region).
+            auto sc = encode_one(rg.prompt);
             ctxs.push_back(dit->compute_context(sc.qh, sc.t5, sc.t5w));   // [1, pad_to_, cross_dim]
         }
         rstate.region_embeds = torch::cat(ctxs, 0);                       // [N, pad_to_, cross_dim]
+        // ADDBASE: a FULL-IMAGE (unmasked) base layer, blended into the mask-composited
+        // regional output at base_ratio in the cross-attn — NOT prepended per-region.
+        if (!rp.base_prompt.empty()) {
+            auto bc = encode_one(rp.base_prompt);
+            rstate.base_embeds = dit->compute_context(bc.qh, bc.t5, bc.t5w);  // [1, pad_to_, cross_dim]
+            rstate.base_ratio  = rp.base_ratio > 0.0f ? rp.base_ratio : 0.2f;
+        }
         // Masks at the DiT query grid (patch_spatial=2 → latent/2); mask_for_seq_len resizes
         // to the exact per-layer token count.
         const int Hlat = static_cast<int>(x_init.size(2)), Wlat = static_cast<int>(x_init.size(3));

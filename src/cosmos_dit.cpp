@@ -105,6 +105,20 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
             // spatial mask at the query grid → [N, Lq]; blend per query token.
             auto mask = rs->mask_for_seq_len(Lq).reshape({N, Lq}).to(o.dtype());
             auto composed = (o * mask.view({N, 1, Lq, 1})).sum(0, /*keepdim=*/true);   // [1,H,Lq,Dh]
+            // ADDBASE: a FULL-IMAGE (unmasked) SDPA against the base context, blended into
+            // the mask-composited regional output at base_ratio (NOT a masked region).
+            if (rs->base_embeds.defined() && rs->base_ratio > 0.0f) {
+                const int64_t Lb = rs->base_embeds.size(1);
+                auto qb = q_norm->forward(q_proj->forward(x).view({B, Lq, n_heads_, head_dim_}))
+                              .transpose(1, 2).contiguous();                          // [1,H,Lq,Dh]
+                auto kb = k_norm->forward(
+                              k_proj->forward(rs->base_embeds).view({1, Lb, n_heads_, head_dim_}))
+                              .transpose(1, 2).contiguous();
+                auto vb = v_proj->forward(rs->base_embeds).view({1, Lb, n_heads_, head_dim_})
+                              .transpose(1, 2).contiguous();
+                auto ob = at::scaled_dot_product_attention(qb, kb, vb);               // [1,H,Lq,Dh]
+                composed = composed * (1.0 - rs->base_ratio) + ob * rs->base_ratio;
+            }
             composed = composed.transpose(1, 2)
                            .reshape({B, Lq, static_cast<int64_t>(n_heads_) * head_dim_});
             return out_proj->forward(composed);

@@ -53,4 +53,20 @@ void Stage::declare_output(OutputDecl decl) {
     outputs_.push_back(std::move(decl));
 }
 
+torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
+                                    torch::Device dev) {
+    // First take pulls (and consumes) the bus slot and caches the tensor; a re-run
+    // after an OOM hard-evict returns the cache so the consumed slot is never re-read.
+    if (auto it = input_cache_.find(input_idx); it != input_cache_.end())
+        return it->second;
+    const OutputRef& ref = inputs_.at(static_cast<std::size_t>(input_idx));
+    torch::Tensor t = bus.take(ref.producer_stage_id, ref.slot, dev);
+    input_cache_.emplace(input_idx, t);
+    return t;
+}
+
+void Stage::clear_input_cache() {
+    input_cache_.clear();
+}
+
 }  // namespace foxburrow

@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace foxburrow {
@@ -127,11 +128,29 @@ public:
     // wrap.
     virtual void run(Gpu& g, foxburrow::StageBus& bus) = 0;
 
+    // ── Per-stage OOM retry ───────────────────────────────────────────────────
+    // A retriable stage takes its inputs via take_or_cached(), which caches each
+    // taken tensor. On an OOM the runner hard-evicts the card and re-runs the SAME
+    // stage in place — take_or_cached then returns the cached inputs instead of
+    // re-taking a now-consumed bus slot, so we retry just this stage on a cleared
+    // card rather than failing the whole job and re-running every producer stage.
+    // Default false: a non-retriable stage fails the job on OOM exactly as before.
+    virtual bool retriable() const { return false; }
+    int  oom_attempts() const { return oom_attempts_; }
+    void note_oom_attempt() { ++oom_attempts_; }
+    void clear_input_cache();   // release cached inputs — runner calls this on success
+
 protected:
     void declare_input(OutputRef ref);
     void declare_after(OutputRef ref);   // control-only ordering dep (no tensor moved)
     void declare_output(OutputDecl decl);
     void record_running_bytes(std::size_t b) { current_bytes_.store(b); }
+
+    // Take input `input_idx` from the bus, caching it so a post-OOM in-place re-run
+    // reuses it instead of re-taking a consumed bus slot (see retriable()). First call
+    // takes + caches; subsequent calls return the cache. Retriable stages use this in
+    // place of a direct bus.take(); non-retriable stages need not.
+    torch::Tensor take_or_cached(foxburrow::StageBus& bus, int input_idx, torch::Device dev);
 
 private:
     StageId         id_;
@@ -148,6 +167,11 @@ private:
     std::atomic<StageState> state_{StageState::Pending};
     std::atomic<double>     progress_{0.0};
     std::atomic<std::size_t> current_bytes_{0};
+
+    // Per-stage OOM retry state (see retriable() / take_or_cached). input_cache_ holds
+    // inputs so an in-place re-run reuses them; oom_attempts_ bounds the retries.
+    std::unordered_map<int, torch::Tensor> input_cache_;
+    int oom_attempts_ = 0;
 
     mutable std::mutex mu_;   // protects error_
     std::string        error_;

@@ -1443,6 +1443,9 @@ public:
         declare_output({kSlotAnimaXFinal, consumers});
     }
     StageRole role() const override { return StageRole::Denoise; }
+    // OOM-retriable: run() takes inputs via take_or_cached, so the runner can re-run
+    // this stage in place after a hard-evict instead of failing + re-running the DAG.
+    bool retriable() const override { return true; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
@@ -1460,13 +1463,13 @@ private:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(g, req);
         foxburrow::AnimaPipeline::TextCond cond;
-        cond.qh_pos  = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
-        cond.qh_neg  = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
-        cond.t5_pos  = bus.take(inputs()[2].producer_stage_id, inputs()[2].slot, g.device());
-        cond.t5_neg  = bus.take(inputs()[3].producer_stage_id, inputs()[3].slot, g.device());
-        cond.t5w_pos = bus.take(inputs()[4].producer_stage_id, inputs()[4].slot, g.device());
-        cond.t5w_neg = bus.take(inputs()[5].producer_stage_id, inputs()[5].slot, g.device());
-        auto x_init = bus.take(inputs()[6].producer_stage_id, inputs()[6].slot, g.device());
+        cond.qh_pos  = take_or_cached(bus, 0, g.device());
+        cond.qh_neg  = take_or_cached(bus, 1, g.device());
+        cond.t5_pos  = take_or_cached(bus, 2, g.device());
+        cond.t5_neg  = take_or_cached(bus, 3, g.device());
+        cond.t5w_pos = take_or_cached(bus, 4, g.device());
+        cond.t5w_neg = take_or_cached(bus, 5, g.device());
+        auto x_init  = take_or_cached(bus, 6, g.device());
         auto x_final = pipe->stage_dit_sample(req, cond, x_init);
         bus.publish(id(), kSlotAnimaXFinal, std::move(x_final), g.device());
         set_state(StageState::Done);
@@ -1631,6 +1634,9 @@ public:
         declare_output({kSlotAnimaXFinalHr, consumers});
     }
     StageRole role() const override { return StageRole::Denoise; }
+    // OOM-retriable: run() takes inputs via take_or_cached, so the runner can re-run
+    // this stage in place after a hard-evict instead of failing + re-running the DAG.
+    bool retriable() const override { return true; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, hr_w_))
              * static_cast<std::size_t>(std::max(0, hr_h_));
@@ -1654,13 +1660,13 @@ private:
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(g, req);
         foxburrow::AnimaPipeline::TextCond cond;
-        cond.qh_pos  = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
-        cond.qh_neg  = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
-        cond.t5_pos  = bus.take(inputs()[2].producer_stage_id, inputs()[2].slot, g.device());
-        cond.t5_neg  = bus.take(inputs()[3].producer_stage_id, inputs()[3].slot, g.device());
-        cond.t5w_pos = bus.take(inputs()[4].producer_stage_id, inputs()[4].slot, g.device());
-        cond.t5w_neg = bus.take(inputs()[5].producer_stage_id, inputs()[5].slot, g.device());
-        auto x_hr_init = bus.take(inputs()[6].producer_stage_id, inputs()[6].slot, g.device());
+        cond.qh_pos  = take_or_cached(bus, 0, g.device());
+        cond.qh_neg  = take_or_cached(bus, 1, g.device());
+        cond.t5_pos  = take_or_cached(bus, 2, g.device());
+        cond.t5_neg  = take_or_cached(bus, 3, g.device());
+        cond.t5w_pos = take_or_cached(bus, 4, g.device());
+        cond.t5w_neg = take_or_cached(bus, 5, g.device());
+        auto x_hr_init = take_or_cached(bus, 6, g.device());
         auto x_final = pipe->stage_dit_sample_hires(req, cond, x_hr_init);
         bus.publish(id(), kSlotAnimaXFinalHr, std::move(x_final), g.device());
         set_state(StageState::Done);

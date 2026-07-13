@@ -172,6 +172,12 @@ void GpuRunner::loop() {
                 const std::int64_t t0_wall = foxburrow::now_utc_ms();
                 const auto t0 = std::chrono::steady_clock::now();
                 stage.run(gpu_, bus_);
+                // Success: the stage published its outputs and no longer needs its
+                // inputs — release the take_or_cached() retry cache now so the retained
+                // input tensors are freed (an OOM BEFORE this point leaves the cache
+                // intact so the in-place retry can reuse it). No-op for stages that
+                // never cached (non-retriable stages take the bus directly).
+                stage.clear_input_cache();
                 const auto t1 = std::chrono::steady_clock::now();
                 const std::int64_t t1_wall = foxburrow::now_utc_ms();
                 const double dur_ms =
@@ -256,14 +262,16 @@ void GpuRunner::loop() {
                     c10::cuda::CUDAGuard g(gpu_.device());
                     c10::cuda::CUDACachingAllocator::emptyCache();
                 }
-                // In-place retry is safe ONLY for atomic Jobs: their run() is
-                // self-contained and idempotent. A Stage's run() re-take()s its
-                // StageBus inputs, but the first attempt already CONSUMED them
-                // (take() moves the tensor out on the last consumer), so a
-                // re-run reads an undefined tensor ("Expected a proper Tensor
-                // but got None"). For a stage we still hard-evicted above to
-                // free the card; fail it with the OOM error so the bot re-queues
-                // a FRESH job run that fits on the now-cleared card.
+                // In-place retry after the hard-evict. Safe for atomic Jobs (their
+                // run() is self-contained/idempotent) AND for RETRIABLE stages: those
+                // take their inputs via take_or_cached(), which stashed the tensors on
+                // the first attempt, so the re-run reuses the cache instead of re-taking
+                // a now-consumed bus slot. This retries JUST this stage on the cleared
+                // card rather than failing the whole job + re-running every producer.
+                // A NON-retriable stage still can't retry (its run() would re-take an
+                // undefined tensor), so we fail it and the bot re-queues a fresh job.
+                constexpr int kStageOomRetryCap = 2;
+                std::shared_ptr<Stage>* sp = std::get_if<std::shared_ptr<Stage>>(&w);
                 if (std::get_if<std::shared_ptr<Job>>(&w) != nullptr) {
                     spdlog::warn("[gpu-{}] OOM — hard-evicted everything except the "
                                  "current model ({:.0f} MiB freed) and retrying",
@@ -275,10 +283,27 @@ void GpuRunner::loop() {
                         spdlog::error("[gpu-{}] runner: work failed even after hard "
                                       "evict + retry: {}", gpu_.index(), e2.what());
                     }
+                } else if (sp && (*sp)->retriable()
+                           && (*sp)->oom_attempts() < kStageOomRetryCap) {
+                    (*sp)->note_oom_attempt();
+                    spdlog::warn("[gpu-{}] OOM on retriable stage {} — hard-evicted "
+                                 "({:.0f} MiB freed), retrying IN PLACE with cached "
+                                 "inputs (attempt {}/{}); the job is NOT re-run",
+                                 gpu_.index(), (*sp)->op_tag(), freed / (1024.0 * 1024.0),
+                                 (*sp)->oom_attempts(), kStageOomRetryCap);
+                    try {
+                        run_and_finish();
+                        recovered = true;
+                    } catch (const std::exception& e2) {
+                        spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
+                                     "failing so the job re-runs fresh",
+                                     gpu_.index(), (*sp)->op_tag(),
+                                     (*sp)->oom_attempts(), e2.what());
+                    }
                 } else {
                     spdlog::warn("[gpu-{}] OOM on stage — hard-evicted ({:.0f} MiB "
-                                 "freed); not retrying in place (StageBus inputs "
-                                 "are consumed) — failing so the job re-runs fresh",
+                                 "freed); not retrying in place — failing so the job "
+                                 "re-runs fresh",
                                  gpu_.index(), freed / (1024.0 * 1024.0));
                 }
             }

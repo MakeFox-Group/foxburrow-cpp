@@ -257,7 +257,9 @@ void GpuRunner::loop() {
                         for (const auto& s : reg->snapshot())
                             if (s.label == cur) keep.insert(s.token);
                     }
+                    reg->log_vram_breakdown("OOM-pre-teardown");   // DIAG: untracked-VRAM hunt
                     freed = reg->hard_teardown(keep);   // evict all-but-current + emptyCache
+                    reg->log_vram_breakdown("OOM-post-teardown");  // what hard_teardown could NOT free
                 } else {
                     c10::cuda::CUDAGuard g(gpu_.device());
                     c10::cuda::CUDACachingAllocator::emptyCache();

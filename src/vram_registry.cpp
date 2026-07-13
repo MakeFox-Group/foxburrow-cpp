@@ -1215,6 +1215,39 @@ std::size_t VRAMRegistry::reclaimable_bytes() const {
     return honest_free + evictable_resident;
 }
 
+void VRAMRegistry::log_vram_breakdown(const std::string& label) const {
+    if (!device_.is_cuda()) return;
+    const PoolLive    pl        = device_pool_live_bytes(device_);        // pool=reserved, live=allocated
+    const std::size_t tracked   = bytes_resident();
+    const std::size_t drv_free  = device_free_phys(device_);
+    const std::size_t phys_used = (card_total_ > drv_free) ? (card_total_ - drv_free) : 0;
+    constexpr double  M         = 1024.0 * 1024.0;
+    const long untracked_live = static_cast<long>(pl.live) - static_cast<long>(tracked);
+    const long off_pool       = static_cast<long>(phys_used) - static_cast<long>(pl.pool);
+    spdlog::warn("[{}] VRAM-DIAG [{}]: phys_used={:.0f} reserved={:.0f} live={:.0f} tracked={:.0f}"
+                 " | UNTRACKED-live={:.0f} off-pool={:.0f} MiB",
+                 device_.str(), label, phys_used / M, pl.pool / M, pl.live / M, tracked / M,
+                 untracked_live / M, off_pool / M);
+    // Largest ALLOCATED segments (default pool) — a big untracked segment ≈ a leaked model.
+    namespace cca = c10::cuda::CUDACachingAllocator;
+    try {
+        auto snap = cca::snapshot(/*mempool_id=*/{0, 0}, /*include_traces=*/false);
+        std::vector<std::size_t> alloc_segs;
+        for (const auto& s : snap.segments) {
+            if (s.device != static_cast<c10::DeviceIndex>(device_.index())) continue;
+            if (s.allocated_size > 0) alloc_segs.push_back(s.allocated_size);
+        }
+        std::sort(alloc_segs.rbegin(), alloc_segs.rend());
+        std::string top;
+        for (std::size_t i = 0; i < alloc_segs.size() && i < 12; ++i)
+            top += " " + std::to_string(static_cast<long>(alloc_segs[i] / M));
+        spdlog::warn("[{}] VRAM-DIAG [{}]: {} allocated segments; top MiB:{}",
+                     device_.str(), label, alloc_segs.size(), top);
+    } catch (const std::exception& e) {
+        spdlog::warn("[{}] VRAM-DIAG [{}]: snapshot failed: {}", device_.str(), label, e.what());
+    }
+}
+
 void VRAMRegistry::reserve_pinned_workspace(std::size_t bytes) {
     std::unique_lock lk(mu_);
     if (bytes <= pinned_workspace_bytes_) return;   // keep the max

@@ -344,6 +344,11 @@ public:
     // Current resident-byte total (sum of all entries on this device).
     std::size_t bytes_resident() const;
 
+    // DIAGNOSTIC: log the caching-allocator reserved(pool)/allocated(live) vs the registry's
+    // tracked bytes, the derived UNTRACKED-live + off-pool amounts, and the largest allocated
+    // segments — to hunt VRAM the ledger can't see (the enhance/2048² OOM-on-a-roomy-card).
+    void log_vram_breakdown(const std::string& label) const;
+
     // Generic single-cache locality: bytes of an entry matching the given
     // (family, label) — used for upscalers/taggers/bgremovers where each
     // request asks for exactly one model. Returns 0 if not found.

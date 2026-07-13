@@ -4316,6 +4316,13 @@ void handle_one_request(
                     gpus.push_back(std::move(g));
                 }
                 out["gpus"] = std::move(gpus);
+                // PCIe topology: the full CPU→GPU chain per card (every bridge/switch hop),
+                // the real bandwidth bottleneck, and shared-uplink contention groups — the
+                // burrow's detected fabric, exposed for the bot + a future visualizer.
+                try {
+                    out["pcie_topology"] = nlohmann::json::parse(
+                        foxburrow::PcieTopology::instance().to_json());
+                } catch (...) { /* best-effort; omit if the topology is unavailable */ }
                 // Plan item #6: REST parity — expose the authoritative slot
                 // snapshot (same builder the WS status_update uses) so /status
                 // is honest and verifiable, not just the WS path.

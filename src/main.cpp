@@ -766,22 +766,49 @@ int main(int argc, char** argv) {
         // throughput samples from component loads (§7.6.4) calibrate it thereafter.
         {
             int width = 16, gen = 3;
+            std::string bdf;
             nvmlDevice_t ndev{};
             if (nvmlDeviceGetHandleByUUID(g.uuid().c_str(), &ndev) == NVML_SUCCESS) {
                 unsigned int w = 0, ge = 0;
                 if (nvmlDeviceGetMaxPcieLinkWidth(ndev, &w) == NVML_SUCCESS && w) width = static_cast<int>(w);
                 if (nvmlDeviceGetMaxPcieLinkGeneration(ndev, &ge) == NVML_SUCCESS && ge) gen = static_cast<int>(ge);
+                nvmlPciInfo_t pci{};
+                if (nvmlDeviceGetPciInfo(ndev, &pci) == NVML_SUCCESS) {
+                    bdf = pci.busIdLegacy;   // "0000:86:00.0" — matches sysfs (lowercase)
+                    for (auto& ch : bdf) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
             }
             // §P.2.1 / GPU-id-resolution: register under the GPU's CUDA DEVICE index
             // (g.device().index()) — the SAME key every switch_of()/leaf_ceiling_bpms()
             // query uses — NOT the enumeration position i. On a partially-enabled box the
             // Gpus collection position i != the device index, so keying by i silently lost
-            // the topology (switch_of fell back to default Gen3 x16 + per-GPU switch id =
-            // no upstream-contention grouping). Identical to i when every card is enabled.
+            // the topology. Identical to i when every card is enabled.
             const int cuda_idx = g.device().index();
             const int sw = g.cpu_numa_node() >= 0 ? g.cpu_numa_node() : cuda_idx;
-            foxburrow::PcieTopology::instance().register_gpu(cuda_idx, width, gen, sw);
-            spdlog::info("[pcie-topo] cuda:{} link x{} gen{} switch={}", cuda_idx, width, gen, sw);
+            // Seed the legacy leaf + NUMA proxy (fallback), then walk the FULL sysfs PCIe
+            // chain — every bridge/switch hop up to the root complex — so a narrow shared
+            // switch uplink (prod: 3-4 GPUs behind one x8) becomes the real CPU↔GPU
+            // bottleneck + a contention group, not the GPU's x16 leaf link.
+            auto& topo = foxburrow::PcieTopology::instance();
+            topo.register_gpu(cuda_idx, width, gen, sw);
+            if (!bdf.empty()) topo.register_chain(cuda_idx, bdf);
+            const auto chain = topo.chain(cuda_idx);
+            if (chain.detected) {
+                std::string hops;
+                for (const auto& h : chain.hops) {
+                    if (!hops.empty()) hops += " -> ";
+                    hops += (h.is_bridge ? "sw:" : "gpu:") + h.bdf
+                          + " x" + std::to_string(h.width) + "/gen" + std::to_string(h.gen);
+                }
+                spdlog::info("[pcie-topo] cuda:{} [{}] bottleneck x{} gen{} ({:.2f} GB/s) "
+                             "switch={} contention={}",
+                             cuda_idx, hops, chain.bottleneck_width, chain.bottleneck_gen,
+                             chain.bottleneck_width * foxburrow::pcie_lane_gbps(chain.bottleneck_gen),
+                             topo.switch_of(cuda_idx), topo.contention_group_size(cuda_idx));
+            } else {
+                spdlog::info("[pcie-topo] cuda:{} sysfs walk unavailable (bdf='{}') — using "
+                             "NVML leaf x{} gen{} switch={}", cuda_idx, bdf, width, gen, sw);
+            }
         }
         const std::size_t cudnn_ws_bytes = static_cast<std::size_t>(
             ini.defaults.cudnn_workspace_mib) * 1024ULL * 1024ULL;

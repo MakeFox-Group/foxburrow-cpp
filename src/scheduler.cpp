@@ -39,18 +39,30 @@ bool gpu_op_allowed(int gpu_index, const std::string& op_tag) {
 
 namespace {
 
-// Approximate PCIe Gen3 x8 effective: 5.7 GB/s. Cross-NUMA inter-
-// socket H2D: ~3-4 GB/s. Matches the cost-model constants from
-// eviction_planner::estimate_reload_ms — keep consistent.
-constexpr double kPcieGbps          = 5.7;
-constexpr double kCrossNumaGbps     = 3.5;
-constexpr double kPerTransferFixedMs = 5.0;
+// The fleet's MEASURED PCIe Gen3 x16 ceiling (5.7 GB/s) — used as the real/theoretical
+// efficiency factor applied to the sysfs topology bottleneck, so a narrow shared switch
+// uplink (e.g. an x8 up to the root) costs ~2x an x16 leaf at real sustained rates, not
+// the theoretical 15.75. Cross-NUMA inter-socket H2D is slower still. Matches the
+// cost-model constants in eviction_planner::estimate_reload_ms — keep consistent.
+constexpr double kPcieGbps            = 5.7;
+constexpr double kCrossNumaGbps       = 3.5;
+constexpr double kPerTransferFixedMs  = 5.0;
+constexpr double kPcieTheoX16Gen3Gbps = 16.0 * 0.985;   // ~15.76; kPcieGbps/this ≈ 0.36 eff.
 
-// PyTorch's CUDACachingAllocator holds reserved-but-unallocated blocks
-// (reclaimable_cache_bytes removed — placement now consults
-// VRAMRegistry::reclaimable_bytes() which uses the deterministic ledger
-// instead of the cudaMemGetInfo + getDeviceStats heuristic this helper
-// was based on.)
+// Real sustained CPU<->GPU bandwidth for a card, in GB/s, from the detected PCIe topology:
+// PcieTopology::leaf_ceiling_bpms() is the THEORETICAL bottleneck over the whole path
+// (every bridge/switch hop up to the root — a shared x8 uplink is the narrowest, not the
+// GPU's x16 leaf); we scale it to the real efficiency the fleet actually sustains. Falls
+// back to the flat kPcieGbps when the sysfs walk found no links (non-Linux / odd box).
+// Concurrent shared-uplink contention (3-4 GPUs at once) is handled separately by the
+// per-switch bandwidth ledger, which now groups GPUs by PcieTopology::switch_of() = the
+// REAL shared bridge (not the old NUMA proxy), so its demand-summing is topology-correct.
+double card_pcie_gbps(int gpu_index) {
+    const double theo_gbps =
+        PcieTopology::instance().leaf_ceiling_bpms(gpu_index) * 1000.0 / 1e9;  // bytes/ms → GB/s
+    const double gbps = theo_gbps * (kPcieGbps / kPcieTheoX16Gen3Gbps);
+    return gbps > 0.05 ? gbps : kPcieGbps;
+}
 
 double transfer_ms(int source_gpu, int target_gpu,
                    std::size_t bytes,
@@ -59,16 +71,19 @@ double transfer_ms(int source_gpu, int target_gpu,
 {
     if (bytes == 0) return 0.0;
     const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
-    // Source on a peer GPU → device-to-device PCIe transfer.
-    if (source_gpu >= 0 && source_gpu != target_gpu) {
-        return kPerTransferFixedMs + gb * 1000.0 / kPcieGbps;
-    }
     // Source on the same GPU → near-free.
     if (source_gpu == target_gpu) return 0.5;
-    // Source is host pinned. NUMA-aware: ask PinnedHostCache which
-    // nodes hold a copy of `source_label`. If the target GPU's CPU-
-    // NUMA node has a local pinned copy → full PCIe speed. Else the
-    // H→D must cross the inter-socket link → cross-NUMA penalty.
+    // Source on a peer GPU → device-to-device transfer. It crosses BOTH cards' uplinks
+    // (through the shared switch, or up to the CPU and back down), so the bottleneck is
+    // the slower of the two topology paths.
+    if (source_gpu >= 0) {
+        const double bw = std::min(card_pcie_gbps(source_gpu), card_pcie_gbps(target_gpu));
+        return kPerTransferFixedMs + gb * 1000.0 / bw;
+    }
+    // Source is host pinned. Start from the target card's real topology bandwidth, then
+    // apply the cross-NUMA derate if the pinned copy sits on the wrong socket (the H→D
+    // must cross the inter-socket link).
+    double bw = card_pcie_gbps(target_gpu);
     if (!source_label.empty()) {
         const auto pin = PinnedHostCache::instance().pin_state(source_label);
         using Pin = PinnedHostCache::Pin;
@@ -77,12 +92,10 @@ double transfer_ms(int source_gpu, int target_gpu,
             const bool local = (pin == Pin::Both)
                             || (pin == Pin::N0 && target_node == 0)
                             || (pin == Pin::N1 && target_node == 1);
-            const double bw = local ? kPcieGbps : kCrossNumaGbps;
-            return kPerTransferFixedMs + gb * 1000.0 / bw;
+            if (!local) bw *= (kCrossNumaGbps / kPcieGbps);   // cross-socket link derate
         }
     }
-    // No pin info → conservatively assume local PCIe.
-    return kPerTransferFixedMs + gb * 1000.0 / kPcieGbps;
+    return kPerTransferFixedMs + gb * 1000.0 / bw;
 }
 
 double weight_load_ms(const Gpu& g, const ModelRef&,

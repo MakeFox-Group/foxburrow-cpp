@@ -203,6 +203,68 @@ static torch::Tensor anima_mask_gauss_blur(const torch::Tensor& m, double mask_b
     return mf.clamp(0.0f, 1.0f);
 }
 
+// ── inpaint_full_res ("only masked") crop helpers ──────────────────────────────────────────
+// Ported 1:1 from the SDXL pipeline (A1111 masking.py). PIL getbbox() + pad clamp on a [1,1,H,W]
+// float mask (1=repaint); x2/y2 EXCLUSIVE; false on an all-black mask.
+static bool anima_crop_region(const torch::Tensor& mask, int pad, int W, int H,
+                              int& x1, int& y1, int& x2, int& y2) {
+    auto nz = (mask.squeeze().to(torch::kCPU) > (0.5f / 255.0f));   // [H,W]
+    auto rnz = torch::nonzero(nz.any(/*dim=*/1));
+    auto cnz = torch::nonzero(nz.any(/*dim=*/0));
+    if (rnz.size(0) == 0 || cnz.size(0) == 0) return false;
+    y1 = rnz[0].item<int>();  y2 = rnz[rnz.size(0) - 1].item<int>() + 1;
+    x1 = cnz[0].item<int>();  x2 = cnz[cnz.size(0) - 1].item<int>() + 1;
+    if (pad > 0) {
+        x1 = std::max(x1 - pad, 0); y1 = std::max(y1 - pad, 0);
+        x2 = std::min(x2 + pad, W); y2 = std::min(y2 + pad, H);
+    }
+    return true;
+}
+// Grow the crop box to the processing aspect ratio (masking.expand_crop_region, verbatim).
+static void anima_expand_region(int& x1, int& y1, int& x2, int& y2,
+                                int proc_w, int proc_h, int img_w, int img_h) {
+    const double ratio_crop = double(x2 - x1) / double(y2 - y1);
+    const double ratio_proc = double(proc_w) / double(proc_h);
+    if (ratio_crop > ratio_proc) {
+        const int diff = static_cast<int>(double(x2 - x1) / ratio_proc - (y2 - y1));
+        y1 -= diff / 2; y2 += diff - diff / 2;
+        if (y2 >= img_h) { int d = y2 - img_h; y2 -= d; y1 -= d; }
+        if (y1 < 0) { y2 -= y1; y1 = 0; }
+        if (y2 >= img_h) y2 = img_h;
+    } else {
+        const int diff = static_cast<int>(double(y2 - y1) * ratio_proc - (x2 - x1));
+        x1 -= diff / 2; x2 += diff - diff / 2;
+        if (x2 >= img_w) { int d = x2 - img_w; x2 -= d; x1 -= d; }
+        if (x1 < 0) { x2 -= x1; x1 = 0; }
+        if (x2 >= img_w) x2 = img_w;
+    }
+}
+
+// Deterministic "only masked" crop box, a PURE function of req (mask + dims + padding) so every
+// stage — init_latent, dit_sample, vae_decode paste-back — recomputes the SAME box independently
+// (no cross-stage threading needed, cross-GPU-safe). full_res=false ⇒ whole-frame inpaint.
+struct AnimaInpaintBox { bool full_res = false; int x1 = 0, y1 = 0, x2 = 0, y2 = 0; };
+static AnimaInpaintBox anima_inpaint_box(const GenerateParams& req, int procW, int procH) {
+    AnimaInpaintBox b;
+    if (req.init_image.empty() || req.init_mask.empty() || !req.inpaint_full_res) return b;
+    const int W = procW, H = procH;
+    auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
+    if (mh.size(2) >= 3) mh = mh.slice(2, 0, 1).contiguous();
+    if (mh.size(0) != H || mh.size(1) != W)
+        mh = lanczos_resize_u8(mh.expand({mh.size(0), mh.size(1), 3}).contiguous(), H, W)
+                 .slice(2, 0, 1).contiguous();
+    auto m = mh.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1}).contiguous()
+               .unsqueeze(0);   // [1,1,H,W] 1=repaint (CPU)
+    if (req.mask_invert) m = (1.0 - m);
+    if (req.mask_blur > 0) m = anima_mask_gauss_blur(m, static_cast<double>(req.mask_blur));
+    int x1, y1, x2, y2;
+    if (!anima_crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) return b;
+    anima_expand_region(x1, y1, x2, y2, /*proc*/ W, H, /*img*/ W, H);
+    if (x2 - x1 < 8 || y2 - y1 < 8) return b;   // degenerate box → fall back to whole-frame
+    b.full_res = true; b.x1 = x1; b.y1 = y1; b.x2 = x2; b.y2 = y2;
+    return b;
+}
+
 // Generic resident load: copy every named parameter from `file` (under `prefix`)
 // into GPU storage of `dtype`; non-float tensors keep their file dtype. Buffers
 // (rope tables etc. are computed, not stored) are only copied if present.
@@ -671,6 +733,12 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     const int Himg = Hlat * 8, Wimg = Wlat * 8;
     if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
         img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
+    // Inpaint "only masked" (inpaint_full_res): crop to the mask box and upscale the crop to fill the
+    // canvas, so the masked region is denoised at FULL resolution. The paste-back (vae_decode)
+    // recomputes the same box and composites the result into the original. No-op for whole-frame.
+    if (auto box = anima_inpaint_box(req, Wimg, Himg); box.full_res)
+        img_hwc = lanczos_resize_u8(
+            img_hwc.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
     auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
                        .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
 
@@ -804,6 +872,13 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         else if (img_hwc.size(2) == 1) img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
         if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
             img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
+        // Inpaint "only masked" (inpaint_full_res): crop the image AND mask to the SAME box, upscaled
+        // to the canvas, so z0 + the keep mask match the cropped latent the sampler denoises. The
+        // paste-back (stage_vae_decode) recomputes the same box and composites back. No-op whole-frame.
+        const auto box = anima_inpaint_box(req, Wimg, Himg);
+        if (box.full_res)
+            img_hwc = lanczos_resize_u8(
+                img_hwc.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
         auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
                            .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
         inpaint_z0 = encode_image_to_latent(img_pm1, "inpaint_vae_encode");   // [1,16,Hlat,Wlat]
@@ -812,6 +887,9 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
         if (mh.size(0) != Himg || mh.size(1) != Wimg)
             mh = lanczos_resize_u8(mh, Himg, Wimg);
+        if (box.full_res)
+            mh = lanczos_resize_u8(
+                mh.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
         auto repaint = mh.to(torch::kFloat32).div_(255.0f)
                          .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);  // [1,1,Himg,Wimg]
         if (req.mask_blur > 0)
@@ -1275,7 +1353,7 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     return (z.to(torch::kFloat32) - mean) / std;   // [1,16,Himg/8,Wimg/8]
 }
 
-torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& /*req*/,
+torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
                                               const torch::Tensor& x_final) {
     torch::NoGradGuard ng;
     auto& vae = load_vae();
@@ -1312,7 +1390,39 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& /*req*/,
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
     auto std  = torch::tensor(kLatStd, opt).reshape({1, 16, 1, 1});
     auto z_vae = x_final.to(torch::kFloat32) * std + mean;   // Wan21 process_out
-    return tiled_vae_decode(vae, z_vae, tile, /*overlap=*/8, dec_tile_batch);   // [1,3,H,W] ~[-1,1]
+    auto decoded = tiled_vae_decode(vae, z_vae, tile, /*overlap=*/8, dec_tile_batch);  // [1,3,H,W] ~[-1,1]
+
+    // Inpaint "only masked" paste-back (SDXL apply_overlay parity): whole-frame inpaint already
+    // composites in the latent, but full_res processed just the mask box upscaled to the canvas —
+    // uncrop the result back into the original at the box and feather-composite so the unmasked
+    // region stays byte-exact original. No-op for whole-frame / non-inpaint (box.full_res == false).
+    const int Himg = Hlat * 8, Wimg = Wlat * 8;
+    if (auto box = anima_inpaint_box(req, Wimg, Himg); box.full_res) {
+        namespace F = torch::nn::functional;
+        auto dev = impl_->device;
+        auto oh = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
+        if (oh.size(2) == 4)      oh = oh.slice(2, 0, 3).contiguous();
+        else if (oh.size(2) == 1) oh = oh.expand({oh.size(0), oh.size(1), 3}).contiguous();
+        if (oh.size(0) != Himg || oh.size(1) != Wimg) oh = lanczos_resize_u8(oh, Himg, Wimg);
+        auto orig = oh.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+                      .permute({2, 0, 1}).contiguous().unsqueeze(0).to(dev);   // [1,3,Himg,Wimg] [-1,1]
+        auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
+        if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
+        if (mh.size(0) != Himg || mh.size(1) != Wimg) mh = lanczos_resize_u8(mh, Himg, Wimg);
+        auto overlay = mh.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1}).contiguous()
+                         .unsqueeze(0).to(dev);   // [1,1,Himg,Wimg] 1=repaint
+        if (req.mask_invert) overlay = (1.0 - overlay);
+        if (req.mask_blur > 0) overlay = anima_mask_gauss_blur(overlay, static_cast<double>(req.mask_blur));
+        overlay = overlay.clamp(0.0f, 1.0f);
+        const int64_t bw = box.x2 - box.x1, bh = box.y2 - box.y1;
+        auto patch = F::interpolate(decoded.to(torch::kFloat32),
+                         F::InterpolateFuncOptions().size(std::vector<int64_t>{bh, bw})
+                             .mode(torch::kBicubic).align_corners(false)).clamp(-1.0f, 1.0f);
+        auto pasted = orig.clone();
+        pasted.slice(2, box.y1, box.y2).slice(3, box.x1, box.x2).copy_(patch);
+        decoded = orig * (1.0 - overlay) + pasted * overlay;   // unmasked → exact original
+    }
+    return decoded;   // [1,3,H,W] ~[-1,1]
 }
 
 GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,

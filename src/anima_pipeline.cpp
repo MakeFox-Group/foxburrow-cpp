@@ -37,6 +37,7 @@
 #include "foxburrow/regional.hpp"                // regional prompting (ADDCOL/ADDROW, attn mode)
 #include "foxburrow/tiled_vae.hpp"               // tiled_vae_decode / tiled_vae_encode_mean (Wan/Qwen)
 #include "foxburrow/vae_tile_selector.hpp"       // pick_vae_tile_encode/decode — cost-scored, driver-truth
+#include "foxburrow/fbcache.hpp"                 // First-Block-Cache — per-gen DiT block-skip acceleration
 #include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
 #include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
 
@@ -845,6 +846,16 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         return !(e && (*e == '0' || *e == 'f' || *e == 'F'));   // default ON
     }();
     constexpr double kCfgLo = 0.15, kCfgHi = 0.75;
+
+    // First-Block-Cache: per-gen block-skip acceleration. Enabled only on the plain path —
+    // composable runs N sub-forwards and regional masks the cross-attn, both of which break the
+    // single-trajectory residual assumption the cache relies on. The lambda sets branch (cond/
+    // uncond) + step per forward; the DiT reads the active cache via the thread-local scope below.
+    foxburrow::FBCache fbc = foxburrow::make_fbcache_from_env();
+    const bool use_fbcache = foxburrow::fbcache_enabled() && !composable && !regional;
+    fbc.active      = use_fbcache;
+    fbc.total_steps = Nsig - 1;
+
     // Flow-match denoiser: DiT velocity (CFG-combined) → x0 estimate. multiplier=1.0
     // means the DiT is fed t == sigma directly.
     DenoiseFn denoise = [&](const torch::Tensor& xt, double sigma) -> torch::Tensor {
@@ -885,12 +896,14 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
             }
         } else {
             if (regional) rstate.active = true;   // cond forward → per-region masked cross-attn
+            fbc.branch = 0; fbc.step = idx;        // FBCache: cond trajectory
             v_c = dit->forward(xt, s, *qhp, *t5p, *twp);
         }
         const bool apply_cfg = guided && (!cfg_interval || (frac >= kCfgLo && frac <= kCfgHi));
         torch::Tensor v;
         if (apply_cfg) {
             if (regional) rstate.active = false;  // uncond → single-negative (non-regional) cross-attn
+            fbc.branch = 1; fbc.step = idx;       // FBCache: uncond trajectory (separate cache)
             auto v_u = dit->forward(xt, s, *qhn, *t5n, *twn);
             v = v_u + cfg * (v_c - v_u);
         } else {
@@ -919,6 +932,9 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // Regional attn active for the whole denoise: the DiT cross-attn reads this thread-local
     // each forward, and the denoise lambda toggles rstate.active per cond/uncond half.
     foxburrow::RegionalScope rscope(regional ? &rstate : nullptr);
+    // FBCache active for the whole denoise on this thread (the sampler runs the denoise lambda —
+    // and thus dit->forward — synchronously here). Fresh per gen, so the cache starts empty.
+    foxburrow::FBCacheScope fbscope(use_fbcache ? &fbc : nullptr);
     torch::Tensor x_final;
     if (is_er_sde)
         x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen,

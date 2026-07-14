@@ -6,6 +6,7 @@
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/regional.hpp"    // RegionalAttnState + current_regional_state (attn-mode regional)
 #include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn kernel
+#include "foxburrow/fbcache.hpp"     // First-Block-Cache — skip blocks 1..N-1 on slow-change steps
 
 #include <spdlog/spdlog.h>
 
@@ -512,9 +513,35 @@ torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,
     torch::Tensor rc, rs;
     build_rope(Hp, Wp, device, rc, rs);                            // [L, head_dim] fp32
 
-    for (int64_t i = 0; i < static_cast<int64_t>(blocks->size()); ++i) {
-        auto blk = blocks->ptr<CosmosBlockImpl>(i);
-        tokens = blk->forward(tokens, emb, adaln_lora, context, rc, rs);
+    const int64_t n_blocks = static_cast<int64_t>(blocks->size());
+    auto* fb = foxburrow::current_fbcache();
+    if (fb && fb->active && n_blocks > 1) {
+        // First-Block-Cache: run block 0, then decide from its residual whether the rest of the
+        // stack will change enough to be worth recomputing. On a skip, reuse the cached blocks-1..N
+        // contribution; the block-0 output still evolves every step, so the reused image keeps moving.
+        auto in0 = tokens;
+        {
+            auto blk0 = blocks->ptr<CosmosBlockImpl>(0);
+            tokens = blk0->forward(tokens, emb, adaln_lora, context, rc, rs);
+        }
+        auto first_residual = tokens - in0;         // block-0 residual (change indicator)
+        auto after0 = tokens;
+        const bool skip = fb->decide_skip(first_residual);
+        if (skip) {
+            tokens = after0 + fb->cur().full_residual;   // reuse cached rest-of-stack
+        } else {
+            for (int64_t i = 1; i < n_blocks; ++i) {
+                auto blk = blocks->ptr<CosmosBlockImpl>(i);
+                tokens = blk->forward(tokens, emb, adaln_lora, context, rc, rs);
+            }
+            fb->cur().full_residual = tokens - after0;   // refresh cache (blocks 1..N-1 contribution)
+            fb->cur().has_full = true;
+        }
+    } else {
+        for (int64_t i = 0; i < n_blocks; ++i) {
+            auto blk = blocks->ptr<CosmosBlockImpl>(i);
+            tokens = blk->forward(tokens, emb, adaln_lora, context, rc, rs);
+        }
     }
 
     auto out = final_layer->forward(tokens, emb, adaln_lora);       // [B, L, 64]

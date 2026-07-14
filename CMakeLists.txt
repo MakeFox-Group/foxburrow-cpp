@@ -166,6 +166,7 @@ add_library(foxburrow_core STATIC
     src/image_ops.cpp
     src/joycaption.cpp
     src/nf4.cpp
+    src/fbcache.cpp
     src/nf4_kernel.cu
     src/sage/fused/fused.cu
     src/sage/qattn/sm89_qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.cu

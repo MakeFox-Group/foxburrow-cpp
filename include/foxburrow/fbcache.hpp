@@ -1,0 +1,83 @@
+#pragma once
+
+// First-Block-Cache (FBCache) for the Anima Cosmos DiT.
+//
+// Training-free step acceleration: at each denoise step run only block 0, then use its
+// residual (out−in) as a cheap proxy for how much the whole 28-block stack will change.
+// If block 0's residual is close to the previous computed step's (relative-L1 < threshold),
+// SKIP blocks 1..27 and reuse the cached "rest-of-stack" residual; otherwise compute all
+// blocks and refresh the cache. Calibration-free. Speed/quality is governed by `threshold`.
+//
+// State is per-CFG-branch (cond/uncond trajectories differ) and per-gen (reset each
+// run_dit_sampler). The sampler sets step/total_steps/branch before each dit->forward, the
+// DiT forward reads the active cache via the thread-local — same wiring as RegionalAttnState.
+//
+// Safety rails (velocity/flow-match DiTs drift on over-aggressive skipping): always fully
+// compute the first `warmup_steps` (high-noise, fast-changing) and the final step, and never
+// skip more than `max_consec_skips` in a row (bounds frozen-residual drift accumulation).
+
+#include <torch/torch.h>
+
+namespace foxburrow {
+
+struct FBCacheBranch {
+    torch::Tensor prev_first_residual;   // previous step's block-0 residual [B,L,D] (skip indicator)
+    torch::Tensor full_residual;         // cached blocks 1..N-1 contribution  [B,L,D] (reused on skip)
+    int  consec_skips = 0;
+    bool has_full     = false;           // full_residual populated (≥1 real compute happened)
+};
+
+class FBCache {
+public:
+    FBCache() = default;
+
+    // Config (env-overridable via make_fbcache_from_env). Defaults tuned for the ~20-30-step
+    // er_sde workload: this rectified-flow DiT's block-0 rel-L1 floor is ~0.13 at 20 steps, so
+    // 0.15 catches the flatter middle steps (~1.3× at 1024², self-regulating — complex content
+    // changes more per step ⇒ skips less). Higher step counts have a lower floor ⇒ lower threshold.
+    float threshold       = 0.15f;   // relative-L1 skip threshold; higher = more skips = faster/riskier
+    int   warmup_steps    = 4;       // always fully compute the first N steps (high-noise, fast-changing)
+    int   max_consec_skips = 2;      // never skip more than this many in a row (bounds residual staleness)
+
+    // Per-forward context, set by the sampler before each dit->forward.
+    bool active   = false;           // false ⇒ FBCache disabled (composable/regional/unsupported)
+    int  step     = 0;
+    int  total_steps = 0;
+    int  branch   = 0;               // 0 = cond, 1 = uncond
+
+    FBCacheBranch& cur() { return branches_[branch & 1]; }
+
+    // Decide whether to SKIP blocks 1..N-1 this forward. Compares first_residual_now to the
+    // branch's cached previous first-residual (relative L1), applies the warmup/last/cap rails,
+    // then ALWAYS refreshes prev_first_residual to this step's value. Updates consec_skips.
+    // Returns true ⇒ caller reuses cur().full_residual; false ⇒ caller computes + refreshes it.
+    bool decide_skip(const torch::Tensor& first_residual_now);
+
+    void reset() { branches_[0] = {}; branches_[1] = {}; }
+
+private:
+    FBCacheBranch branches_[2];
+};
+
+// Thread-local active cache (nullptr ⇒ no caching). Mirrors current_regional_state().
+FBCache* current_fbcache();
+void     set_current_fbcache(FBCache* c);
+
+// RAII: install `c` as the active cache for the scope, restore the prior on exit.
+class FBCacheScope {
+public:
+    explicit FBCacheScope(FBCache* c) : prev_(current_fbcache()) { set_current_fbcache(c); }
+    ~FBCacheScope() { set_current_fbcache(prev_); }
+    FBCacheScope(const FBCacheScope&) = delete;
+    FBCacheScope& operator=(const FBCacheScope&) = delete;
+private:
+    FBCache* prev_;
+};
+
+// Build a FBCache with config read from env (ANIMA_FBCACHE_THRESHOLD / _WARMUP / _MAXSKIP).
+FBCache make_fbcache_from_env();
+
+// Master on/off: false iff ANIMA_FBCACHE=0. Read once.
+bool fbcache_enabled();
+
+}  // namespace foxburrow

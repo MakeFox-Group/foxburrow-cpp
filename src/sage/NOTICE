@@ -1,0 +1,11 @@
+Vendored from thu-ml/SageAttention (https://github.com/thu-ml/SageAttention), Apache-2.0.
+See LICENSE in this directory.
+
+Subset imported for the Anima Cosmos DiT self-attention path (sm_89 Ada + sm_120 Blackwell):
+  csrc top-level headers, csrc/qattn/{attn_utils.cuh, qk_int_sv_f8_cuda_sm89.cuh,
+  attn_cuda_sm89.h, sm89_qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.cu},
+  csrc/fused/{fused.cu, fused.h}.
+
+Local changes: <torch/extension.h> -> <torch/torch.h> to drop the pybind/Python
+dependency (pure C++ libtorch build). sage_attention.cu is our own wrapper (not upstream)
+that ports core.py's sageattn_qk_int8_pv_fp8_cuda quant+dispatch to a plain C++ entry point.

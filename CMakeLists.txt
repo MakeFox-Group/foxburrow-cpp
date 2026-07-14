@@ -167,6 +167,9 @@ add_library(foxburrow_core STATIC
     src/joycaption.cpp
     src/nf4.cpp
     src/nf4_kernel.cu
+    src/sage/fused/fused.cu
+    src/sage/qattn/sm89_qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.cu
+    src/sage/sage_attention.cu
     src/flux2_dit.cpp
     src/flux2_vae.cpp
     src/flux2_pipeline.cpp

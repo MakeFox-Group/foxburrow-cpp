@@ -5,6 +5,7 @@
 
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/regional.hpp"    // RegionalAttnState + current_regional_state (attn-mode regional)
+#include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn kernel
 
 #include <spdlog/spdlog.h>
 
@@ -17,6 +18,16 @@
 #include <vector>
 
 namespace foxburrow {
+
+// SageAttention2++ default-ON for the Anima self-attention core; ANIMA_SAGE=0 disables
+// (kill switch + A/B benchmark toggle). Read once — the env is fixed for the process.
+static bool anima_sage_enabled() {
+    static const bool on = []{
+        const char* e = std::getenv("ANIMA_SAGE");
+        return !(e && (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N'));
+    }();
+    return on;
+}
 
 // ----------------------------------------------------------------------------
 // Free helpers
@@ -145,7 +156,19 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
     q = q.transpose(1, 2);
     k = k.transpose(1, 2);
     v = v.transpose(1, 2);
-    auto o = at::scaled_dot_product_attention(q, k, v);   // [B, H, Lq, Dh]
+    // SageAttention2++ for SELF-attention only: it's the large-sequence, unmasked half where the
+    // INT8-QK/FP8-PV kernel pays off (~15% @1024² rising to ~50% @2048² as attention's FLOP share
+    // grows). Cross-attn (short text kv, quality-sensitive) and the fp32 precision-safe path stay
+    // on bf16 SDPA; RoPE + QK-RMSNorm are already applied above so the kernel sees final q/k/v.
+    torch::Tensor o;
+    const bool self_attn = !context.defined();
+    if (self_attn && anima_sage_enabled()
+        && (q.scalar_type() == torch::kBFloat16 || q.scalar_type() == torch::kHalf)
+        && (head_dim_ == 64 || head_dim_ == 128)) {
+        o = foxburrow::sage_attn_fp8(q, k, v, /*is_causal=*/false);   // [B, H, Lq, Dh]
+    } else {
+        o = at::scaled_dot_product_attention(q, k, v);   // [B, H, Lq, Dh]
+    }
     o = o.transpose(1, 2).reshape({B, Lq, static_cast<int64_t>(n_heads_) * head_dim_});
     return out_proj->forward(o);
 }

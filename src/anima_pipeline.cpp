@@ -182,6 +182,27 @@ std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
                                      /*truncate=*/true);
 }
 
+// Separable Gaussian blur over H,W of a [1,1,H,W] mask (replicate-padded), for the inpaint
+// mask_blur (Forge parity — feathers the mask edge). sigma is in pixels; mask_blur is the radius.
+static torch::Tensor anima_mask_gauss_blur(const torch::Tensor& m, double mask_blur) {
+    const double sigma = std::max(0.0, mask_blur) * 0.5;   // Forge: sigma ≈ blur/2
+    int radius = static_cast<int>(std::ceil(3.0 * sigma));
+    radius = std::min(radius, static_cast<int>(std::min(m.size(2), m.size(3))) - 1);
+    if (radius < 1 || sigma <= 0.0) return m;
+    const int k = 2 * radius + 1;
+    auto idx = torch::arange(-radius, radius + 1,
+                             torch::TensorOptions().dtype(torch::kFloat32).device(m.device()));
+    auto g = torch::exp(-(idx * idx) / (2.0 * sigma * sigma));
+    g = g / g.sum();
+    namespace F = torch::nn::functional;
+    auto mf = m.to(torch::kFloat32);
+    mf = F::conv2d(F::pad(mf, F::PadFuncOptions({0, 0, radius, radius}).mode(torch::kReplicate)),
+                   g.view({1, 1, k, 1}));
+    mf = F::conv2d(F::pad(mf, F::PadFuncOptions({radius, radius, 0, 0}).mode(torch::kReplicate)),
+                   g.view({1, 1, 1, k}));
+    return mf.clamp(0.0f, 1.0f);
+}
+
 // Generic resident load: copy every named parameter from `file` (under `prefix`)
 // into GPU storage of `dtype`; non-float tensors keep their file dtype. Buffers
 // (rope tables etc. are computed, not stored) are only copied if present.
@@ -766,6 +787,49 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         spdlog::info("[anima] composable AND: {} subprompt(s)", composable_pos.size());
     }
 
+    // ── Inpaint (SDXL parity) ─────────────────────────────────────────────────────────
+    // A mask turns this into a masked img2img: lock the UNMASKED region to the ORIGINAL latent and
+    // regenerate ONLY the masked region. Prep here — before the DiT-activation reserve below, while
+    // the VAE can still load — z0 = clean VAE-encode of the source, keep = 1 where the mask preserves.
+    // Two blends per denoise step then apply it (mirrors SDXL's CFGDenoiser): see the denoise lambda.
+    const bool inpaint_active = !req.init_mask.empty() && !req.init_image.empty();
+    torch::Tensor inpaint_z0, inpaint_keep;   // keep [1,1,Hlat,Wlat]: 1=preserve original, 0=repaint
+    if (inpaint_active) {
+        const int Hlat = static_cast<int>(x_init.size(2)), Wlat = static_cast<int>(x_init.size(3));
+        const int Himg = Hlat * 8, Wimg = Wlat * 8;
+        // z0: same decode→resize→[-1,1]→tiled-encode→normalize as stage_init_latent (re-encoded here
+        // because the CLEAN latent isn't threaded through the noised x_init — inpaint is the cold path).
+        auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
+        if (img_hwc.size(2) == 4)      img_hwc = img_hwc.slice(2, 0, 3).contiguous();
+        else if (img_hwc.size(2) == 1) img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
+        if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
+            img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
+        auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
+                           .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
+        inpaint_z0 = encode_image_to_latent(img_pm1, "inpaint_vae_encode");   // [1,16,Hlat,Wlat]
+        // Mask → repaint prob (white=1=repaint) → feather-blur → bicubic to latent → keep = 1 - repaint.
+        auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
+        if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
+        if (mh.size(0) != Himg || mh.size(1) != Wimg)
+            mh = lanczos_resize_u8(mh, Himg, Wimg);
+        auto repaint = mh.to(torch::kFloat32).div_(255.0f)
+                         .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);  // [1,1,Himg,Wimg]
+        if (req.mask_blur > 0)
+            repaint = anima_mask_gauss_blur(repaint, static_cast<double>(req.mask_blur));
+        auto latmask = torch::nn::functional::interpolate(repaint,
+                           torch::nn::functional::InterpolateFuncOptions()
+                               .size(std::vector<int64_t>{Hlat, Wlat})
+                               .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f);
+        inpaint_keep = (1.0 - latmask).to(impl_->device, inpaint_z0.dtype()).contiguous();
+        inpaint_z0   = inpaint_z0.to(inpaint_keep.dtype());
+        spdlog::info("[anima] inpaint: mask→latent {}x{} (mask_blur={}, soft={})",
+                     Hlat, Wlat, req.mask_blur, req.soft_inpainting);
+    }
+    // Dedicated RNG for the per-step keep-region re-injection, kept independent of the sampler RNG so
+    // it can't perturb sampler-noise reproducibility. Seed offset keeps the two streams apart.
+    const int64_t inpaint_seed = (req.seed == -1 ? 0x51A7 : req.seed) ^ 0x1717;
+    auto inpaint_gen = make_job_generator(impl_->device, static_cast<uint64_t>(inpaint_seed));
+
     // Per-stage check-and-evict: reserve the DiT-sample activation working set, keeping THIS job's
     // components (the swapped-in variant is active; the outgoing clean/variant DiT released above is
     // the natural LRU victim). Evicts only if it doesn't already fit; fails cleanly if it truly can't.
@@ -853,6 +917,34 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     fbc.active      = use_fbcache;
     fbc.total_steps = Nsig - 1;
 
+    // Inpaint post-blend (SDXL apply_inpaint_blend parity): lock the KEEP region to the clean
+    // original z0; the masked region keeps the freshly-denoised x0. Binary (Forge default) or the
+    // magnitude-preserving soft blend. inpaint_keep is the KEEP mask, so repaint = 1 - keep.
+    auto apply_inpaint_blend = [&](const torch::Tensor& denoised, double sigma) -> torch::Tensor {
+        if (!inpaint_active) return denoised;
+        if (!req.soft_inpainting)
+            return denoised * (1.0 - inpaint_keep) + inpaint_z0 * inpaint_keep;
+        // Soft: modified_nmask = repaint^(σ^power · scale); Forge soft_inpainting latent_blend with
+        // per-pixel magnitude preservation across channels (detail preservation).
+        const double soft_power  = std::max(0.0, static_cast<double>(req.soft_mask_blend_power));
+        const double soft_scale  = std::max(0.0, static_cast<double>(req.soft_mask_blend_scale));
+        const double soft_detail = std::max(0.01, static_cast<double>(req.soft_inpaint_detail_preservation));
+        const double exponent = std::pow(std::max(sigma, 0.0), soft_power) * soft_scale;
+        auto t      = (1.0 - inpaint_keep).pow(exponent);   // modified_nmask = repaint^e
+        auto one_t  = 1.0 - t;
+        auto image_interp = inpaint_z0 * one_t + denoised * t;   // a·(1-t) + b·t
+        auto a_f64 = inpaint_z0.to(torch::kFloat64);
+        auto b_f64 = denoised.to(torch::kFloat64);
+        auto t_64 = t.to(torch::kFloat64), one_t_64 = 1.0 - t_64;
+        auto eps_t = torch::tensor(1.0e-5, a_f64.options());
+        auto current_mag = image_interp.to(torch::kFloat64).norm(2, {1}, /*keepdim=*/true).add(eps_t);
+        auto a_mag = a_f64.norm(2, {1}, /*keepdim=*/true).pow(soft_detail) * one_t_64;
+        auto b_mag = b_f64.norm(2, {1}, /*keepdim=*/true).pow(soft_detail) * t_64;
+        auto desired_mag = (a_mag + b_mag).pow(1.0 / soft_detail);
+        auto scale_t = (desired_mag / current_mag).to(image_interp.dtype());
+        return image_interp * scale_t;
+    };
+
     // Flow-match denoiser: DiT velocity (CFG-combined) → x0 estimate. multiplier=1.0
     // means the DiT is fed t == sigma directly.
     DenoiseFn denoise = [&](const torch::Tensor& xt, double sigma) -> torch::Tensor {
@@ -884,29 +976,40 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
             const int step1 = idx + 1;
             for (auto& e : neg_conds) if (step1 <= e.first) { qhn = &e.second.qh; t5n = &e.second.t5; twn = &e.second.t5w; break; }
         }
+        // Inpaint pre-blend: re-inject the noised ORIGINAL into the keep region so the DiT always sees
+        // a correctly-noised original around the mask instead of a freely-drifted latent (SDXL
+        // CFGDenoiser parity). RF forward at this sigma: (1-σ)·z0 + σ·noise. Non-inpaint: x_eff aliases
+        // xt (ref-count only, no copy, no behaviour change).
+        torch::Tensor x_eff = xt;
+        if (inpaint_active) {
+            auto noise  = at::randn(inpaint_z0.sizes(), inpaint_gen, inpaint_z0.options());
+            auto noised = inpaint_z0 * (1.0 - sigma) + noise * sigma;
+            x_eff = xt * (1.0 - inpaint_keep) + noised * inpaint_keep;
+        }
         torch::Tensor v_c;
         if (composable) {
             // AND: a full DiT forward per subprompt, velocities blended by normalized weight.
             for (auto& c : composable_pos) {
-                auto vi = dit->forward(xt, s, c.second.qh, c.second.t5, c.second.t5w);
+                auto vi = dit->forward(x_eff, s, c.second.qh, c.second.t5, c.second.t5w);
                 v_c = v_c.defined() ? v_c + c.first * vi : c.first * vi;
             }
         } else {
             if (regional) rstate.active = true;   // cond forward → per-region masked cross-attn
             fbc.branch = 0; fbc.step = idx;        // FBCache: cond trajectory
-            v_c = dit->forward(xt, s, *qhp, *t5p, *twp);
+            v_c = dit->forward(x_eff, s, *qhp, *t5p, *twp);
         }
         const bool apply_cfg = guided && (!cfg_interval || (frac >= kCfgLo && frac <= kCfgHi));
         torch::Tensor v;
         if (apply_cfg) {
             if (regional) rstate.active = false;  // uncond → single-negative (non-regional) cross-attn
             fbc.branch = 1; fbc.step = idx;       // FBCache: uncond trajectory (separate cache)
-            auto v_u = dit->forward(xt, s, *qhn, *t5n, *twn);
+            auto v_u = dit->forward(x_eff, s, *qhn, *t5n, *twn);
             v = v_u + cfg * (v_c - v_u);
         } else {
             v = v_c;
         }
-        return xt - static_cast<float>(sigma) * v;
+        // x0 estimate from the (possibly re-injected) x_eff, then lock the keep region to z0.
+        return apply_inpaint_blend(x_eff - static_cast<float>(sigma) * v, sigma);
     };
 
     // Per-job RNG for the ancestral/SDE samplers (deterministic ones ignore it).

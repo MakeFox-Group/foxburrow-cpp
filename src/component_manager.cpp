@@ -750,13 +750,27 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     if (tok_lora_ != VRAMRegistry::kInvalidToken) stage_pins.push_back(tok_lora_);
     for (auto t : stage_pins) registry_->pin(t, true);
 
-    auto result = registry_->admit_activation(room, hold, hard_active, soft_active,
-                                              unloaded_keep_bytes, last_resort, defer_count);
-    if (result.status == AdmissionStatus::Admitted)
-        for (auto t : stage_pins) result.reservation.hold_pin(t);
-    else
+    // Exception-safe pin window. admit_activation() runs a wide CUDA path (reserve_for → per-victim
+    // unload hooks → CUDACachingAllocator::emptyCache / cudaMemGetInfo) that can raise a NON-OOM
+    // c10::Error. If it throws, the boolean pins set just above MUST be released — otherwise they leak
+    // FOREVER: any_component_pinned() sticks true → the dispatcher's pipeline-shedding loop skips this
+    // pipeline → its components stay use_count>1 → the module cache declines eviction → the card is
+    // wedged holding an un-droppable stale model. Fleet-wide that idles GPUs (they sit at 0% util with
+    // the wrong model resident) and only a daemon restart clears it — the "runs fine for a while, then
+    // degrades" starvation. Boolean pins are idempotent, so releasing here can never double-release a
+    // pin the reservation later owns on the (throw-free) Admitted path.
+    try {
+        auto result = registry_->admit_activation(room, hold, hard_active, soft_active,
+                                                  unloaded_keep_bytes, last_resort, defer_count);
+        if (result.status == AdmissionStatus::Admitted)
+            for (auto t : stage_pins) result.reservation.hold_pin(t);
+        else
+            for (auto t : stage_pins) registry_->pin(t, false);
+        return result;
+    } catch (...) {
         for (auto t : stage_pins) registry_->pin(t, false);
-    return result;
+        throw;
+    }
 }
 
 VRAMReservation ComponentManager::ensure_vram_for_stage(

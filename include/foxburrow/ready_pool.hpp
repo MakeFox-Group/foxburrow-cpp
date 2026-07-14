@@ -64,9 +64,23 @@ struct PooledStage {
     ComponentGroupKey cg;
     int               pinned_gpu     = -1;   // home GPU (latent-locality); -1 = any
     std::uint64_t     enqueued_epoch = 0;
+    std::chrono::steady_clock::time_point enqueued_at{};  // admit wall-clock, for the staleness reaper
     ClaimStatus       status         = ClaimStatus::Pooled;
     int               claimed_gpu    = -1;   // set on Claimed — for idempotent replay
     std::uint64_t     claim_epoch    = 0;    // the attempt_epoch that won the CAS
+};
+
+// Defense-in-depth telemetry: how long stages have been stuck Pooled (transient-rejecting on every
+// place()). A healthy pool drains within a tick or two; a growing stale set is the early signature of
+// the eviction/starvation condition (e.g. a leaked VRAM pin making the needed model un-evictable) that
+// otherwise silently strands the fleet until the 300s stall watchdog. The driver surfaces this as a
+// rate-limited warning so the wedge is visible in seconds, not minutes.
+struct StalePoolReport {
+    std::size_t       stale     = 0;   // Pooled stages older than the threshold
+    std::size_t       pooled    = 0;   // total Pooled stages right now
+    std::int64_t      oldest_ms = 0;   // age of the oldest stale stage
+    ComponentGroupKey oldest_cg;       // its component group (the model that can't get a card)
+    JobId             oldest_job;
 };
 
 class ReadyPool {
@@ -82,6 +96,7 @@ public:
         ps.cg             = cg;
         ps.pinned_gpu     = pinned_gpu;
         ps.enqueued_epoch = ++epoch_seq_;
+        ps.enqueued_at    = std::chrono::steady_clock::now();
         by_group_[cg].push_back(sid);
         by_stage_.emplace(sid, std::move(ps));
     }
@@ -191,6 +206,27 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         auto it = by_group_.find(cg);
         return it == by_group_.end() ? 0u : it->second.size();
+    }
+
+    // Staleness reaper input: count Pooled stages that have been unplaceable for >= older_than, and
+    // name the oldest (its component group is the model that can't get a card). Pure read — the driver
+    // decides what to do with it (currently: a rate-limited warning so a stall is visible in seconds).
+    StalePoolReport stale_report(std::chrono::milliseconds older_than) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto now = std::chrono::steady_clock::now();
+        StalePoolReport r;
+        for (const auto& kv : by_stage_) {
+            const auto& ps = kv.second;
+            if (ps.status != ClaimStatus::Pooled) continue;
+            ++r.pooled;
+            const std::int64_t age =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - ps.enqueued_at).count();
+            if (age >= older_than.count()) {
+                ++r.stale;
+                if (age > r.oldest_ms) { r.oldest_ms = age; r.oldest_cg = ps.cg; r.oldest_job = ps.job_id; }
+            }
+        }
+        return r;
     }
 
 private:

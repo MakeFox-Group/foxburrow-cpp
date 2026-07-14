@@ -647,6 +647,28 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
 
     const auto now = std::chrono::steady_clock::now();
 
+    // Defense-in-depth staleness alarm. Any stage still Pooled after the claim-drain above
+    // transient-rejected on EVERY gpu this tick. A healthy pool clears within a tick or two; stages
+    // stuck Pooled for tens of seconds are the EARLY signature of the fleet-starvation wedge (e.g. a
+    // leaked VRAM pin keeping the needed model un-evictable → place() perpetually can't-fit), which
+    // otherwise sits silent until the 300s stall watchdog. Surface it as a rate-limited warning (≤ once
+    // / 30s) naming the oldest stuck model+job so the wedge is diagnosable in seconds, not minutes.
+    // Pure telemetry — no scheduling behaviour change.
+    {
+        constexpr auto kStaleAfter = std::chrono::seconds(30);
+        constexpr auto kWarnEvery  = std::chrono::seconds(30);
+        const auto rep = ready_pool_.stale_report(kStaleAfter);
+        if (rep.stale > 0 && (last_stale_warn_.time_since_epoch().count() == 0
+                              || now - last_stale_warn_ >= kWarnEvery)) {
+            last_stale_warn_ = now;
+            spdlog::warn("ready-pool STALL: {}/{} pooled stage(s) unplaceable for >={}s — fleet may be "
+                         "idling with un-evictable models. Oldest: job {} model '{}' stuck {:.0f}s.",
+                         rep.stale, rep.pooled,
+                         std::chrono::duration_cast<std::chrono::seconds>(kStaleAfter).count(),
+                         rep.oldest_job, rep.oldest_cg, rep.oldest_ms / 1000.0);
+        }
+    }
+
     // §S.2.4 PLACE-NOW gate for the tail-flush: release a bucket the instant a free feasible card can
     // take its lead — so a lone VAE on the just-idle producing card decodes immediately (zero gap), not
     // after the coalesce window. Coalescing still applies only when every card is busy. place() is pure

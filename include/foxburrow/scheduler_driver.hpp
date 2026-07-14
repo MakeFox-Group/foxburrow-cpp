@@ -78,6 +78,8 @@ private:
     std::vector<std::unique_ptr<GpuRunner>> runners_;
 
     ReadyPool                ready_pool_;
+    // Rate-limiter timestamp for the ready-pool staleness alarm (driver-loop-only access, like accept_pins_).
+    std::chrono::steady_clock::time_point last_stale_warn_{};
     // §B2 per-GPU count of jobs ACCEPTED (home pinned) but not yet firmed (first CLAIM). Folded into
     // gpu_load so a burst of VRAM-heavy jobs spreads instead of piling: the pooled-denoise signal lags
     // (a denoise isn't pooled until its head completes), but this is bumped at ACCEPT itself — no gap.

@@ -265,6 +265,50 @@ static AnimaInpaintBox anima_inpaint_box(const GenerateParams& req, int procW, i
     return b;
 }
 
+// Decode the inpaint mask → repaint prob [1,1,procH,procW] on `dev` (1=repaint, UNblurred), with
+// mask_invert applied and cropped+upscaled to the same full_res box as the image. Shared by the
+// fill (stage_init_latent) path so its mask matches run_dit_sampler's keep mask exactly.
+static torch::Tensor anima_repaint_mask(const GenerateParams& req, const AnimaInpaintBox& box,
+                                        int Himg, int Wimg, torch::Device dev) {
+    auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
+    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
+    if (mh.size(0) != Himg || mh.size(1) != Wimg) mh = lanczos_resize_u8(mh, Himg, Wimg);
+    if (box.full_res)
+        mh = lanczos_resize_u8(
+            mh.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
+    auto r = mh.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1}).contiguous().unsqueeze(0).to(dev);
+    if (req.mask_invert) r = (1.0 - r);
+    return r;   // [1,1,Himg,Wimg] 1=repaint
+}
+
+// inpaint_fill=0 ("fill"): bleed the surrounding (keep) colours inward across the masked region so
+// the init isn't anchored to the original masked content. Push-pull pyramid (avg-pool down until the
+// hole is a single covered pixel, then blend each finer level's known pixels back up) — robust at any
+// size. img [1,3,H,W] any range; mask [1,1,H,W] 1=repaint. Ported from the SDXL inpaint_masking_fill.
+static torch::Tensor anima_masking_fill(const torch::Tensor& img, const torch::Tensor& mask01) {
+    namespace F = torch::nn::functional;
+    auto im    = img.to(torch::kFloat32);
+    auto known = (1.0 - mask01).clamp(0.0, 1.0).to(torch::kFloat32);   // 1=keep
+    const double eps = 1e-6;
+    std::vector<torch::Tensor> pim{ im * known }, pw{ known };
+    while (pim.back().size(2) > 1 && pim.back().size(3) > 1) {
+        auto opt = F::AvgPool2dFuncOptions(2).stride(2);
+        pim.push_back(F::avg_pool2d(pim.back(), opt));
+        pw.push_back(F::avg_pool2d(pw.back(), opt));
+    }
+    torch::Tensor up = pim.back() / (pw.back() + eps);
+    for (int i = static_cast<int>(pim.size()) - 2; i >= 0; --i) {
+        up = F::interpolate(up, F::InterpolateFuncOptions()
+                 .size(std::vector<int64_t>{pim[i].size(2), pim[i].size(3)})
+                 .mode(torch::kBilinear).align_corners(false));
+        auto w    = pw[i].clamp(0.0, 1.0);
+        auto fine = pim[i] / (pw[i] + eps);
+        up = fine * w + up * (1.0 - w);
+    }
+    auto filled = im * known + up * (1.0 - known);   // exact known pixels + bled hole
+    return filled.to(img.dtype());
+}
+
 // Generic resident load: copy every named parameter from `file` (under `prefix`)
 // into GPU storage of `dtype`; non-float tensors keep their file dtype. Buffers
 // (rope tables etc. are computed, not stored) are only copied if present.
@@ -736,15 +780,41 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     // Inpaint "only masked" (inpaint_full_res): crop to the mask box and upscale the crop to fill the
     // canvas, so the masked region is denoised at FULL resolution. The paste-back (vae_decode)
     // recomputes the same box and composites the result into the original. No-op for whole-frame.
-    if (auto box = anima_inpaint_box(req, Wimg, Himg); box.full_res)
+    const bool inpaint = !req.init_mask.empty();
+    const auto box = anima_inpaint_box(req, Wimg, Himg);
+    if (box.full_res)
         img_hwc = lanczos_resize_u8(
             img_hwc.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
     auto img_pm1 = img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
                        .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
 
+    // inpaint_fill: how the MASKED region seeds regeneration. 0="fill" (bleed surrounding colours —
+    // Forge default), 1="original" (keep the original content — no-op), 2/3 = latent noise / nothing.
+    // Only the masked region of z0 seeds x_init's regenerated area; the keep region is preserved by
+    // run_dit_sampler's per-step blend regardless of this.
+    torch::Tensor fill_repaint;   // [1,1,Himg,Wimg] 1=repaint (feathered)
+    if (inpaint && req.inpaint_fill != 1) {
+        fill_repaint = anima_repaint_mask(req, box, Himg, Wimg, impl_->device);
+        if (req.mask_blur > 0)
+            fill_repaint = anima_mask_gauss_blur(fill_repaint, static_cast<double>(req.mask_blur));
+        if (req.inpaint_fill == 0)   // bleed surrounding colours into the masked region before encode
+            img_pm1 = anima_masking_fill(img_pm1, fill_repaint);
+    }
+
     // 2. TILED VAE-encode → normalize to the DiT z-space (inverse of the decode's
     //    z_vae = x_final*std + mean): z0 = (encode(img) - mean) / std.
     auto z0 = encode_image_to_latent(img_pm1, "vae_encode");   // [1,16,Hlat,Wlat]
+
+    // fill 2/3: seed the masked region in the LATENT (downsample the repaint mask to the latent grid).
+    if (inpaint && (req.inpaint_fill == 2 || req.inpaint_fill == 3) && fill_repaint.defined()) {
+        auto latm = torch::nn::functional::interpolate(fill_repaint,
+                        torch::nn::functional::InterpolateFuncOptions()
+                            .size(std::vector<int64_t>{Hlat, Wlat})
+                            .mode(torch::kBicubic).align_corners(false)).clamp(0.0f, 1.0f).to(z0.dtype());
+        auto seed = (req.inpaint_fill == 2) ? torch::randn_like(z0)    // latent noise
+                                            : torch::zeros_like(z0);   // latent nothing
+        z0 = z0 * (1.0 - latm) + seed * latm;
+    }
 
     // 3. Mix noise + encoded latent at the truncated-schedule start sigma.
     const int steps = req.steps > 0 ? req.steps : 30;
@@ -892,6 +962,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                 mh.slice(0, box.y1, box.y2).slice(1, box.x1, box.x2).contiguous(), Himg, Wimg);
         auto repaint = mh.to(torch::kFloat32).div_(255.0f)
                          .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);  // [1,1,Himg,Wimg]
+        if (req.mask_invert) repaint = (1.0 - repaint);   // consistent with box + paste-back overlay
         if (req.mask_blur > 0)
             repaint = anima_mask_gauss_blur(repaint, static_cast<double>(req.mask_blur));
         auto latmask = torch::nn::functional::interpolate(repaint,

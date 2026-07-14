@@ -283,9 +283,13 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
             {"euler",    "beta57", "Euler (beta57)",    false},
             {"euler_a",  "",       "Euler a",           false},
             {"euler_a",  "beta57", "Euler a (beta57)",  false},
-            {"heun",     "",       "Heun",              false},
             {"dpmpp_2m", "",       "DPM++ 2M",          false},
             {"dpmpp_2m", "beta57", "DPM++ 2M (beta57)", false},
+            // Heun (and any predictor-corrector / 2-eval-per-step sampler) is DISABLED for Anima:
+            // it calls the model twice per step, which FBCache (a per-step block cache, default-on
+            // for Anima) can't track — the mismatched predictor/corrector states diverge to a black
+            // image. The multistep samplers above are all one-eval-per-step, so they're FBCache-safe.
+            // {"heun",  "", "Heun", false},
         };
         m["anima"] = anima;
         // Z-Image / Flux2 still run a fixed Euler (sampler choice not wired yet).

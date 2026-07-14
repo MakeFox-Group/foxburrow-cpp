@@ -803,8 +803,10 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
 
     // Sampler selection. denoised = x - sigma*v is the rectified-flow x0 estimate,
     // exactly how ComfyUI runs flow-match models, so the DETERMINISTIC k-diffusion
-    // samplers (Euler / Heun / DPM++ 2M) are convention-independent and reuse the
-    // shared implementations. Euler A needs the rectified-flow ancestral noise
+    // samplers (Euler / DPM++ 2M) are convention-independent and reuse the shared
+    // implementations. Heun (and other 2-eval-per-step predictor-correctors) is NOT
+    // offered — it breaks the per-step FBCache (see sampler_menu). Euler A needs the
+    // rectified-flow ancestral noise
     // (alpha = 1 - sigma) — dispatched below. A sampler not offered for Anima is
     // rejected with a clean TERMINAL error ('invalid' → ParamInvalid, never
     // retried — so a permanent mismatch can't drive a re-queue loop).

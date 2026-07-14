@@ -315,6 +315,23 @@ struct DefaultsConfig {
 
     // (sdxl_unet_fp8 was removed in Step 1.J — the custom fp8 weight-only
     //  kernel never worked properly. Per docs/redesign/PLAN.md §8 Q10.)
+
+    // Migrated from env vars (all daemon tunables live in the INI, never env):
+    int prefetch_depth_override = 0;   // FOXBURROW_PREFETCH_DEPTH → 0 = net-benefit formula, >0 = force
+    int test_fault_inject       = 0;   // FOXBURROW_TEST_INJECT → FOX_DEBUG-only fault injection (0 = off)
+};
+
+// Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in
+// runtime_tuning.hpp, which main() populates from this after parse.
+struct AnimaConfig {
+    bool   sage            = true;     // SageAttention2++ self-attention
+    bool   fp8             = true;     // static-fp8 GEMM (no-LoRA hot path)
+    bool   cfg_interval    = true;     // guidance-interval CFG skip
+    bool   fbcache         = true;     // First-Block-Cache block-skip
+    double fbcache_threshold = 0.15;   // FBCache relative-L1 skip threshold
+    int    fbcache_warmup  = 4;        // always compute the first N steps
+    int    fbcache_max_consec_skips = 2;  // cap consecutive skips
+    int    fbcache_taylor_order = 1;   // TaylorSeer forecast order (0=freeze,1=linear,2=quad)
 };
 
 // Scheduler weights — INI knobs surfacing the Scheduler scoring
@@ -486,6 +503,7 @@ struct Config {
     SchedulerConfig  scheduler;
     DefaultsConfig   defaults;
     VAEConfig        vae;
+    AnimaConfig      anima;                 // [anima] section — Cosmos DiT family tunables
     std::vector<GpuConfig> gpus;            // one per [GPU-...] section
 };
 

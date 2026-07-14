@@ -238,6 +238,49 @@ vram_offpool_shim              = false
 # Per-card override available in [GPU-...] sections.
 prefetch_depth = 2
 
+# Debug override for the block-prefetcher lookahead depth (was env FOXBURROW_PREFETCH_DEPTH).
+# 0 = use the eviction-aware net-benefit formula; 1..32 = force that lookahead.
+prefetch_depth_override = 0
+
+# FOX_DEBUG-only fault injection for the runner (was env FOXBURROW_TEST_INJECT). 0 = off;
+# 1 = sticky-context fault, 2 = hardware fault, 3 = stage failure, 4 = OOM. Fires once after start.
+test_fault_inject = 0
+
+[anima]
+# Anima (NVIDIA Cosmos-Predict2-2B DiT) family tunables. All training-free speedups are
+# default-ON; every one stacks. (These were formerly ANIMA_* environment variables.)
+
+# SageAttention2++ (INT8-QK / FP8-PV) quantized self-attention kernel. Resolution-scaling
+# speedup (~1.07x @1024² → ~1.4x @2048²). Both sm_89 (4070S) and sm_120 (5080).
+sage = true
+
+# Static-calibrated fp8 GEMM on the no-LoRA hot path (first-gen activation calibration).
+fp8 = true
+
+# Guidance-interval CFG skip: run the uncond forward + apply CFG only on the middle
+# step-fraction [0.15, 0.75], deleting ~40% of uncond forwards (often a small quality gain).
+cfg_interval = true
+
+# First-Block-Cache: run block 0 each step, and if its residual's relative-L1 change from the
+# previous computed step is below `fbcache_threshold`, skip blocks 1..27 and forecast their
+# contribution (TaylorSeer). ~1.30x @1024²/20-step, self-regulating (complex content skips less).
+fbcache = true
+
+# Relative-L1 skip threshold. This rectified-flow DiT's block-0 rel-L1 floor is ~0.13 at 20
+# steps, so 0.15 catches the flat middle steps. Higher = more skips = faster but softer fine
+# detail; lower = fewer skips. Higher step counts (40-50) want a LOWER threshold (~0.05-0.08).
+fbcache_threshold = 0.15
+
+# Always fully compute the first N steps (high-noise, fast-changing — skipping early hurts most).
+fbcache_warmup = 4
+
+# Never skip more than this many steps in a row (bounds forecast/residual staleness).
+fbcache_max_consec_skips = 2
+
+# TaylorSeer forecast order for the reused residual on a skipped step:
+#   0 = freeze (plain FBCache, softens fine detail), 1 = linear (default, restores detail), 2 = quadratic.
+fbcache_taylor_order = 1
+
 [scheduler]
 # Placement is the value()-argMAX signed-ms ranker (§7.10.3): feasible cards are
 # ranked by (−switch_cost + retention-heat), ties broken by bridge-spread

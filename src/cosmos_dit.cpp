@@ -7,6 +7,7 @@
 #include "foxburrow/regional.hpp"    // RegionalAttnState + current_regional_state (attn-mode regional)
 #include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn kernel
 #include "foxburrow/fbcache.hpp"     // First-Block-Cache — skip blocks 1..N-1 on slow-change steps
+#include "foxburrow/runtime_tuning.hpp"  // INI [anima] toggles (Sage, fp8, cfg-interval, FBCache)
 
 #include <spdlog/spdlog.h>
 
@@ -20,15 +21,8 @@
 
 namespace foxburrow {
 
-// SageAttention2++ default-ON for the Anima self-attention core; ANIMA_SAGE=0 disables
-// (kill switch + A/B benchmark toggle). Read once — the env is fixed for the process.
-static bool anima_sage_enabled() {
-    static const bool on = []{
-        const char* e = std::getenv("ANIMA_SAGE");
-        return !(e && (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N'));
-    }();
-    return on;
-}
+// SageAttention2++ for the Anima self-attention core — toggled by the INI [anima] sage key.
+static bool anima_sage_enabled() { return runtime_tuning().anima.sage_enabled; }
 
 // ----------------------------------------------------------------------------
 // Free helpers
@@ -528,14 +522,15 @@ torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,
         auto after0 = tokens;
         const bool skip = fb->decide_skip(first_residual);
         if (skip) {
-            tokens = after0 + fb->cur().full_residual;   // reuse cached rest-of-stack
+            // TaylorSeer: forecast the rest-of-stack residual at this step from recent computed
+            // steps (order 0 = freeze = plain FBCache). Tracks the trajectory instead of holding.
+            tokens = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
         } else {
             for (int64_t i = 1; i < n_blocks; ++i) {
                 auto blk = blocks->ptr<CosmosBlockImpl>(i);
                 tokens = blk->forward(tokens, emb, adaln_lora, context, rc, rs);
             }
-            fb->cur().full_residual = tokens - after0;   // refresh cache (blocks 1..N-1 contribution)
-            fb->cur().has_full = true;
+            fb->cur().push_computed(tokens - after0, fb->step);   // record blocks-1..N-1 contribution
         }
     } else {
         for (int64_t i = 0; i < n_blocks; ++i) {

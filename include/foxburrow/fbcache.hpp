@@ -22,9 +22,41 @@ namespace foxburrow {
 
 struct FBCacheBranch {
     torch::Tensor prev_first_residual;   // previous step's block-0 residual [B,L,D] (skip indicator)
-    torch::Tensor full_residual;         // cached blocks 1..N-1 contribution  [B,L,D] (reused on skip)
+
+    // History of the last computed blocks-1..N-1 residuals (most-recent-first) + the step index each
+    // was computed at, for the TaylorSeer forecast. Depth 3 supports up to 2nd-order extrapolation.
+    // Steps are non-uniform (skips leave gaps) — Newton divided differences handle that.
+    torch::Tensor hist_r[3];
+    int  hist_s[3] = {-1, -1, -1};
+    int  hist_n    = 0;
     int  consec_skips = 0;
-    bool has_full     = false;           // full_residual populated (≥1 real compute happened)
+    bool has_full  = false;              // ≥1 real compute happened (hist populated)
+
+    void push_computed(const torch::Tensor& r, int step) {
+        hist_r[2] = hist_r[1]; hist_s[2] = hist_s[1];
+        hist_r[1] = hist_r[0]; hist_s[1] = hist_s[0];
+        hist_r[0] = r;         hist_s[0] = step;
+        if (hist_n < 3) ++hist_n;
+        has_full = true;
+    }
+
+    // Forecast the blocks-1..N-1 residual at `step` via a Taylor/Newton extrapolation of `order`
+    // (0 = freeze the last value = plain FBCache; 1 = linear; 2 = quadratic). Falls back to a lower
+    // order when history is too short. The skip horizon is 1-2 steps (capped by max_consec_skips),
+    // so low-order extrapolation stays accurate and can't run away.
+    torch::Tensor forecast(int step, int order) const {
+        if (order < 1 || hist_n < 2) return hist_r[0];
+        const double s0 = hist_s[0], s1 = hist_s[1], t = step;
+        auto d01 = (hist_r[0] - hist_r[1]) / (s0 - s1);              // 1st divided difference
+        auto f   = hist_r[0] + d01 * (t - s0);                       // linear forecast
+        if (order >= 2 && hist_n >= 3) {
+            const double s2 = hist_s[2];
+            auto d12  = (hist_r[1] - hist_r[2]) / (s1 - s2);
+            auto d012 = (d01 - d12) / (s0 - s2);                     // 2nd divided difference
+            f = f + d012 * ((t - s0) * (t - s1));                    // + quadratic term
+        }
+        return f;
+    }
 };
 
 class FBCache {
@@ -38,6 +70,7 @@ public:
     float threshold       = 0.15f;   // relative-L1 skip threshold; higher = more skips = faster/riskier
     int   warmup_steps    = 4;       // always fully compute the first N steps (high-noise, fast-changing)
     int   max_consec_skips = 2;      // never skip more than this many in a row (bounds residual staleness)
+    int   taylor_order    = 1;       // TaylorSeer forecast order for skipped steps: 0=freeze, 1=linear, 2=quadratic
 
     // Per-forward context, set by the sampler before each dit->forward.
     bool active   = false;           // false ⇒ FBCache disabled (composable/regional/unsupported)
@@ -74,10 +107,10 @@ private:
     FBCache* prev_;
 };
 
-// Build a FBCache with config read from env (ANIMA_FBCACHE_THRESHOLD / _WARMUP / _MAXSKIP).
-FBCache make_fbcache_from_env();
+// Build a FBCache configured from the INI [anima] section (via runtime_tuning()).
+FBCache make_fbcache();
 
-// Master on/off: false iff ANIMA_FBCACHE=0. Read once.
+// Master on/off from the INI [anima] fbcache key.
 bool fbcache_enabled();
 
 }  // namespace foxburrow

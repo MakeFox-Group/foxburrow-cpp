@@ -548,6 +548,24 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.hires_cache_interval  = get_or<int>(*s, "hires_cache_interval",  c.defaults.hires_cache_interval);
         c.defaults.overprovision_resident = get_or<int>(*s, "overprovision_resident", c.defaults.overprovision_resident);
         c.defaults.overprovision_cold    = get_or<int>(*s, "overprovision_cold",    c.defaults.overprovision_cold);
+        c.defaults.prefetch_depth_override = get_or<int>(*s, "prefetch_depth_override", c.defaults.prefetch_depth_override);
+        c.defaults.test_fault_inject     = get_or<int>(*s, "test_fault_inject",     c.defaults.test_fault_inject);
+    }
+
+    // [anima] — Cosmos DiT family tunables (all formerly env vars).
+    if (auto* s = find_section(ini, "anima")) {
+        c.anima.sage                   = get_or<bool>(*s, "sage",                   c.anima.sage);
+        c.anima.fp8                    = get_or<bool>(*s, "fp8",                    c.anima.fp8);
+        c.anima.cfg_interval           = get_or<bool>(*s, "cfg_interval",           c.anima.cfg_interval);
+        c.anima.fbcache                = get_or<bool>(*s, "fbcache",                c.anima.fbcache);
+        c.anima.fbcache_threshold      = get_or<double>(*s, "fbcache_threshold",    c.anima.fbcache_threshold);
+        c.anima.fbcache_warmup         = get_or<int>(*s, "fbcache_warmup",          c.anima.fbcache_warmup);
+        c.anima.fbcache_max_consec_skips = get_or<int>(*s, "fbcache_max_consec_skips", c.anima.fbcache_max_consec_skips);
+        c.anima.fbcache_taylor_order   = get_or<int>(*s, "fbcache_taylor_order",    c.anima.fbcache_taylor_order);
+        if (c.anima.fbcache_taylor_order < 0 || c.anima.fbcache_taylor_order > 2)
+            throw std::runtime_error("anima.fbcache_taylor_order must be 0, 1, or 2");
+        if (c.anima.fbcache_threshold < 0.0)
+            throw std::runtime_error("anima.fbcache_threshold must be >= 0");
     }
 
     if (auto* s = find_section(ini, "scheduler")) {

@@ -44,6 +44,7 @@
 #include "foxburrow/stage_decomposers.hpp"
 #include "foxburrow/scheduler_driver.hpp"
 #include "foxburrow/work_queue.hpp"
+#include "foxburrow/runtime_tuning.hpp"   // process-global INI-backed tunables (formerly env vars)
 
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
@@ -245,6 +246,26 @@ int main(int argc, char** argv) {
         port           = ini.server.port;
         io_threads     = ini.server.io_threads;
         hasher_threads = ini.server.hasher_threads;
+        // Populate the process-global runtime tuning from the INI (the single home for what used
+        // to be env vars: Anima Sage/fp8/CFG-interval/FBCache knobs + the prefetch/test overrides).
+        {
+            auto& rt = foxburrow::runtime_tuning();
+            rt.anima.sage_enabled           = ini.anima.sage;
+            rt.anima.fp8_enabled            = ini.anima.fp8;
+            rt.anima.cfg_interval_enabled   = ini.anima.cfg_interval;
+            rt.anima.fbcache_enabled        = ini.anima.fbcache;
+            rt.anima.fbcache_threshold      = static_cast<float>(ini.anima.fbcache_threshold);
+            rt.anima.fbcache_warmup         = ini.anima.fbcache_warmup;
+            rt.anima.fbcache_max_consec_skips = ini.anima.fbcache_max_consec_skips;
+            rt.anima.fbcache_taylor_order   = ini.anima.fbcache_taylor_order;
+            rt.prefetch_depth_override      = ini.defaults.prefetch_depth_override;
+            rt.test_fault_inject            = ini.defaults.test_fault_inject;
+            spdlog::info("[anima] sage={} fp8={} cfg_interval={} fbcache={} (thr={:.3f} warmup={} "
+                         "maxskip={} taylor={})",
+                         rt.anima.sage_enabled, rt.anima.fp8_enabled, rt.anima.cfg_interval_enabled,
+                         rt.anima.fbcache_enabled, rt.anima.fbcache_threshold, rt.anima.fbcache_warmup,
+                         rt.anima.fbcache_max_consec_skips, rt.anima.fbcache_taylor_order);
+        }
         // Dirs from INI.
         if (!ini.dirs.checkpoints.empty()) models_dirs.push_back(ini.dirs.checkpoints.string());
         if (!ini.dirs.loras.empty())       loras_dirs.push_back(ini.dirs.loras.string());

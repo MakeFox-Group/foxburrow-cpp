@@ -1,5 +1,6 @@
 #include "foxburrow/gpu_runner.hpp"
 
+#include "foxburrow/runtime_tuning.hpp"   // INI test_fault_inject (was FOXBURROW_TEST_INJECT)
 #include "foxburrow/numa.hpp"
 #include "foxburrow/oom_recovery.hpp"   // detail::drop_all_pipelines (terminal OOM backstop)
 #include "foxburrow/traffic_stats.hpp"
@@ -152,7 +153,7 @@ void GpuRunner::loop() {
             // build defines FOX_DEBUG (cmake -DFOX_DEBUG=ON). Proves the round-3 fault paths at runtime
             // (B3 sticky-local-offline, E#66 hardware-offline+probe, B2 re-decompose, OOM backstop).
             {
-                static std::atomic<int> g_inject{ []{ const char* e = std::getenv("FOXBURROW_TEST_INJECT"); return e ? std::atoi(e) : 0; }() };
+                static std::atomic<int> g_inject{ runtime_tuning().test_fault_inject };
                 if (int inj = g_inject.exchange(0)) {
                     if (inj == 1) throw std::runtime_error("CUDA error: an illegal memory access was encountered [TEST]");
                     if (inj == 2) throw std::runtime_error("CUDA error: device-lost [TEST]");

@@ -38,6 +38,7 @@
 #include "foxburrow/tiled_vae.hpp"               // tiled_vae_decode / tiled_vae_encode_mean (Wan/Qwen)
 #include "foxburrow/vae_tile_selector.hpp"       // pick_vae_tile_encode/decode — cost-scored, driver-truth
 #include "foxburrow/fbcache.hpp"                 // First-Block-Cache — per-gen DiT block-skip acceleration
+#include "foxburrow/runtime_tuning.hpp"          // INI [anima] toggles (fp8, cfg-interval)
 #include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
 #include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
 
@@ -467,10 +468,7 @@ AnimaDiT& AnimaPipeline::load_dit(
             // scales persist in RAM (survive DiT eviction). LoRA stacks stay bf16 — a baked Δ
             // merges into the bf16 `weight`, which the fp8 GEMM bypasses. Toggle ANIMA_FP8=1.
             if (loras.empty()) {
-                static const bool fp8_on = [] {
-                    const char* e = std::getenv("ANIMA_FP8");
-                    return !(e && (*e == '0' || *e == 'f' || *e == 'F'));   // default ON
-                }();
+                const bool fp8_on = foxburrow::runtime_tuning().anima.fp8_enabled;  // INI [anima] fp8
                 if (fp8_on) {
                     int arch = 0;
                     if (dev.is_cuda()) {
@@ -841,17 +839,14 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // sigma value: the rectified-flow schedule is front-loaded, so a sigma-proportional
     // gate would mis-place the interval). ANIMA_CFG_INTERVAL=0 restores full CFG (A/B).
     const int Nsig = static_cast<int>(sig.size());
-    static const bool cfg_interval = [] {
-        const char* e = std::getenv("ANIMA_CFG_INTERVAL");
-        return !(e && (*e == '0' || *e == 'f' || *e == 'F'));   // default ON
-    }();
+    const bool cfg_interval = foxburrow::runtime_tuning().anima.cfg_interval_enabled;  // INI [anima] cfg_interval
     constexpr double kCfgLo = 0.15, kCfgHi = 0.75;
 
     // First-Block-Cache: per-gen block-skip acceleration. Enabled only on the plain path —
     // composable runs N sub-forwards and regional masks the cross-attn, both of which break the
     // single-trajectory residual assumption the cache relies on. The lambda sets branch (cond/
     // uncond) + step per forward; the DiT reads the active cache via the thread-local scope below.
-    foxburrow::FBCache fbc = foxburrow::make_fbcache_from_env();
+    foxburrow::FBCache fbc = foxburrow::make_fbcache();
     const bool use_fbcache = foxburrow::fbcache_enabled() && !composable && !regional;
     fbc.active      = use_fbcache;
     fbc.total_steps = Nsig - 1;

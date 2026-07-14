@@ -1,8 +1,7 @@
 // First-Block-Cache — see include/foxburrow/fbcache.hpp.
 
 #include "foxburrow/fbcache.hpp"
-
-#include <cstdlib>
+#include "foxburrow/runtime_tuning.hpp"
 
 namespace foxburrow {
 
@@ -35,34 +34,21 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
 
 namespace {
 thread_local FBCache* tls_fbcache = nullptr;
-
-float env_f(const char* k, float dflt) {
-    if (const char* v = std::getenv(k)) { char* e = nullptr; float f = std::strtof(v, &e); if (e != v) return f; }
-    return dflt;
-}
-int env_i(const char* k, int dflt) {
-    if (const char* v = std::getenv(k)) { char* e = nullptr; long n = std::strtol(v, &e, 10); if (e != v) return (int)n; }
-    return dflt;
-}
 }  // namespace
 
 FBCache* current_fbcache() { return tls_fbcache; }
 void     set_current_fbcache(FBCache* c) { tls_fbcache = c; }
 
-FBCache make_fbcache_from_env() {
+FBCache make_fbcache() {
+    const auto& a = runtime_tuning().anima;   // INI [anima] section
     FBCache c;
-    c.threshold        = env_f("ANIMA_FBCACHE_THRESHOLD", 0.15f);
-    c.warmup_steps     = env_i("ANIMA_FBCACHE_WARMUP", 4);
-    c.max_consec_skips = env_i("ANIMA_FBCACHE_MAXSKIP", 2);
+    c.threshold        = a.fbcache_threshold;
+    c.warmup_steps     = a.fbcache_warmup;
+    c.max_consec_skips = a.fbcache_max_consec_skips;
+    c.taylor_order     = a.fbcache_taylor_order;   // 0=freeze, 1=linear, 2=quadratic
     return c;
 }
 
-bool fbcache_enabled() {
-    static const bool on = []{
-        const char* e = std::getenv("ANIMA_FBCACHE");
-        return !(e && (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N'));
-    }();
-    return on;
-}
+bool fbcache_enabled() { return runtime_tuning().anima.fbcache_enabled; }
 
 }  // namespace foxburrow

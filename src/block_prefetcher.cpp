@@ -1,5 +1,6 @@
 #include "foxburrow/block_prefetcher.hpp"
 
+#include "foxburrow/runtime_tuning.hpp"   // INI prefetch_depth_override (was FOXBURROW_PREFETCH_DEPTH)
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/pinned_staging.hpp"
@@ -105,15 +106,12 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& sample_block,
     const std::size_t b = module_bytes_at_dtype(sample_block, dtype_);
     largest_block_bytes_ = std::max(largest_block_bytes_, b);
 
-    // Resolution order: env (debug) > eviction-aware net-benefit formula.
-    if (const char* env = std::getenv("FOXBURROW_PREFETCH_DEPTH"); env && *env) {
-        const int n = std::atoi(env);
-        if (n >= 1 && n <= 32) {
-            lookahead_ = n;
-            spdlog::info("BlockPrefetcher[{}]: lookahead={} (env override)",
-                         device_.str(), lookahead_);
-            return;
-        }
+    // Resolution order: INI override ([defaults] prefetch_depth_override) > net-benefit formula.
+    if (const int n = runtime_tuning().prefetch_depth_override; n >= 1 && n <= 32) {
+        lookahead_ = n;
+        spdlog::info("BlockPrefetcher[{}]: lookahead={} (INI override)",
+                     device_.str(), lookahead_);
+        return;
     }
 
     if (!device_.is_cuda() || largest_block_bytes_ == 0) {

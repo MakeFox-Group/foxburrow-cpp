@@ -267,8 +267,16 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     if (op == "denoise_base")            return StageKind::DENOISE_BASE;
     if (op == "denoise_hires")           return StageKind::DENOISE_HIRES;
     if (op == "dit_sample")              return StageKind::DIT_SAMPLE;
+    // The hires DiT denoise reports as DENOISE_HIRES so the base vs hires sampling passes are
+    // distinguishable in the stage log (both run the same DiT; only the pass differs).
+    if (op == "dit_sample_hires")        return StageKind::DENOISE_HIRES;
+    // Every VAE-ENCODE op_tag → VAE_ENCODE. Anima names them hires_encode (VAE-encode the ESRGAN
+    // output) and enhance_encode (VAE-encode the init image for the latent-enhance path); older
+    // families used vae_encode / vae_encode_hires.
     if (op == "vae_encode_hires" ||
-        op == "vae_encode")              return StageKind::VAE_ENCODE;
+        op == "vae_encode" ||
+        op == "hires_encode" ||
+        op == "enhance_encode")          return StageKind::VAE_ENCODE;
     // All VAE-decode op_tags map to VAE_DECODE; the decode reports VAE_DECODE_TILED at runtime via
     // set_stage_kind() when it actually tiled (VRAM-driven, not a base-vs-hires property).
     if (op == "vae_decode_final_hires" ||
@@ -277,6 +285,8 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     if (op == "esrgan")                  return StageKind::ESRGAN;
     if (op == "finalize")                return StageKind::FINALIZE;
     if (op == "enhance_source")          return StageKind::ENHANCE_SOURCE;
+    // Latent-space hires upscale (the ESRGAN alternative: bilinear-upscale the base latent + renoise).
+    if (op == "hires_latent")            return StageKind::UPSCALE;
     if (op == "upscale")                 return StageKind::UPSCALE;
     if (op == "tag")                     return StageKind::TAG;
     if (op == "caption")                 return StageKind::CAPTION;

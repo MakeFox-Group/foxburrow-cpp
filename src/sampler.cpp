@@ -10,19 +10,13 @@
 
 namespace foxburrow {
 
-// Resolution-adaptive stochastic-noise scale. This flow-match DiT can't fully denoise the noise
-// that ancestral/SDE samplers inject once the latent exceeds its native area (1024² image); the
-// un-removed residual survives the VAE decode as uniform speckle — the 2048² img2img corruption,
-// worst at high denoise (a high starting sigma injects the most, over the most steps). So ramp
-// s_noise from FULL at native res down to 0 by ~4× native area: the stochastic samplers stay fully
-// stochastic where the model supports it and degrade gracefully to their deterministic behaviour
-// where it doesn't (at which point they match euler/dpmpp, which are clean at 2048²).
-inline double resolution_scaled_s_noise(double s_noise, const torch::Tensor& x) {
-    constexpr double kNativeLatentArea = 128.0 * 128.0;   // 1024² image → 128² latent
-    const double area   = static_cast<double>(x.size(2)) * static_cast<double>(x.size(3));
-    const double excess = area / kNativeLatentArea - 1.0; // 0 at native, 3 at 2048²
-    return s_noise * std::clamp(1.0 - excess / 3.0, 0.0, 1.0);
-}
+// NOTE: the former resolution_scaled_s_noise() ramp is REMOVED. ComfyUI's sample_er_sde /
+// sample_euler_ancestral use a FIXED s_noise at every resolution (magnitude comes purely from the
+// SDE math, not image area). The ramp's hardcoded 1024² native starved er_sde/euler-a at Anima's
+// OWN native (1536²) — collapsing 1536² gens to flat, background-less output. The high-res speckle
+// it was papering over is a foxburrow-only concern (FBCache/TaylorSeer, which ComfyUI lacks) and/or
+// running the model far past its native area; damping s_noise (→ making the SDE deterministic) was a
+// band-aid, not the fix. Match the reference: s_noise is passed through unchanged.
 
 // ---------------------------------------------------------------------------
 // DDPM schedule + sigma-to-timestep mapping (unchanged from before)
@@ -461,7 +455,7 @@ torch::Tensor sample_euler_ancestral_rf(
     auto x = x_init.clone();
     const int64_t N = sigmas.size(0) - 1;
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
-    const double s_noise_eff = resolution_scaled_s_noise(s_noise, x_init);  // → 0 at 2048² (see helper)
+    const double s_noise_eff = s_noise;   // fixed s_noise at all resolutions (ComfyUI parity — see note up top)
     for (int64_t i = 0; i < N; ++i) {
         const double sigma      = sig_cpu[i].item<double>();
         const double sigma_next = sig_cpu[i + 1].item<double>();
@@ -501,7 +495,7 @@ torch::Tensor sample_er_sde_rf(
     int max_stage)
 {
     auto x = x_init.clone();
-    const double s_noise_eff = resolution_scaled_s_noise(s_noise, x_init);  // → 0 at 2048² (see helper)
+    const double s_noise_eff = s_noise;   // fixed s_noise at all resolutions (ComfyUI parity — see note up top)
     const int64_t N = sigmas.size(0) - 1;
     const auto sig_cpu = sigmas.to(torch::kCPU, torch::kDouble);
     std::vector<double> s(N + 1);

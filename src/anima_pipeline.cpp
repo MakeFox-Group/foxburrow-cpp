@@ -840,7 +840,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                                              const TextCond& cond,
                                              const torch::Tensor& x_init,
                                              const std::vector<double>& sig,
-                                             int act_w, int act_h) {
+                                             int act_w, int act_h,
+                                             bool deterministic_refine) {
     torch::NoGradGuard ng;
     // LoRA is BAKED into a per-stack DiT variant (W+=Δ merged once), so the sampling forwards
     // below run at base speed — no per-step at-output fold. load_dit returns the clean DiT when
@@ -1185,15 +1186,17 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // and thus dit->forward — synchronously here). Fresh per gen, so the cache starts empty.
     foxburrow::FBCacheScope fbscope(use_fbcache ? &fbc : nullptr);
     torch::Tensor x_final;
+    // Hires/enhance refinement runs deterministically (no injected SDE/ancestral noise): it adds the
+    // model's high-res detail without drifting the composition and without leaving speckle to
+    // accumulate on re-enhance. The base pass stays fully stochastic (er_sde is the model's pick).
+    const double refine_s_noise = deterministic_refine ? 0.0 : 1.0;
+    const double refine_eta     = deterministic_refine ? 0.0 : 1.0;
     if (is_er_sde)
-        x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen,
-                                   /*s_noise=*/1.0, /*max_stage=*/3);
+        x_final = sample_er_sde_rf(x_init, sigmas, denoise, &gen, refine_s_noise, /*max_stage=*/3);
     else if (sampler_choice == Sampler::EulerA)
-        x_final = sample_euler_ancestral_rf(x_init, sigmas, denoise, &gen,
-                                            /*eta=*/1.0, /*s_noise=*/1.0);
+        x_final = sample_euler_ancestral_rf(x_init, sigmas, denoise, &gen, refine_eta, refine_s_noise);
     else
-        x_final = sample(sampler_choice, x_init, sigmas, denoise, &gen,
-                         /*eta=*/1.0, /*s_noise=*/1.0);
+        x_final = sample(sampler_choice, x_init, sigmas, denoise, &gen, refine_eta, refine_s_noise);
     // If this was the first gen after fp8-enable, the sampling loop just calibrated the
     // per-layer activation scales — freeze + persist them so every later gen takes the cheap
     // static path. No-op once calibrated (or when fp8 is off).
@@ -1304,7 +1307,7 @@ torch::Tensor AnimaPipeline::stage_dit_sample_hires(const GenerateParams& req,
     const int act_w = static_cast<int>(x_hr_init.size(3)) * 8;
     const int act_h = static_cast<int>(x_hr_init.size(2)) * 8;
     return run_dit_sampler(req, cond, x_hr_init, build_anima_hires_schedule(req),
-                           act_w, act_h);
+                           act_w, act_h, /*deterministic_refine=*/true);
 }
 
 // Enhance base pixels: decode req.init_image → [1,3,H,W] fp32 in [-1,1] at the input's

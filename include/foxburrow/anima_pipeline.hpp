@@ -140,10 +140,17 @@ private:
     // Shared flow-match sampling core for the base + hires denoise passes: load the
     // DiT, reserve its working set (sized by act_w×act_h), and run the selected
     // sampler over the supplied sigma schedule. Returns the final normalized latent.
+    // deterministic_refine: the HIRES/enhance pass sets this true so the stochastic samplers
+    // (er_sde/euler_a) run with s_noise=0 & eta=0 — a deterministic refinement that ADDS the model's
+    // high-res detail while staying close to the input and injecting NO noise. That keeps a single
+    // enhance clean AND makes re-enhance (img2img on an already-enhanced image) safe: with zero
+    // injected noise there's nothing to accumulate into speckle across passes. The BASE pass leaves
+    // it false → full stochastic er_sde (the model's recommended base sampler).
     torch::Tensor run_dit_sampler(const GenerateParams& req, const TextCond& cond,
                                   const torch::Tensor& x_init,
                                   const std::vector<double>& sig,
-                                  int act_w, int act_h);
+                                  int act_w, int act_h,
+                                  bool deterministic_refine = false);
 
     // TILED VAE-encode of a [-1,1] image → normalized DiT latent z0=(encode-mean)/std,
     // bounding the transient to a tile that fits the honest-free budget. Shared by the

@@ -150,35 +150,8 @@ std::vector<std::string> jobs_on_gpu(int gpu_index) {
     return ids;
 }
 
-// Derive the lane keys for a job from its kind (+ family/hires for generate).
-// `admit_kind` is the kind with img2img folded into "generate".
-std::vector<std::string> lane_keys_for_job(const std::string& admit_kind,
-                                           const foxburrow::Job* job) {
-    if (admit_kind == "tag") return {"tag"};
-
-    std::string cap;
-    bool hires = false;
-    if (admit_kind == "generate") {
-        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(job)) {
-            cap   = std::string(foxburrow::family_to_string(gj->family()));
-            hires = gj->params().hires_upscale > 1.0f;
-        }
-    } else if (admit_kind == "upscale") {
-        cap = "upscale";
-    } else if (admit_kind == "bgremove") {
-        cap = "bgremove";
-    } else if (admit_kind == "caption") {
-        cap = "vlm";
-    }
-
-    std::vector<std::string> keys;
-    keys.push_back("main_lane");
-    if (!cap.empty()) {
-        keys.push_back(cap);
-        if (hires) keys.push_back(cap + "_hires");
-    }
-    return keys;
-}
+// (lane_keys_for_job was removed with the last of the push-model lane bookkeeping:
+// both callers had already been reduced to computing the keys and discarding them.)
 
 // Release: pop the stored keys for this job id and release the slots. A
 // no-op if the job never admitted (e.g. tag jobs, which release inline).
@@ -196,8 +169,9 @@ void lane_release_job(const std::string& job_id) {
 // workers, ignoring busy state); busy is the live admission occupancy; free is
 // total − busy clamped at 0. This is the authoritative slot table the bot
 // mirrors — emitted in both the welcome frame and every status_update, plus
-// the /api/v1/status REST snapshot. The cap set MUST stay consistent with the
-// lane keys minted in lane_keys_for_job (family_to_string caps + "_hires").
+// the /api/v1/status REST snapshot. The cap set is "main_lane" + each
+// family_to_string capability (+ "_hires"), and MUST stay consistent with the
+// capability names the bot routes on.
 // Per-family sampler menu the bot ingests (into its real-time in-memory
 // inventory) for the /sampler list + sampler-aware queue routing. Emitted
 // identically in the welcome frame, every status_update, and the REST status
@@ -1331,22 +1305,10 @@ void ws_handle_submit(WSSession& session,
         }
     }
 
-    // Per-lane budget admission gate — the authoritative real-time gate. For
-    // each lane this job consumes the budget is min(total, idle + ovp(resident))
-    // where idle is the gate's REAL admittability term (idle GPUs that can take
-    // work now) and ovp is the model-aware overprovision (already gpu/2-capped).
-    // `resident` = whether the job's EXPENSIVE component (per-checkpoint UNet for
-    // SDXL/SD15, fixed-label DiT for Z-Image/Flux2) is already loaded ANYWHERE:
-    // resident jobs run instantly (no slow reload), so we let a few queue on the
-    // runner inbox to fill the dispatch-RTT bubble (ovp_resident); cold jobs get
-    // ovp_cold (default 0) → admit only on a truly idle GPU. Non-generate kinds
-    // have no model affinity → resident=false (cold). The keys are computed once
-    // here and reused verbatim for the consume below so the gate and the consume
-    // can't drift. Direction: "Job comes in, job gets a GPU. PERIOD. If it
-    // cannot get a GPU IMMEDIATELY, it MUST BE HARD REJECTED." — the bot reads
-    // the faithful free and reroutes off a full lane rather than re-flooding.
-    const std::vector<std::string> lane_keys =
-        lane_keys_for_job(admit_kind, job.get());
+    // The per-lane budget admission gate that used to run here (idle + resident/cold
+    // overprovision, hard-reject on a full lane) was DELETED with the pull/claim
+    // redesign — the burrow drives placement now, so this path just enqueues and the
+    // lane keys it minted became dead computation. Removed.
     // §U.7 service tier (premium/free) from the bot's claim frame — drives the urgency
     // coupled-quad (premium forces @30s, free @300s). Absent => Premium (in-memory, no DB).
     job->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
@@ -3568,32 +3530,12 @@ void handle_one_request(
                                     return;
                                 }
                             }
-                            // Y MODEL — GPU-truth admission. Mirror of the WS
-                            // submit path. For each consumed lane: admit iff a
-                            // capable GPU is truly idle (lane_idle_for_key > 0)
-                            // OR the lane's GpuRunner backlog is under the
-                            // model-aware overprovision budget (lane_queued <
-                            // ovp). resident = the job's EXPENSIVE component
-                            // (per-checkpoint UNet / fixed-label DiT) is loaded
-                            // anywhere → ovp_resident; cold → ovp_cold (default
-                            // 0 → idle-only). If ANY consumed lane fails, hard
-                            // reject. The atomic occupancy backstop
-                            // (try_lane_admit) then runs with budget = total +
-                            // ovp for multi-client races + busy/release
-                            // bookkeeping; it no longer collapses below
-                            // occupancy under saturation. Keys computed once and
-                            // reused for the admit below so the gate and consume
-                            // can't drift.
-                            const std::vector<std::string> lane_keys =
-                                lane_keys_for_job(admit_kind, j.get());
-                            bool resident = false;
-                            if (admit_kind == "generate") {
-                                if (const auto* gj =
-                                        dynamic_cast<const foxburrow::GenerateJob*>(
-                                            j.get()))
-                                    resident = dispatcher.unet_resident_anywhere(
-                                        gj->family(), gj->params().model);
-                            }
+                            // The "Y MODEL" GPU-truth admission gate that used to live here
+                            // (per-lane idle/overprovision check, resident-vs-cold lane budget)
+                            // was DELETED with the pull/claim redesign — the burrow now drives
+                            // placement (credit, claim CAS), so this path just enqueues. Its
+                            // leftovers (lane_keys + a `resident` scan) survived as pure dead
+                            // computation on every submit and are now removed.
                             const auto deadline =
                                 std::chrono::steady_clock::now()
                                 + std::chrono::milliseconds(

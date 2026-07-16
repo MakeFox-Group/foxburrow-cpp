@@ -1753,40 +1753,11 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
     return n;
 }
 
-bool Dispatcher::unet_resident_anywhere(ModelFamily fam,
-                                        const std::string& checkpoint) const {
-    // The EXPENSIVE-component residency check (see header). Walk each
-    // healthy card's VRAMRegistry snapshot under the same gpu_mu shared
-    // lock max_concurrent_* takes; mirror shared_component_bonus's
-    // family/subkind string conventions.
-    const std::string fam_str(family_to_string(fam));
-    if (fam_str.empty() || fam_str == "unknown") return false;
-    const bool composite = (fam == ModelFamily::SDXL || fam == ModelFamily::SD15);
-    for (const auto& w : workers_) {
-        if (w->warming_up.load(std::memory_order_relaxed)) continue;
-        if (w->health.load(std::memory_order_relaxed)
-            == Worker::Health::Quarantined) continue;
-        std::shared_lock lk(w->gpu_mu);
-        if (!w->vram) continue;
-        for (const auto& e : w->vram->snapshot()) {
-            if (composite) {
-                // SDXL/SD15: per-checkpoint UNet (cheap CLIP/VAE resident does
-                // NOT count). Registry UNet entries carry family=="sdxl" for both
-                // SDXL and SD15; the per-checkpoint label is the model-specific key.
-                if (e.subkind == "unet" && e.label == checkpoint) return true;
-            } else {
-                // Z-Image/Flux2: the DiT lives under a fixed label, so match
-                // family + the DiT subkind ("s3_dit"/"flux2_dit"). One DiT per
-                // family → DiT-subkind family membership is the residency verdict.
-                if (e.family == fam_str
-                    && e.subkind.size() >= 3
-                    && e.subkind.compare(e.subkind.size() - 3, 3, "dit") == 0)
-                    return true;
-            }
-        }
-    }
-    return false;
-}
+// (Dispatcher::unet_resident_anywhere was removed here: its only caller was the
+// HTTP submit path's resident/cold lane gate, which the pull/claim redesign deleted.
+// It walked every healthy card's VRAMRegistry snapshot on each submit and the result
+// was discarded. lane_overprovision_budget below is unaffected — the /capacity JSON
+// passes its `resident` flag as a literal to report ovp_resident/ovp_cold.)
 
 std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
                                                   bool resident) const {

@@ -484,20 +484,8 @@ public:
     // first one frees the sdxl_hires-capable worker.
     std::size_t max_concurrent_for_capability(const std::string& cap) const;
 
-    // True if the job's EXPENSIVE component — the UNet (DiT for
-    // Z-Image/Flux2) — is already VRAM-resident on ANY healthy
-    // (non-warming/non-quarantined) card. This is the resident/cold
-    // verdict that drives the model-aware overprovision budget: a
-    // resident expensive component means a queued job runs instantly
-    // (no slow PCIe-Gen3 reload, no eviction risk); a resident cheap
-    // CLIP/VAE does NOT count. Per-family predicate mirrors
-    // shared_component_bonus's registry walk:
-    //   - SDXL / SD15: UNet is per-checkpoint → match
-    //     subkind=="unet" && label==checkpoint.
-    //   - Z-Image / Flux2: the DiT is one shared model under a fixed
-    //     label → match family + the DiT subkind ("s3_dit"/"flux2_dit").
-    bool unet_resident_anywhere(ModelFamily fam,
-                                const std::string& checkpoint) const;
+    // (unet_resident_anywhere was removed with the push-model admission gate that
+    // was its only caller — see the note in dispatcher.cpp.)
 
     // Per-lane overprovision budget for capability `cap`: sum of the
     // effective per-card overprovision knob (resident vs cold) over the

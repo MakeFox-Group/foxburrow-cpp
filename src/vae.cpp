@@ -1,4 +1,5 @@
 #include "foxburrow/vae.hpp"
+#include "foxburrow/vae_common.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"
 
@@ -11,17 +12,12 @@ namespace {
 constexpr int kGroupNormGroups = 32;
 constexpr double kGroupNormEps = 1e-6;
 
-foxburrow::nn::GroupNorm make_gn(int channels) {
-    return foxburrow::nn::GroupNorm(kGroupNormGroups, channels, kGroupNormEps, /*affine=*/true);
-}
+// Factories shared via vae_common (they construct, never name — key parity is unaffected).
+foxburrow::nn::GroupNorm make_gn(int channels) { return vae_common::gn32(channels); }
 
-foxburrow::nn::Conv2d make_conv3x3(int in_ch, int out_ch) {
-    return foxburrow::nn::Conv2d(in_ch, out_ch, /*kernel=*/3, /*stride=*/1, /*padding=*/1);
-}
+foxburrow::nn::Conv2d make_conv3x3(int in_ch, int out_ch) { return vae_common::conv3x3(in_ch, out_ch); }
 
-foxburrow::nn::Conv2d make_conv1x1(int in_ch, int out_ch) {
-    return foxburrow::nn::Conv2d(in_ch, out_ch, /*kernel=*/1, /*stride=*/1, /*padding=*/0);
-}
+foxburrow::nn::Conv2d make_conv1x1(int in_ch, int out_ch) { return vae_common::conv1x1(in_ch, out_ch); }
 
 }  // namespace
 

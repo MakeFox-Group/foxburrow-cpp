@@ -26,6 +26,7 @@
 //       L3: 256→128 (resnet0 shorts), 128→128, 128→128, NO upsample
 
 #include "foxburrow/flux2_vae.hpp"
+#include "foxburrow/vae_common.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -36,16 +37,9 @@ namespace {
 // SiLU (swish) activation used by the resnet/attention pre-norms.
 inline torch::Tensor swish(const torch::Tensor& x) { return torch::silu(x); }
 
-// 3×3 conv with padding=1, stride=s. bias=true (diffusers default).
-foxburrow::nn::Conv2d conv3x3(int in_ch, int out_ch, int stride = 1) {
-    return foxburrow::nn::Conv2d(in_ch, out_ch, /*kernel_size=*/3,
-                                 /*stride=*/stride, /*padding=*/1,
-                                 /*dilation=*/1, /*groups=*/1,
-                                 /*bias=*/true);
-}
-foxburrow::nn::Conv2d conv1x1(int in_ch, int out_ch) {
-    return foxburrow::nn::Conv2d(in_ch, out_ch, /*kernel_size=*/1);
-}
+// Factories shared via vae_common (they construct, never name — key parity is unaffected).
+using vae_common::conv3x3;
+using vae_common::conv1x1;
 
 // diffusers VAE uses 32 groups everywhere, eps=1e-6.
 foxburrow::nn::GroupNorm gn32(int channels) {

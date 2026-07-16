@@ -307,10 +307,6 @@ public:
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.
-struct SDXLMarkers {
-    bool v_pred = false;
-    bool ztsnr  = false;
-};
-SDXLMarkers detect_sdxl_markers(SafetensorsFile& f);
+// (SDXLMarkers + detect_sdxl_markers REMOVED — declared and defined, zero callers.)
 
 }  // namespace foxburrow

@@ -119,8 +119,6 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
 
 add_library(foxburrow_core STATIC
-    src/affine_working_set.cpp
-    src/harm_ms.cpp
     src/checksum.cpp
     src/clip_g.cpp
     src/clip_l.cpp
@@ -157,7 +155,6 @@ add_library(foxburrow_core STATIC
     src/lora.cpp
     src/model_registry.cpp
     src/noise_blend.cpp
-    src/operators.cpp
     src/flow_match_sampler.cpp
     src/flux_vae.cpp
     src/pipeline.cpp
@@ -219,7 +216,6 @@ add_library(foxburrow_core STATIC
     src/upscaler_cache.cpp
     src/vae.cpp
     src/vae_tile_selector.cpp
-    src/weight_store.cpp
     src/zimage_pipeline.cpp
 )
 target_include_directories(foxburrow_core PUBLIC include)

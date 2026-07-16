@@ -2769,11 +2769,6 @@ bool SDXLPipeline::can_batch(const GenerateParams& a, const GenerateParams& b) c
     return generate_params_can_batch(ModelFamily::SDXL, a, b);
 }
 
-SDXLMarkers detect_sdxl_markers(SafetensorsFile& f) {
-    SDXLMarkers m;
-    m.v_pred = f.get("v_pred").has_value();
-    m.ztsnr  = f.get("ztsnr").has_value();
-    return m;
-}
+// (detect_sdxl_markers REMOVED — zero callers.)
 
 }  // namespace foxburrow

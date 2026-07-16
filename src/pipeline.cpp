@@ -935,6 +935,10 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     int  inpaint_cx1 = 0, inpaint_cy1 = 0, inpaint_cx2 = 0, inpaint_cy2 = 0;
 
     // Inpaint blend params (consumed in the denoise loop below).
+    // mask_proc is the processed mask at PROCESSING-pixel res (1=repaint). It lives at
+    // FUNCTION scope because the hires pass must rebuild the latent keep-mask at ITS OWN
+    // grid — the base-res inpaint_nmask below is the wrong shape for the hires latent.
+    torch::Tensor mask_proc;            // [1,1,Hp,Wp] f32, 1=repaint
     torch::Tensor inpaint_nmask;        // [1, 1, Hlat, Wlat], 1.0 = keep original
     bool          inpaint_active = false;
     bool          inpaint_soft   = false;
@@ -983,7 +987,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         //    masked bbox, upscale it to the processing size, generate, paste back.
         //    (processing.py:1718-1737 + masking.get_crop_region_v2/expand_crop_region)
         torch::Tensor img_proc_hwc = img_hwc;   // [Hp,Wp,3] u8 → encode
-        torch::Tensor mask_proc    = mask_px;   // [1,1,Hp,Wp] → fill + latmask
+        mask_proc                  = mask_px;   // [1,1,Hp,Wp] → fill + latmask (hoisted)
         if (have_mask) {
             // Full-res ("only masked") crop is incompatible with hires/Enhance:
             // the whole frame gets ESRGAN+hires-refined, so cropping to the mask
@@ -1782,6 +1786,34 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         spdlog::info("hires-fix: sigma_start={:.3f} (idx {}/{}), {} sigmas → {} denoise steps",
                      sigma_start, start_idx, total - 1,
                      sigmas_hr.size(0), sigmas_hr.size(0) - 1);
+
+        // 2b) INPAINT + HIRES: rebuild the keep-mask and init_latent at the HIRES latent
+        //     grid. Both were built ONCE at the base latent res and are captured by the
+        //     denoise lambda that is reused verbatim for this pass, so without this the
+        //     hires-res x_in/denoised multiply a base-res mask/init — dims differ and are
+        //     not 1, so it is a non-broadcastable shape mismatch that THROWS. The combo is
+        //     intended and reachable: whole-frame inpaint is deliberately kept active under
+        //     hires (only the full-res "only masked" crop is disabled). This mirrors what
+        //     the block below already does for added_cond and the regional masks.
+        //
+        //     A1111 does exactly this (processing.py resizes latmask to the working latent
+        //     and blends samples*nmask + init_latent*mask); ComfyUI likewise interpolates
+        //     the mask to the latent dims. init_latent is snapshotted PRE-noise because
+        //     that IS the ESRGAN-enhanced original at hires res — precisely what the keep
+        //     region must be restored to. Fill modes 2/3 are NOT re-applied: they only ever
+        //     seed the base pass's starting latent.
+        if (inpaint_active && init_latent.defined() && mask_proc.defined()) {
+            auto latmask_hr = torch::nn::functional::interpolate(
+                                  mask_proc.to(device, torch::kFloat32),
+                                  torch::nn::functional::InterpolateFuncOptions()
+                                      .size(std::vector<int64_t>{H_lat_hr, W_lat_hr})
+                                      .mode(torch::kBicubic).align_corners(false))
+                                  .clamp(0.0f, 1.0f);
+            inpaint_nmask = (1.0 - latmask_hr).to(device, dtype).contiguous();
+            init_latent   = x_hr.to(device, dtype).clone();
+            spdlog::info("hires-fix: rebuilt inpaint keep-mask + init_latent at hires latent {}x{}",
+                         H_lat_hr, W_lat_hr);
+        }
 
         // 3) Add noise at sigma_start: x_noised = x_hr + noise * sigma_start.
         //    (k-diffusion / forge img2img convention.)

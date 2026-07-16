@@ -249,7 +249,13 @@ static AnimaInpaintBox anima_inpaint_box(const GenerateParams& req, int procW, i
     if (req.init_image.empty() || req.init_mask.empty() || !req.inpaint_full_res) return b;
     const int W = procW, H = procH;
     auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-    if (mh.size(2) >= 3) mh = mh.slice(2, 0, 1).contiguous();
+    // Reduce ANY multi-channel mask to luminance (channel 0). decode_image_bytes with
+    // prefer_rgba=false keeps the source channel count, so an L/A grayscale+alpha PNG
+    // arrives as [H,W,2] — `>= 3` left that unreduced, and the expand({...,3}) below then
+    // threw on the size-2 dim (a size-2 dim cannot grow to 3). Channel 0 is luminance for
+    // L=1 / LA=2 / RGB=3 / RGBA=4 alike, so `> 1` is the correct test — and it matches the
+    // three sibling reductions (:274, :958, :1484).
+    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
     if (mh.size(0) != H || mh.size(1) != W)
         mh = lanczos_resize_u8(mh.expand({mh.size(0), mh.size(1), 3}).contiguous(), H, W)
                  .slice(2, 0, 1).contiguous();

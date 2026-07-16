@@ -92,7 +92,7 @@ SDXLUNet build_unet_from_safetensors(
 //   t: [B] (any float dtype works; cast to float inside)
 //   dim: embedding size (must be even for the cos/sin split)
 // Returns [B, dim] on the same device as t.
-torch::Tensor timestep_embedding(const torch::Tensor& t, int dim, double max_period = 10000.0);
+// timestep_embedding moved to dit_common.hpp (sinusoidal_timestep_embedding).
 
 // Build the SDXL "add_time_ids" / size conditioning vector (6 values per row,
 // each turned into 256-dim sincos, concatenated to 1536), then prepended with

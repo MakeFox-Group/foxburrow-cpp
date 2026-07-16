@@ -4,6 +4,8 @@
 // Image-only (temporal patch T=1). Runs in bf16; returns fp32 velocity.
 
 #include "foxburrow/cosmos_dit.hpp"
+
+#include "foxburrow/dit_common.hpp"
 #include "foxburrow/regional.hpp"    // RegionalAttnState + current_regional_state (attn-mode regional)
 #include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn kernel
 #include "foxburrow/fbcache.hpp"     // First-Block-Cache — skip blocks 1..N-1 on slow-change steps
@@ -28,18 +30,12 @@ static bool anima_sage_enabled() { return runtime_tuning().anima.sage_enabled; }
 // Free helpers
 // ----------------------------------------------------------------------------
 
-torch::Tensor cosmos_timestep_sincos(const torch::Tensor& t, int dim) {
-    // Cosmos `Timesteps`: half = dim/2, exponent = -log(10000)*arange(half)/half,
-    // emb = t ⊗ exp(exponent), out = cat[cos, sin]  (cos first).
-    auto tf = t.flatten().to(torch::kFloat32);            // [N]
-    const int half = dim / 2;
-    auto exponent = torch::arange(
-        half, torch::TensorOptions().dtype(torch::kFloat32).device(t.device()));
-    exponent = exponent.mul(-std::log(10000.0) / static_cast<double>(half));
-    auto freqs = torch::exp(exponent);                    // [half]
-    auto emb = tf.unsqueeze(1) * freqs.unsqueeze(0);      // [N, half]
-    return torch::cat({torch::cos(emb), torch::sin(emb)}, -1);   // [N, dim]
-}
+// (cosmos_timestep_sincos moved to dit_common.hpp as sinusoidal_timestep_embedding.
+// Cosmos' `Timesteps` is the same cos-first sinusoid at max_period=10000, time_factor=1;
+// its t.flatten() was a no-op for the [B] sigma the only call site passes. The shared body
+// folds the scalar as -log(P)*arange/half rather than arange*(-log(P)/half), a <=1 ULP
+// op-order shift on a family that is non-deterministic by design, and it gains the
+// frequency cache Cosmos never had — the table was rebuilt every denoise step.)
 
 // Split-half (NeoX) rotary: out = x*cos + rotate_half(x)*sin, rotate_half([a,b])=[-b,a].
 // x: [B, L, H, Dh]; cos/sin: [L, Dh] (already duplicated across the two halves).
@@ -507,7 +503,7 @@ torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,
     if (auto* rs = foxburrow::current_regional_state()) rs->set_grid(Hp, Wp);
 
     // timestep embedding (fed sigma directly): normed sincos + adaLN-LoRA
-    auto sincos = cosmos_timestep_sincos(sigma, model_channels_).to(cdt);   // [B, D]
+    auto sincos = sinusoidal_timestep_embedding(sigma, model_channels_).to(cdt);   // [B, D]
     auto emb = t_embedding_norm->forward(sincos).unsqueeze(1);      // [B,1,D]
     auto adaln_lora = t_embedder->forward(sincos).unsqueeze(1);     // [B,1,3D]
 

@@ -32,7 +32,7 @@ namespace foxburrow {
 
 // Sinusoidal timestep features (Cosmos `Timesteps`): cos|sin, base 10000,
 // `t` fed directly (== sigma). Returns [N, dim].
-torch::Tensor cosmos_timestep_sincos(const torch::Tensor& t, int dim);
+// cosmos_timestep_sincos moved to dit_common.hpp (sinusoidal_timestep_embedding).
 
 // Split-half (NeoX/LLaMA) rotary application. `x` is [B, L, H, Dh]; cos/sin are
 // [L, Dh] (already duplicated across the two halves). Runs in fp32.

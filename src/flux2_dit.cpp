@@ -15,6 +15,8 @@
 
 #include "foxburrow/flux2_dit.hpp"
 
+#include "foxburrow/dit_common.hpp"
+
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 
@@ -30,35 +32,10 @@ namespace foxburrow {
 // These have no parameters — they're pure tensor math.
 // ---------------------------------------------------------------------------
 
-torch::Tensor timestep_embedding(const torch::Tensor& t_in, int dim,
-                                 double max_period, double time_factor)
-{
-    // Sinusoidal positional embedding matching the reference's exact formula.
-    // The whole sinusoid (including the FLUX ×1000 time_factor scale) MUST be
-    // computed in fp32: bf16 carries ~3 significant digits, so applying ×1000
-    // to a bf16 timestep would quantize adjacent sampling steps onto the same
-    // embedding. Cast to fp32 BEFORE the scale, downcast back to the model
-    // dtype only after the embedding is built (the trailing isFloatingType
-    // cast below). Reference FLUX.2 embeds the timestep in fp32.
-    auto t = t_in.to(torch::kFloat32) * time_factor;
-    const int half = dim / 2;
-    auto freqs = torch::exp(
-        -std::log(max_period) *
-        torch::arange(0, half,
-                      torch::TensorOptions().device(t.device()).dtype(torch::kFloat32)) /
-        static_cast<double>(half));
-    auto args = t.unsqueeze(-1) * freqs.unsqueeze(0);
-    auto emb  = torch::cat({torch::cos(args), torch::sin(args)}, -1);
-    if (dim % 2) {
-        emb = torch::cat(
-            {emb, torch::zeros({emb.size(0), 1}, emb.options())}, -1);
-    }
-    // Return the embedding in fp32. The whole sinusoid is computed at full
-    // precision; callers downcast to the model dtype right before feeding the
-    // time_in / guidance_in MLP (whose weights are the model dtype). Keeping
-    // this fp32 means the timestep input dtype no longer pollutes the embedding.
-    return emb;
-}
+// (timestep_embedding moved to dit_common.hpp as sinusoidal_timestep_embedding — same
+// formula, same fp32-before-scale rule, same odd-dim zero-pad, so Flux2 stays
+// bit-identical; it also gains the frequency cache and no longer collides with the
+// unet.hpp overload of the same name.)
 
 namespace {
 torch::Tensor rope_axis(const torch::Tensor& pos, int dim, int theta) {
@@ -449,11 +426,11 @@ torch::Tensor Flux2DiTImpl::forward(
     // Timestep + (optional) guidance embedding → adaLN conditioning vec.
     // timestep_embedding now returns fp32 (full-precision sinusoid); downcast
     // to the model dtype (x) before the time_in / guidance_in MLP weights.
-    auto time_emb = timestep_embedding(timesteps, 256).to(x.scalar_type());
+    auto time_emb = sinusoidal_timestep_embedding(timesteps, 256, /*max_period=*/10000.0, /*time_factor=*/1000.0).to(x.scalar_type());
     auto vec = time_in->forward(time_emb);
     if (params_.use_guidance_embed) {
         TORCH_CHECK(guidance.defined(), "Flux2DiT: guidance required when use_guidance_embed");
-        auto g_emb = timestep_embedding(guidance, 256).to(x.scalar_type());
+        auto g_emb = sinusoidal_timestep_embedding(guidance, 256, /*max_period=*/10000.0, /*time_factor=*/1000.0).to(x.scalar_type());
         vec = vec + guidance_in->forward(g_emb);
     }
 
@@ -576,10 +553,10 @@ torch::Tensor Flux2DiTImpl::forward_streamed(
     const int64_t num_txt = pre.num_txt;
     // timestep_embedding returns fp32; downcast to the model dtype (x) before
     // the time_in / guidance_in MLP weights.
-    auto time_emb = timestep_embedding(timesteps, 256).to(x.scalar_type());
+    auto time_emb = sinusoidal_timestep_embedding(timesteps, 256, /*max_period=*/10000.0, /*time_factor=*/1000.0).to(x.scalar_type());
     auto vec = time_in->forward(time_emb);
     if (params_.use_guidance_embed) {
-        auto g_emb = timestep_embedding(guidance, 256).to(x.scalar_type());
+        auto g_emb = sinusoidal_timestep_embedding(guidance, 256, /*max_period=*/10000.0, /*time_factor=*/1000.0).to(x.scalar_type());
         vec = vec + guidance_in->forward(g_emb);
     }
     auto mod_img = double_stream_modulation_img->forward(vec);

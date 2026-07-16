@@ -74,10 +74,7 @@ namespace foxburrow {
 // t_scale=1000 (from config). The pipeline passes a normalized t∈[0,1], so
 // default time_factor=1000 here scales it up to the [0,1000] range the model
 // was trained on.
-torch::Tensor zimage_timestep_embedding(const torch::Tensor& t,
-                                        int dim,
-                                        double max_period = 10000.0,
-                                        double time_factor = 1000.0);
+// zimage_timestep_embedding moved to dit_common.hpp (sinusoidal_timestep_embedding).
 
 // ---------- Attention with fused QKV ----------
 struct ZAttentionImpl : torch::nn::Module {

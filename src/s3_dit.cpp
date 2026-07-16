@@ -1,5 +1,7 @@
 #include "foxburrow/s3_dit.hpp"
 
+#include "foxburrow/dit_common.hpp"
+
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/state_dict_loader.hpp"
@@ -564,19 +566,8 @@ torch::Tensor apply_zrope(const torch::Tensor& x,
 // timestep in [0,1] (computed as `(num_train - raw_t) / num_train` from the
 // scheduler), so the default time_factor here is 1000 — scaling the [0,1]
 // input back up to [0,1000] which matches what the model was trained on.
-torch::Tensor zimage_timestep_embedding(const torch::Tensor& t, int dim,
-                                        double max_period, double time_factor)
-{
-    if (dim % 2 != 0) throw std::invalid_argument("zimage_timestep_embedding: dim must be even");
-    auto t_scaled = t.to(torch::kFloat32) * static_cast<float>(time_factor);
-    const int half = dim / 2;
-    auto freqs = torch::exp(
-        -std::log(max_period) *
-        torch::arange(half, torch::TensorOptions().dtype(torch::kFloat32).device(t.device())) /
-        static_cast<float>(half));
-    auto args = t_scaled.unsqueeze(-1) * freqs.unsqueeze(0);
-    return torch::cat({torch::cos(args), torch::sin(args)}, /*dim=*/-1);
-}
+// (zimage_timestep_embedding moved to dit_common.hpp as sinusoidal_timestep_embedding —
+// same body verbatim, so Z-Image stays bit-identical; it also gains the frequency cache.)
 
 // ---------- ZAttention ----------
 ZAttentionImpl::ZAttentionImpl(int hidden, int num_heads)
@@ -956,7 +947,8 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     torch::Tensor cap_mask, img_mask;
 
     // ---- 6) Timestep embedding → adaln conditioning.
-    auto t_freq = zimage_timestep_embedding(t, /*dim=*/256);   // [B, 256] fp32
+    auto t_freq = sinusoidal_timestep_embedding(t, /*dim=*/256,
+                                                /*max_period=*/10000.0, /*time_factor=*/1000.0);   // [B, 256] fp32
     t_freq = t_freq.to(dtype);
     auto adaln = t_embedder->forward(t_freq);                   // [B, adaln_in_dim]
 

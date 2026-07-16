@@ -192,9 +192,7 @@ std::pair<torch::Tensor, torch::Tensor> apply_rope(
 
 // Free function — sinusoidal timestep embedding (replaces torch's, identical
 // to the reference's implementation including the 1000× scale factor).
-torch::Tensor timestep_embedding(const torch::Tensor& t, int dim,
-                                 double max_period = 10000.0,
-                                 double time_factor = 1000.0);
+// timestep_embedding moved to dit_common.hpp (sinusoidal_timestep_embedding).
 
 // ---------------------------------------------------------------------------
 // Modulation: produces shift/scale/gate triples for the adaLN-zero

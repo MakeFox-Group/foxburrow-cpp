@@ -127,6 +127,7 @@ add_library(foxburrow_core STATIC
     src/component_manager.cpp
     src/cost_model.cpp
     src/demand_tracker.cpp
+    src/dit_common.cpp
     src/dispatcher.cpp
     src/dtype.cpp
     src/event_bus.cpp

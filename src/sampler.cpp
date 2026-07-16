@@ -108,9 +108,24 @@ torch::Tensor linspace_sigmas(int steps, const DDPMSchedule& ddpm,
     // timesteps decreasing from N-1 down to 0, in `steps` evenly-spaced steps.
     auto ts = torch::linspace(static_cast<double>(N - 1), 0.0, steps,
                               torch::TensorOptions().dtype(torch::kFloat64));
-    auto idx = ts.round().to(torch::kLong).clamp(0, N - 1);
-    // Pick sigmas at those integer timesteps.
-    auto sigs = ddpm.sigmas.index_select(0, idx).to(torch::kFloat32);
+    // The timesteps are FRACTIONAL, so interpolate LOG-linearly between the two
+    // bracketing DDPM indices — do NOT snap to the nearest one. Rounding cost up to
+    // half a timestep of log-sigma accuracy for any step count that doesn't divide
+    // num_timesteps, i.e. every real 20/25/30-step request. This mirrors k-diffusion's
+    // CompVisDenoiser.t_to_sigma and ComfyUI's ModelSamplingDiscrete.sigma(), and is the
+    // exact inverse of sigma_to_t() above, which already log-interpolates.
+    //
+    // Interpolate over the STORED log_sigmas (not a freshly-computed log of sigmas) so
+    // the zSNR-rescaled schedule stays consistent — pipeline.cpp refreshes both buffers
+    // together when it rescales. Both endpoints are finite (zSNR clamps the terminal
+    // alphas_bar to 4.9e-08 rather than 0), so no inf/NaN can enter the blend.
+    const auto low_f = torch::floor(ts);
+    const auto w     = ts - low_f;                                  // frac in [0,1)
+    const auto low   = low_f.to(torch::kLong).clamp(0, N - 1);
+    const auto high  = torch::ceil(ts).to(torch::kLong).clamp(0, N - 1);
+    const auto ls    = ddpm.log_sigmas.to(torch::kFloat64);
+    auto sigs = torch::exp((1.0 - w) * ls.index_select(0, low)
+                           + w * ls.index_select(0, high)).to(torch::kFloat32);
     if (device != torch::kCPU) sigs = sigs.to(device);
     auto zero = torch::zeros({1}, sigs.options());
     return torch::cat({sigs, zero}, 0);

@@ -748,18 +748,24 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     std::vector<VRAMRegistry::Token> stage_pins;
     for (auto t : hard_active) stage_pins.push_back(t);
     if (tok_lora_ != VRAMRegistry::kInvalidToken) stage_pins.push_back(tok_lora_);
-    for (auto t : stage_pins) registry_->pin(t, true);
 
     // Exception-safe pin window. admit_activation() runs a wide CUDA path (reserve_for → per-victim
     // unload hooks → CUDACachingAllocator::emptyCache / cudaMemGetInfo) that can raise a NON-OOM
-    // c10::Error. If it throws, the boolean pins set just above MUST be released — otherwise they leak
-    // FOREVER: any_component_pinned() sticks true → the dispatcher's pipeline-shedding loop skips this
+    // c10::Error. If it throws, the boolean pins MUST be released — otherwise they leak FOREVER:
+    // any_component_pinned() sticks true → the dispatcher's pipeline-shedding loop skips this
     // pipeline → its components stay use_count>1 → the module cache declines eviction → the card is
     // wedged holding an un-droppable stale model. Fleet-wide that idles GPUs (they sit at 0% util with
     // the wrong model resident) and only a daemon restart clears it — the "runs fine for a while, then
     // degrades" starvation. Boolean pins are idempotent, so releasing here can never double-release a
     // pin the reservation later owns on the (throw-free) Admitted path.
+    //
+    // The ACQUIRE loop is the first statement INSIDE the try, not above it: pin() constructs a
+    // unique_lock<shared_mutex> whose lock() can itself throw std::system_error, and a throw
+    // partway through the loop would otherwise strand every pin already set — leaking straight
+    // into the same wedge this block exists to prevent. Idempotency makes the catch's blanket
+    // release over all stage_pins correct even for the not-yet-pinned tail.
     try {
+        for (auto t : stage_pins) registry_->pin(t, true);
         auto result = registry_->admit_activation(room, hold, hard_active, soft_active,
                                                   unloaded_keep_bytes, last_resort, defer_count);
         if (result.status == AdmissionStatus::Admitted)

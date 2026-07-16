@@ -234,6 +234,32 @@ const std::set<std::string>& known_capabilities() {
     return caps;
 }
 
+const std::set<std::string>& main_lane_generate_families() {
+    // Keep in sync with the hires-cleanup family list in finalize_gpu_capabilities.
+    static const std::set<std::string> fams = {
+        "sdxl", "sd15", "zimage", "flux2", "anima",
+    };
+    return fams;
+}
+
+const std::set<std::string>& main_lane_other_capabilities() {
+    static const std::set<std::string> caps = { "upscale", "bgremove", "vlm" };
+    return caps;
+}
+
+bool has_main_lane_generate_family(const std::set<std::string>& caps) {
+    for (const auto& f : main_lane_generate_families())
+        if (caps.count(f)) return true;
+    return false;
+}
+
+bool has_main_lane_capability(const std::set<std::string>& caps) {
+    if (has_main_lane_generate_family(caps)) return true;
+    for (const auto& c : main_lane_other_capabilities())
+        if (caps.count(c)) return true;
+    return false;
+}
+
 void finalize_gpu_model_gates(GpuConfig& g, const ModelRegistry& registry) {
     auto groups = model_groups_for(registry);
     auto expand_into = [&](std::set<std::string>& s, const char* which) {

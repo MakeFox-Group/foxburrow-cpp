@@ -568,6 +568,25 @@ bool gpu_has_capability(const GpuConfig& g, const std::string& cap);
 // pointer to a static set populated lazily on first call.
 const std::set<std::string>& known_capabilities();
 
+// ── main-lane membership — the SINGLE SOURCE for every capacity/ceiling gate ──
+// A generate family that occupies the main GPU lane. Every capacity predicate MUST
+// derive from this set: a family missing from a gate contributes 0 to that ceiling,
+// so its jobs sit in `queued` forever with no error (this is exactly how `anima`
+// wedged on a card that denied the other families). Base families only — a
+// "<fam>_hires" capability is meaningless without its base.
+const std::set<std::string>& main_lane_generate_families();
+
+// The non-generate ops that also occupy the main GPU lane.
+const std::set<std::string>& main_lane_other_capabilities();
+
+// True iff `caps` can run a generate/img2img job at all (any main-lane family).
+bool has_main_lane_generate_family(const std::set<std::string>& caps);
+
+// True iff `caps` lets a card contribute to the SYNTHETIC "main_lane" — there is no
+// literal "main_lane" capability, so a card counts iff it has any main-lane generate
+// family OR any main-lane op (upscale/bgremove/vlm).
+bool has_main_lane_capability(const std::set<std::string>& caps);
+
 // Resolve model groups against the discovered registry. Call AFTER
 // the registry has populated. Throws on unknown model group name; an
 // unknown bare label is allowed (operator might be a name we haven't

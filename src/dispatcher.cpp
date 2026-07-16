@@ -1710,7 +1710,7 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
         }
         const auto& caps = w->gpu.capabilities_derived;
         if (kind == "generate" || kind == "img2img") {
-            if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")) ++n;
+            if (has_main_lane_generate_family(caps)) ++n;
         } else if (kind == "upscale") {
             if (caps.count("upscale")) ++n;
         } else if (kind == "tag") {
@@ -1790,9 +1790,7 @@ std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
         // is 0 and the overprovision never applies (the gate rejects on main_lane
         // before the cap lane's budget is even consulted).
         const bool capable = (cap == "main_lane")
-            ? (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")
-               || caps.count("sd15") || caps.count("upscale")
-               || caps.count("bgremove") || caps.count("vlm"))
+            ? has_main_lane_capability(caps)
             : (caps.count(cap) > 0);
         if (!capable) continue;
         const int v = resident
@@ -1834,10 +1832,7 @@ std::size_t Dispatcher::total_main_lane() const {
                 || Gpus::instance()[w->device.index()].defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
-        if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")
-         || caps.count("sd15")
-         || caps.count("upscale") || caps.count("bgremove")
-         || caps.count("vlm")) {
+        if (has_main_lane_capability(caps)) {
             ++n;
         }
     }
@@ -1856,7 +1851,7 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
         if (kind == "generate" || kind == "img2img") {
-            if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")) ++n;
+            if (has_main_lane_generate_family(caps)) ++n;
         } else if (kind == "upscale") {
             if (caps.count("upscale")) ++n;
         } else if (kind == "tag") {
@@ -1915,9 +1910,7 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
             if (g.pending_work() > 0) continue;
         }
         const auto& caps = w->gpu.capabilities_derived;
-        if (caps.count("sdxl") || caps.count("zimage") || caps.count("flux2")
-         || caps.count("upscale") || caps.count("bgremove")
-         || caps.count("vlm")) {
+        if (has_main_lane_capability(caps)) {
             ++n;
         }
     }

@@ -17,7 +17,7 @@
 
 namespace foxburrow {
 
-bool sage_available() { return true; }
+// (sage_available REMOVED — declared and defined, zero call sites.)
 
 torch::Tensor sage_attn_fp8(const torch::Tensor& q_in,
                             const torch::Tensor& k_in,

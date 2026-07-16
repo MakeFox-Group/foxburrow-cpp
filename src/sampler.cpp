@@ -336,17 +336,7 @@ bool sampler_supported(const std::string& family, const std::string& sampler) {
     return false;
 }
 
-bool sampler_is_stochastic(Sampler s) {
-    switch (s) {
-        case Sampler::EulerA:
-        case Sampler::DPMPP_2M_SDE:
-        case Sampler::DPMPP_SDE:
-        case Sampler::DPMPP_2S_A:
-            return true;
-        default:
-            return false;
-    }
-}
+// (sampler_is_stochastic REMOVED — declared and defined, zero call sites.)
 
 // ---------------------------------------------------------------------------
 // Helpers used by several samplers

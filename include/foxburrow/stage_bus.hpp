@@ -63,7 +63,8 @@ void emit_lora_apply_timing(const std::string& model);
 // LoRA host-bake read/merge split. SafetensorsFile::materialize calls add_lora_read_us with the µs it
 // spent reading a tensor WHILE the gate is on (lora_read_gate_active); LoraBakeScope (below) gates the
 // bake and splits the accrued read out of BAKE_LORA as a LOAD_LORA row.
-void set_lora_read_gate(bool on);
+// (set_lora_read_gate REMOVED — zero callers. The gate itself is LIVE: stage.cpp sets
+//  t_lora_read_gate directly and reads it via lora_read_gate_active().)
 bool lora_read_gate_active();
 void add_lora_read_us(std::int64_t us);
 

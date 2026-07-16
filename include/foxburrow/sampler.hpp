@@ -152,7 +152,7 @@ enum class Sampler {
 
 const char* to_string(Sampler s);
 std::optional<Sampler> parse_sampler(const std::string& s);
-bool sampler_is_stochastic(Sampler s);
+// (sampler_is_stochastic REMOVED — declared and defined, zero call sites.)
 
 // Build the sigma trajectory for a specific sampler, honoring per-sampler
 // schedule overrides that match A1111/Forge. Currently: UniPC always uses its

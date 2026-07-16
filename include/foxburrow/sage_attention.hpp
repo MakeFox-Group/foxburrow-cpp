@@ -18,7 +18,7 @@ namespace foxburrow {
 
 // True iff the Sage kernels were compiled in (always true in this build; kept as a
 // hook so the caller can fall back to SDPA without an #ifdef).
-bool sage_available();
+// (sage_available REMOVED — declared and defined, zero call sites.)
 
 // Quantized attention. q,k,v are [B, H, L, D] in fp16/bf16, HND layout, with a
 // contiguous last dim; head_dim D must be 64 or 128 (Anima = 128). Returns [B,H,L,D]

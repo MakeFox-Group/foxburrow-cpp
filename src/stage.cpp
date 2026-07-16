@@ -137,7 +137,7 @@ void emit_lora_apply_timing(const std::string& model) {
 // interleaved per-tensor, so they can't be two separate scopes. Instead the bake gates a thread-local
 // read accumulator (materialize accrues into it while the gate is on), and LoraBakeScope reports the
 // read slice as LOAD_LORA and the remaining bake time as BAKE_LORA.
-void set_lora_read_gate(bool on) { t_lora_read_gate = on; }
+// (set_lora_read_gate REMOVED — zero callers; the gate is set directly below.)
 bool lora_read_gate_active()     { return t_lora_read_gate; }
 void add_lora_read_us(std::int64_t us) { if (us > 0) t_lora_read_us += us; }
 

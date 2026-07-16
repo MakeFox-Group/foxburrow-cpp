@@ -202,9 +202,7 @@ void set_frag_min_teardown_interval_s(double seconds) {
     g_frag_min_teardown_interval_s.store(seconds, std::memory_order_relaxed);
 }
 
-double frag_ratio_threshold() {
-    return g_defrag_frag_threshold.load(std::memory_order_relaxed);
-}
+// (frag_ratio_threshold REMOVED — declared and defined, zero call sites.)
 
 void set_vram_emptycache_min_reclaim(std::size_t bytes) {
     g_emptycache_min_reclaim.store(bytes, std::memory_order_relaxed);

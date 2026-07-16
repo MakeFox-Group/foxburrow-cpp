@@ -629,7 +629,7 @@ void set_frag_min_teardown_interval_s(double seconds);
 // Current default-pool fragmentation ratio threshold (the value last set via
 // set_defrag_fragmentation_threshold). The scheduler reads it for the
 // fragmentation_penalty so its engage-point matches the teardown controller's.
-double frag_ratio_threshold();
+// (frag_ratio_threshold REMOVED — declared and defined, zero call sites.)
 
 // Admission-ladder STEP-1 self-reclaim gate (bytes of cached-free below which
 // emptyCache is skipped). Set once at startup from [defaults].

@@ -109,10 +109,17 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
             const int64_t B = x.size(0), Lq = x.size(1);
             const auto& re = rs->region_embeds;                 // [N, Lk, dim]
             const int64_t N = re.size(0), Lk = re.size(1);
-            auto q = q_norm->forward(q_proj->forward(x).view({B, Lq, n_heads_, head_dim_}));
+            // The normalized query over the FULL image is identical for the regional
+            // branch and the ADDBASE branch below, so compute it ONCE and keep the
+            // pre-expand tensor. expand() returns a non-mutating broadcast view, so
+            // q_pre survives intact for qb — this is bit-identical, and it drops one
+            // redundant full-image q_proj GEMM + q_norm per block per step.
+            auto q_pre = q_norm->forward(
+                q_proj->forward(x).view({B, Lq, n_heads_, head_dim_}));               // [B,Lq,H,Dh]
             auto k = k_norm->forward(k_proj->forward(re).view({N, Lk, n_heads_, head_dim_}));
             auto v = v_proj->forward(re).view({N, Lk, n_heads_, head_dim_});
-            q = q.expand({N, Lq, n_heads_, head_dim_}).transpose(1, 2).contiguous();  // [N,H,Lq,Dh]
+            auto q = q_pre.expand({N, Lq, n_heads_, head_dim_})
+                          .transpose(1, 2).contiguous();                              // [N,H,Lq,Dh]
             k = k.transpose(1, 2).contiguous();
             v = v.transpose(1, 2).contiguous();
             auto o = at::scaled_dot_product_attention(q, k, v);                       // [N,H,Lq,Dh]
@@ -123,8 +130,9 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
             // the mask-composited regional output at base_ratio (NOT a masked region).
             if (rs->base_embeds.defined() && rs->base_ratio > 0.0f) {
                 const int64_t Lb = rs->base_embeds.size(1);
-                auto qb = q_norm->forward(q_proj->forward(x).view({B, Lq, n_heads_, head_dim_}))
-                              .transpose(1, 2).contiguous();                          // [1,H,Lq,Dh]
+                // Reuse the pre-expand query from above (B==1 on this path, so it is
+                // exactly what the base SDPA needs) rather than re-running q_proj+q_norm.
+                auto qb = q_pre.transpose(1, 2).contiguous();                         // [1,H,Lq,Dh]
                 auto kb = k_norm->forward(
                               k_proj->forward(rs->base_embeds).view({1, Lb, n_heads_, head_dim_}))
                               .transpose(1, 2).contiguous();

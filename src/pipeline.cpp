@@ -1036,6 +1036,50 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         }
     }
 
+    // ── RESUME MODE: rebuild the inpaint mask state the hires pass needs ────────────
+    // The big img2img/inpaint block above is gated on !resume_mode, so on the stage-DAG
+    // path (base and hires run as SEPARATE invocations, the hires one in resume mode) the
+    // hires pass had inpaint_active == false. It therefore silently DROPPED the inpaint
+    // composite: the whole frame was re-denoised unfrozen at hires_denoise, so the
+    // UNMASKED region drifted instead of being preserved. Only the monolithic single-call
+    // path ever kept the mask — which is why this never surfaced as the shape-mismatch
+    // crash the audit predicted; over HTTP the state simply wasn't there.
+    //
+    // Rebuild ONLY the mask state. Deliberately NOT redone here:
+    //   * the img2img encode / fill / init_latent — resume mode is handed the finished
+    //     base image, and the hires block snapshots init_latent from x_hr PRE-noise,
+    //     which IS the ESRGAN-enhanced original at hires res (what the keep region must
+    //     be restored to). Fill modes only ever seed the base pass.
+    //   * inpaint_full_res — always off here: it is disabled whenever hires is active,
+    //     and resume mode REQUIRES hires (see the guard at the top).
+    //   * the overlay paste-back — it is gated on hires_upscale <= 1.001, so it never
+    //     runs on this path; no overlay tensors are needed.
+    // The hires block then interpolates mask_proc to the hires latent grid and builds
+    // inpaint_nmask + init_latent there.
+    if (resume_mode && !req.init_mask.empty()) {
+        auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
+        if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
+        if (mh.size(0) != req.height || mh.size(1) != req.width)
+            mh = lanczos_resize_u8(
+                     mh.expand({mh.size(0), mh.size(1), 3}).contiguous(),
+                     req.height, req.width).slice(2, 0, 1).contiguous();
+        auto m = mh.to(at::kFloat).div_(255.0f)
+                   .permute({2, 0, 1}).contiguous().unsqueeze(0)
+                   .to(device, torch::kFloat32);          // 1 = repaint
+        if (req.mask_invert) m = (1.0 - m);
+        m = mask_feather(m, static_cast<double>(req.mask_blur));
+        mask_proc      = m;
+        inpaint_active = true;
+        inpaint_soft   = req.soft_inpainting;
+        soft_power     = std::max(0.0, static_cast<double>(req.soft_mask_blend_power));
+        soft_scale     = std::max(0.0, static_cast<double>(req.soft_mask_blend_scale));
+        soft_detail    = std::max(0.01,
+            static_cast<double>(req.soft_inpaint_detail_preservation));
+        spdlog::info("hires-resume: rebuilt inpaint mask state (mode={}) — the hires pass "
+                     "previously dropped the composite and re-denoised the unmasked region",
+                     inpaint_soft ? "soft" : "binary");
+    }
+
     // Seed RNG (process-global). For the single-threaded prototype this is fine;
     // multi-GPU dispatcher will move to per-call generators.
     // -1 means "pick a random seed". Any other negative is a valid signed
@@ -1735,7 +1779,11 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         //     that IS the ESRGAN-enhanced original at hires res — precisely what the keep
         //     region must be restored to. Fill modes 2/3 are NOT re-applied: they only ever
         //     seed the base pass's starting latent.
-        if (inpaint_active && init_latent.defined() && mask_proc.defined()) {
+        // NB: do NOT require init_latent.defined() here. On the stage-DAG resume path the
+        // base encode never ran, so init_latent is empty — and this block is precisely what
+        // creates it (from x_hr pre-noise). Gating on it meant the composite stayed dropped
+        // on exactly the path that needed rebuilding.
+        if (inpaint_active && mask_proc.defined()) {
             auto latmask_hr = torch::nn::functional::interpolate(
                                   mask_proc.to(device, torch::kFloat32),
                                   torch::nn::functional::InterpolateFuncOptions()

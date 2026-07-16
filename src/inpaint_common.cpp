@@ -132,4 +132,47 @@ torch::Tensor masking_fill(const torch::Tensor& img01,
     return (clamp01 ? filled.clamp(0.0, 1.0) : filled).to(img01.dtype());
 }
 
+// Body lifted VERBATIM from pipeline.cpp's apply_inpaint_blend lambda, so SDXL stays
+// bit-identical. The .to(device,dtype) alignment is a no-op for callers whose tensors
+// already match (Anima), so it is safe to keep for both.
+torch::Tensor apply_inpaint_blend(const torch::Tensor& denoised,
+                                  const torch::Tensor& z0,
+                                  const torch::Tensor& keep,
+                                  double sigma,
+                                  bool soft,
+                                  double power,
+                                  double scale,
+                                  double detail)
+{
+    auto init_l = z0.to(denoised.device(), denoised.dtype());
+    auto nmask  = keep.to(denoised.device(), denoised.dtype());
+    if (!soft) {
+        // Binary blend: where nmask is 1, keep z0; where 0, take the new denoised.
+        // Continuous mask values blend proportionally.
+        return denoised * (1.0 - nmask) + init_l * nmask;
+    }
+    // Soft blend — Forge soft_inpainting.py latent_blend(a=init, b=denoised,
+    // t=modified_nmask) where modified_nmask = REPAINT_mask ^ (sigma^power * scale).
+    const double exponent = std::pow(std::max(sigma, 0.0), power) * scale;
+    auto t       = (1.0 - nmask).pow(exponent);   // modified_nmask = repaint^e
+    auto one_t   = 1.0 - t;
+    auto image_interp = init_l * one_t + denoised * t;   // a*(1-t) + b*t
+    // Per-pixel magnitude rescale across channels (detail preservation).
+    auto a_f64 = init_l.to(torch::kFloat64);
+    auto b_f64 = denoised.to(torch::kFloat64);
+    auto t_64     = t.to(torch::kFloat64);
+    auto one_t_64 = 1.0 - t_64;
+    auto eps_t = torch::tensor(1.0e-5, a_f64.options());
+    auto current_mag = image_interp.to(torch::kFloat64)
+                          .norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+                          .add(eps_t);
+    auto a_mag = a_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+                      .pow(detail) * one_t_64;   // init weight = 1-t
+    auto b_mag = b_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
+                      .pow(detail) * t_64;        // denoised weight = t
+    auto desired_mag = (a_mag + b_mag).pow(1.0 / detail);
+    auto scale_t = (desired_mag / current_mag).to(image_interp.dtype());
+    return image_interp * scale_t;
+}
+
 }  // namespace foxburrow

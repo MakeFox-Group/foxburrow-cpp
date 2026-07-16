@@ -55,4 +55,27 @@ void expand_region(int& x1, int& y1, int& x2, int& y2,
 torch::Tensor masking_fill(const torch::Tensor& img, const torch::Tensor& mask01,
                            bool clamp01);
 
+// The per-step inpaint composite applied to each x0 prediction: lock the KEEP region to
+// the clean original latent, let the masked region take the freshly-denoised estimate.
+//
+//   denoised : this step's x0 estimate.
+//   z0       : the clean original latent (SDXL init_latent / Anima inpaint_z0).
+//   keep     : the KEEP mask (1 = keep original). NOTE repaint = 1 - keep.
+//   soft     : false = binary blend; true = Forge soft_inpainting's magnitude-preserving
+//              latent_blend with modified_nmask = repaint^(sigma^power * scale).
+//
+// The KEEP-vs-REPAINT direction is the subtle part and has bitten this code before:
+// Forge's self.nmask is the REPAINT mask, foxburrow's is the KEEP mask, so the exponent
+// must be applied to (1 - keep). Exponentiating KEEP instead gives an init weight of
+// (1-p)^e rather than Forge's 1-p^e. That bug is why this formula must live in exactly
+// ONE place — it previously had three copies (one of them dead and never fixed).
+torch::Tensor apply_inpaint_blend(const torch::Tensor& denoised,
+                                  const torch::Tensor& z0,
+                                  const torch::Tensor& keep,
+                                  double sigma,
+                                  bool soft,
+                                  double power,
+                                  double scale,
+                                  double detail);
+
 }  // namespace foxburrow

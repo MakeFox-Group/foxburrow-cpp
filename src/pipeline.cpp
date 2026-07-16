@@ -1207,45 +1207,14 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // Inpaint blend applied to x_denoised at every step. Binary blend
     // (Forge default) when soft_inpainting=false; soft path uses the
     // magnitude-preserving latent_blend from operators.cpp.
+    // Thin adapter over the shared inpaint_common::apply_inpaint_blend (the formula lives
+    // in exactly one place now — see the KEEP-vs-REPAINT note there).
     auto apply_inpaint_blend =
         [&](const torch::Tensor& denoised, double sigma) -> torch::Tensor
     {
         if (!inpaint_active || !init_latent.defined()) return denoised;
-        auto init_l = init_latent.to(denoised.device(), denoised.dtype());
-        auto nmask  = inpaint_nmask.to(denoised.device(), denoised.dtype());
-        if (!inpaint_soft) {
-            // Binary blend: where nmask is 1, keep init_latent; where
-            // 0, take the new denoised. Continuous mask values blend
-            // proportionally.
-            return denoised * (1.0 - nmask) + init_l * nmask;
-        }
-        // Soft blend — Forge soft_inpainting.py latent_blend(a=init, b=denoised,
-        // t=modified_nmask) where modified_nmask = REPAINT_mask ^ (sigma^power *
-        // scale). Forge's self.nmask is the REPAINT mask (=latmask); foxburrow's
-        // inpaint_nmask is the KEEP mask, so repaint = 1 - nmask. The bug was
-        // exponentiating KEEP (giving init-weight (1-p)^e instead of Forge's
-        // 1-p^e). latent_blend: blended = a*(1-t) + b*t, then magnitude-preserve.
-        const double exponent =
-            std::pow(std::max(sigma, 0.0), soft_power) * soft_scale;
-        auto t       = (1.0 - nmask).pow(exponent);   // modified_nmask = repaint^e
-        auto one_t   = 1.0 - t;
-        auto image_interp = init_l * one_t + denoised * t;   // a*(1-t) + b*t
-        // Per-pixel magnitude rescale across channels (detail preservation).
-        auto a_f64 = init_l.to(torch::kFloat64);
-        auto b_f64 = denoised.to(torch::kFloat64);
-        auto t_64     = t.to(torch::kFloat64);
-        auto one_t_64 = 1.0 - t_64;
-        auto eps_t = torch::tensor(1.0e-5, a_f64.options());
-        auto current_mag = image_interp.to(torch::kFloat64)
-                              .norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
-                              .add(eps_t);
-        auto a_mag = a_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
-                          .pow(soft_detail) * one_t_64;   // init weight = 1-t
-        auto b_mag = b_f64.norm(/*p=*/2, /*dim=*/{1}, /*keepdim=*/true)
-                          .pow(soft_detail) * t_64;        // denoised weight = t
-        auto desired_mag = (a_mag + b_mag).pow(1.0 / soft_detail);
-        auto scale_t = (desired_mag / current_mag).to(image_interp.dtype());
-        return image_interp * scale_t;
+        return foxburrow::apply_inpaint_blend(denoised, init_latent, inpaint_nmask, sigma,
+                                              inpaint_soft, soft_power, soft_scale, soft_detail);
     };
 
     // sigma->t is a pure deterministic function of sigma. The DDPM schedule is

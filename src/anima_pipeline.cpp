@@ -1020,29 +1020,16 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // Inpaint post-blend (SDXL apply_inpaint_blend parity): lock the KEEP region to the clean
     // original z0; the masked region keeps the freshly-denoised x0. Binary (Forge default) or the
     // magnitude-preserving soft blend. inpaint_keep is the KEEP mask, so repaint = 1 - keep.
+    // Thin adapter over the shared inpaint_common::apply_inpaint_blend — same formula the
+    // SDXL pipeline uses (this was a verbatim re-paste of it).
     auto apply_inpaint_blend = [&](const torch::Tensor& denoised, double sigma) -> torch::Tensor {
         if (!inpaint_active) return denoised;
-        if (!req.soft_inpainting)
-            return denoised * (1.0 - inpaint_keep) + inpaint_z0 * inpaint_keep;
-        // Soft: modified_nmask = repaint^(σ^power · scale); Forge soft_inpainting latent_blend with
-        // per-pixel magnitude preservation across channels (detail preservation).
-        const double soft_power  = std::max(0.0, static_cast<double>(req.soft_mask_blend_power));
-        const double soft_scale  = std::max(0.0, static_cast<double>(req.soft_mask_blend_scale));
-        const double soft_detail = std::max(0.01, static_cast<double>(req.soft_inpaint_detail_preservation));
-        const double exponent = std::pow(std::max(sigma, 0.0), soft_power) * soft_scale;
-        auto t      = (1.0 - inpaint_keep).pow(exponent);   // modified_nmask = repaint^e
-        auto one_t  = 1.0 - t;
-        auto image_interp = inpaint_z0 * one_t + denoised * t;   // a·(1-t) + b·t
-        auto a_f64 = inpaint_z0.to(torch::kFloat64);
-        auto b_f64 = denoised.to(torch::kFloat64);
-        auto t_64 = t.to(torch::kFloat64), one_t_64 = 1.0 - t_64;
-        auto eps_t = torch::tensor(1.0e-5, a_f64.options());
-        auto current_mag = image_interp.to(torch::kFloat64).norm(2, {1}, /*keepdim=*/true).add(eps_t);
-        auto a_mag = a_f64.norm(2, {1}, /*keepdim=*/true).pow(soft_detail) * one_t_64;
-        auto b_mag = b_f64.norm(2, {1}, /*keepdim=*/true).pow(soft_detail) * t_64;
-        auto desired_mag = (a_mag + b_mag).pow(1.0 / soft_detail);
-        auto scale_t = (desired_mag / current_mag).to(image_interp.dtype());
-        return image_interp * scale_t;
+        return foxburrow::apply_inpaint_blend(
+            denoised, inpaint_z0, inpaint_keep, sigma,
+            req.soft_inpainting,
+            std::max(0.0, static_cast<double>(req.soft_mask_blend_power)),
+            std::max(0.0, static_cast<double>(req.soft_mask_blend_scale)),
+            std::max(0.01, static_cast<double>(req.soft_inpaint_detail_preservation)));
     };
 
     // Flow-match denoiser: DiT velocity (CFG-combined) → x0 estimate. multiplier=1.0

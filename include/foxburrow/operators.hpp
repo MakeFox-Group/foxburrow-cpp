@@ -75,101 +75,17 @@ EncodedSideG op_clip_g_encode(
 // 2048-d combined embedding. Caller is responsible for chunk-count
 // alignment (pad shorter side with empty-chunk encodes via the per-
 // side encode operators above). Returns [1, S, 2048].
-torch::Tensor op_concat_sdxl_conds(const EncodedSideL& l,
-                                    const EncodedSideG& g,
-                                    torch::Dtype out_dtype);
+// (op_concat_sdxl_conds REMOVED — dead: no callers.)
 
 // ===========================================================================
 // UNet sample op
 // ===========================================================================
 
-// op_unet_sample — the heaviest operator. Runs a denoising loop given:
-//   • An initial latent (txt2img: scaled noise at sigma_max; img2img:
-//     init_latent + scaled noise at sigma_start; hires: vae_encode of
-//     upscaled image + scaled noise at sigma_start)
-//   • A sigma schedule
-//   • Combined [uncond, cond] context + added_cond batches for CFG
-//   • A model handle (UNet*) and its VRAMRegistry token (for OOM recovery)
-//
-// Mutates the provided UNetCache* in place across steps (caller passes
-// a fresh cache for each sample call; DeepCache state from a base
-// sample isn't valid for a follow-up hires sample at different latent
-// resolution).
-//
-// Regional state is optional — pass nullptr for the simple path. Both
-// regional_latent and attn_state are mutually exclusive; populate at
-// most one.
-struct RegionalLatentParams {
-    std::vector<torch::Tensor> context_batches;     // per-region [uncond, cond]
-    std::vector<torch::Tensor> added_cond_batches;
-    torch::Tensor              masks_lazy;           // [N, 1, H, W] — built on first call
-    // The regions are needed for mask construction.
-    const RegionalPromptResult* rp_parsed = nullptr;
-
-    // ADDBASE: when base_context is defined, the denoise loop runs ONE
-    // extra UNet pass per step using the base prompt's conditioning,
-    // and blends its x_denoised into every region's composite at
-    // `base_ratio`. Skipped (no extra cost) when base_context is empty.
-    //
-    // Math:
-    //   composite_total = (1 - base_ratio) * Σ x_den_region_i × mask_i
-    //                   + base_ratio       * x_den_base
-    // (Σ mask_i = 1 everywhere thanks to build_region_masks
-    // normalization, so the base term doesn't need re-masking.)
-    torch::Tensor base_context;        // [2, S, 2048] (uncond, base) — empty when no ADDBASE
-    torch::Tensor base_added_cond;     // [2, 2816]    (uncond, base)
-    float         base_ratio = 0.0f;   // [0, 1]; 0 = base disabled even if defined()
-};
-
-// Inpaint mask-blend hook applied AFTER each step's x_0 prediction (the
-// CFG denoiser output), matching Forge's `sd_samplers_cfg_denoiser.py`
-// per-step blend. With this set, the denoiser returns a blended
-// prediction so the next sampler step moves toward `init_latent` in the
-// unmasked region.
-//
-// Both `init_latent` and `nmask` MUST be on the same device/dtype as the
-// sampler's x and broadcastable to [N, 4, H, W]. nmask = 1 means
-// "repaint" (use the model's prediction), 0 means "keep" (use init).
-// When `soft` is true, the binary blend is replaced by the
-// magnitude-preserving latent_blend formula from the Forge
-// soft-inpainting extension; the per-step modified mask is
-//   pow(nmask, sigma^power * scale).
-struct MaskBlendCtx {
-    torch::Tensor init_latent;            // [1, 4, H, W] in sampler dtype/device
-    torch::Tensor nmask;                  // [1, 4, H, W] — same dtype/device; mask=1-nmask
-    // Soft inpainting
-    bool          soft                  = false;
-    float         power                 = 1.0f;   // mask_blend_power
-    float         scale                 = 0.5f;   // mask_blend_scale
-    float         detail_preservation   = 4.0f;   // inpaint_detail_preservation
-};
-
-torch::Tensor op_unet_sample(
-    SDXLUNet& unet,
-    VRAMRegistry& registry,
-    VRAMRegistry::Token unet_token,
-    const DDPMSchedule& schedule,
-    const torch::Tensor& x_init,            // [1, 4, H, W] in inference dtype
-    const torch::Tensor& sigmas,            // [N+1] in fp32
-    const torch::Tensor& context_batch,     // [2, S, 2048] in dtype
-    torch::Tensor&       added_cond_batch_mutable,   // [2, 2816] — captured by closure
-    Sampler sampler,
-    bool   v_pred,
-    float  cfg_scale,
-    UNetCache* deepcache,
-    // Regional (optional)
-    RegionalLatentParams* regional_latent = nullptr,
-    RegionalAttnState*    attn_state      = nullptr,
-    // Inpaint per-step mask blend (optional)
-    const MaskBlendCtx*   mask_blend      = nullptr,
-    // Progress
-    std::function<void(int step, int total)> progress_cb = {},
-    // Per-job CUDA generator for stochastic samplers (euler_a, dpmpp_*_sde,
-    // dpmpp_2s_a, etc.). nullptr = use global default generator. Pass a
-    // per-call generator when multiple jobs may run concurrently on
-    // different devices, since torch::manual_seed reseeds ALL devices'
-    // generators globally and concurrent jobs would clobber each other.
-    at::Generator* generator = nullptr);
+// (op_unet_sample + its RegionalLatentParams / MaskBlendCtx parameter structs were
+// REMOVED: dead since the stage-DAG rewrite. Nothing outside this header ever called
+// it — the live denoise loop lives in pipeline.cpp — and its private soft-inpaint
+// latent_blend was a third copy of a formula whose KEEP-vs-REPAINT exponent bug is
+// documented in pipeline.cpp. Shared inpaint math belongs in inpaint_common.hpp.)
 
 // ===========================================================================
 // Pixel-space ops
@@ -185,10 +101,7 @@ torch::Tensor op_esrgan(
     int tile_batch,
     std::size_t budget_bytes);
 
-// op_bicubic — pure resize, no model dependency. Stays a thin wrapper
-// around F::interpolate so the scheduler can route it anywhere.
-torch::Tensor op_bicubic(const torch::Tensor& img01,
-                          int target_h, int target_w);
+// (op_bicubic REMOVED — dead: no callers.)
 
 // Single-shot job ops (tag / bgremove / vlm_caption) dispatch through
 // their own paths today — TaggerCache + tagger-dispatch loop owns the

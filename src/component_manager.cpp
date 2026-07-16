@@ -673,6 +673,23 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
 {
     if (!device_.is_cuda()) return {AdmissionStatus::Admitted, {}, 0};
 
+    // Re-sync a STALE tok_vae_ before anything below reads it. Unlike CLIP/UNet, this
+    // ComponentManager holds NO strong ref to its VAE — get_vae() returns by value and the
+    // global VAECache owns the module, shared N:1 across managers. So the cache's LRU can
+    // evict this CM's VAE between stages while tok_vae_ still names the erased entry. Every
+    // consumer below then reads that ghost as "resident": bytes_if_unloaded adds 0 reload
+    // bytes, so the next decode/encode reserves NO room for the reload that get_vae() is
+    // about to perform, and the ledger admits against space that isn't there — precisely the
+    // OOM the deterministic ledger exists to prevent, left to the reactive backstop to catch.
+    // (CLIP/UNet are immune: strong members keep use_count>1, and UNet additionally self-nulls
+    // via its eviction hook.) Tokens are monotonic and never recycled, so a missing entry means
+    // definitively gone. One re-sync here heals every downstream consumer consistently, and
+    // mirrors the lazy validation bytes_of() already does against its snapshot.
+    if (tok_vae_ != VRAMRegistry::kInvalidToken && registry_
+        && !registry_->is_resident(tok_vae_)) {
+        tok_vae_ = VRAMRegistry::kInvalidToken;
+    }
+
     // Components in `keep` that are NOT YET LOADED need cleared room NOW —
     // they'll register as resident immediately after this returns. Already-
     // loaded keep components are tracked by the registry (resident_bytes_), so

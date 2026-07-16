@@ -175,6 +175,13 @@ public:
     // Set/clear pinned status. Pinned entries are never evicted.
     void pin(Token t, bool pinned);
 
+    // True iff `t` still names a live registry entry. Tokens are monotonic and never
+    // recycled, so this is a sound validity test for a cached token: false means the
+    // entry it named is definitively gone (evicted), not that it was reused.
+    // Cheaper than snapshot() (which locks and deep-copies + scores every entry) when
+    // the caller only needs "does this token still exist?".
+    bool is_resident(Token t) const;
+
     // True iff the token is currently pinned (an in-flight stage is using it).
     // Lets a caller decide whether an idle pipeline's components are safe to shed.
     bool is_pinned(Token t);

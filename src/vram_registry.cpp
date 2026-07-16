@@ -288,6 +288,12 @@ bool VRAMRegistry::is_pinned(Token t) {
     return it != entries_.end() && it->second.e.pinned;
 }
 
+bool VRAMRegistry::is_resident(Token t) const {
+    if (t == kInvalidToken) return false;
+    std::shared_lock lk(mu_);
+    return entries_.find(t) != entries_.end();
+}
+
 std::unordered_set<VRAMRegistry::Token> VRAMRegistry::pinned_tokens() const {
     std::unordered_set<Token> out;
     std::shared_lock lk(mu_);

@@ -28,6 +28,29 @@ torch::Tensor make_feather_1d(int n, int overlap, torch::Device device) {
     return mask;
 }
 
+// Per-axis tile starts, shared by the decode and encode cores (which had identical copies
+// differing only in the stride floor: decode works on the LATENT lattice so its floor is 1,
+// encode slices in PIXELS so its floor is 8 — the same one-latent-unit minimum expressed in
+// each core's units). Each axis uses its own clamped tile length, so a short axis yields a
+// single full-extent tile (no split, no overlap). The last start is shifted back to fit, so
+// every emitted tile is exactly `tile` long — which is what keeps the feather the same shape
+// as the tile.
+static std::vector<int> compute_tile_starts(int extent, int tile, int overlap, int min_stride) {
+    std::vector<int> starts;
+    const int stride = std::max(min_stride, tile - overlap);
+    for (int s = 0; s < extent; s += stride) {
+        if (s + tile >= extent) {
+            starts.push_back(std::max(0, extent - tile));
+            break;
+        }
+        starts.push_back(s);
+    }
+    if (starts.size() >= 2 && starts[starts.size() - 1] == starts[starts.size() - 2]) {
+        starts.pop_back();
+    }
+    return starts;
+}
+
 // Generic tiled decode core, parameterized on the VAE decode call.
 //   tile_batch > 1: pack multiple tiles into the batch dim and call decode_fn
 //   once per group. Trade: VRAM for fewer kernel launches and one weight read
@@ -76,25 +99,9 @@ torch::Tensor tiled_vae_decode_impl(const torch::Tensor& z,
     const int min_tile_axis = std::min(tile_h, tile_w);
     if (overlap >= min_tile_axis) overlap = min_tile_axis / 4;
 
-    // Per-axis tile starts. Each axis uses its own clamped tile length so a
-    // short axis yields a single full-extent tile (no split, no overlap).
-    auto compute_starts = [&](int extent, int tile) {
-        std::vector<int> starts;
-        const int stride = std::max(1, tile - overlap);
-        for (int s = 0; s < extent; s += stride) {
-            if (s + tile >= extent) {
-                starts.push_back(std::max(0, extent - tile));
-                break;
-            }
-            starts.push_back(s);
-        }
-        if (starts.size() >= 2 && starts[starts.size() - 1] == starts[starts.size() - 2]) {
-            starts.pop_back();
-        }
-        return starts;
-    };
-    auto starts_h = compute_starts(Hl, tile_h);
-    auto starts_w = compute_starts(Wl, tile_w);
+    // Per-axis tile starts (latent lattice → one-latent-unit stride floor).
+    auto starts_h = compute_tile_starts(Hl, tile_h, overlap, /*min_stride=*/1);
+    auto starts_w = compute_tile_starts(Wl, tile_w, overlap, /*min_stride=*/1);
 
     const int image_scale = 8;
     const int Hi = Hl * image_scale;
@@ -244,23 +251,10 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
     const int min_tile_axis = std::min(tile_h, tile_w);
     if (overlap >= min_tile_axis) overlap = min_tile_axis / 4;
 
-    auto compute_starts = [&](int extent, int tile) {
-        std::vector<int> starts;
-        const int stride = std::max(8, tile - overlap);
-        for (int s = 0; s < extent; s += stride) {
-            if (s + tile >= extent) {
-                starts.push_back(std::max(0, extent - tile));
-                break;
-            }
-            starts.push_back(s);
-        }
-        if (starts.size() >= 2 && starts.back() == starts[starts.size() - 2]) {
-            starts.pop_back();
-        }
-        return starts;
-    };
-    auto starts_h = compute_starts(Hi, tile_h);
-    auto starts_w = compute_starts(Wi, tile_w);
+    // Per-axis tile starts. This core slices in PIXELS, so the stride floor is 8 — the same
+    // one-latent-unit minimum the decode core spells as 1 on its latent lattice.
+    auto starts_h = compute_tile_starts(Hi, tile_h, overlap, /*min_stride=*/8);
+    auto starts_w = compute_tile_starts(Wi, tile_w, overlap, /*min_stride=*/8);
 
     const int Hl = Hi / 8, Wl = Wi / 8;
     auto accum   = torch::zeros({B, latent_channels, Hl, Wl},

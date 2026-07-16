@@ -217,6 +217,22 @@ struct AnimaDiTImpl : torch::nn::Module {
                           const torch::Tensor& t5_ids,
                           const torch::Tensor& t5_weights);
 
+    // Same forward, but taking a PRE-COMPUTED cross-attn context (from compute_context).
+    //
+    // The 5-arg overload above re-runs the whole 6-layer llm_adapter on every call, and the
+    // sampler calls it once (or twice, with CFG) per step — so a 30-step guided gen rebuilt
+    // ~60 contexts from only a handful of DISTINCT conditionings. The adapter output depends
+    // solely on (qwen_hidden, t5_ids, t5_weights), which are fixed per conditioning, so the
+    // sampler precomputes one context per distinct conditioning and passes it here.
+    //
+    // Deliberately a precompute-per-conditioning rather than a cache keyed on tensor
+    // identity: prompt-editing, composable-AND and regional each legitimately vary the
+    // conditioning, so giving every distinct conditioning its OWN context is correct by
+    // construction instead of relying on a key that could alias or miss.
+    torch::Tensor forward_with_context(const torch::Tensor& x,
+                                       const torch::Tensor& sigma,
+                                       const torch::Tensor& context);
+
     // Regional prompting (attn mode): run ONLY the in-DiT LLM adapter for one region's
     // conditioning → the cross-attention context [B, pad_to_, cross_dim]. run_dit_sampler
     // stacks N of these into RegionalAttnState.region_embeds; each block's cross-attn then

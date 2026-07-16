@@ -479,16 +479,19 @@ torch::Tensor AnimaDiTImpl::forward(const torch::Tensor& x,
                                     const torch::Tensor& qwen_hidden,
                                     const torch::Tensor& t5_ids,
                                     const torch::Tensor& t5_weights) {
+    // Convenience overload: build the context, then run the shared body. compute_context()
+    // is byte-identical to the adapter call this used to make inline, so callers that
+    // precompute their context via compute_context() get exactly the same result.
+    return forward_with_context(x, sigma,
+                                compute_context(qwen_hidden, t5_ids, t5_weights));
+}
+
+torch::Tensor AnimaDiTImpl::forward_with_context(const torch::Tensor& x,
+                                                 const torch::Tensor& sigma,
+                                                 const torch::Tensor& context) {
     const auto device = x.device();
     const int64_t B = x.size(0), H = x.size(2), W = x.size(3);
-    // Compute dtype follows the loaded weights (bf16 file, or fp32 for the
-    // precision-safe path — this model's residual stream reaches ~1e3 and needs
-    // fp32 to stay coherent, per the ComfyUI note).
     const auto cdt = final_layer->linear->weight.scalar_type();
-
-    // text context via the in-DiT adapter
-    auto context = llm_adapter->forward(qwen_hidden.to(cdt), t5_ids,
-                                        t5_weights.defined() ? t5_weights : torch::Tensor{});
 
     // patchify: [B,16,H,W] -> [B,17,1,H,W] (concat padding-mask channel) -> tokens
     auto x5 = x.unsqueeze(2);                                        // [B,16,1,H,W]

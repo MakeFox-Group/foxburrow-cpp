@@ -876,6 +876,34 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         spdlog::info("[anima] composable AND: {} subprompt(s)", composable_pos.size());
     }
 
+    // ── Pre-compute the cross-attn context per DISTINCT conditioning ─────────────────
+    // AnimaDiTImpl::forward re-runs the entire 6-layer llm_adapter on every call, and the
+    // sampler calls it once (twice with CFG) per step — so a 30-step guided gen rebuilt ~60
+    // contexts from only a handful of distinct conditionings. The adapter output depends
+    // solely on (qwen_hidden, t5_ids, t5_weights), all fixed per conditioning, so build each
+    // ONCE here and hand it to forward_with_context.
+    //
+    // Precompute-per-conditioning, NOT a cache keyed on tensor identity: prompt-editing,
+    // composable-AND and regional each legitimately vary the conditioning per step, so giving
+    // every distinct conditioning its own context is correct BY CONSTRUCTION — no key that
+    // could alias or miss, and nothing to invalidate. Bit-identical (pure memoisation):
+    // compute_context() is the same call forward() made inline.
+    //
+    // Placed here: the DiT is resident (load_dit above) and the composable/prompt-edit
+    // schedules are fully parsed, so every conditioning that will be used is known.
+    auto ctx_pos = dit->compute_context(cond.qh_pos, cond.t5_pos, cond.t5w_pos);
+    auto ctx_neg = dit->compute_context(cond.qh_neg, cond.t5_neg, cond.t5w_neg);
+    std::vector<torch::Tensor> pos_ctx, neg_ctx, comp_ctx;
+    pos_ctx.reserve(pos_conds.size());
+    neg_ctx.reserve(neg_conds.size());
+    comp_ctx.reserve(composable_pos.size());
+    for (auto& e : pos_conds)      pos_ctx.push_back(dit->compute_context(e.second.qh, e.second.t5, e.second.t5w));
+    for (auto& e : neg_conds)      neg_ctx.push_back(dit->compute_context(e.second.qh, e.second.t5, e.second.t5w));
+    for (auto& c : composable_pos) comp_ctx.push_back(dit->compute_context(c.second.qh, c.second.t5, c.second.t5w));
+    spdlog::info("[anima] pre-computed {} cross-attn context(s) — previously rebuilt once "
+                 "per DiT forward (~2 per step)",
+                 2 + pos_ctx.size() + neg_ctx.size() + comp_ctx.size());
+
     // ── Inpaint (SDXL parity) ─────────────────────────────────────────────────────────
     // A mask turns this into a masked img2img: lock the UNMASKED region to the ORIGINAL latent and
     // regenerate ONLY the masked region. Prep here — before the DiT-activation reserve below, while
@@ -1053,15 +1081,17 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // A1111's rule is the FIRST entry whose end_at_step >= step. Empty schedule → the
         // single primary cond (the hot path). Covers scheduling [a:b:N] AND alternation
         // [a|b] (parse_prompt_schedule expands the latter into a per-step cycle).
-        const torch::Tensor* qhp = &cond.qh_pos; const torch::Tensor* t5p = &cond.t5_pos; const torch::Tensor* twp = &cond.t5w_pos;
-        const torch::Tensor* qhn = &cond.qh_neg; const torch::Tensor* t5n = &cond.t5_neg; const torch::Tensor* twn = &cond.t5w_neg;
+        const torch::Tensor* ctxp = &ctx_pos;
+        const torch::Tensor* ctxn = &ctx_neg;
         if (!pos_conds.empty()) {
             const int step1 = idx + 1;
-            for (auto& e : pos_conds) if (step1 <= e.first) { qhp = &e.second.qh; t5p = &e.second.t5; twp = &e.second.t5w; break; }
+            for (std::size_t i = 0; i < pos_conds.size(); ++i)
+                if (step1 <= pos_conds[i].first) { ctxp = &pos_ctx[i]; break; }
         }
         if (!neg_conds.empty()) {
             const int step1 = idx + 1;
-            for (auto& e : neg_conds) if (step1 <= e.first) { qhn = &e.second.qh; t5n = &e.second.t5; twn = &e.second.t5w; break; }
+            for (std::size_t i = 0; i < neg_conds.size(); ++i)
+                if (step1 <= neg_conds[i].first) { ctxn = &neg_ctx[i]; break; }
         }
         // Inpaint pre-blend: re-inject the noised ORIGINAL into the keep region so the DiT always sees
         // a correctly-noised original around the mask instead of a freely-drifted latent (SDXL
@@ -1076,21 +1106,22 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         torch::Tensor v_c;
         if (composable) {
             // AND: a full DiT forward per subprompt, velocities blended by normalized weight.
-            for (auto& c : composable_pos) {
-                auto vi = dit->forward(x_eff, s, c.second.qh, c.second.t5, c.second.t5w);
-                v_c = v_c.defined() ? v_c + c.first * vi : c.first * vi;
+            for (std::size_t i = 0; i < composable_pos.size(); ++i) {
+                auto vi = dit->forward_with_context(x_eff, s, comp_ctx[i]);
+                const float w = composable_pos[i].first;
+                v_c = v_c.defined() ? v_c + w * vi : w * vi;
             }
         } else {
             if (regional) rstate.active = true;   // cond forward → per-region masked cross-attn
             fbc.branch = 0; fbc.step = idx;        // FBCache: cond trajectory
-            v_c = dit->forward(x_eff, s, *qhp, *t5p, *twp);
+            v_c = dit->forward_with_context(x_eff, s, *ctxp);
         }
         const bool apply_cfg = guided && (!cfg_interval || (frac >= kCfgLo && frac <= kCfgHi));
         torch::Tensor v;
         if (apply_cfg) {
             if (regional) rstate.active = false;  // uncond → single-negative (non-regional) cross-attn
             fbc.branch = 1; fbc.step = idx;       // FBCache: uncond trajectory (separate cache)
-            auto v_u = dit->forward(x_eff, s, *qhn, *t5n, *twn);
+            auto v_u = dit->forward_with_context(x_eff, s, *ctxn);
             v = v_u + cfg * (v_c - v_u);
         } else {
             v = v_c;

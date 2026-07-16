@@ -1,5 +1,7 @@
 #include "foxburrow/sdxl_helpers.hpp"
 
+#include "foxburrow/esrgan_common.hpp"
+
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/oom_recovery.hpp"
 #include "foxburrow/progress.hpp"
@@ -454,40 +456,23 @@ EsrganResult sdxl_esrgan_upscale(
         cudaMemGetInfo(&free_b, &total_b);
         esrgan_budget = static_cast<std::size_t>(double(free_b) * 0.85);
     }
-    const int img_h = static_cast<int>(img01_for_esrgan.size(2));
-    const int img_w = static_cast<int>(img01_for_esrgan.size(3));
     const int up_tile_batch = std::max(1, tile_batch);
-    const int auto_tile = pick_rrdbnet_tile_size(
-        net->scale_, img_h, img_w, up_tile_batch,
-        esrgan_budget, /*tile_pad=*/10, net->num_feat_);
-    RrdbnetTiledOptions up_opts;
-    up_opts.tile_size     = auto_tile;
-    up_opts.tile_pad      = 10;
-    up_opts.tile_batch    = up_tile_batch;
-    up_opts.channels_last = true;
+    // keep = the resident SDXL components on THIS card, so a backstop OOM evicts only
+    // OTHER (stale) models and never the gen components this hires denoise still needs.
+    // (esrgan_tiled_upscale adds the upscaler's own token.) SDXL reads its budget
+    // directly and does NOT evict — that policy stays here, per-caller.
+    std::unordered_set<VRAMRegistry::Token> keep;
+    if (esrgan_reg && esrgan_dev.is_cuda())
+        for (const auto& e : esrgan_reg->snapshot())
+            if (e.family == "sdxl") keep.insert(e.token);
+    auto up_res = esrgan_tiled_upscale(
+        esrgan_dev, (esrgan_dev.is_cuda() ? esrgan_reg : nullptr), slot, net,
+        img01_for_esrgan, keep, esrgan_budget,
+        /*tile_batch=*/up_tile_batch, /*tile_pad=*/10, /*channels_last=*/true);
+    torch::Tensor up = up_res.img01;
     spdlog::info("hires-fix ESRGAN: dev={} engine=libtorch tile_size={} (scale={} budget={:.1f} MiB)",
-                 esrgan_dev.str(),
-                 up_opts.tile_size, net->scale_,
+                 esrgan_dev.str(), up_res.tile_size, net->scale_,
                  esrgan_budget / (1024.0 * 1024.0));
-    torch::Tensor up;
-    {
-        // Backstop: pick_rrdbnet_tile_size can fall back to tile=128 even when that
-        // won't fit, so guard the forward. keep = the upscaler + the resident SDXL
-        // components on THIS card, so a backstop OOM evicts only OTHER (stale)
-        // models and never the gen components this hires denoise still needs.
-        if (esrgan_reg && esrgan_dev.is_cuda()) {
-            std::unordered_set<VRAMRegistry::Token> keep;
-            if (slot.registry_token != VRAMRegistry::kInvalidToken)
-                keep.insert(slot.registry_token);
-            for (const auto& e : esrgan_reg->snapshot())
-                if (e.family == "sdxl") keep.insert(e.token);
-            up = with_oom_recovery(esrgan_dev, *esrgan_reg, keep, [&] {
-                return rrdbnet_tiled_forward(net, img01_for_esrgan, up_opts).clamp(0.0f, 1.0f);
-            });
-        } else {
-            up = rrdbnet_tiled_forward(net, img01_for_esrgan, up_opts).clamp(0.0f, 1.0f);
-        }
-    }
     spdlog::info("hires-fix ESRGAN: '{}' upscaled to [{}, {}] on {}",
                  upscaler_name, up.size(2), up.size(3), esrgan_dev.str());
 

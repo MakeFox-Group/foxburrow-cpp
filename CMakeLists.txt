@@ -130,6 +130,7 @@ add_library(foxburrow_core STATIC
     src/dit_common.cpp
     src/dispatcher.cpp
     src/dtype.cpp
+    src/esrgan_common.cpp
     src/event_bus.cpp
     src/eviction_planner.cpp
     src/pinned_host_cache.cpp

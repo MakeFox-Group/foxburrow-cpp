@@ -1,5 +1,7 @@
 #include "foxburrow/upscale_op.hpp"
 
+#include "foxburrow/esrgan_common.hpp"
+
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
@@ -121,32 +123,21 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     }
     out.tile_size = tile_size;
 
-    RrdbnetTiledOptions opts;
-    opts.tile_size     = tile_size;
-    opts.tile_pad      = params.tile_pad;
-    opts.tile_batch    = eff_tile_batch;
-    opts.channels_last = params.channels_last;
+
 
     // ---- Forward ----------------------------------------------------------
     const auto t2 = std::chrono::steady_clock::now();
-    torch::Tensor up;
-    {
-        // Same OOM handling as generation/tagger: on a full GPU the tiled
-        // ESRGAN forward can still OOM (cuDNN workspace / a tile that won't
-        // fit). Wrap it so OOM drains the cache + evicts NON-pinned residents
-        // (the generation models co-resident on this card) and retries; keep
-        // the upscaler itself resident via its registry token.
-        std::unordered_set<VRAMRegistry::Token> keep;
-        if (slot.registry_token != VRAMRegistry::kInvalidToken)
-            keep.insert(slot.registry_token);
-        if (auto* reg = vram_registry_for(device); reg && device.is_cuda()) {
-            up = with_oom_recovery(device, *reg, keep, [&] {
-                return rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
-            });
-        } else {
-            up = rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
-        }
-    }
+    // Same OOM handling as generation/tagger: on a full GPU the tiled ESRGAN forward can
+    // still OOM (cuDNN workspace / a tile that won't fit), so it runs under OOM recovery,
+    // which drains the cache + evicts NON-pinned residents and retries. Keeps nothing but
+    // the upscaler (esrgan_tiled_upscale adds its token). tile_size is already resolved
+    // above, so pass it as the override rather than re-picking.
+    auto up_res = esrgan_tiled_upscale(
+        device, (device.is_cuda() ? vram_registry_for(device) : nullptr), slot, net,
+        img01, /*keep=*/{}, /*budget=*/0,
+        eff_tile_batch, params.tile_pad, params.channels_last,
+        /*tile_size_override=*/tile_size);
+    torch::Tensor up = up_res.img01;
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard guard(device);
         torch::cuda::synchronize(device.index());

@@ -17,6 +17,7 @@
 #include "foxburrow/anima_pipeline.hpp"
 
 #include "foxburrow/inpaint_common.hpp"
+#include "foxburrow/esrgan_common.hpp"
 
 #include "foxburrow/component_id.hpp"           // payload_hash_of / content_tag
 #include "foxburrow/component_module_cache.hpp" // ComponentModuleCache (SDXL/CLIP tier)
@@ -1217,7 +1218,6 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
 
     // [-1,1] → [0,1] for the RRDBNet.
     auto img01 = ((base_pm1.to(dev, torch::kFloat32).clamp(-1.0f, 1.0f) + 1.0f) * 0.5f).contiguous();
-    const int in_h = static_cast<int>(img01.size(2)), in_w = static_cast<int>(img01.size(3));
 
     const std::string up_name = (req.hires_upscaler.empty() || req.hires_upscaler == "latent")
         ? std::string("RealESRGAN_x2plus") : req.hires_upscaler;
@@ -1243,23 +1243,14 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
             aux_resv = reg->reserve_aux(budget, keep);
         }
     }
-    RrdbnetTiledOptions opts;
-    opts.tile_size  = pick_rrdbnet_tile_size(net->scale_, in_h, in_w, /*batch=*/1,
-                                             budget, /*tile_pad=*/10, net->num_feat_);
-    opts.tile_pad   = 10;
-    opts.tile_batch = 1;
-
-    torch::Tensor up01;
-    {
-        std::unordered_set<VRAMRegistry::Token> keep;
-        if (slot.registry_token != VRAMRegistry::kInvalidToken) keep.insert(slot.registry_token);
-        if (auto* reg = dev.is_cuda() ? vram_registry_for(dev) : nullptr)
-            up01 = with_oom_recovery(dev, *reg, keep, [&] {
-                return rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
-            });
-        else
-            up01 = rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
-    }
+    // Anima keeps nothing but the upscaler (esrgan_tiled_upscale adds its token), and its
+    // (avail+evictable)*0.90 budget + reserve_aux hold stay above — deliberately unlike
+    // SDXL's no-evict policy. channels_last stays FALSE here, as it always was.
+    auto up_res = esrgan_tiled_upscale(
+        dev, (dev.is_cuda() ? vram_registry_for(dev) : nullptr), slot, net,
+        img01, /*keep=*/{}, budget,
+        /*tile_batch=*/1, /*tile_pad=*/10, /*channels_last=*/false);
+    torch::Tensor up01 = up_res.img01;
 
     // Resize the ESRGAN result (scale·in) to the exact hires target, then back to [-1,1].
     if (static_cast<int>(up01.size(2)) != hr_h || static_cast<int>(up01.size(3)) != hr_w) {

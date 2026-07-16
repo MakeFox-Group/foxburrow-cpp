@@ -47,16 +47,24 @@ torch::Tensor VAEAttnBlockImpl::forward(const torch::Tensor& x) {
     const auto W = qv.size(3);
     const auto HW = H * W;
 
-    auto qr = qv.reshape({B, C, HW}).permute({0, 2, 1});  // [B, HW, C]
-    auto kr = kv.reshape({B, C, HW});                      // [B, C, HW]
-    auto vr = vv.reshape({B, C, HW});                      // [B, C, HW]
-
-    auto attn = torch::bmm(qr, kr);                        // [B, HW, HW]
-    attn = attn * (1.0 / std::sqrt(static_cast<double>(C)));
-    attn = torch::softmax(attn, /*dim=*/-1);
-
-    auto out = torch::bmm(vr, attn.permute({0, 2, 1}));   // [B, C, HW]
-    out = out.reshape({B, C, H, W});
+    // Single-head SDPA (head_dim = C). The explicit bmm+softmax+bmm this replaces
+    // MATERIALISED the full [B,HW,HW] fp32 score matrix — ~1.07 GB per batch element at
+    // 1024² (HW=16384) and ~17 GB at 2048² (HW=65536): a hard OOM cliff that only tiling
+    // was hiding. SDPA's memory-efficient backend takes fp32 on CUDA (flash rejects fp32
+    // and head_dim>256; mem-efficient has no head_dim cap there, and math remains a
+    // no-worse fallback) and never materialises the matrix.
+    //
+    // Same math: to_heads gives [B,1,HW,C], so q@k^T reproduces bmm(qr,kr) elementwise,
+    // SDPA's default scale is 1/sqrt(head_dim)=1/sqrt(C) — exactly the explicit scale it
+    // replaces — softmax is over the same (key) dim, and @v reproduces the second bmm.
+    // Mirrors the in-tree Qwen VAE (qwenimage_vae.cpp WanAttentionBlockImpl), which
+    // already used SDPA for this identical pattern.
+    auto to_heads = [&](const torch::Tensor& t) {
+        // [B, C, H, W] -> [B, 1, HW, C]  (single head, head_dim=C)
+        return t.reshape({B, C, HW}).permute({0, 2, 1}).unsqueeze(1).contiguous();
+    };
+    auto out = at::scaled_dot_product_attention(to_heads(qv), to_heads(kv), to_heads(vv));
+    out = out.squeeze(1).permute({0, 2, 1}).reshape({B, C, H, W});   // [B, C, H, W]
     out = proj_out->forward(out);
     return x + out;
 }

@@ -119,11 +119,16 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
             k = k.transpose(1, 2).contiguous();
             v = v.transpose(1, 2).contiguous();
             auto o = at::scaled_dot_product_attention(q, k, v);                       // [N,H,Lq,Dh]
-            // spatial mask at the query grid → [N, Lq]; blend per query token.
+            // Merge heads BEFORE compositing so the shared regional_composite (which the
+            // SDXL UNet also uses) can do the mask blend + ADDBASE. Bit-identical: the
+            // reduction is over dim 0 across the same N values, so the head layout can't
+            // change the summation order — it just moves this transpose earlier.
+            const int64_t inner = static_cast<int64_t>(n_heads_) * head_dim_;
+            auto o_m = o.transpose(1, 2).contiguous().reshape({N, Lq, inner});         // [N,Lq,inner]
             auto mask = rs->mask_for_seq_len(Lq).reshape({N, Lq}).to(o.dtype());
-            auto composed = (o * mask.view({N, 1, Lq, 1})).sum(0, /*keepdim=*/true);   // [1,H,Lq,Dh]
             // ADDBASE: a FULL-IMAGE (unmasked) SDPA against the base context, blended into
             // the mask-composited regional output at base_ratio (NOT a masked region).
+            torch::Tensor ob_m;   // [1,Lq,inner] ADDBASE output, heads merged
             if (rs->base_embeds.defined() && rs->base_ratio > 0.0f) {
                 const int64_t Lb = rs->base_embeds.size(1);
                 // Reuse the pre-expand query from above (B==1 on this path, so it is
@@ -135,10 +140,10 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
                 auto vb = v_proj->forward(rs->base_embeds).view({1, Lb, n_heads_, head_dim_})
                               .transpose(1, 2).contiguous();
                 auto ob = at::scaled_dot_product_attention(qb, kb, vb);               // [1,H,Lq,Dh]
-                composed = composed * (1.0 - rs->base_ratio) + ob * rs->base_ratio;
+                ob_m = ob.transpose(1, 2).contiguous().reshape({1, Lq, inner});       // [1,Lq,inner]
             }
-            composed = composed.transpose(1, 2)
-                           .reshape({B, Lq, static_cast<int64_t>(n_heads_) * head_dim_});
+            // Mask composite + ADDBASE blend, shared with the SDXL UNet.
+            auto composed = regional_composite(o_m, mask, ob_m, rs->base_ratio);      // [1,Lq,inner]
             return out_proj->forward(composed);
         }
     }

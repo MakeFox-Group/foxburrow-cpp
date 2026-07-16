@@ -148,4 +148,29 @@ private:
     RegionalAttnState* prev_;
 };
 
+// Composite per-region attention outputs into one, then optionally blend in an
+// unmasked ADDBASE result. Shared by every backbone's regional cross-attention
+// (SDXL UNet CrossAttention, Anima/Cosmos CosmosAttention), which had independently
+// grown the same algorithm.
+//
+//   region_out : [N, Lq, inner]  — per-region attention output, HEADS ALREADY MERGED,
+//                                  pre output-projection.
+//   mask       : [N, Lq]         — spatial mask at the query grid; sums to 1 per token.
+//   base_out   : [1, Lq, inner]  — optional ADDBASE (full-image, unmasked) output.
+//   base_ratio : blend weight for base_out; ignored when base_out is undefined or <= 0.
+//   returns    : [1, Lq, inner]  — pre output-projection; caller applies to_out/out_proj.
+//
+// Takes TENSORS, not a RegionalAttnState* — mask_for_seq_len / the grid gate stay at the
+// call site, so this is a pure function with no TLS or layout assumptions.
+//
+// Callers differ ONLY in head layout: the UNet already composites heads-merged, while
+// Cosmos composites head-split [N,H,Lq,Dh] and must merge (move its final transpose
+// earlier) before calling. That is safe and bit-identical: the reduction is over dim 0
+// across the same N values either way, so the surrounding dim layout cannot change the
+// summation order or result.
+torch::Tensor regional_composite(const torch::Tensor& region_out,
+                                 const torch::Tensor& mask,
+                                 const torch::Tensor& base_out = {},
+                                 float base_ratio = 0.0f);
+
 }  // namespace foxburrow

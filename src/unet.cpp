@@ -188,14 +188,11 @@ torch::Tensor CrossAttentionImpl::forward_regional_single_(
     // [N, H, seq, D] → [N, seq, H*D]
     attn = attn.transpose(1, 2).contiguous().view({N, seq_len, inner});
 
-    // Spatial composite. mask: [N, 1, lh, lw] with lh*lw == seq_len.
-    auto mask = state->mask_for_seq_len(seq_len);
-    const auto lh = mask.size(2);
-    const auto lw = mask.size(3);
-    auto mask_w = mask.squeeze(1).unsqueeze(-1).to(attn.dtype());   // [N, lh, lw, 1]
-    auto attn_r = attn.view({N, lh, lw, inner});
-    auto out = (attn_r * mask_w).sum(/*dim=*/0, /*keepdim=*/true);   // [1, lh, lw, inner]
-    return out.view({1, seq_len, inner});
+    // Spatial composite via the shared helper (mask: [N,1,lh,lw], lh*lw == seq_len).
+    // Reshaping the mask to [N,seq] and compositing in [N,seq,inner] is bit-identical to
+    // the old [N,lh,lw,inner] form: same elements, same memory order, same dim-0 reduction.
+    // ADDBASE is applied by the caller (forward), which owns the base K/V, so no base here.
+    return regional_composite(attn, state->mask_for_seq_len(seq_len).reshape({N, seq_len}));
 }
 
 torch::Tensor CrossAttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& context) {

@@ -399,4 +399,20 @@ thread_local RegionalAttnState* tls_state_ = nullptr;
 RegionalAttnState* current_regional_state() { return tls_state_; }
 void set_current_regional_state(RegionalAttnState* s) { tls_state_ = s; }
 
+torch::Tensor regional_composite(const torch::Tensor& region_out,
+                                 const torch::Tensor& mask,
+                                 const torch::Tensor& base_out,
+                                 float base_ratio)
+{
+    const auto N     = region_out.size(0);
+    const auto Lq    = region_out.size(1);
+    const auto inner = region_out.size(2);
+    auto m = mask.reshape({N, Lq, 1}).to(region_out.dtype());
+    auto out = (region_out * m).sum(/*dim=*/0, /*keepdim=*/true);   // [1, Lq, inner]
+    if (base_out.defined() && base_ratio > 0.0f)
+        out = out * (1.0f - base_ratio) + base_out * base_ratio;
+    (void)inner;
+    return out;
+}
+
 }  // namespace foxburrow

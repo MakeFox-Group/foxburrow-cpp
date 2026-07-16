@@ -723,15 +723,10 @@ torch::Tensor ZFinalLayerImpl::forward(const torch::Tensor& x,
                                        const torch::Tensor& adaln_input)
 {
     auto scale = 1.0 + adaln->forward(torch::silu(adaln_input)).unsqueeze(1);
-    // LayerNorm with elementwise_affine=False: mean-subtract then divide by std.
-    // Done in fp32 for numerical safety, cast back.
-    auto orig_dtype = x.scalar_type();
-    auto x32 = x.to(torch::kFloat32);
-    auto mean = x32.mean(-1, /*keepdim=*/true);
-    auto centered = x32 - mean;
-    auto var = centered.pow(2).mean(-1, /*keepdim=*/true);
-    auto rstd = torch::rsqrt(var + 1e-6);
-    auto normed = (centered * rstd).to(orig_dtype);
+    // LayerNorm with elementwise_affine=False, shared with the Cosmos DiT via dit_common
+    // (was hand-inlined here as centered.pow(2).mean(); the shared body spells the same
+    // maths as var(unbiased=false), a <=1 ULP op-order shift on a non-bit-gated family).
+    auto normed = layer_norm_no_affine(x);
     return linear->forward(normed * scale);
 }
 

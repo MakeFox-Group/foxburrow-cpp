@@ -40,4 +40,17 @@ torch::Tensor sinusoidal_timestep_embedding(const torch::Tensor& t,
                                             double time_factor = 1.0,
                                             bool cache = true);
 
+// Affine-free LayerNorm (elementwise_affine=false) over the last dim, eps 1e-6.
+//
+// Explicit implementation rather than at::layer_norm with an empty weight, so the
+// normalisation is unambiguous; the reduction runs in fp32 and the result is cast back
+// to x's dtype.
+//
+// Shared by the Cosmos/Anima DiT and the Z-Image S3 DiT, which had the same maths in two
+// spellings (var() vs centered.pow(2).mean()) — identical in exact arithmetic, <=1 ULP
+// apart in practice. Flux2 deliberately stays on nn::LayerNorm(affine=false): it is the
+// idiomatic library module and converging it would change its reduction for zero benefit
+// (these norms have no parameters, so there are no safetensors keys at stake).
+torch::Tensor layer_norm_no_affine(const torch::Tensor& x, double eps = 1e-6);
+
 }  // namespace foxburrow

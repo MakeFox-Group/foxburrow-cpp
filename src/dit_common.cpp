@@ -55,4 +55,11 @@ torch::Tensor sinusoidal_timestep_embedding(const torch::Tensor& t,
     return emb;
 }
 
+torch::Tensor layer_norm_no_affine(const torch::Tensor& x, double eps) {
+    auto xf  = x.to(torch::kFloat32);
+    auto mu  = xf.mean(-1, /*keepdim=*/true);
+    auto var = xf.var(-1, /*unbiased=*/false, /*keepdim=*/true);
+    return ((xf - mu) * torch::rsqrt(var + eps)).to(x.scalar_type());
+}
+
 }  // namespace foxburrow

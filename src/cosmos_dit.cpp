@@ -53,15 +53,11 @@ torch::Tensor cosmos_apply_rope_split_half(const torch::Tensor& x,
     return (xf * c + rot * s).to(orig);
 }
 
-// Affine-free LayerNorm (elementwise_affine=false), eps 1e-6 — no params.
-// Explicit implementation (not at::layer_norm with empty weight) so normalization
-// is unambiguous; runs the reduction in fp32.
+// Affine-free LayerNorm — shared with the Z-Image S3 DiT via dit_common. The unused
+// dim arg the old local took is dropped (the reduction is always over the last dim).
 static inline torch::Tensor ln_noaffine(const torch::Tensor& x, int64_t D) {
     (void)D;
-    auto xf = x.to(torch::kFloat32);
-    auto mu = xf.mean(-1, /*keepdim=*/true);
-    auto var = xf.var(-1, /*unbiased=*/false, /*keepdim=*/true);
-    return ((xf - mu) * torch::rsqrt(var + 1e-6)).to(x.scalar_type());
+    return layer_norm_no_affine(x);
 }
 
 // ----------------------------------------------------------------------------

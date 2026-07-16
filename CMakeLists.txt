@@ -165,6 +165,7 @@ add_library(foxburrow_core STATIC
     src/birefnet_swin.cpp
     src/bgremover_cache.cpp
     src/image_ops.cpp
+    src/inpaint_common.cpp
     src/joycaption.cpp
     src/nf4.cpp
     src/fbcache.cpp

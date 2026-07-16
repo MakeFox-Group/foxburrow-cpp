@@ -1,4 +1,6 @@
 #include "foxburrow/pipeline.hpp"
+
+#include "foxburrow/inpaint_common.hpp"
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/sdxl_helpers.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
@@ -41,55 +43,8 @@ namespace {
 // large sigma (masking.fill's 256/64 radii) downsample first so the kernel stays
 // small — PIL's GaussianBlur is itself a box approximation, so this is visually
 // equivalent and avoids a >1000-tap convolution.
-torch::Tensor inpaint_gauss_blur(const torch::Tensor& m, double sigma) {
-    if (sigma <= 0.0) return m;
-    namespace F = torch::nn::functional;
-    const int64_t H = m.size(2), W = m.size(3), C = m.size(1);
-    int ds = 1;
-    double s = sigma;
-    while (s > 16.0 && (H / (ds * 2)) >= 8 && (W / (ds * 2)) >= 8) { ds *= 2; s /= 2.0; }
-    auto mf = m.to(torch::kFloat32);
-    if (ds > 1) {
-        mf = F::interpolate(mf, F::InterpolateFuncOptions()
-                 .size(std::vector<int64_t>{H / ds, W / ds})
-                 .mode(torch::kArea));
-    }
-    // reflect-pad requires r < dim; clamp the radius to the (downsampled) extent
-    // so a large radius on a small/narrow tensor can't crash reflection_pad2d
-    // (was: HTTP 500 on a 640-wide fill=0 inpaint).
-    const int64_t Hd = mf.size(2), Wd = mf.size(3);
-    int r = static_cast<int>(2.5 * s + 0.5);
-    r = std::min<int>(r, static_cast<int>(std::min(Hd, Wd)) - 1);
-    if (r < 1) {   // too small to blur — return (upsampled) as-is
-        if (ds > 1)
-            mf = F::interpolate(mf, F::InterpolateFuncOptions()
-                     .size(std::vector<int64_t>{H, W}).mode(torch::kBilinear).align_corners(false));
-        return mf.to(m.dtype());
-    }
-    const int k = 2 * r + 1;
-    auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(m.device());
-    auto idx = torch::arange(-r, r + 1, opt);
-    auto g = torch::exp(-(idx * idx) / (2.0 * s * s));
-    g = g / g.sum();
-    auto wx = g.view({1, 1, 1, k}).expand({C, 1, 1, k}).contiguous();
-    auto wy = g.view({1, 1, k, 1}).expand({C, 1, k, 1}).contiguous();
-    auto xpad = F::pad(mf, F::PadFuncOptions({r, r, 0, 0}).mode(torch::kReflect));
-    auto bx = torch::conv2d(xpad, wx, /*bias=*/torch::Tensor{},
-                            /*stride=*/at::IntArrayRef{1, 1},
-                            /*padding=*/at::IntArrayRef{0, 0},
-                            /*dilation=*/at::IntArrayRef{1, 1}, /*groups=*/C);
-    auto ypad = F::pad(bx, F::PadFuncOptions({0, 0, r, r}).mode(torch::kReflect));
-    auto by = torch::conv2d(ypad, wy, /*bias=*/torch::Tensor{},
-                            /*stride=*/at::IntArrayRef{1, 1},
-                            /*padding=*/at::IntArrayRef{0, 0},
-                            /*dilation=*/at::IntArrayRef{1, 1}, /*groups=*/C);
-    if (ds > 1) {
-        by = F::interpolate(by, F::InterpolateFuncOptions()
-                 .size(std::vector<int64_t>{H, W})
-                 .mode(torch::kBilinear).align_corners(false));
-    }
-    return by.to(m.dtype());
-}
+// (inpaint_gauss_blur moved VERBATIM to inpaint_common.{hpp,cpp} as mask_feather —
+// external linkage so Anima can share it instead of keeping a divergent re-paste.)
 
 // PIL Image.getbbox() + pad clamp on a [1,1,H,W] float mask (1=repaint). thr
 // matches uint8 non-zero (round(v*255) >= 1). x2/y2 EXCLUSIVE (PIL). Returns
@@ -208,7 +163,7 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
     auto m = mh.to(at::kFloat).div_(255.0f).permute({2, 0, 1}).contiguous()
                .unsqueeze(0).to(device, torch::kFloat32);   // 1 = repaint
     if (req.mask_invert) m = (1.0 - m);
-    m = inpaint_gauss_blur(m, static_cast<double>(req.mask_blur));
+    m = mask_feather(m, static_cast<double>(req.mask_blur));
 
     p.active       = true;
     p.orig_img     = img_hwc.to(at::kFloat).div(255.0f).permute({2, 0, 1})
@@ -1017,7 +972,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                        .permute({2, 0, 1}).contiguous().unsqueeze(0)
                        .to(device, torch::kFloat32);          // 1 = repaint
             if (req.mask_invert) m = (1.0 - m);
-            m = inpaint_gauss_blur(m, static_cast<double>(req.mask_blur));
+            m = mask_feather(m, static_cast<double>(req.mask_blur));
             mask_px = m;
             inpaint_overlay_img = img_hwc.to(at::kFloat).div(255.0f)
                                     .permute({2, 0, 1}).contiguous().unsqueeze(0)

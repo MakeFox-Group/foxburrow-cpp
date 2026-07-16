@@ -16,6 +16,8 @@
 
 #include "foxburrow/anima_pipeline.hpp"
 
+#include "foxburrow/inpaint_common.hpp"
+
 #include "foxburrow/component_id.hpp"           // payload_hash_of / content_tag
 #include "foxburrow/component_module_cache.hpp" // ComponentModuleCache (SDXL/CLIP tier)
 #include "foxburrow/cost_model.hpp"             // vram_coeff::kAnimaDitGateBpp
@@ -184,24 +186,12 @@ std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
 
 // Separable Gaussian blur over H,W of a [1,1,H,W] mask (replicate-padded), for the inpaint
 // mask_blur (Forge parity — feathers the mask edge). sigma is in pixels; mask_blur is the radius.
-static torch::Tensor anima_mask_gauss_blur(const torch::Tensor& m, double mask_blur) {
-    const double sigma = std::max(0.0, mask_blur) * 0.5;   // Forge: sigma ≈ blur/2
-    int radius = static_cast<int>(std::ceil(3.0 * sigma));
-    radius = std::min(radius, static_cast<int>(std::min(m.size(2), m.size(3))) - 1);
-    if (radius < 1 || sigma <= 0.0) return m;
-    const int k = 2 * radius + 1;
-    auto idx = torch::arange(-radius, radius + 1,
-                             torch::TensorOptions().dtype(torch::kFloat32).device(m.device()));
-    auto g = torch::exp(-(idx * idx) / (2.0 * sigma * sigma));
-    g = g / g.sum();
-    namespace F = torch::nn::functional;
-    auto mf = m.to(torch::kFloat32);
-    mf = F::conv2d(F::pad(mf, F::PadFuncOptions({0, 0, radius, radius}).mode(torch::kReplicate)),
-                   g.view({1, 1, k, 1}));
-    mf = F::conv2d(F::pad(mf, F::PadFuncOptions({radius, radius, 0, 0}).mode(torch::kReplicate)),
-                   g.view({1, 1, 1, k}));
-    return mf.clamp(0.0f, 1.0f);
-}
+// (anima_mask_gauss_blur DELETED — it was a divergent re-paste of the SDXL feather:
+// sigma = mask_blur*0.5 + radius = ceil(3*sigma) + REPLICATE padding, i.e. the PIL
+// *fill* convention rather than the A1111/cv2 mask-blur one. For the default
+// mask_blur=10 that feathered at sigma 5 where SDXL used 10 — a visibly weaker
+// feather for the same user parameter. All call sites now use the shared
+// inpaint_common::mask_feather, which takes mask_blur directly as sigma.)
 
 // ── inpaint_full_res ("only masked") crop helpers ──────────────────────────────────────────
 // Ported 1:1 from the SDXL pipeline (A1111 masking.py). PIL getbbox() + pad clamp on a [1,1,H,W]
@@ -262,7 +252,7 @@ static AnimaInpaintBox anima_inpaint_box(const GenerateParams& req, int procW, i
     auto m = mh.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1}).contiguous()
                .unsqueeze(0);   // [1,1,H,W] 1=repaint (CPU)
     if (req.mask_invert) m = (1.0 - m);
-    if (req.mask_blur > 0) m = anima_mask_gauss_blur(m, static_cast<double>(req.mask_blur));
+    if (req.mask_blur > 0) m = mask_feather(m, static_cast<double>(req.mask_blur));
     int x1, y1, x2, y2;
     if (!anima_crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) return b;
     anima_expand_region(x1, y1, x2, y2, /*proc*/ W, H, /*img*/ W, H);
@@ -802,7 +792,7 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     if (inpaint && req.inpaint_fill != 1) {
         fill_repaint = anima_repaint_mask(req, box, Himg, Wimg, impl_->device);
         if (req.mask_blur > 0)
-            fill_repaint = anima_mask_gauss_blur(fill_repaint, static_cast<double>(req.mask_blur));
+            fill_repaint = mask_feather(fill_repaint, static_cast<double>(req.mask_blur));
         if (req.inpaint_fill == 0)   // bleed surrounding colours into the masked region before encode
             img_pm1 = anima_masking_fill(img_pm1, fill_repaint);
     }
@@ -971,7 +961,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                          .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);  // [1,1,Himg,Wimg]
         if (req.mask_invert) repaint = (1.0 - repaint);   // consistent with box + paste-back overlay
         if (req.mask_blur > 0)
-            repaint = anima_mask_gauss_blur(repaint, static_cast<double>(req.mask_blur));
+            repaint = mask_feather(repaint, static_cast<double>(req.mask_blur));
         auto latmask = torch::nn::functional::interpolate(repaint,
                            torch::nn::functional::InterpolateFuncOptions()
                                .size(std::vector<int64_t>{Hlat, Wlat})
@@ -1492,7 +1482,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         auto overlay = mh.to(torch::kFloat32).div_(255.0f).permute({2, 0, 1}).contiguous()
                          .unsqueeze(0).to(dev);   // [1,1,Himg,Wimg] 1=repaint
         if (req.mask_invert) overlay = (1.0 - overlay);
-        if (req.mask_blur > 0) overlay = anima_mask_gauss_blur(overlay, static_cast<double>(req.mask_blur));
+        if (req.mask_blur > 0) overlay = mask_feather(overlay, static_cast<double>(req.mask_blur));
         overlay = overlay.clamp(0.0f, 1.0f);
         const int64_t bw = box.x2 - box.x1, bh = box.y2 - box.y1;
         auto patch = F::interpolate(decoded.to(torch::kFloat32),

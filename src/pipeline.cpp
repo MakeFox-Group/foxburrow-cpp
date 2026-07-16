@@ -49,46 +49,10 @@ namespace {
 // PIL Image.getbbox() + pad clamp on a [1,1,H,W] float mask (1=repaint). thr
 // matches uint8 non-zero (round(v*255) >= 1). x2/y2 EXCLUSIVE (PIL). Returns
 // false on an all-black mask. (masking.py get_crop_region_v2)
-bool inpaint_crop_region(const torch::Tensor& mask, int pad, int W, int H,
-                         int& x1, int& y1, int& x2, int& y2) {
-    auto nz = (mask.squeeze().to(torch::kCPU) > (0.5f / 255.0f));   // [H,W]
-    auto rows = nz.any(/*dim=*/1);
-    auto cols = nz.any(/*dim=*/0);
-    auto rnz = torch::nonzero(rows);
-    auto cnz = torch::nonzero(cols);
-    if (rnz.size(0) == 0 || cnz.size(0) == 0) return false;
-    y1 = rnz[0].item<int>();  y2 = rnz[rnz.size(0) - 1].item<int>() + 1;
-    x1 = cnz[0].item<int>();  x2 = cnz[cnz.size(0) - 1].item<int>() + 1;
-    if (pad > 0) {
-        x1 = std::max(x1 - pad, 0); y1 = std::max(y1 - pad, 0);
-        x2 = std::min(x2 + pad, W); y2 = std::min(y2 + pad, H);
-    }
-    return true;
-}
 
 // Port of masking.expand_crop_region — grow the crop box to the processing
 // aspect ratio (verbatim integer logic; diff>0 in the taken branch so C++ trunc
 // == Python //). (masking.py:39-77)
-void inpaint_expand_region(int& x1, int& y1, int& x2, int& y2,
-                           int proc_w, int proc_h, int img_w, int img_h) {
-    const double ratio_crop = double(x2 - x1) / double(y2 - y1);
-    const double ratio_proc = double(proc_w) / double(proc_h);
-    if (ratio_crop > ratio_proc) {
-        const int diff = static_cast<int>(double(x2 - x1) / ratio_proc - (y2 - y1));
-        y1 -= diff / 2;
-        y2 += diff - diff / 2;
-        if (y2 >= img_h) { int d = y2 - img_h; y2 -= d; y1 -= d; }
-        if (y1 < 0) { y2 -= y1; y1 = 0; }
-        if (y2 >= img_h) y2 = img_h;
-    } else {
-        const int diff = static_cast<int>(double(y2 - y1) * ratio_proc - (x2 - x1));
-        x1 -= diff / 2;
-        x2 += diff - diff / 2;
-        if (x2 >= img_w) { int d = x2 - img_w; x2 -= d; x1 -= d; }
-        if (x1 < 0) { x2 -= x1; x1 = 0; }
-        if (x2 >= img_w) x2 = img_w;
-    }
-}
 
 // Fill the masked (repaint) region by propagating surrounding colors inward —
 // Forge masking.fill's intent (bleed the surroundings via blur so the init isn't
@@ -99,37 +63,6 @@ void inpaint_expand_region(int& x1, int& y1, int& x2, int& y2,
 // the literal PIL premult-ladder port degenerated to a flat hard-edged slab at
 // 1024 and crashed at 640 (PIL's box-blur approximation isn't byte-reproducible
 // anyway, so this is the visual equivalent). img01 [1,3,H,W] [0,1]; mask01 1=repaint.
-torch::Tensor inpaint_masking_fill(const torch::Tensor& img01,
-                                   const torch::Tensor& mask01) {
-    namespace F = torch::nn::functional;
-    auto img   = img01.to(torch::kFloat32);
-    auto known = (1.0 - mask01).clamp(0.0, 1.0).to(torch::kFloat32);  // 1=keep
-    const double eps = 1e-6;
-    // Push-pull pyramid: 2x2-avg-pool the premultiplied image + coverage weight
-    // until the hole is a few pixels (so the coarsest level is fully known —
-    // GUARANTEES the centre of a large hole is filled, never left black), then
-    // pull back up blending each finer level's known pixels over the coarser
-    // estimate. Robust at every size (only avg-pool + bilinear — no >dim kernel).
-    std::vector<torch::Tensor> pim{ img * known }, pw{ known };
-    // Pool down to ~1px so the coarsest level is fully covered even for a large
-    // centred hole (stopping early left the hole centre at zero coverage → black).
-    while (pim.back().size(2) > 1 && pim.back().size(3) > 1) {
-        auto opt = F::AvgPool2dFuncOptions(2).stride(2);
-        pim.push_back(F::avg_pool2d(pim.back(), opt));
-        pw.push_back(F::avg_pool2d(pw.back(), opt));
-    }
-    torch::Tensor up = pim.back() / (pw.back() + eps);          // coarsest normalized estimate
-    for (int i = static_cast<int>(pim.size()) - 2; i >= 0; --i) {
-        up = F::interpolate(up, F::InterpolateFuncOptions()
-                 .size(std::vector<int64_t>{pim[i].size(2), pim[i].size(3)})
-                 .mode(torch::kBilinear).align_corners(false));
-        auto w    = pw[i].clamp(0.0, 1.0);
-        auto fine = pim[i] / (pw[i] + eps);
-        up = fine * w + up * (1.0 - w);                         // known where covered, else coarser
-    }
-    auto filled = img * known + up * (1.0 - known);             // restore exact known pixels
-    return filled.clamp(0.0, 1.0).to(img01.dtype());
-}
 
 // Single source of the Forge inpaint pixel prep, shared by the encode path
 // (sdxl_generate_impl init block) and the decode/paste-back path
@@ -172,8 +105,8 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
     p.mask_proc    = m;
     if (req.inpaint_full_res) {
         int x1, y1, x2, y2;
-        if (inpaint_crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) {
-            inpaint_expand_region(x1, y1, x2, y2, W, H, W, H);
+        if (crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) {
+            expand_region(x1, y1, x2, y2, W, H, W, H);
             p.full_res = true; p.x1 = x1; p.y1 = y1; p.x2 = x2; p.y2 = y2;
             p.overlay_mask = m.clone();
             auto ic = img_hwc.slice(0, y1, y2).slice(1, x1, x2).contiguous();
@@ -997,9 +930,9 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             // unmasked region) and let hires enhance everything.
             if (req.inpaint_full_res && req.hires_upscale <= 1.001f) {
                 int x1, y1, x2, y2;
-                if (inpaint_crop_region(mask_px, req.inpaint_full_res_padding,
+                if (crop_region(mask_px, req.inpaint_full_res_padding,
                                         req.width, req.height, x1, y1, x2, y2)) {
-                    inpaint_expand_region(x1, y1, x2, y2, req.width, req.height,
+                    expand_region(x1, y1, x2, y2, req.width, req.height,
                                           req.width, req.height);
                     inpaint_cx1 = x1; inpaint_cy1 = y1;
                     inpaint_cx2 = x2; inpaint_cy2 = y2;
@@ -1030,7 +963,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                             .permute({2, 0, 1}).contiguous()
                             .unsqueeze(0).to(device, dtype);
         if (have_mask && req.inpaint_fill == 0)
-            img01 = inpaint_masking_fill(img01, mask_proc.to(device, img01.dtype()));
+            img01 = masking_fill(img01, mask_proc.to(device, img01.dtype()), /*clamp01=*/true);
 
         // 5. VAE encode (VRAM-aware tiled; tile_size=0 → selector auto-tiles).
         const int enc_tile_batch = (req.vae_enc_tile_batch > 0)

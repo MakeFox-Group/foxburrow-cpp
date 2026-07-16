@@ -33,4 +33,26 @@ namespace foxburrow {
 // for the identical user parameter. This (SDXL/A1111) convention is the correct one.
 torch::Tensor mask_feather(const torch::Tensor& m, double sigma);
 
+// PIL Image.getbbox() + pad clamp on a [1,1,H,W] float mask (1=repaint). thr matches
+// uint8 non-zero (round(v*255) >= 1). x2/y2 EXCLUSIVE (PIL). false on an all-black mask.
+// (A1111 masking.py get_crop_region_v2)
+bool crop_region(const torch::Tensor& mask, int pad, int W, int H,
+                 int& x1, int& y1, int& x2, int& y2);
+
+// Port of A1111 masking.expand_crop_region — grow the crop box to the processing aspect
+// ratio (verbatim integer logic; diff>0 in the taken branch so C++ trunc == Python //).
+void expand_region(int& x1, int& y1, int& x2, int& y2,
+                   int proc_w, int proc_h, int img_w, int img_h);
+
+// Fill the masked (repaint) region by propagating surrounding colours inward via a
+// normalised push-pull pyramid (avg-pool the premultiplied image + coverage down to ~1px
+// so a large hole's centre is always covered, then pull back up restoring known pixels).
+//
+// clamp01: clamp the result to [0,1]. SDXL passes TRUE — its image is [0,1]. Anima passes
+// FALSE because its image is in [-1,1], where a [0,1] clamp would destroy the signal. This
+// is the ONLY difference between the two copies this replaces; note it is "no clamp", NOT
+// a [-1,1] clamp.
+torch::Tensor masking_fill(const torch::Tensor& img, const torch::Tensor& mask01,
+                           bool clamp01);
+
 }  // namespace foxburrow

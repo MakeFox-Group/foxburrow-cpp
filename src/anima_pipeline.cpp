@@ -197,39 +197,11 @@ std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
 // ── inpaint_full_res ("only masked") crop helpers ──────────────────────────────────────────
 // Ported 1:1 from the SDXL pipeline (A1111 masking.py). PIL getbbox() + pad clamp on a [1,1,H,W]
 // float mask (1=repaint); x2/y2 EXCLUSIVE; false on an all-black mask.
-static bool anima_crop_region(const torch::Tensor& mask, int pad, int W, int H,
-                              int& x1, int& y1, int& x2, int& y2) {
-    auto nz = (mask.squeeze().to(torch::kCPU) > (0.5f / 255.0f));   // [H,W]
-    auto rnz = torch::nonzero(nz.any(/*dim=*/1));
-    auto cnz = torch::nonzero(nz.any(/*dim=*/0));
-    if (rnz.size(0) == 0 || cnz.size(0) == 0) return false;
-    y1 = rnz[0].item<int>();  y2 = rnz[rnz.size(0) - 1].item<int>() + 1;
-    x1 = cnz[0].item<int>();  x2 = cnz[cnz.size(0) - 1].item<int>() + 1;
-    if (pad > 0) {
-        x1 = std::max(x1 - pad, 0); y1 = std::max(y1 - pad, 0);
-        x2 = std::min(x2 + pad, W); y2 = std::min(y2 + pad, H);
-    }
-    return true;
-}
+// (anima_crop_region removed — byte-identical to the SDXL original, now shared as
+//  inpaint_common::crop_region.)
 // Grow the crop box to the processing aspect ratio (masking.expand_crop_region, verbatim).
-static void anima_expand_region(int& x1, int& y1, int& x2, int& y2,
-                                int proc_w, int proc_h, int img_w, int img_h) {
-    const double ratio_crop = double(x2 - x1) / double(y2 - y1);
-    const double ratio_proc = double(proc_w) / double(proc_h);
-    if (ratio_crop > ratio_proc) {
-        const int diff = static_cast<int>(double(x2 - x1) / ratio_proc - (y2 - y1));
-        y1 -= diff / 2; y2 += diff - diff / 2;
-        if (y2 >= img_h) { int d = y2 - img_h; y2 -= d; y1 -= d; }
-        if (y1 < 0) { y2 -= y1; y1 = 0; }
-        if (y2 >= img_h) y2 = img_h;
-    } else {
-        const int diff = static_cast<int>(double(y2 - y1) * ratio_proc - (x2 - x1));
-        x1 -= diff / 2; x2 += diff - diff / 2;
-        if (x2 >= img_w) { int d = x2 - img_w; x2 -= d; x1 -= d; }
-        if (x1 < 0) { x2 -= x1; x1 = 0; }
-        if (x2 >= img_w) x2 = img_w;
-    }
-}
+// (anima_expand_region removed — logic-identical to the SDXL original, now shared as
+//  inpaint_common::expand_region.)
 
 // Deterministic "only masked" crop box, a PURE function of req (mask + dims + padding) so every
 // stage — init_latent, dit_sample, vae_decode paste-back — recomputes the SAME box independently
@@ -255,8 +227,8 @@ static AnimaInpaintBox anima_inpaint_box(const GenerateParams& req, int procW, i
     if (req.mask_invert) m = (1.0 - m);
     if (req.mask_blur > 0) m = mask_feather(m, static_cast<double>(req.mask_blur));
     int x1, y1, x2, y2;
-    if (!anima_crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) return b;
-    anima_expand_region(x1, y1, x2, y2, /*proc*/ W, H, /*img*/ W, H);
+    if (!crop_region(m, req.inpaint_full_res_padding, W, H, x1, y1, x2, y2)) return b;
+    expand_region(x1, y1, x2, y2, /*proc*/ W, H, /*img*/ W, H);
     if (x2 - x1 < 8 || y2 - y1 < 8) return b;   // degenerate box → fall back to whole-frame
     b.full_res = true; b.x1 = x1; b.y1 = y1; b.x2 = x2; b.y2 = y2;
     return b;
@@ -282,29 +254,9 @@ static torch::Tensor anima_repaint_mask(const GenerateParams& req, const AnimaIn
 // the init isn't anchored to the original masked content. Push-pull pyramid (avg-pool down until the
 // hole is a single covered pixel, then blend each finer level's known pixels back up) — robust at any
 // size. img [1,3,H,W] any range; mask [1,1,H,W] 1=repaint. Ported from the SDXL inpaint_masking_fill.
-static torch::Tensor anima_masking_fill(const torch::Tensor& img, const torch::Tensor& mask01) {
-    namespace F = torch::nn::functional;
-    auto im    = img.to(torch::kFloat32);
-    auto known = (1.0 - mask01).clamp(0.0, 1.0).to(torch::kFloat32);   // 1=keep
-    const double eps = 1e-6;
-    std::vector<torch::Tensor> pim{ im * known }, pw{ known };
-    while (pim.back().size(2) > 1 && pim.back().size(3) > 1) {
-        auto opt = F::AvgPool2dFuncOptions(2).stride(2);
-        pim.push_back(F::avg_pool2d(pim.back(), opt));
-        pw.push_back(F::avg_pool2d(pw.back(), opt));
-    }
-    torch::Tensor up = pim.back() / (pw.back() + eps);
-    for (int i = static_cast<int>(pim.size()) - 2; i >= 0; --i) {
-        up = F::interpolate(up, F::InterpolateFuncOptions()
-                 .size(std::vector<int64_t>{pim[i].size(2), pim[i].size(3)})
-                 .mode(torch::kBilinear).align_corners(false));
-        auto w    = pw[i].clamp(0.0, 1.0);
-        auto fine = pim[i] / (pw[i] + eps);
-        up = fine * w + up * (1.0 - w);
-    }
-    auto filled = im * known + up * (1.0 - known);   // exact known pixels + bled hole
-    return filled.to(img.dtype());
-}
+// (anima_masking_fill removed — identical to the SDXL original except its final clamp,
+//  now shared as inpaint_common::masking_fill(..., clamp01=false): Anima images are in
+//  [-1,1], so the SDXL [0,1] clamp must NOT be applied here.)
 
 // Generic resident load: copy every named parameter from `file` (under `prefix`)
 // into GPU storage of `dtype`; non-float tensors keep their file dtype. Buffers
@@ -795,7 +747,8 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
         if (req.mask_blur > 0)
             fill_repaint = mask_feather(fill_repaint, static_cast<double>(req.mask_blur));
         if (req.inpaint_fill == 0)   // bleed surrounding colours into the masked region before encode
-            img_pm1 = anima_masking_fill(img_pm1, fill_repaint);
+            // clamp01=false: img_pm1 is in [-1,1], so the SDXL [0,1] clamp must not apply.
+            img_pm1 = masking_fill(img_pm1, fill_repaint, /*clamp01=*/false);
     }
 
     // 2. TILED VAE-encode → normalize to the DiT z-space (inverse of the decode's

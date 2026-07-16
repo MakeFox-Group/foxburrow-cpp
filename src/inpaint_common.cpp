@@ -59,4 +59,77 @@ torch::Tensor mask_feather(const torch::Tensor& m, double sigma) {
     return by.to(m.dtype());
 }
 
+
+// Bodies moved VERBATIM from pipeline.cpp so SDXL stays bit-identical.
+bool crop_region(const torch::Tensor& mask, int pad, int W, int H,
+                         int& x1, int& y1, int& x2, int& y2) {
+    auto nz = (mask.squeeze().to(torch::kCPU) > (0.5f / 255.0f));   // [H,W]
+    auto rows = nz.any(/*dim=*/1);
+    auto cols = nz.any(/*dim=*/0);
+    auto rnz = torch::nonzero(rows);
+    auto cnz = torch::nonzero(cols);
+    if (rnz.size(0) == 0 || cnz.size(0) == 0) return false;
+    y1 = rnz[0].item<int>();  y2 = rnz[rnz.size(0) - 1].item<int>() + 1;
+    x1 = cnz[0].item<int>();  x2 = cnz[cnz.size(0) - 1].item<int>() + 1;
+    if (pad > 0) {
+        x1 = std::max(x1 - pad, 0); y1 = std::max(y1 - pad, 0);
+        x2 = std::min(x2 + pad, W); y2 = std::min(y2 + pad, H);
+    }
+    return true;
+}
+
+void expand_region(int& x1, int& y1, int& x2, int& y2,
+                           int proc_w, int proc_h, int img_w, int img_h) {
+    const double ratio_crop = double(x2 - x1) / double(y2 - y1);
+    const double ratio_proc = double(proc_w) / double(proc_h);
+    if (ratio_crop > ratio_proc) {
+        const int diff = static_cast<int>(double(x2 - x1) / ratio_proc - (y2 - y1));
+        y1 -= diff / 2;
+        y2 += diff - diff / 2;
+        if (y2 >= img_h) { int d = y2 - img_h; y2 -= d; y1 -= d; }
+        if (y1 < 0) { y2 -= y1; y1 = 0; }
+        if (y2 >= img_h) y2 = img_h;
+    } else {
+        const int diff = static_cast<int>(double(y2 - y1) * ratio_proc - (x2 - x1));
+        x1 -= diff / 2;
+        x2 += diff - diff / 2;
+        if (x2 >= img_w) { int d = x2 - img_w; x2 -= d; x1 -= d; }
+        if (x1 < 0) { x2 -= x1; x1 = 0; }
+        if (x2 >= img_w) x2 = img_w;
+    }
+}
+
+torch::Tensor masking_fill(const torch::Tensor& img01,
+                           const torch::Tensor& mask01,
+                           bool clamp01) {
+    namespace F = torch::nn::functional;
+    auto img   = img01.to(torch::kFloat32);
+    auto known = (1.0 - mask01).clamp(0.0, 1.0).to(torch::kFloat32);  // 1=keep
+    const double eps = 1e-6;
+    // Push-pull pyramid: 2x2-avg-pool the premultiplied image + coverage weight
+    // until the hole is a few pixels (so the coarsest level is fully known —
+    // GUARANTEES the centre of a large hole is filled, never left black), then
+    // pull back up blending each finer level's known pixels over the coarser
+    // estimate. Robust at every size (only avg-pool + bilinear — no >dim kernel).
+    std::vector<torch::Tensor> pim{ img * known }, pw{ known };
+    // Pool down to ~1px so the coarsest level is fully covered even for a large
+    // centred hole (stopping early left the hole centre at zero coverage → black).
+    while (pim.back().size(2) > 1 && pim.back().size(3) > 1) {
+        auto opt = F::AvgPool2dFuncOptions(2).stride(2);
+        pim.push_back(F::avg_pool2d(pim.back(), opt));
+        pw.push_back(F::avg_pool2d(pw.back(), opt));
+    }
+    torch::Tensor up = pim.back() / (pw.back() + eps);          // coarsest normalized estimate
+    for (int i = static_cast<int>(pim.size()) - 2; i >= 0; --i) {
+        up = F::interpolate(up, F::InterpolateFuncOptions()
+                 .size(std::vector<int64_t>{pim[i].size(2), pim[i].size(3)})
+                 .mode(torch::kBilinear).align_corners(false));
+        auto w    = pw[i].clamp(0.0, 1.0);
+        auto fine = pim[i] / (pw[i] + eps);
+        up = fine * w + up * (1.0 - w);                         // known where covered, else coarser
+    }
+    auto filled = img * known + up * (1.0 - known);             // restore exact known pixels
+    return (clamp01 ? filled.clamp(0.0, 1.0) : filled).to(img01.dtype());
+}
+
 }  // namespace foxburrow

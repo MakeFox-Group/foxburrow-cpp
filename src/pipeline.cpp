@@ -1253,6 +1253,12 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     const std::vector<ComposableCond>* active_pos = &adv_pos;
     const std::vector<CondEntry>*      active_neg = &adv_neg;
     int active_cond_h = req.height, active_cond_w = req.width;
+    // SDXL size micro-conditioning has TWO sizes: original_size and target_size.
+    // active_cond_* is the TARGET and is deliberately reassigned to the hires dims for
+    // the hires pass (see the hr swap below). original_size must stay pinned to the BASE
+    // request dims — that's what the standard hires path emits (make_added_cond(pooled,
+    // req.height, req.width, 0,0, hr_height, hr_width)). const so it can never drift.
+    const int active_orig_h = req.height, active_orig_w = req.width;
     std::vector<float> active_sigmas;
     int active_total = base_sched_steps;
     auto load_active_sigmas = [&](const torch::Tensor& sg) {
@@ -1415,7 +1421,11 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                 return sch.back().side;
             };
             auto added_of = [&](const EncodedSide& s) {
-                return make_added_cond(s.pooled, active_cond_h, active_cond_w,
+                // original_size = BASE dims (pinned), target_size = active (hires-swapped)
+                // dims. Passing active_cond_* for BOTH made advanced-conditioning + hires
+                // emit original_size=(hires,hires) instead of (base,base), diverging from
+                // the standard hires path at the same job's step 4.
+                return make_added_cond(s.pooled, active_orig_h, active_orig_w,
                                        0, 0, active_cond_h, active_cond_w).to(device);
             };
             const EncodedSide& un = pick(*active_neg);

@@ -215,13 +215,26 @@ const char* to_string(Sampler s) {
     return "?";
 }
 
-// Normalize a user-supplied sampler name: lowercase, strip {-, _, ' '},
-// fold a few synonyms.
+// Normalize a user-supplied sampler name: lowercase, strip {-, _, ' '}, and FOLD
+// '+' → 'p'. Folds a few synonyms.
+//
+// '+' is folded to 'p', NOT stripped. In the A1111 display spelling the "++" of
+// "DPM++ 2M" IS the "pp" of the canonical "dpmpp_2m" — so "dpm++2m" must normalize
+// to "dpmpp2m" (stripping would give the wrong key "dpm2m", matching nothing).
+// This matters because sampler_supported() compares normalize_sampler_key(user)
+// against normalize_sampler_key(menu entry), and the menu's canonical name is
+// "dpmpp_2m" -> "dpmpp2m". Previously '+' survived normalization, so "dpm++2m"
+// stayed "dpm++2m", never matched, and sampler_supported() rejected a name that
+// parse_sampler() accepts (it has explicit "dpm++..." branches). On Anima that is a
+// TERMINAL ParamInvalid throw (never retried) for a perfectly valid sampler.
+// No canonical name contains '+', so the fold collides with nothing — and it makes
+// every explicit "dpm++..." branch in parse_sampler() below redundant.
 static std::string normalize_sampler_key(const std::string& s) {
     std::string out;
     out.reserve(s.size());
     for (char c : s) {
         if (c == ' ' || c == '-' || c == '_') continue;
+        if (c == '+') { out.push_back('p'); continue; }
         out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
     return out;
@@ -232,11 +245,12 @@ std::optional<Sampler> parse_sampler(const std::string& s) {
     if (k == "eulera" || k == "eulerancestral")                  return Sampler::EulerA;
     if (k == "euler")                                            return Sampler::Euler;
     if (k == "heun")                                             return Sampler::Heun;
-    if (k == "dpmpp2m" || k == "dpm++2m")                        return Sampler::DPMPP_2M;
-    if (k == "dpmpp2msde" || k == "dpm++2msde")                  return Sampler::DPMPP_2M_SDE;
-    if (k == "dpmppsde" || k == "dpm++sde")                      return Sampler::DPMPP_SDE;
-    if (k == "dpmpp2sa" || k == "dpm++2sa" ||
-        k == "dpmpp2sancestral" || k == "dpm++2sancestral")       return Sampler::DPMPP_2S_A;
+    // normalize_sampler_key folds '+' → 'p', so the A1111 "dpm++…" spellings arrive
+    // here already canonicalised ("dpm++2m" → "dpmpp2m"); no separate '+' branches.
+    if (k == "dpmpp2m")                                          return Sampler::DPMPP_2M;
+    if (k == "dpmpp2msde")                                       return Sampler::DPMPP_2M_SDE;
+    if (k == "dpmppsde")                                         return Sampler::DPMPP_SDE;
+    if (k == "dpmpp2sa" || k == "dpmpp2sancestral")              return Sampler::DPMPP_2S_A;
     if (k == "unipc")                                            return Sampler::UniPC;
     if (k == "ddim")                                             return Sampler::DDIM;
     return std::nullopt;

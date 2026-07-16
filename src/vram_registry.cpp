@@ -1388,7 +1388,9 @@ AdmissionResult VRAMRegistry::admit_activation(
             if (cached_free >= kEmptyCacheMinReclaim) {
                 c10::cuda::CUDAGuard g(device_);
                 c10::cuda::CUDACachingAllocator::emptyCache();
-                refresh_drv_free_();
+                // No explicit refresh_drv_free_() here: available_bytes() re-polls the
+                // driver itself as its first action, so a second cudaMemGetInfo is pure
+                // redundancy (the later poll wins regardless).
                 avail = available_bytes();
             }
         }
@@ -1415,8 +1417,7 @@ AdmissionResult VRAMRegistry::admit_activation(
             // (never widen to soft before the structural-reject decision).
             if (EV >= deficit) {
                 reserve_for(deficit, hard_active, soft_active);
-                refresh_drv_free_();
-                avail = available_bytes();
+                avail = available_bytes();   // re-polls the driver itself
             }
 
             // STEP 3 — capacity_if_idle BEFORE any soft eviction.
@@ -1447,8 +1448,7 @@ AdmissionResult VRAMRegistry::admit_activation(
                     }
                     // Defer exhausted/disabled/last_resort → widen to soft.
                     reserve_for(room_needed - avail, hard_active, soft_active);
-                    refresh_drv_free_();
-                    avail = available_bytes();
+                    avail = available_bytes();   // re-polls the driver itself
                     if (room_needed > avail
                         && g_admission_reject.load(std::memory_order_relaxed) && !last_resort) {
                         return {AdmissionStatus::Rejected, VRAMReservation(),
@@ -1533,8 +1533,7 @@ VRAMReservation VRAMRegistry::reserve_aux(
     std::lock_guard<std::mutex> admit(admission_mu_);
     if (bytes > budget_bytes()) bytes = budget_bytes();   // can't hold more than the card
 
-    refresh_drv_free_();
-    std::size_t avail = available_bytes();
+    std::size_t avail = available_bytes();   // re-polls the driver itself
     if (bytes > avail) {
         // Reclaim our own cached-free first (single-occupant), then evict.
         if (inflight_.load(std::memory_order_relaxed) == 0) {
@@ -1543,7 +1542,9 @@ VRAMReservation VRAMRegistry::reserve_aux(
             if (cached_free >= g_emptycache_min_reclaim.load(std::memory_order_relaxed)) {
                 c10::cuda::CUDAGuard g(device_);
                 c10::cuda::CUDACachingAllocator::emptyCache();
-                refresh_drv_free_();
+                // No explicit refresh_drv_free_() here: available_bytes() re-polls the
+                // driver itself as its first action, so a second cudaMemGetInfo is pure
+                // redundancy (the later poll wins regardless).
                 avail = available_bytes();
             }
         }

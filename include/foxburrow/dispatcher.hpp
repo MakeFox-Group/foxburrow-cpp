@@ -274,8 +274,8 @@ public:
     Cache<CachedSafetensors>& checkpoint_cache() { return *ckpt_cache_; }
     Cache<CachedSafetensors>& lora_cache() { return *lora_cache_; }
     Cache<CachedSafetensors>& vae_cache()  { return *vae_cache_; }
-    Cache<SDXLCheckpoint>& sdxl_checkpoint_cache() { return *sdxl_ckpt_cache_; }
-    const Cache<SDXLCheckpoint>& sdxl_checkpoint_cache() const { return *sdxl_ckpt_cache_; }
+    Cache<Checkpoint>& sdxl_checkpoint_cache() { return *sdxl_ckpt_cache_; }
+    const Cache<Checkpoint>& sdxl_checkpoint_cache() const { return *sdxl_ckpt_cache_; }
 
     // JoyCaption VLM cache (one immutable VLMModel per device). The caption op
     // resolves via vlm_cache().get_or_load(vlm_key(dir, device), loader).
@@ -304,11 +304,11 @@ private:
     std::filesystem::path sdxl_baked_key_path(
         const std::filesystem::path& base_path,
         const std::vector<LoraRequest>& loras) const;
-    Cache<SDXLCheckpoint>::Loader make_clean_sdxl_loader(
+    Cache<Checkpoint>::Loader make_clean_sdxl_loader(
         std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae);
     std::shared_ptr<const SDXLCheckpoint> bake_sdxl_variant(
         const std::filesystem::path& base_path,
-        Cache<SDXLCheckpoint>::Loader clean_loader,
+        Cache<Checkpoint>::Loader clean_loader,
         std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
         const std::vector<LoraRequest>& loras,
         torch::Device bake_dev);
@@ -525,7 +525,7 @@ private:
     // old `ckpt_cache_` still holds Z-Image + Flux2 primaries during the
     // transition; SDXL routes through this one. Shares the
     // `checkpoint_cache_bytes` budget — see Dispatcher ctor.
-    std::unique_ptr<Cache<SDXLCheckpoint>> sdxl_ckpt_cache_;
+    std::unique_ptr<Cache<Checkpoint>> sdxl_ckpt_cache_;  // SHARED pool: holds SDXL + Anima baked variants
 
     // JoyCaption VLM, migrated off the bespoke VLMCache onto the typed cache.
     // One immutable VLMModel per device; LRU-budgeted across the fleet.

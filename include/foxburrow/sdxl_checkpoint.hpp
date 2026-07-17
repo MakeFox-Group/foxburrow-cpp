@@ -1,5 +1,6 @@
 #pragma once
 
+#include "foxburrow/checkpoint.hpp"     // polymorphic Checkpoint base (shared cache pool)
 #include "foxburrow/component_id.hpp"   // §7.6.2 ComponentPayloadHash
 #include "foxburrow/weights.hpp"
 
@@ -30,7 +31,14 @@ namespace foxburrow {
 // wins; a later request that explicitly needs the embedded VAE on a
 // checkpoint cached without one pays an ad-hoc disk reload at that
 // request's expense.
-struct SDXLCheckpoint {
+struct SDXLCheckpoint : Checkpoint {
+    // The base class makes SDXLCheckpoint a non-aggregate, so it needs a constructor for
+    // its non-default-constructible Weights members. Every other field has a default (or is
+    // set right after construction by the loader). Copy/move stay implicit, so
+    // bake_loras_into_weights' `SDXLCheckpoint baked = clean;` is unaffected.
+    SDXLCheckpoint(Weights unet_, Weights clip_l_, Weights clip_g_)
+        : unet(std::move(unet_)), clip_l(std::move(clip_l_)), clip_g(std::move(clip_g_)) {}
+
     Weights unet;
     Weights clip_l;
     Weights clip_g;
@@ -78,7 +86,7 @@ struct SDXLCheckpoint {
     // Total bytes held in RAM by this checkpoint's `Weights`. Required by
     // the generic `Cache<SDXLCheckpoint>` for budget tracking — the
     // template invokes this via `T::bytes()`.
-    std::size_t bytes() const noexcept {
+    std::size_t bytes() const noexcept override {
         return unet.bytes() + clip_l.bytes() + clip_g.bytes()
              + (vae ? vae->bytes() : 0);
     }

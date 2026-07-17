@@ -8,6 +8,11 @@
 
 namespace foxburrow {
 
+// fwd (defined in cache.hpp / checkpoint.hpp; the .cpp includes them). A pointer to the
+// shared host checkpoint pool is all this interface needs.
+template <typename> class Cache;
+struct Checkpoint;
+
 // Forward declarations (real definitions in their own headers).
 struct Qwen3Tokenizer;
 struct T5Tokenizer;
@@ -41,6 +46,11 @@ public:
 
     ModelFamily family() const override { return ModelFamily::Anima; }
     void set_bundle(Bundle bundle) override;
+
+    // Shared host-RAM checkpoint pool (the SAME Cache<Checkpoint> SDXL uses). When set, a
+    // baked LoRA DiT is D2H-copied here after the GPU bake, so VRAM eviction drops only the
+    // GPU copy and the next load restores via H2D instead of a 30 s re-bake.
+    void set_baked_checkpoint_cache(Cache<Checkpoint>* cache);
     void invalidate_loaded() override;
     GeneratedImage generate(const GenerateParams& req) override;
 

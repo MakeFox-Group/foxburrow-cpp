@@ -21,6 +21,9 @@
 
 #include "foxburrow/component_id.hpp"           // payload_hash_of / content_tag
 #include "foxburrow/component_module_cache.hpp" // ComponentModuleCache (SDXL/CLIP tier)
+#include "foxburrow/anima_checkpoint.hpp"       // host-RAM baked DiT (shared checkpoint pool)
+#include "foxburrow/cache.hpp"                  // Cache<Checkpoint> (shared host pool)
+#include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cost_model.hpp"             // vram_coeff::kAnimaDitGateBpp
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/image_io.hpp"                // decode_image_bytes / lanczos_resize_u8 (img2img)
@@ -286,6 +289,41 @@ int load_resident(torch::nn::Module& m, SafetensorsFile& file,
     return n;
 }
 
+// ── Baked-DiT host-RAM round-trip (shared checkpoint pool) ──────────────────────────────
+// Capture a freshly GPU-BAKED DiT into a host Weights bag: bf16, MODULE-RELATIVE keys (the
+// same names Weights::load_into matches on). All DiT state is bf16 parameters (no persistent
+// buffers), so the bag is uniform-dtype and round-trips exactly.
+static Weights capture_anima_dit_to_host(AnimaDiT& m, torch::Device dev, c10::ScalarType dt) {
+    torch::NoGradGuard ng;
+    if (dev.is_cuda()) { c10::cuda::CUDAGuard g(dev); torch::cuda::synchronize(dev.index()); }
+    Weights w("anima_dit.baked", /*prefix=*/"", dt, /*home_node=*/-1);
+    for (const auto& kv : m->named_parameters(/*recurse=*/true)) {
+        const auto& t = kv.value();
+        if (!t.defined() || t.numel() == 0) continue;
+        w.insert(kv.key(), t.detach().to(torch::kCPU).contiguous());
+    }
+    w.finalize();
+    return w;
+}
+
+// Restore a VRAM DiT from a host Weights bag: allocate every param on-device (mirrors
+// load_resident's set_data), then DMA the baked weights in via the pinned staging ring —
+// the same contract load_module_from_weights uses for the SDXL CLIP path.
+static void materialize_anima_dit_from_weights(AnimaDiT& m, const Weights& w,
+                                               torch::Device dev, c10::ScalarType dt) {
+    torch::NoGradGuard ng;
+    auto alloc = [&](torch::Tensor& t) {
+        if (!t.defined() || t.numel() == 0) return;
+        const auto td = at::isFloatingType(t.scalar_type()) ? dt : t.scalar_type();
+        t.set_data(at::empty(t.sizes(), at::TensorOptions().device(dev).dtype(td)));
+    };
+    for (auto& kv : m->named_parameters(/*recurse=*/true)) alloc(kv.value());
+    for (auto& kv : m->named_buffers(/*recurse=*/true))    alloc(kv.value());
+    if (dev.is_cuda()) { c10::cuda::CUDAGuard g(dev); torch::cuda::synchronize(dev.index()); }
+    w.load_into(*m, dev, dt);
+    if (dev.is_cuda()) { c10::cuda::CUDAGuard g(dev); torch::cuda::synchronize(dev.index()); }
+}
+
 // Content-addressed, VRAMRegistry-registered GPU caches — the SAME tier SDXL uses
 // for CLIP (ComponentModuleCache). Each anima checkpoint's DiT is unique content →
 // its own entry; the Qwen3-0.6B text encoder reuses the shared qwen_module_cache()
@@ -381,6 +419,9 @@ struct AnimaPipeline::Impl {
     // LoRA signature of the currently-held DiT ("" = clean, no LoRA baked). load_dit
     // re-resolves from the cache when the requested stack's signature differs.
     std::string dit_lora_sig;
+    // Shared host-RAM baked-checkpoint pool (SDXL's Cache<Checkpoint>); null = no host cache
+    // (bake every time, legacy behaviour). Set by the dispatcher right after construction.
+    Cache<Checkpoint>* baked_cache = nullptr;
 
     Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& q, const T5Tokenizer& t)
         : device(d), dtype(dt), qtok(&q), ttok(&t) {}
@@ -465,6 +506,10 @@ void AnimaPipeline::unload_qwen() {
 }
 bool AnimaPipeline::qwen_loaded() const { return impl_->qwen_loaded; }
 
+void AnimaPipeline::set_baked_checkpoint_cache(Cache<Checkpoint>* cache) {
+    impl_->baked_cache = cache;
+}
+
 AnimaDiT& AnimaPipeline::load_dit(
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& loras,
     const std::vector<LoraRequest>& lora_reqs)
@@ -512,38 +557,85 @@ AnimaDiT& AnimaPipeline::load_dit(
     const std::string tag = std::string("anima_dit")
                           + (lora_sig.empty() ? std::string() : (":lora:" + lora_sig));
     const auto payload = payload_hash_of(content_tag(impl_->bundle.primary->path()) + ":" + tag);
+
+    // Host-RAM baked-DiT key in the SHARED checkpoint pool. LoRA'd variants ONLY — a clean DiT
+    // reload is a cheap disk+H2D, not a 30 s bake, so it doesn't need the host tier. Synthetic
+    // sibling path of the DiT tagged with the variant payload: stable + unique per (model,
+    // lora-stack), stem() stays the real DiT filename (mirrors SDXL's sdxl_baked_key_path).
+    std::filesystem::path host_key;
+    if (!lora_sig.empty() && impl_->baked_cache) {
+        const auto& pp = impl_->bundle.primary->path();
+        host_key = pp.parent_path() / ("#animabake=" + payload.digest.hex()) / pp.filename();
+    }
     auto loaded = anima_dit_cache().get(
         payload, impl_->device, impl_->dtype, "anima_dit",
         stage_model_or("Anima-DiT"), /*evict_priority=*/1.0,
         impl_->bundle.primary,   // src_pin
-        [src = impl_->bundle.primary, loras, lora_named, payload](
+        [src = impl_->bundle.primary, loras, lora_named, payload,
+         host_cache = impl_->baked_cache, host_key, sig = lora_sig](
             AnimaDiT& m, torch::Device dev, c10::ScalarType dt) {
             m = AnimaDiT();
+
+            // Baked variant + shared host pool: a HIT re-materialises the VRAM DiT with a plain
+            // H2D from the host-cached baked weights — NO clean load, NO 30 s re-bake. This is
+            // the whole point: VRAM eviction drops only the GPU copy; the baked weights survive
+            // in the checkpoint_gib RAM pool (shared with SDXL) and reload cheaply on any GPU.
+            if (!loras.empty() && host_cache) {
+                auto host = std::static_pointer_cast<const AnimaCheckpoint>(
+                    host_cache->get_if_present(host_key));
+                if (host) {
+                    ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
+                    spdlog::info("[anima] baked DiT host-cache HIT on {} — H2D restore, NO re-bake "
+                                 "({:.0f} MiB)", dev.str(), host->dit.bytes() / (1024.0 * 1024.0));
+                    materialize_anima_dit_from_weights(m, host->dit, dev, dt);
+                    return;
+                }
+            }
+
             {   // LOAD_DIT queue_stages row: the DiT disk-read + H2D (only on a cold cache miss).
                 ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
                 load_resident(*m, *src, "model.diffusion_model.", dev, dt);
             }
             if (!loras.empty()) {
-                // GPU-resident bake: merge the stack W+=Δ straight into the freshly-loaded
-                // clean DiT on THIS card (no host bag, no D2H/H2D). kohya `lora_unet_blocks_N_*`
-                // keys map 1:1 to the Cosmos module names. LoraBakeScope emits the LOAD_LORA
-                // (delta read) + BAKE_LORA (merge) queue_stages rows so the LoRA work is visible.
-                LoraBakeScope bake_scope(lora_named);
-                std::size_t budget = 0;
-                if (auto* reg = vram_registry_for(dev)) {
-                    const std::size_t kMargin = 512ull * 1024 * 1024;
-                    const std::size_t avail = reg->available_bytes();
-                    const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
-                    budget = std::clamp<std::size_t>(hdr, 128ull * 1024 * 1024,
-                                                          2048ull * 1024 * 1024);
+                // GPU-resident bake: merge the stack W+=Δ into the freshly-loaded clean DiT on
+                // THIS card (fast; prod CPUs are slow). kohya `lora_unet_blocks_N_*` keys map 1:1
+                // to the Cosmos module names. LoraBakeScope emits the LOAD_LORA (delta read) +
+                // BAKE_LORA (merge) queue_stages rows so the LoRA work is visible.
+                {
+                    LoraBakeScope bake_scope(lora_named);
+                    std::size_t budget = 0;
+                    if (auto* reg = vram_registry_for(dev)) {
+                        const std::size_t kMargin = 512ull * 1024 * 1024;
+                        const std::size_t avail = reg->available_bytes();
+                        const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
+                        budget = std::clamp<std::size_t>(hdr, 128ull * 1024 * 1024,
+                                                              2048ull * 1024 * 1024);
+                    }
+                    foxburrow::bake_module_inplace(*m, "lora_unet_", loras, dev, budget);
                 }
-                foxburrow::bake_module_inplace(*m, "lora_unet_", loras, dev, budget);
-            }
-            // No-LoRA HOT PATH: promote the clean DiT's big projections to the native fp8 E4M3
-            // GEMM (compute-bound win on Ada). Per-arch first-gen calibration; the activation
-            // scales persist in RAM (survive DiT eviction). LoRA stacks stay bf16 — a baked Δ
-            // merges into the bf16 `weight`, which the fp8 GEMM bypasses. Toggle ANIMA_FP8=1.
-            if (loras.empty()) {
+                // D2H-copy the freshly-baked weights into the SHARED host pool so the next VRAM
+                // miss (after eviction, on ANY GPU) restores via H2D instead of re-baking. The
+                // bake STAYS in VRAM (this module runs the job); the host copy is a byproduct.
+                // get_or_load single-flights the populate — a racing GPU may have won (cheap hit).
+                if (host_cache) {
+                    auto bag = std::make_shared<Weights>(capture_anima_dit_to_host(m, dev, dt));
+                    spdlog::info("[anima] baked DiT D2H-captured to shared host pool "
+                                 "({:.0f} MiB) — survives VRAM eviction", bag->bytes() / (1024.0 * 1024.0));
+                    host_cache->get_or_load(
+                        host_key,
+                        [bag, sig, payload](Cache<Checkpoint>::GateRelease g)
+                                -> std::shared_ptr<const Checkpoint> {
+                            g();
+                            return std::make_shared<const AnimaCheckpoint>(
+                                std::move(*bag), sig, payload);
+                        },
+                        /*ephemeral=*/true);
+                }
+            } else {
+                // No-LoRA HOT PATH: promote the clean DiT's big projections to the native fp8 E4M3
+                // GEMM (compute-bound win on Ada). Per-arch first-gen calibration; the activation
+                // scales persist in RAM (survive DiT eviction). LoRA stacks stay bf16 — a baked Δ
+                // merges into the bf16 `weight`, which the fp8 GEMM bypasses. Toggle ANIMA_FP8=1.
                 const bool fp8_on = foxburrow::runtime_tuning().anima.fp8_enabled;  // INI [anima] fp8
                 if (fp8_on) {
                     int arch = 0;

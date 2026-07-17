@@ -1836,10 +1836,13 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     std::vector<std::string> sdxl_clean_stems;
     std::vector<std::pair<std::string, std::string>> sdxl_baked;   // (clean stem, RAW canonical sig)
     dispatcher.sdxl_checkpoint_cache().snapshot_values(
-        [&](const auto& c, const auto& /*key_path*/) {
-            std::string stem = c.source_path.stem().string();
-            if (c.baked_lora_sig.empty()) sdxl_clean_stems.push_back(std::move(stem));
-            else sdxl_baked.emplace_back(std::move(stem), c.baked_lora_sig);
+        [&](const Checkpoint& cbase, const auto& /*key_path*/) {
+            // The pool is shared (SDXL + Anima baked variants); this advertise is SDXL-only.
+            const auto* c = dynamic_cast<const SDXLCheckpoint*>(&cbase);
+            if (!c) return;   // skip non-SDXL entries
+            std::string stem = c->source_path.stem().string();
+            if (c->baked_lora_sig.empty()) sdxl_clean_stems.push_back(std::move(stem));
+            else sdxl_baked.emplace_back(std::move(stem), c->baked_lora_sig);
         });
     for (auto& s : sdxl_clean_stems) warm.push_back(std::move(s));
     out["warm_models"] = std::move(warm);

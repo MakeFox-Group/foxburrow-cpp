@@ -76,7 +76,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     lora_cache_ = std::make_unique<Cache<CachedSafetensors>>(config_.lora_cache_bytes);
     vae_cache_  = std::make_unique<Cache<CachedSafetensors>>(config_.vae_cache_bytes);
     sdxl_ckpt_cache_ =
-        std::make_unique<Cache<SDXLCheckpoint>>(config_.checkpoint_cache_bytes);
+        std::make_unique<Cache<Checkpoint>>(config_.checkpoint_cache_bytes);
 
     // JoyCaption VLM cache — one immutable VLMModel per device (~6 GiB each).
     // Budget = (num GPUs) * 6 GiB so every card can hold its own resident copy
@@ -1011,7 +1011,10 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 if (!qwen_tok) throw std::runtime_error("Anima requested but Qwen3 tokenizer not loaded");
                 if (!t5_tok)   throw std::runtime_error("Anima requested but T5 tokenizer not loaded");
                 // Resident-load pipeline (no DiT streaming/prefetch).
-                p = std::make_unique<AnimaPipeline>(w->device, c10::kBFloat16, *qwen_tok, *t5_tok);
+                auto ap = std::make_unique<AnimaPipeline>(w->device, c10::kBFloat16, *qwen_tok, *t5_tok);
+                // Share SDXL's host-RAM checkpoint pool so a baked DiT survives VRAM eviction.
+                ap->set_baked_checkpoint_cache(&w->parent->sdxl_checkpoint_cache());
+                p = std::move(ap);
                 break;
             }
             default:
@@ -1059,11 +1062,11 @@ std::filesystem::path Dispatcher::sdxl_baked_key_path(
 // Clean (unbaked) SDXLCheckpoint loader for `base_path` — used directly and as the bake source. Captures
 // by value (outlives the caller's scope). SHARED so the clean-load path (payload cache, embedded-VAE
 // decision) can't diverge between the inline and prep-stage bake paths.
-Cache<SDXLCheckpoint>::Loader Dispatcher::make_clean_sdxl_loader(
+Cache<Checkpoint>::Loader Dispatcher::make_clean_sdxl_loader(
     std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae)
 {
     return [this, base_path, target_dtype, want_embedded_vae](
-               Cache<SDXLCheckpoint>::GateRelease release_gate) {
+               Cache<Checkpoint>::GateRelease release_gate) {
         // §7.6.2 read persisted per-component payloads from the .fpcache so a cold reload / restart skips
         // recomputation; persist on a miss.
         SDXLCheckpointPayloads cached =
@@ -1169,7 +1172,7 @@ Cache<VLMModel>::Loader Dispatcher::make_vlm_loader(torch::Device device) {
 // text_encode's prepare hits this variant WARM. The nested clean load takes its own single-flight latch.
 std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     const std::filesystem::path& base_path,
-    Cache<SDXLCheckpoint>::Loader clean_loader,
+    Cache<Checkpoint>::Loader clean_loader,
     std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
     const std::vector<LoraRequest>& loras,
     torch::Device bake_dev)
@@ -1185,12 +1188,13 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     for (std::size_t i = 0; i < loras.size(); ++i)
         lora_rows.emplace_back(loras[i].name,
                                (i < stack.size() && stack[i].first) ? stack[i].first->file_size() : 0);
-    return ckpt_cache->get_or_load(
+    return std::static_pointer_cast<const SDXLCheckpoint>(ckpt_cache->get_or_load(
         key_path,
         [ckpt_cache, base_path, clean_loader, stack, sig, bake_dev, lora_rows](
-                Cache<SDXLCheckpoint>::GateRelease release_gate) {
+                Cache<Checkpoint>::GateRelease release_gate) {
             release_gate();    // nested clean load takes its own gate
-            auto clean = ckpt_cache->get_or_load(base_path, clean_loader);
+            auto clean = std::static_pointer_cast<const SDXLCheckpoint>(
+                ckpt_cache->get_or_load(base_path, clean_loader));
             // Time the host-bake: LOAD_LORA rows (the delta READ — page-fault + H2D in mat()'s .to(dev),
             // accrued via the read gate) and BAKE_LORA rows (the MERGE math), one per LoRA, billed out of
             // the triggering stage's compute. On the bake thread.
@@ -1198,7 +1202,7 @@ std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
             return std::make_shared<const SDXLCheckpoint>(
                 bake_loras_into_weights(*clean, stack, sig, bake_dev));
         },
-        /*ephemeral=*/true);   // baked variants evict before clean checkpoints
+        /*ephemeral=*/true));   // baked variants evict before clean checkpoints
 }
 
 // CPU-only resolve + SDXL LoRA host-bake into the SDXLCheckpoint cache, run by the off-GPU bake prep
@@ -1485,7 +1489,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         const std::filesystem::path base_path = entry->path;
         // Clean (unbaked) checkpoint loader — used directly and as the bake source (shared helper so the
         // inline and prep-stage bake paths can't diverge on payloads / embedded-VAE choice).
-        Cache<SDXLCheckpoint>::Loader clean_loader =
+        Cache<Checkpoint>::Loader clean_loader =
             make_clean_sdxl_loader(base_path, target_dtype, want_embedded_vae);
         if (!req.resolved_loras.empty() && foxburrow::bake_on_gpu()) {
             // GPU-RESIDENT bake: bind the CLEAN checkpoint and stage the stack to be merged W+=Δ straight
@@ -1495,7 +1499,8 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             // encode_prompts_only (the content-shared text encoders are NOT baked in place); the pipeline
             // skips the at-output UNet apply via ComponentManager::has_pending_bake() so the merged deltas
             // are never doubled.
-            bundle.sdxl_ckpt          = ckpt_cache->get_or_load(base_path, clean_loader);
+            bundle.sdxl_ckpt          = std::static_pointer_cast<const SDXLCheckpoint>(
+                ckpt_cache->get_or_load(base_path, clean_loader));
             bundle.pending_bake_stack = req.resolved_loras;
             bundle.pending_bake_sig   = canonical_stack_sig(req.loras);
         } else if (!req.resolved_loras.empty()) {
@@ -1507,7 +1512,8 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
                 base_path, clean_loader, req.resolved_loras, req.loras, w->device);
             req.resolved_loras.clear();
         } else {
-            bundle.sdxl_ckpt = ckpt_cache->get_or_load(base_path, clean_loader);
+            bundle.sdxl_ckpt = std::static_pointer_cast<const SDXLCheckpoint>(
+                ckpt_cache->get_or_load(base_path, clean_loader));
         }
     }
     pipe->set_bundle(std::move(bundle));

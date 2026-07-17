@@ -122,16 +122,14 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // materialised when the dispatcher hasn't already chosen a standalone
     // override.
     const auto t_bags_begin = clk::now();
-    SDXLCheckpoint out{
+    SDXLCheckpoint out(
         Weights(stem + ".unet",   kPrefixUnet,  target_dtype, home),
         Weights(stem + ".clip_l", kPrefixClipL, target_dtype, home),
-        Weights(stem + ".clip_g", kPrefixClipG, target_dtype, home),
-        std::nullopt,   // vae, populated below
-        {}, {}, {}, {}, // unet/clip_l/clip_g/vae payloads — set in stage 5 below
-        /*v_pred=*/false, /*ztsnr=*/false,
-        /*metadata=*/{}, /*sha256=*/{}, /*home_node=*/home,
-        /*source_path=*/path,
-    };
+        Weights(stem + ".clip_g", kPrefixClipG, target_dtype, home));
+    // vae stays nullopt (populated below); payloads set in stage 5; v_pred/ztsnr/metadata
+    // set in stage 3; the rest default. Only home_node + source_path need setting now.
+    out.home_node   = home;
+    out.source_path = path;
     if (want_embedded_vae) {
         out.vae.emplace(stem + ".vae", kPrefixVae, target_dtype, home);
     }

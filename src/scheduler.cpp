@@ -193,6 +193,7 @@ PlacementDecision Scheduler::place(const Job& job) const {
     s.model_ref          = job.primary_model();
     s.sched_class        = job.sched_class();
     s.tier               = job.service_tier();
+    s.urgency_budget_ms  = job.urgency_budget_ms();
     s.pinned_gpu         = job.pinned_gpu();
     // SLA wait: measure from enqueued_at (the bot's queue-entry time, back-dated onto our clock) so a
     // re-claimed job's wait grows monotonically and crosses into Forcing — not the per-claim submit.
@@ -217,6 +218,7 @@ PlacementDecision Scheduler::place(const Stage& stage) const {
     s.model_ref   = stage.model_ref();
     s.sched_class = stage.sched_class();
     s.tier        = stage.service_tier();
+    s.urgency_budget_ms = stage.urgency_budget_ms();
     // pinned_gpu propagates from the parent Job. The user-facing
     // ?gpu=N query param sets pinned_gpu on the GenerateJob; for
     // composite Jobs, every Stage of that Job inherits the pin so
@@ -761,7 +763,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // §7.10.3 value() argMAX over the feasible candidates — THE placement decision:
     // highest value (−switch_cost + heat), ties broken by bridge-spread. The forced
     // ladder below only overrides this when the job waited into the forcing phase.
-    const foxburrow::Urgency urg = foxburrow::broker_instance().urgency(sch.wait_ms, sch.tier);
+    const foxburrow::Urgency urg = foxburrow::broker_instance().urgency(sch.wait_ms, sch.tier, sch.urgency_budget_ms);
     // Free-card preference (principle: never evict/reload on a busy card when a
     // card that fits WITHOUT eviction exists — which INCLUDES a card already
     // holding this stage's encoders, fits_free via the payload credit, so this is

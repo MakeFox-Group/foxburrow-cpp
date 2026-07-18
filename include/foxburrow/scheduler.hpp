@@ -39,6 +39,7 @@ struct Schedulable {
     ModelRef        model_ref;
     SchedulingClass sched_class = SchedulingClass::Generate;
     ServiceTier     tier = ServiceTier::Premium;   // §U.7 premium/free → urgency coupled-quad
+    std::optional<double> urgency_budget_ms{};   // §U.7 bot-supplied SLA ceiling (nullopt -> INI)
     std::size_t     expected_vram_cost = 0;
     // How long this work has waited since submit (ms). Drives two-phase urgency:
     // once it crosses the forcing threshold the placement MUST NOT reject if any

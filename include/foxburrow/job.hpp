@@ -140,6 +140,16 @@ public:
     void             set_pinned_gpu(int gpu_index);
     void             set_service_tier(ServiceTier t) { service_tier_ = t; }
 
+    // §U.7 per-job forcing budget (ms of wait before this job force-places), sent by the bot as
+    // urgency_budget_ms. How long a user may be left queued is a service promise the BOT owns, so
+    // it travels with the job rather than being compiled in or set per-host in foxburrow.ini —
+    // otherwise the SLA silently differs between burrows. Unset -> fall back to this daemon's
+    // per-tier scheduler.urgency_*_budget_ms, so an older bot behaves exactly as before.
+    std::optional<double> urgency_budget_ms() const { return urgency_budget_ms_; }
+    void set_urgency_budget_ms(double ms) {
+        if (ms > 0.0) urgency_budget_ms_ = ms;
+    }
+
     // §S.2.1 stage-pool-exec ACCEPT state: the home GPU the whole DAG is pinned to
     // (latent-locality; -1 = unpinned), the provisional-pin firm flag (soft at ACCEPT
     // -> hard at CLAIM, §7.2.2), and the arm-gen that keys the one-shot progress bond
@@ -179,6 +189,7 @@ private:
     std::atomic<double>   progress_{0.0};
     std::optional<int>    pinned_gpu_;
     ServiceTier           service_tier_ = ServiceTier::Premium;
+    std::optional<double> urgency_budget_ms_{};   // §U.7 bot-supplied SLA ceiling
     int                   home_gpu_ = -1;
     bool                  pin_firmed_ = false;
     std::uint64_t         arm_gen_ = 0;

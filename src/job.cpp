@@ -427,6 +427,7 @@ GenerateJob::decompose(const StageDecomposerCtx& ctx) {
     }
     auto stages = pipe->decompose(*this, ctx);
     for (auto& s : stages) s->set_service_tier(service_tier());   // §U.7 stamp tier onto every stage
+    for (auto& s : stages) s->set_urgency_budget_ms(urgency_budget_ms());   // §U.7 and the SLA ceiling
     return stages;
 }
 

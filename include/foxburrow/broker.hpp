@@ -20,6 +20,7 @@
 #include "foxburrow/micro_batch.hpp"
 #include "foxburrow/retention_heat.hpp"
 #include "foxburrow/speculation.hpp"
+#include <optional>
 #include "foxburrow/urgency.hpp"
 #include "foxburrow/value_scorer.hpp"
 
@@ -83,8 +84,17 @@ public:
     // §U code_design UrgencyModel: per-tier coupled-quad two-phase urgency from the job's
     // wait. tier defaults to Premium until the bot threads it on the claim frame (in-memory,
     // no DB). Behaviour matches the old compat path (premium forces at the 30s start budget).
-    Urgency urgency(double wait_ms, ServiceTier tier = ServiceTier::Premium) const {
-        const UrgencyModel m(cfg_.urgency_premium, cfg_.urgency_free);          // code_design premium/free coupled-quad consts
+    Urgency urgency(double wait_ms, ServiceTier tier = ServiceTier::Premium,
+                    std::optional<double> budget_override_ms = std::nullopt) const {
+        // A per-job budget (bot-supplied urgency_budget_ms) overrides this daemon's INI budget for
+        // that tier only, re-deriving k_age so the ramp still lands exactly on the new deadline.
+        // Absent -> the configured per-tier consts, i.e. unchanged legacy behaviour.
+        UrgencyClassConsts prem = cfg_.urgency_premium, freec = cfg_.urgency_free;
+        if (budget_override_ms && *budget_override_ms > 0.0) {
+            if (tier == ServiceTier::Free) { freec.budget = *budget_override_ms; freec = UrgencyClassConsts::derive(freec); }
+            else                           { prem.budget  = *budget_override_ms; prem  = UrgencyClassConsts::derive(prem); }
+        }
+        const UrgencyModel m(prem, freec);          // code_design premium/free coupled-quad consts
         UrgencyInput in;
         in.t_admit_ms = 0.0;
         in.t_tick_ms = wait_ms;               // wait_ms = age (t_tick − t_admit)

@@ -351,8 +351,8 @@ void SchedulerDriver::loop() {
         };
         std::stable_sort(atomic_pending.begin(), atomic_pending.end(),
             [&](const std::shared_ptr<Job>& a, const std::shared_ptr<Job>& b) {
-                const auto ua = broker_instance().urgency(urgency_wait_ms(a), a->service_tier());
-                const auto ub = broker_instance().urgency(urgency_wait_ms(b), b->service_tier());
+                const auto ua = broker_instance().urgency(urgency_wait_ms(a), a->service_tier(), a->urgency_budget_ms());
+                const auto ub = broker_instance().urgency(urgency_wait_ms(b), b->service_tier(), b->urgency_budget_ms());
                 if (ua.force != ub.force) return ua.force;   // forced classes first
                 return ua.bonus_ms > ub.bonus_ms;            // then urgency descending
             });

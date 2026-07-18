@@ -1317,6 +1317,8 @@ void ws_handle_submit(WSSession& session,
     // queue, preserved across reclaims) so urgency wait is measured from the ORIGINAL queue-entry and
     // survives lease-reclaims. Absent (old bot) => 0 => enqueued_at stays == submitted_at (prior behaviour).
     job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
+    // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
+    job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
     const std::string id = job->id();
     // Register THIS session as the submitter so result_ready routes
     // back point-to-point.
@@ -1535,6 +1537,8 @@ void ws_handle_claim(WSSession& session,
     // queue, preserved across reclaims) so urgency wait is measured from the ORIGINAL queue-entry and
     // survives lease-reclaims. Absent (old bot) => 0 => enqueued_at stays == submitted_at (prior behaviour).
     job->set_enqueued_ms_ago(get_or<std::int64_t>(q, "queued_ms_ago", 0));
+    // §U.7 bot-owned SLA ceiling; 0/absent keeps this daemon's per-tier INI budget.
+    job->set_urgency_budget_ms(get_or<double>(q, "urgency_budget_ms", 0.0));
     const std::string id = job->id();
 
     // §7.2.2 ACCEPT phase ONLY. claim_ok answers the cheap provisional ACCEPT

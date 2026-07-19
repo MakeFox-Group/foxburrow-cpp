@@ -137,7 +137,8 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 // differs are RE-CLASSIFIED from the header only (a ~1 MB read) -- the cached full-file hash is
 // kept, so there is no expensive re-hash and no need to clear the fpcache. History:
 //   "1"  SDXL mixed-context fix + Anima kohya/PEFT LoRA detection.
-static constexpr const char* kClassifierVersion = "1";
+//   "2"  Anima diffusion_model.blocks. detection also accepts .lora_down/.lora_up (not just .lora_A/B).
+static constexpr const char* kClassifierVersion = "2";
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
 // extract any per-kind markers. Forge's classification heuristics:
@@ -306,17 +307,23 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
             zi_lora_keys = true;
         }
 
-        // Anima (Cosmos-Predict2) LoRA in PEFT / diffusers naming:
-        //   diffusion_model.blocks.N.<cosmos_mod>.lora_A/B.weight
+        // Anima (Cosmos-Predict2) LoRA in the `diffusion_model.blocks.` native naming:
+        //   diffusion_model.blocks.N.<cosmos_mod>.{lora_A/B | lora_down/up}.weight
         // No `lora_unet_` prefix (so has_lora_keys stays false) and no `model.` prefix (so
         // has_unet_keys stays false), which is why this format previously fell through to
         // ModelKind::Unknown and was never recognised as a LoRA at all. Told apart from Z-Image
         // (which is diffusion_model.LAYERS) by the `blocks` segment plus a Cosmos DiT module name.
-        // The baker already handles these keys: build_module_cands emits a `diffusion_model.<mod>`
-        // candidate for the lora_unet_ prefix, and reconstruct_lora maps .lora_A/.lora_B to down/up.
+        //
+        // BOTH LoRA-tensor suffix conventions occur in the wild on this prefix: PEFT (.lora_A/.lora_B,
+        // e.g. Birisoba) and kohya (.lora_down/.lora_up, e.g. toony_e621_anima). Match either -- the
+        // suffix is just the factor naming; the arch is fixed by the prefix + Cosmos module. The baker
+        // already handles both: build_module_cands emits a `diffusion_model.<mod>` candidate for the
+        // lora_unet_ prefix, and reconstruct_lora maps .lora_A/.lora_B AND .lora_down/.lora_up.
         if (k.rfind("diffusion_model.blocks.", 0) == 0 &&
-            (k.find(".lora_A.weight") != std::string::npos ||
-             k.find(".lora_B.weight") != std::string::npos) &&
+            (k.find(".lora_A.weight")    != std::string::npos ||
+             k.find(".lora_B.weight")    != std::string::npos ||
+             k.find(".lora_down.weight") != std::string::npos ||
+             k.find(".lora_up.weight")   != std::string::npos) &&
             (k.find("adaln_modulation") != std::string::npos ||
              k.find("cross_attn")       != std::string::npos ||
              k.find("self_attn")        != std::string::npos))

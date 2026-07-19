@@ -132,6 +132,13 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
     return static_cast<int>(v);
 }
 
+// Classifier version. BUMP THIS whenever classify() below changes in a way that could alter an
+// already-cached entry's kind or lora_arch. On the next scan, cached entries whose stored "cv"
+// differs are RE-CLASSIFIED from the header only (a ~1 MB read) -- the cached full-file hash is
+// kept, so there is no expensive re-hash and no need to clear the fpcache. History:
+//   "1"  SDXL mixed-context fix + Anima kohya/PEFT LoRA detection.
+static constexpr const char* kClassifierVersion = "1";
+
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
 // extract any per-kind markers. Forge's classification heuristics:
 //   SDXL:    has conditioner.embedders.0 AND .1 (or label_emb in the UNet)
@@ -158,6 +165,7 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     int  zi_qwen3_vocab    = -1;        // from model.embed_tokens.weight shape[0]
     bool zi_lora_keys      = false;     // diffusion_model.layers.N.<x>.lora_A/B.weight
     bool anima_lora_keys   = false;     // lora_unet_blocks_N_{adaln_modulation,{self,cross}_attn_*_proj}
+    bool anima_peft_lora   = false;     // PEFT: diffusion_model.blocks.N.<cosmos_mod>.lora_A/B.weight
 
     // Flux2 (klein 9b/4b) signatures.
     bool flux2_dit_doubleblocks = false;   // double_blocks.0.img_attn.qkv.weight
@@ -298,6 +306,24 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
             zi_lora_keys = true;
         }
 
+        // Anima (Cosmos-Predict2) LoRA in PEFT / diffusers naming:
+        //   diffusion_model.blocks.N.<cosmos_mod>.lora_A/B.weight
+        // No `lora_unet_` prefix (so has_lora_keys stays false) and no `model.` prefix (so
+        // has_unet_keys stays false), which is why this format previously fell through to
+        // ModelKind::Unknown and was never recognised as a LoRA at all. Told apart from Z-Image
+        // (which is diffusion_model.LAYERS) by the `blocks` segment plus a Cosmos DiT module name.
+        // The baker already handles these keys: build_module_cands emits a `diffusion_model.<mod>`
+        // candidate for the lora_unet_ prefix, and reconstruct_lora maps .lora_A/.lora_B to down/up.
+        if (k.rfind("diffusion_model.blocks.", 0) == 0 &&
+            (k.find(".lora_A.weight") != std::string::npos ||
+             k.find(".lora_B.weight") != std::string::npos) &&
+            (k.find("adaln_modulation") != std::string::npos ||
+             k.find("cross_attn")       != std::string::npos ||
+             k.find("self_attn")        != std::string::npos))
+        {
+            anima_peft_lora = true;
+        }
+
         // Anima (Cosmos-Predict2) LoRA. It shares the `lora_unet_` prefix with SDXL LoRAs, but the
         // block naming alone tells them apart: Cosmos DiT is a FLAT stack, so its keys are
         // `lora_unet_blocks_<digit>_...`, whereas every SDXL UNet LoRA nests under
@@ -373,6 +399,16 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     // has_lora_keys → SDXL fallback below, which would otherwise stamp it arch=sdxl and
     // the dispatcher's arch gate would reject it on an Anima model. ----
     if (anima_lora_keys && has_lora_keys && !has_unet_keys) {
+        out.kind = ModelKind::LoRA;
+        out.lora_arch = "anima";
+        return;
+    }
+
+    // ---- Anima (Cosmos DiT) PEFT-format LoRA — diffusion_model.blocks.N.*.lora_A/B ----
+    // Separate from the kohya branch above because this format sets neither has_lora_keys
+    // (no lora_unet_ prefix) nor has_unet_keys (no model. prefix); without this it landed on
+    // ModelKind::Unknown and vanished. MUST precede the generic has_lora_keys → SDXL fallback.
+    if (anima_peft_lora && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
         out.lora_arch = "anima";
         return;
@@ -816,38 +852,48 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             const bool size_mtime_match =
                 row && row->size == e->size_bytes && row->mtime_ns == e->mtime_ns;
             auto vit = row ? row->extras.find("v") : decltype(row->extras.find("v")){};
-            // NOTE: a change to the LoRA arch classifier (classify()) does NOT invalidate entries
-            // cached here -- size+mtime+schema still match, so the stale arch is reused. After
-            // deploying a classifier fix, the operator must clear the .fpcache files to force a
-            // re-scan (a deliberate, controlled step: it also re-hashes every file). Bumping this
-            // schema version would do it automatically, but at the cost of an unpredictable mass
-            // re-hash on the next restart, so it is left manual on purpose.
             const bool schema_ok = row && vit != row->extras.end() && vit->second == "2";
             if (size_mtime_match && schema_ok && !row->sha256.empty()) {
+                // Hash is content-derived and the content is unchanged (size+mtime match), so the
+                // cached hash is ALWAYS reusable -- never re-hash here.
                 e->sha256 = row->sha256;
                 auto sd = row->extras.find("sha256_data");
                 if (sd != row->extras.end()) e->sha256_data = sd->second;
-                auto vp = row->extras.find("v_pred");      if (vp != row->extras.end()) e->sdxl_v_pred = (vp->second == "1");
-                auto zt = row->extras.find("ztsnr");       if (zt != row->extras.end()) e->sdxl_ztsnr  = (zt->second == "1");
-                auto la = row->extras.find("lora_arch");   if (la != row->extras.end()) e->lora_arch = la->second;
                 auto md = row->extras.find("metadata");    if (md != row->extras.end()) e->metadata_json = md->second;
-                auto kk = row->extras.find("kind");
-                if (kk != row->extras.end()) {
-                    if      (kk->second == "sdxl")  e->kind = ModelKind::SDXLCheckpoint;
-                    else if (kk->second == "sd15")  e->kind = ModelKind::SD15Checkpoint;
-                    else if (kk->second == "lora")  e->kind = ModelKind::LoRA;
-                    else if (kk->second == "zi_dit") e->kind = ModelKind::ZImageDiT;
-                    else if (kk->second == "zi_vae") e->kind = ModelKind::ZImageVAE;
-                    else if (kk->second == "zi_te")  e->kind = ModelKind::ZImageTextEncoder;
-                    else if (kk->second == "f2_dit") e->kind = ModelKind::Flux2DiT;
-                    else if (kk->second == "f2_vae") e->kind = ModelKind::Flux2VAE;
-                    else if (kk->second == "f2_te")  e->kind = ModelKind::Flux2TextEncoder;
-                    else if (kk->second == "an_dit") e->kind = ModelKind::AnimaDiT;
-                    else if (kk->second == "an_vae") e->kind = ModelKind::AnimaVAE;
-                    else if (kk->second == "an_te")  e->kind = ModelKind::AnimaTextEncoder;
+
+                // Classification (kind + lora_arch), on the other hand, is only reused if it was
+                // produced by the CURRENT classifier. A stale "cv" means the classify() logic has
+                // changed since this entry was cached; leave cached_ready false so the entry falls
+                // through to process_entry, which -- seeing e->sha256 already set -- re-reads just
+                // the header and re-classifies WITHOUT re-hashing the file.
+                auto cvit = row->extras.find("cv");
+                const bool classifier_current =
+                    (cvit != row->extras.end() && cvit->second == kClassifierVersion);
+
+                if (classifier_current) {
+                    auto vp = row->extras.find("v_pred");      if (vp != row->extras.end()) e->sdxl_v_pred = (vp->second == "1");
+                    auto zt = row->extras.find("ztsnr");       if (zt != row->extras.end()) e->sdxl_ztsnr  = (zt->second == "1");
+                    auto la = row->extras.find("lora_arch");   if (la != row->extras.end()) e->lora_arch = la->second;
+                    auto kk = row->extras.find("kind");
+                    if (kk != row->extras.end()) {
+                        if      (kk->second == "sdxl")  e->kind = ModelKind::SDXLCheckpoint;
+                        else if (kk->second == "sd15")  e->kind = ModelKind::SD15Checkpoint;
+                        else if (kk->second == "lora")  e->kind = ModelKind::LoRA;
+                        else if (kk->second == "zi_dit") e->kind = ModelKind::ZImageDiT;
+                        else if (kk->second == "zi_vae") e->kind = ModelKind::ZImageVAE;
+                        else if (kk->second == "zi_te")  e->kind = ModelKind::ZImageTextEncoder;
+                        else if (kk->second == "f2_dit") e->kind = ModelKind::Flux2DiT;
+                        else if (kk->second == "f2_vae") e->kind = ModelKind::Flux2VAE;
+                        else if (kk->second == "f2_te")  e->kind = ModelKind::Flux2TextEncoder;
+                        else if (kk->second == "an_dit") e->kind = ModelKind::AnimaDiT;
+                        else if (kk->second == "an_vae") e->kind = ModelKind::AnimaVAE;
+                        else if (kk->second == "an_te")  e->kind = ModelKind::AnimaTextEncoder;
+                    }
+                    e->status = HashStatus::Ready;
+                    cached_ready = true;
                 }
-                e->status = HashStatus::Ready;
-                cached_ready = true;
+                // else: e->sha256 is set (re-hash skipped) but cached_ready stays false → the entry
+                // is queued for process_entry, which re-classifies from the header only.
             }
         }
 
@@ -1016,20 +1062,28 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         return;
     }
 
-    // Compute both A1111/Forge hashes in a single read pass.
+    // Hashes. Normally computed in a single read pass:
     //   sha256       full-file (A1111 UI / `cache.json` "sha256")
     //   sha256_data  data-section only (kohya/AddNet/civitai AutoV2)
-    auto hashes = compute_safetensors_hashes(e->path);
-    if (!hashes || hashes->sha256_full.empty()) {
-        {
-            std::unique_lock lock(mu_);
-            e->status = HashStatus::Failed;
+    // BUT if e->sha256 is already populated, this is a re-classify-only pass (the cache had a valid
+    // hash but a stale classifier version): reuse it and DO NOT re-read the whole file. This is what
+    // makes a classifier change cost one header read per LoRA instead of a full re-hash.
+    std::string sha_full = e->sha256, sha_data = e->sha256_data;
+    if (sha_full.empty()) {
+        auto hashes = compute_safetensors_hashes(e->path);
+        if (!hashes || hashes->sha256_full.empty()) {
+            {
+                std::unique_lock lock(mu_);
+                e->status = HashStatus::Failed;
+            }
+            ready_cv_.notify_all();
+            spdlog::warn("registry: '{}' FAILED — could not compute hash "
+                         "(read error / truncated file?): {}",
+                         e->name, e->path.string());
+            return;
         }
-        ready_cv_.notify_all();
-        spdlog::warn("registry: '{}' FAILED — could not compute hash "
-                     "(read error / truncated file?): {}",
-                     e->name, e->path.string());
-        return;
+        sha_full = hashes->sha256_full;
+        sha_data = hashes->sha256_data;
     }
 
     // Persist to the file's own subdirectory .fpcache (per-subdir, not
@@ -1039,10 +1093,11 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         r.file = e->path.filename().string();
         r.size = e->size_bytes;
         r.mtime_ns = e->mtime_ns;
-        r.sha256 = hashes->sha256_full;
+        r.sha256 = sha_full;
         r.extras["v"] = "2";
-        if (!hashes->sha256_data.empty()) {
-            r.extras["sha256_data"] = hashes->sha256_data;
+        r.extras["cv"] = kClassifierVersion;   // classifier version that produced kind/lora_arch below
+        if (!sha_data.empty()) {
+            r.extras["sha256_data"] = sha_data;
         }
         if      (e->kind == ModelKind::SDXLCheckpoint)    r.extras["kind"] = "sdxl";
         else if (e->kind == ModelKind::SD15Checkpoint)    r.extras["kind"] = "sd15";
@@ -1066,8 +1121,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     // Promote into kind-specific maps now that we know the type.
     {
         std::unique_lock lock(mu_);
-        e->sha256 = hashes->sha256_full;
-        e->sha256_data = hashes->sha256_data;
+        e->sha256 = sha_full;
+        e->sha256_data = sha_data;
         e->status = HashStatus::Ready;
         const std::string lname = to_lower(e->name);
         // audit (LOW): a file scan-added to one name map under a DIRECTORY hint (ckpt dir ->

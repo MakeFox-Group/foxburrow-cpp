@@ -146,6 +146,7 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     bool has_sdxl_clip_g = false;
     bool has_sdxl_label_emb = false;
     bool has_sd15_cond_stage = false;
+    bool has_lora_te2 = false;   // a second text encoder (CLIP-G) => dual-encoder SDXL, never SD1.5
     int lora_cross_attn_context_dim = -1;
 
     // Z-Image discriminators:
@@ -192,10 +193,20 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
             k.rfind("lora_te_",  0) == 0)
         {
             has_lora_keys = true;
-            if (lora_cross_attn_context_dim < 0 &&
-                k.find("attn2_to_k.lora_down.weight") != std::string::npos)
+            // A second text encoder (CLIP-G) only exists in dual-encoder SDXL; SD1.5 LoRAs never
+            // carry lora_te2_ keys. Definitive SDXL signal on its own.
+            if (k.rfind("lora_te2_", 0) == 0) has_lora_te2 = true;
+            // Cross-attn context dim: SDXL is 2048, SD1.5 is 768. Take the MAX across ALL attn2
+            // layers, not the first one that happens to serialize -- some SDXL LoRAs (merged /
+            // frankenmerged, or trained with mixed tooling) carry a handful of stray 768-context
+            // attn2 blocks alongside the real 2048 ones. Grabbing the first key seen classified the
+            // whole LoRA by that stray block: "big hyper bulge v1" (Illustrious/SDXL) has 132
+            // attn2_to_k at 2048 and 16 at 768, and its first-serialized one is 768 -> was called
+            // sd15 and rejected at bake-prep on every SDXL job.
+            if (k.find("attn2_to_k.lora_down.weight") != std::string::npos)
             {
-                lora_cross_attn_context_dim = shape_at(it.value(), 1);
+                int cd = shape_at(it.value(), 1);
+                if (cd > lora_cross_attn_context_dim) lora_cross_attn_context_dim = cd;
             }
         }
 
@@ -287,17 +298,21 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
             zi_lora_keys = true;
         }
 
-        // Anima (Cosmos-Predict2) LoRA: kohya `lora_unet_blocks_N_<mod>` where <mod> is a
-        // Cosmos DiT module. It shares the `lora_unet_` prefix with SDXL LoRAs, so it is
-        // told apart by the Cosmos-UNIQUE module names — `adaln_modulation` (no SDXL UNet
-        // LoRA has it) and the `{self,cross}_attn_*_proj` split (SDXL keys on to_q/attn1/
-        // attn2 / input_blocks). Matching q_proj alone is enough of a fingerprint.
-        if (k.rfind("lora_unet_blocks_", 0) == 0 &&
-            (k.find("_adaln_modulation_") != std::string::npos ||
-             k.find("_cross_attn_q_proj") != std::string::npos ||
-             k.find("_self_attn_q_proj")  != std::string::npos))
-        {
-            anima_lora_keys = true;
+        // Anima (Cosmos-Predict2) LoRA. It shares the `lora_unet_` prefix with SDXL LoRAs, but the
+        // block naming alone tells them apart: Cosmos DiT is a FLAT stack, so its keys are
+        // `lora_unet_blocks_<digit>_...`, whereas every SDXL UNet LoRA nests under
+        // down_blocks/up_blocks/mid_block (diffusers) or input_blocks/output_blocks/middle_block
+        // (ldm) -- none of which put a digit immediately after `lora_unet_blocks_`.
+        //
+        // This structural check is used INSTEAD OF fingerprinting specific module names
+        // (adaln_modulation / q_proj). A LoRA that trained only, say, the MLP or only k/v/o
+        // projections has none of those named modules, so the old fingerprint missed it, it fell
+        // through to the generic branch, and -- having no attn2_to_k either -- got stamped arch=sdxl
+        // and was then rejected on every Anima job. The block prefix is present regardless of which
+        // modules were trained. (Same class of bug as the SDXL context-dim issue above.)
+        if (k.rfind("lora_unet_blocks_", 0) == 0) {
+            const char c = k.size() > 17 ? k[17] : '\0';   // char after "lora_unet_blocks_"
+            if (c >= '0' && c <= '9') anima_lora_keys = true;
         }
     }
 
@@ -366,8 +381,11 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     // ---- SDXL/SD1.5/LoRA classification ----
     if (has_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
-        if (lora_cross_attn_context_dim == 2048) out.lora_arch = "sdxl";
-        else if (lora_cross_attn_context_dim == 768) out.lora_arch = "sd15";
+        // te2 (CLIP-G) is definitive SDXL and wins outright. Otherwise fall back to the cross-attn
+        // context dim (now the MAX over all attn2 layers): 2048 -> SDXL, 768 -> SD1.5, unknown -> SDXL.
+        if (has_lora_te2)                            out.lora_arch = "sdxl";
+        else if (lora_cross_attn_context_dim == 2048) out.lora_arch = "sdxl";
+        else if (lora_cross_attn_context_dim == 768)  out.lora_arch = "sd15";
         else out.lora_arch = "sdxl";
     } else if (has_unet_keys && (has_sdxl_clip_g || has_sdxl_label_emb)) {
         out.kind = ModelKind::SDXLCheckpoint;
@@ -798,6 +816,12 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
             const bool size_mtime_match =
                 row && row->size == e->size_bytes && row->mtime_ns == e->mtime_ns;
             auto vit = row ? row->extras.find("v") : decltype(row->extras.find("v")){};
+            // NOTE: a change to the LoRA arch classifier (classify()) does NOT invalidate entries
+            // cached here -- size+mtime+schema still match, so the stale arch is reused. After
+            // deploying a classifier fix, the operator must clear the .fpcache files to force a
+            // re-scan (a deliberate, controlled step: it also re-hashes every file). Bumping this
+            // schema version would do it automatically, but at the cost of an unpredictable mass
+            // re-hash on the next restart, so it is left manual on purpose.
             const bool schema_ok = row && vit != row->extras.end() && vit->second == "2";
             if (size_mtime_match && schema_ok && !row->sha256.empty()) {
                 e->sha256 = row->sha256;

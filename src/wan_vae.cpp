@@ -749,7 +749,13 @@ constexpr double kActBytesPerLatentPx   = 1.711e6;
 // three untiled geometries, and 1.49 for the tiled path. Tiling is the tighter
 // of the two because every tile is the same shape, so the allocator recycles
 // the same blocks instead of reserving a new family per geometry.
-constexpr double kReservationFactorUntiled = 2.1;
+// MEASURED, not guessed: a full 1280x704x121f untiled decode peaked at 15.24 GiB
+// on a 5080 against a (cache+act) base of 8.41 GiB — a ratio of ~1.6 once the
+// resident VAE and the retained clip are taken out. 2.1 was ~30% above that and,
+// combined with the budget haircut below, forced a 6-tile split on a card where a
+// 2-tile split is comfortable. Tiling redundancy is pure wasted compute, so an
+// inflated factor here is not "free safety" — it costs wall-clock on every decode.
+constexpr double kReservationFactorUntiled = 1.75;
 constexpr double kReservationFactorTiled   = 1.6;
 
 // Full-clip fp32 accumulator the tiled path blends into: 3 channels x T_px
@@ -826,12 +832,13 @@ std::size_t decode_budget_bytes(torch::Device device) {
     return free_b + slack;
 }
 
-// Headroom left to everything that is NOT the decoder: fragmentation, cuDNN
-// workspaces, and — the big one — a caller that retains the decoded clip as it
-// streams in (wan_generate does exactly that: 121 frames of 1280x704 is 0.64
-// GiB of pixel chunks piling up behind the sink). Predicting the decode alone
-// and spending the last free byte on it would OOM in the caller.
-constexpr double kBudgetFraction = 0.72;
+// Headroom for what the PREDICTION cannot see: allocator fragmentation and cuDNN
+// workspaces. It deliberately no longer covers the retained clip — every caller
+// now passes that in as `reserve_bytes` and already adds it to its own VRAM
+// reservation, so folding it in here charged for the same 0.33-0.64 GiB twice and
+// shrank the budget to 64% of a nearly-empty card. Double-counting safety reads as
+// prudence and spends itself as redundant tile work.
+constexpr double kBudgetFraction = 0.92;
 
 // Tile ladder, largest first. Anything above ~48 latent (768 px) stops being a
 // meaningful reduction over the common frame sizes.
@@ -913,13 +920,15 @@ std::size_t WanVAEImpl::predict_decode_floor_bytes(int64_t lh, int64_t lw,
 WanVAEImpl::DecodeTiling WanVAEImpl::choose_tiling(int64_t lh, int64_t lw,
                                                    int64_t latent_frames,
                                                    torch::Device device,
-                                                   c10::ScalarType dtype) {
+                                                   c10::ScalarType dtype,
+                                                   std::size_t reserve_bytes) {
     DecodeTiling off{0, 0};
     if (!device.is_cuda()) return off;
 
+    const std::size_t raw = decode_budget_bytes(device);
+    const std::size_t avail = raw > reserve_bytes ? raw - reserve_bytes : 0;
     const std::size_t budget =
-        static_cast<std::size_t>(static_cast<double>(decode_budget_bytes(device)) *
-                                 kBudgetFraction);
+        static_cast<std::size_t>(static_cast<double>(avail) * kBudgetFraction);
     if (budget == 0) return off;
 
     const std::size_t full = predict_decode_bytes(lh, lw, latent_frames, 0, 0, dtype);

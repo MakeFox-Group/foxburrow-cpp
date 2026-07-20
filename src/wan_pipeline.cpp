@@ -333,8 +333,59 @@ WanPipeline::Geometry WanPipeline::geometry_for(const GenerateParams& req) {
     return g;
 }
 
-bool WanPipeline::fp8_enabled() {
-    return foxburrow::runtime_tuning().wan.fp8_enabled;
+namespace {
+// TOTAL usable VRAM on this card, not what happens to be free right now. The
+// dtype choice is made once per job and the DiT is the biggest thing that will
+// be resident, so sizing it against a transient free-figure would flip between
+// fp16 and fp8 depending on what a neighbouring job was doing at that instant.
+std::size_t wan_card_budget_bytes(torch::Device device) {
+    if (!device.is_cuda()) return 0;
+    const int dev = device.index() < 0 ? 0 : static_cast<int>(device.index());
+    std::size_t free_b = 0, total_b = 0;
+    c10::cuda::CUDAGuard guard(dev);
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
+    // Leave the same ~6% the registry's fence keeps for driver/context overhead.
+    return static_cast<std::size_t>(static_cast<double>(total_b) * 0.94);
+}
+}  // namespace
+
+bool WanPipeline::fp8_enabled(const Geometry& g) const {
+    // fp8 is a FITTING decision, not a performance one, and it must be made PER
+    // CARD. Measured on this fleet at 1280x704x121f:
+    //
+    //   5080  fp16  4.6 s/step        <- fp16 is FASTER
+    //   5080  fp8   6.4 s/step
+    //
+    // Per-tensor fp8 costs a quantize pass that only pays for itself when the
+    // GEMM is the bottleneck, which it is not at these shapes. So fp8 buys
+    // nothing but the ability to FIT: 9.6 GiB of fp16 weights plus a ~5.2 GiB
+    // activation does not go into a 12 GiB card, and does go into a 16 GiB one.
+    //
+    // A single global flag therefore gets one of the two cards wrong by
+    // construction. It was set fleet-wide to true, which quietly cost the 5080
+    // ~40% of its sampling speed to solve a problem the 5080 does not have.
+    // Decide from the card's own budget instead, and let the INI override it
+    // explicitly when an operator wants to force one way or the other.
+    switch (foxburrow::runtime_tuning().wan.fp8_mode) {
+        case foxburrow::WanFp8Mode::Off: return false;
+        case foxburrow::WanFp8Mode::On:  return true;
+        case foxburrow::WanFp8Mode::Auto: break;
+    }
+
+    // Auto: take fp16 iff the fp16 weights AND this job's predicted activation
+    // fit in what the card can actually offer, with the same margin the
+    // admission gate uses. Otherwise fall back to fp8 so the job runs at all.
+    const std::size_t budget = wan_card_budget_bytes(impl_->device);
+    if (budget == 0) return true;                 // unknown card: choose fitting
+    const std::size_t need_fp16 =
+        vram_coeff::kWanDitBytesFp16 + vram_coeff::kWanDitFixedActBytes +
+        static_cast<std::size_t>(vram_coeff::kWanDitGateBpp *
+                                 static_cast<double>(g.effective_pixels()));
+    const bool fits = need_fp16 <= budget;
+    spdlog::info("[wan] {} fp8={} (fp16 would need {:.2f} GiB, budget {:.2f} GiB)",
+                 impl_->device.str(), !fits,
+                 need_fp16 / 1073741824.0, budget / 1073741824.0);
+    return !fits;
 }
 
 // ──────────────────────────── component loaders ─────────────────────────────
@@ -389,7 +440,7 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
     // keeps it resident and reusable if the room isn't needed.
     unload_dit();
 
-    const bool fp8 = fp8_enabled();
+    const bool fp8 = fp8_enabled(geometry_for(req));
     // fp8 forces bf16: at::_scaled_mm emits bf16, so an fp16 DiT would feed
     // bf16 GEMM outputs into fp16 residuals. fp16 is otherwise marginally
     // preferred for the non-quantized path.
@@ -543,7 +594,7 @@ torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
                 .to(impl_->device).to(torch::kBFloat16);
     // The DiT consumes the conditioning frame in ITS dtype, so cast here rather
     // than at every step of the sampler.
-    const auto dit_dtype = fp8_enabled() ? torch::kBFloat16 : torch::kFloat16;
+    const auto dit_dtype = fp8_enabled(g) ? torch::kBFloat16 : torch::kFloat16;
     return wan_process_in(vae->encode(x)).to(dit_dtype).contiguous();
 }
 
@@ -551,7 +602,7 @@ torch::Tensor WanPipeline::stage_init_latent(const GenerateParams& req) {
     torch::NoGradGuard ng;
     c10::cuda::CUDAGuard guard(impl_->device.index());
     const auto g = geometry_for(req);
-    const auto dit_dtype = fp8_enabled() ? torch::kBFloat16 : torch::kFloat16;
+    const auto dit_dtype = fp8_enabled(g) ? torch::kBFloat16 : torch::kFloat16;
     auto opts = torch::TensorOptions().dtype(dit_dtype).device(impl_->device);
     auto gen = at::cuda::detail::createCUDAGenerator(impl_->device.index());
     // ONLY -1 means "pick a seed". Every other negative integer is a legitimate
@@ -579,7 +630,7 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
         static_cast<std::size_t>(vram_coeff::kWanDitGateBpp *
                                  static_cast<double>(g.effective_pixels()));
     const std::size_t weights =
-        (fp8_enabled() ? vram_coeff::kWanDitBytesFp8 : vram_coeff::kWanDitBytesFp16)
+        (fp8_enabled(g) ? vram_coeff::kWanDitBytesFp8 : vram_coeff::kWanDitBytesFp16)
         + (req.resolved_loras.empty() ? 0 : vram_coeff::kWanLoraBytes);
     // Reserve for weights+activation BEFORE the load so the umT5 that ran the
     // previous stage is evicted here (they do not co-fit), then re-reserve for
@@ -676,7 +727,7 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     // Now pick the tiling against the VRAM that is genuinely free with the VAE
     // resident, and reserve exactly that. choose_tiling PREDICTS; it never
     // generates-and-catches an OOM.
-    auto tiling = WanVAEImpl::choose_tiling(g.lh, g.lw, g.lt, impl_->device, torch::kBFloat16);
+    auto tiling = WanVAEImpl::choose_tiling(g.lh, g.lw, g.lt, impl_->device, torch::kBFloat16, clip_bytes);
     const std::size_t act = WanVAEImpl::predict_decode_bytes(
         g.lh, g.lw, g.lt, tiling.tile_latent, tiling.overlap_latent, torch::kBFloat16)
         + clip_bytes;

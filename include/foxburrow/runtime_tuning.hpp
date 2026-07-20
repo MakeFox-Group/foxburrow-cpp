@@ -20,11 +20,18 @@ struct AnimaTuning {
 };
 
 // Wan 2.2 (TI2V-5B video) family knobs — INI [wan] section.
+// How to choose fp8 for the Wan DiT. Auto is the default and the right answer
+// for a mixed fleet: fp8 is a FITTING decision, not a speed one — it is measurably
+// SLOWER (5080, 1280x704x121f: 4.6 s/step fp16 vs 6.4 s/step fp8) and exists only
+// because 9.6 GiB of fp16 weights plus a ~5.2 GiB activation does not fit a 12 GiB
+// card. A single fleet-wide flag is therefore wrong for one card or the other by
+// construction.
+enum class WanFp8Mode { Auto, On, Off };
+
 struct WanTuning {
-    // Quantize the DiT's transformer-block linears to E4M3 on load. Halves the
-    // resident DiT (9.6 → 5.2 GiB), which is what lets Wan sample at full
-    // geometry on a 12–16 GiB card. Off ⇒ fp16 weights and a much tighter fit.
-    bool fp8_enabled = true;
+    // Auto: fp16 where it fits on that card, fp8 where it does not. On/Off force
+    // it. See WanPipeline::fp8_enabled for the budget arithmetic.
+    WanFp8Mode fp8_mode = WanFp8Mode::Auto;
 };
 
 struct RuntimeTuning {

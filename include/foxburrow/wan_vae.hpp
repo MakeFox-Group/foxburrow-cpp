@@ -462,10 +462,16 @@ struct WanVAEImpl : torch::nn::Cloneable<WanVAEImpl> {
     // Returns {0,0} when the untiled decode already fits — small clips take the
     // fast path without the caller ever thinking about it. This PREDICTS; it
     // never generates-and-catches an OOM.
+    // `reserve_bytes` is VRAM the CALLER will hold while the decode runs (the
+    // accumulating clip, typically), subtracted from the budget before sizing.
+    // Pass it rather than letting the budget carry a blanket haircut for it: the
+    // caller knows the real number and already reserves it, so a haircut here
+    // charges for it twice and buys extra tiles nobody needed.
     static DecodeTiling choose_tiling(int64_t lh, int64_t lw,
                                       int64_t latent_frames,
                                       torch::Device device,
-                                      c10::ScalarType dtype);
+                                      c10::ScalarType dtype,
+                                      std::size_t reserve_bytes = 0);
 
     // Bare-key state dict (conv1.*, conv2.*, encoder.*, decoder.*). Unlike
     // QwenImageVAE this HONOURS `dtype`; bf16 is recommended and fp32 doubles a

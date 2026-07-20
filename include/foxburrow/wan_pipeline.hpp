@@ -140,7 +140,8 @@ public:
     static Geometry geometry_for(const GenerateParams& req);
 
     // True when the DiT is quantized to E4M3 on load ([wan] fp8, default on).
-    static bool fp8_enabled();
+    // Per-CARD, per-geometry: fp16 where it fits (faster), fp8 where it does not.
+    bool fp8_enabled(const Geometry& g) const;
 
     UmT5Encoder& load_umt5();  void unload_umt5();  bool umt5_loaded() const;
     // Applies req.resolved_loras AT-OUTPUT (apply_wan_lora) — Wan LoRAs carry

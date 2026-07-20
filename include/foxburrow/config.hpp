@@ -293,7 +293,10 @@ struct AnimaConfig {
 // Wan 2.2 (video) family tunables — INI [wan] section. Mirrors WanTuning in
 // runtime_tuning.hpp, which main() populates from this after parse.
 struct WanConfig {
-    bool fp8 = true;   // quantize the DiT to E4M3 on load (9.6 → 5.2 GiB resident)
+    // "auto" (default) | "true"/"on" | "false"/"off". Auto decides per CARD from
+    // that card's real budget: fp16 where it fits (and it is faster), fp8 where it
+    // does not. See runtime_tuning.hpp WanFp8Mode.
+    std::string fp8 = "auto";
 };
 
 // Scheduler weights — INI knobs surfacing the Scheduler scoring
@@ -400,6 +403,18 @@ struct GpuConfig {
     //   (allow_ops empty || O in allow_ops) && (O not in deny_ops)
     std::set<std::string> allow_ops;
     std::set<std::string> deny_ops;
+    // Stage-level deny gate (foxburrow.ini: deny_stages). Matches a stage's RAW
+    // op_tag (e.g. "wan_dit_sample") BEFORE canonical_gate_op collapses it to a
+    // leaf op, which is the whole point: canonicalisation deliberately maps every
+    // family's denoise onto "unet_sample", so deny_ops cannot express "this card
+    // may not run Wan's DiT" without also disabling SDXL and Anima on it.
+    //
+    // Use it to keep one oversized stage off a card while still letting that card
+    // help with the rest of the same family's DAG — e.g. a 12 GiB card that should
+    // not host the 10 GiB video DiT but is perfectly able to run the text encode,
+    // the VAE stages and the NVENC stage. Unknown tags are NOT an error here (a
+    // stage tag is not a fixed vocabulary the way leaf ops are).
+    std::set<std::string> deny_stages;
     // Model-level allow/deny gates (foxburrow.ini: allow_models, deny_models).
     // Same logic as ops. Listing a checkpoint label matches the label AND
     // all of its <label>.<subkind> sub-components (clip_l, clip_g, unet,

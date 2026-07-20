@@ -173,6 +173,10 @@ std::string canonical_gate_op(const std::string& op_tag) {
 }
 
 bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
+    // Stage-level deny first, against the RAW tag. This is the only gate that can
+    // distinguish one family's stage from another's, because canonical_gate_op
+    // intentionally collapses them (every denoise becomes "unet_sample").
+    if (g.deny_stages.count(op_tag) > 0) return false;
     const std::string tag = canonical_gate_op(op_tag);
     if (tag.empty()) return true;   // structural stage — never operator-gated
     if (g.deny_ops.count(tag) > 0) return false;
@@ -666,7 +670,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
 
     // [wan] — Wan 2.2 (TI2V-5B video) family tunables.
     if (auto* s = find_section(ini, "wan")) {
-        c.wan.fp8 = get_or<bool>(*s, "fp8", c.wan.fp8);
+        c.wan.fp8 = get_or<std::string>(*s, "fp8", c.wan.fp8);
     }
 
     if (auto* s = find_section(ini, "scheduler")) {
@@ -740,6 +744,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         }
         for (const auto& t : split_csv(get_or<std::string>(s, "deny_ops", ""))) {
             g.deny_ops.insert(t);
+        }
+        // deny_stages — raw stage op_tags, NOT canonicalised and NOT expanded.
+        for (const auto& t : split_csv(get_or<std::string>(s, "deny_stages", ""))) {
+            g.deny_stages.insert(t);
         }
         // deny_capabilities — hard subtraction applied after compute_derived_caps
         // builds the cap set. Validated against the canonical capability list so

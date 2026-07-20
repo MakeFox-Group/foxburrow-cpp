@@ -1941,8 +1941,14 @@ std::size_t wan_clip_bytes(const foxburrow::WanPipeline::Geometry& g) {
 // stack adds a flat ~316 MiB (Wan LoRAs fold at output, never into `weight`,
 // so the adder does not scale with anything).
 std::size_t wan_dit_weight_bytes(bool has_loras) {
-    return (foxburrow::WanPipeline::fp8_enabled() ? vram_coeff::kWanDitBytesFp8
-                                                  : vram_coeff::kWanDitBytesFp16)
+    // The fp8 figure, deliberately — this feeds the ACCEPT GATE, which asks "can
+    // any card ever host this stage", and fp8 is the fallback the pipeline takes
+    // per-card when fp16 does not fit. Quoting the fp16 weight here would refuse
+    // 12 GiB cards outright for work they can actually do, exactly as the untiled
+    // decode figure did before it was replaced by its floor. The RUNTIME
+    // reservation is separate and reflects the dtype actually chosen — see
+    // WanPipeline::fp8_enabled(Geometry).
+    return vram_coeff::kWanDitBytesFp8
          + (has_loras ? vram_coeff::kWanLoraBytes : 0ull);
 }
 

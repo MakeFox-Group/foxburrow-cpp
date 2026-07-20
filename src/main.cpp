@@ -194,25 +194,58 @@ int main(int argc, char** argv) {
     // this handler can never be the thing that recurses.
     std::set_terminate([] {
         static std::atomic<bool> in_handler{false};
-        if (in_handler.exchange(true)) _exit(134);   // 2nd thread in: don't recurse
+        if (in_handler.exchange(true)) {
+            // A SECOND thread reached terminate while the first is still writing
+            // its report. It must NOT _exit here: that kills the process out from
+            // under the reporter mid-sentence. That is not hypothetical — a real
+            // production crash printed exactly
+            //     FATAL terminate: active exception type: c10::Error
+            // and nothing more. No what(), no backtrace, no in-flight dump: the
+            // race truncated the report between the first line and the second,
+            // discarding the only two fields that identify the bug.
+            //
+            // So park instead. The first thread ends with _exit(134), which tears
+            // down every thread including this one, so this loop is bounded by
+            // the reporter finishing. The timeout is a backstop in case the
+            // reporter itself wedges (e.g. a backtrace over a corrupt stack) —
+            // dying late is better than hanging forever, but only after giving
+            // the report a real chance to land.
+            for (int i = 0; i < 10000; ++i) ::usleep(1000);   // ≤10 s
+            _exit(134);
+        }
 
+        // EVERY line goes through crash::raw so it lands in the crash LOG FILE as
+        // well as stderr. This handler used to fprintf straight to stderr, and on
+        // a box where the daemon runs inside tmux that is a volatile buffer: a
+        // real overnight c10::Error was lost because the pane had scrolled past
+        // it by morning, leaving only the crash file — which at the time received
+        // the in-flight dump and nothing else. The exception type, what() and
+        // backtrace are precisely the parts worth keeping, so they are precisely
+        // the parts that must not go only to a terminal.
+        char buf[1024];
+        auto say = [&](const char* s) { foxburrow::crash::raw(STDERR_FILENO, s); };
+
+        say("\n================ FATAL: foxburrowd terminate ================\n");
         if (const std::type_info* t = abi::__cxa_current_exception_type()) {
             int st = 0;
             char* dem = abi::__cxa_demangle(t->name(), nullptr, nullptr, &st);
-            std::fprintf(stderr, "\nFATAL terminate: active exception type: %s\n",
-                         (st == 0 && dem) ? dem : t->name());
+            std::snprintf(buf, sizeof buf, "active exception type: %s\n",
+                          (st == 0 && dem) ? dem : t->name());
+            say(buf);
             std::free(dem);
             try {
                 if (auto ep = std::current_exception()) std::rethrow_exception(ep);
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "FATAL terminate: what(): %s\n", e.what());
+                // what() on a c10::Error carries the file:line and the whole
+                // torch-side stack — the single most useful string in the dump.
+                std::snprintf(buf, sizeof buf, "what(): %s\n", e.what());
+                say(buf);
             } catch (...) {
-                std::fprintf(stderr, "FATAL terminate: non-std exception\n");
+                say("non-std exception\n");
             }
         } else {
-            std::fprintf(stderr,
-                "\nFATAL terminate: NO active exception — this is a throw out of a "
-                "destructor or a noexcept violation, not an uncaught throw.\n");
+            say("NO active exception — this is a throw out of a destructor or a "
+                "noexcept violation, not an uncaught throw.\n");
         }
 
         std::fflush(stderr);
@@ -220,9 +253,15 @@ int main(int argc, char** argv) {
 
         void* frames[64];
         const int n = ::backtrace(frames, 64);
-        std::fprintf(stderr, "FATAL terminate: backtrace (%d frames):\n", n);
+        std::snprintf(buf, sizeof buf, "--- backtrace (%d frames) ---\n", n);
+        say(buf);
         std::fflush(stderr);
+        // backtrace_symbols_fd writes to ONE fd, so emit it to the crash file too.
         ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
+        if (const int cf = foxburrow::crash::crash_fd().load(std::memory_order_acquire);
+            cf >= 0)
+            ::backtrace_symbols_fd(frames, n, cf);
+        say("============================================================\n");
         std::fflush(stderr);
         _exit(134);
     });

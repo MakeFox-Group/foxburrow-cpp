@@ -609,6 +609,14 @@ torch::Tensor LtxDiTImpl::block0_forward(const torch::Tensor& x, const torch::Te
     return blocks_[0]->forward(x, ctx, ts, pts, pe);
 }
 
+torch::Tensor LtxDiTImpl::block0_forward_cond(const torch::Tensor& x, const torch::Tensor& ctx,
+                                              const torch::Tensor& ts, const torch::Tensor& pts,
+                                              const std::vector<torch::Tensor>& pe,
+                                              int64_t cond_tokens) {
+    blocks_[0]->cond_tokens_ = cond_tokens;
+    return blocks_[0]->forward(x, ctx, ts, pts, pe);
+}
+
 int LtxDiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device,
                            c10::ScalarType dtype) {
     torch::NoGradGuard ng;
@@ -764,6 +772,53 @@ int ltx_conn_check(const std::string& ckpt, const std::string& dir, int device_i
     spdlog::info("[ltx-conn] cosine {:.8f}  rel {:.6f}", cosine, rel);
     const bool pass = cosine > 0.9999 && rel < 0.01;
     spdlog::info("[ltx-conn] {}", pass ? "MATCH" : "MISMATCH");
+    return pass ? 0 : 1;
+}
+
+
+// Validate the I2V two-row timestep optimisation against the reference's FULL
+// per-token [B, L, 9*dim] table. The two-row form is our own: only two distinct
+// timesteps ever exist (0 for the guide, sigma for the rest) and the guide
+// tokens are a contiguous prefix, so slicing SHOULD be exact — but "should" is
+// not evidence, and at 720p the full table is 389 MiB we cannot afford.
+int ltx_i2v_ts_check(const std::string& ckpt, const std::string& dir, int device_index) {
+    torch::NoGradGuard ng;
+    const torch::Device dev(torch::kCUDA, device_index);
+    c10::cuda::CUDAGuard guard(device_index);
+    auto rd = [&](const std::string& n, std::vector<int64_t> sh) {
+        std::ifstream f(dir + "/i2v_" + n + ".bin", std::ios::binary);
+        int64_t c = 1; for (auto d : sh) c *= d;
+        std::vector<float> buf(static_cast<size_t>(c));
+        f.read(reinterpret_cast<char*>(buf.data()), c * 4);
+        return torch::from_blob(buf.data(), sh, torch::kFloat32).clone().to(dev);
+    };
+    auto f = SafetensorsFile::open(ckpt);
+    auto cfg = LtxDiTImpl::config_from(*f);
+    cfg.num_layers = 1; cfg.conn_layers = 0;
+    LtxDiT dit(cfg);
+    dit->load(*f, dev, torch::kFloat32);
+
+    const int64_t L = 64, NC = 8;
+    auto x  = rd("vx",{1,L,4096}), ctx = rd("ctx",{1,128,4096});
+    auto cos = rd("cos",{1,32,L,64}).select(0,0).contiguous();
+    auto sin = rd("sin",{1,32,L,64}).select(0,0).contiguous();
+    auto pts = rd("pts",{1,1,2*4096});
+    auto r0 = rd("row0",{1,1,9*4096}), r1 = rd("row1",{1,1,9*4096});
+    auto want = rd("out",{1,L,4096});
+
+    // two-row table: row 0 = guide timestep, row 1 = live sigma
+    auto ts2 = torch::cat({r0, r1}, 1);                      // [1,2,9*dim]
+    auto got = dit->block0_forward_cond(x, ctx, ts2, pts, {cos, sin}, NC);
+
+    auto a = got.to(torch::kFloat32).flatten(), b = want.flatten();
+    const double cosine = (a.dot(b) / (a.norm()*b.norm()+1e-12)).item<double>();
+    const double rel    = ((a-b).norm()/(b.norm()+1e-12)).item<double>();
+    spdlog::info("[ltx-i2v-ts] mine mean {:.5f} std {:.5f} | ref mean {:.5f} std {:.5f}",
+                 a.mean().item<float>(), a.std().item<float>(),
+                 b.mean().item<float>(), b.std().item<float>());
+    spdlog::info("[ltx-i2v-ts] cosine {:.8f}  rel {:.6f}", cosine, rel);
+    const bool pass = cosine > 0.9999 && rel < 0.01;
+    spdlog::info("[ltx-i2v-ts] {}", pass ? "MATCH" : "MISMATCH");
     return pass ? 0 : 1;
 }
 

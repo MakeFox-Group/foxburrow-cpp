@@ -172,6 +172,10 @@ public:
     // native GEMM never reads the bf16 `weight` slot, so baking a delta into
     // that slot silently does nothing. The equivalent
     // `out += scale * (x @ A.T) @ B.T` runs on top of the fp8 GEMM instead.
+    torch::Tensor block0_forward_cond(const torch::Tensor& x, const torch::Tensor& ctx,
+                                      const torch::Tensor& ts, const torch::Tensor& pts,
+                                      const std::vector<torch::Tensor>& pe, int64_t cond_tokens);
+
     int apply_lora(SafetensorsFile& f, float scale, torch::Device device,
                    c10::ScalarType dtype);
 
@@ -208,6 +212,7 @@ inline int ltx_apply_lora(LtxDiTImpl& dit, SafetensorsFile& f, float scale,
 }
 
 int ltx_dit_selftest(const std::string& ckpt, int device_index, int tokens);
+int ltx_i2v_ts_check(const std::string& ckpt, const std::string& dir, int device_index);
 int ltx_conn_check(const std::string& ckpt, const std::string& dir, int device_index);
 int ltx_block_check(const std::string& ckpt, const std::string& dir, int device_index);
 int ltx_rope_dump(int64_t T, int64_t h, int64_t w, double fps, const std::string& out);

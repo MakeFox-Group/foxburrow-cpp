@@ -74,6 +74,7 @@ struct DirsConfig {
     std::filesystem::path zimage;
     std::filesystem::path flux2;
     std::filesystem::path anima;
+    std::filesystem::path wan;
     std::filesystem::path upscalers;
     std::filesystem::path taggers;
     std::filesystem::path bgremovers;
@@ -88,6 +89,7 @@ struct TokenizersConfig {
     std::filesystem::path clip;    // dir with vocab.json + merges.txt
     std::filesystem::path qwen3;   // dir with tokenizer.json
     std::filesystem::path t5;      // dir with tokenizer.json (Anima's T5 unigram)
+    std::filesystem::path umt5;    // dir with tokenizer.json (Wan's umT5 unigram)
 };
 
 struct CachesConfig {
@@ -288,6 +290,12 @@ struct AnimaConfig {
     int    fbcache_taylor_order = 1;   // TaylorSeer forecast order (0=freeze,1=linear,2=quad)
 };
 
+// Wan 2.2 (video) family tunables — INI [wan] section. Mirrors WanTuning in
+// runtime_tuning.hpp, which main() populates from this after parse.
+struct WanConfig {
+    bool fp8 = true;   // quantize the DiT to E4M3 on load (9.6 → 5.2 GiB resident)
+};
+
 // Scheduler weights — INI knobs surfacing the Scheduler scoring
 // formula's coefficients (per ARCHITECTURE.md §4 + COMPONENTS.md §K).
 // `[scheduler]` section of foxburrow.ini. (The legacy Σweight scoring knobs are
@@ -458,6 +466,7 @@ struct Config {
     DefaultsConfig   defaults;
     VAEConfig        vae;
     AnimaConfig      anima;                 // [anima] section — Cosmos DiT family tunables
+    WanConfig        wan;                   // [wan] section — Wan 2.2 video family tunables
     std::vector<GpuConfig> gpus;            // one per [GPU-...] section
 };
 

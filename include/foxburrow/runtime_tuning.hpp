@@ -19,8 +19,17 @@ struct AnimaTuning {
     int   fbcache_taylor_order  = 1;       // FBCache TaylorSeer forecast order (0=freeze,1=linear,2=quad)
 };
 
+// Wan 2.2 (TI2V-5B video) family knobs — INI [wan] section.
+struct WanTuning {
+    // Quantize the DiT's transformer-block linears to E4M3 on load. Halves the
+    // resident DiT (9.6 → 5.2 GiB), which is what lets Wan sample at full
+    // geometry on a 12–16 GiB card. Off ⇒ fp16 weights and a much tighter fit.
+    bool fp8_enabled = true;
+};
+
 struct RuntimeTuning {
     AnimaTuning anima;
+    WanTuning   wan;
     int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead
     int test_fault_inject       = 0;   // [defaults] test_fault_inject: FOX_DEBUG-only fault injection (0 = off)
 };

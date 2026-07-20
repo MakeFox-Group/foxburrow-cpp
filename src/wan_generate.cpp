@@ -86,6 +86,29 @@ torch::Tensor load_image_chw(const std::string& path, int width, int height) {
     return hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(127.5f).sub_(1.0f);
 }
 
+// Write a decoded chunk [t,3,H,W] (values in [0,1]) out as PNGs, numbered from
+// `start`. Per-chunk rather than over the whole clip so the debug path does not
+// reintroduce the very accumulation the streaming decode exists to avoid.
+// Returns the number of frames written.
+int64_t dump_png_chunk(const torch::Tensor& chunk, const std::string& dir, int64_t start) {
+    std::filesystem::create_directories(dir);
+    auto u8 = chunk.mul(255.0f).clamp(0, 255).to(torch::kUInt8)
+                   .permute({0, 2, 3, 1}).contiguous().cpu();          // [t,H,W,3]
+    const int H = static_cast<int>(u8.size(1)), W = static_cast<int>(u8.size(2));
+    for (int64_t i = 0; i < u8.size(0); ++i) {
+        auto fr  = u8[i].contiguous();
+        auto png = encode_png_rgb(W, H,
+            std::span<const uint8_t>(fr.data_ptr<uint8_t>(),
+                                     static_cast<std::size_t>(fr.numel())));
+        char name[64];
+        std::snprintf(name, sizeof name, "frame_%04ld.png", static_cast<long>(start + i));
+        std::ofstream fo(std::filesystem::path(dir) / name, std::ios::binary);
+        fo.write(reinterpret_cast<const char*>(png.data()),
+                 static_cast<std::streamsize>(png.size()));
+    }
+    return u8.size(0);
+}
+
 struct Timer {
     const char* what;
     std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
@@ -207,7 +230,10 @@ int wan_generate(const WanGenerateArgs& a) {
     // ---- phase 3: sample --------------------------------------------------
     torch::Tensor latent;
     {
-        WanDiT dit;
+        WanDiTConfig dcfg;
+        dcfg.use_sage         = a.sage;
+        dcfg.ffn_chunk_tokens = a.ffn_chunk;
+        WanDiT dit(dcfg);
         auto dit_f = SafetensorsFile::open(dir / a.checkpoint);
         Timer tl{"dit-load"};
         dit->load(*dit_f, dev, dit_dtype);
@@ -293,57 +319,44 @@ int wan_generate(const WanGenerateArgs& a) {
         vae->load(*vae_f, dev, vae_dtype);
         report(a.device_index, "VAE loaded (decode)");
 
-        std::vector<torch::Tensor> pixel_chunks;
+        // The encoder session opens BEFORE the decode so an NVENC failure (no
+        // driver, session cap reached, bad geometry) surfaces now rather than
+        // after minutes of decoding that would have to be thrown away.
+        VideoEncodeParams vp;
+        vp.width   = width;
+        vp.height  = height;
+        vp.fps_num = a.fps;
+        vp.cq      = a.cq;
+        VideoEncoderSession enc(vp, a.device_index);
+
         std::size_t peak = 0;
+        int64_t dumped = 0;
         Timer td{"decode"};
         vae->decode_streaming(latent, [&](torch::Tensor px, int64_t idx) {
             // [-1,1] -> [0,1] for the encoder's colour conversion.
             px = px.add(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);
-            pixel_chunks.push_back(px.squeeze(0).permute({1, 0, 2, 3}).contiguous());
+            auto chunk = px.squeeze(0).permute({1, 0, 2, 3}).contiguous();  // [t,3,H,W]
+
+            if (!a.dump_frames.empty()) dumped += dump_png_chunk(chunk, a.dump_frames, dumped);
+
+            // Encode and drop. submit() guarantees the tensor may be RELEASED
+            // once it returns (it records an event and tells the allocator the
+            // conversion kernel still reads this block) — but not mutated, so
+            // nothing here reuses the buffer in place.
+            enc.submit(chunk);
+            chunk = torch::Tensor();
+
             peak = std::max(peak, vram_used(a.device_index));
-            spdlog::info("[wan] decoded latent frame {}/{} -> {} px frames",
-                         idx + 1, lt, pixel_chunks.back().size(0));
+            spdlog::info("[wan] decoded+encoded latent frame {}/{}", idx + 1, lt);
         });
         latent = torch::Tensor();
         spdlog::info("[wan] decode complete in {:.1f}s, peak {:.2f} GiB",
                      td.ms() / 1000.0, gib(peak));
 
-        auto all = torch::cat(pixel_chunks, 0);       // [T,3,H,W] on GPU
-        pixel_chunks.clear();
-
-        // Optional PNG dump. This is the only way to actually LOOK at what the
-        // model produced: a finite tensor and a well-formed MP4 both prove
-        // nothing about whether the picture is right.
-        if (!a.dump_frames.empty()) {
-            std::filesystem::create_directories(a.dump_frames);
-            auto u8 = all.mul(255.0f).clamp_(0, 255).to(torch::kUInt8)
-                          .permute({0, 2, 3, 1}).contiguous().cpu();   // [T,H,W,3]
-            const int H = static_cast<int>(u8.size(1)), W = static_cast<int>(u8.size(2));
-            for (int64_t fi = 0; fi < u8.size(0); ++fi) {
-                auto fr = u8[fi].contiguous();
-                auto png = encode_png_rgb(W, H,
-                    std::span<const uint8_t>(fr.data_ptr<uint8_t>(),
-                                             static_cast<std::size_t>(fr.numel())));
-                char name[64];
-                std::snprintf(name, sizeof name, "frame_%04ld.png", static_cast<long>(fi));
-                std::ofstream fo(std::filesystem::path(a.dump_frames) / name, std::ios::binary);
-                fo.write(reinterpret_cast<const char*>(png.data()),
-                         static_cast<std::streamsize>(png.size()));
-            }
-            spdlog::info("[wan] dumped {} PNG frames to {}", u8.size(0), a.dump_frames);
-        }
-        spdlog::info("[wan] clip [{},{},{},{}] -> NVENC",
-                     all.size(0), all.size(1), all.size(2), all.size(3));
-
-        VideoEncodeParams vp;
-        vp.width = static_cast<int>(all.size(3));
-        vp.height = static_cast<int>(all.size(2));
-        vp.fps_num = a.fps;
-        vp.cq = a.cq;
         Timer te{"encode"};
-        mp4 = encode_video_h264(all, vp);
-        spdlog::info("[wan] NVENC encoded {} frames -> {:.2f} MiB in {:.0f} ms",
-                     all.size(0), mp4.size() / (1024.0 * 1024.0), te.ms());
+        mp4 = enc.finish();
+        spdlog::info("[wan] NVENC finished {} frames -> {:.2f} MiB (flush {:.0f} ms)",
+                     enc.frames_submitted(), mp4.size() / (1024.0 * 1024.0), te.ms());
     }
     release_to_driver(a.device_index);
 

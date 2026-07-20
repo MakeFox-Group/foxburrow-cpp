@@ -356,6 +356,27 @@ struct Wan22Decoder3dImpl : torch::nn::Cloneable<Wan22Decoder3dImpl> {
 TORCH_MODULE(Wan22Decoder3d);
 
 // ---------------------------------------------------------------------------
+// WanDecodeTiling — spatial tiling controls for WanVAE::decode_streaming.
+//
+// BOTH FIELDS ARE IN **LATENT** UNITS. The VAE is 16× spatial, so
+// tile_latent = 32 is a 512-PIXEL tile and overlap_latent = 8 is a 128-PIXEL
+// feather. Do not pass pixels here.
+//
+// (Namespace scope rather than nested in WanVAEImpl only because a nested class
+// with default member initializers cannot be used as a default argument of its
+// own enclosing class. WanVAEImpl::DecodeTiling is an alias for it.)
+// ---------------------------------------------------------------------------
+struct WanDecodeTiling {
+    // -1 = auto (pick from free VRAM vs the predicted decode cost)
+    //  0 = off  (single full-frame tile; bit-identical to the untiled path)
+    // >0 = forced tile edge, in latent samples.
+    int64_t tile_latent    = -1;
+    // -1 = auto (a quarter of the tile, clamped to [8,16] latent samples)
+    // >=0 = forced overlap, in latent samples. Must be < tile_latent.
+    int64_t overlap_latent = -1;
+};
+
+// ---------------------------------------------------------------------------
 // WanVAE — top level. encoder + conv1(1×1×1 on moments) + conv2(1×1×1 pre-decode)
 // + decoder, plus the patchify/unpatchify and the temporal chunk drivers.
 // ---------------------------------------------------------------------------
@@ -394,7 +415,48 @@ struct WanVAEImpl : torch::nn::Cloneable<WanVAEImpl> {
     // next chunk. Frame counts differ per chunk: the first yields 1 pixel frame
     // (the causal frame), each subsequent one yields 4.
     using DecodeSink = std::function<void(torch::Tensor pixels, int64_t latent_index)>;
-    void decode_streaming(const torch::Tensor& z, const DecodeSink& sink);
+
+    // ---- SPATIAL TILING ---------------------------------------------------
+    // Orthogonal to the temporal chunking above: the latent is additionally cut
+    // into overlapping h/w tiles, each tile carries its OWN Wan22FeatCache (the
+    // temporal cache is a per-spatial-region thing — sharing one across tiles
+    // corrupts the picture), and the tiles are feathered back together in pixel
+    // space before the sink ever sees them. The sink contract is unchanged: it
+    // still gets one full-frame [B,3,t,h*16,w*16] chunk per latent index, in
+    // order. It just gets them all at the END of the decode rather than as each
+    // is produced, because the tiled path walks tiles on the outside and time on
+    // the inside (see the definition for why that ordering is forced).
+    //
+    // BOTH FIELDS ARE IN **LATENT** UNITS. The VAE is 16× spatial, so
+    // tile_latent = 32 is a 512-PIXEL tile and overlap_latent = 8 is a
+    // 128-PIXEL feather. Do not pass pixels here. See WanDecodeTiling above.
+    using DecodeTiling = WanDecodeTiling;
+
+    void decode_streaming(const torch::Tensor& z, const DecodeSink& sink,
+                          DecodeTiling tiling = {});
+
+    // Predicted PEAK VRAM (bytes, on top of whatever is already resident) for a
+    // decode of an `lh`×`lw`×`latent_frames` latent with the given tiling. Two
+    // terms, both fitted to measured decodes — see the definition:
+    //   • the decoder working set (feature cache + activation pyramid), which
+    //     scales with the LARGEST single tile area, and
+    //   • when tiling, the full-clip blend accumulator, which scales with the
+    //     whole FRAME area times the clip length and is completely insensitive
+    //     to tile size. On a long clip that term, not the tiles, is what binds.
+    static std::size_t predict_decode_bytes(int64_t lh, int64_t lw,
+                                            int64_t latent_frames,
+                                            int64_t tile_latent,
+                                            int64_t overlap_latent,
+                                            c10::ScalarType dtype);
+
+    // Pick a tiling that is predicted to fit in the free VRAM of `device`.
+    // Returns {0,0} when the untiled decode already fits — small clips take the
+    // fast path without the caller ever thinking about it. This PREDICTS; it
+    // never generates-and-catches an OOM.
+    static DecodeTiling choose_tiling(int64_t lh, int64_t lw,
+                                      int64_t latent_frames,
+                                      torch::Device device,
+                                      c10::ScalarType dtype);
 
     // Bare-key state dict (conv1.*, conv2.*, encoder.*, decoder.*). Unlike
     // QwenImageVAE this HONOURS `dtype`; bf16 is recommended and fp32 doubles a

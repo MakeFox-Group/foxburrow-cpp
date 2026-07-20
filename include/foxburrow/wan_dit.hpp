@@ -53,6 +53,19 @@ struct WanDiTConfig {
     // patch is (1,2,2) for every shipped Wan model; kept explicit because the
     // head's output width and unpatchify both derive from prod(patch).
     int64_t patch_t = 1, patch_h = 2, patch_w = 2;
+
+    // Evaluate the FFN in slices of this many tokens (0 = whole sequence).
+    // The FFN widens 3072 -> 14336, so its intermediate is by far the largest
+    // transient in the model — 782 MiB at 27280 tokens, doubled by gelu. It is
+    // pointwise across tokens, so slicing is EXACT. This is what lets full
+    // 720p/5s sampling fit on a 12 GiB card; see WanDiTBlockImpl::ffn_forward.
+    int64_t ffn_chunk_tokens = 8192;
+
+    // Use the in-tree SageAttention kernel (INT8 QK / FP8 PV) instead of SDPA.
+    // Wan qualifies on every count: unmasked, head_dim 128, [B,H,L,D]. Attention
+    // is the dominant cost at video token counts, so this is where a faster
+    // kernel matters. Quantized, hence opt-in rather than default.
+    bool use_sage = false;
 };
 
 // RMSNorm with a learned gain over the FULL model dim (not per-head). Applied to
@@ -111,6 +124,10 @@ struct WanDiTBlockImpl : torch::nn::Cloneable<WanDiTBlockImpl> {
     nn::Linear ffn0{nullptr}, ffn2{nullptr};  // state-dict keys ffn.0 / ffn.2
     torch::Tensor modulation;                 // [1, 6, dim]
     WanDiTConfig cfg_;
+
+private:
+    // Token-sliced FFN; see the definition for why this is exact.
+    torch::Tensor ffn_forward(const torch::Tensor& h);
 };
 TORCH_MODULE(WanDiTBlock);
 

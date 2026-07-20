@@ -138,7 +138,11 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 // kept, so there is no expensive re-hash and no need to clear the fpcache. History:
 //   "1"  SDXL mixed-context fix + Anima kohya/PEFT LoRA detection.
 //   "2"  Anima diffusion_model.blocks. detection also accepts .lora_down/.lora_up (not just .lora_A/B).
-static constexpr const char* kClassifierVersion = "2";
+//   "3"  Wan 2.2 DiT / VAE / umT5 + Wan LoRA detection. The Wan VAE and the Anima (Wan 2.1) VAE
+//        BOTH have a bare top-level conv2.weight, so an already-cached Wan VAE was stamped
+//        AnimaVAE; and a Wan LoRA matched the Anima diffusion_model.blocks. branch and was
+//        stamped arch=anima. Both need a re-classify.
+static constexpr const char* kClassifierVersion = "3";
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
 // extract any per-kind markers. Forge's classification heuristics:
@@ -180,6 +184,12 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     // Anima (Cosmos-Predict2-2B) signatures.
     bool anima_dit_llm_adapter = false;    // model.diffusion_model.llm_adapter.* (unique to Anima)
     bool anima_vae_conv2       = false;    // bare top-level conv2.weight (Wan 2.1 VAE root)
+
+    // Wan 2.2 TI2V-5B (video) signatures.
+    bool wan_dit_patch_embed = false;      // bare patch_embedding.weight (5-D Conv3d, root level)
+    bool wan_vae_z48         = false;      // bare conv2.weight with 48 out-channels (Wan 2.2 z_dim)
+    bool umt5_shared_vocab   = false;      // shared.weight [256384, 4096] — umT5-XXL, unique vocab
+    bool wan_lora_keys       = false;      // diffusion_model.blocks.N.{self_attn,cross_attn,ffn}.<bare>.lora_*
 
     for (auto it = header.begin(); it != header.end(); ++it) {
         const std::string& k = it.key();
@@ -296,6 +306,47 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
         // other VAE in the tree has a top-level conv2.weight.
         if (k == "conv2.weight") {
             anima_vae_conv2 = true;
+            // ...and so does the Wan 2.2 3D VAE, which is the SAME topology one
+            // generation on. The ONLY thing that separates them is the latent
+            // width: Wan 2.1 / Qwen-Image is 16 channels, Wan 2.2 is 48. Without
+            // this the Wan VAE classifies as AnimaVAE and the Anima bundle picks
+            // it up, which fails deep inside the decoder with a shape mismatch.
+            if (shape_at(it.value(), 0) == 48) wan_vae_z48 = true;
+        }
+
+        // ---- Wan 2.2 TI2V-5B signatures ----
+        // The Wan DiT's patch embed is a ROOT-level Conv3d — no `model.` and no
+        // `model.diffusion_model.` prefix — which no other checkpoint in the tree
+        // has, so one key settles it.
+        if (k == "patch_embedding.weight") wan_dit_patch_embed = true;
+        // umT5-XXL: the 256384-entry sentencepiece vocab is unique here (every
+        // Qwen3 encoder is 151936), and 4096-d pins it to the XXL.
+        if (k == "shared.weight" && shape_at(it.value(), 0) == 256384
+                                 && shape_at(it.value(), 1) == 4096) {
+            umt5_shared_vocab = true;
+        }
+        // Wan LoRA (Kijai / Comfy-Org): dotted module paths under
+        // `diffusion_model.`, with BARE projection names (self_attn.q, ffn.0) —
+        // where Cosmos/Anima uses `_proj`-suffixed ones (self_attn.q_proj) and
+        // Z-Image uses `layers.` not `blocks.`. Must be tested BEFORE the Anima
+        // diffusion_model.blocks. branch, which would otherwise claim it.
+        if (k.rfind("diffusion_model.blocks.", 0) == 0 &&
+            (k.find(".lora_down.weight") != std::string::npos ||
+             k.find(".lora_up.weight")   != std::string::npos ||
+             k.find(".lora_A.weight")    != std::string::npos ||
+             k.find(".lora_B.weight")    != std::string::npos) &&
+            (k.find(".ffn.0.")        != std::string::npos ||
+             k.find(".ffn.2.")        != std::string::npos ||
+             k.find(".self_attn.q.")  != std::string::npos ||
+             k.find(".self_attn.k.")  != std::string::npos ||
+             k.find(".self_attn.v.")  != std::string::npos ||
+             k.find(".self_attn.o.")  != std::string::npos ||
+             k.find(".cross_attn.q.") != std::string::npos ||
+             k.find(".cross_attn.k.") != std::string::npos ||
+             k.find(".cross_attn.v.") != std::string::npos ||
+             k.find(".cross_attn.o.") != std::string::npos))
+        {
+            wan_lora_keys = true;
         }
 
         // Z-Image LoRA: diffusion_model.layers.N.<target>.lora_A/B.weight
@@ -369,6 +420,29 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     }
     if (zi_qwen3_embed && zi_qwen3_vocab == 151936 && qwen3_hidden == 4096) {
         out.kind = ModelKind::Flux2TextEncoder;
+        return;
+    }
+
+    // ---- Wan 2.2 (TI2V-5B video) classification — BEFORE Anima, because the
+    // Wan 2.2 VAE and the Anima (Wan 2.1) VAE share the bare conv1/conv2 root
+    // and are told apart only by the 48-vs-16 latent width. ----
+    if (wan_dit_patch_embed) {
+        out.kind = ModelKind::WanDiT;
+        return;
+    }
+    if (wan_vae_z48) {
+        out.kind = ModelKind::WanVAE;
+        return;
+    }
+    if (umt5_shared_vocab) {
+        out.kind = ModelKind::WanTextEncoder;
+        return;
+    }
+    // Wan LoRA — before the Anima diffusion_model.blocks. branch (same prefix,
+    // different module naming) and before the generic lora_unet_ → SDXL fallback.
+    if (wan_lora_keys && !has_unet_keys) {
+        out.kind = ModelKind::LoRA;
+        out.lora_arch = "wan";
         return;
     }
 
@@ -511,6 +585,7 @@ void ModelRegistry::start() {
     for (const auto& d : cfg_.zimage_dirs)     scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.flux2_dirs)      scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.anima_dirs)      scan_directory(d, ModelKind::Unknown);
+    for (const auto& d : cfg_.wan_dirs)        scan_directory(d, ModelKind::Unknown);
     auto t1 = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
 
@@ -570,6 +645,7 @@ void ModelRegistry::start() {
         seed(cfg_.zimage_dirs);
         seed(cfg_.flux2_dirs);
         seed(cfg_.anima_dirs);
+        seed(cfg_.wan_dirs);
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
     } else {
         spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
@@ -895,6 +971,9 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                         else if (kk->second == "an_dit") e->kind = ModelKind::AnimaDiT;
                         else if (kk->second == "an_vae") e->kind = ModelKind::AnimaVAE;
                         else if (kk->second == "an_te")  e->kind = ModelKind::AnimaTextEncoder;
+                        else if (kk->second == "wn_dit") e->kind = ModelKind::WanDiT;
+                        else if (kk->second == "wn_vae") e->kind = ModelKind::WanVAE;
+                        else if (kk->second == "wn_te")  e->kind = ModelKind::WanTextEncoder;
                     }
                     e->status = HashStatus::Ready;
                     cached_ready = true;
@@ -915,8 +994,9 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                        e->kind == ModelKind::SD15Checkpoint ||
                        e->kind == ModelKind::ZImageDiT ||
                        e->kind == ModelKind::Flux2DiT ||
-                       e->kind == ModelKind::AnimaDiT) {
-                // The DiT is the user-visible "checkpoint" for Z-Image / Flux2 / Anima;
+                       e->kind == ModelKind::AnimaDiT ||
+                       e->kind == ModelKind::WanDiT) {
+                // The DiT is the user-visible "checkpoint" for Z-Image / Flux2 / Anima / Wan;
                 // VAE/text_encoder are auto-discovered separately.
                 ckpt_by_lname_[lname] = e;
             }
@@ -1118,6 +1198,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         else if (e->kind == ModelKind::AnimaDiT)          r.extras["kind"] = "an_dit";
         else if (e->kind == ModelKind::AnimaVAE)          r.extras["kind"] = "an_vae";
         else if (e->kind == ModelKind::AnimaTextEncoder)  r.extras["kind"] = "an_te";
+        else if (e->kind == ModelKind::WanDiT)            r.extras["kind"] = "wn_dit";
+        else if (e->kind == ModelKind::WanVAE)            r.extras["kind"] = "wn_vae";
+        else if (e->kind == ModelKind::WanTextEncoder)    r.extras["kind"] = "wn_te";
         if (e->sdxl_v_pred) r.extras["v_pred"] = "1";
         if (e->sdxl_ztsnr)  r.extras["ztsnr"]  = "1";
         if (!e->lora_arch.empty()) r.extras["lora_arch"] = e->lora_arch;
@@ -1140,7 +1223,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             e->kind == ModelKind::SD15Checkpoint ||
             e->kind == ModelKind::ZImageDiT ||
             e->kind == ModelKind::Flux2DiT ||
-            e->kind == ModelKind::AnimaDiT) {
+            e->kind == ModelKind::AnimaDiT ||
+            e->kind == ModelKind::WanDiT) {
             ckpt_by_lname_[lname] = e;
             lora_by_lname_.erase(lname);
         } else if (e->kind == ModelKind::LoRA) {
@@ -1172,6 +1256,9 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         case ModelKind::Flux2DiT:          kind_str = "flux2/dit"; break;
         case ModelKind::Flux2VAE:          kind_str = "flux2/vae"; break;
         case ModelKind::Flux2TextEncoder:  kind_str = "flux2/qwen3-8b"; break;
+        case ModelKind::WanDiT:            kind_str = "wan/dit"; break;
+        case ModelKind::WanVAE:            kind_str = "wan/vae"; break;
+        case ModelKind::WanTextEncoder:    kind_str = "wan/umt5-xxl"; break;
         case ModelKind::AnimaDiT:          kind_str = "anima/dit"; break;
         case ModelKind::AnimaVAE:          kind_str = "anima/vae"; break;
         case ModelKind::AnimaTextEncoder:  kind_str = "anima/qwen3-0.6b"; break;
@@ -1545,6 +1632,44 @@ std::vector<ModelEntry> ModelRegistry::list_anima_dits() const {
     std::shared_lock lock(mu_);
     for (const auto& [_, e] : ckpt_by_lname_) {
         if (e->kind == ModelKind::AnimaDiT) out.push_back(*e);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });
+    return out;
+}
+
+// ---- Wan 2.2 (TI2V-5B video) helpers ----
+std::optional<ModelEntry> ModelRegistry::find_wan_dit(std::string_view name) const {
+    const std::string lname = to_lower(std::string(name));
+    std::shared_lock lock(mu_);
+    auto it = ckpt_by_lname_.find(lname);
+    if (it == ckpt_by_lname_.end()) return std::nullopt;
+    if (it->second->kind != ModelKind::WanDiT) return std::nullopt;
+    return *it->second;
+}
+std::optional<ModelEntry> ModelRegistry::first_wan_vae() const {
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind == ModelKind::WanVAE && e->status == HashStatus::Ready) {
+            return *e;
+        }
+    }
+    return std::nullopt;
+}
+std::optional<ModelEntry> ModelRegistry::first_wan_text_encoder() const {
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : by_path_) {
+        if (e->kind == ModelKind::WanTextEncoder && e->status == HashStatus::Ready) {
+            return *e;
+        }
+    }
+    return std::nullopt;
+}
+std::vector<ModelEntry> ModelRegistry::list_wan_dits() const {
+    std::vector<ModelEntry> out;
+    std::shared_lock lock(mu_);
+    for (const auto& [_, e] : ckpt_by_lname_) {
+        if (e->kind == ModelKind::WanDiT) out.push_back(*e);
     }
     std::sort(out.begin(), out.end(),
               [](const ModelEntry& a, const ModelEntry& b){ return a.name < b.name; });

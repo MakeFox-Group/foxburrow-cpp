@@ -240,6 +240,10 @@ bool is_hot_component(const std::string& family, const std::string& subkind) {
     // (dit_sample_hires follows hires_encode), and it's small, so a VAE tile decision must NEVER
     // evict it: shrink the tile instead. This is the "don't evict the DiT" invariant.
     if (family == "anima" || family == "flux2") return true;
+    // Wan (video): the DiT is 9.6 GiB fp16 and takes ~30 s to reload, so a tile
+    // decision must never evict it either. The umT5 is deliberately NOT hot — it
+    // runs once, first, and is expected to be evicted before dit_sample.
+    if (family == "wan" && subkind == "wan_dit") return true;
     return false;
 }
 

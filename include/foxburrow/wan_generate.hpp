@@ -30,6 +30,8 @@ struct WanGenerateArgs {
     int    fps    = 24;
     int    cq     = 23;
     bool   fp8    = false;                  // quantize DiT blocks to E4M3
+    bool   sage   = false;                  // SageAttention instead of SDPA
+    long   ffn_chunk = 8192;                // FFN token slice (0 = whole sequence)
 };
 
 int wan_generate(const WanGenerateArgs& args);

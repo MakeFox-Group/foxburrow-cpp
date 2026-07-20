@@ -13,6 +13,8 @@
 #include "foxburrow/work_queue.hpp"
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
+#include "foxburrow/wan_pipeline.hpp"
+#include "foxburrow/wan_vae.hpp"     // WanVAEImpl::predict_decode_bytes (decode cost truth)
 
 #include <spdlog/spdlog.h>
 
@@ -135,6 +137,24 @@ ensure_anima_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
             "Anima stage: prepared pipeline is not an AnimaPipeline");
     }
     return an;
+}
+
+foxburrow::WanPipeline*
+ensure_wan_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
+{
+    auto* disp = dispatcher_for_generate();
+    if (!disp) {
+        throw std::runtime_error(
+            "Wan stage: no Dispatcher set "
+            "(set_dispatcher_for_generate not called from main)");
+    }
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    auto* wp = dynamic_cast<foxburrow::WanPipeline*>(p);
+    if (!wp) {
+        throw std::runtime_error(
+            "Wan stage: prepared pipeline is not a WanPipeline");
+    }
+    return wp;
 }
 
 // Pack a GeneratedImage (H*W*3 packed uint8 RGB) into a CPU uint8
@@ -1874,6 +1894,336 @@ AnimaStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     return stages;
 }
 
+
+// ============================================================================
+// Wan 2.2 TI2V-5B (video) — real Stage subclasses.
+//
+// SIX stages, not one, and the split is load-bearing rather than cosmetic. The
+// three components — umT5 (6.2 GiB), the DiT (9.6 GiB fp16 / 5.2 fp8) and the
+// 3D VAE (1.35 GiB) — DO NOT FIT TOGETHER on a 16 GiB card, and the decode peaks
+// past 15 GiB on its own at 1280×704×121f. wan_generate.cpp handles that by
+// hand, dropping each model before the next loads. Here each stage declares only
+// ITS component as its ModelRef and reserves only ITS working set, so:
+//   • the VRAM ledger evicts the previous component exactly when the next one's
+//     reservation demands it (no hand-written free, no over-eviction),
+//   • the placement scorer credits a card for holding the RIGHT component, and
+//   • every stage is independently placeable — a card that cannot host the DiT
+//     can still run the text encode or the NVENC mux.
+//
+// COST BASIS. Nothing here is a constant of convenience. Wan's working set is a
+// function of TOKENS (T_latent × H/32 × W/32), not image area, so every formula
+// is written over "effective pixels" = width × height × T_latent = 1024 × tokens
+// — the same unit the scheduler's per-card ceiling uses (kWanDitGateBpp), so the
+// gate and the stage can never disagree. The decode's cost comes from the
+// decoder's OWN predictor (WanVAEImpl::predict_decode_bytes), which already
+// models the persistent per-tile feature caches separately from the transient
+// activation pyramid.
+// ============================================================================
+namespace {
+
+constexpr int kSlotWanCtxPos   = 0;   // wan_text_encode outputs
+constexpr int kSlotWanCtxNeg   = 1;
+constexpr int kSlotWanCondLat  = 0;   // wan_image_encode output (I2V only)
+constexpr int kSlotWanInit     = 0;   // wan_init_latent output
+constexpr int kSlotWanLatent   = 0;   // wan_dit_sample output (raw, VAE-space)
+constexpr int kSlotWanClip     = 0;   // wan_vae_decode output ([T,H,W,3] uint8)
+
+// Bytes of the decoded clip while it sits on the bus between the decode and the
+// NVENC stage: uint8 NHWC, so 3 B per output pixel. At 1280×704×121 that is
+// 327 MiB — half what the decoder's bf16 chunks would cost, which is why
+// stage_vae_decode converts on the way out.
+std::size_t wan_clip_bytes(const foxburrow::WanPipeline::Geometry& g) {
+    return static_cast<std::size_t>(g.frames) * static_cast<std::size_t>(g.height)
+         * static_cast<std::size_t>(g.width) * 3ull;
+}
+
+// Resident DiT weights for THIS job: fp8 halves them, and an at-output LoRA
+// stack adds a flat ~316 MiB (Wan LoRAs fold at output, never into `weight`,
+// so the adder does not scale with anything).
+std::size_t wan_dit_weight_bytes(bool has_loras) {
+    return (foxburrow::WanPipeline::fp8_enabled() ? vram_coeff::kWanDitBytesFp8
+                                                  : vram_coeff::kWanDitBytesFp16)
+         + (has_loras ? vram_coeff::kWanLoraBytes : 0ull);
+}
+
+// The DiT's activation working set — the FORMULA, used identically by the
+// sampling stage's reservation and by the pipeline's own ensure_stage_vram.
+std::size_t wan_dit_activation_bytes(const foxburrow::WanPipeline::Geometry& g) {
+    return vram_coeff::kWanDitFixedActBytes
+         + static_cast<std::size_t>(vram_coeff::kWanDitGateBpp *
+                                    static_cast<double>(g.effective_pixels()));
+}
+
+// umT5 → positive + negative context, [1,512,4096] each. Sequence-bounded: the
+// prompt length is clamped to 512 tokens, so there is NO geometry term at all —
+// a 480p 49-frame clip and a 720p 121-frame clip cost this stage the same.
+class WanTextEncodeStage : public Stage {
+public:
+    WanTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid, std::move(op), sc, std::move(m))
+    {
+        declare_output({kSlotWanCtxPos, consumers});
+        declare_output({kSlotWanCtxNeg, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return vram_coeff::kWanUmT5Bytes + 512ull * kMiB;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_wan_pipeline_for(g, req);
+        auto cond = pipe->stage_text_encode(req);
+        bus.publish(id(), kSlotWanCtxPos, std::move(cond.pos), g.device());
+        bus.publish(id(), kSlotWanCtxNeg, std::move(cond.neg), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+// I2V ONLY. VAE-encodes the reference image to the single clean conditioning
+// latent frame. An independent DAG root — it needs nothing from the text encode
+// and runs in PARALLEL with it (and, being VAE-resident rather than umT5-
+// resident, happily on a DIFFERENT card).
+class WanImageEncodeStage : public Stage {
+public:
+    WanImageEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                        int consumers, int width, int height)
+        : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
+    {
+        declare_output({kSlotWanCondLat, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    bool retriable() const override { return true; }   // VAE encode can OOM on a fragmented pool
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // ONE pixel frame through the 3D encoder — the temporal axis is 1 here,
+        // so this scales with image area alone, unlike every other Wan stage.
+        return vram_coeff::kWanVaeBytes
+             + static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 300ull;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_wan_pipeline_for(g, req);
+        bus.publish(id(), kSlotWanCondLat, pipe->stage_image_encode(req), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int width_, height_;
+};
+
+// Seeded noise [1,48,lt,lh,lw]. No model — the ModelRef still names the DiT so
+// the scheduler co-locates it with the sampling stage that consumes it rather
+// than scattering a 100 MiB tensor across the fleet for nothing.
+class WanInitLatentStage : public Stage {
+public:
+    WanInitLatentStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                       int consumers, foxburrow::WanPipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_output({kSlotWanInit, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // [1,48,lt,lh,lw] at 2 B/elt, doubled for the randn temporary.
+        const std::size_t latent_bytes =
+            48ull * static_cast<std::size_t>(geo_.lt)
+                  * static_cast<std::size_t>(geo_.lh)
+                  * static_cast<std::size_t>(geo_.lw) * 2ull;
+        return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_wan_pipeline_for(g, req);
+        bus.publish(id(), kSlotWanInit, pipe->stage_init_latent(req), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::WanPipeline::Geometry geo_;
+};
+
+// The denoise loop. THE pixel-bound stage of the family, and the one the
+// scheduler's per-card ceiling is really gating on.
+class WanDitSampleStage : public Stage {
+public:
+    WanDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                      OutputRef ctx_pos, OutputRef ctx_neg, OutputRef init_latent,
+                      std::optional<OutputRef> cond_latent, int consumers,
+                      foxburrow::WanPipeline::Geometry geo, bool has_loras)
+        : Stage(jid, std::move(op), sc, std::move(m)),
+          geo_(geo), has_loras_(has_loras), has_cond_(cond_latent.has_value())
+    {
+        declare_input(ctx_pos);
+        declare_input(ctx_neg);
+        declare_input(init_latent);
+        if (cond_latent) declare_input(*cond_latent);   // input 3, I2V only
+        declare_output({kSlotWanLatent, consumers});
+    }
+    StageRole role() const override { return StageRole::Denoise; }
+    // OOM-retriable: run() takes its inputs via take_or_cached, so the runner can
+    // hard-evict and re-run THIS stage in place instead of failing the job and
+    // re-running a 6.2 GiB text encode to rebuild the context.
+    bool retriable() const override { return true; }
+    std::size_t footprint_pixels() const override { return geo_.effective_pixels(); }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // Weights + activation. umT5 is NOT counted: it ran in the previous
+        // stage and is expected to be evicted here (they do not co-fit, and
+        // only its OUTPUT, already on the bus, is needed from here on). The VAE
+        // is not counted either — it loads in the NEXT stage.
+        return wan_dit_weight_bytes(has_loras_) + wan_dit_activation_bytes(geo_);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_wan_pipeline_for(g, req);
+        foxburrow::WanPipeline::TextCond cond;
+        cond.pos    = take_or_cached(bus, 0, g.device());
+        cond.neg    = take_or_cached(bus, 1, g.device());
+        auto x_init = take_or_cached(bus, 2, g.device());
+        auto cond_latent = has_cond_ ? take_or_cached(bus, 3, g.device())
+                                     : torch::Tensor();
+        auto latent = pipe->stage_dit_sample(req, cond, x_init, cond_latent);
+        bus.publish(id(), kSlotWanLatent, std::move(latent), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::WanPipeline::Geometry geo_;
+    bool has_loras_, has_cond_;
+};
+
+// Streaming decode → the whole clip as [T,H,W,3] uint8 on the GPU.
+class WanVaeDecodeStage : public Stage {
+public:
+    WanVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                      OutputRef latent, int consumers,
+                      foxburrow::WanPipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_input(latent);
+        declare_output({kSlotWanClip, consumers});
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    bool retriable() const override { return true; }
+    std::size_t footprint_pixels() const override { return geo_.effective_pixels(); }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // The decoder's OWN predictor is the authority on the activation pyramid
+        // and the persistent per-tile feature caches — it is calibrated against
+        // measured decodes and already knows that overlap makes the sum of tile
+        // areas exceed the frame area. Ask for the UNTILED figure: it is the
+        // upper bound, and choose_tiling() only ever reduces it at run time.
+        // On top of that sits the clip we accumulate, which is the term that
+        // scales with FRAME COUNT rather than with tile geometry.
+        return vram_coeff::kWanVaeBytes
+             + WanVAEImpl::predict_decode_bytes(geo_.lh, geo_.lw, geo_.lt,
+                                                /*tile_latent=*/0, /*overlap_latent=*/0,
+                                                torch::kBFloat16)
+             + wan_clip_bytes(geo_);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_wan_pipeline_for(g, req);
+        auto latent = take_or_cached(bus, 0, g.device());
+        bus.publish(id(), kSlotWanClip, pipe->stage_vae_decode(req, latent), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::WanPipeline::Geometry geo_;
+};
+
+// NVENC → MP4, and the job's finalize: this stage publishes the JobResult. No
+// model, and no raw frames over PCIe — only the compressed bitstream is copied
+// host-ward (see video_encoder.hpp).
+class WanEncodeVideoStage : public Stage {
+public:
+    WanEncodeVideoStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                        OutputRef clip, foxburrow::WanPipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_input(clip);
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // The clip itself (already on the bus, but resident on THIS card once
+        // taken) plus the encoder's NV12 surfaces: 1.5 B/px, double-buffered.
+        return wan_clip_bytes(geo_)
+             + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height) * 3ull;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_wan_pipeline_for(g, req);
+        auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        JobResult r;
+        r.content_type = "video/mp4";
+        r.bytes = pipe->stage_encode_video(req, clip);
+        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::WanPipeline::Geometry geo_;
+};
+
+}  // namespace
+
+std::vector<std::shared_ptr<Stage>>
+WanStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
+    const auto& g   = as_generate(job);
+    const auto& jid = ctx.job_id;
+    const auto& label = g.params().model;
+    auto mk = [&](ModelSubkind sk) { return ModelRef{ModelFamily::Wan, sk, label}; };
+    // The sampling stage's DiT is MUTATED by the LoRA stack (apply_wan_lora
+    // folds dense norm diffs in place and sets lora_dirty()), so a LoRA'd DiT is
+    // a distinct residency identity — exactly as for the Anima bake. Without the
+    // distinct label the scheduler would credit the CLEAN DiT to a LoRA job and
+    // route it onto the card holding it, only to load a second 9.6 GiB variant
+    // there. A REPEAT of the same stack still matches its own warm variant.
+    std::string dit_label = label;
+    for (const auto& lr : g.params().loras)
+        dit_label += "#lora:" + lr.name + "@" + std::to_string(lr.scale);
+    auto mk_dit = [&]() { return ModelRef{ModelFamily::Wan, ModelSubkind::WanDit, dit_label}; };
+
+    // Snap ONCE here so every stage's cost formula and the run itself see the
+    // same legal geometry (multiple of 32, frames 4n+1).
+    const auto geo = WanPipeline::geometry_for(g.params());
+    const bool i2v = !g.params().init_image.empty();
+    const bool has_loras = !g.params().loras.empty();
+
+    std::vector<std::shared_ptr<Stage>> stages;
+    auto push = [&](std::shared_ptr<Stage> s) {
+        stages.push_back(std::move(s));
+        return static_cast<int>(stages.size()) - 1;
+    };
+
+    const int te = push(std::make_shared<WanTextEncodeStage>(
+        jid, "wan_text_encode", g.sched_class(), mk(ModelSubkind::WanUmT5), /*consumers=*/1));
+
+    // I2V conditioning is an INDEPENDENT root (it reads req.init_image, not the
+    // context), so it runs in parallel with the text encode — and on a VAE-warm
+    // card rather than the umT5-warm one, which is the point of splitting it out.
+    std::optional<OutputRef> cond_ref;
+    if (i2v) {
+        const int ie = push(std::make_shared<WanImageEncodeStage>(
+            jid, "wan_image_encode", g.sched_class(), mk(ModelSubkind::WanVae),
+            /*consumers=*/1, geo.width, geo.height));
+        cond_ref = OutputRef{ie, kSlotWanCondLat};
+    }
+
+    const int il = push(std::make_shared<WanInitLatentStage>(
+        jid, "wan_init_latent", g.sched_class(), mk_dit(), /*consumers=*/1, geo));
+    const int dit = push(std::make_shared<WanDitSampleStage>(
+        jid, "wan_dit_sample", g.sched_class(), mk_dit(),
+        OutputRef{te, kSlotWanCtxPos}, OutputRef{te, kSlotWanCtxNeg},
+        OutputRef{il, kSlotWanInit}, cond_ref, /*consumers=*/1, geo, has_loras));
+    const int vae = push(std::make_shared<WanVaeDecodeStage>(
+        jid, "wan_vae_decode", g.sched_class(), mk(ModelSubkind::WanVae),
+        OutputRef{dit, kSlotWanLatent}, /*consumers=*/1, geo));
+    push(std::make_shared<WanEncodeVideoStage>(
+        jid, "wan_encode_video", g.sched_class(), mk(ModelSubkind::WanVae),
+        OutputRef{vae, kSlotWanClip}, geo));
+    return stages;
+}
+
 // ============================================================================
 // Registration
 // ============================================================================
@@ -1884,6 +2234,7 @@ void register_all_stage_decomposers() {
     reg.register_pipeline(std::make_shared<ZImageStageDecomposer>());
     reg.register_pipeline(std::make_shared<Flux2StageDecomposer>());
     reg.register_pipeline(std::make_shared<AnimaStageDecomposer>());
+    reg.register_pipeline(std::make_shared<WanStageDecomposer>());
 }
 
 void sdxl_release_base_context(const JobId& jid) {

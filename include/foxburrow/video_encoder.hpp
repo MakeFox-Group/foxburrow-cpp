@@ -17,6 +17,7 @@
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace foxburrow {
@@ -40,6 +41,63 @@ struct VideoEncodeParams {
 // unsupported tensor, session exhaustion, encode error, mux error).
 std::vector<std::uint8_t> encode_video_h264(const torch::Tensor& frames,
                                             const VideoEncodeParams& p);
+
+// Streaming variant of the above: open one NVENC session, push frames into it as
+// they are produced, and get the finished MP4 back at the end.
+//
+// This exists so that callers do not have to materialise the whole [T,3,H,W] clip
+// in VRAM before encoding. At 1280x704x121 that buffer alone is ~650 MiB, and the
+// torch::cat that builds it transiently doubles that — on a 12 GiB card, next to a
+// video VAE that is already near the ceiling, it is the difference between fitting
+// and OOM. Encode each chunk the moment it exists and drop it.
+//
+// Usage:
+//     VideoEncoderSession enc({.width=W, .height=H, .fps_num=24}, dev);
+//     enc.submit(first_chunk);   // [1,3,H,W]
+//     enc.submit(next_chunk);    // [4,3,H,W]  ... any number of frames per call
+//     std::vector<std::uint8_t> mp4 = enc.finish();
+//
+// Notes:
+//   • p.width and p.height are REQUIRED here (both > 0, both even): the session
+//     opens before any frame exists, so the geometry cannot be inferred.
+//   • The total frame count is never needed in advance; timing and the chunk-offset
+//     tables are built incrementally and finalised in finish().
+//   • Not thread-safe. One session belongs to one producer thread.
+//   • The session holds an NVENC session slot (see the process-wide gate in the
+//     .cpp) for its whole lifetime — construct it as late and destroy it as early
+//     as the pipeline allows.
+//   • submit()/finish() throw std::runtime_error on failure. The destructor never
+//     throws; if it has to clean up an unfinished session it logs and swallows.
+class VideoEncoderSession {
+public:
+    // Opens the NVENC session immediately (so failures surface early, not after the
+    // first expensive chunk has been computed). `device_index` is the CUDA device
+    // the frames will live on; every submitted tensor must be on it.
+    VideoEncoderSession(const VideoEncodeParams& p, int device_index);
+    ~VideoEncoderSession();
+
+    VideoEncoderSession(const VideoEncoderSession&) = delete;
+    VideoEncoderSession& operator=(const VideoEncoderSession&) = delete;
+    VideoEncoderSession(VideoEncoderSession&&) noexcept;
+    VideoEncoderSession& operator=(VideoEncoderSession&&) noexcept;
+
+    // Encode `frames`, a CUDA tensor shaped [t,H,W,3] or [t,3,H,W] with t >= 1 and
+    // H/W matching the params. dtype uint8 (0..255) or float16/bfloat16/float32
+    // (0..1). Layout and dtype may differ between calls. The tensor may be released
+    // as soon as this returns.
+    void submit(const torch::Tensor& frames);
+
+    // Flush the encoder, mux, and return the complete faststart MP4. May be called
+    // exactly once, and only after at least one frame has been submitted.
+    std::vector<std::uint8_t> finish();
+
+    // Frames handed to submit() so far.
+    std::int64_t frames_submitted() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // True when libnvidia-encode.so.1 is present AND the driver's max supported NVENC
 // API version is >= the version this translation unit was built against. Cached

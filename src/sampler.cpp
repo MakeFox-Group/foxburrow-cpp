@@ -321,6 +321,11 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         };
         m["zimage"] = flow;
         m["flux2"]  = flow;
+        // Wan 2.2 (video) is flow-match with a FIXED ComfyUI schedule
+        // (sigma = shift·t / (1 + (shift-1)·t), shift exposed as flow_shift) and
+        // a plain velocity Euler step — no ancestral / SDE variant is validated
+        // against the turbo LoRA, so only Euler is offered.
+        m["wan"]    = flow;
         return m;
     }();
     return kMenu;

@@ -56,6 +56,7 @@ public:
         std::vector<std::filesystem::path> zimage_dirs;
         std::vector<std::filesystem::path> flux2_dirs;
         std::vector<std::filesystem::path> anima_dirs;
+        std::vector<std::filesystem::path> wan_dirs;
         // RealESRGAN-style .pth (or .safetensors) upscalers. Looked up by file
         // stem in the hires-fix path (e.g. `?hires_upscaler=RealESRGAN_x2plus`).
         std::vector<std::filesystem::path> upscaler_dirs;
@@ -120,6 +121,7 @@ public:
         // T5 unigram tokenizer file — Anima tokenizes each prompt with the Qwen3
         // tokenizer AND this one (feeds the DiT's llm_adapter). Optional.
         std::filesystem::path t5_tokenizer_json;
+        std::filesystem::path umt5_tokenizer_json;
     };
 
     explicit Dispatcher(Config config);
@@ -517,6 +519,9 @@ private:
     std::unique_ptr<ClipBPE> bpe_;
     std::unique_ptr<struct Qwen3Tokenizer> qwen_tok_;
     std::unique_ptr<struct T5Tokenizer>    t5_tok_;
+    // Wan's umT5 unigram vocab is a DIFFERENT file from Anima's T5 (256384 vs
+    // 32100 pieces); sharing one would silently mistokenize every Wan prompt.
+    std::unique_ptr<struct T5Tokenizer>    umt5_tok_;
     std::unique_ptr<ModelRegistry> registry_;
     std::unique_ptr<Cache<CachedSafetensors>> ckpt_cache_;
     std::unique_ptr<Cache<CachedSafetensors>> lora_cache_;
@@ -572,7 +577,8 @@ public:
         // permits via its allow_models/deny_models gates. Keyed by
         // group name ("sdxl_checkpoints", "upscalers", "taggers",
         // "bgremovers", "vlms", "standalone_vaes", "loras",
-        // "sd15_checkpoints", "zimage_components"). Each value is a
+        // "sd15_checkpoints", "zimage_components", "flux2_components",
+        // "anima_components", "wan_components"). Each value is a
         // sorted set of model labels available on this burrow.
         std::map<std::string, std::set<std::string>> models_available;
         // Convenience derived flags — saves the bot from reimplementing
@@ -586,6 +592,9 @@ public:
             bool upscale         = false;
             bool bgremove        = false;
             bool caption         = false;
+            // Wan 2.2 text/image-to-video. Its own kind: the ops (NVENC) and the
+            // result (MP4) both differ from `generate`.
+            bool video           = false;
         };
         JobKinds job_kinds;
     };

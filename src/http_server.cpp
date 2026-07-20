@@ -231,7 +231,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "zimage_hires",
                             "flux2", "flux2_hires",
-                            "anima", "anima_hires", "upscale",
+                            "anima", "anima_hires", "wan", "upscale",
                             "bgremove", "vlm"}) {
         slots[cap] = entry(cap, dispatcher.total_for_capability(cap),
                            dispatcher.max_concurrent_for_capability(cap),
@@ -951,7 +951,7 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "zimage_hires",
                             "flux2", "flux2_hires",
-                            "anima", "anima_hires", "upscale",
+                            "anima", "anima_hires", "wan", "upscale",
                             "bgremove", "vlm"})
     {
         mc[cap] = dispatcher.max_concurrent_for_capability(cap);
@@ -972,6 +972,9 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
         ckpts.push_back(entry_to_slim_json(e));
     }
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::AnimaDiT)) {
+        ckpts.push_back(entry_to_slim_json(e));
+    }
+    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::WanDiT)) {
         ckpts.push_back(entry_to_slim_json(e));
     }
     head["checkpoints"] = std::move(ckpts);
@@ -1707,7 +1710,8 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     nlohmann::json cap_totals;
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "zimage_hires",
-                            "flux2", "flux2_hires", "upscale",
+                            "flux2", "flux2_hires",
+                            "anima", "anima_hires", "wan", "upscale",
                             "bgremove", "vlm"}) {
         cap_caps[cap]   = dispatcher.max_concurrent_for_capability(cap);
         cap_totals[cap] = dispatcher.total_for_capability(cap);
@@ -1798,6 +1802,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         jk["upscale"]         = ad.job_kinds.upscale;
         jk["bgremove"]        = ad.job_kinds.bgremove;
         jk["caption"]         = ad.job_kinds.caption;
+        jk["video"]           = ad.job_kinds.video;
         out["job_kinds"] = std::move(jk);
 
         // Pixel-area limits — used by the bot to gate assignment
@@ -2004,6 +2009,10 @@ struct BadParamError : std::runtime_error {
 // (1024², 1536², 4096² all pass); small enough that edge*edge*4 and a hires
 // multiply stay well inside INT_MAX.
 constexpr int kMaxOutputEdge = 8192;
+// Wan video frame-count ceiling. 1201 frames = 50 s @ 24 fps; well past anything
+// the VAE decode can hold, but this bound exists so `frames` can never overflow
+// the frames × height × width × 3 clip-byte products the cost formulas compute.
+constexpr int kMaxVideoFrames = 1201;
 
 namespace {
 int    guarded_stoi (const std::string& k, const std::string& s) {
@@ -2056,6 +2065,7 @@ const char* model_kind_wire(ModelKind k) {
         case ModelKind::ZImageDiT:      return "zimage";
         case ModelKind::Flux2DiT:       return "flux2";
         case ModelKind::AnimaDiT:       return "anima";
+        case ModelKind::WanDiT:         return "wan";
         case ModelKind::LoRA:           return "lora";
         default:                        return "unknown";
     }
@@ -2311,6 +2321,23 @@ GenerateParams parse_generate_query(
         else if (auto it2 = q.find("variation_strength"); it2 != q.end()) strength = guarded_stof("variation_strength", it2->second);
         g.subseed_strength = std::clamp(strength, 0.0f, 1.0f);
     }
+
+    // ---- Video (Wan) params. Ignored by every still-image family, so they are
+    // parsed unconditionally rather than behind a family probe (the family is
+    // not resolved until the checkpoint lookup a few frames up the stack).
+    // Geometry is NOT validated to Wan's /32 + 4n+1 grid here: WanPipeline snaps
+    // it (wan_snap_geometry) so an off-grid request degrades instead of 400ing.
+    g.frames   = get_or<int>(q, "frames", 121);
+    g.fps      = get_or<int>(q, "fps", 24);
+    g.video_cq = get_or<int>(q, "cq", 23);
+    g.flow_shift = get_or<float>(q, "shift", 0.0f);   // 0 = family default
+    if (g.frames <= 0 || g.frames > kMaxVideoFrames)
+        throw BadParamError("frames",
+            "frames out of range (1.." + std::to_string(kMaxVideoFrames) + ")", 0);
+    if (g.fps <= 0 || g.fps > 240)
+        throw BadParamError("fps", "fps out of range (1..240)", 0);
+    if (g.video_cq < 0 || g.video_cq > 51)
+        throw BadParamError("cq", "cq out of range (0..51)", 0);
 
     g.vae_tile_size    = get_or<int>(q, "tile_size", 0);
     g.vae_tile_overlap = get_or<int>(q, "tile_overlap", 8);
@@ -3096,7 +3123,9 @@ void handle_one_request(
                         for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
                                                 "sd15_hires", "zimage",
                                                 "zimage_hires",
-                                                "flux2", "flux2_hires", "upscale",
+                                                "flux2", "flux2_hires",
+                                                "anima", "anima_hires", "wan",
+                                                "upscale",
                                                 "bgremove", "vlm"}) {
                             mc[cap]  = dispatcher.max_concurrent_for_capability(cap);
                             tot[cap] = dispatcher.total_for_capability(cap);
@@ -3183,6 +3212,7 @@ void handle_one_request(
                             jk["upscale"]        = ad.job_kinds.upscale;
                             jk["bgremove"]       = ad.job_kinds.bgremove;
                             jk["caption"]        = ad.job_kinds.caption;
+                            jk["video"]          = ad.job_kinds.video;
                             welcome["job_kinds"] = std::move(jk);
 
                             auto lim = dispatcher.pixel_limits();
@@ -3238,6 +3268,9 @@ void handle_one_request(
             // /models/sdxl      → SDXL checkpoints only
             // /models/sd15      → SD1.5 checkpoints only
             // /models/zimage    → Z-Image DiT checkpoints only
+            // /models/flux2     → Flux2 DiT checkpoints only
+            // /models/anima     → Anima DiT checkpoints only
+            // /models/wan       → Wan 2.2 DiT checkpoints only
             // /models/all       → every checkpoint kind (no loras)
             // /models/detail?keys=<sha256|short_hash|sha256_data|name>[,…]
             // /loras            → all LoRAs
@@ -3327,6 +3360,8 @@ void handle_one_request(
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     for (auto& e : ckpts_of(ModelKind::Flux2DiT))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
+                    for (auto& e : ckpts_of(ModelKind::WanDiT))
+                        body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     body["loras"] = ser(loras_of(""));
@@ -3354,6 +3389,11 @@ void handle_one_request(
                     if (!req.keep_alive()) break;
                     continue;
                 }
+                if (path_only == "/models/wan") {
+                    if (!write_json(ser(ckpts_of(ModelKind::WanDiT)))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
                 if (path_only == "/models/anima") {
                     if (!write_json(ser(ckpts_of(ModelKind::AnimaDiT)))) break;
                     if (!req.keep_alive()) break;
@@ -3366,6 +3406,7 @@ void handle_one_request(
                     for (auto& e : ckpts_of(ModelKind::ZImageDiT))      all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::Flux2DiT))       all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))       all.push_back(e);
+                    for (auto& e : ckpts_of(ModelKind::WanDiT))         all.push_back(e);
                     if (!write_json(ser(all))) break;
                     if (!req.keep_alive()) break;
                     continue;
@@ -4308,7 +4349,8 @@ void handle_one_request(
                 for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
                                         "sd15_hires", "zimage",
                                         "zimage_hires",
-                                        "flux2", "flux2_hires", "upscale",
+                                        "flux2", "flux2_hires",
+                                        "anima", "anima_hires", "wan", "upscale",
                                         "bgremove", "vlm"}) {
                     cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
                 }
@@ -4509,7 +4551,9 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         if (op.find("denoise_base") != std::string::npos) return 25;
         if (op.find("esrgan") != std::string::npos || op.find("hires_pre") != std::string::npos) return 70;
         if (op.find("vae_encode") != std::string::npos) return 80;
+        if (op.find("image_encode") != std::string::npos) return 12;   // Wan I2V conditioning
         if (op.find("vae_decode") != std::string::npos) return 92;
+        if (op.find("encode_video") != std::string::npos) return 96;  // Wan NVENC mux
         if (op.find("finalize")   != std::string::npos) return 98;
         return -1;
     };

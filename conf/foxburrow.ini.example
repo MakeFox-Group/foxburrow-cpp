@@ -34,6 +34,11 @@ zimage      = /var/lib/foxburrow/models/zimage
 upscalers   = /var/lib/foxburrow/models/upscalers
 
 # Optional directories.
+# anima       = /var/lib/foxburrow/models/anima
+# flux2       = /var/lib/foxburrow/models/flux2
+# Wan 2.2 TI2V-5B (video). One directory holding the DiT, wan2.2_vae.safetensors
+# and the umT5-XXL text encoder; all three are classified by header inspection.
+# wan         = /var/lib/foxburrow/models/wan
 # taggers     = /var/lib/foxburrow/models/taggers
 # bgremovers  = /var/lib/foxburrow/models/bgremovers
 # vlm         = /var/lib/foxburrow/models/vlm
@@ -62,6 +67,13 @@ embedded_dtype   = bf16
 clip  = /var/lib/foxburrow/assets/tokenizer
 # Qwen3 tokenizer (tokenizer.json) — used by Z-Image.
 qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
+# T5 unigram tokenizer (tokenizer.json) — used by Anima. Defaults to a
+# `t5_tokenizer` sibling of the qwen3 dir when unset.
+# t5   = /var/lib/foxburrow/assets/t5_tokenizer
+# umT5 unigram tokenizer (tokenizer.json) — used by Wan. A DIFFERENT vocab from
+# Anima's T5 (256384 vs 32100 pieces); defaults to an `umt5_tokenizer` sibling
+# of the qwen3 dir when unset.
+# umt5 = /var/lib/foxburrow/assets/umt5_tokenizer
 
 [caches]
 # MAX pinned host RAM for safetensors files (eviction thresholds). The Cache
@@ -500,3 +512,12 @@ max_output_edge = 2048
 #   gpu  — merge on the worker GPU (inline on the job's own busy card), then pull the baked weights back to
 #          host and cache identically. Set this on hosts too slow / low-core to CPU-bake.
 # bake_backend = cpu
+
+[wan]
+# Wan 2.2 TI2V-5B (video) family tunables.
+
+# Quantize the DiT's transformer-block linears to E4M3 on load (at::_scaled_mm).
+# Halves the resident DiT: 9.6 GiB fp16 -> 5.2 GiB fp8. That is what lets Wan
+# sample at full 1280x704x121f geometry on a 12-16 GiB card; with fp8 off the
+# weights alone leave no room for the ~5.3 GiB activation at that size.
+fp8 = true

@@ -69,6 +69,18 @@ struct GenerateParams {
 
     int width  = 1024;          // Z-Image defaults to 1024; SDXL caller still passes 768
     int height = 1024;
+
+    // ---- Video (Wan 2.2 TI2V-5B; ignored by every still-image family) ----
+    // frames MUST be 4n+1 and width/height multiples of 32 — the Wan VAE is 4×
+    // temporal / 16× spatial and the DiT patchifies 2×2 on top. WanPipeline snaps
+    // all three via wan_snap_geometry() rather than rejecting, so an off-grid
+    // request degrades to the nearest legal geometry instead of failing.
+    int   frames   = 121;       // 121 = 5.0 s @ 24 fps
+    int   fps      = 24;
+    int   video_cq = 23;        // NVENC target quality, 0..51 (lower = better)
+    // Flow-match sigma shift. 0 = family default (wan_sigmas' ComfyUI 8.0). The
+    // turbo LoRA prefers a different value, so this is a knob, not a constant.
+    float flow_shift = 0.0f;
     int steps  = 8;             // Z-Image-Turbo default
     float cfg_scale = 3.5f;     // SDXL default; Z-Image-Turbo uses 0.0
     int64_t seed = -1;

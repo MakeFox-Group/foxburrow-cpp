@@ -26,6 +26,11 @@ const std::set<std::string>& known_op_tags() {
         "unet_sample",
         "vae_encode", "vae_decode",
         "esrgan", "bicubic",
+        // video leaves (Wan): NVENC H.264 encode of the decoded clip. A leaf of
+        // its own because a card can be perfectly able to run a DiT and have no
+        // NVENC session available — gating it as vae_encode would conflate the
+        // two and silently deny/permit the wrong thing.
+        "video_encode",
         // standalone job kinds (these are also leaves — each one IS its
         // whole pipeline today; the operator tag and the job kind match)
         "tag", "bgremove", "vlm_caption",
@@ -38,6 +43,11 @@ const std::map<std::string, std::set<std::string>>& op_groups() {
         // The "generate" pipeline as a whole
         {"generate",   {"clip_l_encode", "clip_g_encode", "unet_sample",
                         "vae_encode", "vae_decode", "esrgan", "bicubic"}},
+        // The Wan video pipeline as a whole (text/image encode, denoise, VAE
+        // decode, NVENC). Written out so `allow_ops = video` grants exactly the
+        // set a video job needs and nothing else.
+        {"video",      {"clip_l_encode", "unet_sample", "vae_encode",
+                        "vae_decode", "video_encode"}},
         // /upscale and the upscale half of hires-fix
         {"upscale",    {"esrgan", "bicubic"}},
         // VAE-only convenience
@@ -95,6 +105,16 @@ model_groups_for(const ModelRegistry& registry) {
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::AnimaTextEncoder)) {
         out["anima_components"].insert(e.name);
     }
+    // Wan components (TI2V-5B: DiT + Wan 2.2 3D VAE + umT5-XXL).
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::WanDiT)) {
+        out["wan_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::WanVAE)) {
+        out["wan_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::WanTextEncoder)) {
+        out["wan_components"].insert(e.name);
+    }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LoRA)) {
         out["loras"].insert(e.name);
     }
@@ -135,6 +155,10 @@ std::string canonical_gate_op(const std::string& op_tag) {
     // ORDER MATTERS: text_encode must be tested before the generic encode/decode
     // fallbacks, or a text-encode stage would be gated as a VAE encode.
     if (has("text_encode") || has("encode_prompt") || has("clip")) return "clip_l_encode";
+    // BEFORE the generic encode fallbacks: "wan_encode_video" contains "encode"
+    // and would otherwise be gated as a VAE encode, so deny_ops = vae_encode
+    // would kill NVENC and deny_ops = video_encode would do nothing.
+    if (has("encode_video") || has("nvenc")) return "video_encode";
     if (has("vae_encode"))  return "vae_encode";
     if (has("vae_decode"))  return "vae_decode";
     if (has("esrgan"))      return "esrgan";
@@ -228,6 +252,16 @@ void compute_derived_caps(GpuConfig& g) {
             g.capabilities_derived.insert("flux2_hires");
         }
     }
+    // Wan 2.2 (video). Its op-set is DELIBERATELY not the SDXL one: there is no
+    // CLIP-G (umT5 is the only text encoder) and there IS an NVENC leaf, so it
+    // derives from its own probe. A card with no NVENC session, or one the
+    // operator has denied video_encode on, will not advertise "wan" — which is
+    // the whole point of the separate leaf: the DiT could run there, the encode
+    // could not, and a job placed on it would wedge at the last stage.
+    if (allows({"clip_l_encode", "unet_sample", "vae_encode", "vae_decode",
+                "video_encode"})) {
+        g.capabilities_derived.insert("wan");
+    }
     // SD15 is a documented PLACEHOLDER — no SD15Pipeline ships (the dispatcher pipeline factory has only
     // SDXL/ZImage/Flux2; model.hpp: SD15 "not hosted on burrows today"). Deriving the sd15 cap from the
     // op-set advertised a family the daemon can't run, so the bot routed SD15 jobs (e.g. EasyFluffV11.2)
@@ -256,7 +290,7 @@ void compute_derived_caps(GpuConfig& g) {
     // drop the hires variant too. Without this, deny_capabilities=zimage left
     // zimage_hires advertised (zimage:0 / zimage_hires:N), and the same latent
     // inconsistency existed for sdxl/flux2.
-    for (const char* fam : {"sdxl", "sd15", "zimage", "flux2", "anima"}) {
+    for (const char* fam : {"sdxl", "sd15", "zimage", "flux2", "anima", "wan"}) {
         if (!g.capabilities_derived.count(fam))
             g.capabilities_derived.erase(std::string(fam) + "_hires");
     }
@@ -273,6 +307,7 @@ const std::set<std::string>& known_capabilities() {
         "zimage", "zimage_hires",
         "flux2", "flux2_hires",
         "anima", "anima_hires",
+        "wan",
         "upscale", "tag", "tags", "bgremove", "vlm",
     };
     return caps;
@@ -281,7 +316,7 @@ const std::set<std::string>& known_capabilities() {
 const std::set<std::string>& main_lane_generate_families() {
     // Keep in sync with the hires-cleanup family list in finalize_gpu_capabilities.
     static const std::set<std::string> fams = {
-        "sdxl", "sd15", "zimage", "flux2", "anima",
+        "sdxl", "sd15", "zimage", "flux2", "anima", "wan",
     };
     return fams;
 }
@@ -519,6 +554,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("zimage");      it != s->end()) c.dirs.zimage      = it->second;
         if (auto it = s->find("flux2");       it != s->end()) c.dirs.flux2       = it->second;
         if (auto it = s->find("anima");       it != s->end()) c.dirs.anima       = it->second;
+        if (auto it = s->find("wan");         it != s->end()) c.dirs.wan         = it->second;
         if (auto it = s->find("upscalers");   it != s->end()) c.dirs.upscalers   = it->second;
         if (auto it = s->find("taggers");     it != s->end()) c.dirs.taggers     = it->second;
         if (auto it = s->find("bgremovers");  it != s->end()) c.dirs.bgremovers  = it->second;
@@ -549,6 +585,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("clip");  it != s->end()) c.tokenizers.clip  = it->second;
         if (auto it = s->find("qwen3"); it != s->end()) c.tokenizers.qwen3 = it->second;
         if (auto it = s->find("t5");    it != s->end()) c.tokenizers.t5    = it->second;
+        if (auto it = s->find("umt5");  it != s->end()) c.tokenizers.umt5  = it->second;
     }
 
     if (auto* s = find_section(ini, "caches")) {
@@ -625,6 +662,11 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             throw std::runtime_error("anima.fbcache_taylor_order must be 0, 1, or 2");
         if (c.anima.fbcache_threshold < 0.0)
             throw std::runtime_error("anima.fbcache_threshold must be >= 0");
+    }
+
+    // [wan] — Wan 2.2 (TI2V-5B video) family tunables.
+    if (auto* s = find_section(ini, "wan")) {
+        c.wan.fp8 = get_or<bool>(*s, "fp8", c.wan.fp8);
     }
 
     if (auto* s = find_section(ini, "scheduler")) {

@@ -7,10 +7,16 @@
 
 #include "foxburrow/state_dict_loader.hpp"
 
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
+#include <utility>
 
 namespace foxburrow {
 
@@ -654,8 +660,303 @@ torch::Tensor WanVAEImpl::encode(const torch::Tensor& x_in) {
     return mu;
 }
 
+// --- decode: spatial tiling -------------------------------------------------
+namespace {
+
+// The VAE's spatial compression. ONE LATENT SAMPLE IS SIXTEEN PIXELS. Every
+// tiling quantity below is named _latent or _px so the unit is never in doubt;
+// the only place the two meet is a multiply by this constant.
+constexpr int64_t kLatentToPixel = 16;
+
+// Cover [0, dim_latent) with equal, evenly-spaced, overlapping spans.
+//
+// `tile_latent` is a MAXIMUM, not a literal size. Laying tiles of exactly that
+// size and clamping the last one wastes work: at 44 latent with a 32 tile it
+// takes two spans covering 64 samples, 1.45× the axis. Instead, fix the tile
+// COUNT from the maximum, then shrink the tiles to the smallest equal size that
+// still covers the axis with at least `overlap_latent` between neighbours —
+// two spans of 26 for that same case, 1.18×. Fewer redundant latent samples is
+// less VRAM AND less compute, and equal tiles keep the allocator and cuDNN's
+// algo cache on one shape.
+//
+// Returns {start_latent, extent_latent} pairs.
+std::vector<std::pair<int64_t, int64_t>>
+tile_spans_latent(int64_t dim_latent, int64_t tile_latent, int64_t overlap_latent) {
+    std::vector<std::pair<int64_t, int64_t>> spans;
+    if (tile_latent <= 0 || dim_latent <= tile_latent) {
+        spans.emplace_back(0, dim_latent);
+        return spans;
+    }
+    const int64_t step_latent = std::max<int64_t>(1, tile_latent - overlap_latent);
+    // Smallest tile count whose spans of the MAXIMUM size still reach the end.
+    const int64_t n = std::max<int64_t>(
+        2, (dim_latent - overlap_latent + step_latent - 1) / step_latent);
+    // Smallest equal tile that n of them can cover the axis with, keeping at
+    // least `overlap_latent` between neighbours:  n*t - (n-1)*ov >= dim.
+    const int64_t t = std::min(tile_latent,
+                               (dim_latent + (n - 1) * overlap_latent + n - 1) / n);
+    for (int64_t j = 0; j < n; ++j) {
+        // Evenly spaced starts, first at 0 and last at dim-t by construction.
+        const int64_t s = (j * (dim_latent - t) + (n - 1) / 2) / (n - 1);
+        spans.emplace_back(s, t);
+    }
+    return spans;
+}
+
+// A raised-cosine feather over `feather_px` samples at whichever ends of a tile
+// have a neighbour. The +0.5 sample offset keeps the weight STRICTLY positive
+// everywhere, so the reciprocal of the accumulated weight can never divide by
+// zero at a tile's outermost column.
+torch::Tensor feather_1d_px(int64_t extent_px, bool ramp_lo, bool ramp_hi,
+                            int64_t feather_px, torch::Device device) {
+    auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+    auto w = torch::ones({extent_px}, opts);
+    const int64_t f = std::min<int64_t>(feather_px, extent_px / 2);
+    if (f <= 0 || (!ramp_lo && !ramp_hi)) return w;
+    auto k    = torch::arange(f, opts).add_(0.5f).div_(static_cast<float>(f));
+    auto ramp = k.mul_(static_cast<float>(M_PI)).cos_().mul_(-0.5f).add_(0.5f);
+    if (ramp_lo) w.narrow(0, 0, f).copy_(ramp);
+    if (ramp_hi) w.narrow(0, extent_px - f, f).mul_(ramp.flip(0));
+    return w;
+}
+
+// ---- cost model -----------------------------------------------------------
+// Fitted against instrumented bf16 decodes at three geometries (30x52, 36x64,
+// 44x80 latent), reading the caching allocator's live-bytes high-water rather
+// than the driver's number — the driver's saturates once the card is nearly
+// full and the allocator starts recycling instead of reserving. The fit is
+// dead linear in latent AREA: 2.69 MB per latent sample, of which
+//
+//   • kCacheBytesPerLatentPx — the Wan22FeatCache, PERSISTENT for a tile's
+//     whole temporal walk (measured 0.983 MB/sample: 1.43 / 2.11 / 3.22 GiB at
+//     the three geometries, three significant figures apart), and
+//   • kActBytesPerLatentPx — the decoder's transient activation pyramid for one
+//     chunk.
+//
+// The split is what forced the tile-outer loop nest: hold N caches at once and
+// the persistent term scales with the SUM of the (overlapping, hence inflated)
+// tile areas. Tile-outer holds one, so BOTH terms scale with the largest single
+// tile — and the model needs only their sum.
+//
+// Quoted per latent sample at bf16 and scaled linearly with the element size.
+constexpr double kCacheBytesPerLatentPx = 0.983e6;
+constexpr double kActBytesPerLatentPx   = 1.711e6;
+
+// Live bytes are not what OOMs — RESERVED bytes are, and the caching allocator
+// reserves more than it hands out because the decoder cycles through several
+// distinct block shapes (the causal first chunk is 1 pixel frame, every later
+// one is 4). Measured driver-visible / live ratios: 1.57, 2.10 and 1.47 for the
+// three untiled geometries, and 1.49 for the tiled path. Tiling is the tighter
+// of the two because every tile is the same shape, so the allocator recycles
+// the same blocks instead of reserving a new family per geometry.
+constexpr double kReservationFactorUntiled = 2.1;
+constexpr double kReservationFactorTiled   = 1.6;
+
+// Full-clip fp32 accumulator the tiled path blends into: 3 channels x T_px
+// pixel frames x 256 pixels per latent sample x 4 bytes.
+constexpr double kAccBytesPerLatentPxPerPixelFrame =
+    4.0 * 3.0 * kLatentToPixel * kLatentToPixel;
+// Weight sum + its reciprocal, one fp32 plane each, in pixel space.
+constexpr double kWeightBytesPerLatentPx = 4.0 * kLatentToPixel * kLatentToPixel * 2.0;
+
+// Live (not reserved) bytes the torch allocator is currently holding on `device`.
+// Used only for the debug instrumentation that keeps the cost-model constants
+// above honest: sampled with the transients alive it reads the activation peak,
+// sampled between chunks it reads the resident feature caches.
+std::size_t allocated_bytes_now(torch::Device device) {
+    if (!device.is_cuda()) return 0;
+    const int dev = device.index() < 0 ? 0 : static_cast<int>(device.index());
+    const auto st = c10::cuda::CUDACachingAllocator::getDeviceStats(dev);
+    return static_cast<std::size_t>(
+        st.allocated_bytes[static_cast<std::size_t>(
+            c10::CachingAllocator::StatType::AGGREGATE)].current);
+}
+
+// High-water of live allocation since the last peak reset. Unlike the
+// driver-visible number this does NOT saturate when the card is nearly full —
+// the caching allocator starts recycling instead of reserving — so it is the
+// measurement the cost model is fitted against. Enabled by
+// FOXBURROW_WAN_VAE_PROFILE=1 because reading it honestly means resetting the
+// peak counters, which is not something a library should do behind the caller.
+bool profile_enabled() {
+    const char* e = std::getenv("FOXBURROW_WAN_VAE_PROFILE");
+    return e != nullptr && *e != '\0' && *e != '0';
+}
+
+std::size_t allocated_peak_now(torch::Device device) {
+    if (!device.is_cuda()) return 0;
+    const int dev = device.index() < 0 ? 0 : static_cast<int>(device.index());
+    const auto st = c10::cuda::CUDACachingAllocator::getDeviceStats(dev);
+    return static_cast<std::size_t>(
+        st.allocated_bytes[static_cast<std::size_t>(
+            c10::CachingAllocator::StatType::AGGREGATE)].peak);
+}
+
+// Driver-visible bytes in use on `device`. Never falls during a decode (the
+// caching allocator keeps what it reserves), so sampling it between ops reads
+// the true reservation high-water — which is what actually OOMs.
+std::size_t used_bytes_now(torch::Device device) {
+    if (!device.is_cuda()) return 0;
+    const int dev = device.index() < 0 ? 0 : static_cast<int>(device.index());
+    std::size_t free_b = 0, total_b = 0;
+    c10::cuda::CUDAGuard g(dev);
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
+    return total_b - free_b;
+}
+
+// Bytes the caching allocator can hand out without asking the driver: what the
+// driver still has free, PLUS the blocks torch has already reserved but is not
+// using. Ignoring the second term is how a decode that would have fit gets
+// needlessly tiled.
+std::size_t decode_budget_bytes(torch::Device device) {
+    if (!device.is_cuda()) return 0;
+    const int dev = device.index() < 0 ? 0 : static_cast<int>(device.index());
+    std::size_t free_b = 0, total_b = 0;
+    {
+        c10::cuda::CUDAGuard g(dev);
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
+    }
+    const auto st = c10::cuda::CUDACachingAllocator::getDeviceStats(dev);
+    const auto reserved  = st.reserved_bytes[static_cast<std::size_t>(
+                               c10::CachingAllocator::StatType::AGGREGATE)].current;
+    const auto allocated = st.allocated_bytes[static_cast<std::size_t>(
+                               c10::CachingAllocator::StatType::AGGREGATE)].current;
+    const std::size_t slack = reserved > allocated
+                                  ? static_cast<std::size_t>(reserved - allocated) : 0;
+    return free_b + slack;
+}
+
+// Headroom left to everything that is NOT the decoder: fragmentation, cuDNN
+// workspaces, and — the big one — a caller that retains the decoded clip as it
+// streams in (wan_generate does exactly that: 121 frames of 1280x704 is 0.64
+// GiB of pixel chunks piling up behind the sink). Predicting the decode alone
+// and spending the last free byte on it would OOM in the caller.
+constexpr double kBudgetFraction = 0.72;
+
+// Tile ladder, largest first. Anything above ~48 latent (768 px) stops being a
+// meaningful reduction over the common frame sizes.
+constexpr int64_t kTileLadderLatent[] = {48, 40, 32, 24, 16};
+
+int64_t auto_overlap_latent(int64_t tile_latent) {
+    // The decoder's spatial receptive field measured back at latent scale is
+    // ~10 samples (4 through the middle blocks, then a halving series through
+    // the three upsample levels). A quarter of the tile, floored at 8, keeps
+    // the feather wider than the region a tile actually gets wrong.
+    return std::clamp<int64_t>(tile_latent / 4, 8, 16);
+}
+
+}  // namespace
+
+std::size_t WanVAEImpl::predict_decode_bytes(int64_t lh, int64_t lw,
+                                             int64_t latent_frames,
+                                             int64_t tile_latent,
+                                             int64_t overlap_latent,
+                                             c10::ScalarType dtype) {
+    const auto hs = tile_spans_latent(lh, tile_latent, overlap_latent);
+    const auto ws = tile_spans_latent(lw, tile_latent, overlap_latent);
+    double max_area = 0.0;
+    for (const auto& h : hs)
+        for (const auto& w : ws)
+            max_area = std::max(max_area, static_cast<double>(h.second) *
+                                          static_cast<double>(w.second));
+
+    const bool tiled = hs.size() * ws.size() > 1;
+    const double elem_scale =
+        static_cast<double>(c10::elementSize(dtype)) / 2.0;   // constants are bf16
+    // Decoder working set: cache + activations, both for the LARGEST single
+    // tile because tile-outer keeps exactly one alive.
+    double bytes = (tiled ? kReservationFactorTiled : kReservationFactorUntiled) *
+                   elem_scale *
+                   (kCacheBytesPerLatentPx + kActBytesPerLatentPx) * max_area;
+
+    if (tiled) {
+        // Plus the blend buffers, which are frame-shaped, not tile-shaped, and
+        // are plain steady allocations that the allocator does not churn — so
+        // no reservation factor on them.
+        const double frame_area = static_cast<double>(lh) * static_cast<double>(lw);
+        const double t_px = static_cast<double>(1 + 4 * std::max<int64_t>(0, latent_frames - 1));
+        bytes += kAccBytesPerLatentPxPerPixelFrame * frame_area * t_px;
+        bytes += kWeightBytesPerLatentPx * frame_area;
+    }
+    return static_cast<std::size_t>(bytes);
+}
+
+WanVAEImpl::DecodeTiling WanVAEImpl::choose_tiling(int64_t lh, int64_t lw,
+                                                   int64_t latent_frames,
+                                                   torch::Device device,
+                                                   c10::ScalarType dtype) {
+    DecodeTiling off{0, 0};
+    if (!device.is_cuda()) return off;
+
+    const std::size_t budget =
+        static_cast<std::size_t>(static_cast<double>(decode_budget_bytes(device)) *
+                                 kBudgetFraction);
+    if (budget == 0) return off;
+
+    const std::size_t full = predict_decode_bytes(lh, lw, latent_frames, 0, 0, dtype);
+    if (full <= budget) {
+        spdlog::info("[wan-vae] tiling off: predicted {:.2f} GiB <= budget {:.2f} GiB",
+                     full / 1073741824.0, budget / 1073741824.0);
+        return off;
+    }
+
+    // Among the rungs that FIT, take the one that does the least work — the sum
+    // of the tile areas, i.e. how much latent the decoder runs over in total.
+    // "Biggest tile that fits" is the intuitive rule and it is wrong: because
+    // tile_latent is a maximum that the span layout then shrinks to fit, a
+    // bigger maximum can land on the same tile COUNT with fatter tiles and more
+    // redundant overlap. At 44x80 the 40-rung costs 1.56x the frame in redundant
+    // latent area where the 32-rung costs 1.42x.
+    DecodeTiling best{0, 0};          // cheapest by VRAM, used when nothing fits
+    std::size_t  best_cost = 0;
+    DecodeTiling pick{0, 0};          // least work among those that fit
+    std::size_t  pick_cost = 0;
+    double       pick_work = 0.0;
+    for (const int64_t tile_latent : kTileLadderLatent) {
+        if (tile_latent >= std::max(lh, lw)) continue;   // would not split anything
+        const int64_t ov = auto_overlap_latent(tile_latent);
+        const std::size_t cost =
+            predict_decode_bytes(lh, lw, latent_frames, tile_latent, ov, dtype);
+        if (best.tile_latent == 0 || cost < best_cost) {
+            best = {tile_latent, ov};
+            best_cost = cost;
+        }
+        if (cost > budget) continue;
+        double work = 0.0;
+        for (const auto& h : tile_spans_latent(lh, tile_latent, ov))
+            for (const auto& w : tile_spans_latent(lw, tile_latent, ov))
+                work += static_cast<double>(h.second) * static_cast<double>(w.second);
+        if (pick.tile_latent == 0 || work < pick_work) {
+            pick = {tile_latent, ov};
+            pick_work = work;
+            pick_cost = cost;
+        }
+    }
+    if (pick.tile_latent != 0) {
+        spdlog::info("[wan-vae] auto tiling {} latent (overlap {}): predicted {:.2f} GiB "
+                     "vs {:.2f} GiB untiled, budget {:.2f} GiB, {:.2f}x redundant latent",
+                     pick.tile_latent, pick.overlap_latent, pick_cost / 1073741824.0,
+                     full / 1073741824.0, budget / 1073741824.0,
+                     pick_work / (static_cast<double>(lh) * static_cast<double>(lw)));
+        return pick;
+    }
+    if (best.tile_latent != 0) {
+        // Every rung costs more than the budget. That means the frame-shaped
+        // accumulator alone does not fit, and no tile size can fix it — the
+        // clip is simply too long for this card. Take the cheapest rung and say
+        // so loudly rather than pretending.
+        spdlog::warn("[wan-vae] no tile size fits the {:.2f} GiB budget for a {}x{} "
+                     "latent x{} frames; using {} latent (predicted {:.2f} GiB) — the "
+                     "full-clip accumulator, not the tiles, is the binding term",
+                     budget / 1073741824.0, lh, lw, latent_frames,
+                     best.tile_latent, best_cost / 1073741824.0);
+    }
+    return best;
+}
+
 // --- decode ----------------------------------------------------------------
-void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& sink) {
+void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& sink,
+                                  DecodeTiling tiling) {
     torch::NoGradGuard ng;
     torch::Tensor z5;
     if (z_in.dim() == 4)      z5 = z_in.unsqueeze(2);        // [B,48,1,h,w]
@@ -665,29 +966,197 @@ void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& s
     TORCH_CHECK(z5.size(1) == z_dim_,
                 "WanVAE::decode expects ", z_dim_, " latent channels; got ", z5.size(1));
 
-    Wan22FeatCache cache(wan22_count_conv3d(*decoder));
-    // conv2 runs ONCE over the WHOLE latent, before the per-frame loop.
+    const int64_t lh = z5.size(3), lw = z5.size(4);
+
+    // Runtime knobs beat the auto-picker, for benchmarking and for operators who
+    // know something the predictor does not. Both are LATENT samples.
+    if (const char* e = std::getenv("FOXBURROW_WAN_VAE_TILE_LATENT"))
+        tiling.tile_latent = std::atol(e);
+    if (const char* e = std::getenv("FOXBURROW_WAN_VAE_OVERLAP_LATENT"))
+        tiling.overlap_latent = std::atol(e);
+
+    if (tiling.tile_latent < 0)
+        tiling = choose_tiling(lh, lw, z5.size(2), z5.device(), z5.scalar_type());
+    if (tiling.tile_latent > 0 && tiling.overlap_latent < 0)
+        tiling.overlap_latent = auto_overlap_latent(tiling.tile_latent);
+    if (tiling.overlap_latent < 0) tiling.overlap_latent = 0;
+    TORCH_CHECK(tiling.tile_latent <= 0 || tiling.overlap_latent < tiling.tile_latent,
+                "WanVAE::decode_streaming: overlap_latent (", tiling.overlap_latent,
+                ") must be smaller than tile_latent (", tiling.tile_latent, ")");
+
+    // conv2 is 1x1x1 — spatially independent, so it runs ONCE over the whole
+    // latent whether or not we tile, before the per-frame loop.
     auto x = conv2->forward(z5);
     const int64_t iters = x.size(2);
 
-    // ---- SPATIAL TILING HOOK -------------------------------------------
-    // A tiled decoder would slot in HERE: split `x` into overlapping h/w tiles,
-    // give each tile its OWN Wan22FeatCache (the temporal cache is per spatial
-    // region), run the identical per-latent-frame loop below per tile, then
-    // blend the tiles in pixel space. The temporal chunking is orthogonal and
-    // needs no change. v1 decodes the full frame.
-    // --------------------------------------------------------------------
-    for (int64_t i = 0; i < iters; ++i) {
-        int64_t conv_idx = 0;
-        auto frame = x.narrow(2, i, 1);                      // one latent frame
-        auto piece = decoder->forward(frame, &cache, &conv_idx,
-                                      /*first_chunk=*/i == 0);
-        // Unpatchify PER CHUNK rather than once at the end. It is a spatial
-        // pixel-shuffle, so it is independent across frames and the result is
-        // identical — but it means the caller never has to hold a patchified
-        // full-length buffer.
-        sink(unpatchify(piece, /*patch_size=*/2), i);        // [B,3,t,16h,16w]
+    const auto hs = tile_spans_latent(lh, tiling.tile_latent, tiling.overlap_latent);
+    const auto ws = tile_spans_latent(lw, tiling.tile_latent, tiling.overlap_latent);
+    const std::size_t n_tiles = hs.size() * ws.size();
+
+    // Cost-model instrumentation. `resident` is sampled between chunks (feature
+    // caches only); `live` is sampled with a chunk's activations still alive.
+    const bool profile = profile_enabled();
+    if (profile && x.device().is_cuda())
+        c10::cuda::CUDACachingAllocator::resetPeakStats(
+            x.device().index() < 0 ? 0 : static_cast<int>(x.device().index()));
+    const std::size_t alloc_entry = allocated_bytes_now(x.device());
+    const std::size_t used_entry  = used_bytes_now(x.device());
+    std::size_t peak_used = used_entry, peak_resident = alloc_entry;
+
+    if (n_tiles == 1) {
+        // Untiled fast path — bit-identical to the pre-tiling decoder.
+        Wan22FeatCache cache(wan22_count_conv3d(*decoder));
+        for (int64_t i = 0; i < iters; ++i) {
+            peak_resident = std::max(peak_resident, allocated_bytes_now(x.device()));
+            int64_t conv_idx = 0;
+            auto frame = x.narrow(2, i, 1);                  // one latent frame
+            auto piece = decoder->forward(frame, &cache, &conv_idx,
+                                          /*first_chunk=*/i == 0);
+            peak_used = std::max(peak_used, used_bytes_now(x.device()));
+            // Unpatchify PER CHUNK rather than once at the end. It is a spatial
+            // pixel-shuffle, so it is independent across frames and the result
+            // is identical — but it means the caller never has to hold a
+            // patchified full-length buffer.
+            sink(unpatchify(piece, /*patch_size=*/2), i);    // [B,3,t,16h,16w]
+        }
+        spdlog::info("[wan-vae] untiled decode {}x{}: peak +{:.2f} GiB (alloc-peak "
+                     "+{:.2f} GiB), caches +{:.2f} GiB, predicted +{:.2f} GiB",
+                     lh, lw, (peak_used - used_entry) / 1073741824.0,
+                     (allocated_peak_now(x.device()) - alloc_entry) / 1073741824.0,
+                     (peak_resident - alloc_entry) / 1073741824.0,
+                     predict_decode_bytes(lh, lw, iters, 0, 0, x.scalar_type()) / 1073741824.0);
+        return;
     }
+
+    // ---- tiled path --------------------------------------------------------
+    // EVERY tile gets its own Wan22FeatCache, and that cache must live across
+    // the WHOLE temporal loop for its tile: the cache is the decoder's causal
+    // memory of the previous latent frame FOR THAT SPATIAL REGION. Sharing one
+    // across tiles would feed tile A's history into tile B and corrupt the
+    // picture.
+    //
+    // The loop nest is TILE-OUTER / TIME-INNER, which is not the obvious choice
+    // and is worth spelling out. Time-outer would let us stream each blended
+    // frame to the sink as it is finished, but it needs ALL the tiles' caches
+    // resident at once — and the caches are not small. Measured on this VAE at
+    // bf16 they are 0.98 MB per latent sample, ~36% of the whole untiled decode
+    // peak. Tiles overlap, so N tiles cover MORE latent area than the frame
+    // does (1.75× at 32/8), and time-outer therefore INFLATES the biggest
+    // single term while only shrinking the transient one. Measured at
+    // 44×80 latent: untiled 8.82 GiB live, time-outer 32/8 still 7.26 GiB.
+    // Tile-outer keeps exactly ONE cache alive and pays instead for a
+    // full-clip fp32 accumulator — 2.57 GiB + 1.21 GiB = 3.78 GiB for the same
+    // clip. That is the difference between fitting on a 12 GiB card and not.
+    //
+    // The price is that the sink is driven from the accumulator AFTER the last
+    // tile rather than as each frame is produced. The contract is unchanged —
+    // one full blended [B,3,t,H,W] chunk per latent index, in order — but a
+    // caller that was relying on the callback to overlap work with the decode
+    // gets that overlap only on the untiled path.
+    const int64_t H_px = lh * kLatentToPixel, W_px = lw * kLatentToPixel;
+    const int64_t feather_px = tiling.overlap_latent * kLatentToPixel;
+    auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(x.device());
+
+    // Per-tile pixel-space blend weights, and the accumulated weight sum. Both
+    // are frame-independent, so they are built once and reused for every chunk.
+    std::vector<torch::Tensor> weights(n_tiles);
+    auto weight_sum = torch::zeros({1, 1, 1, H_px, W_px}, fopts);
+    for (std::size_t a = 0; a < hs.size(); ++a) {
+        auto wh = feather_1d_px(hs[a].second * kLatentToPixel,
+                                /*ramp_lo=*/a > 0, /*ramp_hi=*/a + 1 < hs.size(),
+                                feather_px, x.device());
+        for (std::size_t b = 0; b < ws.size(); ++b) {
+            auto ww = feather_1d_px(ws[b].second * kLatentToPixel,
+                                    /*ramp_lo=*/b > 0, /*ramp_hi=*/b + 1 < ws.size(),
+                                    feather_px, x.device());
+            auto w2 = wh.unsqueeze(1) * ww.unsqueeze(0);     // [ph,pw]
+            weights[a * ws.size() + b] = w2.view({1, 1, 1, w2.size(0), w2.size(1)});
+            weight_sum.narrow(3, hs[a].first * kLatentToPixel, w2.size(0))
+                      .narrow(4, ws[b].first * kLatentToPixel, w2.size(1))
+                      .add_(weights[a * ws.size() + b]);
+        }
+    }
+    // Every pixel must be covered by at least one tile at a strictly positive
+    // weight, or the normalise below divides by zero and the frame gets a hole.
+    // That is an invariant of the span layout, so assert it once rather than
+    // trusting the arithmetic.
+    TORCH_CHECK(weight_sum.min().item<float>() > 0.0f,
+                "WanVAE tiled decode: tile layout left an uncovered pixel "
+                "(tile_latent=", tiling.tile_latent,
+                ", overlap_latent=", tiling.overlap_latent,
+                ", latent ", lh, "x", lw, ")");
+    // Strictly positive, so this is safe and turns the per-chunk normalise into
+    // a multiply.
+    auto inv_weight_sum = weight_sum.reciprocal_();
+
+    // Pixel-frame layout of the clip: the causal first latent frame expands to
+    // ONE pixel frame, every later one to four.
+    const int64_t T_px = 1 + 4 * (iters - 1);
+    auto frame_begin = [](int64_t i) { return i == 0 ? int64_t{0} : 1 + 4 * (i - 1); };
+
+    spdlog::info("[wan-vae] tiled decode: {}x{} latent -> {} tiles of {} "
+                 "(overlap {} latent / {} px), {} latent frames -> {} px frames",
+                 lh, lw, n_tiles, tiling.tile_latent, tiling.overlap_latent,
+                 feather_px, iters, T_px);
+
+    // Full-clip weighted accumulator. fp32 deliberately: the feather sums up to
+    // four contributions per pixel and a half-precision accumulator would put
+    // its rounding error (~1e-3) right at the 8-bit output quantum.
+    auto acc = torch::zeros({x.size(0), 3, T_px, H_px, W_px}, fopts);
+
+    for (std::size_t a = 0; a < hs.size(); ++a) {
+        for (std::size_t b = 0; b < ws.size(); ++b) {
+            const std::size_t k = a * ws.size() + b;
+            // Fresh cache per tile, alive for this tile's whole temporal walk
+            // and dropped before the next tile starts. This is the ONE cache
+            // that is resident at any moment.
+            Wan22FeatCache cache(wan22_count_conv3d(*decoder));
+            auto acc_tile = acc.narrow(3, hs[a].first * kLatentToPixel,
+                                       hs[a].second * kLatentToPixel)
+                               .narrow(4, ws[b].first * kLatentToPixel,
+                                       ws[b].second * kLatentToPixel);
+            for (int64_t i = 0; i < iters; ++i) {
+                torch::Tensor px;
+                {
+                    // Contiguous, not a strided view: the decoder's first conv
+                    // would otherwise run on a non-contiguous input and drop off
+                    // cuDNN's fast path. The latent is tiny, so the copy is free.
+                    auto sub = x.narrow(2, i, 1)
+                                .narrow(3, hs[a].first, hs[a].second)
+                                .narrow(4, ws[b].first, ws[b].second)
+                                .contiguous();
+                    int64_t conv_idx = 0;
+                    auto piece = decoder->forward(sub, &cache, &conv_idx,
+                                                  /*first_chunk=*/i == 0);
+                    px = unpatchify(piece, /*patch_size=*/2);
+                }                                            // piece dies here
+                peak_used = std::max(peak_used, used_bytes_now(x.device()));
+                TORCH_CHECK(px.size(2) == (i == 0 ? 1 : 4),
+                            "WanVAE tiled decode: latent frame ", i, " produced ",
+                            px.size(2), " pixel frames, expected ", i == 0 ? 1 : 4);
+                acc_tile.narrow(2, frame_begin(i), px.size(2))
+                        .add_(px.to(torch::kFloat32).mul_(weights[k]));
+            }
+            peak_resident = std::max(peak_resident, allocated_bytes_now(x.device()));
+        }
+    }
+
+    // Normalise and hand out. The sink contract is unchanged: one FULL frame
+    // chunk per latent index, in order, tiles already blended. Callers never
+    // learn that tiling happened.
+    for (int64_t i = 0; i < iters; ++i) {
+        const int64_t cnt = (i == 0) ? 1 : 4;
+        auto chunk = acc.narrow(2, frame_begin(i), cnt).mul(inv_weight_sum);
+        sink(chunk.to(x.scalar_type()), i);
+    }
+    acc = torch::Tensor();
+    spdlog::info("[wan-vae] tiled decode done: peak +{:.2f} GiB (alloc-peak +{:.2f} "
+                 "GiB), caches +{:.2f} GiB, predicted +{:.2f} GiB",
+                 (peak_used - used_entry) / 1073741824.0,
+                 (allocated_peak_now(x.device()) - alloc_entry) / 1073741824.0,
+                 (peak_resident - alloc_entry) / 1073741824.0,
+                 predict_decode_bytes(lh, lw, iters, tiling.tile_latent,
+                                      tiling.overlap_latent, x.scalar_type()) / 1073741824.0);
 }
 
 torch::Tensor WanVAEImpl::decode(const torch::Tensor& z_in) {

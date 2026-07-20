@@ -26,6 +26,8 @@
 
 #include "foxburrow/video_encoder.hpp"
 
+#include <ATen/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
@@ -738,22 +740,9 @@ int dtype_code(const torch::Tensor& t) {
     }
 }
 
-}  // namespace
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-bool nvenc_available() { return nvenc_api().ok; }
-
-std::vector<std::uint8_t> encode_video_h264(const torch::Tensor& frames, const VideoEncodeParams& p) {
-    const NvencApi& api = nvenc_api();
-    if (!api.ok) {
-        throw std::runtime_error("video_encoder: NVENC unavailable — " +
-                                 (api.why.empty() ? std::string("unknown reason") : api.why));
-    }
-
-    // ---- validate + normalise the input tensor ----------------------------
+// Validate a frame tensor and recover its layout + spatial dims. Shared by the
+// streaming session and the one-shot wrapper so the two cannot drift apart.
+void inspect_frames(const torch::Tensor& frames, int& layout, int64_t& height, int64_t& width) {
     if (!frames.defined()) throw std::runtime_error("video_encoder: frames tensor is undefined");
     if (!frames.is_cuda()) {
         throw std::runtime_error("video_encoder: frames must live on a CUDA device (the whole point of this "
@@ -763,9 +752,6 @@ std::vector<std::uint8_t> encode_video_h264(const torch::Tensor& frames, const V
         throw std::runtime_error("video_encoder: frames must be 4-D [T,H,W,3] or [T,3,H,W], got " +
                                  std::to_string(frames.dim()) + "-D");
     }
-
-    int layout;
-    int64_t height, width;
     if (frames.size(3) == 3) {
         layout = kLayoutNHWC;
         height = frames.size(1);
@@ -777,9 +763,543 @@ std::vector<std::uint8_t> encode_video_h264(const torch::Tensor& frames, const V
     } else {
         throw std::runtime_error("video_encoder: frames must have 3 channels in dim 1 (NCHW) or dim 3 (NHWC)");
     }
+    if (frames.size(0) <= 0) throw std::runtime_error("video_encoder: frames tensor has no frames");
+}
 
-    const int64_t num_frames = frames.size(0);
-    if (num_frames <= 0) throw std::runtime_error("video_encoder: frames tensor has no frames");
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+bool nvenc_available() { return nvenc_api().ok; }
+
+// ---------------------------------------------------------------------------
+// VideoEncoderSession — streaming encode
+// ---------------------------------------------------------------------------
+//
+// Everything the old one-shot function did in a single stack frame now lives on
+// this object: the session slot, the primary context, the encoder, the single NV12
+// staging surface and its registration, the bitstream ring, and the muxer. The only
+// state that had to become incremental is the frame counter (frameIdx / timestamp /
+// "is this the IDR?"); nothing else was ever derived from the total frame count, so
+// the MP4 index — including the stco offsets patched by the faststart pass — is
+// still built purely from what has actually been written when finish() runs.
+
+struct VideoEncoderSession::Impl {
+    // Four output buffers, submit at most three frames ahead of the lock. With
+    // frameIntervalP = 1 (no B-frames, no lookahead) this only exists to keep the
+    // engine busy while we copy the previous packet out.
+    static constexpr int kNumBitstreamBuffers = 4;
+    static constexpr std::size_t kSubmitAhead = 3;
+
+    VideoEncodeParams p;
+    int device_index = 0;
+    int w = 0;
+    int h = 0;
+    unsigned duration_90k = 0;
+
+    // The stream NVENC's I/O was bound to at init. It cannot be re-bound per call,
+    // so the session owns it for its whole life; submit() orders any other caller
+    // stream against it explicitly.
+    c10::cuda::CUDAStream stream;
+    CUstream cu_stream = nullptr;  // address is handed to nvEncSetIOCudaStreams — must outlive init
+
+    // Construction order == the order NVENC wants these acquired; teardown() undoes
+    // it in reverse.
+    std::unique_ptr<SessionSlot> slot;
+    PrimaryContext primary;
+    std::unique_ptr<Encoder> encoder;
+    std::unique_ptr<PitchedSurface> nv12;
+    std::unique_ptr<RegisteredResource> registered;
+    std::vector<BitstreamBuffer> bitstreams;
+    std::unique_ptr<Muxer> muxer;
+
+    std::deque<int> pending;  // bitstream buffer indices submitted but not yet locked
+    int next_buffer = 0;
+    std::int64_t frame_index = 0;
+    bool initialized = false;
+    bool eos_sent = false;
+    bool finished = false;
+
+    Impl(const VideoEncodeParams& params, int dev);
+    ~Impl();
+
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    void submit(const torch::Tensor& frames);
+    std::vector<std::uint8_t> finish();
+
+private:
+    void encode_one(const void* frame_ptr, int dtype, int layout);
+    void collect_one();
+    void send_eos();
+    // Best-effort release of every NVENC-side resource. Never throws; safe to call
+    // twice; expects the primary context to be current (but survives if it isn't).
+    void teardown() noexcept;
+};
+
+VideoEncoderSession::Impl::Impl(const VideoEncodeParams& params, int dev)
+    : p(params),
+      device_index(dev),
+      w(params.width),
+      h(params.height),
+      stream(at::cuda::getCurrentCUDAStream(dev)),
+      slot(std::make_unique<SessionSlot>()),
+      primary(dev) {
+    const NvencApi& api = nvenc_api();
+
+    cu_stream = reinterpret_cast<CUstream>(stream.stream());
+    duration_90k = static_cast<unsigned>(90000ll * p.fps_den / p.fps_num);
+
+    const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
+    ContextScope ctx_scope(primary.get());
+
+    try {
+        encoder = std::make_unique<Encoder>(primary.get());
+        void* enc = encoder->get();
+
+        // Preset config first, then override only what we care about. P-presets
+        // REQUIRE going through GetEncodePresetConfigEx; a zeroed NV_ENC_CONFIG will
+        // not do.
+        NV_ENC_PRESET_CONFIG preset{};
+        preset.version = NV_ENC_PRESET_CONFIG_VER;
+        preset.presetCfg.version = NV_ENC_CONFIG_VER;
+        nv_check(enc,
+                 api.fn.nvEncGetEncodePresetConfigEx(enc, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P5_GUID,
+                                                     NV_ENC_TUNING_INFO_HIGH_QUALITY, &preset),
+                 "NvEncGetEncodePresetConfigEx");
+
+        NV_ENC_CONFIG cfg = preset.presetCfg;
+        cfg.version = NV_ENC_CONFIG_VER;
+        cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+        // Single IDR at frame 0: these clips are short and always played from the
+        // start, so extra keyframes are pure bitrate.
+        cfg.gopLength = NVENC_INFINITE_GOPLENGTH;
+        // frameIntervalP = 1 means IPPP... with NO B-frames. Deliberate: as soon as
+        // B-frames (frameIntervalP > 1) or lookahead are enabled, nvEncEncodePicture
+        // starts returning NV_ENC_ERR_NEED_MORE_INPUT, which is NOT an error but
+        // "nothing to collect yet". The submit loop below already handles that case
+        // (see the `pending` deque), so enabling B-frames is a one-line change here
+        // plus raising kNumBitstreamBuffers to cover the extra reorder depth.
+        cfg.frameIntervalP = 1;
+
+        NV_ENC_RC_PARAMS& rc = cfg.rcParams;
+        rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        rc.targetQuality = static_cast<uint8_t>(p.cq);
+        rc.targetQualityLSB = 0;
+        rc.averageBitRate = 0;  // let target-quality drive; maxBitRate is just a ceiling
+        {
+            // ~0.25 bit/pixel ceiling, clamped to something sane. This only caps
+            // pathological scenes; targetQuality does the real work.
+            const std::uint64_t pixel_rate = static_cast<std::uint64_t>(w) * h *
+                                             static_cast<std::uint64_t>(p.fps_num) / p.fps_den;
+            std::uint64_t max_br = pixel_rate / 4;
+            max_br = std::clamp<std::uint64_t>(max_br, 2000000ull, 60000000ull);
+            rc.maxBitRate = static_cast<uint32_t>(max_br);
+            // 0 = let NVENC size the VBV itself. A hand-picked buffer here fights the
+            // quality target and produces visible pumping on high-motion frames.
+            rc.vbvBufferSize = 0;
+            rc.vbvInitialDelay = 0;
+        }
+        rc.enableLookahead = 0;  // lookahead also triggers NEED_MORE_INPUT — see above
+        rc.lookaheadDepth = 0;
+        rc.enableAQ = 1;
+
+        NV_ENC_CONFIG_H264& h264 = cfg.encodeCodecConfig.h264Config;
+        h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        h264.outputAUD = 0;      // access unit delimiters add nothing inside MP4
+        h264.repeatSPSPPS = 0;   // SPS/PPS live in the avcC box, not in the samples
+        h264.disableSPSPPS = 0;  // ...but we still need them emitted once, up front
+        h264.outputBufferingPeriodSEI = 0;
+        h264.outputPictureTimingSEI = 0;
+        h264.outputRecoveryPointSEI = 0;
+        h264.outputFramePackingSEI = 0;
+        h264.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
+        h264.chromaFormatIDC = 1;  // 4:2:0
+        h264.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+        h264.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+        h264.sliceMode = 3;      // "slices per picture"
+        h264.sliceModeData = 1;  // exactly one — keeps one NAL == one MP4 sample
+
+        // VUI must describe the pixels our kernel actually produced: BT.709
+        // primaries, BT.709 transfer, BT.709 matrix, LIMITED range. Get this wrong
+        // (or omit it) and players guess BT.601, which is the washed-out/greenish-
+        // skin failure.
+        NV_ENC_CONFIG_H264_VUI_PARAMETERS& vui = h264.h264VUIParameters;
+        vui.videoSignalTypePresentFlag = 1;
+        vui.videoFullRangeFlag = 0;  // limited (studio) range
+        vui.colourDescriptionPresentFlag = 1;
+        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;                  // 1
+        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;  // 1
+        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;                       // 1
+        vui.timingInfoPresentFlag = 1;
+        vui.numUnitInTicks = static_cast<uint32_t>(p.fps_den);
+        vui.timeScale = static_cast<uint32_t>(2 * p.fps_num);  // H.264 ticks are half-frames
+
+        NV_ENC_INITIALIZE_PARAMS init{};
+        init.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        init.encodeGUID = NV_ENC_CODEC_H264_GUID;
+        init.presetGUID = NV_ENC_PRESET_P5_GUID;
+        init.encodeWidth = static_cast<uint32_t>(w);
+        init.encodeHeight = static_cast<uint32_t>(h);
+        init.darWidth = static_cast<uint32_t>(w);
+        init.darHeight = static_cast<uint32_t>(h);
+        init.frameRateNum = static_cast<uint32_t>(p.fps_num);
+        init.frameRateDen = static_cast<uint32_t>(p.fps_den);
+        // Async encode is a Windows-only feature (it needs Win32 events). On Linux
+        // the driver rejects enableEncodeAsync=1; we use blocking nvEncLockBitstream
+        // and keep the engine busy by submitting ahead of the lock instead.
+        init.enableEncodeAsync = 0;
+        init.enablePTD = 1;  // let NVENC decide picture types
+        init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
+        init.encodeConfig = &cfg;
+
+        nv_check(enc, api.fn.nvEncInitializeEncoder(enc, &init), "NvEncInitializeEncoder");
+        initialized = true;
+
+        // Bind NVENC's input/output work to the same CUDA stream the conversion
+        // kernel runs on. This is what makes the single shared NV12 surface safe: the
+        // driver's copy out of our surface is enqueued on this stream, so the NEXT
+        // frame's conversion kernel (also on this stream) cannot start until that copy
+        // is done. No manual cudaStreamSynchronize anywhere in the hot loop.
+        nv_check(enc, api.fn.nvEncSetIOCudaStreams(enc, reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream),
+                                                   reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream)),
+                 "NvEncSetIOCudaStreams");
+
+        nv12 = std::make_unique<PitchedSurface>(w, h);
+        registered = std::make_unique<RegisteredResource>(enc, nv12->ptr(), nv12->pitch(), w, h);
+
+        bitstreams.reserve(kNumBitstreamBuffers);
+        for (int i = 0; i < kNumBitstreamBuffers; ++i) bitstreams.emplace_back(enc);
+
+        muxer = std::make_unique<Muxer>(w, h);
+    } catch (...) {
+        // Unwind while the primary context is still pushed, so the NVENC destroy
+        // calls run in the context they were created in.
+        teardown();
+        throw;
+    }
+
+    spdlog::debug("nvenc: session opened {}x{} @ {}/{} fps (cq {}) on cuda:{}", w, h, p.fps_num, p.fps_den,
+                  p.cq, device_index);
+}
+
+VideoEncoderSession::Impl::~Impl() {
+    // MUST NOT THROW. A destructor that throws during stack unwinding gives
+    // std::terminate with no exception text and no core — an undiagnosable crash.
+    // Everything here is swallow-and-log.
+    try {
+        if (!finished && encoder) {
+            spdlog::warn("nvenc: session destroyed without finish() after {} frame(s) — discarding",
+                         frame_index);
+        }
+        const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
+        ContextScope ctx_scope(primary.get());
+        teardown();
+    } catch (const std::exception& e) {
+        spdlog::error("video_encoder: swallowed exception tearing down NVENC session: {}", e.what());
+    } catch (...) {
+        spdlog::error("video_encoder: swallowed unknown exception tearing down NVENC session");
+    }
+    // If the context push itself failed we still have to let the resources go; the
+    // primary context is normally current anyway (torch put it there).
+    teardown();
+}
+
+void VideoEncoderSession::Impl::teardown() noexcept {
+    try {
+        if (encoder && initialized) {
+            send_eos();
+            // Drain anything NVENC still holds so it is not left with locked output.
+            while (!pending.empty()) {
+                const int idx = pending.front();
+                pending.pop_front();
+                if (idx < 0 || idx >= static_cast<int>(bitstreams.size())) continue;
+                NV_ENC_LOCK_BITSTREAM lock{};
+                lock.version = NV_ENC_LOCK_BITSTREAM_VER;
+                lock.outputBitstream = bitstreams[idx].get();
+                lock.doNotWait = 0;
+                if (nvenc_api().fn.nvEncLockBitstream(encoder->get(), &lock) == NV_ENC_SUCCESS) {
+                    nvenc_api().fn.nvEncUnlockBitstream(encoder->get(), lock.outputBitstream);
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        spdlog::error("video_encoder: swallowed exception flushing NVENC on teardown: {}", e.what());
+    } catch (...) {
+        spdlog::error("video_encoder: swallowed unknown exception flushing NVENC on teardown");
+    }
+
+    pending.clear();
+    // Reverse of construction order.
+    muxer.reset();
+    bitstreams.clear();
+    registered.reset();
+    nv12.reset();
+    encoder.reset();
+    initialized = false;
+    // Hand the NVENC session slot back as early as we can — other producers queue
+    // on it. (The primary-context reference is cheap and goes with the object.)
+    slot.reset();
+}
+
+void VideoEncoderSession::Impl::send_eos() {
+    if (eos_sent || !encoder || !initialized) return;
+    eos_sent = true;  // set first: one attempt only, even if this throws
+    // Without EOS the encoder keeps its trailing frames and they are silently
+    // dropped — a classic "my video is one frame short" bug.
+    NV_ENC_PIC_PARAMS eos{};
+    eos.version = NV_ENC_PIC_PARAMS_VER;
+    eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+    // inputBuffer/outputBitstream/completionEvent must all be null for EOS.
+    nv_check(encoder->get(), nvenc_api().fn.nvEncEncodePicture(encoder->get(), &eos), "NvEncEncodePicture(EOS)");
+}
+
+// Pull one finished packet out of NVENC and push its NALs into the muxer.
+void VideoEncoderSession::Impl::collect_one() {
+    void* enc = encoder->get();
+    const int idx = pending.front();
+    pending.pop_front();
+
+    NV_ENC_LOCK_BITSTREAM lock{};
+    lock.version = NV_ENC_LOCK_BITSTREAM_VER;
+    lock.outputBitstream = bitstreams[idx].get();
+    lock.doNotWait = 0;  // blocking: no async/event path on Linux
+    nv_check(enc, nvenc_api().fn.nvEncLockBitstream(enc, &lock), "NvEncLockBitstream");
+
+    try {
+        const auto* bytes = static_cast<const std::uint8_t*>(lock.bitstreamBufferPtr);
+        const std::size_t len = lock.bitstreamSizeInBytes;
+        const std::vector<std::size_t> starts = find_start_codes(bytes, len);
+        for (std::size_t i = 0; i < starts.size(); ++i) {
+            const std::size_t begin = starts[i];
+            const std::size_t end = (i + 1 < starts.size()) ? starts[i + 1] : len;
+            // NAL header byte sits right after the (3- or 4-byte) start code.
+            std::size_t payload = begin;
+            while (payload + 3 <= end &&
+                   !(bytes[payload] == 0 && bytes[payload + 1] == 0 && bytes[payload + 2] == 1)) {
+                ++payload;
+            }
+            payload += 3;
+            if (payload >= end) continue;
+            const int nal_type = bytes[payload] & 0x1f;
+            // Drop SEI (6), AUD (9) and filler (12). minimp4 would turn an SEI into
+            // its own MP4 sample, which silently doubles the frame count and halves
+            // the playback speed.
+            if (nal_type == 6 || nal_type == 9 || nal_type == 12) continue;
+            muxer->write_nal(bytes + begin, static_cast<int>(end - begin), duration_90k);
+        }
+    } catch (...) {
+        nvenc_api().fn.nvEncUnlockBitstream(enc, lock.outputBitstream);
+        throw;
+    }
+    nv_check(enc, nvenc_api().fn.nvEncUnlockBitstream(enc, lock.outputBitstream), "NvEncUnlockBitstream");
+}
+
+// Convert one frame into the shared NV12 surface and hand it to NVENC. Caller must
+// already hold the device guard and the context scope.
+void VideoEncoderSession::Impl::encode_one(const void* frame_ptr, int dtype, int layout) {
+    void* enc = encoder->get();
+
+    const int cuda_err = rgb_to_nv12_launch(frame_ptr, dtype, layout, w, h,
+                                            reinterpret_cast<void*>(static_cast<std::uintptr_t>(nv12->ptr())),
+                                            nv12->pitch(), reinterpret_cast<cudaStream_t>(cu_stream));
+    if (cuda_err != 0) {
+        throw std::runtime_error("video_encoder: rgb_to_nv12 launch failed: " +
+                                 std::string(cudaGetErrorString(static_cast<cudaError_t>(cuda_err))));
+    }
+
+    // Never run out of output buffers, and cap how far ahead we submit.
+    while (pending.size() >= std::min<std::size_t>(kSubmitAhead, kNumBitstreamBuffers - 1)) {
+        collect_one();
+    }
+
+    const int idx = next_buffer;
+    next_buffer = (next_buffer + 1) % kNumBitstreamBuffers;
+
+    MappedResource mapped(enc, registered->get());
+
+    NV_ENC_PIC_PARAMS pic{};
+    pic.version = NV_ENC_PIC_PARAMS_VER;
+    pic.inputWidth = static_cast<uint32_t>(w);
+    pic.inputHeight = static_cast<uint32_t>(h);
+    pic.inputPitch = static_cast<uint32_t>(nv12->pitch());
+    pic.inputBuffer = mapped.get();
+    pic.bufferFmt = mapped.format();
+    pic.outputBitstream = bitstreams[idx].get();
+    pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+    pic.frameIdx = static_cast<uint32_t>(frame_index);
+    pic.inputTimeStamp = static_cast<uint64_t>(frame_index);
+    pic.inputDuration = 1;
+    if (frame_index == 0) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+
+    const NVENCSTATUS st = nvenc_api().fn.nvEncEncodePicture(enc, &pic);
+    if (st == NV_ENC_SUCCESS || st == NV_ENC_ERR_NEED_MORE_INPUT) {
+        // NEED_MORE_INPUT is NOT an error: the encoder is buffering for reordering
+        // (B-frames or lookahead) and has no packet for us yet. The output buffer
+        // stays reserved and will be filled once a later submission succeeds.
+        pending.push_back(idx);
+    } else {
+        nv_check(enc, st, "NvEncEncodePicture");
+    }
+
+    ++frame_index;
+}
+
+void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
+    if (finished) throw std::runtime_error("video_encoder: submit() called after finish()");
+    if (!encoder) throw std::runtime_error("video_encoder: submit() on a torn-down session");
+
+    int layout = kLayoutNHWC;
+    int64_t fh = 0, fw = 0;
+    inspect_frames(frames, layout, fh, fw);
+
+    if (static_cast<int>(fw) != w || static_cast<int>(fh) != h) {
+        throw std::runtime_error("video_encoder: submitted frames are " + std::to_string(fw) + "x" +
+                                 std::to_string(fh) + " but the session was opened at " + std::to_string(w) +
+                                 "x" + std::to_string(h));
+    }
+    if (frames.device().index() != device_index) {
+        throw std::runtime_error("video_encoder: submitted frames live on cuda:" +
+                                 std::to_string(static_cast<int>(frames.device().index())) +
+                                 " but the session encodes on cuda:" + std::to_string(device_index) +
+                                 " (moving them would put pixels on the PCIe bus, which this encoder exists "
+                                 "to avoid)");
+    }
+
+    const int dtype = dtype_code(frames);
+    const torch::Tensor src = frames.contiguous();
+    const int64_t count = src.size(0);
+
+    const c10::cuda::CUDAGuard device_guard(src.device());
+    ContextScope ctx_scope(primary.get());
+
+    // NVENC's I/O streams were bound once, at init, to whatever stream was current
+    // then; they cannot be re-bound per call. If the caller produced these frames on
+    // a different stream, order the two explicitly instead of racing.
+    const c10::cuda::CUDAStream current = at::cuda::getCurrentCUDAStream(device_index);
+    if (current.stream() != stream.stream()) {
+        at::cuda::CUDAEvent ready;
+        ready.record(current);
+        ready.block(stream);
+    }
+    // The caching allocator frees a block on its ALLOCATING stream. We read it on the
+    // session stream, so tell the allocator that — otherwise the caller dropping the
+    // chunk right after submit() can hand this memory to someone else while the
+    // conversion kernel is still reading it.
+    c10::cuda::CUDACachingAllocator::recordStream(src.storage().data_ptr(), stream);
+
+    const std::size_t elem_size = src.element_size();
+    const std::size_t frame_elems = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3u;
+    const auto* base = static_cast<const std::uint8_t*>(src.data_ptr());
+
+    for (int64_t i = 0; i < count; ++i) {
+        encode_one(base + static_cast<std::size_t>(i) * frame_elems * elem_size, dtype, layout);
+    }
+}
+
+std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
+    if (finished) throw std::runtime_error("video_encoder: finish() called twice on the same session");
+    if (!encoder || !muxer) throw std::runtime_error("video_encoder: finish() on a torn-down session");
+    if (frame_index == 0) throw std::runtime_error("video_encoder: finish() with no frames submitted");
+
+    std::vector<std::uint8_t> mp4;
+    {
+        const c10::cuda::CUDAGuard device_guard(static_cast<c10::DeviceIndex>(device_index));
+        ContextScope ctx_scope(primary.get());
+
+        send_eos();
+        while (!pending.empty()) collect_one();
+
+        mp4 = muxer->finish();
+        finished = true;
+        // Nothing below touches the GPU; release the session slot and the encoder now
+        // rather than at destruction.
+        teardown();
+    }
+
+    // moov currently trails mdat; relocate it and fix the absolute chunk offsets. The
+    // sample count only became known a few lines ago, which is fine: this pass reads
+    // the tables minimp4 actually wrote.
+    std::vector<std::uint8_t> out = make_faststart(mp4);
+
+    spdlog::debug("nvenc: encoded {} frames {}x{} @ {}/{} fps -> {} bytes ({} KiB)", frame_index, w, h,
+                  p.fps_num, p.fps_den, out.size(), out.size() / 1024);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// VideoEncoderSession — public shell
+// ---------------------------------------------------------------------------
+
+VideoEncoderSession::VideoEncoderSession(const VideoEncodeParams& p, int device_index) {
+    // Validate before Impl's member initialisers run, so a bad request never even
+    // takes an NVENC session slot.
+    const NvencApi& api = nvenc_api();
+    if (!api.ok) {
+        throw std::runtime_error("video_encoder: NVENC unavailable — " +
+                                 (api.why.empty() ? std::string("unknown reason") : api.why));
+    }
+    if (device_index < 0 || device_index >= static_cast<int>(c10::cuda::device_count())) {
+        throw std::runtime_error("video_encoder: invalid CUDA device index " + std::to_string(device_index));
+    }
+    if (p.width <= 0 || p.height <= 0) {
+        throw std::runtime_error("video_encoder: a streaming session needs params.width/height up front "
+                                 "(no frames exist yet to infer them from)");
+    }
+    // 4:2:0 chroma subsampling: a 2x2 luma quad must always be whole.
+    if ((p.width & 1) || (p.height & 1)) {
+        throw std::runtime_error("video_encoder: width and height must both be even for H.264 4:2:0 (got " +
+                                 std::to_string(p.width) + "x" + std::to_string(p.height) + ")");
+    }
+    if (p.fps_num <= 0 || p.fps_den <= 0) {
+        throw std::runtime_error("video_encoder: fps_num and fps_den must both be positive");
+    }
+    if (p.cq < 0 || p.cq > 51) {
+        throw std::runtime_error("video_encoder: cq must be in [0,51], got " + std::to_string(p.cq));
+    }
+
+    impl_ = std::make_unique<Impl>(p, device_index);
+}
+
+VideoEncoderSession::~VideoEncoderSession() {
+    // ~Impl already swallows everything; this is the second belt.
+    try {
+        impl_.reset();
+    } catch (const std::exception& e) {
+        spdlog::error("video_encoder: swallowed exception destroying encoder session: {}", e.what());
+    } catch (...) {
+        spdlog::error("video_encoder: swallowed unknown exception destroying encoder session");
+    }
+}
+
+VideoEncoderSession::VideoEncoderSession(VideoEncoderSession&&) noexcept = default;
+VideoEncoderSession& VideoEncoderSession::operator=(VideoEncoderSession&&) noexcept = default;
+
+void VideoEncoderSession::submit(const torch::Tensor& frames) {
+    if (!impl_) throw std::runtime_error("video_encoder: submit() on a moved-from session");
+    impl_->submit(frames);
+}
+
+std::vector<std::uint8_t> VideoEncoderSession::finish() {
+    if (!impl_) throw std::runtime_error("video_encoder: finish() on a moved-from session");
+    return impl_->finish();
+}
+
+std::int64_t VideoEncoderSession::frames_submitted() const noexcept {
+    return impl_ ? impl_->frame_index : 0;
+}
+
+// ---------------------------------------------------------------------------
+// One-shot convenience wrapper
+// ---------------------------------------------------------------------------
+
+std::vector<std::uint8_t> encode_video_h264(const torch::Tensor& frames, const VideoEncodeParams& p) {
+    int layout = kLayoutNHWC;
+    int64_t height = 0, width = 0;
+    inspect_frames(frames, layout, height, width);
 
     if (p.width > 0 && p.width != static_cast<int>(width)) {
         throw std::runtime_error("video_encoder: params.width " + std::to_string(p.width) +
@@ -789,272 +1309,14 @@ std::vector<std::uint8_t> encode_video_h264(const torch::Tensor& frames, const V
         throw std::runtime_error("video_encoder: params.height " + std::to_string(p.height) +
                                  " != tensor height " + std::to_string(height));
     }
-    // 4:2:0 chroma subsampling: a 2x2 luma quad must always be whole.
-    if ((width & 1) || (height & 1)) {
-        throw std::runtime_error("video_encoder: width and height must both be even for H.264 4:2:0 (got " +
-                                 std::to_string(width) + "x" + std::to_string(height) + ")");
-    }
-    if (p.fps_num <= 0 || p.fps_den <= 0) {
-        throw std::runtime_error("video_encoder: fps_num and fps_den must both be positive");
-    }
-    if (p.cq < 0 || p.cq > 51) {
-        throw std::runtime_error("video_encoder: cq must be in [0,51], got " + std::to_string(p.cq));
-    }
 
-    const int dtype = dtype_code(frames);
-    const torch::Tensor src = frames.contiguous();
-    const int w = static_cast<int>(width);
-    const int h = static_cast<int>(height);
-    const int device_index = src.device().index();
+    VideoEncodeParams q = p;
+    q.width = static_cast<int>(width);
+    q.height = static_cast<int>(height);
 
-    // Keep everything (kernel launch, driver allocs, NVENC) on the tensor's device.
-    const c10::cuda::CUDAGuard device_guard(src.device());
-    CUstream cu_stream = reinterpret_cast<CUstream>(at::cuda::getCurrentCUDAStream(device_index).stream());
-
-    // ---- session setup ----------------------------------------------------
-    // Declaration order == construction order; destruction runs in reverse, which
-    // is exactly the teardown order NVENC wants (buffers -> resource -> surface ->
-    // encoder -> context -> session slot). A throw at any point unwinds cleanly.
-    SessionSlot slot;
-    PrimaryContext primary(device_index);
-    ContextScope ctx_scope(primary.get());
-    Encoder encoder(primary.get());
-    void* enc = encoder.get();
-
-    // Preset config first, then override only what we care about. P-presets REQUIRE
-    // going through GetEncodePresetConfigEx; a zeroed NV_ENC_CONFIG will not do.
-    NV_ENC_PRESET_CONFIG preset{};
-    preset.version = NV_ENC_PRESET_CONFIG_VER;
-    preset.presetCfg.version = NV_ENC_CONFIG_VER;
-    nv_check(enc,
-             api.fn.nvEncGetEncodePresetConfigEx(enc, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P5_GUID,
-                                                 NV_ENC_TUNING_INFO_HIGH_QUALITY, &preset),
-             "NvEncGetEncodePresetConfigEx");
-
-    NV_ENC_CONFIG cfg = preset.presetCfg;
-    cfg.version = NV_ENC_CONFIG_VER;
-    cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
-    // Single IDR at frame 0: these clips are short and always played from the
-    // start, so extra keyframes are pure bitrate.
-    cfg.gopLength = NVENC_INFINITE_GOPLENGTH;
-    // frameIntervalP = 1 means IPPP... with NO B-frames. Deliberate: as soon as
-    // B-frames (frameIntervalP > 1) or lookahead are enabled, nvEncEncodePicture
-    // starts returning NV_ENC_ERR_NEED_MORE_INPUT, which is NOT an error but
-    // "nothing to collect yet". The submit loop below already handles that case
-    // (see the `pending` deque), so enabling B-frames is a one-line change here
-    // plus raising kNumBitstreamBuffers to cover the extra reorder depth.
-    cfg.frameIntervalP = 1;
-
-    NV_ENC_RC_PARAMS& rc = cfg.rcParams;
-    rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-    rc.targetQuality = static_cast<uint8_t>(p.cq);
-    rc.targetQualityLSB = 0;
-    rc.averageBitRate = 0;  // let target-quality drive; maxBitRate is just a ceiling
-    {
-        // ~0.25 bit/pixel ceiling, clamped to something sane. This only caps
-        // pathological scenes; targetQuality does the real work.
-        const std::uint64_t pixel_rate = static_cast<std::uint64_t>(w) * h *
-                                         static_cast<std::uint64_t>(p.fps_num) / p.fps_den;
-        std::uint64_t max_br = pixel_rate / 4;
-        max_br = std::clamp<std::uint64_t>(max_br, 2000000ull, 60000000ull);
-        rc.maxBitRate = static_cast<uint32_t>(max_br);
-        // 0 = let NVENC size the VBV itself. A hand-picked buffer here fights the
-        // quality target and produces visible pumping on high-motion frames.
-        rc.vbvBufferSize = 0;
-        rc.vbvInitialDelay = 0;
-    }
-    rc.enableLookahead = 0;  // lookahead also triggers NEED_MORE_INPUT — see above
-    rc.lookaheadDepth = 0;
-    rc.enableAQ = 1;
-
-    NV_ENC_CONFIG_H264& h264 = cfg.encodeCodecConfig.h264Config;
-    h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-    h264.outputAUD = 0;      // access unit delimiters add nothing inside MP4
-    h264.repeatSPSPPS = 0;   // SPS/PPS live in the avcC box, not in the samples
-    h264.disableSPSPPS = 0;  // ...but we still need them emitted once, up front
-    h264.outputBufferingPeriodSEI = 0;
-    h264.outputPictureTimingSEI = 0;
-    h264.outputRecoveryPointSEI = 0;
-    h264.outputFramePackingSEI = 0;
-    h264.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
-    h264.chromaFormatIDC = 1;  // 4:2:0
-    h264.inputBitDepth = NV_ENC_BIT_DEPTH_8;
-    h264.outputBitDepth = NV_ENC_BIT_DEPTH_8;
-    h264.sliceMode = 3;      // "slices per picture"
-    h264.sliceModeData = 1;  // exactly one — keeps one NAL == one MP4 sample
-
-    // VUI must describe the pixels our kernel actually produced: BT.709 primaries,
-    // BT.709 transfer, BT.709 matrix, LIMITED range. Get this wrong (or omit it)
-    // and players guess BT.601, which is the washed-out/greenish-skin failure.
-    NV_ENC_CONFIG_H264_VUI_PARAMETERS& vui = h264.h264VUIParameters;
-    vui.videoSignalTypePresentFlag = 1;
-    vui.videoFullRangeFlag = 0;  // limited (studio) range
-    vui.colourDescriptionPresentFlag = 1;
-    vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;                  // 1
-    vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;  // 1
-    vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;                       // 1
-    vui.timingInfoPresentFlag = 1;
-    vui.numUnitInTicks = static_cast<uint32_t>(p.fps_den);
-    vui.timeScale = static_cast<uint32_t>(2 * p.fps_num);  // H.264 ticks are half-frames
-
-    NV_ENC_INITIALIZE_PARAMS init{};
-    init.version = NV_ENC_INITIALIZE_PARAMS_VER;
-    init.encodeGUID = NV_ENC_CODEC_H264_GUID;
-    init.presetGUID = NV_ENC_PRESET_P5_GUID;
-    init.encodeWidth = static_cast<uint32_t>(w);
-    init.encodeHeight = static_cast<uint32_t>(h);
-    init.darWidth = static_cast<uint32_t>(w);
-    init.darHeight = static_cast<uint32_t>(h);
-    init.frameRateNum = static_cast<uint32_t>(p.fps_num);
-    init.frameRateDen = static_cast<uint32_t>(p.fps_den);
-    // Async encode is a Windows-only feature (it needs Win32 events). On Linux the
-    // driver rejects enableEncodeAsync=1; we use blocking nvEncLockBitstream and
-    // keep the engine busy by submitting ahead of the lock instead.
-    init.enableEncodeAsync = 0;
-    init.enablePTD = 1;  // let NVENC decide picture types
-    init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
-    init.encodeConfig = &cfg;
-
-    nv_check(enc, api.fn.nvEncInitializeEncoder(enc, &init), "NvEncInitializeEncoder");
-
-    // Bind NVENC's input/output work to the same CUDA stream the conversion kernel
-    // runs on. This is what makes the single shared NV12 surface safe: the driver's
-    // copy out of our surface is enqueued on this stream, so the NEXT frame's
-    // conversion kernel (also on this stream) cannot start until that copy is done.
-    // No manual cudaStreamSynchronize anywhere in the hot loop.
-    nv_check(enc, api.fn.nvEncSetIOCudaStreams(enc, reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream),
-                                               reinterpret_cast<NV_ENC_CUSTREAM_PTR>(&cu_stream)),
-             "NvEncSetIOCudaStreams");
-
-    PitchedSurface nv12(w, h);
-    RegisteredResource registered(enc, nv12.ptr(), nv12.pitch(), w, h);
-
-    constexpr int kNumBitstreamBuffers = 4;
-    // Submit up to this many frames before blocking on a lock, so the encoder
-    // always has work queued while we are copying the previous packet out.
-    constexpr std::size_t kSubmitAhead = 3;
-    std::vector<BitstreamBuffer> bitstreams;
-    bitstreams.reserve(kNumBitstreamBuffers);
-    for (int i = 0; i < kNumBitstreamBuffers; ++i) bitstreams.emplace_back(enc);
-
-    // ---- mux + encode loop ------------------------------------------------
-    Muxer muxer(w, h);
-    const unsigned duration_90k =
-        static_cast<unsigned>(90000ll * p.fps_den / p.fps_num);
-
-    const std::size_t elem_size = src.element_size();
-    const std::size_t frame_elems = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3u;
-    const auto* base = static_cast<const std::uint8_t*>(src.data_ptr());
-
-    std::deque<int> pending;  // bitstream buffer indices submitted but not yet locked
-    int next_buffer = 0;
-
-    // Pull one finished packet out of NVENC and push its NALs into the muxer.
-    auto collect_one = [&]() {
-        const int idx = pending.front();
-        pending.pop_front();
-
-        NV_ENC_LOCK_BITSTREAM lock{};
-        lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-        lock.outputBitstream = bitstreams[idx].get();
-        lock.doNotWait = 0;  // blocking: no async/event path on Linux
-        nv_check(enc, api.fn.nvEncLockBitstream(enc, &lock), "NvEncLockBitstream");
-
-        try {
-            const auto* bytes = static_cast<const std::uint8_t*>(lock.bitstreamBufferPtr);
-            const std::size_t len = lock.bitstreamSizeInBytes;
-            const std::vector<std::size_t> starts = find_start_codes(bytes, len);
-            for (std::size_t i = 0; i < starts.size(); ++i) {
-                const std::size_t begin = starts[i];
-                const std::size_t end = (i + 1 < starts.size()) ? starts[i + 1] : len;
-                // NAL header byte sits right after the (3- or 4-byte) start code.
-                std::size_t payload = begin;
-                while (payload + 3 <= end && !(bytes[payload] == 0 && bytes[payload + 1] == 0 &&
-                                               bytes[payload + 2] == 1)) {
-                    ++payload;
-                }
-                payload += 3;
-                if (payload >= end) continue;
-                const int nal_type = bytes[payload] & 0x1f;
-                // Drop SEI (6), AUD (9) and filler (12). minimp4 would turn an SEI
-                // into its own MP4 sample, which silently doubles the frame count
-                // and halves the playback speed.
-                if (nal_type == 6 || nal_type == 9 || nal_type == 12) continue;
-                muxer.write_nal(bytes + begin, static_cast<int>(end - begin), duration_90k);
-            }
-        } catch (...) {
-            api.fn.nvEncUnlockBitstream(enc, lock.outputBitstream);
-            throw;
-        }
-        nv_check(enc, api.fn.nvEncUnlockBitstream(enc, lock.outputBitstream), "NvEncUnlockBitstream");
-    };
-
-    for (int64_t t = 0; t < num_frames; ++t) {
-        // Colour-convert frame t straight into the registered NV12 surface.
-        const void* frame_ptr = base + static_cast<std::size_t>(t) * frame_elems * elem_size;
-        const int cuda_err = rgb_to_nv12_launch(frame_ptr, dtype, layout, w, h,
-                                                reinterpret_cast<void*>(static_cast<std::uintptr_t>(nv12.ptr())),
-                                                nv12.pitch(), reinterpret_cast<cudaStream_t>(cu_stream));
-        if (cuda_err != 0) {
-            throw std::runtime_error("video_encoder: rgb_to_nv12 launch failed: " +
-                                     std::string(cudaGetErrorString(static_cast<cudaError_t>(cuda_err))));
-        }
-
-        // Never run out of output buffers, and cap how far ahead we submit.
-        while (pending.size() >= std::min<std::size_t>(kSubmitAhead, kNumBitstreamBuffers - 1)) {
-            collect_one();
-        }
-
-        const int idx = next_buffer;
-        next_buffer = (next_buffer + 1) % kNumBitstreamBuffers;
-
-        MappedResource mapped(enc, registered.get());
-
-        NV_ENC_PIC_PARAMS pic{};
-        pic.version = NV_ENC_PIC_PARAMS_VER;
-        pic.inputWidth = static_cast<uint32_t>(w);
-        pic.inputHeight = static_cast<uint32_t>(h);
-        pic.inputPitch = static_cast<uint32_t>(nv12.pitch());
-        pic.inputBuffer = mapped.get();
-        pic.bufferFmt = mapped.format();
-        pic.outputBitstream = bitstreams[idx].get();
-        pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-        pic.frameIdx = static_cast<uint32_t>(t);
-        pic.inputTimeStamp = static_cast<uint64_t>(t);
-        pic.inputDuration = 1;
-        if (t == 0) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
-
-        const NVENCSTATUS st = api.fn.nvEncEncodePicture(enc, &pic);
-        if (st == NV_ENC_SUCCESS) {
-            pending.push_back(idx);
-        } else if (st == NV_ENC_ERR_NEED_MORE_INPUT) {
-            // NOT an error: the encoder is buffering for reordering (B-frames or
-            // lookahead) and has no packet for us yet. The output buffer stays
-            // reserved and will be filled once a later submission succeeds.
-            pending.push_back(idx);
-        } else {
-            nv_check(enc, st, "NvEncEncodePicture");
-        }
-    }
-
-    // End of stream. Without this the encoder keeps its trailing frames and they
-    // are silently dropped — a classic "my video is one frame short" bug.
-    {
-        NV_ENC_PIC_PARAMS eos{};
-        eos.version = NV_ENC_PIC_PARAMS_VER;
-        eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-        // inputBuffer/outputBitstream/completionEvent must all be null for EOS.
-        nv_check(enc, api.fn.nvEncEncodePicture(enc, &eos), "NvEncEncodePicture(EOS)");
-    }
-
-    while (!pending.empty()) collect_one();
-
-    std::vector<std::uint8_t> mp4 = muxer.finish();
-    std::vector<std::uint8_t> out = make_faststart(mp4);
-
-    spdlog::debug("nvenc: encoded {} frames {}x{} @ {}/{} fps -> {} bytes ({} KiB)",
-                  num_frames, w, h, p.fps_num, p.fps_den, out.size(), out.size() / 1024);
-    return out;
+    VideoEncoderSession session(q, static_cast<int>(frames.device().index()));
+    session.submit(frames);
+    return session.finish();
 }
 
 }  // namespace foxburrow

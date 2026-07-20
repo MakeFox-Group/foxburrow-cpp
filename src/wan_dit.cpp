@@ -1,6 +1,7 @@
 #include "foxburrow/wan_dit.hpp"
 
 #include "foxburrow/dit_common.hpp"
+#include "foxburrow/sage_attention.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -110,15 +111,36 @@ torch::Tensor WanDiTImpl::build_rope(int64_t F, int64_t Hp, int64_t Wp, torch::D
 // ---------------------------------------------------------------------------
 namespace {
 
-// [B, L, H*D] -> SDPA -> [B, L, H*D]
+// [B, L, H*D] -> attention -> [B, L, H*D]
+//
+// Wan's self-attention is dense and unmasked over all F*Hp*Wp tokens, which at
+// 1280x704x121f is 27280 of them — so this is the hottest thing in the model and
+// the one place a better kernel pays for itself. SageAttention (INT8 QK / FP8 PV,
+// already in this tree for the Cosmos DiT) applies directly: it wants exactly the
+// [B,H,L,D] layout built below, head_dim 128 matches its supported set, and Wan
+// needs no mask. Cross-attention qualifies too — the umT5 context is zero-padded
+// and attended in full rather than masked.
+//
+// It is quantized, so it is a knob rather than the default: `use_sage` off keeps
+// bit-for-bit SDPA behaviour.
 torch::Tensor attend(const torch::Tensor& q, const torch::Tensor& k,
-                     const torch::Tensor& v, int heads) {
+                     const torch::Tensor& v, int heads, bool use_sage) {
     const auto b = q.size(0), lq = q.size(1), lk = k.size(1);
     const auto d = q.size(2) / heads;
     auto qh = q.view({b, lq, heads, d}).transpose(1, 2);   // [B,H,Lq,D]
     auto kh = k.view({b, lk, heads, d}).transpose(1, 2);
     auto vh = v.view({b, lk, heads, d}).transpose(1, 2);
-    auto o  = at::scaled_dot_product_attention(qh, kh, vh);
+
+    torch::Tensor o;
+    // The kernel requires a contiguous last dim and head_dim in {64,128}; the
+    // transpose above leaves D contiguous, but be explicit rather than assume.
+    if (use_sage && (d == 64 || d == 128) &&
+        (qh.scalar_type() == torch::kHalf || qh.scalar_type() == torch::kBFloat16)) {
+        o = sage_attn_fp8(qh.contiguous(), kh.contiguous(), vh.contiguous(),
+                          /*is_causal=*/false);
+    } else {
+        o = at::scaled_dot_product_attention(qh, kh, vh);
+    }
     return o.transpose(1, 2).reshape({b, lq, heads * d});
 }
 
@@ -155,7 +177,7 @@ torch::Tensor WanDiTSelfAttnImpl::forward(const torch::Tensor& x, const torch::T
     auto qh = apply_rope1(norm_q->forward(q->forward(x)).view({b, s, n, d}), freqs);
     auto kh = apply_rope1(norm_k->forward(k->forward(x)).view({b, s, n, d}), freqs);
     auto out = attend(qh.reshape({b, s, n * d}), kh.reshape({b, s, n * d}),
-                      v->forward(x).view({b, s, n * d}), cfg_.num_heads);
+                      v->forward(x).view({b, s, n * d}), cfg_.num_heads, cfg_.use_sage);
     return o->forward(out);
 }
 
@@ -176,7 +198,7 @@ torch::Tensor WanDiTCrossAttnImpl::forward(const torch::Tensor& x, const torch::
     auto qq = norm_q->forward(q->forward(x));
     auto kk = norm_k->forward(k->forward(context));
     auto vv = v->forward(context);
-    return o->forward(attend(qq, kk, vv, cfg_.num_heads));
+    return o->forward(attend(qq, kk, vv, cfg_.num_heads, cfg_.use_sage));
 }
 
 // ---------------------------------------------------------------------------
@@ -215,9 +237,38 @@ torch::Tensor WanDiTBlockImpl::forward(const torch::Tensor& x_in, const torch::T
 
     auto h = torch::addcmul(repeat_e(e[3], x), layer_norm_no_affine(x, cfg_.eps),
                             1 + repeat_e(e[4], x));
-    h = ffn2->forward(torch::gelu(ffn0->forward(h), "tanh"));
+    h = ffn_forward(h);
     x = torch::addcmul(x, h, repeat_e(e[5], x));
     return x;
+}
+
+// The FFN is the single largest transient in the model: ffn0 widens 3072 ->
+// 14336, so at 1280x704x121f (27280 tokens) that intermediate is 782 MiB, and
+// gelu produces a second one. 1.5 GiB live, per block, purely to be consumed
+// immediately.
+//
+// The FFN is POINTWISE across tokens, so evaluating it in token slices is
+// mathematically EXACT — not an approximation, not a quality trade. Only the
+// [L, 3072] result has to be held in full. Measured: this is what brings
+// 1280x704x121f sampling inside a 12 GiB card, where it previously died trying
+// to allocate 1.46 GiB with 961 MiB free.
+//
+// The cost is a few extra kernel launches and one copy into the output buffer
+// per slice, which is noise next to a 3072x14336 GEMM.
+torch::Tensor WanDiTBlockImpl::ffn_forward(const torch::Tensor& h) {
+    const int64_t L = h.size(1);
+    const int64_t chunk = cfg_.ffn_chunk_tokens;
+    if (chunk <= 0 || L <= chunk)
+        return ffn2->forward(torch::gelu(ffn0->forward(h), "tanh"));
+
+    auto out = torch::empty({h.size(0), L, cfg_.dim}, h.options());
+    for (int64_t s = 0; s < L; s += chunk) {
+        const int64_t n = std::min(chunk, L - s);
+        auto seg = h.narrow(1, s, n);
+        out.narrow(1, s, n).copy_(
+            ffn2->forward(torch::gelu(ffn0->forward(seg), "tanh")));
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------

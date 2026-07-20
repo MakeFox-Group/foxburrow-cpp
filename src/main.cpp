@@ -293,6 +293,8 @@ int main(int argc, char** argv) {
             else if (o == "--fps")        a.fps         = std::atoi(next(j).c_str());
             else if (o == "--cq")         a.cq          = std::atoi(next(j).c_str());
             else if (o == "--fp8")        a.fp8         = true;
+            else if (o == "--sage")       a.sage        = true;
+            else if (o == "--ffn-chunk")  a.ffn_chunk   = std::atol(next(j).c_str());
         }
         return foxburrow::wan_generate(a);
     }
@@ -305,7 +307,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> zimage_dirs;
     std::vector<std::string> flux2_dirs;
     std::vector<std::string> anima_dirs;
+    std::vector<std::string> wan_dirs;
     std::string t5_tokenizer_dir;
+    std::string umt5_tokenizer_dir;
     std::vector<std::string> upscalers_dirs;
     std::vector<std::string> taggers_dirs;
     std::vector<std::string> bgremovers_dirs;
@@ -354,6 +358,7 @@ int main(int argc, char** argv) {
         else if (a == "--zimage-dir")      zimage_dirs.push_back(need("--zimage-dir"));
         else if (a == "--flux2-dir")       flux2_dirs.push_back(need("--flux2-dir"));
         else if (a == "--anima-dir")       anima_dirs.push_back(need("--anima-dir"));
+        else if (a == "--wan-dir")         wan_dirs.push_back(need("--wan-dir"));
         else if (a == "--upscalers-dir")   upscalers_dirs.push_back(need("--upscalers-dir"));
         else if (a == "--taggers-dir")     taggers_dirs.push_back(need("--taggers-dir"));
         else if (a == "--bgremovers-dir")  bgremovers_dirs.push_back(need("--bgremovers-dir"));
@@ -403,6 +408,7 @@ int main(int argc, char** argv) {
             rt.anima.fbcache_warmup         = ini.anima.fbcache_warmup;
             rt.anima.fbcache_max_consec_skips = ini.anima.fbcache_max_consec_skips;
             rt.anima.fbcache_taylor_order   = ini.anima.fbcache_taylor_order;
+            rt.wan.fp8_enabled              = ini.wan.fp8;
             rt.prefetch_depth_override      = ini.defaults.prefetch_depth_override;
             rt.test_fault_inject            = ini.defaults.test_fault_inject;
             spdlog::info("[anima] sage={} fp8={} cfg_interval={} fbcache={} (thr={:.3f} warmup={} "
@@ -417,6 +423,7 @@ int main(int argc, char** argv) {
         if (!ini.dirs.zimage.empty())      zimage_dirs.push_back(ini.dirs.zimage.string());
         if (!ini.dirs.flux2.empty())       flux2_dirs.push_back(ini.dirs.flux2.string());
         if (!ini.dirs.anima.empty())       anima_dirs.push_back(ini.dirs.anima.string());
+        if (!ini.dirs.wan.empty())         wan_dirs.push_back(ini.dirs.wan.string());
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
         if (!ini.dirs.bgremovers.empty())  bgremovers_dirs.push_back(ini.dirs.bgremovers.string());
@@ -425,6 +432,7 @@ int main(int argc, char** argv) {
         if (!ini.tokenizers.clip.empty())  assets_dir = ini.tokenizers.clip.string();
         if (!ini.tokenizers.qwen3.empty()) qwen3_tokenizer_dir = ini.tokenizers.qwen3.string();
         if (!ini.tokenizers.t5.empty())    t5_tokenizer_dir    = ini.tokenizers.t5.string();
+        if (!ini.tokenizers.umt5.empty())  umt5_tokenizer_dir  = ini.tokenizers.umt5.string();
         ckpt_cache_gib = ini.caches.checkpoint_gib;
         lora_cache_gib = ini.caches.lora_gib;
         vae_cache_gib  = ini.caches.vae_gib;
@@ -601,6 +609,7 @@ int main(int argc, char** argv) {
     for (const auto& d : zimage_dirs)    cfg.zimage_dirs.emplace_back(d);
     for (const auto& d : flux2_dirs)     cfg.flux2_dirs.emplace_back(d);
     for (const auto& d : anima_dirs)     cfg.anima_dirs.emplace_back(d);
+    for (const auto& d : wan_dirs)       cfg.wan_dirs.emplace_back(d);
     for (const auto& d : upscalers_dirs) cfg.upscaler_dirs.emplace_back(d);
     for (const auto& d : taggers_dirs)   cfg.tagger_dirs.emplace_back(d);
     for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);
@@ -639,6 +648,17 @@ int main(int argc, char** argv) {
                   / "t5_tokenizer" / "tokenizer.json";
     if (std::filesystem::exists(t5_tok_path)) {
         cfg.t5_tokenizer_json = t5_tok_path;
+    }
+    // umT5 tokenizer for Wan. A DIFFERENT vocab from Anima's T5 (256384 vs
+    // 32100 pieces), so it gets its own [tokenizers] umt5 key; default to an
+    // `umt5_tokenizer` sibling of the qwen3 tokenizer dir.
+    std::filesystem::path umt5_tok_path =
+        !umt5_tokenizer_dir.empty()
+            ? std::filesystem::path(umt5_tokenizer_dir) / "tokenizer.json"
+            : std::filesystem::path(qwen3_tokenizer_dir).parent_path()
+                  / "umt5_tokenizer" / "tokenizer.json";
+    if (std::filesystem::exists(umt5_tok_path)) {
+        cfg.umt5_tokenizer_json = umt5_tok_path;
     }
 
 

@@ -281,7 +281,7 @@ const char* to_string(StageKind k) {
 StageKind stage_kind_from_op_tag(std::string_view op) {
     for (std::string_view p : {std::string_view{"sdxl_"}, std::string_view{"zimage_"},
                                std::string_view{"flux2_"}, std::string_view{"sd15_"},
-                               std::string_view{"anima_"}}) {
+                               std::string_view{"anima_"}, std::string_view{"wan_"}}) {
         if (op.size() >= p.size() && op.substr(0, p.size()) == p) {
             op.remove_prefix(p.size());
             break;
@@ -301,7 +301,13 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     if (op == "vae_encode_hires" ||
         op == "vae_encode" ||
         op == "hires_encode" ||
-        op == "enhance_encode")          return StageKind::VAE_ENCODE;
+        op == "enhance_encode" ||
+        // Wan I2V: the reference image → the clean conditioning latent frame.
+        op == "image_encode")            return StageKind::VAE_ENCODE;
+    // Wan's NVENC stage IS its finalize (it publishes the job result), and
+    // StageKind must stay in lockstep with the bot's queue_stages ENUM — so it
+    // reports FINALIZE rather than minting a kind the DB would reject.
+    if (op == "encode_video")            return StageKind::FINALIZE;
     // All VAE-decode op_tags map to VAE_DECODE; the decode reports VAE_DECODE_TILED at runtime via
     // set_stage_kind() when it actually tiled (VRAM-driven, not a base-vs-hires property).
     if (op == "vae_decode_final_hires" ||

@@ -108,6 +108,39 @@ inline constexpr double kFlux2DitGateBpp      = 1100.0;
 // measured peak (fragmentation + margin); still only ~2.1 GiB reserved at 2048².
 inline constexpr double kAnimaDitGateBpp      = 512.0;
 inline constexpr double kEsrganGateBpp        = 4500.0;
+// ---- Wan 2.2 TI2V-5B (video) ------------------------------------------------
+// Wan's working set is NOT a function of image area: the DiT attends over
+// T_latent × (H/32) × (W/32) tokens, so a 49-frame 832×480 clip and a 121-frame
+// 1280×704 clip differ by 5.4× in tokens at only 4× in pixels. Every Wan gate
+// therefore sizes by "effective pixels" = width × height × T_latent, which is
+// exactly 1024 × tokens — so one Bpp constant serves both the scheduler's
+// per-card pixel ceiling and the stages' own formulas.
+//
+// MEASURED on a 5080 (peak − resident), two points, fitted linear in tokens:
+//   832×480×49f  (T_lat 13,  5 070 tok) → 2.16 GiB activation (fp8 DiT)
+//   1280×704×121f (T_lat 31, 27 280 tok) → 5.27 GiB activation (fp16 DiT)
+//   ⇒ ~145 kB/token linear + ~1.6 GiB fixed (context/RoPE/cuBLAS workspace).
+// 145 kB/token ÷ 1024 = 141.9 B per effective pixel; 165 adds ~16% margin.
+inline constexpr double      kWanDitGateBpp        = 165.0;   // per (px × latent frame)
+// The token-linear term does NOT extrapolate to zero: cross-attention over the
+// 512-token umT5 context, the RoPE tables and the cuBLAS workspace are geometry
+// independent. Carried as a separate additive term, never folded into the Bpp
+// (folding it would over-reserve ~4× at 1280×704×121 and under-reserve at 480p).
+inline constexpr std::size_t kWanDitFixedActBytes  = 1900ull * 1024 * 1024;
+// Resident DiT weights. fp16/bf16 is the default; quantize_blocks_to_fp8 roughly
+// halves it. Both MEASURED; the gate uses the fp16 figure unless [wan] fp8 is on.
+inline constexpr std::size_t kWanDitBytesFp16      = 9830ull * 1024 * 1024;   // ~9.6 GiB
+inline constexpr std::size_t kWanDitBytesFp8       = 5325ull * 1024 * 1024;   // ~5.2 GiB
+// umT5-XXL bf16 (fp8-native file, dequant-free) and the Wan 2.2 3D VAE bf16.
+inline constexpr std::size_t kWanUmT5Bytes         = 6349ull * 1024 * 1024;   // ~6.2 GiB
+inline constexpr std::size_t kWanVaeBytes          = 1383ull * 1024 * 1024;   // ~1.35 GiB
+// Turbo LoRA, applied AT-OUTPUT (survives an fp8 base) — a flat adder, not a
+// re-baked DiT, so it is the same 316 MiB at every geometry.
+inline constexpr std::size_t kWanLoraBytes         =  316ull * 1024 * 1024;
+// Per-card pixel-ceiling keep-reserve for a Wan stage: the DiT is the resident
+// component through the pixel-bound stage (umT5 and the VAE are dropped before
+// it — see the residency discipline in wan_generate.cpp).
+inline constexpr std::size_t kWanDitReserveBytes   = kWanDitBytesFp16;
 
 // Per-family "one kept model component" reserve the per-card pixel gate carves
 // out of total VRAM before dividing the remainder by the family Bpp. For SDXL

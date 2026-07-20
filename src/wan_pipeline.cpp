@@ -1,8 +1,27 @@
 #include "foxburrow/wan_pipeline.hpp"
 
+#include "foxburrow/component_id.hpp"            // payload_hash_of / content_tag
+#include "foxburrow/component_module_cache.hpp"  // ComponentModuleCache (ledger-visible loads)
+#include "foxburrow/cost_model.hpp"              // vram_coeff::kWan*
+#include "foxburrow/image_io.hpp"                // decode_image_bytes / lanczos_resize_u8 (I2V)
+#include "foxburrow/runtime_tuning.hpp"          // INI [wan] fp8 toggle
+#include "foxburrow/stage_bus.hpp"               // stage_model_or / ComponentLoadScope
+#include "foxburrow/stage_kind.hpp"              // StageKind::LOAD_DIT / LOAD_VAE / ...
+#include "foxburrow/t5_tokenizer.hpp"
+#include "foxburrow/umt5.hpp"
+#include "foxburrow/video_encoder.hpp"
+#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/wan_vae.hpp"
+
+#include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cmath>
+#include <random>
+#include <unordered_set>
 
 namespace foxburrow {
 
@@ -111,6 +130,512 @@ torch::Tensor wan_frame_timesteps(const torch::Tensor& frame_mask, double sigma,
     // frame, which it is for image conditioning.
     auto m = frame_mask.to(dev).to(torch::kFloat32);
     return (m * static_cast<float>(sigma * 1000.0)).unsqueeze(0);   // [1, T]
+}
+
+}  // namespace foxburrow
+
+// ===========================================================================
+// WanPipeline — the daemon-side stage entry points.
+// ===========================================================================
+//
+// Every phase here is the SAME code path wan_generate.cpp runs standalone; the
+// difference is that the residency discipline is no longer a hand-written
+// release_to_driver() between phases but the VRAM ledger reacting to each
+// stage's declared ModelRef + reservation. Nothing is duplicated: the sigma
+// ladder, the per-frame timestep vector, the latent affine, the LoRA applier
+// and the streaming decode are all the shared wan_* APIs.
+
+namespace foxburrow {
+
+namespace {
+
+constexpr std::size_t kWanMiB = 1024ull * 1024ull;
+
+// Content-addressed caches, one per component. Registering through these is
+// what makes Wan's residency VISIBLE to the scheduler credit + eviction ledger
+// — a bare load() would be off-ledger and the placement scorer would credit a
+// card nothing for holding a 9.6 GiB DiT. family="wan" tags every entry.
+ComponentModuleCache<UmT5Encoder>& wan_umt5_cache() {
+    static ComponentModuleCache<UmT5Encoder> inst;
+    return inst;
+}
+ComponentModuleCache<WanDiT>& wan_dit_cache() {
+    static ComponentModuleCache<WanDiT> inst;
+    return inst;
+}
+ComponentModuleCache<WanVAE>& wan_vae_cache() {
+    static ComponentModuleCache<WanVAE> inst;
+    return inst;
+}
+
+// Churn-avoidance headroom kept free beyond the stage's own working set, so the
+// caching allocator always has room to cache freed blocks. Same rationale (and
+// same value) as the Anima path: near the ceiling every activation alloc/free
+// degrades to a raw cudaMalloc/cudaFree and the forward crawls without ever
+// OOMing. Wan's activations are large and long-lived, so this matters more here
+// than anywhere else in the tree.
+constexpr std::size_t kWanChurnFloorBytes = 1024ull * kWanMiB;
+
+// Per-stage check-and-evict. Reserve `need` bytes on `dev`, evicting LRU
+// NON-active registry entries only as far as needed. `active` holds THIS
+// stage's live component tokens so they are never the victim. If the working
+// set genuinely cannot fit after full eviction, throw an OOM-WORDED error so
+// the gpu_runner's is_oom backstop turns it into a clean stage failure (and a
+// bounded cross-card re-queue) rather than an allocator thrash.
+void wan_ensure_stage_vram(torch::Device dev, std::size_t need,
+                           const std::unordered_set<VRAMRegistry::Token>& active,
+                           const char* stage) {
+    if (need == 0) return;
+    auto* reg = vram_registry_for(dev);
+    if (!reg) return;
+    reg->reserve_for(need + kWanChurnFloorBytes, active);
+    reg->reclaim_pool_if_tight(need);
+    if (reg->available_bytes() < need)
+        throw std::runtime_error(
+            std::string("CUDA out of memory: wan ") + stage + " working set ("
+            + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
+            + " even after full eviction");
+}
+
+// Canonical LoRA-stack signature for the DiT cache key. Wan LoRAs apply
+// AT-OUTPUT and MUTATE the module (dense norm diffs are folded in place and set
+// lora_dirty()), so a LoRA'd DiT must be a DISTINCT cache entry — sharing the
+// clean module would leak the turbo schedule into every other job on the card.
+std::string wan_lora_sig(const GenerateParams& req) {
+    std::vector<std::string> parts;
+    parts.reserve(req.loras.size());
+    for (const auto& l : req.loras)
+        parts.push_back(l.name + ":" + std::to_string(l.scale));
+    std::sort(parts.begin(), parts.end());
+    std::string s;
+    for (const auto& p : parts) { if (!s.empty()) s += "|"; s += p; }
+    return s;
+}
+
+// Load an image as [3,H,W] float in [-1,1] at the target geometry. Reuses the
+// existing image_io decode + Lanczos-3 resize rather than adding a second image
+// path to the tree.
+torch::Tensor wan_decode_init_image(const std::vector<std::uint8_t>& bytes,
+                                    int width, int height) {
+    auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);   // [H,W,C] u8
+    if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
+    if (hwc.size(0) != height || hwc.size(1) != width)
+        hwc = lanczos_resize_u8(hwc, width, height);
+    return hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(127.5f).sub_(1.0f);
+}
+
+}  // namespace
+
+struct WanPipeline::Impl {
+    torch::Device      device;
+    c10::ScalarType    dtype;
+    const T5Tokenizer* tok = nullptr;
+    Bundle             bundle;
+
+    UmT5Encoder         umt5{nullptr};
+    VRAMRegistry::Token umt5_token = VRAMRegistry::kInvalidToken;
+    bool                umt5_ready = false;
+
+    WanDiT              dit{nullptr};
+    VRAMRegistry::Token dit_token = VRAMRegistry::kInvalidToken;
+    std::string         dit_lora_sig;
+    bool                dit_ready = false;
+
+    WanVAE              vae{nullptr};
+    VRAMRegistry::Token vae_token = VRAMRegistry::kInvalidToken;
+    bool                vae_ready = false;
+
+    Impl(torch::Device d, c10::ScalarType dt, const T5Tokenizer& t)
+        : device(d), dtype(dt), tok(&t) {}
+};
+
+WanPipeline::WanPipeline(torch::Device device, c10::ScalarType inference_dtype,
+                         const T5Tokenizer& umt5_tokenizer)
+    : impl_(std::make_unique<Impl>(device, inference_dtype, umt5_tokenizer)) {}
+
+WanPipeline::~WanPipeline() = default;
+
+torch::Device   WanPipeline::device()          const { return impl_->device; }
+c10::ScalarType WanPipeline::inference_dtype() const { return impl_->dtype; }
+
+void WanPipeline::set_bundle(Bundle bundle) {
+    // A bundle swap invalidates every loaded component: the files behind them
+    // changed. The modules themselves stay in their content-addressed caches,
+    // so a swap back is a hit, not a reload.
+    const bool same =
+        impl_->bundle.primary      == bundle.primary &&
+        impl_->bundle.vae          == bundle.vae &&
+        impl_->bundle.text_encoder == bundle.text_encoder;
+    impl_->bundle = std::move(bundle);
+    if (!same) invalidate_loaded();
+}
+
+void WanPipeline::invalidate_loaded() {
+    unload_umt5();
+    unload_dit();
+    unload_vae();
+}
+
+GeneratedImage WanPipeline::generate(const GenerateParams&) {
+    // Wan's product is an MP4. There is no still-image form of it, so rather
+    // than return a misleading first frame this refuses: GenerateJob::decomposes()
+    // is true for ModelFamily::Wan, so the atomic path is unreachable in practice.
+    throw std::runtime_error(
+        "wan: video generation has no atomic Pipeline::generate form — "
+        "run it through the Stage DAG (WanStageDecomposer)");
+}
+
+// ─────────────────────────────── geometry ───────────────────────────────────
+
+WanPipeline::Geometry WanPipeline::geometry_for(const GenerateParams& req) {
+    Geometry g;
+    g.width  = req.width;
+    g.height = req.height;
+    g.frames = req.frames;
+    // Snap rather than reject: /32 spatial and 4n+1 temporal are hard model
+    // constraints (16× VAE × 2×2 patchify; 4× temporal VAE), and an off-grid
+    // request is a caller rounding error, not a reason to fail a job.
+    wan_snap_geometry(g.width, g.height, g.frames);
+    g.lh = g.height / 16;
+    g.lw = g.width  / 16;
+    g.lt = (g.frames - 1) / 4 + 1;
+    return g;
+}
+
+bool WanPipeline::fp8_enabled() {
+    return foxburrow::runtime_tuning().wan.fp8_enabled;
+}
+
+// ──────────────────────────── component loaders ─────────────────────────────
+
+UmT5Encoder& WanPipeline::load_umt5() {
+    if (!impl_->umt5_ready) {
+        if (!impl_->bundle.text_encoder)
+            throw std::runtime_error("wan: no text_encoder (umT5) in bundle");
+        const auto payload = payload_hash_of(
+            content_tag(impl_->bundle.text_encoder->path()) + ":umt5");
+        auto loaded = wan_umt5_cache().get(
+            payload, impl_->device, torch::kBFloat16, "wan_umt5",
+            stage_model_or("Wan-umT5"), /*evict_priority=*/1.0,
+            impl_->bundle.text_encoder,
+            [src = impl_->bundle.text_encoder](UmT5Encoder& m, torch::Device dev,
+                                               c10::ScalarType dt) {
+                UmT5Config cfg;
+                m = UmT5Encoder(cfg);
+                ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER,
+                                              stage_model_or("Wan-umT5"));
+                // bf16, NOT fp16: the native fp8 GEMM (at::_scaled_mm) emits
+                // bf16, so asking for fp16 silently drops umT5 onto the dequant
+                // path — 11.2 GiB instead of 6.2, and a slower matmul, for no
+                // benefit. The DiT casts the context itself, so the encoder's
+                // dtype need not match the sampler's.
+                m->load(*src, dev, dt);
+            },
+            /*family=*/"wan");
+        impl_->umt5       = loaded.model;
+        impl_->umt5_token = loaded.token;
+        impl_->umt5_ready = true;
+    }
+    return impl_->umt5;
+}
+void WanPipeline::unload_umt5() {
+    impl_->umt5 = UmT5Encoder{nullptr};
+    impl_->umt5_token = VRAMRegistry::kInvalidToken;
+    impl_->umt5_ready = false;
+}
+bool WanPipeline::umt5_loaded() const { return impl_->umt5_ready; }
+
+WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
+    if (!impl_->bundle.primary)
+        throw std::runtime_error("wan: no primary (DiT) in bundle");
+    const std::string sig = wan_lora_sig(req);
+    if (impl_->dit_ready && impl_->dit_lora_sig == sig) return impl_->dit;
+
+    const bool fp8 = fp8_enabled();
+    // fp8 forces bf16: at::_scaled_mm emits bf16, so an fp16 DiT would feed
+    // bf16 GEMM outputs into fp16 residuals. fp16 is otherwise marginally
+    // preferred for the non-quantized path.
+    const auto dt = fp8 ? torch::kBFloat16 : torch::kFloat16;
+    // The LoRA stack is part of the module's IDENTITY (apply_wan_lora folds
+    // dense norm diffs in place), so it is part of the cache key.
+    const auto payload = payload_hash_of(
+        content_tag(impl_->bundle.primary->path()) + ":wan_dit"
+        + (fp8 ? ":fp8" : ":fp16") + (sig.empty() ? "" : ("#lora:" + sig)));
+    auto loras = req.resolved_loras;
+    auto loaded = wan_dit_cache().get(
+        payload, impl_->device, dt, "wan_dit",
+        stage_model_or("Wan-DiT"), /*evict_priority=*/1.0,
+        impl_->bundle.primary,
+        [src = impl_->bundle.primary, fp8, loras]
+        (WanDiT& m, torch::Device dev, c10::ScalarType ldt) {
+            m = WanDiT();
+            {
+                ComponentLoadScope load_scope(StageKind::LOAD_DIT,
+                                              stage_model_or("Wan-DiT"));
+                m->load(*src, dev, ldt);
+            }
+            // Quantize BEFORE applying the LoRA. quantize_blocks_to_fp8
+            // releases the bf16 weight storage, so doing it second would
+            // briefly hold both representations resident — the opposite of the
+            // point. Order also keeps the rank-64 LoRA factors out of the
+            // quantizer, which is correct: they are tiny and quantizing them
+            // would cost accuracy for ~1 MiB.
+            if (fp8) {
+                m->quantize_blocks_to_fp8();
+                c10::cuda::CUDAGuard g(dev);
+                c10::cuda::CUDACachingAllocator::emptyCache();
+            }
+            for (const auto& [file, scale] : loras) {
+                ComponentLoadScope lora_scope(StageKind::APPLY_LORA,
+                                              stage_model_or("Wan-DiT"));
+                std::size_t lora_bytes = 0;
+                apply_wan_lora(*m, *file, scale, &lora_bytes);
+            }
+        },
+        /*family=*/"wan");
+    impl_->dit          = loaded.model;
+    impl_->dit_token    = loaded.token;
+    impl_->dit_lora_sig = sig;
+    impl_->dit_ready    = true;
+    return impl_->dit;
+}
+void WanPipeline::unload_dit() {
+    impl_->dit = WanDiT{nullptr};
+    impl_->dit_token = VRAMRegistry::kInvalidToken;
+    impl_->dit_lora_sig.clear();
+    impl_->dit_ready = false;
+}
+bool WanPipeline::dit_loaded() const { return impl_->dit_ready; }
+
+WanVAE& WanPipeline::load_vae() {
+    if (!impl_->vae_ready) {
+        if (!impl_->bundle.vae) throw std::runtime_error("wan: no vae in bundle");
+        // bf16, not fp32: it keeps fp32's exponent range (which the decoder's
+        // late upsample stages need) at half the activation peak — and the
+        // decode peak IS the binding VRAM constraint of the whole family.
+        const auto payload = payload_hash_of(
+            content_tag(impl_->bundle.vae->path()) + ":wan_vae");
+        auto loaded = wan_vae_cache().get(
+            payload, impl_->device, torch::kBFloat16, "wan_vae",
+            stage_model_or("Wan-VAE"), /*evict_priority=*/1.0,
+            impl_->bundle.vae,
+            [src = impl_->bundle.vae](WanVAE& m, torch::Device dev, c10::ScalarType dt) {
+                m = WanVAE();
+                ComponentLoadScope load_scope(StageKind::LOAD_VAE,
+                                              stage_model_or("Wan-VAE"));
+                m->load(*src, dev, dt);
+            },
+            /*family=*/"wan");
+        impl_->vae       = loaded.model;
+        impl_->vae_token = loaded.token;
+        impl_->vae_ready = true;
+    }
+    return impl_->vae;
+}
+void WanPipeline::unload_vae() {
+    impl_->vae = WanVAE{nullptr};
+    impl_->vae_token = VRAMRegistry::kInvalidToken;
+    impl_->vae_ready = false;
+}
+bool WanPipeline::vae_loaded() const { return impl_->vae_ready; }
+
+// ─────────────────────────────── stages ─────────────────────────────────────
+
+WanPipeline::TextCond WanPipeline::stage_text_encode(const GenerateParams& req) {
+    torch::NoGradGuard ng;
+    c10::cuda::CUDAGuard guard(impl_->device.index());
+    // umT5 alone: 6.2 GiB of weights plus a small [1,512,4096] activation.
+    // Sequence-bounded — there is no geometry term here at all.
+    wan_ensure_stage_vram(impl_->device,
+                          vram_coeff::kWanUmT5Bytes + 512ull * kWanMiB,
+                          {}, "text_encode");
+    auto& enc = load_umt5();
+    const std::unordered_set<VRAMRegistry::Token> active{impl_->umt5_token};
+    wan_ensure_stage_vram(impl_->device, 512ull * kWanMiB, active, "text_encode");
+
+    const int64_t text_len = UmT5Config{}.text_len;
+    // Wan's contract (ComfyUI wan.py): encode() already appends </s>, then pad
+    // to text_len with 0 and mask the real tokens. The PADDING IS ATTENDED by
+    // the DiT's cross-attention (there is no mask there), so the tail must be a
+    // genuine zero context rather than the encoder's output at those positions.
+    auto run = [&](const std::string& text) {
+        auto ids = impl_->tok->encode(text);
+        if (static_cast<int64_t>(ids.size()) > text_len)
+            ids.resize(static_cast<std::size_t>(text_len));
+        const int64_t n = static_cast<int64_t>(ids.size());
+        auto id_t   = torch::zeros({1, text_len}, torch::kInt64);
+        auto mask_t = torch::zeros({1, text_len}, torch::kInt64);
+        for (int64_t i = 0; i < n; ++i) {
+            id_t[0][i]   = ids[static_cast<std::size_t>(i)];
+            mask_t[0][i] = 1;
+        }
+        auto out = enc->forward(id_t.to(impl_->device), mask_t.to(impl_->device));
+        out.slice(1, n, text_len).zero_();
+        return out.contiguous();
+    };
+    TextCond c;
+    c.pos = run(req.positive_prompt);
+    c.neg = run(req.negative_prompt);
+    return c;
+}
+
+torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
+    torch::NoGradGuard ng;
+    c10::cuda::CUDAGuard guard(impl_->device.index());
+    if (req.init_image.empty())
+        throw std::logic_error("wan_image_encode: no init image (T2V DAGs must "
+                               "not emit this stage)");
+    const auto g = geometry_for(req);
+    const std::size_t act = static_cast<std::size_t>(g.width) *
+                            static_cast<std::size_t>(g.height) * 300ull;
+    wan_ensure_stage_vram(impl_->device, vram_coeff::kWanVaeBytes + act,
+                          {}, "image_encode");
+    auto& vae = load_vae();
+    const std::unordered_set<VRAMRegistry::Token> active{impl_->vae_token};
+    wan_ensure_stage_vram(impl_->device, act, active, "image_encode");
+
+    auto img = wan_decode_init_image(req.init_image, g.width, g.height);
+    auto x = img.unsqueeze(0).unsqueeze(2)                      // [1,3,1,H,W]
+                .to(impl_->device).to(torch::kBFloat16);
+    // The DiT consumes the conditioning frame in ITS dtype, so cast here rather
+    // than at every step of the sampler.
+    const auto dit_dtype = fp8_enabled() ? torch::kBFloat16 : torch::kFloat16;
+    return wan_process_in(vae->encode(x)).to(dit_dtype).contiguous();
+}
+
+torch::Tensor WanPipeline::stage_init_latent(const GenerateParams& req) {
+    torch::NoGradGuard ng;
+    c10::cuda::CUDAGuard guard(impl_->device.index());
+    const auto g = geometry_for(req);
+    const auto dit_dtype = fp8_enabled() ? torch::kBFloat16 : torch::kFloat16;
+    auto opts = torch::TensorOptions().dtype(dit_dtype).device(impl_->device);
+    auto gen = at::cuda::detail::createCUDAGenerator(impl_->device.index());
+    // ONLY -1 means "pick a seed". Every other negative integer is a legitimate
+    // seed the caller chose and must reproduce.
+    std::uint64_t seed;
+    if (req.seed == -1) {
+        std::random_device rd;
+        seed = (static_cast<std::uint64_t>(rd()) << 32) ^ rd();
+    } else {
+        seed = static_cast<std::uint64_t>(req.seed);
+    }
+    gen.set_current_seed(seed);
+    return torch::randn({1, 48, g.lt, g.lh, g.lw}, gen, opts);
+}
+
+torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
+                                            const TextCond& cond,
+                                            const torch::Tensor& x_init,
+                                            const torch::Tensor& cond_latent) {
+    torch::NoGradGuard ng;
+    c10::cuda::CUDAGuard guard(impl_->device.index());
+    const auto g = geometry_for(req);
+    const std::size_t act =
+        vram_coeff::kWanDitFixedActBytes +
+        static_cast<std::size_t>(vram_coeff::kWanDitGateBpp *
+                                 static_cast<double>(g.effective_pixels()));
+    const std::size_t weights =
+        (fp8_enabled() ? vram_coeff::kWanDitBytesFp8 : vram_coeff::kWanDitBytesFp16)
+        + (req.resolved_loras.empty() ? 0 : vram_coeff::kWanLoraBytes);
+    // Reserve for weights+activation BEFORE the load so the umT5 that ran the
+    // previous stage is evicted here (they do not co-fit), then re-reserve for
+    // the activation alone with the DiT pinned active so it is never the victim.
+    wan_ensure_stage_vram(impl_->device, weights + act, {}, "dit_sample");
+    auto& dit = load_dit(req);
+    const std::unordered_set<VRAMRegistry::Token> active{impl_->dit_token};
+    wan_ensure_stage_vram(impl_->device, act, active, "dit_sample");
+
+    auto latent = x_init.to(impl_->device);
+    // Per-frame denoise mask: conditioned frames are 0 (left alone), the rest 1.
+    // wan_frame_timesteps turns this into the per-frame timestep vector the DiT's
+    // modulation path consumes — the classic I2V failure is feeding a scalar here.
+    auto frame_mask = torch::ones({g.lt}, torch::TensorOptions().dtype(torch::kFloat32));
+    const bool i2v = cond_latent.defined();
+    if (i2v) frame_mask[0] = 0.0f;
+
+    const double shift = (req.flow_shift > 0.001f)
+                       ? static_cast<double>(req.flow_shift) : 8.0;
+    const int steps = std::max(1, req.steps);
+    const auto sigmas = wan_sigmas(steps, shift);
+    const bool do_cfg = req.cfg_scale > 1.0f + 1e-3f;
+    auto ctx_pos = cond.pos.to(impl_->device);
+    auto ctx_neg = do_cfg ? cond.neg.to(impl_->device) : torch::Tensor();
+
+    for (int i = 0; i < steps; ++i) {
+        const double s_cur = sigmas[static_cast<std::size_t>(i)];
+        const double s_nxt = sigmas[static_cast<std::size_t>(i) + 1];
+        // Re-impose the clean conditioning frame BEFORE the model call. It is
+        // noised by the euler update like everything else, so without this the
+        // "conditioning" drifts away over the schedule and the first frame
+        // stops matching the input image.
+        if (i2v) latent.select(2, 0).copy_(cond_latent.select(2, 0));
+
+        auto tt = wan_frame_timesteps(frame_mask, s_cur, impl_->device);
+        auto v = dit->forward(latent, tt, ctx_pos);
+        if (do_cfg) {
+            auto v_neg = dit->forward(latent, tt, ctx_neg);
+            v = v_neg + (v - v_neg) * static_cast<float>(req.cfg_scale);
+        }
+        // Flow-match Euler: the model predicts a VELOCITY, so the update is a
+        // plain step along sigma — no latent rescale, no ancestral noise. dt is
+        // NEGATIVE (sigma descends to 0).
+        latent = latent + v.to(latent.scalar_type())
+                            * static_cast<float>(s_nxt - s_cur);
+    }
+    if (i2v) latent.select(2, 0).copy_(cond_latent.select(2, 0));
+    // Hand the VAE a RAW latent in ITS dtype — process_out is the sampler/VAE
+    // boundary, exactly where ComfyUI applies it.
+    return wan_process_out(latent.to(torch::kBFloat16)).contiguous();
+}
+
+torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
+                                            const torch::Tensor& latent) {
+    torch::NoGradGuard ng;
+    c10::cuda::CUDAGuard guard(impl_->device.index());
+    const auto g = geometry_for(req);
+    // The decoder's own predictor is the authority on the activation pyramid +
+    // the persistent per-tile feature caches; we add the clip we accumulate.
+    const std::size_t clip_bytes = static_cast<std::size_t>(g.frames)
+                                 * static_cast<std::size_t>(g.height)
+                                 * static_cast<std::size_t>(g.width) * 3ull;
+    const std::size_t act = WanVAEImpl::predict_decode_bytes(
+        g.lh, g.lw, g.lt, /*tile_latent=*/0, /*overlap_latent=*/0, torch::kBFloat16)
+        + clip_bytes;
+    wan_ensure_stage_vram(impl_->device, vram_coeff::kWanVaeBytes + act,
+                          {}, "vae_decode");
+    auto& vae = load_vae();
+    const std::unordered_set<VRAMRegistry::Token> active{impl_->vae_token};
+    wan_ensure_stage_vram(impl_->device, act, active, "vae_decode");
+
+    // Chunks are converted to uint8 NHWC and dropped immediately: the decoder's
+    // bf16 [1,3,t,H,W] chunk is never retained, so the resident clip is 3 B/px
+    // instead of 6 and the allocator can reuse each chunk's block for the next.
+    std::vector<torch::Tensor> chunks;
+    auto tiling = WanVAEImpl::choose_tiling(g.lh, g.lw, g.lt, impl_->device, torch::kBFloat16);
+    vae->decode_streaming(latent.to(impl_->device), [&](torch::Tensor px, int64_t) {
+        px = px.add(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);          // [-1,1] → [0,1]
+        chunks.push_back(px.squeeze(0).permute({1, 2, 3, 0})       // [t,H,W,3]
+                           .mul(255.0f).clamp_(0, 255)
+                           .to(torch::kUInt8).contiguous());
+    }, tiling);
+    auto clip = torch::cat(chunks, 0);
+    chunks.clear();
+    return clip;
+}
+
+std::vector<std::uint8_t> WanPipeline::stage_encode_video(const GenerateParams& req,
+                                                          const torch::Tensor& clip) {
+    c10::cuda::CUDAGuard guard(impl_->device.index());
+    if (!nvenc_available())
+        throw std::runtime_error("wan_encode_video: NVENC unavailable on this host");
+    VideoEncodeParams vp;
+    vp.height  = static_cast<int>(clip.size(1));
+    vp.width   = static_cast<int>(clip.size(2));
+    vp.fps_num = std::max(1, req.fps);
+    vp.cq      = req.video_cq;
+    // Raw frames never cross PCIe: the RGB→NV12 conversion and the encode both
+    // run on the card and only the bitstream is copied host-ward.
+    return encode_video_h264(clip.to(impl_->device), vp);
 }
 
 }  // namespace foxburrow

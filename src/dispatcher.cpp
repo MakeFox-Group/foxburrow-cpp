@@ -28,6 +28,7 @@
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
+#include "foxburrow/wan_pipeline.hpp"
 #include "foxburrow/t5_tokenizer.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
@@ -61,6 +62,12 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             Qwen3Tokenizer::load(config_.qwen3_tokenizer_json));
     }
 
+    if (!config_.umt5_tokenizer_json.empty()) {
+        spdlog::info("dispatcher: loading umT5 tokenizer from {}",
+                     config_.umt5_tokenizer_json.string());
+        umt5_tok_ = std::make_unique<T5Tokenizer>(
+            T5Tokenizer::load(config_.umt5_tokenizer_json));
+    }
     if (!config_.t5_tokenizer_json.empty()) {
         spdlog::info("dispatcher: loading T5 tokenizer from {}",
                      config_.t5_tokenizer_json.string());
@@ -144,6 +151,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     rcfg.zimage_dirs     = config_.zimage_dirs;
     rcfg.flux2_dirs      = config_.flux2_dirs;
     rcfg.anima_dirs      = config_.anima_dirs;
+    rcfg.wan_dirs        = config_.wan_dirs;
     rcfg.hasher_threads  = config_.hasher_threads;
     registry_ = std::make_unique<ModelRegistry>(std::move(rcfg));
     registry_->start();
@@ -846,6 +854,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
                           const ClipBPE* bpe,
                           const Qwen3Tokenizer* qwen_tok,
                           const T5Tokenizer* t5_tok,
+                          const T5Tokenizer* umt5_tok,
                           std::size_t cudnn_workspace_bytes,
                           double baked_evict_priority = 1.0,
                           AuxDeviceFinder aux_finder = {})
@@ -1015,6 +1024,14 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 // Share SDXL's host-RAM checkpoint pool so a baked DiT survives VRAM eviction.
                 ap->set_baked_checkpoint_cache(&w->parent->sdxl_checkpoint_cache());
                 p = std::move(ap);
+                break;
+            }
+            case ModelFamily::Wan: {
+                if (!umt5_tok) throw std::runtime_error("Wan requested but umT5 tokenizer not loaded");
+                // Resident-load, one component at a time: umT5 (6.2 GiB), the DiT
+                // (9.6/5.2 GiB) and the VAE (1.35 GiB) do NOT co-fit, so the stage
+                // DAG + the VRAM ledger sequence them (see wan_pipeline.hpp).
+                p = std::make_unique<WanPipeline>(w->device, c10::kBFloat16, *umt5_tok);
                 break;
             }
             default:
@@ -1376,6 +1393,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
     Pipeline* pipe = ensure_pipeline(w, family, entry->name,
                                      config_.inference_dtype,
                                      bpe_.get(), qwen_tok_.get(), t5_tok_.get(),
+                                     umt5_tok_.get(),
                                      cudnn_ws_bytes,
                                      config_.sdxl_baked_evict_priority,
                                      std::move(aux));
@@ -1388,6 +1406,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         (family == ModelFamily::ZImage) ? "zimage"
       : (family == ModelFamily::Flux2)  ? "flux2"
       : (family == ModelFamily::Anima)  ? "anima"
+      : (family == ModelFamily::Wan)    ? "wan"
       : "sdxl";
     {
         std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> loras_resolved;
@@ -1458,6 +1477,14 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         auto te_e  = registry_->first_anima_text_encoder();
         if (!vae_e) throw std::runtime_error("Anima: no Qwen-Image VAE file in registry");
         if (!te_e)  throw std::runtime_error("Anima: no Qwen3-0.6B text encoder in registry");
+        bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
+        bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
+    } else if (family == ModelFamily::Wan) {
+        bundle.primary = cached_open(*ckpt_cache_, entry->path);
+        auto vae_e = registry_->first_wan_vae();
+        auto te_e  = registry_->first_wan_text_encoder();
+        if (!vae_e) throw std::runtime_error("Wan: no Wan 2.2 VAE file in registry");
+        if (!te_e)  throw std::runtime_error("Wan: no umT5-XXL text encoder in registry");
         bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
         bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
     } else if (family == ModelFamily::SDXL) {
@@ -2202,6 +2229,18 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
             add_if_allowed("anima_components", e.name);
         }
         for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::WanDiT)) {
+            add_if_allowed("wan_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::WanVAE)) {
+            add_if_allowed("wan_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::WanTextEncoder)) {
+            add_if_allowed("wan_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LoRA)) {
             add_if_allowed("loras", e.name);
         }
@@ -2228,11 +2267,16 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
     const auto have_op = [&](const char* o) {
         return ad.ops_available.count(o) > 0;
     };
+    // EVERY still-image generate family must appear here. A family missing from
+    // this union contributes nothing to job_kinds.generate, so the bot never
+    // routes a job of that family to this burrow and it sits in `queued` with no
+    // error — which is exactly how `anima` (absent until now) wedged.
     const bool sdxl_or_sd15 =
         !ad.models_available["sdxl_checkpoints"].empty()
         || !ad.models_available["sd15_checkpoints"].empty()
         || !ad.models_available["zimage_components"].empty()
-        || !ad.models_available["flux2_components"].empty();
+        || !ad.models_available["flux2_components"].empty()
+        || !ad.models_available["anima_components"].empty();
     ad.job_kinds.generate =
         have_op("clip_l_encode")
         && have_op("unet_sample")
@@ -2255,6 +2299,17 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         && !ad.models_available["bgremovers"].empty();
     ad.job_kinds.caption =
         have_op("vlm_caption");
+    // Video (Wan) is its OWN job kind, not a flavour of generate: it needs the
+    // NVENC leaf on top of the diffusion ops, and it produces an MP4. Deriving it
+    // from job_kinds.generate would advertise video on cards that can denoise but
+    // cannot encode, and every such job would wedge at the last stage.
+    ad.job_kinds.video =
+        have_op("clip_l_encode")
+        && have_op("unet_sample")
+        && have_op("vae_encode")
+        && have_op("vae_decode")
+        && have_op("video_encode")
+        && !ad.models_available["wan_components"].empty();
     return ad;
 }
 

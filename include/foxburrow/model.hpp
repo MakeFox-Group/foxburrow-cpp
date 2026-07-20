@@ -54,6 +54,10 @@ enum class ModelSubkind : std::uint8_t {
     AnimaQwen3     = 43,
     AnimaDit       = 44,
     AnimaVae       = 45,
+    // Wan 2.2 TI2V-5B (video)
+    WanUmT5        = 46,
+    WanDit         = 47,
+    WanVae         = 48,
     // VLM (JoyCaption)
     JoyCapLlama3   = 50,
     JoyCapProjector= 51,

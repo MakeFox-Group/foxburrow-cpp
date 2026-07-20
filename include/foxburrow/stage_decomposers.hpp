@@ -51,6 +51,19 @@ public:
         decompose(const Job& job, const StageDecomposerCtx& ctx) override;
 };
 
+// Wan 2.2 TI2V-5B (video). Six stages, each declaring its OWN component as its
+// ModelRef so the VRAM ledger sees the true per-stage residency and can evict
+// between them — umT5 (6.2 GiB), the DiT (9.6/5.2 GiB) and the VAE (1.35 GiB)
+// do not co-fit on a 16 GiB card:
+//   wan_text_encode → [wan_image_encode (I2V only)] → wan_init_latent →
+//   wan_dit_sample  → wan_vae_decode → wan_encode_video
+class WanStageDecomposer : public StageDecomposer {
+public:
+    ModelFamily family() const override { return ModelFamily::Wan; }
+    std::vector<std::shared_ptr<Stage>>
+        decompose(const Job& job, const StageDecomposerCtx& ctx) override;
+};
+
 void register_all_stage_decomposers();
 
 // Release the per-job SDXL base context (CPU latents + hires host RGB)

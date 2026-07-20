@@ -110,6 +110,10 @@ enum class ModelKind {
     AnimaDiT,          // MiniTrainDIT + llm_adapter (model.diffusion_model.*, has llm_adapter.*)
     AnimaVAE,          // Qwen-Image VAE (= Wan 2.1; conv1/conv2 + encoder/decoder, 16-ch)
     AnimaTextEncoder,  // Qwen3-0.6B (hidden=1024, layers=28)
+    // Wan 2.2 TI2V-5B (video) split files:
+    WanDiT,            // Wan DiT (blocks.N.self_attn.* + patch_embedding, dim 3072)
+    WanVAE,            // Wan 2.2 3D causal video VAE (48 latent ch, encoder/decoder + conv1/conv2)
+    WanTextEncoder,    // umT5-XXL (d_model 4096, 24 encoder layers, relative-bias per layer)
 };
 
 // Map a ModelKind to its top-level family.
@@ -126,6 +130,9 @@ inline ModelFamily family_of(ModelKind k) {
         case ModelKind::AnimaDiT:
         case ModelKind::AnimaVAE:
         case ModelKind::AnimaTextEncoder:  return ModelFamily::Anima;
+        case ModelKind::WanDiT:
+        case ModelKind::WanVAE:
+        case ModelKind::WanTextEncoder:    return ModelFamily::Wan;
         case ModelKind::LoRA:
         case ModelKind::Unknown:
         default:                            return ModelFamily::Unknown;
@@ -204,6 +211,9 @@ public:
         // Anima bundle directories. Each holds a Cosmos-Predict2 DiT, Qwen-Image
         // VAE, and Qwen3-0.6B TE — auto-classified by header inspection.
         std::vector<std::filesystem::path> anima_dirs;
+        // Wan 2.2 bundle directories. Each holds a Wan DiT, the Wan 2.2 3D VAE
+        // and umT5-XXL — auto-classified by header inspection.
+        std::vector<std::filesystem::path> wan_dirs;
         // Number of background hasher threads. CPU-bound (~500 MB/s per core).
         int hasher_threads = 4;
     };
@@ -315,6 +325,13 @@ public:
     std::optional<ModelEntry> first_anima_vae() const;
     std::optional<ModelEntry> first_anima_text_encoder() const;
     std::vector<ModelEntry> list_anima_dits() const;
+
+    // Wan 2.2 (TI2V-5B video) equivalents — split files (DiT + Wan 2.2 3D VAE +
+    // umT5-XXL), one of each; dispatcher picks first.
+    std::optional<ModelEntry> find_wan_dit(std::string_view name) const;
+    std::optional<ModelEntry> first_wan_vae() const;
+    std::optional<ModelEntry> first_wan_text_encoder() const;
+    std::vector<ModelEntry> list_wan_dits() const;
 
 private:
     void scan_directory(const std::filesystem::path& dir, ModelKind hint);

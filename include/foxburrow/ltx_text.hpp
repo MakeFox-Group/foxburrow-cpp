@@ -51,13 +51,15 @@ public:
     static constexpr int64_t kContextDim = 4096;
     static constexpr int64_t kMinTokens  = 1024;
 
+public:
+    nn::Linear    video_aggregate_embed{nullptr};
 private:
     Gemma3Encoder gemma{nullptr};
-    nn::Linear    video_aggregate_embed{nullptr};
     std::optional<Gemma3Tokenizer> tok_;
 };
 TORCH_MODULE(LtxTextEncoder);
 
+int ltx_proj_check(const std::string& proj_ckpt, const std::string& dir, int device_index);
 int ltx_text_selftest(const std::string& gemma_ckpt, const std::string& proj_ckpt,
                       int device_index, const std::string& prompt);
 

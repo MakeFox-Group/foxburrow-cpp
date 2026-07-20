@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <stdexcept>
 
 namespace foxburrow {
@@ -78,6 +79,50 @@ torch::Tensor LtxTextEncoderImpl::encode(const std::string& prompt, torch::Devic
 
     auto hidden = gemma->encode_all_hidden(ids, mask, device, dtype);
     return project(hidden);
+}
+
+
+// Diff the 49-state aggregation against ComfyUI's DualLinearProjection. The
+// scale is sqrt(out_features / source_dim) where source_dim is ONE state's
+// width (3840), not the 188160 concatenated width — reading it the other way
+// shrinks the conditioning ~7x and still produces a plausible-looking video.
+int ltx_proj_check(const std::string& proj_ckpt, const std::string& dir, int device_index) {
+    torch::NoGradGuard ng;
+    const torch::Device dev(torch::kCUDA, device_index);
+    c10::cuda::CUDAGuard guard(device_index);
+    auto rd = [&](const std::string& n, std::vector<int64_t> sh) {
+        std::ifstream f(dir + "/" + n + ".bin", std::ios::binary);
+        int64_t c = 1; for (auto d : sh) c *= d;
+        std::vector<float> buf(static_cast<size_t>(c));
+        f.read(reinterpret_cast<char*>(buf.data()), c * 4);
+        return torch::from_blob(buf.data(), sh, torch::kFloat32).clone().to(dev);
+    };
+
+    auto pf = SafetensorsFile::open(proj_ckpt);
+    LtxTextEncoder te;
+    const std::string base = "text_embedding_projection.video_aggregate_embed";
+    auto we = pf->get(base + ".weight");
+    te->video_aggregate_embed = nn::Linear(we->shape[1], we->shape[0], true);
+    te->video_aggregate_embed->weight.set_data(
+        pf->materialize(base + ".weight").to(torch::kFloat32).to(dev));
+    te->video_aggregate_embed->bias.set_data(
+        pf->materialize(base + ".bias").to(torch::kFloat32).to(dev));
+
+    const int64_t T = 32;
+    auto in   = rd("proj_in",  {1, 49, T, 3840});
+    auto want = rd("proj_out", {1, T, 4096});
+    auto got  = te->project(in);
+
+    auto a = got.to(torch::kFloat32).flatten(), b = want.flatten();
+    const double cosine = (a.dot(b) / (a.norm()*b.norm()+1e-12)).item<double>();
+    const double rel    = ((a-b).norm()/(b.norm()+1e-12)).item<double>();
+    spdlog::info("[ltx-proj] mine mean {:.6f} std {:.5f} | ref mean {:.6f} std {:.5f}",
+                 a.mean().item<float>(), a.std().item<float>(),
+                 b.mean().item<float>(), b.std().item<float>());
+    spdlog::info("[ltx-proj] cosine {:.8f}  rel {:.6f}", cosine, rel);
+    const bool pass = cosine > 0.9999 && rel < 0.01;
+    spdlog::info("[ltx-proj] {}", pass ? "MATCH" : "MISMATCH");
+    return pass ? 0 : 1;
 }
 
 int ltx_text_selftest(const std::string& gemma_ckpt, const std::string& proj_ckpt,

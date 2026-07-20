@@ -1,0 +1,234 @@
+#include "foxburrow/ltx_generate.hpp"
+
+#include "foxburrow/ltx_dit.hpp"
+#include "foxburrow/ltx_pipeline.hpp"
+#include "foxburrow/ltx_tae.hpp"
+#include "foxburrow/ltx_text.hpp"
+#include "foxburrow/png_writer.hpp"
+#include "foxburrow/video_encoder.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <random>
+
+namespace foxburrow {
+namespace {
+
+// Same as the Wan debug dumper; duplicated rather than shared because that one
+// lives in wan_generate.cpp's anonymous namespace and this is 15 lines.
+int64_t dump_png_chunk(const torch::Tensor& chunk, const std::string& dir, int64_t start) {
+    std::filesystem::create_directories(dir);
+    auto u8 = chunk.mul(255.0f).clamp(0, 255).to(torch::kUInt8)
+                   .permute({0, 2, 3, 1}).contiguous().cpu();          // [t,H,W,3]
+    const int H = static_cast<int>(u8.size(1)), W = static_cast<int>(u8.size(2));
+    for (int64_t i = 0; i < u8.size(0); ++i) {
+        auto fr  = u8[i].contiguous();
+        auto png = encode_png_rgb(W, H,
+            std::span<const uint8_t>(fr.data_ptr<uint8_t>(),
+                                     static_cast<std::size_t>(fr.numel())));
+        char name[64];
+        std::snprintf(name, sizeof name, "frame_%04ld.png", static_cast<long>(start + i));
+        std::ofstream fo(std::filesystem::path(dir) / name, std::ios::binary);
+        fo.write(reinterpret_cast<const char*>(png.data()),
+                 static_cast<std::streamsize>(png.size()));
+    }
+    return u8.size(0);
+}
+
+struct Timer {
+    const char* what;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    double ms() const {
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+    }
+};
+
+double gib(std::size_t b) { return static_cast<double>(b) / 1073741824.0; }
+
+std::size_t vram_used(int dev) {
+    c10::cuda::CUDAGuard g(dev);
+    std::size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    return tot - fr;
+}
+
+}  // namespace
+
+int ltx_generate(const LtxGenerateArgs& in) {
+    torch::NoGradGuard ng;
+    LtxGenerateArgs a = in;
+
+    const torch::Device dev(torch::kCUDA, a.device_index);
+    c10::cuda::CUDAGuard guard(a.device_index);
+    const auto dt = torch::kBFloat16;
+    const std::filesystem::path dir(a.model_dir);
+
+    ltx_snap_geometry(a.width, a.height, a.frames);
+    const int64_t T = ltx_latent_frames(a.frames);
+    const int64_t lh = a.height / LtxTinyAEImpl::kSpatialScale;
+    const int64_t lw = a.width  / LtxTinyAEImpl::kSpatialScale;
+    const int64_t L  = T * lh * lw;
+
+    // -1 is the ONLY sentinel for "pick one" — every other negative value is a
+    // seed a user can legitimately ask for twice.
+    int64_t seed = a.seed;
+    if (seed == -1) seed = static_cast<int64_t>(std::random_device{}()) & 0x7fffffff;
+
+    spdlog::info("[ltx] {}x{} {}f ({} latent frames, {}x{} latent, {} tokens) "
+                 "steps {} cfg {:.2f} seed {}",
+                 a.width, a.height, a.frames, T, lh, lw, L, a.steps, a.cfg, seed);
+
+    // ---- 1. Text conditioning -------------------------------------------
+    // Gemma (10.9 GiB) and the DiT (13.5 GiB) cannot both be resident on a
+    // 16 GiB card, so the encoder is loaded, used, and destroyed before the
+    // DiT is touched. This is the same ordering the staged path gets for free
+    // from the eviction ledger.
+    torch::Tensor ctx, ctx_neg;
+    {
+        Timer t{"text"};
+        auto gf = SafetensorsFile::open(dir / "gemma_3_12B_it_fp8_scaled.safetensors");
+        auto pf = SafetensorsFile::open(dir / "ltx-2.3_text_projection_bf16.safetensors");
+        LtxTextEncoder te;
+        te->load(*gf, *pf, dev, dt);
+        ctx = te->encode(a.prompt, dev, dt);
+        if (a.cfg > 1.0) ctx_neg = te->encode(a.negative, dev, dt);
+        spdlog::info("[ltx] text encoded -> [{},{},{}] in {:.1f}s",
+                     ctx.size(0), ctx.size(1), ctx.size(2), t.ms() / 1000.0);
+    }
+    c10::cuda::CUDACachingAllocator::emptyCache();
+
+    // The DiT cross-attends to the CONNECTOR's output, not to the raw text
+    // projection. It runs once and is then released — keeping its ~1.9 GiB
+    // resident alongside the 13.5 GiB DiT does not fit on a 16 GiB card.
+    {
+        Timer t{"connector"};
+        auto df = SafetensorsFile::open(dir / a.checkpoint);
+        LtxConnector conn(LtxDiTImpl::config_from(df ? *df : *df));
+        conn->load(*df, dev, dt);
+        ctx = conn->forward(ctx);
+        if (ctx_neg.defined()) ctx_neg = conn->forward(ctx_neg);
+        spdlog::info("[ltx] connector -> [{},{},{}] in {:.1f}s",
+                     ctx.size(0), ctx.size(1), ctx.size(2), t.ms() / 1000.0);
+    }
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    spdlog::info("[ltx] after text encoder + connector release: {:.2f} GiB in use",
+                 gib(vram_used(a.device_index)));
+
+    // ---- 2. Denoise ------------------------------------------------------
+    torch::Tensor latent;
+    {
+        auto df = SafetensorsFile::open(dir / a.checkpoint);
+        auto cfgd = LtxDiTImpl::config_from(*df);
+        LtxDiT dit(cfgd);
+        Timer tl{"load"};
+        dit->load(*df, dev, dt);
+        spdlog::info("[ltx] DiT loaded in {:.1f}s, {:.2f} GiB resident",
+                     tl.ms() / 1000.0, gib(vram_used(a.device_index)));
+
+        if (!a.lora.empty()) {
+            auto lf = SafetensorsFile::open(a.lora);
+            const int n = ltx_apply_lora(*dit, *lf, static_cast<float>(a.lora_scale), dev, dt);
+            spdlog::info("[ltx] applied LoRA {} ({} modules, scale {:.2f})",
+                         a.lora, n, a.lora_scale);
+        }
+
+        auto gen = at::cuda::detail::createCUDAGenerator(a.device_index);
+        gen.set_current_seed(static_cast<uint64_t>(seed));
+        auto x5 = torch::randn({1, T, LtxTinyAEImpl::kLatentChannels, lh, lw}, gen,
+                               torch::TensorOptions().device(dev).dtype(torch::kFloat32));
+
+        auto tok = ltx_patchify(x5.to(dt));
+        auto x = tok.tokens.to(torch::kFloat32);   // integrate in fp32
+        auto pos = tok.pos;
+
+        const auto sigmas = ltx_sigmas(a.steps, L);
+        {
+            std::string s;
+            for (double v : sigmas) s += fmt::format("{:.3f} ", v);
+            spdlog::info("[ltx] sigmas: {}", s);
+        }
+
+        Timer ts{"sample"};
+        for (int i = 0; i < a.steps; ++i) {
+            Timer tstep{"step"};
+            auto v = dit->forward(x.to(dt), ctx, sigmas[static_cast<std::size_t>(i)], pos,
+                                      static_cast<double>(a.fps))
+                         .to(torch::kFloat32);
+            if (a.cfg > 1.0) {
+                auto vu = dit->forward(x.to(dt), ctx_neg, sigmas[static_cast<std::size_t>(i)], pos,
+                                           static_cast<double>(a.fps))
+                              .to(torch::kFloat32);
+                v = vu + (v - vu) * a.cfg;
+            }
+            // Flow matching: the model predicts the velocity from data to
+            // noise, so an Euler step is x += v * dsigma with dsigma negative.
+            const double dsig = sigmas[static_cast<std::size_t>(i) + 1] -
+                                sigmas[static_cast<std::size_t>(i)];
+            x = x + v * dsig;
+            spdlog::info("[ltx] step {}/{} sigma {:.3f} -> {:.3f} ({:.0f} ms)",
+                         i + 1, a.steps, sigmas[static_cast<std::size_t>(i)],
+                         sigmas[static_cast<std::size_t>(i) + 1], tstep.ms());
+        }
+        spdlog::info("[ltx] denoise complete in {:.1f}s ({:.2f} s/step), peak {:.2f} GiB",
+                     ts.ms() / 1000.0, ts.ms() / 1000.0 / a.steps,
+                     gib(vram_used(a.device_index)));
+
+        latent = ltx_unpatchify(x.to(dt), T, lh, lw);
+    }
+    ctx = torch::Tensor();
+    ctx_neg = torch::Tensor();
+    c10::cuda::CUDACachingAllocator::emptyCache();
+
+    // ---- 3. Decode + encode ---------------------------------------------
+    std::vector<std::uint8_t> mp4;
+    {
+        auto tf = SafetensorsFile::open(dir / "taeltx2_3.safetensors");
+        LtxTinyAE tae;
+        tae->load(*tf, dev, dt);
+
+        VideoEncodeParams vp;
+        vp.width   = a.width;
+        vp.height  = a.height;
+        vp.fps_num = a.fps;
+        vp.cq      = a.cq;
+        VideoEncoderSession enc(vp, a.device_index);
+
+        Timer td{"decode"};
+        auto px = tae->decode(latent);          // [1, 8T-7, 3, H, W] in [0,1]
+        latent = torch::Tensor();
+        spdlog::info("[ltx] decoded {} frames in {:.1f}s, peak {:.2f} GiB",
+                     px.size(1), td.ms() / 1000.0, gib(vram_used(a.device_index)));
+
+        auto chunk = px.squeeze(0).clamp(0.0f, 1.0f).contiguous();   // [t,3,H,W]
+        px = torch::Tensor();
+        if (!a.dump_frames.empty()) {
+            std::filesystem::create_directories(a.dump_frames);
+            dump_png_chunk(chunk, a.dump_frames, 0);
+        }
+        enc.submit(chunk);
+        chunk = torch::Tensor();
+
+        Timer te{"encode"};
+        mp4 = enc.finish();
+        spdlog::info("[ltx] NVENC {} frames -> {:.2f} MiB ({:.0f} ms)",
+                     enc.frames_submitted(), mp4.size() / (1024.0 * 1024.0), te.ms());
+    }
+
+    std::ofstream f(a.out, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(mp4.data()),
+            static_cast<std::streamsize>(mp4.size()));
+    f.close();
+    spdlog::info("[ltx] wrote {} ({:.2f} MiB)", a.out, mp4.size() / (1024.0 * 1024.0));
+    return 0;
+}
+
+}  // namespace foxburrow

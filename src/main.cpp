@@ -23,6 +23,7 @@
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
 #include "foxburrow/ltx_text.hpp"
+#include "foxburrow/ltx_generate.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -351,6 +352,35 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) != "--gemma3-tokenizer-selftest") continue;
         return foxburrow::gemma3_tokenizer_selftest((i + 1 < argc) ? argv[i + 1] : "");
+    }
+
+    // --ltx-generate --prompt "..." [--w --h --frames --steps --cfg --seed
+    //   --gpu --fps --out --lora --lora-scale --negative --dump-frames]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--ltx-generate") continue;
+        foxburrow::LtxGenerateArgs a;
+        auto nx = [&](int k) -> std::string { return (k + 1 < argc) ? argv[k + 1] : std::string{}; };
+        for (int k = 1; k < argc; ++k) {
+            const std::string f = argv[k];
+            if      (f == "--prompt")      a.prompt = nx(k);
+            else if (f == "--negative")    a.negative = nx(k);
+            else if (f == "--lora")        a.lora = nx(k);
+            else if (f == "--lora-scale")  a.lora_scale = std::atof(nx(k).c_str());
+            else if (f == "--w")           a.width  = std::atoi(nx(k).c_str());
+            else if (f == "--h")           a.height = std::atoi(nx(k).c_str());
+            else if (f == "--frames")      a.frames = std::atoi(nx(k).c_str());
+            else if (f == "--steps")       a.steps  = std::atoi(nx(k).c_str());
+            else if (f == "--cfg")         a.cfg    = std::atof(nx(k).c_str());
+            else if (f == "--seed")        a.seed   = std::atoll(nx(k).c_str());
+            else if (f == "--gpu")         a.device_index = std::atoi(nx(k).c_str());
+            else if (f == "--fps")         a.fps    = std::atoi(nx(k).c_str());
+            else if (f == "--cq")          a.cq     = std::atoi(nx(k).c_str());
+            else if (f == "--out")         a.out    = nx(k);
+            else if (f == "--model-dir")   a.model_dir = nx(k);
+            else if (f == "--checkpoint")  a.checkpoint = nx(k);
+            else if (f == "--dump-frames") a.dump_frames = nx(k);
+        }
+        return foxburrow::ltx_generate(a);
     }
 
     // --ltx-text-selftest <gemma ckpt> <projection ckpt> [device] [prompt]

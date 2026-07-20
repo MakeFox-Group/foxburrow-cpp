@@ -50,6 +50,8 @@ struct LtxDiTConfig {
     int64_t latent_dim  = 128;     // the TAE's channel count
     int64_t text_dim    = 4096;    // context width after the text projection
     double  eps         = 1e-6;
+    int     conn_layers    = 8;    // video_embeddings_connector depth
+    int64_t conn_registers = 128;  // learnable_registers rows
     // Stream blocks from host RAM instead of holding all 48 resident. The fp8
     // checkpoint is 25.2 GiB against a 16.3 GiB card, so this is not an
     // optimisation — nothing runs without it.
@@ -91,6 +93,44 @@ struct LtxBlockImpl : torch::nn::Cloneable<LtxBlockImpl> {
 };
 TORCH_MODULE(LtxBlock);
 
+// One `video_embeddings_connector.transformer_1d_blocks.N` block: a plain
+// pre-norm self-attention + feed-forward pair with NO adaLN (it sees no
+// timestep) but WITH the same per-head gating as the main blocks.
+struct LtxConnBlockImpl : torch::nn::Cloneable<LtxConnBlockImpl> {
+    LtxConnBlockImpl(const LtxDiTConfig& cfg);
+    void reset() override;
+    torch::Tensor forward(const torch::Tensor& x, const std::vector<torch::Tensor>& pe);
+
+    LtxAttention attn1{nullptr};
+    nn::Linear   ff_in{nullptr}, ff_out{nullptr};
+    LtxDiTConfig cfg_;
+};
+TORCH_MODULE(LtxConnBlock);
+
+// video_embeddings_connector: the 8-block stack the text conditioning passes
+// through before the DiT ever sees it. The DiT cross-attends to THIS, not to
+// the raw text projection.
+//
+// It lives in the DiT's checkpoint but is a SEPARATE module here, deliberately.
+// It runs exactly once per generation, before the first denoise step, and it is
+// ~1.9 GiB — holding it resident through 8 sampling steps is what pushes a 5080
+// past 15.47 GiB. Loading it with the text stage and dropping it before the DiT
+// loads keeps the peak where the DiT alone puts it.
+class LtxConnectorImpl : public torch::nn::Module {
+public:
+    explicit LtxConnectorImpl(const LtxDiTConfig& cfg = {});
+
+    // [B, T, dim] -> [B, max(T, 1024), dim]
+    torch::Tensor forward(const torch::Tensor& context);
+    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+
+private:
+    LtxDiTConfig cfg_;
+    std::vector<LtxConnBlock> blocks_;
+    torch::Tensor learnable_registers;   // [128, dim]
+};
+TORCH_MODULE(LtxConnector);
+
 class LtxDiTImpl : public torch::nn::Module {
 public:
     explicit LtxDiTImpl(const LtxDiTConfig& cfg = {});
@@ -100,10 +140,21 @@ public:
     // sigma   scalar timestep in [0,1]
     // pos     [3, L] integer (t,h,w) grid positions for RoPE
     // Returns [B, L, 128].
+    // `frame_rate` is real conditioning: the temporal rotary axis is measured
+    // in SECONDS, so the same latent at 15 vs 25 fps is a different input.
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
-                          double sigma, const torch::Tensor& pos);
+                          double sigma, const torch::Tensor& pos, double frame_rate = 25.0);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+
+    // Attach a LoRA. Returns the number of linears that matched.
+    //
+    // AT-OUTPUT, always: almost every linear here holds an fp8 weight and the
+    // native GEMM never reads the bf16 `weight` slot, so baking a delta into
+    // that slot silently does nothing. The equivalent
+    // `out += scale * (x @ A.T) @ B.T` runs on top of the fp8 GEMM instead.
+    int apply_lora(SafetensorsFile& f, float scale, torch::Device device,
+                   c10::ScalarType dtype);
 
     const LtxDiTConfig& config() const { return cfg_; }
 
@@ -125,10 +176,17 @@ private:
     torch::Tensor scale_shift_table;   // [2, dim] final output modulation
     std::vector<LtxBlock> blocks_;
 
+    double frame_rate_ = 25.0;           // set per forward; read by build_rope
+
     std::vector<torch::Tensor> build_rope(const torch::Tensor& pos, torch::Device dev,
                                           c10::ScalarType dt);
 };
 TORCH_MODULE(LtxDiT);
+
+inline int ltx_apply_lora(LtxDiTImpl& dit, SafetensorsFile& f, float scale,
+                          torch::Device device, c10::ScalarType dtype) {
+    return dit.apply_lora(f, scale, device, dtype);
+}
 
 int ltx_dit_selftest(const std::string& ckpt, int device_index, int tokens);
 

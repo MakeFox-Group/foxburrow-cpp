@@ -6,7 +6,11 @@
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
+#include <cctype>
 #include <cmath>
+#include <cstring>
+#include <optional>
+#include <unordered_map>
 #include <regex>
 
 namespace foxburrow {
@@ -43,6 +47,13 @@ torch::Tensor apply_rope_interleaved(const torch::Tensor& x,
 
 }  // namespace
 
+// Defined below, next to the rest of the rotary machinery.
+std::vector<torch::Tensor> ltx_split_rope(const torch::Tensor& fractional, int64_t inner_dim,
+                                          int heads, double theta, torch::Device dev,
+                                          c10::ScalarType dt);
+torch::Tensor apply_split_rope(const torch::Tensor& x, const torch::Tensor& cos,
+                               const torch::Tensor& sin, int heads);
+
 // ---------------------------------------------------------------------------
 LtxAttentionImpl::LtxAttentionImpl(int64_t dim, int num_heads, double eps, int64_t ctx_dim)
     : dim_(dim), ctx_dim_(ctx_dim ? ctx_dim : dim), heads_(num_heads), eps_(eps) {
@@ -67,8 +78,8 @@ torch::Tensor LtxAttentionImpl::forward(const torch::Tensor& x, const torch::Ten
     auto v = to_v->forward(ctx);
 
     if (pe.size() == 2 && pe[0].defined()) {
-        q = apply_rope_interleaved(q, pe[0], pe[1]);
-        k = apply_rope_interleaved(k, pe[0], pe[1]);
+        q = apply_split_rope(q, pe[0], pe[1], heads_);
+        k = apply_split_rope(k, pe[0], pe[1], heads_);
     }
 
     const int64_t B = x.size(0), Lq = q.size(1), Lk = k.size(1);
@@ -141,6 +152,119 @@ torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tens
 }
 
 // ---------------------------------------------------------------------------
+LtxConnBlockImpl::LtxConnBlockImpl(const LtxDiTConfig& cfg) : cfg_(cfg) {
+    LtxConnBlockImpl::reset();
+}
+
+void LtxConnBlockImpl::reset() {
+    attn1  = register_module("attn1",  LtxAttention(cfg_.dim, cfg_.num_heads, cfg_.eps, cfg_.dim));
+    ff_in  = register_module("ff_in",  nn::Linear(cfg_.dim, cfg_.ff_inner, true));
+    ff_out = register_module("ff_out", nn::Linear(cfg_.ff_inner, cfg_.dim, true));
+}
+
+torch::Tensor LtxConnBlockImpl::forward(const torch::Tensor& x_in,
+                                        const std::vector<torch::Tensor>& pe) {
+    // Affine-free pre-norms on both branches, plain residual adds — no adaLN
+    // and no gate tensors, because this stack is timestep-independent.
+    auto x = x_in + attn1->forward(rms_norm_plain(x_in, cfg_.eps), torch::Tensor{}, pe);
+    return x + ff_out->forward(torch::gelu(ff_in->forward(rms_norm_plain(x, cfg_.eps)), "tanh"));
+}
+
+LtxConnectorImpl::LtxConnectorImpl(const LtxDiTConfig& cfg) : cfg_(cfg) {
+    for (int i = 0; i < cfg_.conn_layers; ++i)
+        blocks_.push_back(register_module("conn" + std::to_string(i), LtxConnBlock(cfg_)));
+    learnable_registers = register_parameter("learnable_registers",
+                                             torch::empty({cfg_.conn_registers, cfg_.dim}));
+}
+
+torch::Tensor LtxConnectorImpl::forward(const torch::Tensor& context) {
+    torch::NoGradGuard ng;
+    const int64_t B = context.size(0), T = context.size(1);
+    const auto dt = context.scalar_type();
+    auto x = context;
+
+    // Registers pad the sequence out to at least 1024. With the LTX tokenizer's
+    // own min_length of 1024 this appends nothing — but a shorter context would
+    // silently change sequence length without it, so the rule is implemented
+    // rather than assumed away.
+    if (learnable_registers.defined() && learnable_registers.numel() > 0) {
+        const int64_t nreg = learnable_registers.size(0);
+        const int64_t target = std::max<int64_t>(1024, T);
+        const int64_t dup = (target + nreg - 1) / nreg;
+        if (dup * nreg > T) {
+            auto tiled = learnable_registers.to(dt).repeat({dup, 1});
+            auto tail  = tiled.narrow(0, T, tiled.size(0) - T).unsqueeze(0).repeat({B, 1, 1});
+            x = torch::cat({x, tail}, 1);
+        }
+    }
+
+    // 1D rotary over the token index, max_pos 4096.
+    auto frac = (torch::arange(x.size(1),
+                     torch::TensorOptions().dtype(torch::kFloat64).device(x.device())) / 4096.0)
+                    .unsqueeze(1);
+    auto pe = ltx_split_rope(frac, cfg_.dim, cfg_.num_heads, 10000.0, x.device(), dt);
+
+    for (auto& b : blocks_) x = b->forward(x, pe);
+    return rms_norm_plain(x, cfg_.eps);
+}
+
+void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
+    torch::NoGradGuard ng;
+    const std::string P = "model.diffusion_model.video_embeddings_connector.";
+    int loaded = 0, missing = 0;
+
+    auto put = [&](torch::Tensor dst, const std::string& key) {
+        auto e = f.get(key);
+        if (!e) { spdlog::warn("[ltx-conn] missing {}", key); ++missing; return; }
+        std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
+        dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
+        dst.data().copy_(f.materialize(key).to(dtype), true);
+        ++loaded;
+    };
+    auto put_lin = [&](nn::Linear& l, const std::string& base) {
+        const std::string wk = P + base + ".weight";
+        auto e  = f.get(wk);
+        auto se = f.get(P + base + ".weight_scale");
+        if (e && se && e->dtype == "F8_E4M3") {
+            std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
+            const float sc = f.materialize(P + base + ".weight_scale")
+                                 .to(torch::kFloat32).item<float>();
+            auto g8 = at::empty(sizes, at::TensorOptions().device(device)
+                                           .dtype(c10::kFloat8_e4m3fn));
+            g8.copy_(f.materialize(wk).pin_memory(), true);
+            l->weight_fp8        = std::move(g8);
+            l->weight_scale      = torch::full({1}, sc, at::TensorOptions()
+                                       .device(device).dtype(torch::kFloat32));
+            l->weight_scale_host = sc;
+            l->use_prequantized_fp8();
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++loaded;
+        } else {
+            put(l->weight, wk);
+        }
+        if (l->bias.defined() && l->bias.numel() > 0) put(l->bias, P + base + ".bias");
+    };
+
+    put(learnable_registers, P + "learnable_registers");
+    for (int i = 0; i < cfg_.conn_layers; ++i) {
+        const std::string b = "transformer_1d_blocks." + std::to_string(i) + ".";
+        auto& cb = blocks_[static_cast<std::size_t>(i)];
+        put_lin(cb->attn1->to_q,   b + "attn1.to_q");
+        put_lin(cb->attn1->to_k,   b + "attn1.to_k");
+        put_lin(cb->attn1->to_v,   b + "attn1.to_v");
+        put_lin(cb->attn1->to_out0, b + "attn1.to_out.0");
+        put_lin(cb->attn1->to_gate_logits, b + "attn1.to_gate_logits");
+        put(cb->attn1->q_norm_w, P + b + "attn1.q_norm.weight");
+        put(cb->attn1->k_norm_w, P + b + "attn1.k_norm.weight");
+        put_lin(cb->ff_in,  b + "ff.net.0.proj");
+        put_lin(cb->ff_out, b + "ff.net.2");
+    }
+    spdlog::info("[ltx-conn] loaded {} tensors ({} missing)", loaded, missing);
+    if (missing) throw std::runtime_error("ltx-conn: missing tensors");
+}
+
+// ---------------------------------------------------------------------------
 LtxDiTImpl::LtxDiTImpl(const LtxDiTConfig& cfg) : cfg_(cfg) {
     patchify_proj = register_module("patchify_proj", nn::Linear(cfg_.latent_dim, cfg_.dim, true));
     proj_out      = register_module("proj_out",      nn::Linear(cfg_.dim, cfg_.latent_dim, true));
@@ -187,35 +311,94 @@ LtxDiTConfig LtxDiTImpl::config_from(SafetensorsFile& f) {
     return c;
 }
 
-// 3D rotary over (t,h,w) positions. LTX splits the head dim across the three
-// axes; positions arrive as an integer [3, L] grid.
+// SPLIT rotary, per the checkpoint's own config (`"rope_type": "split"`).
+//
+// `fractional` is [L, n_dims] with every axis already normalised into roughly
+// [0,1] by its max_pos. The frequency ladder is a GEOMETRIC sweep from 1 to
+// theta — theta^linspace(0,1,n) * pi/2 — not the usual 1/theta^(2i/d), and it
+// is evaluated in double because the checkpoint asks for
+// `"frequencies_precision": "float64"`: at theta=10000 the top of the ladder
+// needs more than fp32's mantissa to stay monotone.
+//
+// Angles are laid out freq-major/axis-minor (index = f*n_dims + axis), padded
+// at the FRONT to dim/2 with cos=1,sin=0, then split per head.
+// Returns cos/sin shaped [heads, L, head_dim/2].
+std::vector<torch::Tensor> ltx_split_rope(const torch::Tensor& fractional, int64_t inner_dim,
+                                          int heads, double theta, torch::Device dev,
+                                          c10::ScalarType dt) {
+    const int64_t n_dims = fractional.size(1);
+    const int64_t L      = fractional.size(0);
+    const int64_t n_freq = inner_dim / (2 * n_dims);
+
+    auto f64 = torch::TensorOptions().dtype(torch::kFloat64).device(dev);
+    auto lin = torch::linspace(0.0, 1.0, n_freq, f64);
+    auto indices = torch::pow(theta, lin) * (M_PI / 2.0);              // [n_freq]
+
+    // freqs[l, f, d] = indices[f] * (fractional[l,d]*2 - 1)
+    auto frac = (fractional.to(f64) * 2.0 - 1.0).unsqueeze(-1);        // [L,n_dims,1]
+    auto freqs = (frac * indices.view({1, 1, n_freq}))                 // [L,n_dims,n_freq]
+                     .transpose(-1, -2)                                 // [L,n_freq,n_dims]
+                     .reshape({L, n_freq * n_dims});
+
+    auto cosf = torch::cos(freqs), sinf = torch::sin(freqs);
+    const int64_t want = inner_dim / 2;
+    const int64_t pad  = want - freqs.size(1);
+    if (pad > 0) {
+        cosf = torch::cat({torch::ones({L, pad}, f64), cosf}, -1);
+        sinf = torch::cat({torch::zeros({L, pad}, f64), sinf}, -1);
+    }
+    const int64_t half_hd = want / heads;
+    return {cosf.reshape({L, heads, half_hd}).transpose(0, 1).to(dt).contiguous(),
+            sinf.reshape({L, heads, half_hd}).transpose(0, 1).to(dt).contiguous()};
+}
+
+// Rotate-half over each head's two halves (apply_split_rotary_emb).
+// x is [B, L, dim]; cos/sin are [heads, L, head_dim/2].
+torch::Tensor apply_split_rope(const torch::Tensor& x, const torch::Tensor& cos,
+                               const torch::Tensor& sin, int heads) {
+    const int64_t B = x.size(0), L = x.size(1), dim = x.size(2);
+    const int64_t hd = dim / heads;
+    auto xh = x.view({B, L, heads, hd}).transpose(1, 2);               // [B,H,L,hd]
+    auto c = cos.unsqueeze(0), s = sin.unsqueeze(0);                   // [1,H,L,hd/2]
+    auto x1 = xh.narrow(-1, 0, hd / 2), x2 = xh.narrow(-1, hd / 2, hd / 2);
+    auto o1 = x1 * c - x2 * s;
+    auto o2 = x2 * c + x1 * s;
+    return torch::cat({o1, o2}, -1).transpose(1, 2).reshape({B, L, dim});
+}
+
+// (t,h,w) latent indices -> the fractional coordinates the rotary consumes.
+//
+// Positions are PIXEL coordinates, and the temporal axis is in SECONDS — so the
+// frame rate is genuine conditioning, not bookkeeping. `use_middle_indices_grid`
+// means each token sits at the CENTRE of the pixel block it covers, and
+// `causal_temporal_positioning` pins the first latent frame to t=0 because it
+// represents one frame while every later one represents eight.
+torch::Tensor ltx_fractional_coords(const torch::Tensor& pos, double frame_rate,
+                                    torch::Device dev) {
+    auto opt = torch::TensorOptions().dtype(torch::kFloat64).device(dev);
+    auto t = pos.select(0, 0).to(opt), y = pos.select(0, 1).to(opt), xx = pos.select(0, 2).to(opt);
+
+    // Temporal scale 8: start = clamp(8t + 1 - 8, 0), end = 8(t+1) + 1 - 8.
+    auto t_start = (t * 8.0 - 7.0).clamp_min(0.0);
+    auto t_end   = t * 8.0 + 1.0;
+    auto t_mid   = (t_start + t_end) / 2.0 / frame_rate;               // seconds
+
+    auto y_mid = y * 32.0 + 16.0;
+    auto x_mid = xx * 32.0 + 16.0;
+
+    // Divide by positional_embedding_max_pos = [20, 2048, 2048].
+    return torch::stack({t_mid / 20.0, y_mid / 2048.0, x_mid / 2048.0}, 1);   // [L,3]
+}
+
 std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
                                                   torch::Device dev, c10::ScalarType dt) {
-    const int64_t D = cfg_.dim / cfg_.num_heads;      // 128
-    const int64_t L = pos.size(1);
-    const int64_t per = (D / 2) / 3;                  // pairs per axis
-    auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-
-    std::vector<torch::Tensor> parts;
-    for (int64_t ax = 0; ax < 3; ++ax) {
-        const int64_t n = (ax == 0) ? (D / 2 - 2 * per) : per;   // time takes the remainder
-        auto idx  = torch::arange(n, opt);
-        auto freq = 1.0 / torch::pow(10000.0, idx * 2.0 / static_cast<double>(D));
-        auto p    = pos.select(0, ax).to(opt).unsqueeze(-1);      // [L,1]
-        parts.push_back(p * freq.unsqueeze(0));                   // [L,n]
-    }
-    auto ang = torch::cat(parts, 1);                              // [L, D/2]
-    // Interleave so each rotary PAIR shares an angle: [L, D/2] -> [L, D].
-    auto ang2 = ang.unsqueeze(-1).expand({L, D / 2, 2}).reshape({L, D});
-    // RoPE is applied to the FULL [B, L, dim] projection, not per head — the same
-    // head_dim-wide angles repeat across all heads. Returning a head_dim-wide
-    // table instead fails on the first multiply with 4096 vs 128.
-    auto full = ang2.repeat({1, cfg_.num_heads});                 // [L, dim]
-    return {torch::cos(full).unsqueeze(0).to(dt), torch::sin(full).unsqueeze(0).to(dt)};
+    return ltx_split_rope(ltx_fractional_coords(pos, frame_rate_, dev),
+                          cfg_.dim, cfg_.num_heads, 10000.0, dev, dt);
 }
 
 torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
-                                  double sigma, const torch::Tensor& pos) {
+                                  double sigma, const torch::Tensor& pos, double frame_rate) {
+    frame_rate_ = frame_rate;
     const auto dt = x_in.scalar_type();
     const int64_t B = x_in.size(0);
 
@@ -324,6 +507,108 @@ void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
                  loaded, missing, device.str(), c10::toString(dtype), fp8n);
     if (missing) throw std::runtime_error("ltx-dit: " + std::to_string(missing) +
                                           " missing tensors");
+}
+
+// ---------------------------------------------------------------------------
+namespace {
+
+// Collapse a module path to letters and digits so the two LoRA naming
+// conventions compare equal:
+//   diffusion_model.transformer_blocks.0.attn1.to_q   (PEFT / diffusers)
+//   lora_unet_transformer_blocks_0_attn1_to_q         (kohya)
+// both reduce to "transformerblocks0attn1toq". Splitting on '_' cannot work
+// here — "transformer_blocks" and "to_q" use the same separator as the path.
+std::string canon(std::string s) {
+    for (const char* p : {"model.diffusion_model.", "diffusion_model.",
+                          "lora_unet_", "lora_te_", "transformer."}) {
+        const std::string pre(p);
+        if (s.rfind(pre, 0) == 0) { s = s.substr(pre.size()); break; }
+    }
+    std::string o;
+    o.reserve(s.size());
+    for (char c : s)
+        if (std::isalnum(static_cast<unsigned char>(c))) o += static_cast<char>(std::tolower(c));
+    return o;
+}
+
+// Strip whichever low-rank suffix this file uses; returns "" if `k` is not a
+// down/A tensor.
+std::string lora_base(const std::string& k) {
+    for (const char* suf : {".lora_A.weight", ".lora_down.weight", ".lora_A.default.weight"})
+        if (k.size() > std::strlen(suf) && k.compare(k.size() - std::strlen(suf), std::strlen(suf), suf) == 0)
+            return k.substr(0, k.size() - std::strlen(suf));
+    return {};
+}
+
+std::optional<std::string> find_up(SafetensorsFile& f, const std::string& base) {
+    for (const char* suf : {".lora_B.weight", ".lora_up.weight", ".lora_B.default.weight"})
+        if (f.get(base + suf)) return base + suf;
+    return std::nullopt;
+}
+
+}  // namespace
+
+int LtxDiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device,
+                           c10::ScalarType dtype) {
+    torch::NoGradGuard ng;
+
+    // Canonical name -> the linear it addresses.
+    std::unordered_map<std::string, nn::Linear*> map;
+    auto add = [&](const std::string& name, nn::Linear& l) { map[canon(name)] = &l; };
+    add("patchify_proj", patchify_proj);
+    add("proj_out",      proj_out);
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        const std::string b = "transformer_blocks." + std::to_string(i) + ".";
+        auto& blk = blocks_[static_cast<std::size_t>(i)];
+        for (auto* ap : {&blk->attn1, &blk->attn2}) {
+            const std::string an = (ap == &blk->attn1) ? "attn1." : "attn2.";
+            add(b + an + "to_q",   (*ap)->to_q);
+            add(b + an + "to_k",   (*ap)->to_k);
+            add(b + an + "to_v",   (*ap)->to_v);
+            add(b + an + "to_out.0", (*ap)->to_out0);
+        }
+        add(b + "ff.net.0.proj", blk->ff_in);
+        add(b + "ff.net.2",      blk->ff_out);
+    }
+
+    int applied = 0, unmatched = 0;
+    for (const auto& key : f.keys()) {
+        const std::string base = lora_base(key);
+        if (base.empty()) continue;
+        auto up = find_up(f, base);
+        if (!up) continue;
+
+        auto it = map.find(canon(base));
+        if (it == map.end()) { ++unmatched; continue; }
+
+        auto A = f.materialize(key).to(device).to(dtype);        // [r, in]
+        auto B = f.materialize(*up).to(device).to(dtype);        // [out, r]
+        if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)) {
+            spdlog::warn("[ltx-dit] lora {}: A dim {} B dim {} rank mismatch; skipped",
+                         base, A.dim(), B.dim());
+            continue;
+        }
+
+        // alpha/rank is the conventional extra factor; absent means 1.
+        float s = scale;
+        if (auto ae = f.get(base + ".alpha")) {
+            const float alpha = f.materialize(base + ".alpha").to(torch::kFloat32).item<float>();
+            s *= alpha / static_cast<float>(A.size(0));
+        }
+
+        nn::Linear& lin = *it->second;
+        nn::LinearImpl::LoraRec rec;
+        rec.A = A;
+        rec.B = B;
+        rec.scale = s;
+        lin->loras.push_back(std::move(rec));
+        ++applied;
+    }
+
+    spdlog::info("[ltx-dit] LoRA: {} modules attached, {} unmatched keys", applied, unmatched);
+    if (applied == 0)
+        spdlog::warn("[ltx-dit] LoRA matched NOTHING — check the key convention");
+    return applied;
 }
 
 int ltx_dit_selftest(const std::string& ckpt, int device_index, int tokens) {

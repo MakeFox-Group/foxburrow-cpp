@@ -344,6 +344,61 @@ void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::Scalar
 }
 
 
+
+// Diff the decoder against ComfyUI's Decoder from causal_video_autoencoder.py.
+int ltx_vae_check(const std::string& ckpt, const std::string& dir, int device_index) {
+    torch::NoGradGuard ng;
+    const torch::Device dev(torch::kCUDA, device_index);
+    c10::cuda::CUDAGuard guard(device_index);
+    auto rd = [&](const std::string& n, std::vector<int64_t> sh) {
+        std::ifstream f(dir + "/" + n + ".bin", std::ios::binary);
+        int64_t c = 1; for (auto d : sh) c *= d;
+        std::vector<float> buf(static_cast<size_t>(c));
+        f.read(reinterpret_cast<char*>(buf.data()), c * 4);
+        return torch::from_blob(buf.data(), sh, torch::kFloat32).clone().to(dev);
+    };
+
+    auto f = SafetensorsFile::open(ckpt);
+    LtxVideoVAE vae;
+    vae->load(*f, dev, torch::kFloat32);
+
+    // Reference z is [B,C,T,h,w]; decode() takes [B,T,C,h,w].
+    auto z    = rd("vae_z",   {1, 128, 2, 4, 6}).permute({0, 2, 1, 3, 4}).contiguous();
+    // decode() clamps to [0,1] (correct for output); the reference decoder does
+    // not, and overshoots to ~[-1.48, 1.58]. Clamp the reference too or the
+    // comparison measures the clamp rather than the math.
+    auto want = rd("vae_out", {1, 3, 9, 128, 192}).clamp(-1.0f, 1.0f);
+
+    auto got = vae->decode(z);                       // [B,T,3,H,W] in [0,1]
+    // Back to the reference's layout and range.
+    got = (got.permute({0, 2, 1, 3, 4}).contiguous() * 2.0f) - 1.0f;
+
+    auto a = got.to(torch::kFloat32).flatten(), b = want.flatten();
+    const double cosine = (a.dot(b) / (a.norm()*b.norm()+1e-12)).item<double>();
+    const double rel    = ((a-b).norm()/(b.norm()+1e-12)).item<double>();
+    spdlog::info("[ltx-vae-chk] mine [{},{},{},{},{}] mean {:.5f} std {:.5f} | ref mean {:.5f} std {:.5f}",
+                 got.size(0),got.size(1),got.size(2),got.size(3),got.size(4),
+                 a.mean().item<float>(), a.std().item<float>(),
+                 b.mean().item<float>(), b.std().item<float>());
+    spdlog::info("[ltx-vae-chk] cosine {:.8f}  rel {:.6f}", cosine, rel);
+    {   // per-frame error: a causal-padding bug concentrates in the FIRST
+        // frames, plain rounding is uniform across them.
+        auto g5 = got.to(torch::kFloat32), w5 = want;
+        for (int64_t t = 0; t < g5.size(2); ++t) {
+            auto ga = g5.select(2, t).flatten(), wa = w5.select(2, t).flatten();
+            spdlog::info("[ltx-vae-chk]   frame {:2d} rel {:.5f}", t,
+                         ((ga - wa).norm() / (wa.norm() + 1e-12)).item<double>());
+        }
+        auto gf = got.to(torch::kFloat32).contiguous().cpu();
+        std::FILE* fp = std::fopen((dir + "/vae_mine.bin").c_str(), "wb");
+        std::fwrite(gf.data_ptr<float>(), sizeof(float), (size_t)gf.numel(), fp);
+        std::fclose(fp);
+    }
+    const bool pass = cosine > 0.9999 && rel < 0.001;
+    spdlog::info("[ltx-vae-chk] {}", pass ? "MATCH" : "MISMATCH");
+    return pass ? 0 : 1;
+}
+
 int ltx_vae_selftest(const std::string& ckpt, const std::string&,
                      int device_index, const std::string& dump_dir) {
     torch::NoGradGuard ng;

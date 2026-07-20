@@ -109,6 +109,7 @@ private:
 };
 TORCH_MODULE(LtxVideoVAE);
 
+int ltx_vae_check(const std::string& ckpt, const std::string& dir, int device_index);
 int ltx_vae_selftest(const std::string& ckpt, const std::string& latent_or_image,
                      int device_index, const std::string& dump_dir);
 

@@ -334,6 +334,14 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --ltx-vae-check <vae ckpt> <dir> [device]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--ltx-vae-check") continue;
+        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
+        return foxburrow::ltx_vae_check(sv(1,""), sv(2,""),
+                                        (i+3<argc)?std::atoi(argv[i+3]):0);
+    }
+
     // --ltx-proj-check <projection ckpt> <dir> [device]
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) != "--ltx-proj-check") continue;

@@ -122,33 +122,54 @@ torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tens
     const int64_t B = x.size(0), D = cfg_.dim;
     const auto dt = x.scalar_type();
 
-    // ts is [B, Tt, 9*D]; the table broadcasts over tokens. Tt is 1 in the common
-    // case (one timestep for the whole clip) and broadcasts against L.
+    // ts is [B, Tt, 9*D]. Tt == 1 is the plain case (one timestep for the whole
+    // clip). Tt == 2 is I2V: row 0 is the CONDITIONING timestep (sigma 0) and
+    // row 1 the current sigma, and `cond_tokens` leading tokens take row 0.
+    //
+    // Two rows rather than a full per-token [B, L, 9*D] table, which is what the
+    // reference materialises: at 720p that tensor is 389 MiB and the DiT already
+    // peaks at 15.3 of 15.4 GiB. Only two distinct timesteps ever exist, and the
+    // conditioning tokens are a contiguous PREFIX (token order is t-major, so
+    // latent frame 0 is the first lh*lw tokens), so slicing is exact.
     auto tsr = ts.view({B, ts.size(1), 9, D});
     auto sst = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);   // [1,1,9,D]
     auto m   = (sst + tsr.to(dt));
-    auto shift_msa = m.select(2, 0), scale_msa = m.select(2, 1), gate_msa = m.select(2, 2);
-    auto shift_mlp = m.select(2, 3), scale_mlp = m.select(2, 4), gate_mlp = m.select(2, 5);
-    auto shift_q   = m.select(2, 6), scale_q   = m.select(2, 7), gate_q   = m.select(2, 8);
+    const int64_t Tt = m.size(1);
+    const int64_t n0 = std::min<int64_t>(cond_tokens_, x.size(1));
+    const bool split = (Tt > 1 && n0 > 0 && n0 < x.size(1));
+
+    // param k for row r, shaped [B,1,D] so it broadcasts over a token slice.
+    auto P = [&](int k, int64_t r) { return m.select(2, k).narrow(1, std::min(r, Tt - 1), 1); };
+    // y*(1+scale)+shift, per-slice when the two halves carry different timesteps.
+    auto affine = [&](const torch::Tensor& y, int kscale, int kshift) {
+        if (!split) return y * (1 + P(kscale, 0)) + P(kshift, 0);
+        auto a = y.narrow(1, 0, n0) * (1 + P(kscale, 0)) + P(kshift, 0);
+        auto b = y.narrow(1, n0, y.size(1) - n0) * (1 + P(kscale, 1)) + P(kshift, 1);
+        return torch::cat({a, b}, 1);
+    };
+    auto gate = [&](const torch::Tensor& y, int kgate) {
+        if (!split) return y * P(kgate, 0);
+        auto a = y.narrow(1, 0, n0) * P(kgate, 0);
+        auto b = y.narrow(1, n0, y.size(1) - n0) * P(kgate, 1);
+        return torch::cat({a, b}, 1);
+    };
 
     // Self-attention with RoPE.
-    x = x + attn1->forward(rms_norm_plain(x, cfg_.eps) * (1 + scale_msa) + shift_msa,
-                           torch::Tensor{}, pe) * gate_msa;
+    x = x + gate(attn1->forward(affine(rms_norm_plain(x, cfg_.eps), 1, 0),
+                                torch::Tensor{}, pe), 2);
 
     // Cross-attention with adaLN on BOTH sides: the query stream and the text
     // key/value stream are each modulated (apply_cross_attention_adaln).
     auto pst = prompt_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);   // [1,1,2,D]
     auto pm  = pst + prompt_ts.view({B, prompt_ts.size(1), 2, D}).to(dt);
     auto shift_kv = pm.select(2, 0), scale_kv = pm.select(2, 1);
-    auto attn_in  = rms_norm_plain(x, cfg_.eps) * (1 + scale_q) + shift_q;
     auto ctx_mod  = context * (1 + scale_kv) + shift_kv;
-    x = x + attn2->forward(attn_in, ctx_mod, {}) * gate_q;
+    x = x + gate(attn2->forward(affine(rms_norm_plain(x, cfg_.eps), 7, 6), ctx_mod, {}), 8);
 
     // Feed-forward.
-    auto y = rms_norm_plain(x, cfg_.eps);
-    y = y + y * scale_mlp + shift_mlp;
+    auto y = affine(rms_norm_plain(x, cfg_.eps), 4, 3);
     y = ff_out->forward(torch::gelu(ff_in->forward(y), "tanh"));
-    return x + y * gate_mlp;
+    return x + gate(y, 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -397,7 +418,8 @@ std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
 }
 
 torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
-                                  double sigma, const torch::Tensor& pos, double frame_rate) {
+                                  double sigma, const torch::Tensor& pos, double frame_rate,
+                                  int64_t cond_tokens) {
     frame_rate_ = frame_rate;
     const auto dt = x_in.scalar_type();
     const int64_t B = x_in.size(0);
@@ -405,27 +427,53 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
     auto x = patchify_proj->forward(x_in);                        // [B,L,dim]
 
     // adaLN: sinusoidal timestep -> MLP -> per-block modulation vector.
-    auto t = torch::full({B}, static_cast<float>(sigma * 1000.0),
-                         torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
-    auto emb = sinusoidal_timestep_embedding(t, 256).to(dt);
-    emb = ts_lin2->forward(torch::silu(ts_lin1->forward(emb)));    // [B,dim]
-    auto ts = adaln_lin->forward(torch::silu(emb)).unsqueeze(1);   // [B,1,9*dim]
+    // Row 0 = conditioning timestep (0), row 1 = the live sigma. With no
+    // conditioning only row 1 exists and everything broadcasts as before.
+    const bool i2v = cond_tokens > 0;
+    auto tvals = i2v ? torch::tensor({0.0f, static_cast<float>(sigma * 1000.0)},
+                                     torch::TensorOptions().dtype(torch::kFloat32).device(x.device()))
+                     : torch::full({1}, static_cast<float>(sigma * 1000.0),
+                                   torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
+    auto emb = sinusoidal_timestep_embedding(tvals, 256).to(dt);
+    emb = ts_lin2->forward(torch::silu(ts_lin1->forward(emb)));    // [rows,dim]
+    auto ts = adaln_lin->forward(torch::silu(emb)).unsqueeze(0);   // [1,rows,9*dim]
+    auto emb_ts = emb.unsqueeze(0);                                // [1,rows,dim]
     // The prompt stream runs its OWN adaLN (prompt_adaln_single) from the same
     // global timestep — compute_prompt_timestep takes a max over tokens, which
     // with one timestep for the whole clip is that value. Slicing the main adaLN
     // instead would feed the cross-attention the self-attention's shift/scale.
+    // compute_prompt_timestep takes the MAX over tokens; with the I2V pair
+    // {0, sigma} that is sigma, so the prompt stream stays single-valued even
+    // when the video stream is masked.
+    auto tmax = torch::full({B}, static_cast<float>(sigma * 1000.0),
+                            torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
     auto pemb = pts_lin2->forward(torch::silu(pts_lin1->forward(
-                    sinusoidal_timestep_embedding(t, 256).to(dt))));
+                    sinusoidal_timestep_embedding(tmax, 256).to(dt))));
     auto prompt_ts = prompt_adaln_lin->forward(torch::silu(pemb)).unsqueeze(1);
 
     auto pe = build_rope(pos, x.device(), dt);
-    for (auto& b : blocks_) x = b->forward(x, context, ts, prompt_ts, pe);
+    for (auto& b : blocks_) { b->cond_tokens_ = cond_tokens; x = b->forward(x, context, ts, prompt_ts, pe); }
 
     // Final modulation then project back to latent channels.
-    auto sst = scale_shift_table.to(dt).unsqueeze(0);              // [1,2,dim]
-    auto shift = sst.select(1, 0).unsqueeze(1), scale = sst.select(1, 1).unsqueeze(1);
-    x = rms_norm_plain(x, cfg_.eps) * (1 + scale) + shift;
-    return proj_out->forward(x);
+    // scale_shift_table[None,None] + embedded_timestep[:,:,None] — the raw
+    // timestep embedding, NOT the adaLN output, and NOT the table alone.
+    // Omitting embedded_timestep here leaves the final projection unmodulated.
+    auto ssv = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0)      // [1,1,2,dim]
+             + emb_ts.unsqueeze(2);                                    // [1,rows,1,dim]
+    auto shift_o = ssv.select(2, 0), scale_o = ssv.select(2, 1);       // [1,rows,dim]
+    auto xn = rms_norm_plain(x, cfg_.eps);
+    if (cond_tokens > 0 && cond_tokens < xn.size(1)) {
+        auto a = xn.narrow(1, 0, cond_tokens) * (1 + scale_o.narrow(1, 0, 1))
+               + shift_o.narrow(1, 0, 1);
+        auto b = xn.narrow(1, cond_tokens, xn.size(1) - cond_tokens)
+                   * (1 + scale_o.narrow(1, ssv.size(1) - 1, 1))
+               + shift_o.narrow(1, ssv.size(1) - 1, 1);
+        xn = torch::cat({a, b}, 1);
+    } else {
+        xn = xn * (1 + scale_o.narrow(1, ssv.size(1) - 1, 1))
+                + shift_o.narrow(1, ssv.size(1) - 1, 1);
+    }
+    return proj_out->forward(xn);
 }
 
 // ---------------------------------------------------------------------------

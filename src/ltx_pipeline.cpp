@@ -321,7 +321,8 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
 
     for (int i = 0; i < req.steps; ++i) {
         auto v = dit->forward(x.to(dtype_), c, sigmas[static_cast<std::size_t>(i)],
-                              tok.pos, static_cast<double>(geo.fps)).to(torch::kFloat32);
+                              tok.pos, static_cast<double>(geo.fps),
+                              cond_tok.defined() ? n0 : 0).to(torch::kFloat32);
         x = x + v * (sigmas[static_cast<std::size_t>(i) + 1] -
                      sigmas[static_cast<std::size_t>(i)]);
         if (cond_tok.defined()) x.narrow(1, 0, n0).copy_(cond_tok);

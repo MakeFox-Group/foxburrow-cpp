@@ -90,6 +90,9 @@ struct LtxBlockImpl : torch::nn::Cloneable<LtxBlockImpl> {
     torch::Tensor scale_shift_table;          // [9, dim]
     torch::Tensor prompt_scale_shift_table;   // [2, dim]
     LtxDiTConfig cfg_;
+    // I2V: number of LEADING tokens carrying the conditioning timestep (row 0
+    // of `ts`). 0 = every token shares one timestep.
+    int64_t cond_tokens_ = 0;
 };
 TORCH_MODULE(LtxBlock);
 
@@ -142,8 +145,14 @@ public:
     // Returns [B, L, 128].
     // `frame_rate` is real conditioning: the temporal rotary axis is measured
     // in SECONDS, so the same latent at 15 vs 25 fps is a different input.
+    // `cond_tokens` is the count of LEADING tokens held at timestep 0 — the I2V
+    // guide frame. LTX conditions by MASKING THE TIMESTEP, not by overwriting
+    // latents alone: the guide tokens must be told they are clean, or the model
+    // predicts a large velocity to remove noise that is not there and drags the
+    // whole clip with it.
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
-                          double sigma, const torch::Tensor& pos, double frame_rate = 25.0);
+                          double sigma, const torch::Tensor& pos, double frame_rate = 25.0,
+                          int64_t cond_tokens = 0);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 

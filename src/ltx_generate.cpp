@@ -198,7 +198,8 @@ int ltx_generate(const LtxGenerateArgs& in) {
         for (int i = 0; i < a.steps; ++i) {
             Timer tstep{"step"};
             auto v = dit->forward(x.to(dt), ctx, sigmas[static_cast<std::size_t>(i)], pos,
-                                      static_cast<double>(a.fps))
+                                      static_cast<double>(a.fps),
+                                      cond_tok.defined() ? n0 : 0)
                          .to(torch::kFloat32);
             if (a.cfg > 1.0) {
                 auto vu = dit->forward(x.to(dt), ctx_neg, sigmas[static_cast<std::size_t>(i)], pos,

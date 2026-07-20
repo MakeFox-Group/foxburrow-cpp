@@ -351,30 +351,34 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // EFFECTIVE pixels (width × height × latent frames), not image area — see
     // vram_coeff::kWanDitGateBpp. WanDitSampleStage::footprint_pixels() reports
     // in the same unit, so this gate and the stage agree by construction.
-    enum class GateFam { Sdxl, ZImage, Flux2, Anima, Wan };
+    enum class GateFam { Sdxl, ZImage, Flux2, Anima, Wan, Ltx };
     const GateFam gate_fam =
         (sch.op_tag.rfind("zimage_", 0) == 0) ? GateFam::ZImage
       : (sch.op_tag.rfind("flux2_", 0)  == 0) ? GateFam::Flux2
       : (sch.op_tag.rfind("anima_", 0)  == 0) ? GateFam::Anima
       : (sch.op_tag.rfind("wan_", 0)    == 0) ? GateFam::Wan
+      : (sch.op_tag.rfind("ltx_", 0)    == 0) ? GateFam::Ltx
                                               : GateFam::Sdxl;
     const char* keep_family =
         (gate_fam == GateFam::ZImage) ? "zimage"
       : (gate_fam == GateFam::Flux2)  ? "flux2"
       : (gate_fam == GateFam::Anima)  ? "anima"
       : (gate_fam == GateFam::Wan)    ? "wan"
+      : (gate_fam == GateFam::Ltx)    ? "ltx"
                                       : "sdxl";
     const char* keep_subkind =
         (gate_fam == GateFam::ZImage) ? "s3_dit"
       : (gate_fam == GateFam::Flux2)  ? "flux2_dit"
       : (gate_fam == GateFam::Anima)  ? "anima_dit"
       : (gate_fam == GateFam::Wan)    ? "wan_dit"
+      : (gate_fam == GateFam::Ltx)    ? "ltx_dit"
                                       : "unet";
     const std::size_t keep_fallback =
         (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitReserveBytes
       : (gate_fam == GateFam::Flux2)  ? vram_coeff::kFlux2DitReserveBytes
       : (gate_fam == GateFam::Anima)  ? vram_coeff::kAnimaStackReserveBytes
       : (gate_fam == GateFam::Wan)    ? vram_coeff::kWanDitReserveBytes
+      : (gate_fam == GateFam::Ltx)    ? vram_coeff::kLtxDitReserveBytes
                                       : vram_coeff::kSdxlUnetReserveBytes;
     const double gate_bpp =
         (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitGateBpp

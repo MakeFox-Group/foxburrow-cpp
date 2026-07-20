@@ -231,7 +231,7 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "zimage_hires",
                             "flux2", "flux2_hires",
-                            "anima", "anima_hires", "wan", "upscale",
+                            "anima", "anima_hires", "wan", "ltx", "upscale",
                             "bgremove", "vlm"}) {
         slots[cap] = entry(cap, dispatcher.total_for_capability(cap),
                            dispatcher.max_concurrent_for_capability(cap),
@@ -974,7 +974,7 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "zimage_hires",
                             "flux2", "flux2_hires",
-                            "anima", "anima_hires", "wan", "upscale",
+                            "anima", "anima_hires", "wan", "ltx", "upscale",
                             "bgremove", "vlm"})
     {
         mc[cap] = dispatcher.max_concurrent_for_capability(cap);
@@ -1734,7 +1734,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
                             "zimage", "zimage_hires",
                             "flux2", "flux2_hires",
-                            "anima", "anima_hires", "wan", "upscale",
+                            "anima", "anima_hires", "wan", "ltx", "upscale",
                             "bgremove", "vlm"}) {
         cap_caps[cap]   = dispatcher.max_concurrent_for_capability(cap);
         cap_totals[cap] = dispatcher.total_for_capability(cap);
@@ -3148,7 +3148,7 @@ void handle_one_request(
                                                 "sd15_hires", "zimage",
                                                 "zimage_hires",
                                                 "flux2", "flux2_hires",
-                                                "anima", "anima_hires", "wan",
+                                                "anima", "anima_hires", "wan", "ltx",
                                                 "upscale",
                                                 "bgremove", "vlm"}) {
                             mc[cap]  = dispatcher.max_concurrent_for_capability(cap);
@@ -4380,7 +4380,7 @@ void handle_one_request(
                                         "sd15_hires", "zimage",
                                         "zimage_hires",
                                         "flux2", "flux2_hires",
-                                        "anima", "anima_hires", "wan", "upscale",
+                                        "anima", "anima_hires", "wan", "ltx", "upscale",
                                         "bgremove", "vlm"}) {
                     cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
                 }

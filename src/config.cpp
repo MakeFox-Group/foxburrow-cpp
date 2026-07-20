@@ -339,7 +339,7 @@ const std::set<std::string>& known_capabilities() {
         "zimage", "zimage_hires",
         "flux2", "flux2_hires",
         "anima", "anima_hires",
-        "wan",
+        "wan", "ltx",
         "upscale", "tag", "tags", "bgremove", "vlm",
     };
     return caps;
@@ -348,7 +348,7 @@ const std::set<std::string>& known_capabilities() {
 const std::set<std::string>& main_lane_generate_families() {
     // Keep in sync with the hires-cleanup family list in finalize_gpu_capabilities.
     static const std::set<std::string> fams = {
-        "sdxl", "sd15", "zimage", "flux2", "anima", "wan",
+        "sdxl", "sd15", "zimage", "flux2", "anima", "wan", "ltx",
     };
     return fams;
 }

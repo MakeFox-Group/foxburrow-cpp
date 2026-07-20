@@ -158,6 +158,10 @@ inline constexpr std::size_t kWanLoraBytes         =  316ull * 1024 * 1024;
 // component through the pixel-bound stage (umT5 and the VAE are dropped before
 // it — see the residency discipline in wan_generate.cpp).
 inline constexpr std::size_t kWanDitReserveBytes   = kWanDitBytesFp16;
+// What the scheduler keeps reserved for a resident LTX DiT when it has no
+// measured figure yet. Falling back to the SDXL UNet's number here would let
+// the gate admit work against 13.9 GiB of weights it thinks are ~2.
+inline constexpr std::size_t kLtxDitReserveBytes   = kLtxDitBytes;
 
 // Per-family "one kept model component" reserve the per-card pixel gate carves
 // out of total VRAM before dividing the remainder by the family Bpp. For SDXL

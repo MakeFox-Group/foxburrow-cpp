@@ -281,7 +281,7 @@ void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
             l->weight_scale      = torch::full({1}, sc, at::TensorOptions()
                                        .device(device).dtype(torch::kFloat32));
             l->weight_scale_host = sc;
-            l->fp8_gemm_         = true;
+            l->use_prequantized_fp8();
             l->weight.set_data(at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++loaded; ++fp8n;

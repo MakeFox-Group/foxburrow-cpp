@@ -165,7 +165,23 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         auto x = (input.scalar_type() == torch::kBFloat16 ? input : input.to(torch::kBFloat16))
                      .reshape({-1, K});
         at::Tensor x_scale, x_fp8;
-        if (fp8_calibrating_) {
+        if (fp8_dynamic_) {
+            // True per-call dynamic activation scaling, computed ENTIRELY on
+            // device. Used by loaders that install an already-quantised weight
+            // from a checkpoint (Gemma 3, LTX DiT) rather than quantising a
+            // bf16 one at runtime: those never run the calibration pass, so
+            // act_scale_host_ would stay 0 and _scaled_mm would multiply the
+            // whole GEMM by zero — a silent all-zeros forward, not an error.
+            //
+            // No .item() anywhere, so this costs one amax reduction and no
+            // host sync; it is also strictly more accurate than a frozen scale
+            // because nothing ever clamps at 448.
+            auto amax = x.abs().amax().to(torch::kFloat32).reshape({1});
+            x_scale = amax.clamp_min(1e-12f) / static_cast<float>(foxburrow::fp8::kE4M3Max);
+            x_fp8 = (x / x_scale)
+                        .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
+                        .to(torch::kFloat8_e4m3fn);
+        } else if (fp8_calibrating_) {
             auto amax = x.abs().amax().to(torch::kFloat32);          // scalar reduction (calib only)
             float s = amax.item<float>() / static_cast<float>(foxburrow::fp8::kE4M3Max);
             if (!(s > 0.0f)) s = 1.0f;
@@ -219,8 +235,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     bool  fp8_calibrating() const { return fp8_calibrating_; }
     float fp8_act_scale() const { return act_scale_host_; }
 
+    // Enable the native fp8 GEMM for a weight that arrived ALREADY quantised
+    // (E4M3 + per-tensor scale straight out of the checkpoint). Selects the
+    // device-side dynamic activation scale, because the calibration pass that
+    // normally establishes that scale never runs on this path.
+    void use_prequantized_fp8() { fp8_gemm_ = true; fp8_dynamic_ = true; }
+
     bool  fp8_gemm_        = false;   // native fp8 GEMM path (set by quantize_to_fp8)
     bool  fp8_calibrating_ = false;   // first-gen dynamic-scale calibration in progress
+    bool  fp8_dynamic_     = false;   // per-call device-side activation scale
     float act_scale_host_  = 0.0f;    // RAM source of truth for the activation scale (eviction-safe)
     torch::Tensor act_scale_dev_;     // per-device scalar CACHE of act_scale_host_ (rebuilt on demand)
     torch::Tensor weight;

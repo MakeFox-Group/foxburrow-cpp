@@ -21,6 +21,7 @@
 #include "foxburrow/ltx_tae.hpp"
 #include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/gemma3_tokenizer.hpp"
+#include "foxburrow/gemma3_encoder.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -349,6 +350,15 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) != "--gemma3-tokenizer-selftest") continue;
         return foxburrow::gemma3_tokenizer_selftest((i + 1 < argc) ? argv[i + 1] : "");
+    }
+
+    // --gemma3-encoder-selftest <text-encoder ckpt> [device]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--gemma3-encoder-selftest") continue;
+        return foxburrow::gemma3_encoder_selftest(
+            (i + 1 < argc) ? argv[i + 1] : "",
+            (i + 2 < argc) ? std::atoi(argv[i + 2]) : 0,
+            (i + 3 < argc) ? argv[i + 3] : "");
     }
 
     // --wan14b-generate --prompt "..." [--image f] [--w --h --frames --steps

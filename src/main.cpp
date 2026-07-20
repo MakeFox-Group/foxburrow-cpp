@@ -17,6 +17,7 @@
 // it's done.
 
 #include "foxburrow/wan_generate.hpp"
+#include "foxburrow/wan14b.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -323,6 +324,35 @@ int main(int argc, char** argv) {
             return foxburrow::wan_selftest(md, arg(2, 0), arg(3, 640), arg(4, 640),
                                            arg(5, 13), arg(6, 4));
         }
+    }
+
+    // --wan14b-generate --prompt "..." [--image f] [--w --h --frames --steps
+    //   --cfg --shift --seed --gpu --fps --out --dump-frames --boundary --experts]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--wan14b-generate") continue;
+        foxburrow::Wan14BGenerateArgs a;
+        auto nx = [&](int k) -> std::string { return (k + 1 < argc) ? argv[k + 1] : std::string{}; };
+        for (int j = i + 1; j < argc; ++j) {
+            const std::string o = argv[j];
+            if      (o == "--prompt")      a.prompt      = nx(j);
+            else if (o == "--negative")    a.negative    = nx(j);
+            else if (o == "--image")       a.init_image  = nx(j);
+            else if (o == "--out")         a.output      = nx(j);
+            else if (o == "--dump-frames") a.dump_frames = nx(j);
+            else if (o == "--models")      a.models_dir  = nx(j);
+            else if (o == "--w")           a.width       = std::atoi(nx(j).c_str());
+            else if (o == "--h")           a.height      = std::atoi(nx(j).c_str());
+            else if (o == "--frames")      a.frames      = std::atoi(nx(j).c_str());
+            else if (o == "--steps")       a.steps       = std::atoi(nx(j).c_str());
+            else if (o == "--cfg")         a.cfg         = std::stod(nx(j));
+            else if (o == "--shift")       a.shift       = std::stod(nx(j));
+            else if (o == "--seed")        a.seed        = std::atol(nx(j).c_str());
+            else if (o == "--gpu")         a.device_index = std::atoi(nx(j).c_str());
+            else if (o == "--fps")         a.fps         = std::atoi(nx(j).c_str());
+            else if (o == "--boundary")    a.moe.boundary_sigma = std::stod(nx(j));
+            else if (o == "--experts")     a.moe.policy  = foxburrow::wan_expert_policy_from(nx(j));
+        }
+        return foxburrow::wan14b_generate(a);
     }
 
     // --wan14b-selftest <ckpt> [device w h frames]

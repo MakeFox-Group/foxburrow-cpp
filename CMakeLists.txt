@@ -245,6 +245,7 @@ add_library(foxburrow_core STATIC
     src/wan_pipeline.cpp
     src/wan_selftest.cpp
     src/wan_generate.cpp
+    src/wan14b.cpp
     src/umt5.cpp
     src/video_encoder.cpp
     src/vae_tile_selector.cpp

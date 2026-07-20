@@ -329,15 +329,19 @@ torch::Tensor QwenImageVAEImpl::decode(const torch::Tensor& z) {
     if (z.dim() == 4) {
         z5 = z.unsqueeze(2);                       // [B,16,1,h,w]
     } else if (z.dim() == 5) {
-        TORCH_CHECK(z.size(2) == 1,
-            "QwenImageVAE::decode only supports T=1 (still images); got T=", z.size(2));
+        // T > 1 is VIDEO (Wan 2.1 VAE, 4x temporal / 8x spatial). Every conv here is
+        // a genuine causal Conv3d, so a whole-clip forward is correct as written —
+        // frame t only ever sees frames <= t. The per-chunk feature cache the 2.2
+        // VAE carries is a MEMORY optimisation for decoding a clip in pieces, not a
+        // correctness requirement for decoding it in one pass.
         z5 = z;
     } else {
         TORCH_CHECK(false, "QwenImageVAE::decode expects a 4D or 5D latent; got dim=", z.dim());
     }
     auto x = conv2->forward(z5);
-    x = decoder->forward(x);            // [B,3,1,8h,8w]
-    return x.squeeze(2);                // [B,3,8h,8w]  raw decoder output (~[-1,1])
+    x = decoder->forward(x);            // [B,3,T_px,8h,8w]
+    // Preserve the still-image contract (4D in -> 4D out) and hand video back 5D.
+    return (z.dim() == 4 || x.size(2) == 1) ? x.squeeze(2) : x;
 }
 
 torch::Tensor QwenImageVAEImpl::encode(const torch::Tensor& x) {
@@ -347,8 +351,7 @@ torch::Tensor QwenImageVAEImpl::encode(const torch::Tensor& x) {
     if (x.dim() == 4) {
         x5 = x.unsqueeze(2);                       // [B,3,1,H,W]
     } else if (x.dim() == 5) {
-        TORCH_CHECK(x.size(2) == 1,
-            "QwenImageVAE::encode only supports T=1 (still images); got T=", x.size(2));
+        // T > 1 = video; see decode() for why a single causal pass is correct.
         x5 = x;
     } else {
         TORCH_CHECK(false, "QwenImageVAE::encode expects a 4D or 5D image; got dim=", x.dim());
@@ -356,7 +359,8 @@ torch::Tensor QwenImageVAEImpl::encode(const torch::Tensor& x) {
     auto h = encoder->forward(x5);      // [B,32,1,H/8,W/8]
     h = conv1->forward(h);              // [B,32,1,...]  (moments)
     auto mu = h.chunk(2, /*dim=*/1)[0]; // first 16 channels = mean (deterministic)
-    return mu.squeeze(2);              // [B,16,H/8,W/8]
+    // Still image in -> 4D out (Anima's contract); video in -> keep the time axis.
+    return (x.dim() == 4 || mu.size(2) == 1) ? mu.squeeze(2) : mu;
 }
 
 LoadStats QwenImageVAEImpl::load(SafetensorsFile& weights, torch::Device device,

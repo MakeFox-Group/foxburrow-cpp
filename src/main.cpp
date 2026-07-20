@@ -96,6 +96,13 @@ void usage() {
 
 }
 
+namespace foxburrow {
+// Defined in wan_selftest.cpp — loads the real Wan 2.2 weights and exercises the
+// DiT + VAE without needing the daemon, a job or the bot.
+int wan_selftest(const std::string& models_dir, int device_index,
+                 int width, int height, int frames, int steps);
+}
+
 int main(int argc, char** argv) {
     // ── CUDA caching-allocator configuration (compiled-in, no launch-line env) ──
     //
@@ -241,6 +248,18 @@ int main(int argc, char** argv) {
     // is small (a few % on conv-heavy stages) and the predictability is
     // worth it for production stability.
     at::globalContext().setBenchmarkCuDNN(false);
+
+    // --wan-selftest <models_dir> [device w h frames steps]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--wan-selftest") {
+            const std::string md = (i + 1 < argc) ? argv[i + 1] : "models/wan";
+            auto arg = [&](int k, int dflt) {
+                return (i + k < argc) ? std::atoi(argv[i + k]) : dflt;
+            };
+            return foxburrow::wan_selftest(md, arg(2, 0), arg(3, 640), arg(4, 640),
+                                           arg(5, 13), arg(6, 4));
+        }
+    }
 
     std::string config_path = "./foxburrow.ini";
     bool config_required = false;   // set true via --config <path>

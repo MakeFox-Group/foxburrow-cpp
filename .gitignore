@@ -48,3 +48,5 @@ engines.jsonl
 # Logs / scratch
 *.log
 foxburrowd.crash.log
+models/wan/
+models/loras/wan/

@@ -239,6 +239,11 @@ add_library(foxburrow_core STATIC
     src/unet.cpp
     src/upscaler_cache.cpp
     src/vae.cpp
+    src/wan_dit.cpp
+    src/wan_vae.cpp
+    src/wan_pipeline.cpp
+    src/wan_selftest.cpp
+    src/umt5.cpp
     src/vae_tile_selector.cpp
     src/zimage_pipeline.cpp
 )

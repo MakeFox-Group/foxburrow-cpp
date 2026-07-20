@@ -1,0 +1,354 @@
+#include "foxburrow/wan_dit.hpp"
+
+#include "foxburrow/dit_common.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <map>
+#include <optional>
+#include <mutex>
+#include <tuple>
+
+namespace foxburrow {
+
+// ---------------------------------------------------------------------------
+// RMSNorm
+// ---------------------------------------------------------------------------
+
+WanDiTRMSNormImpl::WanDiTRMSNormImpl(int64_t dim, double eps) : dim_(dim), eps_(eps) {
+    WanDiTRMSNormImpl::reset();
+}
+
+void WanDiTRMSNormImpl::reset() {
+    weight = register_parameter("weight", torch::empty({dim_}));
+}
+
+torch::Tensor WanDiTRMSNormImpl::forward(const torch::Tensor& x) {
+    // fp32 reduction, cast back. ComfyUI runs F::rms_norm at the input dtype and
+    // the official repo forces fp32; the difference is well under a bf16 ULP, and
+    // doing the reduction in fp32 costs nothing measurable on a [B,L,3072] tensor.
+    auto xf = x.to(torch::kFloat32);
+    auto v  = xf.pow(2).mean(-1, /*keepdim=*/true);
+    auto n  = xf * torch::rsqrt(v + eps_);
+    return (n.to(x.scalar_type()) * weight.to(x.scalar_type()));
+}
+
+// ---------------------------------------------------------------------------
+// RoPE
+// ---------------------------------------------------------------------------
+namespace {
+
+// One axis of the rotary table, as REAL 2x2 rotation matrices (ComfyUI's flux
+// formulation) rather than complex numbers. pos: [N]. Returns [N, dim/2, 2, 2].
+torch::Tensor rope_axis(const torch::Tensor& pos, int64_t dim, double theta) {
+    auto opts_f64 = torch::TensorOptions().dtype(torch::kFloat64).device(pos.device());
+    // scale = linspace(0, (dim-2)/dim, dim/2); omega = theta^-scale
+    auto scale = torch::linspace(0.0, static_cast<double>(dim - 2) / static_cast<double>(dim),
+                                 dim / 2, opts_f64);
+    auto omega = 1.0 / torch::pow(theta, scale);                       // [dim/2]
+    auto out   = torch::einsum("n,d->nd", {pos.to(torch::kFloat64), omega});  // [N, dim/2]
+    auto c = torch::cos(out), s = torch::sin(out);
+    // stack([cos, -sin, sin, cos]) -> [N, dim/2, 4] -> [N, dim/2, 2, 2]
+    auto st = torch::stack({c, -s, s, c}, -1);
+    return st.reshape({pos.size(0), dim / 2, 2, 2}).to(torch::kFloat32);
+}
+
+// Apply the rotation to [B, L, H, D]. freqs: [1, L, 1, D/2, 2, 2].
+torch::Tensor apply_rope1(const torch::Tensor& x, const torch::Tensor& freqs) {
+    const auto b = x.size(0), s = x.size(1), n = x.size(2), d = x.size(3);
+    // x  -> [b, s, n, d/2, 1, 2]      (each adjacent pair is one 2-vector)
+    // freqs -> [1, s, 1, d/2, 2, 2]   (each is one 2x2 rotation)
+    // out[..., r] = sum_c freqs[..., r, c] * x[..., c]   — a 2x2 matvec, broadcast
+    // over batch and heads. select(-1, c) keeps the ROW axis, giving
+    // [1,s,1,d/2,2] * [b,s,n,d/2,1] -> [b,s,n,d/2,2].
+    auto xf  = x.to(torch::kFloat32).reshape({b, s, n, d / 2, 1, 2});
+    auto out = freqs.select(-1, 0) * xf.select(-1, 0)
+             + freqs.select(-1, 1) * xf.select(-1, 1);
+    return out.reshape({b, s, n, d}).to(x.scalar_type());
+}
+
+}  // namespace
+
+torch::Tensor WanDiTImpl::build_rope(int64_t F, int64_t Hp, int64_t Wp, torch::Device dev) {
+    // Memoised: the table depends only on the patch grid and device, and is
+    // identical across every denoise step. Rebuilding it per step showed up as
+    // pure overhead in the reference implementations.
+    static std::mutex mu;
+    static std::map<std::tuple<int64_t, int64_t, int64_t, int8_t, int8_t>, torch::Tensor> cache;
+    const std::tuple<int64_t, int64_t, int64_t, int8_t, int8_t> key{
+        F, Hp, Wp, static_cast<int8_t>(dev.type()),
+        static_cast<int8_t>(dev.has_index() ? dev.index() : -1)};
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+    }
+
+    const int64_t head_dim = cfg_.dim / cfg_.num_heads;      // 128
+    const int64_t sixth    = head_dim / 6;                   // 21
+    const int64_t d_t = head_dim - 4 * sixth;                // 44  (time gets the remainder)
+    const int64_t d_h = 2 * sixth;                           // 42
+    const int64_t d_w = 2 * sixth;                           // 42
+
+    auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto ids_t = torch::arange(F,  opts).view({-1, 1, 1}).expand({F, Hp, Wp}).reshape({-1});
+    auto ids_h = torch::arange(Hp, opts).view({1, -1, 1}).expand({F, Hp, Wp}).reshape({-1});
+    auto ids_w = torch::arange(Wp, opts).view({1, 1, -1}).expand({F, Hp, Wp}).reshape({-1});
+
+    auto ft = rope_axis(ids_t, d_t, 10000.0);   // [L, 22, 2, 2]
+    auto fh = rope_axis(ids_h, d_h, 10000.0);   // [L, 21, 2, 2]
+    auto fw = rope_axis(ids_w, d_w, 10000.0);   // [L, 21, 2, 2]
+    auto f  = torch::cat({ft, fh, fw}, /*dim=*/1);            // [L, 64, 2, 2]
+    f = f.unsqueeze(0).unsqueeze(2);                          // [1, L, 1, 64, 2, 2]
+
+    std::lock_guard<std::mutex> lk(mu);
+    return cache.emplace(key, f).first->second;
+}
+
+// ---------------------------------------------------------------------------
+// Attention
+// ---------------------------------------------------------------------------
+namespace {
+
+// [B, L, H*D] -> SDPA -> [B, L, H*D]
+torch::Tensor attend(const torch::Tensor& q, const torch::Tensor& k,
+                     const torch::Tensor& v, int heads) {
+    const auto b = q.size(0), lq = q.size(1), lk = k.size(1);
+    const auto d = q.size(2) / heads;
+    auto qh = q.view({b, lq, heads, d}).transpose(1, 2);   // [B,H,Lq,D]
+    auto kh = k.view({b, lk, heads, d}).transpose(1, 2);
+    auto vh = v.view({b, lk, heads, d}).transpose(1, 2);
+    auto o  = at::scaled_dot_product_attention(qh, kh, vh);
+    return o.transpose(1, 2).reshape({b, lq, heads * d});
+}
+
+// Broadcast a per-FRAME modulation vector [B, T, C] across the tokens of each
+// frame so it lines up with x [B, L, C], L == T * Hp * Wp.
+torch::Tensor repeat_e(const torch::Tensor& e, const torch::Tensor& x) {
+    if (e.size(1) <= 1 || e.size(1) == x.size(1)) return e;
+    const int64_t reps = x.size(1) / e.size(1);
+    if (reps * e.size(1) == x.size(1))
+        return torch::repeat_interleave(e, reps, /*dim=*/1);
+    return torch::repeat_interleave(e, reps + 1, /*dim=*/1).slice(1, 0, x.size(1));
+}
+
+}  // namespace
+
+WanDiTSelfAttnImpl::WanDiTSelfAttnImpl(const WanDiTConfig& cfg) : cfg_(cfg) {
+    WanDiTSelfAttnImpl::reset();
+}
+
+void WanDiTSelfAttnImpl::reset() {
+    q = register_module("q", nn::Linear(cfg_.dim, cfg_.dim, true));
+    k = register_module("k", nn::Linear(cfg_.dim, cfg_.dim, true));
+    v = register_module("v", nn::Linear(cfg_.dim, cfg_.dim, true));
+    o = register_module("o", nn::Linear(cfg_.dim, cfg_.dim, true));
+    norm_q = register_module("norm_q", WanDiTRMSNorm(cfg_.dim, cfg_.eps));
+    norm_k = register_module("norm_k", WanDiTRMSNorm(cfg_.dim, cfg_.eps));
+}
+
+torch::Tensor WanDiTSelfAttnImpl::forward(const torch::Tensor& x, const torch::Tensor& freqs) {
+    const auto b = x.size(0), s = x.size(1);
+    const int64_t n = cfg_.num_heads, d = cfg_.dim / cfg_.num_heads;
+    // norm_q/norm_k normalise the FULL projection, then we view into heads and
+    // rotate. Order matters: normalise -> view -> RoPE.
+    auto qh = apply_rope1(norm_q->forward(q->forward(x)).view({b, s, n, d}), freqs);
+    auto kh = apply_rope1(norm_k->forward(k->forward(x)).view({b, s, n, d}), freqs);
+    auto out = attend(qh.reshape({b, s, n * d}), kh.reshape({b, s, n * d}),
+                      v->forward(x).view({b, s, n * d}), cfg_.num_heads);
+    return o->forward(out);
+}
+
+WanDiTCrossAttnImpl::WanDiTCrossAttnImpl(const WanDiTConfig& cfg) : cfg_(cfg) {
+    WanDiTCrossAttnImpl::reset();
+}
+
+void WanDiTCrossAttnImpl::reset() {
+    q = register_module("q", nn::Linear(cfg_.dim, cfg_.dim, true));
+    k = register_module("k", nn::Linear(cfg_.dim, cfg_.dim, true));
+    v = register_module("v", nn::Linear(cfg_.dim, cfg_.dim, true));
+    o = register_module("o", nn::Linear(cfg_.dim, cfg_.dim, true));
+    norm_q = register_module("norm_q", WanDiTRMSNorm(cfg_.dim, cfg_.eps));
+    norm_k = register_module("norm_k", WanDiTRMSNorm(cfg_.dim, cfg_.eps));
+}
+
+torch::Tensor WanDiTCrossAttnImpl::forward(const torch::Tensor& x, const torch::Tensor& context) {
+    auto qq = norm_q->forward(q->forward(x));
+    auto kk = norm_k->forward(k->forward(context));
+    auto vv = v->forward(context);
+    return o->forward(attend(qq, kk, vv, cfg_.num_heads));
+}
+
+// ---------------------------------------------------------------------------
+// Block
+// ---------------------------------------------------------------------------
+
+WanDiTBlockImpl::WanDiTBlockImpl(const WanDiTConfig& cfg) : cfg_(cfg) {
+    WanDiTBlockImpl::reset();
+}
+
+void WanDiTBlockImpl::reset() {
+    self_attn  = register_module("self_attn",  WanDiTSelfAttn(cfg_));
+    cross_attn = register_module("cross_attn", WanDiTCrossAttn(cfg_));
+    norm3 = register_module("norm3",
+        torch::nn::LayerNorm(torch::nn::LayerNormOptions({cfg_.dim}).eps(cfg_.eps).elementwise_affine(true)));
+    ffn0 = register_module("ffn0", nn::Linear(cfg_.dim, cfg_.ffn_dim, true));
+    ffn2 = register_module("ffn2", nn::Linear(cfg_.ffn_dim, cfg_.dim, true));
+    modulation = register_parameter("modulation", torch::empty({1, 6, cfg_.dim}));
+}
+
+torch::Tensor WanDiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& e0,
+                                             const torch::Tensor& freqs, const torch::Tensor& context) {
+    auto x = x_in.contiguous();
+    // e0 is [B,T,6,C]; modulation is [1,6,C]. unsqueeze(0) -> [1,1,6,C], add, unbind
+    // the 6 along dim 2 -> six [B,T,C] tensors.
+    auto e = (modulation.to(x.scalar_type()).unsqueeze(0) + e0).unbind(2);
+
+    auto y = self_attn->forward(
+        torch::addcmul(repeat_e(e[0], x), layer_norm_no_affine(x, cfg_.eps),
+                       1 + repeat_e(e[1], x)),
+        freqs);
+    x = torch::addcmul(x, y, repeat_e(e[2], x));
+
+    // Cross-attention is NOT modulated (matches the reference).
+    x = x + cross_attn->forward(norm3->forward(x), context);
+
+    auto h = torch::addcmul(repeat_e(e[3], x), layer_norm_no_affine(x, cfg_.eps),
+                            1 + repeat_e(e[4], x));
+    h = ffn2->forward(torch::gelu(ffn0->forward(h), "tanh"));
+    x = torch::addcmul(x, h, repeat_e(e[5], x));
+    return x;
+}
+
+// ---------------------------------------------------------------------------
+// WanDiT
+// ---------------------------------------------------------------------------
+
+WanDiTImpl::WanDiTImpl(const WanDiTConfig& cfg) : cfg_(cfg) {
+    patch_embedding = register_module("patch_embedding",
+        torch::nn::Conv3d(torch::nn::Conv3dOptions(cfg_.in_dim, cfg_.dim,
+                              {cfg_.patch_t, cfg_.patch_h, cfg_.patch_w})
+                          .stride({cfg_.patch_t, cfg_.patch_h, cfg_.patch_w}).bias(true)));
+    text_embedding0 = register_module("text_embedding0", nn::Linear(cfg_.text_dim, cfg_.dim, true));
+    text_embedding2 = register_module("text_embedding2", nn::Linear(cfg_.dim, cfg_.dim, true));
+    time_embedding0 = register_module("time_embedding0", nn::Linear(cfg_.freq_dim, cfg_.dim, true));
+    time_embedding2 = register_module("time_embedding2", nn::Linear(cfg_.dim, cfg_.dim, true));
+    time_projection1 = register_module("time_projection1", nn::Linear(cfg_.dim, 6 * cfg_.dim, true));
+    blocks_.reserve(cfg_.num_layers);
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        blocks_.push_back(register_module("block" + std::to_string(i), WanDiTBlock(cfg_)));
+    }
+    const int64_t patch_prod = cfg_.patch_t * cfg_.patch_h * cfg_.patch_w;
+    head_head = register_module("head_head", nn::Linear(cfg_.dim, patch_prod * cfg_.out_dim, true));
+    head_modulation = register_parameter("head_modulation", torch::empty({1, 2, cfg_.dim}));
+}
+
+void WanDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
+    torch::NoGradGuard ng;
+    int missing = 0, loaded = 0;
+
+    // Our module names are flattened (ffn0, text_embedding0) because libtorch
+    // submodule names cannot contain '.', so map explicitly onto the file's
+    // Sequential-style keys. Verified against the shipped
+    // wan2.2_ti2v_5B_fp16.safetensors: 825 tensors = 30 blocks x 27 + 15.
+    // `as` overrides the target dtype for the few tensors that must not follow the
+    // model dtype (see patch_embedding below).
+    auto put = [&](torch::Tensor dst, const std::string& key,
+                   std::optional<c10::ScalarType> as = std::nullopt) {
+        auto e = f.get(key);
+        if (!e) { spdlog::warn("[wan-dit] missing key: {}", key); ++missing; return; }
+        auto cpu = f.materialize(key);
+        const auto want = as.value_or(dtype);
+        const auto tdt = at::isFloatingType(cpu.scalar_type()) ? want : cpu.scalar_type();
+        std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
+        dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
+        dst.data().copy_(cpu.to(tdt), /*non_blocking=*/true);
+        ++loaded;
+    };
+    auto put_lin = [&](nn::Linear& l, const std::string& base) {
+        put(l->weight, base + ".weight");
+        if (l->bias.defined() && l->bias.numel() > 0) put(l->bias, base + ".bias");
+    };
+
+    // patch_embedding stays in fp32. ComfyUI declares this Conv3d with
+    // dtype=torch.float32 and feeds it x.float(), casting the result back to the
+    // model dtype — the patch embed is the one place Wan wants full precision.
+    // Loading it at the model dtype instead makes conv3d fail outright on the
+    // input/weight type mismatch (and would silently change numerics if it didn't).
+    put(patch_embedding->weight, "patch_embedding.weight", torch::kFloat32);
+    put(patch_embedding->bias,   "patch_embedding.bias",   torch::kFloat32);
+    put_lin(text_embedding0,  "text_embedding.0");
+    put_lin(text_embedding2,  "text_embedding.2");
+    put_lin(time_embedding0,  "time_embedding.0");
+    put_lin(time_embedding2,  "time_embedding.2");
+    put_lin(time_projection1, "time_projection.1");
+
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        const std::string b = "blocks." + std::to_string(i) + ".";
+        auto& blk = blocks_[static_cast<std::size_t>(i)];
+        put_lin(blk->self_attn->q,  b + "self_attn.q");
+        put_lin(blk->self_attn->k,  b + "self_attn.k");
+        put_lin(blk->self_attn->v,  b + "self_attn.v");
+        put_lin(blk->self_attn->o,  b + "self_attn.o");
+        put(blk->self_attn->norm_q->weight, b + "self_attn.norm_q.weight");
+        put(blk->self_attn->norm_k->weight, b + "self_attn.norm_k.weight");
+        put_lin(blk->cross_attn->q, b + "cross_attn.q");
+        put_lin(blk->cross_attn->k, b + "cross_attn.k");
+        put_lin(blk->cross_attn->v, b + "cross_attn.v");
+        put_lin(blk->cross_attn->o, b + "cross_attn.o");
+        put(blk->cross_attn->norm_q->weight, b + "cross_attn.norm_q.weight");
+        put(blk->cross_attn->norm_k->weight, b + "cross_attn.norm_k.weight");
+        put(blk->norm3->weight, b + "norm3.weight");
+        put(blk->norm3->bias,   b + "norm3.bias");
+        put_lin(blk->ffn0, b + "ffn.0");
+        put_lin(blk->ffn2, b + "ffn.2");
+        put(blk->modulation, b + "modulation");
+    }
+
+    put_lin(head_head, "head.head");
+    put(head_modulation, "head.modulation");
+
+    spdlog::info("[wan-dit] loaded {} tensors ({} missing) onto {} as {}",
+                 loaded, missing, device.str(), c10::toString(dtype));
+    if (missing) throw std::runtime_error("wan-dit: " + std::to_string(missing) +
+                                          " missing tensors — wrong checkpoint?");
+}
+
+torch::Tensor WanDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor& t,
+                                  const torch::Tensor& context_in) {
+    const auto dtype = x_in.scalar_type();
+
+    // patch_embedding runs in fp32 (ComfyUI forces this) then casts back.
+    auto x = patch_embedding->forward(x_in.to(torch::kFloat32)).to(dtype);  // [B,C,F,Hp,Wp]
+    const int64_t B  = x.size(0);
+    const int64_t F  = x.size(2), Hp = x.size(3), Wp = x.size(4);
+    x = x.flatten(2).transpose(1, 2);                                        // [B, L, C]
+
+    // Per-frame timestep -> [B, T, C], then the six modulation vectors.
+    auto e = sinusoidal_timestep_embedding(t.flatten(), cfg_.freq_dim).to(dtype);
+    e = time_embedding2->forward(torch::silu(time_embedding0->forward(e)));
+    e = e.reshape({t.size(0), -1, cfg_.dim});                                // [B, T, C]
+    auto e0 = time_projection1->forward(torch::silu(e)).unflatten(2, {6, cfg_.dim});
+
+    auto context = text_embedding2->forward(
+        torch::gelu(text_embedding0->forward(context_in.to(dtype)), "tanh"));
+
+    auto freqs = build_rope(F, Hp, Wp, x.device());
+
+    for (auto& blk : blocks_) x = blk->forward(x, e0, freqs, context);
+
+    // Head: e is [B,T,C] -> [B,T,2,C] -> two [B,T,C].
+    auto he = (head_modulation.to(dtype).unsqueeze(0) + e.unsqueeze(2)).unbind(2);
+    x = head_head->forward(torch::addcmul(repeat_e(he[0], x),
+                                          layer_norm_no_affine(x, cfg_.eps),
+                                          1 + repeat_e(he[1], x)));
+
+    // unpatchify: [B, L, pt*ph*pw*C] -> [B, C, F*pt, Hp*ph, Wp*pw]
+    const int64_t c = cfg_.out_dim;
+    x = x.slice(1, 0, F * Hp * Wp)
+         .view({B, F, Hp, Wp, cfg_.patch_t, cfg_.patch_h, cfg_.patch_w, c});
+    x = torch::einsum("bfhwpqrc->bcfphqwr", {x});
+    return x.reshape({B, c, F * cfg_.patch_t, Hp * cfg_.patch_h, Wp * cfg_.patch_w});
+}
+
+}  // namespace foxburrow

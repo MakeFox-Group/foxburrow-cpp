@@ -217,8 +217,13 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     // stacks would apply the wrong ones. Reload when the stack changes.
     const std::string key = lora_key(req);
     if (dit_ && key != dit_lora_key_) unload_dit();
-    // Nothing else may be resident when the 13.9 GiB DiT loads.
-    if (!dit_ && (text_ || conn_)) { unload_text(); unload_conn(); release_free_vram(); }
+    // NOTHING else may be resident when the 13.9 GiB DiT loads — including the
+    // VAE, which the i2v guide encode pulls in just before this stage. Leaving
+    // its 1.56 GiB behind puts the denoise at 15.45 GiB against a 15.05 GiB
+    // budget and OOMs at 720p; the decode stage reloads it afterwards.
+    if (!dit_ && (text_ || conn_ || tae_)) {
+        unload_text(); unload_conn(); unload_tae(); release_free_vram();
+    }
     if (!dit_) {
         auto df = bundle_.primary ? bundle_.primary
                                   : SafetensorsFile::open(g_ltx_dir / kDitFile);

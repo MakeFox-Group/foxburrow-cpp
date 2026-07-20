@@ -1943,14 +1943,21 @@ std::size_t ltx_clip_bytes(const foxburrow::LtxPipeline::Geometry& g) {
          * static_cast<std::size_t>(g.height) * 3ull * 4ull;
 }
 
-// Denoise activation. Measured: 704x480x25f (1320 tokens) peaked 14.33 GiB
-// against 13.87 resident => ~0.46 GiB; 1280x704x41f (5280 tokens) peaked 15.32
-// => ~1.45 GiB. That is ~290 KiB per token, near enough linear because the
-// attention runs through a flash kernel and never materialises the L x L score
-// matrix. A quadratic term here would refuse 720p outright.
+// Denoise activation, calibrated against measured peaks (total minus the
+// 13.87 GiB resident DiT):
+//   1320 tokens (704x480x25f)  peak 14.33 GiB => ~0.46 GiB
+//   5280 tokens (1280x704x25f) peak 14.99 GiB => ~1.12 GiB
+// ~200 KiB per token, linear: attention runs through a flash kernel and never
+// materialises the L x L score matrix, so a quadratic term here is wrong AND
+// refuses 720p outright.
+//
+// This estimate feeds the ACCEPT GATE, so over-quoting is not free caution — at
+// 720p the DiT genuinely needs ~15.0 GiB of a 15.36 GiB fence, and an earlier
+// 297 KiB/token + 256 MiB floor put the quote at ~16 GiB and returned
+// cold_infeasible for work that runs fine.
 std::size_t ltx_dit_activation_bytes(const foxburrow::LtxPipeline::Geometry& g) {
-    return static_cast<std::size_t>(g.tokens()) * 297ull * 1024ull
-         + 256ull * kMiB;
+    return static_cast<std::size_t>(g.tokens()) * 200ull * 1024ull
+         + 64ull * kMiB;
 }
 
 std::size_t wan_clip_bytes(const foxburrow::WanPipeline::Geometry& g) {

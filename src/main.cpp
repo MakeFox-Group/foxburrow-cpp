@@ -35,6 +35,7 @@
 #include <nvml.h>
 
 // Terminate diagnostics (see the std::set_terminate handler at the top of main).
+#include "foxburrow/crash_context.hpp"
 #include <cxxabi.h>      // __cxa_current_exception_type / __cxa_demangle
 #include <execinfo.h>    // backtrace / backtrace_symbols_fd
 #include <unistd.h>      // _exit, STDERR_FILENO
@@ -187,6 +188,9 @@ int main(int argc, char** argv) {
                 "destructor or a noexcept violation, not an uncaught throw.\n");
         }
 
+        std::fflush(stderr);
+        foxburrow::crash::dump(STDERR_FILENO);   // which GPU was doing what
+
         void* frames[64];
         const int n = ::backtrace(frames, 64);
         std::fprintf(stderr, "FATAL terminate: backtrace (%d frames):\n", n);
@@ -195,6 +199,12 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
         _exit(134);
     });
+
+    // Second net: SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT never reach the
+    // terminate handler above, so they get their own — on an alternate stack so a
+    // stack-overflow segfault can still report itself. Both nets print the same
+    // per-GPU in-flight snapshot.
+    foxburrow::crash::install_fatal_signal_handlers();
 
     // cuDNN tuning. By default cuDNN's benchmark mode tries every algorithm
     // for each unique conv shape and picks the fastest — but "fastest" can

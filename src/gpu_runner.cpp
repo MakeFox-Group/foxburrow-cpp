@@ -13,6 +13,8 @@
 #include <string>
 
 #include <c10/cuda/CUDACachingAllocator.h>
+#include "foxburrow/crash_context.hpp"
+
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
@@ -140,6 +142,18 @@ void GpuRunner::loop() {
         } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
             (*sp)->set_state(StageState::Running);
             WorkQueue::instance().on_stage_started((*sp)->id(), gpu_.index());
+        }
+
+        // Black box for the crash handlers. If the daemon dies during this stage,
+        // the terminate/signal handler prints exactly which GPU was running which
+        // op on which model for which job — enough to replay it. Lock-free, fixed
+        // buffer, cleared on the way out below.
+        if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
+            foxburrow::crash::note(gpu_.index(), "job",
+                                   (*jp)->primary_model().label.c_str(), (*jp)->id().c_str());
+        } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+            foxburrow::crash::note(gpu_.index(), (*sp)->op_tag().c_str(),
+                                   (*sp)->model_ref().label.c_str(), (*sp)->job_id().c_str());
         }
 
         // The actual run + completion. Retryable: a stage is functional
@@ -409,6 +423,10 @@ void GpuRunner::loop() {
             }
             gpu_.record_error();
         }
+        // Work is done (or failed) — this GPU is no longer executing it, so stop
+        // the crash handlers attributing a later death to a finished stage.
+        foxburrow::crash::clear(gpu_.index());
+
         // Fragmentation control (introspect-detect + teardown-rebuild). At this
         // job boundary the GPU is still Busy (set_ready is the last line below),
         // so the scheduler already routes new work to an idle card while we work.

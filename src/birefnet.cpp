@@ -358,9 +358,26 @@ std::vector<torch::Tensor> BiRefNetImpl::forward(const torch::Tensor& x) {
     // outputs along channel (mul_scl_ipt='cat'). Both runs see the same
     // network, just different image sizes.
     auto outs_full = bb->forward(x);
+    // Half-resolution pass. Pass an EXPLICIT output size rather than
+    // scale_factor=0.5.
+    //
+    // A float scale_factor makes ATen emit the "default behavior for
+    // interpolate/upsample with float scale_factor changed in 1.6.0" warning on
+    // every single bgremove — because with recompute_scale_factor unset it now
+    // uses the scale directly and derives the output size as
+    // floor(input * scale), rather than the pre-1.6 computed-size behaviour.
+    //
+    // floor(H * 0.5) is exactly integer H / 2 for non-negative H, so computing
+    // the size here is bit-identical to what ATen does today — this changes no
+    // output, it just states the intent unambiguously and pins the semantics so
+    // a future libtorch default can't silently move them. Every other
+    // interpolate in this file already passes .size(); this was the last one
+    // that didn't.
+    const int64_t half_h = x.size(2) / 2;
+    const int64_t half_w = x.size(3) / 2;
     auto x_half = torch::nn::functional::interpolate(
         x, torch::nn::functional::InterpolateFuncOptions()
-              .scale_factor(std::vector<double>{0.5, 0.5})
+              .size(std::vector<int64_t>{half_h, half_w})
               .mode(torch::kBilinear)
               .align_corners(true));
     auto outs_half = bb->forward(x_half);

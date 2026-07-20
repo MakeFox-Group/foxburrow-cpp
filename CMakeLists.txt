@@ -34,6 +34,32 @@ if(FOX_DEBUG)
 endif()
 
 # Release defaults to -O3 -DNDEBUG. Layer LTO on top.
+#
+# DEBUGGABILITY: Release also carries -g and keeps frame pointers.
+#
+# A full core is useless here and always will be — the host checkpoint cache is
+# tens of GB of ANONYMOUS memory ([caches] checkpoint_gib), and coredump_filter
+# already excludes file-backed pages, so there is nothing left to trim. Prod's
+# 2026-07-19 core was 14.5 GB, truncated, and gdb could not even walk its
+# shared-library list. So diagnosis has to happen IN-PROCESS, at the moment of
+# death, which needs symbols and walkable frames:
+#
+#   -g1                      line tables + function descriptions: exactly what a
+#                            BACKTRACE needs, without the local-variable DWARF
+#                            that full -g emits. Full -g took this binary from
+#                            14.8 MB to 386 MB, which is a lot to ship around a
+#                            fleet for information no crash handler reads. Does
+#                            not change codegen or speed either way.
+#   -fno-omit-frame-pointer  makes the stack walkable at -O3. backtrace() falls
+#                            back to CFI without it, which loses frames through
+#                            inlined/optimised code — exactly the frames worth
+#                            having. ~1% cost, worth it on a daemon that has
+#                            aborted five times with zero evidence.
+#
+# Strip at packaging time if binary size ever matters; do NOT drop these to get
+# a smaller build.
+add_compile_options($<$<CONFIG:Release>:-g1> $<$<CONFIG:Release>:-fno-omit-frame-pointer>)
+
 include(CheckIPOSupported)
 check_ipo_supported(RESULT _has_lto OUTPUT _lto_err)
 if(_has_lto)

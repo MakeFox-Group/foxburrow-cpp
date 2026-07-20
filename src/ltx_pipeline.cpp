@@ -51,9 +51,29 @@ void ltx_snap_geometry(int& width, int& height, int& frames) {
     }
 }
 
+// The ladder the OFFICIAL LTX-2.3 image-to-video blueprint feeds the distilled
+// model, verbatim from its ManualSigmas node. It is NOT the LTXVScheduler
+// formula: it holds near 1.0 for five steps and then drops hard, where the
+// formula descends smoothly. Using the formula on this checkpoint is what made
+// output mushy and weakly prompt-following — the model is distilled onto THIS
+// schedule and no other.
+//
+// (The blueprint's second, refinement pass after the spatial upscaler uses
+// 0.85, 0.725, 0.4219, 0.0 — not implemented here.)
+const std::vector<double>& ltx_distilled_sigmas() {
+    static const std::vector<double> s = {
+        1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0
+    };
+    return s;
+}
+
 std::vector<double> ltx_sigmas(int steps, int64_t tokens,
                                double base_shift, double max_shift,
                                bool stretch, double terminal) {
+    // The distilled checkpoint is an 8-step model with a fixed, published
+    // ladder. Resolution-dependent shift does not apply to it.
+    if (steps == 8) return ltx_distilled_sigmas();
+
     std::vector<double> s;
     s.reserve(static_cast<std::size_t>(steps) + 1);
 
@@ -219,7 +239,7 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
     g.lt = ltx_latent_frames(g.frames);
     g.lh = g.height / LtxTinyAEImpl::kSpatialScale;
     g.lw = g.width  / LtxTinyAEImpl::kSpatialScale;
-    g.fps = req.fps > 0 ? req.fps : 15;
+    g.fps = req.fps > 0 ? req.fps : 24;
     return g;
 }
 

@@ -52,6 +52,9 @@ int64_t ltx_latent_frames(int frames);
 // The shift is a function of TOKEN COUNT, so the schedule genuinely differs
 // between 480p and 720p — reusing one resolution's ladder at another is a real
 // quality change, not a rounding detail.
+// The published 8-step ladder for the distilled checkpoint.
+const std::vector<double>& ltx_distilled_sigmas();
+
 std::vector<double> ltx_sigmas(int steps, int64_t tokens,
                                double base_shift = 0.95, double max_shift = 2.05,
                                bool stretch = true, double terminal = 0.1);
@@ -109,7 +112,7 @@ public:
     struct Geometry {
         int     width = 0, height = 0, frames = 0;
         int64_t lt = 0, lh = 0, lw = 0;    // latent [1,lt,128,lh,lw]
-        int     fps = 15;
+        int     fps = 24;
         int64_t tokens() const { return lt * lh * lw; }
     };
     static Geometry geometry_for(const GenerateParams& req);

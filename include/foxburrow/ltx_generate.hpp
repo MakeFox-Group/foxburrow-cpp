@@ -39,7 +39,10 @@ struct LtxGenerateArgs {
     int64_t seed = -1;
 
     int device_index = 0;
-    int fps = 15;
+    // 24: what the official blueprint conditions on (LTXVConditioning) and
+    // outputs. The temporal rotary axis is in SECONDS, so this is not a
+    // container detail — telling the model 15 changes the motion it generates.
+    int fps = 24;
     int cq  = 23;
 
     std::string out = "ltx.mp4";

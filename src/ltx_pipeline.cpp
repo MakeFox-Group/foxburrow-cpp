@@ -86,6 +86,11 @@ const std::vector<double>& ltx_distilled_sigmas() {
     return s;
 }
 
+const std::vector<double>& ltx_refine_sigmas() {
+    static const std::vector<double> s = {0.85, 0.7250, 0.4219, 0.0};
+    return s;
+}
+
 std::vector<double> ltx_sigmas(int steps, int64_t tokens,
                                double base_shift, double max_shift,
                                bool stretch, double terminal) {

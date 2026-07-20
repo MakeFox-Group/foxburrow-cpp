@@ -3,6 +3,7 @@
 #include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/ltx_tae.hpp"
+#include "foxburrow/ltx_upsampler.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/image_io.hpp"
@@ -77,9 +78,19 @@ int ltx_generate(const LtxGenerateArgs& in) {
 
     ltx_snap_geometry(a.width, a.height, a.frames);
     const int64_t T = ltx_latent_frames(a.frames);
-    const int64_t lh = a.height / LtxTinyAEImpl::kSpatialScale;
-    const int64_t lw = a.width  / LtxTinyAEImpl::kSpatialScale;
-    const int64_t L  = T * lh * lw;
+    // TWO-STAGE, as the official blueprint does it: sample at HALF resolution,
+    // upsample the LATENT x2, then refine. Generating straight at full
+    // resolution is a different operation and the distilled model is markedly
+    // worse at it — that is where the incoherence came from.
+    int bw = a.width / 2, bh = a.height / 2, bf = a.frames;
+    ltx_snap_geometry(bw, bh, bf);
+    const int64_t blh = bh / LtxVideoVAEImpl::kSpatialScale;
+    const int64_t blw = bw / LtxVideoVAEImpl::kSpatialScale;
+    const int64_t lh = a.height / LtxVideoVAEImpl::kSpatialScale;
+    const int64_t lw = a.width  / LtxVideoVAEImpl::kSpatialScale;
+    const int64_t L  = T * blh * blw;
+    spdlog::info("[ltx] two-stage: base {}x{} ({}x{} latent) -> refine {}x{} ({}x{})",
+                 bw, bh, blw, blh, a.width, a.height, lw, lh);
 
     // -1 is the ONLY sentinel for "pick one" — every other negative value is a
     // seed a user can legitimately ask for twice.
@@ -129,7 +140,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
     // ---- 1b. I2V conditioning -------------------------------------------
     // Encoded here, before the DiT's 13.9 GiB lands, because the TAE is 0.1 GiB
     // and doing it later would mean holding both.
-    torch::Tensor cond;
+    torch::Tensor cond, cond_full;
     if (!a.image.empty()) {
         auto tf = SafetensorsFile::open(dir / "LTX23_video_vae_bf16.safetensors");
         LtxVideoVAE tae;
@@ -139,14 +150,24 @@ int ltx_generate(const LtxGenerateArgs& in) {
                                          std::istreambuf_iterator<char>());
         auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);
         if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
-        if (hwc.size(0) != a.height || hwc.size(1) != a.width)
-            hwc = lanczos_resize_u8(hwc, a.height, a.width);   // (h, w) — height first
+        if (hwc.size(0) != bh || hwc.size(1) != bw)
+            hwc = lanczos_resize_u8(hwc, bh, bw);   // (h, w) — height first
         // encode() takes [0,1] and converts internally.
         auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
         cond = tae->encode(img.unsqueeze(0).unsqueeze(0).to(dev).to(dt))
                    .narrow(1, 0, 1).contiguous();
-        spdlog::info("[ltx] init image encoded -> [{},{},{},{},{}]",
-                     cond.size(0), cond.size(1), cond.size(2), cond.size(3), cond.size(4));
+        // The refinement pass re-applies the guide at FULL resolution
+        // (the blueprint's second LTXVImgToVideoInplace, strength 1.0), so
+        // encode it here too while the VAE is already resident.
+        auto hwc2 = decode_image_bytes(bytes, /*prefer_rgba=*/false);
+        if (hwc2.size(2) == 4) hwc2 = hwc2.narrow(2, 0, 3).contiguous();
+        if (hwc2.size(0) != a.height || hwc2.size(1) != a.width)
+            hwc2 = lanczos_resize_u8(hwc2, a.height, a.width);
+        auto img2 = hwc2.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
+        cond_full = tae->encode(img2.unsqueeze(0).unsqueeze(0).to(dev).to(dt))
+                        .narrow(1, 0, 1).contiguous();
+        spdlog::info("[ltx] guide encoded: base [{}x{}] refine [{}x{}]",
+                     cond.size(4), cond.size(3), cond_full.size(4), cond_full.size(3));
     }
     c10::cuda::CUDACachingAllocator::emptyCache();
 
@@ -170,7 +191,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
 
         auto gen = at::cuda::detail::createCUDAGenerator(a.device_index);
         gen.set_current_seed(static_cast<uint64_t>(seed));
-        auto x5 = torch::randn({1, T, LtxTinyAEImpl::kLatentChannels, lh, lw}, gen,
+        auto x5 = torch::randn({1, T, LtxVideoVAEImpl::kLatentChannels, blh, blw}, gen,
                                torch::TensorOptions().device(dev).dtype(torch::kFloat32));
 
         auto tok = ltx_patchify(x5.to(dt));
@@ -186,7 +207,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
 
         // I2V: latent frame 0 is the first lh*lw tokens (token order is
         // t-major). Hold them clean across every step.
-        const int64_t n0 = lh * lw;
+        const int64_t n0 = blh * blw;
         torch::Tensor cond_tok;
         if (cond.defined()) {
             cond_tok = cond.to(torch::kFloat32)
@@ -237,7 +258,70 @@ int ltx_generate(const LtxGenerateArgs& in) {
                      ts.ms() / 1000.0, ts.ms() / 1000.0 / a.steps,
                      gib(vram_used(a.device_index)));
 
-        latent = ltx_unpatchify(x.to(dt), T, lh, lw);
+        latent = ltx_unpatchify(x.to(dt), T, blh, blw);
+
+    }
+    // ---- Stage 2: x2 latent upsample, then a 3-step refinement -----------
+    // Sequenced in separate scopes because none of these fit together: the DiT
+    // is 13.9 GiB, the upsampler 1.0, and the refine activation ~1.2 at 720p.
+    // Reloading the DiT costs ~1.7 s and is cheaper than not fitting.
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    {
+        Timer tu{"upsample"};
+        auto uf = SafetensorsFile::open(dir / "ltx-2.3-spatial-upscaler-x2-1.1.safetensors");
+        LtxLatentUpsampler ups;
+        ups->load(*uf, dev, dt);
+        latent = ups->forward(latent);
+        spdlog::info("[ltx] latent upsampled to [{}x{}] in {:.1f}s",
+                     latent.size(4), latent.size(3), tu.ms() / 1000.0);
+    }
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    {
+        auto df = SafetensorsFile::open(dir / a.checkpoint);
+        LtxDiT dit(LtxDiTImpl::config_from(*df));
+        dit->load(*df, dev, dt);
+        if (!a.lora.empty()) {
+            auto lf = SafetensorsFile::open(a.lora);
+            ltx_apply_lora(*dit, *lf, static_cast<float>(a.lora_scale), dev, dt);
+        }
+        auto gen2 = at::cuda::detail::createCUDAGenerator(a.device_index);
+        gen2.set_current_seed(static_cast<uint64_t>(seed) ^ 0x9e3779b9ull);
+
+        const auto rs = ltx_refine_sigmas();
+        auto rtok = ltx_patchify(latent.to(dt));
+        auto rx = rtok.tokens.to(torch::kFloat32);
+        // Guide at full resolution, strength 1.0 on this pass.
+        const int64_t rn0 = lh * lw;
+        torch::Tensor rcond;
+        if (cond_full.defined()) {
+            rcond = cond_full.to(dev).to(torch::kFloat32)
+                        .permute({0, 1, 3, 4, 2})
+                        .reshape({1, rn0, LtxVideoVAEImpl::kLatentChannels});
+        }
+        // Re-noise the upsampled latent to the first refine sigma: this is a
+        // refinement of existing content, not a fresh generation.
+        const double s0 = rs[0];
+        rx = rx * (1.0 - s0) + torch::randn_like(rx, gen2) * s0;
+        if (rcond.defined()) rx.narrow(1, 0, rn0).copy_(rcond);
+
+        Timer tr{"refine"};
+        for (std::size_t i = 0; i + 1 < rs.size(); ++i) {
+            auto v = dit->forward(rx.to(dt), ctx, rs[i], rtok.pos,
+                                  static_cast<double>(a.fps),
+                                  rcond.defined() ? rn0 : 0, 0.0).to(torch::kFloat32);
+            auto den = rx - v * rs[i];
+            if (rs[i + 1] <= 0.0) {
+                rx = den;                        // euler_cfg_pp is eta = 0
+            } else {
+                const auto an = ltx_ancestral_step(rs[i], rs[i + 1], 0.0);
+                auto dd = (rx - den * an.alpha_s) / rs[i];
+                rx = den * an.alpha_t + dd * an.sigma_down;
+            }
+            if (rcond.defined()) rx.narrow(1, 0, rn0).copy_(rcond);
+        }
+        spdlog::info("[ltx] refine ({} steps) in {:.1f}s, peak {:.2f} GiB",
+                     rs.size() - 1, tr.ms() / 1000.0, gib(vram_used(a.device_index)));
+        latent = ltx_unpatchify(rx.to(dt), T, lh, lw);
     }
     ctx = torch::Tensor();
     ctx_neg = torch::Tensor();

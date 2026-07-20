@@ -64,8 +64,12 @@ int64_t ltx_latent_frames(int frames);
 struct LtxAncestral { double sigma_down, sigma_up, alpha_t, alpha_s; };
 LtxAncestral ltx_ancestral_step(double sigma, double sigma_next, double eta);
 
-// The published 8-step ladder for the distilled checkpoint.
+// The published 8-step ladder for the distilled checkpoint (base pass).
 const std::vector<double>& ltx_distilled_sigmas();
+
+// The blueprint's SECOND pass, run after the x2 latent upsample. Three steps,
+// starting at 0.85 — it is a refinement, not a re-generation.
+const std::vector<double>& ltx_refine_sigmas();
 
 std::vector<double> ltx_sigmas(int steps, int64_t tokens,
                                double base_shift = 0.95, double max_shift = 2.05,

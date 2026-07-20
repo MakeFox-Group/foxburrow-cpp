@@ -559,6 +559,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("flux2");       it != s->end()) c.dirs.flux2       = it->second;
         if (auto it = s->find("anima");       it != s->end()) c.dirs.anima       = it->second;
         if (auto it = s->find("wan");         it != s->end()) c.dirs.wan         = it->second;
+        if (auto it = s->find("ltx");         it != s->end()) c.dirs.ltx         = it->second;
         if (auto it = s->find("upscalers");   it != s->end()) c.dirs.upscalers   = it->second;
         if (auto it = s->find("taggers");     it != s->end()) c.dirs.taggers     = it->second;
         if (auto it = s->find("bgremovers");  it != s->end()) c.dirs.bgremovers  = it->second;

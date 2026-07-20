@@ -17,8 +17,19 @@
 // a reshape rather than a fold — the 4x pixel patching already happened inside
 // the TAE.
 
+#include "foxburrow/gemma3_tokenizer.hpp"
+#include "foxburrow/job_params.hpp"
+#include "foxburrow/ltx_dit.hpp"
+#include "foxburrow/ltx_tae.hpp"
+#include "foxburrow/ltx_text.hpp"
+#include "foxburrow/model_family.hpp"
+#include "foxburrow/pipeline.hpp"
+
 #include <torch/torch.h>
 
+#include <filesystem>
+#include <memory>
+#include <optional>
 #include <vector>
 
 namespace foxburrow {
@@ -52,5 +63,85 @@ LtxTokens ltx_patchify(const torch::Tensor& latent);
 
 // Inverse: [B, L, C] -> [B,T,C,h,w].
 torch::Tensor ltx_unpatchify(const torch::Tensor& tokens, int64_t T, int64_t h, int64_t w);
+
+// Directory holding the four LTX files ([dirs].ltx). Set once from main().
+void set_ltx_dir(const std::filesystem::path& p);
+std::filesystem::path ltx_dir();
+
+// ---------------------------------------------------------------------------
+// LtxPipeline — the staged (production) LTX-2.3 path.
+//
+// Component residency is the whole reason this decomposes. On a 16 GiB card the
+// three heavy pieces CANNOT co-exist:
+//
+//   Gemma 3 12B text encoder     10.9 GiB
+//   video_embeddings_connector    1.9 GiB
+//   DiT                          13.5 GiB (peaks 15.3 at 720p)
+//   TAE                           0.1 GiB
+//
+// So each stage names its OWN component as its ModelRef and the VRAM ledger
+// evicts between them, exactly as the Wan family does. Running this as one
+// atomic job would need ~26 GiB.
+//
+// The connector is its own stage rather than a tail of the text encode: it is a
+// different 1.9 GiB component, it is timestep-independent (so it runs once), and
+// splitting it lets the ledger drop Gemma before the DiT loads.
+class LtxPipeline : public Pipeline {
+public:
+    LtxPipeline(torch::Device device, c10::ScalarType inference_dtype);
+    ~LtxPipeline() override;
+
+    ModelFamily family() const override { return ModelFamily::LTX; }
+    void set_bundle(Bundle bundle) override;
+    void invalidate_loaded() override;
+    // LTX produces an MP4, not a GeneratedImage — same as Wan. GenerateJob::
+    // decomposes() returns true for LTX and every path goes through the DAG.
+    GeneratedImage generate(const GenerateParams& req) override;
+
+    torch::Device   device()          const { return device_; }
+    c10::ScalarType inference_dtype() const { return dtype_; }
+
+    // Legal geometry, derived once and re-derived identically (it is pure) by
+    // every stage and every cost formula, so the admission gate and the run can
+    // never disagree about size.
+    struct Geometry {
+        int     width = 0, height = 0, frames = 0;
+        int64_t lt = 0, lh = 0, lw = 0;    // latent [1,lt,128,lh,lw]
+        int     fps = 15;
+        int64_t tokens() const { return lt * lh * lw; }
+    };
+    static Geometry geometry_for(const GenerateParams& req);
+
+    // ──────────────────────── stage entry points ────────────────────────
+    torch::Tensor stage_text_encode(const GenerateParams& req);   // -> [1,T,4096]
+    torch::Tensor stage_connect(const GenerateParams& req,
+                                const torch::Tensor& ctx);        // -> [1,T,4096]
+    torch::Tensor stage_dit_sample(const GenerateParams& req, const Geometry& geo,
+                                   const torch::Tensor& ctx);     // -> latent
+    torch::Tensor stage_vae_decode(const GenerateParams& req, const Geometry& geo,
+                                   const torch::Tensor& latent);  // -> [t,3,H,W] in [0,1]
+    std::vector<std::uint8_t> stage_encode_video(const Geometry& geo,
+                                                 const torch::Tensor& clip);
+
+    // Component load/unload, each independently evictable.
+    LtxTextEncoder& load_text();  void unload_text();  bool text_loaded()  const;
+    LtxConnector&   load_conn();  void unload_conn();  bool conn_loaded()  const;
+    LtxDiT&         load_dit(const GenerateParams& req);
+    void unload_dit();  bool dit_loaded() const;
+    LtxTinyAE&      load_tae();   void unload_tae();   bool tae_loaded()   const;
+
+private:
+    torch::Device   device_;
+    c10::ScalarType dtype_;
+    Bundle          bundle_;
+
+    LtxTextEncoder text_{nullptr};
+    LtxConnector   conn_{nullptr};
+    LtxDiT         dit_{nullptr};
+    LtxTinyAE      tae_{nullptr};
+    // The DiT is mutated by the at-output LoRA stack, so a LoRA'd DiT is a
+    // DISTINCT residency identity — see the Wan decomposer's dit_label note.
+    std::string    dit_lora_key_;
+};
 
 }  // namespace foxburrow

@@ -62,6 +62,12 @@ enum class ModelSubkind : std::uint8_t {
     JoyCapLlama3   = 50,
     JoyCapProjector= 51,
     JoyCapSiglip   = 52,
+    // LTX-2.3 22B (video). Four independently-evictable components — on a
+    // 16 GiB card the text encoder and the DiT cannot be resident together.
+    LtxGemma       = 53,
+    LtxConnector   = 54,
+    LtxDit         = 55,
+    LtxTae         = 56,
     // Auxiliary
     Upscaler       = 60,    // RealESRGAN-family
     Tagger         = 61,    // PILOT2 / JTP-3

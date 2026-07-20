@@ -23,6 +23,10 @@ std::string_view to_string(ModelSubkind k) {
         case ModelSubkind::WanUmT5:         return "wan_umt5";
         case ModelSubkind::WanDit:          return "wan_dit";
         case ModelSubkind::WanVae:          return "wan_vae";
+        case ModelSubkind::LtxGemma:        return "ltx_gemma";
+        case ModelSubkind::LtxConnector:    return "ltx_connector";
+        case ModelSubkind::LtxDit:          return "ltx_dit";
+        case ModelSubkind::LtxTae:          return "ltx_tae";
         case ModelSubkind::JoyCapLlama3:    return "joycap_llama3";
         case ModelSubkind::JoyCapProjector: return "joycap_projector";
         case ModelSubkind::JoyCapSiglip:    return "joycap_siglip";

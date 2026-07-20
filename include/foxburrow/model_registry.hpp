@@ -114,6 +114,10 @@ enum class ModelKind {
     WanDiT,            // Wan DiT (blocks.N.self_attn.* + patch_embedding, dim 3072)
     WanVAE,            // Wan 2.2 3D causal video VAE (48 latent ch, encoder/decoder + conv1/conv2)
     WanTextEncoder,    // umT5-XXL (d_model 4096, 24 encoder layers, relative-bias per layer)
+    LtxDiT,            // LTX-2.3 DiT (transformer_blocks.N.* + patchify_proj, dim 4096)
+    LtxTAE,            // TAEHV tiny video autoencoder (128 latent ch, encoder.N/decoder.N)
+    LtxTextEncoder,    // Gemma 3 12B (48 layers, hidden 3840, embedded spiece_model)
+    LtxTextProjection, // 49-state aggregation -> 4096 (text_embedding_projection.*)
 };
 
 // Map a ModelKind to its top-level family.
@@ -133,6 +137,10 @@ inline ModelFamily family_of(ModelKind k) {
         case ModelKind::WanDiT:
         case ModelKind::WanVAE:
         case ModelKind::WanTextEncoder:    return ModelFamily::Wan;
+        case ModelKind::LtxDiT:
+        case ModelKind::LtxTAE:
+        case ModelKind::LtxTextEncoder:
+        case ModelKind::LtxTextProjection: return ModelFamily::LTX;
         case ModelKind::LoRA:
         case ModelKind::Unknown:
         default:                            return ModelFamily::Unknown;

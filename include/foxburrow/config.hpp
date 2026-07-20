@@ -75,6 +75,10 @@ struct DirsConfig {
     std::filesystem::path flux2;
     std::filesystem::path anima;
     std::filesystem::path wan;
+    // LTX-2.3: one directory holding the DiT, the Gemma 3 text encoder, the
+    // text projection and the TAE. Four files rather than a bundle because the
+    // Pipeline::Bundle struct carries only three handles.
+    std::filesystem::path ltx;
     std::filesystem::path upscalers;
     std::filesystem::path taggers;
     std::filesystem::path bgremovers;

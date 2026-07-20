@@ -32,7 +32,9 @@
 // Rings are preallocated for the full device set at startup; the per-call
 // lookup is a bare vector index — no map, no lock.
 
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstddef>
 #include <cuda_runtime.h>
 #include <deque>
@@ -70,6 +72,29 @@ public:
 
     std::size_t buffer_bytes() const { return buf_bytes_; }
 
+    // Per-device utilisation, for /api/v1/status. Read this before changing
+    // [caches] staging_ring_count / staging_buffer_mib — the depth was never
+    // measured, so any resize without it is a guess. Interpretation:
+    //   freelist_waits > 0   should never happen by design (one runner thread
+    //                        per device, buffer returned before the next take)
+    //   ev_syncs ~ 0        ring is DEEPER than needed — it is locking host RAM
+    //                        that the page cache / ZFS ARC could be using
+    //   blocked_ms a large   ring is too shallow to keep the DMA engine fed
+    //   share of wall time   continuously
+    // Some blocking is correct: memcpy (~15 GB/s) must be paced by PCIe (~5.7).
+    struct RingStats {
+        int           device        = -1;
+        int           numa_node     = -1;
+        std::size_t   buffers       = 0;
+        std::size_t   buffer_bytes  = 0;
+        std::uint64_t chunks        = 0;
+        std::uint64_t bytes_staged  = 0;
+        std::uint64_t ev_syncs     = 0;
+        std::uint64_t ev_block_ms   = 0;
+        std::uint64_t freelist_waits = 0;
+    };
+    std::vector<RingStats> stats() const;
+
 private:
     PinnedStagingRing() = default;
 
@@ -91,6 +116,33 @@ private:
         // immediate cudaEventSynchronize, serializing memcpy against DMA.
         std::deque<std::size_t>   free;
         bool                      alloc_failed = false;
+        int                       numa_node    = -1;
+
+        // ---- utilisation counters (lock-free, monotonic) --------------------
+        // Sizing this ring has been guesswork because nothing measured it. What
+        // actually matters is NOT "did we wait for a free buffer" — with one
+        // runner thread per device and the buffer returned to the free list
+        // immediately after cudaEventRecord, at most ONE buffer is ever
+        // outstanding and the free list never empties. Ring depth instead sets
+        // the REUSE DISTANCE: how many chunks of DMA may be in flight before we
+        // come back around to a buffer whose transfer has not finished and have
+        // to cudaEventSynchronize on it.
+        //
+        // NOTE ON READING THESE: ev_syncs is NOT a wait count. Once every buffer
+        // has been used once, ev_pending is set on all of them, so ev_syncs
+        // tracks `chunks` almost exactly — the sync usually returns immediately
+        // because the DMA already finished. `ev_block_ns` is the only real
+        // signal: it is the time actually spent waiting on the DMA engine.
+        //
+        // Some waiting is CORRECT — on a slow link a ~15 GB/s host memcpy must be
+        // paced by PCIe. But if ev_block_ns stays near zero across tens of GiB
+        // staged, the ring is deeper than it needs to be and is locking host RAM
+        // the page cache / ZFS ARC could use.
+        std::atomic<std::uint64_t> chunks{0};        // chunks staged
+        std::atomic<std::uint64_t> bytes_staged{0};
+        std::atomic<std::uint64_t> ev_syncs{0};     // reuse hit an unfinished DMA
+        std::atomic<std::uint64_t> ev_block_ns{0};   // ns spent in cudaEventSynchronize
+        std::atomic<std::uint64_t> freelist_waits{0};// should stay 0 by design
     };
 
     // Bare index into the preallocated ring vector — no lock (the vector is

@@ -1,4 +1,5 @@
 #include "foxburrow/http_server.hpp"
+#include "foxburrow/pinned_staging.hpp"
 
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/gpus.hpp"
@@ -1738,6 +1739,31 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
             per_op.push_back(std::move(e));
         }
         out["per_op_stats"] = std::move(per_op);
+        // Pinned staging ring utilisation. This is the ONLY page-locked host
+        // memory in the process, and its depth had never been measured — read
+        // these before touching [caches] staging_ring_count / staging_buffer_mib.
+        // Read blocked_ms, NOT ev_syncs: ev_syncs tracks chunks once every buffer
+        // has been used once (the sync then returns immediately). blocked_ms near
+        // zero across tens of GiB staged means the ring is deeper than needed and
+        // is locking host RAM the page cache / ZFS ARC could use.
+        {
+            nlohmann::json rings = nlohmann::json::array();
+            for (const auto& r : foxburrow::PinnedStagingRing::instance().stats()) {
+                rings.push_back({
+                    {"device",         r.device},
+                    {"numa_node",      r.numa_node},
+                    {"buffers",        r.buffers},
+                    {"buffer_mib",     r.buffer_bytes / (1024 * 1024)},
+                    {"pinned_mib",     (r.buffers * r.buffer_bytes) / (1024 * 1024)},
+                    {"chunks",         r.chunks},
+                    {"gib_staged",     r.bytes_staged / (1024.0 * 1024.0 * 1024.0)},
+                    {"ev_syncs",      r.ev_syncs},
+                    {"blocked_ms",     r.ev_block_ms},
+                    {"freelist_waits", r.freelist_waits},
+                });
+            }
+            out["staging_ring"] = std::move(rings);
+        }
     }
 
     // Pinned-slot pool stats — feeds the soak harness's leak gate
@@ -4339,6 +4365,30 @@ void handle_one_request(
                         per_op.push_back(std::move(e));
                     }
                     out["per_op_stats"] = std::move(per_op);
+                    // Pinned staging ring utilisation. This is the ONLY page-locked host
+                    // memory in the process, and its depth had never been measured — read
+                    // these before touching [caches] staging_ring_count / staging_buffer_mib.
+                    // ev_syncs ~ 0 means the ring is deeper than needed and is locking host
+                    // RAM the page cache / ZFS ARC could use; a large blocked_ms share means
+                    // it is too shallow to keep the DMA engine continuously fed.
+                    {
+                        nlohmann::json rings = nlohmann::json::array();
+                        for (const auto& r : foxburrow::PinnedStagingRing::instance().stats()) {
+                            rings.push_back({
+                                {"device",         r.device},
+                                {"numa_node",      r.numa_node},
+                                {"buffers",        r.buffers},
+                                {"buffer_mib",     r.buffer_bytes / (1024 * 1024)},
+                                {"pinned_mib",     (r.buffers * r.buffer_bytes) / (1024 * 1024)},
+                                {"chunks",         r.chunks},
+                                {"gib_staged",     r.bytes_staged / (1024.0 * 1024.0 * 1024.0)},
+                                {"ev_syncs",      r.ev_syncs},
+                                {"blocked_ms",     r.ev_block_ms},
+                                {"freelist_waits", r.freelist_waits},
+                            });
+                        }
+                        out["staging_ring"] = std::move(rings);
+                    }
                 }
 
                 // Pinned-slot pool stats — soak leak gate.

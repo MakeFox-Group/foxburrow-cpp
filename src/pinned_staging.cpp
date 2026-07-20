@@ -1,5 +1,7 @@
 #include "foxburrow/pinned_staging.hpp"
 
+#include <chrono>
+
 #include "foxburrow/numa.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
@@ -30,6 +32,7 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
     for (std::size_t dev = 0; dev < device_nodes.size(); ++dev) {
         const int node = device_nodes[dev];
         auto dr = std::make_unique<DeviceRing>();
+        dr->numa_node = node;
 
         // Bind the allocating thread to the GPU's NUMA node so the pinned pages
         // land locally (first-touch), then allocate under a CUDAGuard so the
@@ -106,17 +109,30 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         std::size_t idx;
         {
             std::unique_lock<std::mutex> lk(dr.mu);
+            if (dr.free.empty()) dr.freelist_waits.fetch_add(1, std::memory_order_relaxed);
             dr.cv.wait(lk, [&] { return !dr.free.empty(); });
             idx = dr.free.front();   // FIFO: oldest buffer, DMA most likely done
             dr.free.pop_front();
         }
         Buf& b = dr.bufs[idx];
         if (b.ev_pending) {
+            // Reuse caught up with an in-flight DMA. Time it: this is the ring's
+            // real backpressure signal and the only thing that tells us whether
+            // the depth is right (see DeviceRing's counters).
+            const auto t0 = std::chrono::steady_clock::now();
             if (auto e = cudaEventSynchronize(b.ev); e != cudaSuccess)
                 spdlog::error("PinnedStagingRing[dev {}]: cudaEventSynchronize: {}",
                               device_index, cudaGetErrorString(e));
+            const auto dt = std::chrono::steady_clock::now() - t0;
+            dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
+            dr.ev_block_ns.fetch_add(
+                static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count()),
+                std::memory_order_relaxed);
             b.ev_pending = false;
         }
+        dr.chunks.fetch_add(1, std::memory_order_relaxed);
+        dr.bytes_staged.fetch_add(n, std::memory_order_relaxed);
 
         std::memcpy(b.ptr, s + off, n);                                      // pageable -> pinned
         if (auto e = cudaMemcpyAsync(d + off, b.ptr, n, cudaMemcpyHostToDevice, stream);
@@ -135,6 +151,28 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         dr.cv.notify_one();
         off += n;
     }
+}
+
+
+std::vector<PinnedStagingRing::RingStats> PinnedStagingRing::stats() const {
+    std::vector<RingStats> out;
+    out.reserve(rings_.size());
+    for (std::size_t d = 0; d < rings_.size(); ++d) {
+        const DeviceRing* dr = rings_[d].get();
+        if (!dr) continue;
+        RingStats s;
+        s.device         = static_cast<int>(d);
+        s.numa_node      = dr->numa_node;
+        s.buffers        = dr->bufs.size();
+        s.buffer_bytes   = buf_bytes_;
+        s.chunks         = dr->chunks.load(std::memory_order_relaxed);
+        s.bytes_staged   = dr->bytes_staged.load(std::memory_order_relaxed);
+        s.ev_syncs      = dr->ev_syncs.load(std::memory_order_relaxed);
+        s.ev_block_ms    = dr->ev_block_ns.load(std::memory_order_relaxed) / 1000000ull;
+        s.freelist_waits = dr->freelist_waits.load(std::memory_order_relaxed);
+        out.push_back(s);
+    }
+    return out;
 }
 
 }  // namespace foxburrow

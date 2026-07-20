@@ -365,6 +365,7 @@ int main(int argc, char** argv) {
             const std::string f = argv[k];
             if      (f == "--prompt")      a.prompt = nx(k);
             else if (f == "--negative")    a.negative = nx(k);
+            else if (f == "--image")       a.image = nx(k);
             else if (f == "--lora")        a.lora = nx(k);
             else if (f == "--lora-scale")  a.lora_scale = std::atof(nx(k).c_str());
             else if (f == "--w")           a.width  = std::atoi(nx(k).c_str());

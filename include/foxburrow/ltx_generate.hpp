@@ -24,6 +24,7 @@ struct LtxGenerateArgs {
         "ltx-2.3-22b-distilled-1.1_transformer_only_fp8_scaled.safetensors";
     std::string prompt;
     std::string negative;
+    std::string image;            // optional init image -> I2V
     std::string lora;             // optional .safetensors
     double      lora_scale = 1.0;
 

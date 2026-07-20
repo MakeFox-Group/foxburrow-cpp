@@ -4,6 +4,8 @@
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/ltx_tae.hpp"
 #include "foxburrow/ltx_text.hpp"
+#include "foxburrow/image_io.hpp"
+#include "foxburrow/image_ops.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/video_encoder.hpp"
 
@@ -123,6 +125,30 @@ int ltx_generate(const LtxGenerateArgs& in) {
     spdlog::info("[ltx] after text encoder + connector release: {:.2f} GiB in use",
                  gib(vram_used(a.device_index)));
 
+    // ---- 1b. I2V conditioning -------------------------------------------
+    // Encoded here, before the DiT's 13.9 GiB lands, because the TAE is 0.1 GiB
+    // and doing it later would mean holding both.
+    torch::Tensor cond;
+    if (!a.image.empty()) {
+        auto tf = SafetensorsFile::open(dir / "taeltx2_3.safetensors");
+        LtxTinyAE tae;
+        tae->load(*tf, dev, dt);
+        std::ifstream f(a.image, std::ios::binary);
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(f)),
+                                         std::istreambuf_iterator<char>());
+        auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);
+        if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
+        if (hwc.size(0) != a.height || hwc.size(1) != a.width)
+            hwc = lanczos_resize_u8(hwc, a.height, a.width);   // (h, w) — height first
+        // TAE range is [0,1], not [-1,1].
+        auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
+        cond = tae->encode(img.unsqueeze(0).unsqueeze(0).to(dev).to(dt))
+                   .narrow(1, 0, 1).contiguous();
+        spdlog::info("[ltx] init image encoded -> [{},{},{},{},{}]",
+                     cond.size(0), cond.size(1), cond.size(2), cond.size(3), cond.size(4));
+    }
+    c10::cuda::CUDACachingAllocator::emptyCache();
+
     // ---- 2. Denoise ------------------------------------------------------
     torch::Tensor latent;
     {
@@ -157,6 +183,17 @@ int ltx_generate(const LtxGenerateArgs& in) {
             spdlog::info("[ltx] sigmas: {}", s);
         }
 
+        // I2V: latent frame 0 is the first lh*lw tokens (token order is
+        // t-major). Hold them clean across every step.
+        const int64_t n0 = lh * lw;
+        torch::Tensor cond_tok;
+        if (cond.defined()) {
+            cond_tok = cond.to(torch::kFloat32)
+                           .permute({0, 1, 3, 4, 2})
+                           .reshape({1, n0, LtxTinyAEImpl::kLatentChannels});
+            x.narrow(1, 0, n0).copy_(cond_tok);
+        }
+
         Timer ts{"sample"};
         for (int i = 0; i < a.steps; ++i) {
             Timer tstep{"step"};
@@ -174,6 +211,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
             const double dsig = sigmas[static_cast<std::size_t>(i) + 1] -
                                 sigmas[static_cast<std::size_t>(i)];
             x = x + v * dsig;
+            if (cond_tok.defined()) x.narrow(1, 0, n0).copy_(cond_tok);
             spdlog::info("[ltx] step {}/{} sigma {:.3f} -> {:.3f} ({:.0f} ms)",
                          i + 1, a.steps, sigmas[static_cast<std::size_t>(i)],
                          sigmas[static_cast<std::size_t>(i) + 1], tstep.ms());

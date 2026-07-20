@@ -1,6 +1,7 @@
 #include "foxburrow/ltx_dit.hpp"
 
 #include "foxburrow/dit_common.hpp"
+#include "foxburrow/ltx_pipeline.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
@@ -787,6 +788,12 @@ int ltx_rope_dump(int64_t T, int64_t h, int64_t w, double fps, const std::string
                      c.size(0), c.size(1), c.size(2), out, name);
     };
     wr(pe[0], "cos"); wr(pe[1], "sin");
+    {   // sigma ladder for this token count, for the LTXVScheduler diff
+        const auto sg = ltx_sigmas(8, T * h * w);
+        std::string line;
+        for (double v : sg) line += fmt::format("{:.6f} ", v);
+        spdlog::info("[ltx-sigmas] tokens={} steps=8: {}", T * h * w, line);
+    }
     auto fc = frac.to(torch::kFloat32).contiguous().cpu();
     std::FILE* f = std::fopen((out + ".frac").c_str(), "wb");
     std::fwrite(fc.data_ptr<float>(), sizeof(float), (size_t)fc.numel(), f);

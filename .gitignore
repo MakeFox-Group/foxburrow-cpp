@@ -47,3 +47,4 @@ engines.jsonl
 
 # Logs / scratch
 *.log
+foxburrowd.crash.log

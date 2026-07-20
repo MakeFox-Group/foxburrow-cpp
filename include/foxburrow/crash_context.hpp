@@ -32,6 +32,7 @@
 #include <initializer_list>   // the for(int sig : {...}) loop below
 #include <unistd.h>
 #include <execinfo.h>
+#include <fcntl.h>            // open() for the crash log
 
 namespace foxburrow::crash {
 
@@ -62,8 +63,27 @@ inline void clear(int gpu) {
     slots()[gpu].live.store(false, std::memory_order_release);
 }
 
-// write(2) only — safe from a signal handler.
-inline void raw(int fd, const char* s) { (void)!::write(fd, s, std::strlen(s)); }
+// A dedicated always-append crash log, opened lazily and kept open.
+//
+// stderr alone is NOT good enough. The daemon is commonly run as
+// `foxburrowd | tee foxburrowd.log`, which captures STDOUT only — so a report
+// written to stderr lands on a tmux pane nobody is looking at and is gone
+// forever when the pane scrolls. Writing to a real file means the post-mortem
+// survives regardless of how the process was launched or who was watching.
+inline std::atomic<int>& crash_fd() { static std::atomic<int> fd{-1}; return fd; }
+
+inline void open_crash_log(const char* path) {
+    const int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) crash_fd().store(fd, std::memory_order_release);
+}
+
+// write(2) only — safe from a signal handler. Goes to stderr AND the crash log.
+inline void raw(int fd, const char* s) {
+    const std::size_t n = std::strlen(s);
+    (void)!::write(fd, s, n);
+    const int cf = crash_fd().load(std::memory_order_acquire);
+    if (cf >= 0 && cf != fd) (void)!::write(cf, s, n);
+}
 
 inline void dump(int fd) {
     raw(fd, "\n--- in-flight work at crash ---\n");
@@ -86,22 +106,64 @@ inline const char* signame(int sig) {
         case SIGILL:  return "SIGILL (illegal instruction)";
         case SIGFPE:  return "SIGFPE (arithmetic fault)";
         case SIGABRT: return "SIGABRT (abort/assert/terminate)";
+        case SIGHUP:  return "SIGHUP (controlling terminal closed — tmux pane/ssh session died?)";
+        case SIGQUIT: return "SIGQUIT (quit from keyboard)";
+        case SIGTERM: return "SIGTERM (polite termination request)";
+        case SIGINT:  return "SIGINT (interrupt / ctrl-c)";
+        case SIGXCPU: return "SIGXCPU (CPU time limit exceeded)";
+        case SIGXFSZ: return "SIGXFSZ (file size limit exceeded)";
+        case SIGALRM: return "SIGALRM (timer)";
+        case SIGUSR1: return "SIGUSR1";
+        case SIGUSR2: return "SIGUSR2";
+        case SIGTRAP: return "SIGTRAP";
+        case SIGSYS:  return "SIGSYS (bad syscall / seccomp)";
         default:      return "fatal signal";
     }
+}
+
+// Decimal itoa into a caller buffer. snprintf is not async-signal-safe; this is.
+inline void utoa(unsigned long v, char* out, std::size_t cap) {
+    char tmp[24]; std::size_t n = 0;
+    if (v == 0) tmp[n++] = '0';
+    while (v && n < sizeof(tmp)) { tmp[n++] = char('0' + (v % 10)); v /= 10; }
+    std::size_t i = 0;
+    while (n && i + 1 < cap) out[i++] = tmp[--n];
+    out[i] = '\0';
 }
 
 inline void fatal_signal_handler(int sig, siginfo_t* info, void*) {
     static std::atomic<bool> in_handler{false};
     if (in_handler.exchange(true)) _exit(128 + sig);   // never recurse
 
-    raw(STDERR_FILENO, "\nFATAL ");
+    raw(STDERR_FILENO, "\n================ FATAL: foxburrowd died ================\n");
+    raw(STDERR_FILENO, "signal: ");
     raw(STDERR_FILENO, signame(sig));
     raw(STDERR_FILENO, "\n");
 
-    if (info && (sig == SIGSEGV || sig == SIGBUS)) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "  faulting address: %p\n", info->si_addr);
-        raw(STDERR_FILENO, buf);
+    char num[24];
+
+    // WHO SENT IT. This is the field that answers "something killed it, what?".
+    // si_code tells us whether the signal came from the kernel (a genuine fault)
+    // or from a kill()/sigqueue() by another process — and in the latter case
+    // si_pid/si_uid name the sender outright. Without this a `pkill`, a stray
+    // script, or a supervisor looks exactly like a spontaneous crash.
+    if (info) {
+        if (info->si_code == SI_USER || info->si_code == SI_QUEUE) {
+            raw(STDERR_FILENO, "sent by: pid ");
+            utoa(static_cast<unsigned long>(info->si_pid), num, sizeof(num));
+            raw(STDERR_FILENO, num);
+            raw(STDERR_FILENO, " uid ");
+            utoa(static_cast<unsigned long>(info->si_uid), num, sizeof(num));
+            raw(STDERR_FILENO, num);
+            raw(STDERR_FILENO, "  (external kill, NOT a fault in our code)\n");
+        } else if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE) {
+            raw(STDERR_FILENO, "origin: kernel (genuine fault), address 0x");
+            utoa(reinterpret_cast<unsigned long>(info->si_addr), num, sizeof(num));
+            raw(STDERR_FILENO, num);
+            raw(STDERR_FILENO, "\n");
+        } else {
+            raw(STDERR_FILENO, "origin: kernel\n");
+        }
     }
 
     dump(STDERR_FILENO);
@@ -110,6 +172,9 @@ inline void fatal_signal_handler(int sig, siginfo_t* info, void*) {
     void* frames[64];
     const int n = ::backtrace(frames, 64);
     ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    if (const int cf = crash_fd().load(std::memory_order_acquire); cf >= 0)
+        ::backtrace_symbols_fd(frames, n, cf);
+    raw(STDERR_FILENO, "========================================================\n");
 
     // Restore the default disposition and re-raise so the exit status and any
     // coredump policy still reflect the real signal.
@@ -136,7 +201,35 @@ inline void install_fatal_signal_handlers() {
     sa.sa_sigaction = fatal_signal_handler;
     sa.sa_flags     = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
     ::sigemptyset(&sa.sa_mask);
-    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT})
+    // SIGHUP and SIGQUIT are in this list for DIAGNOSIS, not because they are
+    // faults. Both terminate by default and SIGHUP leaves no core, so a daemon
+    // launched in a tmux pane or over ssh can vanish mid-job with absolutely
+    // nothing in the log — which is exactly how Maltose disappeared at
+    // 2026-07-19 23:45:37. Catching them means the reason is always written down.
+    //
+    // SIGPIPE is deliberately NOT here: it is set to SIG_IGN in main() instead,
+    // because for a network daemon a dead peer must surface as an EPIPE return
+    // the socket layer can handle, not as a process-terminating event at all.
+    // EVERY catchable signal whose default action terminates the process. The
+    // point is that foxburrowd can never again exit without saying why: whatever
+    // the cause, the last thing it does is write the signal, the sender, the
+    // in-flight GPU work and a stack trace.
+    //
+    // SIGKILL and SIGSTOP are absent because they are uncatchable by definition —
+    // if the daemon disappears with NOTHING in the crash log, that absence is
+    // itself the diagnosis: it was SIGKILL (OOM killer, or `kill -9`).
+    //
+    // SIGPIPE is absent deliberately: main() sets it to SIG_IGN so a dead peer
+    // surfaces as an EPIPE return the socket layer handles, rather than being an
+    // event that can end the process at all. Catching it here would log nicely
+    // and still die, which is strictly worse.
+    //
+    // SIGINT/SIGTERM are included so an operator-initiated stop is recorded with
+    // its sender pid — main() installs its own fast-exit handler for those AFTER
+    // this, so normal ctrl-c keeps the immediate-shutdown path.
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGHUP, SIGQUIT,
+                    SIGTERM, SIGINT, SIGXCPU, SIGXFSZ, SIGALRM,
+                    SIGUSR1, SIGUSR2, SIGTRAP, SIGSYS})
         ::sigaction(sig, &sa, nullptr);
 }
 

@@ -149,6 +149,27 @@ int main(int argc, char** argv) {
         spdlog::set_level(spdlog::level::from_str(lvl));
     }
 
+    // ---- SIGPIPE: ignore, process-wide -----------------------------------
+    // A network daemon must NEVER take the default SIGPIPE action, which is to
+    // terminate — with no core, no message, and no handler invoked. Ignoring it
+    // turns a write to a closed peer into a plain EPIPE return that the caller
+    // (Beast/Asio, spdlog, whatever) already knows how to handle.
+    //
+    // This is not theoretical. Maltose died silently at 2026-07-19 23:45:37
+    // mid-generation: no core, no terminate message, no shutdown line, nothing in
+    // the kernel log. It was launched as `foxburrowd | tee foxburrowd.log` from a
+    // tmux pane, and when the tee went away the next stdout write killed the
+    // daemon outright. Every log line the process writes was a loaded gun.
+    //
+    // The socket path is the same bug and matters more: the bot's WS session, an
+    // HTTP client that hangs up mid-response, a /status subscriber that
+    // disconnects while we push a frame — any of those can raise SIGPIPE on
+    // write. That would look exactly like this: an instant, silent, coreless
+    // death with a log that simply stops.
+    //
+    // Installed FIRST, before any socket or logging exists, so there is no window.
+    std::signal(SIGPIPE, SIG_IGN);
+
     // ---- Terminate diagnostics -------------------------------------------
     // Prod has SIGABRT'd repeatedly (2026-05-26, 05-30, 06-29 x2, 07-19) leaving
     // nothing to work with: nine bare "terminate called recursively" lines, no
@@ -202,6 +223,12 @@ int main(int argc, char** argv) {
     // terminate handler above, so they get their own — on an alternate stack so a
     // stack-overflow segfault can still report itself. Both nets print the same
     // per-GPU in-flight snapshot.
+    // Post-mortems go to a real file as well as stderr. The daemon is usually run
+    // as `foxburrowd | tee foxburrowd.log`, which captures STDOUT only — so a
+    // report written to stderr ends up on a tmux pane nobody is reading and is
+    // lost the moment it scrolls. This file is append-only and survives however
+    // the process was launched.
+    foxburrow::crash::open_crash_log("foxburrowd.crash.log");
     foxburrow::crash::install_fatal_signal_handlers();
 
     // cuDNN tuning. By default cuDNN's benchmark mode tries every algorithm
@@ -1060,24 +1087,23 @@ int main(int argc, char** argv) {
         spdlog::info("API authentication enabled (token configured)");
     }
 
-    // IMMEDIATE shutdown on SIGINT (CTRL+C) / SIGTERM. We deliberately do NOT
-    // drain in-flight work or run the graceful teardown below — that path
-    // joins runner/probe threads and tears down singletons, which can hang or
-    // race a live thread (the "futex facility returned an unexpected error"
-    // seen under load). _Exit terminates the process right now: the OS reaps
-    // every thread and reclaims all GPU + pinned-host memory (the CUDA driver
-    // does per-process cleanup), so it's a clean kill with no graceful wait.
-    // The handler uses only async-signal-safe calls (write + _Exit) — no spdlog
-    // (it takes locks), so we can't deadlock if the signal interrupts a logging
-    // thread. Prior log lines are already flushed (the logger is synchronous).
-    auto immediate_shutdown = [](int){
-        static const char msg[] =
-            "\n[shutdown] signal received -- immediate shutdown (not draining work)\n";
-        ssize_t n = ::write(STDERR_FILENO, msg, sizeof(msg) - 1); (void)n;
-        std::_Exit(0);
-    };
-    std::signal(SIGINT,  immediate_shutdown);
-    std::signal(SIGTERM, immediate_shutdown);
+    // SIGINT (CTRL+C) / SIGTERM are handled by the crash reporter installed at the
+    // top of main — NOT by a separate silent fast-exit handler as they used to be.
+    //
+    // The old handler printed one line and _Exit(0)'d. That is precisely why
+    // Maltose's 2026-07-19 23:45 death was unattributable: an externally-delivered
+    // signal was indistinguishable from any other quiet exit, with no record of
+    // WHO sent it. The crash reporter writes the signal, the sending pid/uid, the
+    // in-flight GPU work and a stack trace to both stderr and foxburrowd.crash.log,
+    // then re-raises with the default disposition.
+    //
+    // The shutdown SEMANTICS are unchanged: it still does NOT drain in-flight work
+    // or run the graceful teardown below (that path joins runner/probe threads and
+    // can hang or race a live thread — the "futex facility returned an unexpected
+    // error" seen under load). Re-raising terminates the process immediately; the
+    // OS reaps every thread and the CUDA driver does per-process cleanup. The
+    // handler is async-signal-safe throughout (write + backtrace_symbols_fd, no
+    // spdlog, no locks), so it cannot deadlock against a logging thread.
 
     server.run();
     driver.stop();

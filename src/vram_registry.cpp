@@ -1641,15 +1641,36 @@ void VRAMRegistry::release_reservation(std::size_t bytes) {
 }
 
 void VRAMReservation::release() {
-    if (reg_) {
-        // audit HIGH #2: release the running stage's in-use pins so the components
-        // (UNet + at-output LoRA) become evictable again now the forward is done.
-        for (auto t : pins_) reg_->pin(static_cast<VRAMRegistry::Token>(t), false);
-        if (bytes_ > 0) reg_->release_reservation(bytes_);
-    }
+    // Called from ~VRAMReservation, which is implicitly noexcept — so nothing here
+    // may throw. pin() and release_reservation() both take registry locks, and
+    // release_reservation publishes ReservationReleased on the EventBus, which runs
+    // arbitrary subscriber code (JSON + WS serialization). Any of that can throw
+    // under memory pressure, and a throw out of this destructor aborts the whole
+    // daemon with no exception message — the "terminate called recursively" crash.
+    //
+    // Take ownership of the state and CLEAR IT FIRST, so that even if the calls
+    // below fail we can't leave a half-released reservation that a later release()
+    // would double-count (the reservation is move-only, but the dtor also runs
+    // after a move-assignment released it).
+    VRAMRegistry* reg = reg_;
+    auto pins = std::move(pins_);
+    const std::size_t bytes = bytes_;
     pins_.clear();
     reg_ = nullptr;
     bytes_ = 0;
+
+    try {
+        if (reg) {
+            // audit HIGH #2: release the running stage's in-use pins so the components
+            // (UNet + at-output LoRA) become evictable again now the forward is done.
+            for (auto t : pins) reg->pin(static_cast<VRAMRegistry::Token>(t), false);
+            if (bytes > 0) reg->release_reservation(bytes);
+        }
+    } catch (...) {
+        // Deliberately silent — logging can allocate and throw too. Leaking the
+        // ledger accounting for one stage is recoverable (the honest floor re-reads
+        // physical free every admission); aborting the daemon is not.
+    }
 }
 
 std::vector<VRAMRegistry::EntrySnapshot> VRAMRegistry::snapshot() const {

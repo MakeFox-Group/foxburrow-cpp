@@ -33,6 +33,15 @@
 #include "foxburrow/tuning_manifest.hpp" // §D/§18 operator-knob manifest + lints
 
 #include <nvml.h>
+
+// Terminate diagnostics (see the std::set_terminate handler at the top of main).
+#include <cxxabi.h>      // __cxa_current_exception_type / __cxa_demangle
+#include <execinfo.h>    // backtrace / backtrace_symbols_fd
+#include <unistd.h>      // _exit, STDERR_FILENO
+#include <exception>
+#include <typeinfo>
+#include <cstdio>
+#include <cstdlib>
 #include "foxburrow/models.hpp"
 #include "foxburrow/models/aux_models.hpp"
 #include "foxburrow/models/upscaler_model.hpp"
@@ -140,6 +149,52 @@ int main(int argc, char** argv) {
     if (const char* lvl = std::getenv("FOXBURROW_LOG")) {
         spdlog::set_level(spdlog::level::from_str(lvl));
     }
+
+    // ---- Terminate diagnostics -------------------------------------------
+    // Prod has SIGABRT'd repeatedly (2026-05-26, 05-30, 06-29 x2, 07-19) leaving
+    // nothing to work with: nine bare "terminate called recursively" lines, no
+    // "terminate called after throwing an instance of X", and a truncated core
+    // with a corrupted shared-library list that gdb cannot walk. That is the
+    // signature of a THROW OUT OF A DESTRUCTOR (or any noexcept violation): the
+    // exception never becomes active, so libstdc++ has no type to print, and when
+    // it happens mid-unwind on several runner threads at once every one of them
+    // re-enters the handler.
+    //
+    // This makes the next occurrence self-diagnosing: name the active exception if
+    // there is one, say so explicitly if there ISN'T (which itself identifies the
+    // destructor/noexcept class), and dump a backtrace. Re-entrancy is latched so
+    // this handler can never be the thing that recurses.
+    std::set_terminate([] {
+        static std::atomic<bool> in_handler{false};
+        if (in_handler.exchange(true)) _exit(134);   // 2nd thread in: don't recurse
+
+        if (const std::type_info* t = abi::__cxa_current_exception_type()) {
+            int st = 0;
+            char* dem = abi::__cxa_demangle(t->name(), nullptr, nullptr, &st);
+            std::fprintf(stderr, "\nFATAL terminate: active exception type: %s\n",
+                         (st == 0 && dem) ? dem : t->name());
+            std::free(dem);
+            try {
+                if (auto ep = std::current_exception()) std::rethrow_exception(ep);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "FATAL terminate: what(): %s\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "FATAL terminate: non-std exception\n");
+            }
+        } else {
+            std::fprintf(stderr,
+                "\nFATAL terminate: NO active exception — this is a throw out of a "
+                "destructor or a noexcept violation, not an uncaught throw.\n");
+        }
+
+        void* frames[64];
+        const int n = ::backtrace(frames, 64);
+        std::fprintf(stderr, "FATAL terminate: backtrace (%d frames):\n", n);
+        std::fflush(stderr);
+        ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
+        std::fflush(stderr);
+        _exit(134);
+    });
 
     // cuDNN tuning. By default cuDNN's benchmark mode tries every algorithm
     // for each unique conv shape and picks the fastest — but "fastest" can

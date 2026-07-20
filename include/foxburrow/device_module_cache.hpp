@@ -124,9 +124,14 @@ public:
         struct LoadLockGuard {
             DeviceModuleCache* self; const Key& key; const bool& published;
             ~LoadLockGuard() {
-                if (published) return;
-                std::unique_lock wl(self->mu_);
-                self->load_locks_.erase(key);
+                // Runs during unwinding of a FAILED load — see the identical guard
+                // in component_module_cache.hpp. A throw out of a destructor is an
+                // unconditional terminate with no exception message.
+                try {
+                    if (published) return;
+                    std::unique_lock wl(self->mu_);
+                    self->load_locks_.erase(key);
+                } catch (...) {}
             }
         } load_lock_guard{this, key, load_published};
 

@@ -112,9 +112,17 @@ public:
         struct LoadLockGuard {
             ComponentModuleCache* self; const Key& key; const bool& published;
             ~LoadLockGuard() {
-                if (published) return;
-                std::unique_lock wl(self->mu_);
-                self->load_locks_.erase(key);
+                // This guard exists to clean up after a FAILED load, so it runs
+                // while an exception is already unwinding. Destructors are
+                // implicitly noexcept, so if locking throws here (system_error)
+                // the process aborts via terminate with no exception text — and
+                // because it happens mid-unwind you get bare "terminate called
+                // recursively". Never let it out.
+                try {
+                    if (published) return;
+                    std::unique_lock wl(self->mu_);
+                    self->load_locks_.erase(key);
+                } catch (...) {}
             }
         } load_lock_guard{this, k, load_published};
 

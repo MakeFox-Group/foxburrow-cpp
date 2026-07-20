@@ -259,6 +259,14 @@ target_compile_options(foxburrow_core PRIVATE
 # the current APIs (stale PinnedSlotPool ctor, removed foxburrow::generate, changed
 # init_global_pinned_pools arity) and broke `cmake --build build` for everyone.
 add_executable(foxburrowd src/main.cpp src/jemalloc_conf.cpp)
+
+# Export the dynamic symbol table so the std::set_terminate handler's
+# backtrace_symbols_fd() prints FUNCTION NAMES rather than bare addresses.
+# Without this the handler still fires and still says whether an exception was
+# active, but the stack is unresolvable — which is most of what made the
+# recurring prod SIGABRT undiagnosable in the first place. Costs nothing at
+# runtime; only makes the symbol table visible to the dynamic linker.
+target_link_options(foxburrowd PRIVATE -rdynamic)
 target_link_libraries(foxburrowd PRIVATE
     ${JEMALLOC_LIBRARY}   # FIRST so its malloc/free interpose over libc's
     foxburrow_core

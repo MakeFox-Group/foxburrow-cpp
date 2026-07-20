@@ -104,7 +104,14 @@ struct ScopedTaggerPool {
         active = true;
     }
     ~ScopedTaggerPool() {
-        if (active) c10::cuda::CUDACachingAllocator::endAllocateToPool(dev, id);
+        // noexcept by language rule: endAllocateToPool can throw (it touches the
+        // allocator's private-pool bookkeeping), and a throw escaping here aborts
+        // the daemon with no exception message. Swallow it — the worst case is the
+        // thread filter stays installed until the next forward re-installs it,
+        // which is far better than terminate().
+        try {
+            if (active) c10::cuda::CUDACachingAllocator::endAllocateToPool(dev, id);
+        } catch (...) {}
     }
     ScopedTaggerPool(const ScopedTaggerPool&) = delete;
     ScopedTaggerPool& operator=(const ScopedTaggerPool&) = delete;

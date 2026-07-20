@@ -154,6 +154,11 @@ LoraBakeScope::LoraBakeScope(std::vector<std::pair<std::string, std::size_t>> lo
 }
 
 LoraBakeScope::~LoraBakeScope() {
+  // See ComponentLoadScope::~ComponentLoadScope — a destructor is implicitly
+  // noexcept, and this one publishes TWO EventBus records PER LoRA, so a stack of
+  // 8 LoRAs is 16 chances to throw out of a destructor and abort the daemon with
+  // no diagnosable message.
+  try {
     t_lora_read_gate = false;
     const std::int64_t read_us = t_lora_read_us;
     t_lora_read_us = 0;
@@ -196,6 +201,9 @@ LoraBakeScope::~LoraBakeScope() {
             bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
                          StageKind::BAKE_LORA, loras_[i].first, bk_start, cursor});
     }
+  } catch (...) {
+    // Timing telemetry only — never worth aborting the process for.
+  }
 }
 
 ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)
@@ -208,12 +216,29 @@ ComponentLoadScope::ComponentLoadScope(StageKind kind, std::string model)
 }
 
 ComponentLoadScope::~ComponentLoadScope() {
-    if (!active_) return;
-    const std::int64_t end_ms = now_utc_ms();
-    t_load_total_ms += (end_ms - start_ms_);
-    if (EventBus* bus = current_event_bus()) {
-        bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
-                                       kind_, model_, start_ms_, end_ms});
+    // NOTHING may escape a destructor. Destructors are implicitly noexcept, so a
+    // throw here calls std::terminate — with NO "terminate called after throwing
+    // an instance of X" message, because the exception never becomes active. If it
+    // happens while another exception is already unwinding you get bare
+    // "terminate called recursively", once per thread, and an abort with no
+    // diagnosable stack. That is exactly the crash signature prod has been dying
+    // with (SIGABRT, nine identical lines, no exception text, useless core).
+    //
+    // publish() is not safe to call bare from here: it walks EventBus subscribers,
+    // and those subscribers serialize JSON and push WS frames — allocation, and
+    // arbitrary subscriber code. Under memory pressure that throws, and every
+    // thread destroying one of these scopes terminates the process together.
+    try {
+        if (!active_) return;
+        const std::int64_t end_ms = now_utc_ms();
+        t_load_total_ms += (end_ms - start_ms_);
+        if (EventBus* bus = current_event_bus()) {
+            bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
+                                           kind_, model_, start_ms_, end_ms});
+        }
+    } catch (...) {
+        // Telemetry only — losing one timing row is strictly better than aborting
+        // the daemon. Deliberately silent: logging here can itself throw.
     }
 }
 

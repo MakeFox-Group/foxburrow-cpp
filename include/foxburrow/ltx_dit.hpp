@@ -157,7 +157,7 @@ public:
     // whole clip with it.
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
                           double sigma, const torch::Tensor& pos, double frame_rate = 25.0,
-                          int64_t cond_tokens = 0);
+                          int64_t cond_tokens = 0, double cond_sigma = 0.0);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 

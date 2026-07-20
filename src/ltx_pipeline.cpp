@@ -454,7 +454,10 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         cond_tok = cond.to(device_).to(torch::kFloat32)
                        .permute({0, 1, 3, 4, 2})              // [1,1,lh,lw,128]
                        .reshape({1, n0, LtxVideoVAEImpl::kLatentChannels});
-        x.narrow(1, 0, n0).copy_(cond_tok);
+        // samplers.py: x = x*denoise_mask + latent_image*(1-denoise_mask),
+        // with denoise_mask = 1 - strength on the guide frames.
+        const double m = 1.0 - kGuideStrength;
+        x.narrow(1, 0, n0).mul_(m).add_(cond_tok * (1.0 - m));
     }
 
     for (int i = 0; i < req.steps; ++i) {
@@ -462,7 +465,8 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         const double s_n = sigmas[static_cast<std::size_t>(i) + 1];
         auto v = dit->forward(x.to(dtype_), c, s_i, tok.pos,
                               static_cast<double>(geo.fps),
-                              cond_tok.defined() ? n0 : 0).to(torch::kFloat32);
+                              cond_tok.defined() ? n0 : 0,
+                              (1.0 - kGuideStrength) * s_i).to(torch::kFloat32);
         // CONST: denoised = x - v*sigma.
         auto denoised = x - v * s_i;
         if (s_n <= 0.0) {
@@ -475,7 +479,10 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 x = x + torch::randn_like(x, gen) * (a.alpha_t * a.sigma_up);
             }
         }
-        if (cond_tok.defined()) x.narrow(1, 0, n0).copy_(cond_tok);
+        if (cond_tok.defined()) {
+            const double m = 1.0 - kGuideStrength;
+            x.narrow(1, 0, n0).mul_(m).add_(cond_tok * (1.0 - m));
+        }
     }
     return ltx_unpatchify(x.to(dtype_), geo.lt, geo.lh, geo.lw);
 }

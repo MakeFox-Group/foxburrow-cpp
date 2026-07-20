@@ -192,7 +192,9 @@ int ltx_generate(const LtxGenerateArgs& in) {
             cond_tok = cond.to(torch::kFloat32)
                            .permute({0, 1, 3, 4, 2})
                            .reshape({1, n0, LtxTinyAEImpl::kLatentChannels});
-            x.narrow(1, 0, n0).copy_(cond_tok);
+            // Blend at the blueprint's base-pass strength rather than pinning.
+            const double gm = 1.0 - LtxPipeline::kGuideStrength;
+            x.narrow(1, 0, n0).mul_(gm).add_(cond_tok * (1.0 - gm));
         }
 
         Timer ts{"sample"};
@@ -200,7 +202,9 @@ int ltx_generate(const LtxGenerateArgs& in) {
             Timer tstep{"step"};
             auto v = dit->forward(x.to(dt), ctx, sigmas[static_cast<std::size_t>(i)], pos,
                                       static_cast<double>(a.fps),
-                                      cond_tok.defined() ? n0 : 0)
+                                      cond_tok.defined() ? n0 : 0,
+                                      (1.0 - LtxPipeline::kGuideStrength) *
+                                          sigmas[static_cast<std::size_t>(i)])
                          .to(torch::kFloat32);
             if (a.cfg > 1.0) {
                 auto vu = dit->forward(x.to(dt), ctx_neg, sigmas[static_cast<std::size_t>(i)], pos,
@@ -221,7 +225,10 @@ int ltx_generate(const LtxGenerateArgs& in) {
                 if (an.sigma_up > 0.0)
                     x = x + torch::randn_like(x, gen) * (an.alpha_t * an.sigma_up);
             }
-            if (cond_tok.defined()) x.narrow(1, 0, n0).copy_(cond_tok);
+            if (cond_tok.defined()) {
+                const double gm = 1.0 - LtxPipeline::kGuideStrength;
+                x.narrow(1, 0, n0).mul_(gm).add_(cond_tok * (1.0 - gm));
+            }
             spdlog::info("[ltx] step {}/{} sigma {:.3f} -> {:.3f} ({:.0f} ms)",
                          i + 1, a.steps, sigmas[static_cast<std::size_t>(i)],
                          sigmas[static_cast<std::size_t>(i) + 1], tstep.ms());

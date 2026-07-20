@@ -139,6 +139,13 @@ public:
     // text encode and on a TAE-warm card rather than the Gemma-warm one.
     torch::Tensor stage_image_encode(const GenerateParams& req, const Geometry& geo);
 
+    // Guide strength for I2V. The blueprint's base pass uses 0.7: the guide
+    // frames get denoise_mask = 1 - strength, so their timestep is
+    // 0.3 * sigma rather than 0, and the latent is BLENDED rather than pinned.
+    // Pinning at 1.0 preserves the input frame exactly but gives the model no
+    // freedom to reinterpret it, which reads as the subject twisting.
+    static constexpr double kGuideStrength = 0.7;
+
     // `cond` is the [1,1,128,lh,lw] conditioning frame, or undefined for T2V.
     torch::Tensor stage_dit_sample(const GenerateParams& req, const Geometry& geo,
                                    const torch::Tensor& ctx,

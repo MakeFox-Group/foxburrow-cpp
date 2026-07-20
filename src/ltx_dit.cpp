@@ -425,7 +425,7 @@ std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
 
 torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
                                   double sigma, const torch::Tensor& pos, double frame_rate,
-                                  int64_t cond_tokens) {
+                                  int64_t cond_tokens, double cond_sigma) {
     frame_rate_ = frame_rate;
     const auto dt = x_in.scalar_type();
     const int64_t B = x_in.size(0);
@@ -436,7 +436,8 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
     // Row 0 = conditioning timestep (0), row 1 = the live sigma. With no
     // conditioning only row 1 exists and everything broadcasts as before.
     const bool i2v = cond_tokens > 0;
-    auto tvals = i2v ? torch::tensor({0.0f, static_cast<float>(sigma * 1000.0)},
+    auto tvals = i2v ? torch::tensor({static_cast<float>(cond_sigma * 1000.0),
+                                      static_cast<float>(sigma * 1000.0)},
                                      torch::TensorOptions().dtype(torch::kFloat32).device(x.device()))
                      : torch::full({1}, static_cast<float>(sigma * 1000.0),
                                    torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));

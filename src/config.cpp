@@ -106,10 +106,54 @@ model_groups_for(const ModelRegistry& registry) {
     return out;
 }
 
+// Map a STAGE op_tag onto the canonical leaf op it actually executes.
+//
+// allow_ops/deny_ops are written in the leaf vocabulary (known_op_tags: vae_decode,
+// unet_sample, ...) and expand_op_gates REJECTS anything else at startup. But the
+// scheduler gates stages by their op_tag — "sdxl_vae_decode_final", "anima_dit_sample"
+// — which are a DIFFERENT namespace and never string-match a leaf. The result was that
+// per-GPU op gating did nothing at all for the entire stage path:
+//   • deny_ops = unet_sample silently did NOT stop sdxl_denoise_base, and
+//   • any non-empty allow_ops denied EVERY stage, bricking the card.
+// Only atomic job kinds (tag/caption/upscale/bgremove) worked, via main.cpp's kindop
+// table. Normalising here fixes both directions for every caller, so no call site can
+// bypass it. Returns "" for structural stages (load/bake/init_latent/finalize) that
+// execute no gated operator — those stay ungated so a restricted card can still finish
+// a DAG it legitimately holds.
+std::string canonical_gate_op(const std::string& op_tag) {
+    // Identity for the leaf vocabulary — keeps compute_derived_caps' allows({...})
+    // probes and any already-canonical caller working unchanged.
+    if (known_op_tags().count(op_tag) > 0) return op_tag;
+
+    std::string s = op_tag;
+    for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_", "anima_", "wan_"}) {
+        const std::size_t n = std::char_traits<char>::length(fam);
+        if (s.size() > n && s.compare(0, n, fam) == 0) { s = s.substr(n); break; }
+    }
+    auto has = [&](const char* needle) { return s.find(needle) != std::string::npos; };
+
+    // ORDER MATTERS: text_encode must be tested before the generic encode/decode
+    // fallbacks, or a text-encode stage would be gated as a VAE encode.
+    if (has("text_encode") || has("encode_prompt") || has("clip")) return "clip_l_encode";
+    if (has("vae_encode"))  return "vae_encode";
+    if (has("vae_decode"))  return "vae_decode";
+    if (has("esrgan"))      return "esrgan";
+    if (has("bicubic"))     return "bicubic";
+    if (has("denoise") || has("dit_sample") || has("unet") || has("sample"))
+        return "unet_sample";
+    // Family stages that decode/encode pixels without "vae_" in the tag
+    // (e.g. *_enhance_source decodes, *_hires_encode encodes).
+    if (has("decode"))      return "vae_decode";
+    if (has("encode"))      return "vae_encode";
+    return {};   // structural / CPU-lane stage — not an operator-gated op
+}
+
 bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
-    if (g.deny_ops.count(op_tag) > 0) return false;
+    const std::string tag = canonical_gate_op(op_tag);
+    if (tag.empty()) return true;   // structural stage — never operator-gated
+    if (g.deny_ops.count(tag) > 0) return false;
     if (g.allow_ops.empty()) return true;
-    return g.allow_ops.count(op_tag) > 0;
+    return g.allow_ops.count(tag) > 0;
 }
 
 bool gpu_allows_model(const GpuConfig& g, const std::string& model_id) {

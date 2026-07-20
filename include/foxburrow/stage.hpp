@@ -142,6 +142,17 @@ public:
     virtual bool retriable() const { return false; }
     int  oom_attempts() const { return oom_attempts_; }
     void note_oom_attempt() { ++oom_attempts_; }
+
+    // ── Cross-card re-queue budget (unrecoverable OOM) ────────────────────────
+    // When in-place retry is exhausted the runner returns the stage to the READY
+    // pool instead of cascade-failing the job, so a HEALTHY card can run it while
+    // the OOMing card is offlined locally. Bounded: a stage whose working set
+    // genuinely exceeds every card would otherwise walk the fleet, offlining card
+    // after card. On exhaustion the runner falls back to on_stage_failed and the
+    // job fails out to the bot exactly as before.
+    static constexpr int kMaxRequeues = 2;
+    int  requeue_count() const { return requeue_count_; }
+    void note_requeue() { ++requeue_count_; }
     void clear_input_cache();   // release cached inputs — runner calls this on success
 
 protected:
@@ -177,6 +188,7 @@ private:
     // inputs so an in-place re-run reuses them; oom_attempts_ bounds the retries.
     std::unordered_map<int, torch::Tensor> input_cache_;
     int oom_attempts_ = 0;
+    int requeue_count_ = 0;
 
     mutable std::mutex mu_;   // protects error_
     std::string        error_;

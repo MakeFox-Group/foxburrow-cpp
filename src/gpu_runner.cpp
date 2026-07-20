@@ -317,10 +317,29 @@ void GpuRunner::loop() {
                     spdlog::error("[gpu-{}] runner: work failed: {}",
                                   gpu_.index(), e.what());
                 }
-                if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-                    WorkQueue::instance().on_job_failed((*jp)->id(), e.what());
-                } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
-                    WorkQueue::instance().on_stage_failed((*sp)->id(), e.what());
+                // UNRECOVERABLE OOM on a STAGE: re-pool it rather than cascade-failing the
+                // job. In-place retry (and with_oom_recovery's drain/evict/teardown ladder)
+                // has already failed on THIS card, but the stage's working set very likely
+                // fits a card that isn't in this state — and its inputs are still held in the
+                // take_or_cached cache, so another GPU can run it without re-running any
+                // producer. Only when the requeue budget is spent does the job fail out to
+                // the bot, exactly as before. Jobs (atomic) have no pool to return to.
+                bool requeued = false;
+                if (is_oom(e)) {
+                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                        requeued = WorkQueue::instance().requeue_stage((*sp)->id());
+                        if (!requeued)
+                            spdlog::error("[gpu-{}] OOM: stage {} exhausted its re-queue budget "
+                                          "({} attempts) — failing the job",
+                                          gpu_.index(), (*sp)->id(), Stage::kMaxRequeues);
+                    }
+                }
+                if (!requeued) {
+                    if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
+                        WorkQueue::instance().on_job_failed((*jp)->id(), e.what());
+                    } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                        WorkQueue::instance().on_stage_failed((*sp)->id(), e.what());
+                    }
                 }
                 gpu_.record_error();
                 // OOM that couldn't be recovered in place: the failing work's model is still resident

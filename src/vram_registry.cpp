@@ -748,9 +748,19 @@ VRAMRegistry::FragSample VRAMRegistry::sample_fragmentation() {
     };
 
     walk(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
-    if (fs.reserved_default == 0) return fs;
+    if (fs.reserved_default == 0) {
+        trapped_bytes_.store(0, std::memory_order_relaxed);
+        return fs;
+    }
     fs.ratio_default = static_cast<double>(fs.inactive_default)
                      / static_cast<double>(fs.reserved_default);
+    // Feed admission. `inactive_default` counts ONLY the free remainder of segments
+    // that still hold live blocks — fully-free segments are excluded above because
+    // emptyCache CAN return those. So this is exactly the free-but-unusable figure
+    // available_bytes() must stop crediting as headroom. Published on every path
+    // (including the early returns below) so the number never goes stale while a
+    // card is fragmented but under the escalation thresholds.
+    trapped_bytes_.store(fs.inactive_default, std::memory_order_relaxed);
 
     const double thr = g_defrag_frag_threshold.load(std::memory_order_relaxed);
 
@@ -810,6 +820,9 @@ VRAMRegistry::FragSample VRAMRegistry::sample_fragmentation() {
     if (fs.reserved_default > 0)
         fs.ratio_default = static_cast<double>(fs.inactive_default)
                          / static_cast<double>(fs.reserved_default);
+    // Re-publish post-emptyCache: this is the figure that actually survived the cheap
+    // reclaim, so it is what admission should be held to.
+    trapped_bytes_.store(fs.inactive_default, std::memory_order_relaxed);
     fs.defrag_recommended = wall(fs.largest_free_default) < fs.expected_next_large;
     if (fs.defrag_recommended) {
         spdlog::warn("[{}] vram-registry: fragmentation wall survives emptyCache — "
@@ -873,6 +886,12 @@ std::size_t VRAMRegistry::hard_teardown(const std::unordered_set<Token>& active)
         c10::cuda::CUDAGuard g(device_);
         c10::cuda::CUDACachingAllocator::emptyCache();
     }
+    // The evict-all + emptyCache above is precisely what releases segments that were
+    // stranded by a live block, so the trapped figure is stale the instant we get
+    // here. Zero it rather than let a pre-teardown value keep suppressing admission
+    // until the next sample_fragmentation — that would leave the card artificially
+    // small for exactly as long as it is actually empty.
+    trapped_bytes_.store(0, std::memory_order_relaxed);
     spdlog::warn("[{}] vram-registry: hard_teardown freed {:.1f} MiB across "
                  "{} entries; caching allocator emptied",
                  device_.str(), freed / (1024.0 * 1024.0), victims.size());
@@ -1098,7 +1117,13 @@ std::size_t VRAMRegistry::available_bytes() const {
     if (budget_bytes_ == 0) return SIZE_MAX;   // unset / non-CUDA → unlimited
 
     std::size_t phys_resident;
+    // Free-but-unusable bytes stranded in partially-allocated segments. Counted only
+    // on the physical path: the `pool` fallback below already includes them (pool =
+    // reserved, which spans allocated + trapped), so adding them there would
+    // double-subtract and under-promise the card.
+    std::size_t trapped = 0;
     if (drv_free > 0 && card_total_ > 0) {
+        trapped = trapped_bytes_.load(std::memory_order_relaxed);
         const std::size_t phys_used = (card_total_ > drv_free)
                                     ? (card_total_ - drv_free) : 0;
         // off_ledger = FOREIGN / GROWN off-pool only. Subtract offpool0_ (startup
@@ -1124,8 +1149,10 @@ std::size_t VRAMRegistry::available_bytes() const {
     // reserved_bytes_ stays INSIDE the max: it materializes into live/phys_resident,
     // so max() correctly dedupes it. (available_reuse/capacity_if_idle/reclaimable
     // already compute pinned_ws additively — this aligns available_bytes with them.)
+    // `trapped` is additive for the same reason: it is neither allocated (live) nor
+    // off-pool, so nothing else in this sum accounts for it.
     const std::size_t committed =
-        std::max(phys_resident, reserved_bytes_) + pinned_workspace_bytes_;
+        std::max(phys_resident, reserved_bytes_) + pinned_workspace_bytes_ + trapped;
     // INTENTIONAL physical cushion (replaces the accidental double-counted-context
     // cushion removed above): off-pool growth in the admission→alloc window
     // (cuBLAS/cuDNN workspace) + contiguity headroom for a fragmented pool, scaled

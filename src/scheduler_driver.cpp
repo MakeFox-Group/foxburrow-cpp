@@ -519,6 +519,16 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
     }
 
+    // Re-float stages returned to Ready by WorkQueue::requeue_stage (unrecoverable OOM
+    // on one card). try_claim already moved their pool entry Pooled->Claimed, and
+    // all_claimable() lists only Pooled, so without this they are invisible to the
+    // CLAIM-drain below and the job stalls until the 300 s watchdog. Runs before the
+    // admit sweep so a re-floated stage is placeable on the SAME tick it was returned.
+    if (const std::size_t refloated = ready_pool_.refloat_requeued(); refloated > 0) {
+        spdlog::warn("[driver] re-floated {} re-queued stage(s) back into the ready pool",
+                     refloated);
+    }
+
     for (auto& s : wq.ready_stages()) {
         // §S.2 Finding-4: ready_stages() is a snapshot taken this tick; an ACCEPT failure below cascade-
         // fails the WHOLE job, so a later sibling in this same snapshot may already be non-Ready / its job

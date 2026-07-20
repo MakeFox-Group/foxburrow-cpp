@@ -57,8 +57,21 @@ torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
                                     torch::Device dev) {
     // First take pulls (and consumes) the bus slot and caches the tensor; a re-run
     // after an OOM hard-evict returns the cache so the consumed slot is never re-read.
-    if (auto it = input_cache_.find(input_idx); it != input_cache_.end())
+    //
+    // The cached tensor is MIGRATED to `dev` when it doesn't already live there. An
+    // in-place retry re-runs on the same card, so the common case is a no-op — but an
+    // unrecoverable OOM now RE-POOLS the stage (WorkQueue::requeue_stage) and the
+    // scheduler may place the re-run on a DIFFERENT GPU, with the bad card offlined
+    // underneath it. Returning the old card's tensor there would feed a foreign-device
+    // input into the forward (cross-device operand error, or worse a silent fault on a
+    // card we just declared bad). The bus slot is already consumed, so this cache is the
+    // only copy: migrate it and keep the migrated tensor so a third attempt is free.
+    if (auto it = input_cache_.find(input_idx); it != input_cache_.end()) {
+        if (it->second.defined() && it->second.device() != dev) {
+            it->second = it->second.to(dev);
+        }
         return it->second;
+    }
     const OutputRef& ref = inputs_.at(static_cast<std::size_t>(input_idx));
     torch::Tensor t = bus.take(ref.producer_stage_id, ref.slot, dev);
     input_cache_.emplace(input_idx, t);

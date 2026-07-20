@@ -278,6 +278,7 @@ public:
     // breaks accumulation of cached intermediates across /upscale runs.
     std::size_t hard_teardown(const std::unordered_set<Token>& active);
 
+
     // Result of sample_fragmentation(): the default-pool-scoped fragmentation
     // picture + the teardown recommendation. All byte figures are DEFAULT-POOL
     // ONLY (the per-device aggregate getDeviceStats folds in private pools — the
@@ -563,6 +564,21 @@ private:
     // available_bytes() in the .cpp for the off_ledger fold + max() form.
     std::size_t     card_total_ = 0;   // physical card size; cached once at startup
     std::size_t     offpool0_   = 0;   // ctx + warmed handle scratch, measured at startup
+    // TRAPPED bytes: caching-allocator memory that is free-but-unusable — the free
+    // remainder of PARTIALLY-allocated default-pool segments. A segment only returns
+    // to the driver when it is 100% free, so one live tensor strands the rest of its
+    // segment. These bytes are counted in neither `live` nor `off_ledger`, so before
+    // this they were silently credited to available_bytes() as usable headroom.
+    //
+    // Prod, GPU 0: 7.20 GiB live + 3.94 GiB trapped, driver had 105 MiB actually
+    // allocatable. The ledger reported ~3.2 GiB free and kept admitting stages onto a
+    // card that could not serve a 144 MiB request — that over-admission IS the OOM.
+    //
+    // Refreshed from sample_fragmentation() (runs at every job boundary on the card,
+    // AFTER its internal emptyCache, so this is the genuinely unreclaimable figure)
+    // and zeroed by hard_teardown once the segments are actually returned. Atomic:
+    // available_bytes() is on the hot placement path and must not take a lock for it.
+    std::atomic<std::size_t> trapped_bytes_{0};
     std::size_t     safety_margin_bytes_ = 0;  // remembered so reanchor_budget() can recompute
     std::size_t     fence_floor_bytes_ = std::size_t{192} << 20;  // off-pool cushion (set_fence_floor)
     // Telemetry/scheduler-scan cache of cudaMemGetInfo.free. NEVER the gate

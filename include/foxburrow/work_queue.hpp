@@ -102,6 +102,19 @@ public:
     // remaining un-Done stage of the same job becomes Failed.
     void on_stage_failed(const StageId& id, std::string error);
 
+    // Return a stage to the READY pool instead of cascade-failing its job. Called by
+    // the runner when in-place OOM retry is exhausted on ONE card: the card is taken
+    // offline locally and the stage is re-placed on a healthy one, so a single bad GPU
+    // costs one stage's work rather than the whole job (and, before the announce fix,
+    // the whole burrow). Resets Running/Assigned -> Ready and clears exec_gpu so the
+    // placer doesn't charge producer-locality to the card we just offlined.
+    //
+    // Returns FALSE — caller must fall back to on_stage_failed — when the stage is
+    // absent, already terminal, or has exhausted Stage::kMaxRequeues. The stage's
+    // inputs survive in its take_or_cached cache (the bus slots are consumed), and
+    // take_or_cached migrates them to whichever device the re-run lands on.
+    bool requeue_stage(const StageId& id);
+
     // Called by the runner after Job::run completes (atomic jobs) or
     // by the FinalizeStage's promotion path (composite jobs). Sets
     // result + state and emits JobDone.

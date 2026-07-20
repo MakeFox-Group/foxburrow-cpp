@@ -386,6 +386,50 @@ void WorkQueue::on_stage_complete(const StageId& id) {
     }
 }
 
+bool WorkQueue::requeue_stage(const StageId& id) {
+    EventBus*   bus = nullptr;
+    JobId       job_id;
+    int         attempt = 0;
+    {
+        std::lock_guard lk(mu_);
+        auto it = stages_.find(id);
+        if (it == stages_.end()) return false;
+        auto& st = *it->second.stage;
+
+        // Never resurrect a stage the cancel / stall-watchdog / cascade path already
+        // finished with — that would re-run work for a job the bot has been told died.
+        const StageState s = st.state();
+        if (s == StageState::Done || s == StageState::Failed || s == StageState::Cancelled)
+            return false;
+
+        // Bounded, else a stage too big for ANY card walks the fleet offlining every GPU.
+        if (st.requeue_count() >= Stage::kMaxRequeues) return false;
+
+        // The job must still be live; requeueing into a terminal job strands the stage.
+        job_id = st.job_id();
+        auto j = jobs_.find(job_id);
+        if (j == jobs_.end()) return false;
+        const JobState jst = j->second->state();
+        if (jst == JobState::Failed || jst == JobState::Done || jst == JobState::Cancelled)
+            return false;
+
+        st.note_requeue();
+        attempt = st.requeue_count();
+        // Back to Ready: the driver's next tick re-admits it (ReadyPool::refloat_requeued
+        // re-floats the stale Claimed entry) and place() picks a feasible card. exec_gpu is
+        // cleared so a downstream consumer doesn't get charged peer-PCIe locality to the
+        // card we just offlined, and so stage_exec_gpu can't name a dead GPU.
+        st.set_state(StageState::Ready);
+        it->second.exec_gpu = -1;
+        bus = bus_;
+    }
+    spdlog::warn("[workqueue] stage {} re-queued to the ready pool (attempt {}/{}) after an "
+                 "unrecoverable single-card OOM — job {} continues on another GPU",
+                 id, attempt, Stage::kMaxRequeues, job_id);
+    if (bus) bus->publish(StageReady{id, job_id});
+    return true;
+}
+
 void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
     EventBus* bus = nullptr;
     foxburrow::StageBus* sb = nullptr;

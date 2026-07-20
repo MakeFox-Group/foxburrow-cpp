@@ -143,6 +143,34 @@ public:
         return out;
     }
 
+    // Re-float stages that were CLAIMED but have been returned to Ready by
+    // WorkQueue::requeue_stage (unrecoverable OOM on one card). try_claim moved them
+    // Pooled->Claimed, and all_claimable() only lists Pooled, so without this they'd
+    // sit in the pool unreachable forever while their job waits on the stall watchdog.
+    //
+    // The pool holds the Stage shared_ptr, so it can detect this itself — no event
+    // plumbing from the runner. Fresh epoch (the old claim epoch must not win a replay
+    // CAS) and pinned_gpu CLEARED so ANY feasible GPU can take it; in particular the
+    // card that just OOMed is now non-Online and the scheduler skips it. Idempotent:
+    // a stage already Pooled, or Claimed-and-legitimately-Running, is untouched.
+    std::size_t refloat_requeued() {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::size_t n = 0;
+        for (auto& kv : by_stage_) {
+            auto& ps = kv.second;
+            if (ps.status != ClaimStatus::Claimed) continue;
+            if (!ps.stage || ps.stage->state() != StageState::Ready) continue;
+            ps.status         = ClaimStatus::Pooled;
+            ps.claimed_gpu    = -1;
+            ps.claim_epoch    = 0;
+            ps.pinned_gpu     = -1;
+            ps.enqueued_epoch = ++epoch_seq_;
+            ps.enqueued_at    = std::chrono::steady_clock::now();
+            ++n;
+        }
+        return n;
+    }
+
     void withdraw(const StageId& sid) {   // cancel / re-float / fail
         std::lock_guard<std::mutex> lk(mu_);
         auto it = by_stage_.find(sid);

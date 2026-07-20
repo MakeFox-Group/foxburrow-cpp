@@ -190,8 +190,21 @@ auto with_oom_recovery(torch::Device device,
         if (device.is_cuda() && Gpus::initialised()) {
             try {
                 auto& g = Gpus::instance()[device.index()];
+                // announce=FALSE. An exhausted OOM is a SOFTWARE condition on ONE card, not a
+                // hardware fault on the burrow. Announcing publishes GpuOffline, which the bot
+                // turns into MarkBurrowDown (FoxBurrowWorker.OnGpuOffline) — dropping the WS and
+                // SetError-requeueing every job on every HEALTHY card too. On a 9-GPU burrow that
+                // is a 1-bad-card → 9-cards-down amplification, and because the card re-OOMs as
+                // soon as it takes work again it becomes a flap loop: prod saw 51 burrow-downs and
+                // 128 WS disconnects in 3 hours, with 8 idle GPUs and a 65-job backlog.
+                // gpu_runner.cpp already draws this exact line (announce=hardware) and its comment
+                // says OOM must never take this path at all. Local-only offline: the scheduler
+                // skips non-Online cards, the recovery probe re-onlines this one when the
+                // allocator settles, and the bot just sees reduced capacity on the next
+                // status_update. The in-flight stage is re-pooled by the runner, not failed.
                 g.go_offline("OOM exhausted (drain + per-entry evict + "
-                             "hard_teardown all failed)");
+                             "hard_teardown all failed)",
+                             /*announce=*/false);
                 // Start the probe so the card auto-recovers when the
                 // driver/allocator state settles. No-op if already running.
                 g.start_recovery_probe();

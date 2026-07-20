@@ -728,6 +728,44 @@ int ltx_block_check(const std::string& ckpt, const std::string& dir, int device_
     return pass ? 0 : 1;
 }
 
+
+// Diff the connector against ComfyUI's Embeddings1DConnector. It shapes ALL
+// text conditioning, so an error here is invisible in isolation and shows up as
+// the model quietly not following the prompt.
+int ltx_conn_check(const std::string& ckpt, const std::string& dir, int device_index) {
+    torch::NoGradGuard ng;
+    const torch::Device dev(torch::kCUDA, device_index);
+    c10::cuda::CUDAGuard guard(device_index);
+
+    auto rd = [&](const std::string& name, std::vector<int64_t> shape) {
+        std::ifstream f(dir + "/" + name + ".bin", std::ios::binary);
+        int64_t n = 1; for (auto d : shape) n *= d;
+        std::vector<float> buf(static_cast<size_t>(n));
+        f.read(reinterpret_cast<char*>(buf.data()), n * 4);
+        return torch::from_blob(buf.data(), shape, torch::kFloat32).clone().to(dev);
+    };
+
+    auto f = SafetensorsFile::open(ckpt);
+    auto cfg = LtxDiTImpl::config_from(*f);
+    LtxConnector conn(cfg);
+    conn->load(*f, dev, torch::kFloat32);
+
+    auto in   = rd("conn_in",  {1, 1024, 4096});
+    auto want = rd("conn_out", {1, 1024, 4096});
+    auto got  = conn->forward(in);
+
+    auto a = got.to(torch::kFloat32).flatten(), b = want.flatten();
+    const double cosine = (a.dot(b) / (a.norm() * b.norm() + 1e-12)).item<double>();
+    const double rel    = ((a - b).norm() / (b.norm() + 1e-12)).item<double>();
+    spdlog::info("[ltx-conn] mine mean {:.5f} std {:.5f} | ref mean {:.5f} std {:.5f}",
+                 a.mean().item<float>(), a.std().item<float>(),
+                 b.mean().item<float>(), b.std().item<float>());
+    spdlog::info("[ltx-conn] cosine {:.8f}  rel {:.6f}", cosine, rel);
+    const bool pass = cosine > 0.9999 && rel < 0.01;
+    spdlog::info("[ltx-conn] {}", pass ? "MATCH" : "MISMATCH");
+    return pass ? 0 : 1;
+}
+
 int ltx_rope_dump(int64_t T, int64_t h, int64_t w, double fps, const std::string& out) {
     torch::NoGradGuard ng;
     const torch::Device dev(torch::kCPU);

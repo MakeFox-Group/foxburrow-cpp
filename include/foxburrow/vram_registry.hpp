@@ -418,7 +418,18 @@ public:
     // foreign-blind; only admission's off_ledger catches foreign processes. This
     // reclaims a departed-foreign card's bytes and tightens an arrived-foreign
     // card's budget. Callable via the control API and an optional INI period.
+    // Re-derive the budget from CURRENT physical free + our own reserved pool,
+    // so a co-tenant (Plex, a game, another CUDA app) taking or releasing VRAM
+    // moves our ceiling instead of leaving it pinned to a startup snapshot.
+    // Safe to call on a timer: the anchor is invariant to our own allocation
+    // (see the impl), and a hysteresis band suppresses no-op churn. Cheap —
+    // one cudaMemGetInfo plus an allocator stat read.
     void reanchor_budget();
+
+    // Minimum budget movement before reanchor_budget() actually re-anchors.
+    // Below this we would be reacting to allocator rounding rather than to a
+    // real co-tenant, and each re-anchor pushes a new allocator memory fence.
+    static constexpr std::size_t kReanchorHysteresisBytes = 256ull * 1024 * 1024;
 
     std::size_t budget_bytes() const;     // usable cap (0 = unset / non-CUDA)
     std::size_t reserved_bytes() const;   // transient in-flight reservations

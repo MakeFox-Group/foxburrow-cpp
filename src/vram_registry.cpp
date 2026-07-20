@@ -1046,11 +1046,43 @@ void VRAMRegistry::reanchor_budget() {
     }
     std::size_t safety;
     { std::shared_lock lk(mu_); safety = safety_margin_bytes_; }
+
+    // Add back OUR OWN reserved pool. free_now is what the driver reports free,
+    // which excludes everything WE have already allocated — so anchoring to it
+    // directly would set budget < our current usage and shrink again on every
+    // call (a death spiral that made this function unsafe to wire up).
+    //
+    //   card_total − free_now = our_pool + our_ctx + foreign
+    //   budget should be     = card_total − our_ctx − foreign − safety
+    //                        = free_now + our_pool − safety
+    //
+    // So free_now + pool is invariant to our own allocation and moves ONLY when
+    // a foreign process (Plex, a game, another CUDA app) takes or releases VRAM.
+    // That is what makes this safe to call on a timer, and it is what gives
+    // dynamic co-tenant tolerance: the co-tenant grows and our budget shrinks,
+    // it exits and we expand back — with no restart and no configured reserve.
+    const std::size_t pool = device_pool_live_bytes(device_).pool;
+    const std::size_t anchor = free_now + pool;
+
+    // Hysteresis. This is safe to call on a timer, but set_budget also pushes a
+    // new allocator memory fraction, so re-anchoring on every few-MiB jitter
+    // would churn the allocator and spam the log. Only act on a move big enough
+    // to matter for admission (a co-tenant actually taking or releasing memory),
+    // not on our own allocator rounding.
+    {
+        std::shared_lock lk(mu_);
+        const std::size_t cur = budget_bytes_ + safety_margin_bytes_;
+        const std::size_t delta = (anchor > cur) ? (anchor - cur) : (cur - anchor);
+        if (delta < kReanchorHysteresisBytes) return;
+    }
+
     // set_budget takes its own unique_lock — call it with NO lock held.
-    set_budget(free_now, safety);   // recomputes budget + fence + card_total_ + drv_free seed
-    spdlog::info("[{}] vram-registry: budget RE-ANCHORED to free_now={:.0f} MiB "
-                 "(safety {:.0f} MiB) — foreign arrive/depart reconciliation",
-                 device_.str(), free_now / (1024.0 * 1024.0),
+    set_budget(anchor, safety);   // recomputes budget + fence + card_total_ + drv_free seed
+    spdlog::info("[{}] vram-registry: budget RE-ANCHORED to {:.0f} MiB "
+                 "(driver-free {:.0f} + our pool {:.0f}, safety {:.0f}) — "
+                 "foreign arrive/depart reconciliation",
+                 device_.str(), anchor / (1024.0 * 1024.0),
+                 free_now / (1024.0 * 1024.0), pool / (1024.0 * 1024.0),
                  safety / (1024.0 * 1024.0));
 }
 

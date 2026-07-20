@@ -243,6 +243,149 @@ WanDiTImpl::WanDiTImpl(const WanDiTConfig& cfg) : cfg_(cfg) {
     head_modulation = register_parameter("head_modulation", torch::empty({1, 2, cfg_.dim}));
 }
 
+// Enumerate every Linear against the key it carries in the CHECKPOINT (and in
+// LoRA files, which use the same Sequential-style paths). Single source of truth
+// for the flattened-name -> file-key mapping so load() and apply_wan_lora()
+// cannot drift apart.
+void WanDiTImpl::visit_linears(const std::function<void(const std::string&, nn::Linear&)>& fn) {
+    fn("text_embedding.0",  text_embedding0);
+    fn("text_embedding.2",  text_embedding2);
+    fn("time_embedding.0",  time_embedding0);
+    fn("time_embedding.2",  time_embedding2);
+    fn("time_projection.1", time_projection1);
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        const std::string b = "blocks." + std::to_string(i) + ".";
+        auto& blk = blocks_[static_cast<std::size_t>(i)];
+        fn(b + "self_attn.q",  blk->self_attn->q);
+        fn(b + "self_attn.k",  blk->self_attn->k);
+        fn(b + "self_attn.v",  blk->self_attn->v);
+        fn(b + "self_attn.o",  blk->self_attn->o);
+        fn(b + "cross_attn.q", blk->cross_attn->q);
+        fn(b + "cross_attn.k", blk->cross_attn->k);
+        fn(b + "cross_attn.v", blk->cross_attn->v);
+        fn(b + "cross_attn.o", blk->cross_attn->o);
+        fn(b + "ffn.0",        blk->ffn0);
+        fn(b + "ffn.2",        blk->ffn2);
+    }
+    fn("head.head", head_head);
+}
+
+// Same idea for the norm GAINS, which LoRA files patch with a dense `.diff`
+// rather than a low-rank pair (a [3072] vector has no useful factorisation).
+void WanDiTImpl::visit_norm_gains(const std::function<void(const std::string&, torch::Tensor&)>& fn) {
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        const std::string b = "blocks." + std::to_string(i) + ".";
+        auto& blk = blocks_[static_cast<std::size_t>(i)];
+        fn(b + "self_attn.norm_q",  blk->self_attn->norm_q->weight);
+        fn(b + "self_attn.norm_k",  blk->self_attn->norm_k->weight);
+        fn(b + "cross_attn.norm_q", blk->cross_attn->norm_q->weight);
+        fn(b + "cross_attn.norm_k", blk->cross_attn->norm_k->weight);
+        fn(b + "norm3",             blk->norm3->weight);
+    }
+}
+
+int apply_wan_lora(WanDiTImpl& dit, SafetensorsFile& f, float scale,
+                   std::size_t* out_bytes) {
+    torch::NoGradGuard ng;
+    int patched = 0, low_rank = 0, bias_diffs = 0, gain_diffs = 0;
+    std::size_t bytes = 0;
+
+    // Wan LoRAs (Kijai's and the Comfy-Org conversions) use DOTTED module paths
+    // under a "diffusion_model." prefix — NOT the kohya underscore mangling that
+    // foxburrow::apply_lora expects, which is why that function cannot be reused
+    // here and would silently patch nothing.
+    //
+    // They also carry no `alpha` tensors at all. That is not an omission to work
+    // around: absent alpha means alpha == rank, so the conventional alpha/rank
+    // factor is exactly 1 and the caller's `scale` is the whole story. Inventing
+    // a default alpha here would silently rescale every Wan LoRA.
+    const std::string P = "diffusion_model.";
+
+    auto dev_of = [&](const torch::Tensor& t) { return t.device(); };
+    auto fetch = [&](const std::string& key, torch::Device dev,
+                     c10::ScalarType dt) -> torch::Tensor {
+        auto cpu = f.materialize(key);
+        return cpu.to(dev).to(dt);
+    };
+
+    dit.visit_linears([&](const std::string& base, nn::Linear& lin) {
+        const std::string k = P + base;
+        const bool has_lr = f.get(k + ".lora_down.weight") && f.get(k + ".lora_up.weight");
+        const bool has_bd = static_cast<bool>(f.get(k + ".diff_b"));
+        if (!has_lr && !has_bd) return;
+
+        // Records go on the at-output list rather than into `weight`. For Wan
+        // this is not merely a preference: the base may be fp8, whose GEMM never
+        // reads a bf16 weight, so a baked delta would be silently discarded.
+        // At-output also keeps the base pristine, so swapping LoRA sets is a
+        // list clear rather than a 10 GiB checkpoint reload.
+        nn::LinearImpl::LoraRec rec;
+        rec.scale = scale;
+        const auto dev = dev_of(lin->weight.defined() && lin->weight.numel()
+                                    ? lin->weight : lin->bias);
+        // Factors stay in the compute dtype the GEMM output uses.
+        const auto dt = lin->bias.defined() && lin->bias.numel()
+                            ? lin->bias.scalar_type() : torch::kFloat16;
+        if (has_lr) {
+            rec.A = fetch(k + ".lora_down.weight", dev, dt);   // [r, in]
+            rec.B = fetch(k + ".lora_up.weight",   dev, dt);   // [out, r]
+            bytes += static_cast<std::size_t>(rec.A.numel() + rec.B.numel())
+                     * static_cast<std::size_t>(rec.A.element_size());
+            ++low_rank;
+        }
+        if (has_bd) {
+            rec.bias_delta = fetch(k + ".diff_b", dev, dt);
+            bytes += static_cast<std::size_t>(rec.bias_delta.numel())
+                     * static_cast<std::size_t>(rec.bias_delta.element_size());
+            ++bias_diffs;
+        }
+        lin->loras.push_back(std::move(rec));
+        ++patched;
+    });
+
+    // Norm gains and the patch-embedding bias have no at-output hook, so these
+    // few small tensors ARE added in place. That dirties the base module: the
+    // caller must reload the checkpoint before applying a different LoRA set,
+    // which is what lora_dirty() reports.
+    dit.visit_norm_gains([&](const std::string& base, torch::Tensor& gain) {
+        auto e = f.get(P + base + ".diff");
+        if (!e || !gain.defined()) return;
+        gain.add_(fetch(P + base + ".diff", gain.device(), gain.scalar_type()), scale);
+        ++gain_diffs;
+    });
+    dit.apply_patch_embed_bias_diff(f, P, scale, &gain_diffs);
+
+    if (gain_diffs) dit.mark_lora_dirty();
+    if (out_bytes) *out_bytes += bytes;
+
+    spdlog::info("[wan-dit] LoRA applied at scale {:.2f}: {} modules "
+                 "({} low-rank, {} bias diffs, {} dense diffs), {:.1f} MiB resident",
+                 scale, patched, low_rank, bias_diffs, gain_diffs,
+                 static_cast<double>(bytes) / (1024.0 * 1024.0));
+    if (!patched)
+        spdlog::warn("[wan-dit] LoRA matched NOTHING — wrong key convention for this file?");
+    return patched;
+}
+
+void WanDiTImpl::apply_patch_embed_bias_diff(SafetensorsFile& f, const std::string& prefix,
+                                             float scale, int* counter) {
+    auto e = f.get(prefix + "patch_embedding.diff_b");
+    if (!e || !patch_embedding->bias.defined()) return;
+    auto d = f.materialize(prefix + "patch_embedding.diff_b")
+                 .to(patch_embedding->bias.device())
+                 .to(patch_embedding->bias.scalar_type());
+    patch_embedding->bias.add_(d, scale);
+    if (counter) ++*counter;
+}
+
+int WanDiTImpl::clear_wan_loras() {
+    int n = 0;
+    visit_linears([&](const std::string&, nn::Linear& lin) {
+        if (!lin->loras.empty()) { n += static_cast<int>(lin->loras.size()); lin->loras.clear(); }
+    });
+    return n;
+}
+
 void WanDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     int missing = 0, loaded = 0;

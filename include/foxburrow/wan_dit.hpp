@@ -33,6 +33,8 @@
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <functional>
+#include <string>
 #include <vector>
 
 namespace foxburrow {
@@ -132,7 +134,26 @@ public:
     // than the spatial axes, which is not a clean 3-way split.
     torch::Tensor build_rope(int64_t F, int64_t Hp, int64_t Wp, torch::Device dev);
 
+    // Enumerate submodules against their CHECKPOINT key (blocks.N.ffn.0, ...),
+    // which is also the key convention LoRA files use. Shared by load() and
+    // apply_wan_lora() so the flattened-name mapping lives in exactly one place.
+    void visit_linears(const std::function<void(const std::string&, nn::Linear&)>& fn);
+    void visit_norm_gains(const std::function<void(const std::string&, torch::Tensor&)>& fn);
+    void apply_patch_embed_bias_diff(SafetensorsFile& f, const std::string& prefix,
+                                     float scale, int* counter);
+
+    // Drop all at-output LoRA factors. Does NOT undo the dense `.diff` deltas —
+    // see lora_dirty().
+    int clear_wan_loras();
+
+    // True once a LoRA's dense diffs have been folded into norm gains / the patch
+    // embed bias, which cannot be undone in place. Switching LoRA sets after this
+    // requires reloading the checkpoint.
+    bool lora_dirty() const { return lora_dirty_; }
+    void mark_lora_dirty() { lora_dirty_ = true; }
+
 private:
+    bool lora_dirty_ = false;
     WanDiTConfig cfg_;
     torch::nn::Conv3d patch_embedding{nullptr};
     nn::Linear text_embedding0{nullptr}, text_embedding2{nullptr};
@@ -143,5 +164,26 @@ private:
     torch::Tensor head_modulation;   // [1, 2, dim]
 };
 TORCH_MODULE(WanDiT);
+
+// Apply a Wan LoRA (Kijai / Comfy-Org convention) to a loaded DiT.
+//
+// Wan LoRAs differ from the kohya files foxburrow::apply_lora handles in three
+// ways that all matter, so this is a separate entry point rather than a prefix
+// argument:
+//   * keys are DOTTED module paths under "diffusion_model.", not underscore
+//     mangled — apply_lora would match nothing and report success;
+//   * there are no `alpha` tensors, which means alpha == rank and the usual
+//     alpha/rank factor is exactly 1.0, so `scale` alone governs strength;
+//   * beyond low-rank pairs they carry dense `diff` / `diff_b` deltas for norm
+//     gains and biases, which a pure lora_up/lora_down applier would drop —
+//     these are precisely what the turbo LoRA needs to shift the model onto a
+//     4-step schedule, so dropping them quietly ruins the output.
+//
+// Low-rank pairs and bias deltas are applied AT-OUTPUT (they survive an fp8
+// base and stay independently evictable); dense norm diffs are folded in place
+// and set lora_dirty(). Returns the number of modules patched, and accumulates
+// the added GPU bytes into *out_bytes for the VRAM ledger.
+int apply_wan_lora(WanDiTImpl& dit, SafetensorsFile& f, float scale,
+                   std::size_t* out_bytes = nullptr);
 
 }  // namespace foxburrow

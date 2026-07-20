@@ -44,8 +44,11 @@
 // what the reference does.) The cache PERSISTS across chunks; the counter is
 // RESET at the top of every chunk.
 //
-// Weights are stored bf16/fp32 in the file; foxburrow runs VAEs in fp32 for
-// numerical stability (cf. QwenImageVAE), so load() forces fp32.
+// Weights are stored bf16/fp32 in the file. Unlike QwenImageVAE, load() HONOURS
+// the requested dtype rather than forcing fp32: this VAE is only 4× temporal, so
+// a decode holds an activation pyramid over T·H·W instead of H·W, and fp32
+// doubles the peak that actually decides whether a clip fits on a 12 GiB card.
+// bf16 is the recommendation (ComfyUI runs it at vae_dtype(), also not fp32).
 // Keys are bare: conv1.*, conv2.*, encoder.*, decoder.*
 
 #include "foxburrow/no_init_layers.hpp"
@@ -56,6 +59,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace foxburrow {
@@ -370,10 +374,31 @@ struct WanVAEImpl : torch::nn::Cloneable<WanVAEImpl> {
 
     // RAW latent [B,48,Tl,h,w] → img[B,3,1+4*(Tl-1),h*16,w*16] in ~[-1,1].
     // The caller applies process_out() BEFORE calling this.
+    //
+    // Materialises the ENTIRE clip in VRAM. Prefer decode_streaming below for
+    // anything longer than a probe; see the note on the definition.
     torch::Tensor decode(const torch::Tensor& z);
 
-    // Bare-key state dict (conv1.*, conv2.*, encoder.*, decoder.*). VAEs run
-    // fp32 in foxburrow; `dtype` is accepted for signature parity and ignored.
+    // Streaming decode: invokes `sink` once per latent frame with that chunk
+    // already unpatchified to pixels, [B,3,t,h*16,w*16], plus its latent index.
+    //
+    // This is the form the video path uses. The decoder is inherently causal and
+    // sequential — it already walks one latent frame at a time carrying a feature
+    // cache — so handing each chunk out as it is produced costs nothing and turns
+    // the peak from "whole clip + activations" into "one chunk + activations".
+    // That is the difference between fitting and not fitting on a 12 GiB card:
+    // decoding just 3 latent frames at 640^2 was measured at 15.1 of 15.5 GiB.
+    //
+    // The sink must not retain the tensor beyond the call unless it copies it;
+    // dropping the reference is what lets the allocator reuse the block for the
+    // next chunk. Frame counts differ per chunk: the first yields 1 pixel frame
+    // (the causal frame), each subsequent one yields 4.
+    using DecodeSink = std::function<void(torch::Tensor pixels, int64_t latent_index)>;
+    void decode_streaming(const torch::Tensor& z, const DecodeSink& sink);
+
+    // Bare-key state dict (conv1.*, conv2.*, encoder.*, decoder.*). Unlike
+    // QwenImageVAE this HONOURS `dtype`; bf16 is recommended and fp32 doubles a
+    // peak that is already the binding VRAM constraint. See the definition.
     LoadStats load(SafetensorsFile& weights, torch::Device device,
                    c10::ScalarType dtype = torch::kFloat32);
 

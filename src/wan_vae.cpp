@@ -655,7 +655,7 @@ torch::Tensor WanVAEImpl::encode(const torch::Tensor& x_in) {
 }
 
 // --- decode ----------------------------------------------------------------
-torch::Tensor WanVAEImpl::decode(const torch::Tensor& z_in) {
+void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& sink) {
     torch::NoGradGuard ng;
     torch::Tensor z5;
     if (z_in.dim() == 4)      z5 = z_in.unsqueeze(2);        // [B,48,1,h,w]
@@ -677,27 +677,58 @@ torch::Tensor WanVAEImpl::decode(const torch::Tensor& z_in) {
     // blend the tiles in pixel space. The temporal chunking is orthogonal and
     // needs no change. v1 decodes the full frame.
     // --------------------------------------------------------------------
-    torch::Tensor out;
     for (int64_t i = 0; i < iters; ++i) {
         int64_t conv_idx = 0;
         auto frame = x.narrow(2, i, 1);                      // one latent frame
         auto piece = decoder->forward(frame, &cache, &conv_idx,
                                       /*first_chunk=*/i == 0);
-        out = i == 0 ? piece : torch::cat({out, piece}, /*dim=*/2);
+        // Unpatchify PER CHUNK rather than once at the end. It is a spatial
+        // pixel-shuffle, so it is independent across frames and the result is
+        // identical — but it means the caller never has to hold a patchified
+        // full-length buffer.
+        sink(unpatchify(piece, /*patch_size=*/2), i);        // [B,3,t,16h,16w]
     }
-    return unpatchify(out, /*patch_size=*/2);                // [B,3,T,16h,16w]
+}
+
+torch::Tensor WanVAEImpl::decode(const torch::Tensor& z_in) {
+    // Convenience wrapper: materialise the whole clip. Correct, and fine for
+    // short probes, but it defeats the point of the streaming decode — the
+    // concatenated pixel buffer is the single largest allocation in the entire
+    // video path (121 frames of 1280x704 RGB is 1.2 GiB at fp16 on TOP of the
+    // decoder's activation pyramid). Production callers should use
+    // decode_streaming and hand each chunk straight to the encoder.
+    std::vector<torch::Tensor> chunks;
+    decode_streaming(z_in, [&](torch::Tensor px, int64_t) {
+        chunks.push_back(std::move(px));
+    });
+    TORCH_CHECK(!chunks.empty(), "WanVAE::decode produced no frames");
+    return chunks.size() == 1 ? chunks.front() : torch::cat(chunks, /*dim=*/2);
 }
 
 // --- load ------------------------------------------------------------------
 LoadStats WanVAEImpl::load(SafetensorsFile& weights, torch::Device device,
-                           c10::ScalarType /*dtype*/) {
-    // VAEs are numerically sensitive → always fp32 (the dtype arg is ignored on
-    // purpose, cf. QwenImageVAE). The streamed loader writes each param via
-    // cudaMemcpyAsync into dst.data_ptr(), so the module must already live on
-    // the target device in the destination dtype before the copy.
-    this->to(device, torch::kFloat32);
+                           c10::ScalarType dtype) {
+    // The dtype argument is HONOURED, unlike QwenImageVAE which pins itself to
+    // fp32. That is a deliberate divergence: this VAE is 16x spatial and only 4x
+    // temporal, so a full-length decode holds an activation pyramid over T*H*W
+    // rather than H*W, and fp32 doubles a peak that is already the binding
+    // constraint on a 12 GiB card. Measured: 3 latent frames at 640^2 reached
+    // 15.1 of 15.5 GiB. Half precision is what makes the real geometry fit.
+    //
+    // ComfyUI agrees — it runs this VAE at model_management.vae_dtype(), which
+    // prefers bf16 on anything modern, not fp32. Prefer bf16 over fp16 here: the
+    // decoder's residual trunk accumulates across 30+ blocks and its late
+    // upsample stages carry values that fp16 can overflow, whereas bf16 keeps
+    // fp32's exponent range and only loses mantissa the VAE never needed.
+    //
+    // The streamed loader writes each param via cudaMemcpyAsync straight into
+    // dst.data_ptr(), so the module must ALREADY be on the target device in the
+    // destination dtype before the copy — a post-hoc .to() would silently leave
+    // anything the file did not cover at its constructed default, which is how
+    // the "196 fp32 stragglers" warning arose.
+    this->to(device, dtype);
     auto stats = load_state_dict_with_prefix(*this, weights, /*prefix=*/"",
-                                             device, torch::kFloat32);
+                                             device, dtype);
     spdlog::info("[{}] Wan2.2 VAE loaded: {} params, {} buffers, {:.1f} MiB"
                  " ({} missing, {} unused)",
                  device.str(), stats.params_loaded, stats.buffers_loaded,

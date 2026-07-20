@@ -16,6 +16,7 @@
 // in the background. Requests that hit a still-hashing model block until
 // it's done.
 
+#include "foxburrow/wan_generate.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -259,6 +260,40 @@ int main(int argc, char** argv) {
             return foxburrow::wan_selftest(md, arg(2, 0), arg(3, 640), arg(4, 640),
                                            arg(5, 13), arg(6, 4));
         }
+    }
+
+    // --wan-generate --prompt "..." [--image f] [--out f.mp4] [--w N --h N
+    //   --frames N --steps N --cfg F --shift F --seed N --gpu N --lora f
+    //   --lora-scale F --fps N --cq N --models DIR --ckpt FILE --negative "..."]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--wan-generate") continue;
+        foxburrow::WanGenerateArgs a;
+        auto next = [&](int k) -> std::string {
+            return (k + 1 < argc) ? argv[k + 1] : std::string{};
+        };
+        for (int j = i + 1; j < argc; ++j) {
+            const std::string o = argv[j];
+            if      (o == "--prompt")     a.prompt      = next(j);
+            else if (o == "--negative")   a.negative    = next(j);
+            else if (o == "--image")      a.init_image  = next(j);
+            else if (o == "--out")        a.output      = next(j);
+            else if (o == "--dump-frames") a.dump_frames = next(j);
+            else if (o == "--models")     a.models_dir  = next(j);
+            else if (o == "--ckpt")       a.checkpoint  = next(j);
+            else if (o == "--lora")       a.lora        = next(j);
+            else if (o == "--lora-scale") a.lora_scale  = std::stof(next(j));
+            else if (o == "--w")          a.width       = std::atoi(next(j).c_str());
+            else if (o == "--h")          a.height      = std::atoi(next(j).c_str());
+            else if (o == "--frames")     a.frames      = std::atoi(next(j).c_str());
+            else if (o == "--steps")      a.steps       = std::atoi(next(j).c_str());
+            else if (o == "--cfg")        a.cfg         = std::stod(next(j));
+            else if (o == "--shift")      a.shift       = std::stod(next(j));
+            else if (o == "--seed")       a.seed        = std::atol(next(j).c_str());
+            else if (o == "--gpu")        a.device_index = std::atoi(next(j).c_str());
+            else if (o == "--fps")        a.fps         = std::atoi(next(j).c_str());
+            else if (o == "--cq")         a.cq          = std::atoi(next(j).c_str());
+        }
+        return foxburrow::wan_generate(a);
     }
 
     std::string config_path = "./foxburrow.ini";

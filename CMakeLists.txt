@@ -194,6 +194,7 @@ add_library(foxburrow_core STATIC
     src/fbcache.cpp
     src/runtime_tuning.cpp
     src/nf4_kernel.cu
+    src/rgb_to_nv12.cu
     src/sage/fused/fused.cu
     src/sage/qattn/sm89_qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.cu
     src/sage/sage_attention.cu
@@ -243,7 +244,9 @@ add_library(foxburrow_core STATIC
     src/wan_vae.cpp
     src/wan_pipeline.cpp
     src/wan_selftest.cpp
+    src/wan_generate.cpp
     src/umt5.cpp
+    src/video_encoder.cpp
     src/vae_tile_selector.cpp
     src/zimage_pipeline.cpp
 )

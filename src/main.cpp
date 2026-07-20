@@ -19,6 +19,7 @@
 #include "foxburrow/wan_generate.hpp"
 #include "foxburrow/wan14b.hpp"
 #include "foxburrow/ltx_tae.hpp"
+#include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
@@ -383,6 +384,15 @@ int main(int argc, char** argv) {
             else if (f == "--dump-frames") a.dump_frames = nx(k);
         }
         return foxburrow::ltx_generate(a);
+    }
+
+    // --ltx-vae-selftest <vae ckpt> [device] [dumpdir]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--ltx-vae-selftest") continue;
+        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
+        return foxburrow::ltx_vae_selftest(sv(1, ""), "",
+                                           (i + 2 < argc) ? std::atoi(argv[i + 2]) : 0,
+                                           sv(3, ""));
     }
 
     // --ltx-text-selftest <gemma ckpt> <projection ckpt> [device] [prompt]

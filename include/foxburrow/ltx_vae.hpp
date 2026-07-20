@@ -1,0 +1,98 @@
+#pragma once
+
+// LtxVideoVAE — the FULL LTX-2.3 CausalVideoAutoencoder decoder.
+//
+// Reference: comfy/ldm/lightricks/vae/causal_video_autoencoder.py. This replaces
+// the TAE (ltx_tae.hpp), which is a 23 MB preview stand-in for this 1.45 GB
+// model: the TAE has almost no temporal capacity, so each frame reconstructs
+// independently and the clip shimmers and shows small inter-frame artifacts.
+// Same latent space, so it is a drop-in swap on the decode side.
+//
+// Architecture is fully determined by the `config` JSON in the checkpoint's
+// safetensors metadata plus the tensor shapes. What the checkpoint does NOT
+// contain is as informative as what it does:
+//
+//   no scale_shift_table / last_time_embedder -> timestep conditioning is OFF
+//   no norm1/norm2 parameters                 -> norms are parameter-free PixelNorm
+//   no conv_shortcut                          -> every res block is in==out
+//   no per_channel_scale                      -> noise injection is OFF
+//
+// so the decoder reduces to conv_in, nine up_blocks, and conv_out:
+//
+//   conv_in   [1024,128,3,3,3]
+//   0: 2x res @1024   1: up (2,2,2) /2 -> 512    2: 2x res @512
+//   3: up (2,2,2) /1 -> 512               4: 4x res @512
+//   5: up (2,1,1) /2 -> 256               6: 6x res @256
+//   7: up (1,2,2) /2 -> 128               8: 4x res @128
+//   conv_out  [48,128,3,3,3]   48 = 3 * patch^2, patch 4
+//
+// Temporal 2*2*2 = 8x and spatial 2*2*2*4 = 32x, matching the DiT's latent grid.
+//
+// TWO THINGS THAT ARE NOT THE OBVIOUS CHOICE:
+//
+// 1. Causal convolution pads the time axis by REPLICATING THE FIRST FRAME
+//    (kernel-1 = 2 copies), not with zeros. Zero-padding here darkens and
+//    destabilises the opening frames instead of failing.
+//
+// 2. Latents arriving from the DiT are NORMALISED. decode() must un-normalise
+//    with per_channel_statistics (x * std + mean) before the decoder runs;
+//    skipping it yields a washed-out clip, not an error.
+
+#include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/safetensors.hpp"
+
+#include <torch/torch.h>
+
+#include <string>
+#include <vector>
+
+namespace foxburrow {
+
+// act-free residual pair: PixelNorm -> SiLU -> conv -> PixelNorm -> SiLU -> conv,
+// added to the input. in == out for every block in this checkpoint.
+struct LtxVaeResBlockImpl : torch::nn::Module {
+    LtxVaeResBlockImpl(int64_t channels);
+    torch::Tensor forward(const torch::Tensor& x);
+    torch::nn::Conv3d conv1{nullptr}, conv2{nullptr};
+};
+TORCH_MODULE(LtxVaeResBlock);
+
+// Causal conv, then fold the channel axis back out into (t,h,w) — the inverse of
+// a space-to-depth compression. When the temporal stride is 2 the first output
+// frame is DROPPED: it is the one the causal padding invented.
+struct LtxVaeUpsampleImpl : torch::nn::Module {
+    LtxVaeUpsampleImpl(int64_t in_ch, int64_t out_ch, int64_t st, int64_t sh, int64_t sw);
+    torch::Tensor forward(const torch::Tensor& x);
+    torch::nn::Conv3d conv{nullptr};
+    int64_t st_, sh_, sw_;
+};
+TORCH_MODULE(LtxVaeUpsample);
+
+class LtxVideoVAEImpl : public torch::nn::Module {
+public:
+    LtxVideoVAEImpl();
+
+    // latent [B,T,128,h,w] in the DiT's NORMALISED space
+    //   -> pixels [B, 8T, 3, h*32, w*32] in [0,1]
+    // The caller trims the temporal warm-up; see ltx_pipeline.
+    torch::Tensor decode(const torch::Tensor& z);
+
+    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+
+    static constexpr int64_t kLatentChannels = 128;
+    static constexpr int64_t kPatch          = 4;
+    static constexpr int64_t kSpatialScale   = 32;
+    static constexpr int64_t kTemporalScale  = 8;
+
+private:
+    torch::nn::Conv3d conv_in{nullptr}, conv_out{nullptr};
+    // Flat, in checkpoint order, so up_blocks.<i> maps straight on.
+    std::vector<std::pair<int, torch::nn::AnyModule>> blocks_;
+    torch::Tensor mean_of_means_, std_of_means_;
+};
+TORCH_MODULE(LtxVideoVAE);
+
+int ltx_vae_selftest(const std::string& ckpt, const std::string& latent_or_image,
+                     int device_index, const std::string& dump_dir);
+
+}  // namespace foxburrow

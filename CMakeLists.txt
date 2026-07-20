@@ -251,6 +251,7 @@ add_library(foxburrow_core STATIC
     src/ltx_text.cpp
     src/ltx_generate.cpp
     src/ltx_tae.cpp
+    src/ltx_vae.cpp
     src/ltx_dit.cpp
     src/ltx_pipeline.cpp
     src/umt5.cpp

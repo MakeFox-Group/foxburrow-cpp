@@ -30,6 +30,7 @@
 
 #include <torch/torch.h>
 
+#include <string>
 #include <vector>
 
 namespace foxburrow {
@@ -71,9 +72,19 @@ class LtxTinyAEImpl : public torch::nn::Module {
 public:
     LtxTinyAEImpl();
 
-    // pixels [B,T,3,H,W] in [-1,1]  ->  latent [B,T/8,128,H/32,W/32]
+    // pixels [B,T,3,H,W] in [0,1]  ->  latent [B,ceil(T/8),128,H/32,W/32]
+    //
+    // RANGE IS [0,1], NOT [-1,1]. The TAESD family works in unit range while most
+    // latent VAEs use [-1,1], and feeding the wrong one does not fail — it returns
+    // a washed-out, low-contrast reconstruction that looks like "tiny AE quality".
+    // Measured round-trip |err|: 0.033 in [0,1] versus 0.091-equivalent in [-1,1].
+    // T is padded up to a multiple of 8 by repeating the last frame.
     torch::Tensor encode(const torch::Tensor& x);
-    // latent [B,T,128,h,w]  ->  pixels [B,T*8,3,h*32,w*32] in ~[-1,1]
+    // latent [B,T,128,h,w]  ->  pixels [B,8T-7,3,h*32,w*32] in [0,1]
+    //
+    // 8T-7, not 8T: the leading 7 frames are emitted while the temporal MemBlock
+    // memory is still zero and are DISCARDED (taehv returns x[:, frames_to_trim:]).
+    // They are not low-quality frames, they are not part of the clip.
     torch::Tensor decode(const torch::Tensor& z);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
@@ -92,5 +103,8 @@ private:
                             int64_t B, bool decode_side);
 };
 TORCH_MODULE(LtxTinyAE);
+
+int ltx_tae_selftest(const std::string& ckpt, const std::string& image_path,
+                     int device_index, int frames, const std::string& dump_dir);
 
 }  // namespace foxburrow

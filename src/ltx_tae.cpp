@@ -1,6 +1,14 @@
 #include "foxburrow/ltx_tae.hpp"
 
+#include "foxburrow/image_io.hpp"
+#include "foxburrow/png_writer.hpp"
+
+#include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
+
+#include <cstdlib>
+#include <fstream>
+#include <filesystem>
 
 namespace foxburrow {
 
@@ -8,7 +16,12 @@ namespace {
 // Every 3x3 in TAEHV is padding=1; the stride-2 ones drop bias. Kept as one
 // helper so the checkpoint's uniform conv shape is expressed once.
 nn::Conv2d conv3(int64_t in_c, int64_t out_c, int64_t stride = 1, bool bias = true) {
-    return nn::Conv2d(in_c, out_c, /*kernel=*/3, stride, /*pad=*/1, bias);
+    // NOTE the signature: (in, out, kernel, stride, padding, dilation, groups,
+    // with_bias). `bias` is the EIGHTH argument — passing it sixth silently sets
+    // DILATION instead and leaves the layer with an uninitialised bias, which the
+    // loader then reports as a missing key rather than failing outright.
+    return nn::Conv2d(in_c, out_c, /*kernel=*/3, stride, /*pad=*/1,
+                      /*dilation=*/1, /*groups=*/1, bias);
 }
 }  // namespace
 
@@ -24,7 +37,7 @@ LtxMemBlockImpl::LtxMemBlockImpl(int64_t n_in, int64_t n_out)
         torch::nn::ReLU(torch::nn::ReLUOptions(true)),
         conv3(n_out, n_out)));
     if (n_in != n_out)
-        skip = register_module("skip", nn::Conv2d(n_in, n_out, 1, 1, 0, /*bias=*/false));
+        skip = register_module("skip", nn::Conv2d(n_in, n_out, 1, 1, 0, 1, 1, /*with_bias=*/false));
 }
 
 torch::Tensor LtxMemBlockImpl::forward(const torch::Tensor& x, const torch::Tensor& past) {
@@ -35,7 +48,7 @@ torch::Tensor LtxMemBlockImpl::forward(const torch::Tensor& x, const torch::Tens
 
 // --------------------------------------------------------------------------
 LtxTPoolImpl::LtxTPoolImpl(int64_t n_f, int64_t stride) : stride_(stride) {
-    conv = register_module("conv", nn::Conv2d(n_f * stride, n_f, 1, 1, 0, /*bias=*/false));
+    conv = register_module("conv", nn::Conv2d(n_f * stride, n_f, 1, 1, 0, 1, 1, /*with_bias=*/false));
 }
 
 torch::Tensor LtxTPoolImpl::forward(const torch::Tensor& x) {
@@ -46,7 +59,7 @@ torch::Tensor LtxTPoolImpl::forward(const torch::Tensor& x) {
 
 // --------------------------------------------------------------------------
 LtxTGrowImpl::LtxTGrowImpl(int64_t n_f, int64_t stride) : stride_(stride) {
-    conv = register_module("conv", nn::Conv2d(n_f, n_f * stride, 1, 1, 0, /*bias=*/false));
+    conv = register_module("conv", nn::Conv2d(n_f, n_f * stride, 1, 1, 0, 1, 1, /*with_bias=*/false));
 }
 
 torch::Tensor LtxTGrowImpl::forward(const torch::Tensor& x) {
@@ -139,7 +152,16 @@ torch::Tensor LtxTinyAEImpl::encode(const torch::Tensor& x) {
     torch::NoGradGuard ng;
     TORCH_CHECK(x.dim() == 5, "LtxTinyAE::encode expects [B,T,3,H,W]; got dim=", x.dim());
     const int64_t B = x.size(0), T = x.size(1);
-    auto y = x.reshape({B * T, x.size(2), x.size(3), x.size(4)});
+    // Pad T up to a multiple of the temporal fold by REPEATING the last frame,
+    // exactly as taehv.encode does. Zero-padding here would encode a hard cut to
+    // black into the final latent frame.
+    auto xin = x;
+    if (T % kTemporalScale != 0) {
+        const int64_t pad = kTemporalScale - (T % kTemporalScale);
+        xin = torch::cat({xin, xin.narrow(1, T - 1, 1).repeat({1, pad, 1, 1, 1})}, 1);
+    }
+    const int64_t Tp = xin.size(1);
+    auto y = xin.reshape({B * Tp, xin.size(2), xin.size(3), xin.size(4)});
     y = at::pixel_unshuffle(y, kPatch);                      // 3 -> 48 channels
     y = run_stack(encoder, y, B, /*decode_side=*/false);
     return y.view({B, y.size(0) / B, y.size(1), y.size(2), y.size(3)});
@@ -152,7 +174,18 @@ torch::Tensor LtxTinyAEImpl::decode(const torch::Tensor& z) {
     auto y = z.reshape({B * T, z.size(2), z.size(3), z.size(4)});
     y = run_stack(decoder, y, B, /*decode_side=*/true);
     y = at::pixel_shuffle(y, kPatch);                        // 48 -> 3 channels
-    return y.view({B, y.size(0) / B, y.size(1), y.size(2), y.size(3)});
+    auto out = y.view({B, y.size(0) / B, y.size(1), y.size(2), y.size(3)});
+
+    // TRIM the temporal warm-up. The decoder emits t_upscale * T frames, but the
+    // leading (t_upscale - 1) are produced while the MemBlock memory is still
+    // zero-initialised and are discarded — taehv.decode returns
+    // x[:, frames_to_trim:]. They are not merely lower quality, they are not part
+    // of the clip: N latent frames correspond to 8N-7 pixel frames, mirroring the
+    // causal "first frame is special" structure these video AEs use.
+    const int64_t trim = kTemporalScale - 1;
+    TORCH_CHECK(out.size(1) > trim, "LtxTinyAE::decode needs > ", trim,
+                " output frames to trim; got ", out.size(1));
+    return out.narrow(1, trim, out.size(1) - trim);
 }
 
 void LtxTinyAEImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
@@ -163,6 +196,91 @@ void LtxTinyAEImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarTy
                  stats.missing.size(), stats.unused.size());
     for (const auto& m : stats.missing) spdlog::warn("[ltx-tae] missing: {}", m);
     for (const auto& u : stats.unused)  spdlog::warn("[ltx-tae] unused: {}", u);
+}
+
+// ---------------------------------------------------------------------------
+// Selftest: round-trip a real image through encode+decode. Cheap gate before any
+// DiT work — if the latent geometry or the temporal folding is wrong, everything
+// downstream is built on sand.
+int ltx_tae_selftest(const std::string& ckpt, const std::string& image_path,
+                     int device_index, int frames, const std::string& dump_dir) {
+    torch::NoGradGuard ng;
+    const torch::Device dev(torch::kCUDA, device_index);
+    c10::cuda::CUDAGuard guard(device_index);
+
+    auto f = SafetensorsFile::open(ckpt);
+    LtxTinyAE tae;
+    tae->load(*f, dev, torch::kFloat32);
+
+    // Frames must be a multiple of the 8x temporal fold for a clean round trip.
+    const int64_t T = std::max<int64_t>(8, (frames / 8) * 8);
+
+    torch::Tensor img;
+    {
+        std::ifstream in(image_path, std::ios::binary);
+        if (!in) { spdlog::error("[ltx-tae] cannot open {}", image_path); return 2; }
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                         std::istreambuf_iterator<char>());
+        auto hwc = decode_image_bytes(bytes, false);
+        if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
+        // /32 both axes — patch 4 x three stride-2 stages.
+        const int H = static_cast<int>((hwc.size(0) / 32) * 32);
+        const int W = static_cast<int>((hwc.size(1) / 32) * 32);
+        hwc = lanczos_resize_u8(hwc, H, W);            // (new_h, new_w)
+        // Range is an open question for this AE: the TAESD family historically
+        // works in [0,1] while most latent VAEs use [-1,1]. Toggle so it can be
+        // decided by measurement rather than by assumption.
+        const bool unit_range = std::getenv("FOXBURROW_LTX_TAE_UNIT") != nullptr;
+        img = unit_range
+            ? hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f).to(dev)
+            : hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(127.5f).sub_(1.0f).to(dev);
+    }
+    auto clip = img.unsqueeze(0).unsqueeze(0).repeat({1, T, 1, 1, 1});   // [1,T,3,H,W]
+    spdlog::info("[ltx-tae] input [{},{},{},{},{}]",
+                 clip.size(0), clip.size(1), clip.size(2), clip.size(3), clip.size(4));
+
+    auto z = tae->encode(clip);
+    spdlog::info("[ltx-tae] latent [{},{},{},{},{}]  (expect T/8={}, C=128, /32 spatial)",
+                 z.size(0), z.size(1), z.size(2), z.size(3), z.size(4), T / 8);
+    const bool z_ok = z.size(1) == T / 8 && z.size(2) == LtxTinyAEImpl::kLatentChannels
+                   && z.size(3) == clip.size(3) / 32 && z.size(4) == clip.size(4) / 32;
+
+    auto out = tae->decode(z);
+    spdlog::info("[ltx-tae] decoded [{},{},{},{},{}]",
+                 out.size(0), out.size(1), out.size(2), out.size(3), out.size(4));
+    const bool o_ok = out.size(2) == 3 && out.size(3) == clip.size(3)
+                   && out.size(4) == clip.size(4);
+
+    const bool finite = torch::isfinite(out).all().item<bool>();
+    // Round-trip error against the source frames the decode lines up with.
+    const int64_t n = std::min(out.size(1), clip.size(1));
+    auto err = (out.narrow(1, 0, n) - clip.narrow(1, 0, n)).abs();
+    spdlog::info("[ltx-tae] finite={} round-trip |err| mean={:.4f} max={:.4f} (range [-1,1])",
+                 finite, err.mean().item<float>(), err.max().item<float>());
+
+    if (!dump_dir.empty()) {
+        std::filesystem::create_directories(dump_dir);
+        const bool unit_out = std::getenv("FOXBURROW_LTX_TAE_UNIT") != nullptr;
+        auto vis = unit_out ? out.squeeze(0).clamp(0, 1)
+                            : out.squeeze(0).add(1.0f).mul_(0.5f).clamp_(0, 1);
+        auto u8 = vis.mul(255.0f).to(torch::kUInt8)
+                     .permute({0, 2, 3, 1}).contiguous().cpu();
+        for (int64_t i = 0; i < std::min<int64_t>(u8.size(0), 4); ++i) {
+            auto fr = u8[i].contiguous();
+            auto png = encode_png_rgb(static_cast<int>(u8.size(2)), static_cast<int>(u8.size(1)),
+                std::span<const uint8_t>(fr.data_ptr<uint8_t>(),
+                                         static_cast<std::size_t>(fr.numel())));
+            char nm[64]; std::snprintf(nm, sizeof nm, "tae_%02ld.png", static_cast<long>(i));
+            std::ofstream fo(std::filesystem::path(dump_dir) / nm, std::ios::binary);
+            fo.write(reinterpret_cast<const char*>(png.data()),
+                     static_cast<std::streamsize>(png.size()));
+        }
+        spdlog::info("[ltx-tae] dumped frames to {}", dump_dir);
+    }
+
+    const bool pass = z_ok && o_ok && finite;
+    spdlog::info("[ltx-tae] {}", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 3;
 }
 
 }  // namespace foxburrow

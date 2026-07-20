@@ -590,6 +590,16 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
 
     std::size_t freed = 0;       // allocator-confirmed logical release (live delta)
     std::vector<std::string> evicted_stale, evicted_soft;
+    // Victims we ATTEMPTED but that refused to free — the cache's unload hook
+    // declined because a live holder (a pipeline's shared_ptr to the module)
+    // still references it. These are the entries the residency log tags STALE
+    // (the registry believes them evictable) yet which survive "full eviction".
+    // Without this accounting the caller's "does not fit even after full
+    // eviction" message is a lie: nothing was freed and the reason is a
+    // reference-lifetime bug in the family pipeline, not a capacity wall.
+    std::vector<std::string> declined;
+    std::size_t declined_bytes = 0;
+    int attempted = 0;
     bool soft_warned = false;
 
     for (std::size_t idx = 0; ; ++idx) {
@@ -622,14 +632,19 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
         // low), and the self-heal still works — a stale-holder unload that frees
         // nothing shows a ~0 delta and the loop moves to the next victim.
         const std::size_t live_before = device_live_bytes(device_);
+        ++attempted;
         const std::size_t hook_freed = unload(c->token);   // drops the holder → live falls
         // Only TALLY this victim as evicted if the unload hook actually released
         // the storage. A still-shared content-addressed module DECLINES (hook
         // returns false → unload returns 0): it stays resident, so reporting it
         // as 'evicted' (and logging it in the evicted list) is a lie (audit LOW).
         // The live-delta credit below already self-heals a 0-free unload.
-        if (hook_freed > 0)
+        if (hook_freed > 0) {
             (c->soft_active ? evicted_soft : evicted_stale).push_back(c->label);
+        } else {
+            declined.push_back(c->label);
+            declined_bytes += c->bytes;
+        }
         const std::size_t live_after = device_live_bytes(device_);
         const std::size_t delta = (live_before > live_after)
                                       ? (live_before - live_after) : 0;
@@ -665,6 +680,45 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
         spdlog::info("[{}] vram-registry: evicted {} same-model entr{} ({})",
                      device_.str(), evicted_soft.size(),
                      evicted_soft.size() == 1 ? "y" : "ies", join(evicted_soft));
+
+    // HONEST SHORTFALL DIAGNOSTIC. "Full eviction" is only true if every victim we
+    // touched actually released. A DECLINED unload means the entry is still owned by
+    // a live holder (family pipeline still holding its shared_ptr to the module) —
+    // that is a lifetime bug in the caller, not a capacity wall, and it must be
+    // reported as such instead of being silently folded into "the card is full".
+    // `freed < bytes_needed` alone is NOT a shortfall: the common case is a card that
+    // already had the room, so the ladder correctly evicted nothing. Only report when
+    // the target is genuinely unreachable — i.e. the card is STILL short after the
+    // ladder ran.
+    if (freed < bytes_needed) {
+        const std::size_t avail = available_bytes();
+        const bool still_short = avail < bytes_needed;
+        if (!declined.empty()) {
+            // A decline that does NOT bite (the card had the room anyway) is worth
+            // an info line — it is the early warning that a family pipeline is
+            // holding a component past its stage. A decline that DOES bite is the
+            // bug this diagnostic exists for: the caller is about to report "does
+            // not fit even after full eviction" while an evictable-looking entry
+            // is still standing, and now it is on the record WHY.
+            spdlog::log(still_short ? spdlog::level::warn : spdlog::level::info,
+                        "[{}] vram-registry: reserve_for {} — needed {:.1f} MiB, "
+                        "attempted {} victim(s), actually freed {:.1f} MiB, "
+                        "{:.1f} MiB available; {} entr{} ({:.1f} MiB) DECLINED "
+                        "eviction because a live holder still references them: {}",
+                        device_.str(), still_short ? "SHORT" : "partial",
+                        bytes_needed / (1024.0 * 1024.0), attempted,
+                        freed / (1024.0 * 1024.0), avail / (1024.0 * 1024.0),
+                        declined.size(), declined.size() == 1 ? "y" : "ies",
+                        declined_bytes / (1024.0 * 1024.0), join(declined));
+        } else if (still_short) {
+            spdlog::info("[{}] vram-registry: reserve_for short — needed {:.1f} MiB, "
+                         "attempted {} victim(s), freed {:.1f} MiB, {:.1f} MiB "
+                         "available; nothing evictable remains (the deficit is "
+                         "genuinely live working set)",
+                         device_.str(), bytes_needed / (1024.0 * 1024.0), attempted,
+                         freed / (1024.0 * 1024.0), avail / (1024.0 * 1024.0));
+        }
+    }
 
     // No shortfall bail. If we couldn't free enough, everything evictable is
     // gone and the deficit is genuinely the card's live working set; admission

@@ -2109,14 +2109,22 @@ public:
         // The decoder's OWN predictor is the authority on the activation pyramid
         // and the persistent per-tile feature caches — it is calibrated against
         // measured decodes and already knows that overlap makes the sum of tile
-        // areas exceed the frame area. Ask for the UNTILED figure: it is the
-        // upper bound, and choose_tiling() only ever reduces it at run time.
+        // areas exceed the frame area.
+        //
+        // Ask for the FLOOR (cheapest over the untiled path and every tile-ladder
+        // rung), NOT the untiled upper bound. This estimate feeds the accept
+        // gate, which demands one home GPU on which EVERY stage is feasible; at
+        // run time choose_tiling() sizes the decode to the VRAM actually free.
+        // Quoting the untiled figure therefore rejects work that would have
+        // tiled and fitted: a 832x480x49f decode advertised 10879 MiB and was
+        // refused cold_infeasible on a card with ~12 GiB free, having really
+        // needed well under that.
+        //
         // On top of that sits the clip we accumulate, which is the term that
         // scales with FRAME COUNT rather than with tile geometry.
         return vram_coeff::kWanVaeBytes
-             + WanVAEImpl::predict_decode_bytes(geo_.lh, geo_.lw, geo_.lt,
-                                                /*tile_latent=*/0, /*overlap_latent=*/0,
-                                                torch::kBFloat16)
+             + WanVAEImpl::predict_decode_floor_bytes(geo_.lh, geo_.lw, geo_.lt,
+                                                      torch::kBFloat16)
              + wan_clip_bytes(geo_);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {

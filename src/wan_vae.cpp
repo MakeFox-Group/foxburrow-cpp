@@ -881,6 +881,35 @@ std::size_t WanVAEImpl::predict_decode_bytes(int64_t lh, int64_t lw,
     return static_cast<std::size_t>(bytes);
 }
 
+// The SMALLEST VRAM this decode can possibly need, over the untiled path and
+// every rung of the tile ladder.
+//
+// This is the figure the scheduler's admission gate must use, and it is NOT the
+// untiled prediction. Admission asks "can this stage ever run on this card?",
+// and at run time choose_tiling() adapts to whatever VRAM is actually free — so
+// quoting the untiled upper bound rejects jobs that would have tiled and fitted
+// comfortably. Measured: a 832x480x49f decode advertised 10879 MiB untiled and
+// was refused as cold_infeasible on cards where it actually ran in well under
+// that once tiled.
+//
+// Note the floor is not "the smallest tile": when tiling, a full-clip blend
+// accumulator scaling with frame area x clip length dominates and is completely
+// insensitive to tile size, so past a point smaller tiles buy nothing. Taking
+// the true minimum over the ladder rather than assuming monotonicity is what
+// keeps this honest.
+std::size_t WanVAEImpl::predict_decode_floor_bytes(int64_t lh, int64_t lw,
+                                                   int64_t latent_frames,
+                                                   c10::ScalarType dtype) {
+    std::size_t floor_b = predict_decode_bytes(lh, lw, latent_frames, 0, 0, dtype);
+    for (const int64_t tile_latent : kTileLadderLatent) {
+        if (tile_latent >= std::max(lh, lw)) continue;   // would not split anything
+        const std::size_t cost = predict_decode_bytes(
+            lh, lw, latent_frames, tile_latent, auto_overlap_latent(tile_latent), dtype);
+        floor_b = std::min(floor_b, cost);
+    }
+    return floor_b;
+}
+
 WanVAEImpl::DecodeTiling WanVAEImpl::choose_tiling(int64_t lh, int64_t lw,
                                                    int64_t latent_frames,
                                                    torch::Device device,
@@ -993,8 +1022,17 @@ void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& s
     const auto ws = tile_spans_latent(lw, tiling.tile_latent, tiling.overlap_latent);
     const std::size_t n_tiles = hs.size() * ws.size();
 
-    // Cost-model instrumentation. `resident` is sampled between chunks (feature
-    // caches only); `live` is sampled with a chunk's activations still alive.
+    // Start from a clean allocator. Whatever ran before this (the DiT, in the
+    // video path) leaves segments reserved-but-free, and those are invisible to
+    // the caller's free-VRAM check while being very much counted by the driver.
+    // Releasing them here means the budget the tiling decision was made against
+    // is the budget the decode actually gets.
+    if (x.device().is_cuda()) c10::cuda::CUDACachingAllocator::emptyCache();
+
+    // Cost-model instrumentation: `peak_used` is the driver-visible high-water
+    // (what OOMs), `peak_resident` is sampled between tiles and reads the
+    // feature caches alone, and the alloc-peak in the summary is the live-bytes
+    // high-water the constants above were fitted to.
     const bool profile = profile_enabled();
     if (profile && x.device().is_cuda())
         c10::cuda::CUDACachingAllocator::resetPeakStats(
@@ -1002,6 +1040,8 @@ void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& s
     const std::size_t alloc_entry = allocated_bytes_now(x.device());
     const std::size_t used_entry  = used_bytes_now(x.device());
     std::size_t peak_used = used_entry, peak_resident = alloc_entry;
+    spdlog::debug("[wan-vae] decode entry: {:.2f} GiB used, {:.2f} GiB live",
+                  used_entry / 1073741824.0, alloc_entry / 1073741824.0);
 
     if (n_tiles == 1) {
         // Untiled fast path — bit-identical to the pre-tiling decoder.
@@ -1019,9 +1059,11 @@ void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& s
             // patchified full-length buffer.
             sink(unpatchify(piece, /*patch_size=*/2), i);    // [B,3,t,16h,16w]
         }
-        spdlog::info("[wan-vae] untiled decode {}x{}: peak +{:.2f} GiB (alloc-peak "
-                     "+{:.2f} GiB), caches +{:.2f} GiB, predicted +{:.2f} GiB",
-                     lh, lw, (peak_used - used_entry) / 1073741824.0,
+        spdlog::info("[wan-vae] untiled decode {}x{}: peak {:.2f} GiB abs / +{:.2f} "
+                     "GiB (alloc-peak +{:.2f} GiB), caches +{:.2f} GiB, predicted "
+                     "+{:.2f} GiB",
+                     lh, lw, peak_used / 1073741824.0,
+                     (peak_used - used_entry) / 1073741824.0,
                      (allocated_peak_now(x.device()) - alloc_entry) / 1073741824.0,
                      (peak_resident - alloc_entry) / 1073741824.0,
                      predict_decode_bytes(lh, lw, iters, 0, 0, x.scalar_type()) / 1073741824.0);
@@ -1092,7 +1134,6 @@ void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& s
     // Pixel-frame layout of the clip: the causal first latent frame expands to
     // ONE pixel frame, every later one to four.
     const int64_t T_px = 1 + 4 * (iters - 1);
-    auto frame_begin = [](int64_t i) { return i == 0 ? int64_t{0} : 1 + 4 * (i - 1); };
 
     // Report the ACTUAL span sizes, not tiling.tile_latent — that is only the
     // maximum the layout was allowed to use, and it usually shrinks it.
@@ -1101,10 +1142,18 @@ void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& s
                  lh, lw, hs.size(), ws.size(), hs[0].second, ws[0].second,
                  tiling.tile_latent, tiling.overlap_latent, feather_px, iters, T_px);
 
-    // Full-clip weighted accumulator. fp32 deliberately: the feather sums up to
-    // four contributions per pixel and a half-precision accumulator would put
-    // its rounding error (~1e-3) right at the 8-bit output quantum.
-    auto acc = torch::zeros({x.size(0), 3, T_px, H_px, W_px}, fopts);
+    // Full-clip weighted accumulator, kept as ONE TENSOR PER LATENT INDEX rather
+    // than a single [B,3,T_px,H,W] block. Same total bytes, two advantages: the
+    // emit loop below can drop each chunk the moment the sink has taken it,
+    // instead of holding the whole clip while the caller builds its own copy of
+    // it; and it never asks the allocator for one 1.3 GiB slab.
+    // fp32 deliberately: the feather sums up to four contributions per pixel and
+    // a half-precision accumulator would put its rounding error (~1e-3) right at
+    // the 8-bit output quantum.
+    std::vector<torch::Tensor> acc(static_cast<std::size_t>(iters));
+    for (int64_t i = 0; i < iters; ++i)
+        acc[static_cast<std::size_t>(i)] =
+            torch::zeros({x.size(0), 3, i == 0 ? 1 : 4, H_px, W_px}, fopts);
 
     for (std::size_t a = 0; a < hs.size(); ++a) {
         for (std::size_t b = 0; b < ws.size(); ++b) {
@@ -1113,10 +1162,6 @@ void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& s
             // and dropped before the next tile starts. This is the ONE cache
             // that is resident at any moment.
             Wan22FeatCache cache(wan22_count_conv3d(*decoder));
-            auto acc_tile = acc.narrow(3, hs[a].first * kLatentToPixel,
-                                       hs[a].second * kLatentToPixel)
-                               .narrow(4, ws[b].first * kLatentToPixel,
-                                       ws[b].second * kLatentToPixel);
             for (int64_t i = 0; i < iters; ++i) {
                 torch::Tensor px;
                 {
@@ -1136,24 +1181,38 @@ void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& s
                 TORCH_CHECK(px.size(2) == (i == 0 ? 1 : 4),
                             "WanVAE tiled decode: latent frame ", i, " produced ",
                             px.size(2), " pixel frames, expected ", i == 0 ? 1 : 4);
-                acc_tile.narrow(2, frame_begin(i), px.size(2))
-                        .add_(px.to(torch::kFloat32).mul_(weights[k]));
+                acc[static_cast<std::size_t>(i)]
+                    .narrow(3, hs[a].first * kLatentToPixel, px.size(3))
+                    .narrow(4, ws[b].first * kLatentToPixel, px.size(4))
+                    .add_(px.to(torch::kFloat32).mul_(weights[k]));
             }
             peak_resident = std::max(peak_resident, allocated_bytes_now(x.device()));
+            // The tile's feature cache and activation blocks are dead now.
+            // Hand the freed SEGMENTS back to the driver rather than letting
+            // them sit reserved: what OOMs is reserved bytes, not live ones,
+            // and without this the reservation high-water drifts up tile after
+            // tile (measured driver/live ratios of 1.25 to 1.93 across
+            // geometries — an unpredictable spread is exactly what a predictive
+            // admission model cannot work with). Six extra cudaFree rounds
+            // against a 30-plus second decode is not a cost worth measuring.
+            if (x.device().is_cuda())
+                c10::cuda::CUDACachingAllocator::emptyCache();
         }
     }
 
     // Normalise and hand out. The sink contract is unchanged: one FULL frame
     // chunk per latent index, in order, tiles already blended. Callers never
     // learn that tiling happened.
+    weights.clear();
     for (int64_t i = 0; i < iters; ++i) {
-        const int64_t cnt = (i == 0) ? 1 : 4;
-        auto chunk = acc.narrow(2, frame_begin(i), cnt).mul(inv_weight_sum);
-        sink(chunk.to(x.scalar_type()), i);
+        auto& slot = acc[static_cast<std::size_t>(i)];
+        auto chunk = slot.mul(inv_weight_sum).to(x.scalar_type());
+        slot = torch::Tensor();          // drop the fp32 copy before handing over
+        sink(std::move(chunk), i);
     }
-    acc = torch::Tensor();
-    spdlog::info("[wan-vae] tiled decode done: peak +{:.2f} GiB (alloc-peak +{:.2f} "
-                 "GiB), caches +{:.2f} GiB, predicted +{:.2f} GiB",
+    spdlog::info("[wan-vae] tiled decode done: peak {:.2f} GiB abs / +{:.2f} GiB "
+                 "(alloc-peak +{:.2f} GiB), caches +{:.2f} GiB, predicted +{:.2f} GiB",
+                 peak_used / 1073741824.0,
                  (peak_used - used_entry) / 1073741824.0,
                  (allocated_peak_now(x.device()) - alloc_entry) / 1073741824.0,
                  (peak_resident - alloc_entry) / 1073741824.0,

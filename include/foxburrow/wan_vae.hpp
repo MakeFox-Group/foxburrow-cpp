@@ -449,6 +449,15 @@ struct WanVAEImpl : torch::nn::Cloneable<WanVAEImpl> {
                                             int64_t overlap_latent,
                                             c10::ScalarType dtype);
 
+    // The SMALLEST VRAM this decode can possibly need, over the untiled path
+    // and every rung of the tile ladder. This — not the untiled figure — is what
+    // an admission gate must ask for: the question there is "can this stage ever
+    // run on this card", and choose_tiling() adapts at run time. See the
+    // definition for the measured case this fixes.
+    static std::size_t predict_decode_floor_bytes(int64_t lh, int64_t lw,
+                                                  int64_t latent_frames,
+                                                  c10::ScalarType dtype);
+
     // Pick a tiling that is predicted to fit in the free VRAM of `device`.
     // Returns {0,0} when the untiled decode already fits — small clips take the
     // fast path without the caller ever thinking about it. This PREDICTS; it

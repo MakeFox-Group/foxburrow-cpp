@@ -188,13 +188,44 @@ void wan_ensure_stage_vram(torch::Device dev, std::size_t need,
     if (need == 0) return;
     auto* reg = vram_registry_for(dev);
     if (!reg) return;
-    reg->reserve_for(need + kWanChurnFloorBytes, active);
+    const std::size_t freed = reg->reserve_for(need + kWanChurnFloorBytes, active);
     reg->reclaim_pool_if_tight(need);
-    if (reg->available_bytes() < need)
+    const std::size_t avail = reg->available_bytes();
+    if (avail < need)
+        // Report what actually happened, not a claim about what was attempted:
+        // how much the eviction ladder really released and what is actually
+        // available now. (reserve_for logs the per-victim breakdown, including
+        // any victim that DECLINED because a live holder still references it.)
         throw std::runtime_error(
             std::string("CUDA out of memory: wan ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
-            + " even after full eviction");
+            + ": eviction freed " + std::to_string(freed >> 20)
+            + " MiB, only " + std::to_string(avail >> 20) + " MiB available");
+}
+
+// Release THIS pipeline's holder on the components a stage does not use, BEFORE
+// that stage reserves VRAM.
+//
+// Why this is required and not merely an optimization: every component lives in a
+// content-addressed ComponentModuleCache, and the registry's eviction hook DECLINES
+// (frees nothing) while any other shared_ptr to the module survives — see
+// ComponentModuleCache::get's `use_count() > 1` recheck. WanPipeline::Impl keeps a
+// holder for the lifetime of the pipeline (one per GPU, reused across every job), so
+// the umT5 that stage_text_encode ran was still referenced when stage_dit_sample
+// asked the registry for room. The registry dutifully picked it as a STALE victim,
+// the hook declined, freed==0, and the stage threw an OOM that only "fixed itself"
+// when the re-queue tore the pipeline down and dropped the holder — OOM as control
+// flow, exactly what must not happen.
+//
+// Dropping the holder does NOT free the VRAM: the cache still owns the module, so it
+// stays resident, registered and reusable (a later stage's load_* is a cache HIT with
+// no reload). It only makes the entry genuinely evictable, so the ladder can reclaim
+// it IFF this stage actually needs the room. This is the same discipline Flux2 uses
+// (stage_dit_sample → unload_qwen_inner before reserving).
+void wan_release_unused(WanPipeline& p, bool keep_umt5, bool keep_dit, bool keep_vae) {
+    if (!keep_umt5 && p.umt5_loaded()) p.unload_umt5();
+    if (!keep_dit  && p.dit_loaded())  p.unload_dit();
+    if (!keep_vae  && p.vae_loaded())  p.unload_vae();
 }
 
 // Canonical LoRA-stack signature for the DiT cache key. Wan LoRAs apply
@@ -351,6 +382,13 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
     const std::string sig = wan_lora_sig(req);
     if (impl_->dit_ready && impl_->dit_lora_sig == sig) return impl_->dit;
 
+    // Switching LoRA variants: release our hold on the OUTGOING DiT first, so the
+    // incoming variant's load can evict it if the card is short. Holding it here
+    // would make its eviction hook decline (use_count>1) and the loader would OOM
+    // against a module nothing can reclaim. We do not force-drop it — the registry
+    // keeps it resident and reusable if the room isn't needed.
+    unload_dit();
+
     const bool fp8 = fp8_enabled();
     // fp8 forces bf16: at::_scaled_mm emits bf16, so an fp16 DiT would feed
     // bf16 GEMM outputs into fp16 residuals. fp16 is otherwise marginally
@@ -444,6 +482,10 @@ bool WanPipeline::vae_loaded() const { return impl_->vae_ready; }
 WanPipeline::TextCond WanPipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard ng;
     c10::cuda::CUDAGuard guard(impl_->device.index());
+    // Warm-run residency: the PREVIOUS job's DiT (4.9 GiB) + VAE are still held by
+    // this pipeline. Release the holders so the ladder can reclaim them for the
+    // 6.2 GiB umT5 if the card is short (see wan_release_unused).
+    wan_release_unused(*this, /*umt5=*/true, /*dit=*/false, /*vae=*/false);
     // umT5 alone: 6.2 GiB of weights plus a small [1,512,4096] activation.
     // Sequence-bounded — there is no geometry term here at all.
     wan_ensure_stage_vram(impl_->device,
@@ -488,6 +530,8 @@ torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
     const auto g = geometry_for(req);
     const std::size_t act = static_cast<std::size_t>(g.width) *
                             static_cast<std::size_t>(g.height) * 300ull;
+    // Only the VAE encodes here; umT5/DiT holders must not block their eviction.
+    wan_release_unused(*this, /*umt5=*/false, /*dit=*/false, /*vae=*/true);
     wan_ensure_stage_vram(impl_->device, vram_coeff::kWanVaeBytes + act,
                           {}, "image_encode");
     auto& vae = load_vae();
@@ -540,6 +584,18 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     // Reserve for weights+activation BEFORE the load so the umT5 that ran the
     // previous stage is evicted here (they do not co-fit), then re-reserve for
     // the activation alone with the DiT pinned active so it is never the victim.
+    //
+    // The umT5 has already produced `cond` — its hidden states are plain tensors,
+    // the encoder module itself is dead weight from here on. Drop our holder so the
+    // eviction ladder can ACTUALLY reclaim its 6.4 GiB; while we held it, the
+    // ComponentModuleCache unload hook declined and the reserve below freed nothing.
+    // The VAE (next stage's) is likewise not used by this forward.
+    // Keep the DiT holder ONLY when it is the exact module this stage will reuse; a
+    // LoRA-stack change makes the outgoing DiT a different cache entry, and holding
+    // it would make it decline eviction while we reserve room for its replacement.
+    const bool dit_reusable =
+        impl_->dit_ready && impl_->dit_lora_sig == wan_lora_sig(req);
+    wan_release_unused(*this, /*umt5=*/false, /*dit=*/dit_reusable, /*vae=*/false);
     wan_ensure_stage_vram(impl_->device, weights + act, {}, "dit_sample");
     auto& dit = load_dit(req);
     const std::unordered_set<VRAMRegistry::Token> active{impl_->dit_token};
@@ -601,6 +657,10 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     const std::size_t act = WanVAEImpl::predict_decode_bytes(
         g.lh, g.lw, g.lt, /*tile_latent=*/0, /*overlap_latent=*/0, torch::kBFloat16)
         + clip_bytes;
+    // Sampling is done: the latent is a plain tensor, so the DiT module (4.9 GiB) is
+    // dead weight for the decode. Drop our holder so it is genuinely evictable —
+    // holding it is what made this stage's first reserve free nothing and throw.
+    wan_release_unused(*this, /*umt5=*/false, /*dit=*/false, /*vae=*/true);
     wan_ensure_stage_vram(impl_->device, vram_coeff::kWanVaeBytes + act,
                           {}, "vae_decode");
     auto& vae = load_vae();

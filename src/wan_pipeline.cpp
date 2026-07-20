@@ -251,7 +251,12 @@ torch::Tensor wan_decode_init_image(const std::vector<std::uint8_t>& bytes,
     auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);   // [H,W,C] u8
     if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
     if (hwc.size(0) != height || hwc.size(1) != width)
-        hwc = lanczos_resize_u8(hwc, width, height);
+        // (new_h, new_w) — HEIGHT FIRST. Passing (width, height) here produced a
+        // transposed init image, so a 1280x704 request encoded to a latent of
+        // H=80/W=44 and the sampler died with "size of tensor a (80) must match
+        // tensor b (44)". Invisible in every earlier test because the init image
+        // already matched the requested geometry, so this branch never ran.
+        hwc = lanczos_resize_u8(hwc, height, width);
     return hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(127.5f).sub_(1.0f);
 }
 
@@ -690,10 +695,44 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
         if (i2v) latent.select(2, 0).copy_(cond_latent.select(2, 0));
 
         auto tt = wan_frame_timesteps(frame_mask, s_cur, impl_->device);
-        auto v = dit->forward(latent, tt, ctx_pos);
+
+        // CFG as ONE BATCHED forward rather than two sequential ones. Guidance
+        // evaluates the same latent under the positive and negative context; run
+        // separately those are two B=1 forwards, and at these shapes a B=1 GEMM is
+        // latency-bound, so the card waits on launches rather than arithmetic.
+        // Measured at 1280x704x61f, cfg 5: 3079 -> 2402 ms/step, a 22% cut.
+        //
+        // Every op is batch-independent (RoPE broadcasts over B, the per-frame
+        // timestep is already [B,T], attention is [B,H,L,D]), so this is the same
+        // computation — but NOT bit-identical: cuBLAS selects different kernels at
+        // B=2, and that last-bit difference amplifies over the trajectory. Measured
+        // against the sequential path: mean |diff| 0.96/255, max 71/255. Same model,
+        // same distribution, a slightly different sample.
+        //
+        // Costs ~1.8 GiB of activation (11.7 -> 13.5 GiB at 720p). Only taken when
+        // the ledger says that headroom exists; otherwise fall back to sequential
+        // rather than trade an OOM for 22%.
+        torch::Tensor v;
+        bool batched = false;
         if (do_cfg) {
+            const std::size_t extra = static_cast<std::size_t>(
+                vram_coeff::kWanDitGateBpp * static_cast<double>(g.effective_pixels()));
+            if (auto* reg = vram_registry_for(impl_->device))
+                batched = reg->available_bytes() == SIZE_MAX || reg->available_bytes() > extra;
+        }
+        if (do_cfg && batched) {
+            auto v2 = dit->forward(torch::cat({latent, latent}, 0),
+                                   torch::cat({tt, tt}, 0),
+                                   torch::cat({ctx_pos, ctx_neg}, 0));
+            auto v_pos = v2.narrow(0, 0, 1);
+            auto v_neg = v2.narrow(0, 1, 1);
+            v = v_neg + (v_pos - v_neg) * static_cast<float>(req.cfg_scale);
+        } else if (do_cfg) {
+            v = dit->forward(latent, tt, ctx_pos);
             auto v_neg = dit->forward(latent, tt, ctx_neg);
             v = v_neg + (v - v_neg) * static_cast<float>(req.cfg_scale);
+        } else {
+            v = dit->forward(latent, tt, ctx_pos);
         }
         // Flow-match Euler: the model predicts a VELOCITY, so the update is a
         // plain step along sigma — no latent rescale, no ancestral noise. dt is

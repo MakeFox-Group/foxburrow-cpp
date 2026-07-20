@@ -1065,6 +1065,26 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // OOM'd (hard_teardown "nothing to free" — the VAE was protected) and only the pipeline-
         // drop backstop + re-run recovered. Base gens still fit without evicting anything, so they
         // keep the VAE + Qwen warm; only a genuinely tight hires pays the cheap reload.
+        // DROP OUR HOLDERS so the sentence above is actually TRUE. Leaving Qwen and
+        // the VAE out of the keep-set is necessary but NOT sufficient: the
+        // ComponentModuleCache unload hook declines while any other holder still
+        // references the module (use_count > 1), and impl_->qwen / impl_->vae are
+        // exactly such holders. The ladder therefore picked them as victims, freed
+        // nothing, and reported the card full — observed in production as
+        //   "reserve_for partial — ... actually freed 0.0 MiB ... DECLINED eviction
+        //    because a live holder still references them: anima:qwen3, anima:anima_dit"
+        // Dropping the holder does NOT unload anything by itself; the cache still
+        // owns the module, so it stays resident and is still a cache HIT for the next
+        // job. It only makes the entry genuinely reclaimable IF this stage needs the
+        // room — which is precisely the behaviour the comment above describes.
+        //
+        // Safe here by construction: every Qwen-dependent encode (prompt scheduling,
+        // alternation, composable AND, regional contexts) has already run above,
+        // deliberately ordered "before the VRAM reserve below evicts Qwen", and the
+        // VAE belongs to the NEXT stage.
+        unload_qwen();
+        unload_vae();
+
         std::unordered_set<VRAMRegistry::Token> active;
         if (impl_->dit_token != VRAMRegistry::kInvalidToken) active.insert(impl_->dit_token);
         // CLAIRVOYANT reserve: the StagePeakMeter's measured worst-case activation for THIS exact

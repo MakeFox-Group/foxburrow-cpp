@@ -382,7 +382,18 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
       : (gate_fam == GateFam::Anima)  ? vram_coeff::kAnimaDitGateBpp
       : (gate_fam == GateFam::Wan)    ? vram_coeff::kWanDitGateBpp
                                       : vram_coeff::kSdxlUnetGateBpp;
-    auto gpu_pixel_capacity = [&](int idx) -> std::size_t {
+    // `assume_idle` = ignore OTHER jobs' transient stage pins, answering "could this
+    // card ever host this stage" rather than "is it free this instant".
+    //
+    // ComponentManager pins a stage's components only for the DURATION of that
+    // stage (component_manager.cpp: release -> pin(false) on finish), so a pinned
+    // entry means "busy right now", NOT "permanently reserved". Charging those
+    // bytes against capacity made a BUSY card look like a card that is too SMALL —
+    // a 640x640 video was refused "resolution too large" on a 15.8 GiB card because
+    // an SDXL UNet happened to be mid-forward on it. The genuinely permanent terms
+    // (the card's reserved_vram, our own family's keep-reserve, and the pinned
+    // WORKSPACE) are counted in both modes.
+    auto gpu_pixel_capacity = [&](int idx, bool assume_idle = false) -> std::size_t {
         auto& gg = gpus[idx];
         auto* reg = vram_registry_for(gg.device());
         if (!reg) return SIZE_MAX;                 // unconfigured → no gate
@@ -398,7 +409,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             if (gate_fam != GateFam::Flux2
                 && e.family == keep_family && e.subkind == keep_subkind)
                 keep_reserve = std::max(keep_reserve, e.bytes);
-            if (e.pinned) pinned += e.bytes;
+            if (e.pinned && !assume_idle) pinned += e.bytes;
         }
         if (keep_reserve == 0) keep_reserve = keep_fallback;
         const std::size_t fixed = gg.reserved_vram_bytes() + keep_reserve + pinned;
@@ -412,6 +423,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     auto card_fits = [&](int idx) -> bool {
         return sch.output_pixels == 0
             || sch.output_pixels <= gpu_pixel_capacity(idx);
+    };
+    // Would it fit once the card is idle? Distinguishes "wait your turn" from
+    // "this card can never do this", which are opposite outcomes: the first must
+    // queue, the second must fail.
+    auto card_fits_when_idle = [&](int idx) -> bool {
+        return sch.output_pixels == 0
+            || sch.output_pixels <= gpu_pixel_capacity(idx, /*assume_idle=*/true);
     };
 
     // IDLE-FIRST HARD FILTER. Per direction "Weighting alone should never
@@ -479,20 +497,43 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             last_reason = "cuda:" + std::to_string(i) + " defragging (transient)";
             continue;
         }
-        // Per-card fit gate: never place a pixel-bounded job on a GPU too
-        // small to hold it (it would OOM). When no idle GPU fits, the job
-        // falls through to a busy FITTING GPU below and queues behind it.
-        if (!card_fits(static_cast<int>(i))) {
-            last_reason = "won't fit on cuda:" + std::to_string(i)
-                        + " (resolution too large for this GPU)";
-            continue;
-        }
+        // deny gate FIRST. A denied card is not a candidate at all, so fit-testing
+        // it only produces misleading "won't fit on cuda:N" lines for a card that was
+        // never eligible — which is exactly what made the video refusals hard to read
+        // (the 4070 denies every wan_* stage, yet dominated the log).
         // deny_ops: never auto-route a denied op here (e.g. tag → a deny_ops=tag
         // card). This is the auto-route counterpart to the pinned-branch + HTTP gate.
         if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag)) {
             last_reason = "cuda:" + std::to_string(i) + " denies op " + sch.op_tag;
             continue;
         }
+
+        // Per-card fit gate: never place a pixel-bounded job on a GPU too
+        // small to hold it (it would OOM). When no idle GPU fits, the job
+        // falls through to a busy FITTING GPU below and queues behind it.
+        if (!card_fits(static_cast<int>(i))) {
+            // BUSY vs TOO SMALL. If it would fit on this card once idle, the card is
+            // merely occupied — defer so the stage QUEUES behind the running work and
+            // evicts it when its turn comes, exactly like any other family switching
+            // onto a card. Reporting that as a permanent "resolution too large"
+            // terminalized jobs that would have run fine moments later.
+            const bool idle_fits = card_fits_when_idle(static_cast<int>(i));
+            spdlog::warn("[cuda:{}] fit gate {} {}: needs {} px, capacity {} px "
+                         "(idle capacity {} px, gate_bpp={:.0f})",
+                         i, idle_fits ? "DEFERRED (busy)" : "REFUSED (too large)",
+                         sch.op_tag, sch.output_pixels,
+                         gpu_pixel_capacity(static_cast<int>(i)),
+                         gpu_pixel_capacity(static_cast<int>(i), true), gate_bpp);
+            if (idle_fits) {
+                deferred_busy = true;
+                last_reason = "cuda:" + std::to_string(i) + " busy (transient)";
+            } else {
+                last_reason = "won't fit on cuda:" + std::to_string(i)
+                            + " (resolution too large for this GPU)";
+            }
+            continue;
+        }
+
         // ONE TASK PER GPU = broker occupancy (concurrency_slots=1, §F.2.6): a non-tagger
         // stage is INFEASIBLE on a busy/queued card. code_design deletes the separate
         // idle-first HARD FILTER — idle-PREFERENCE is now emergent from the value()

@@ -5,6 +5,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <mutex>
@@ -226,19 +227,50 @@ torch::Tensor WanDiTBlockImpl::forward(const torch::Tensor& x_in, const torch::T
     // the 6 along dim 2 -> six [B,T,C] tensors.
     auto e = (modulation.to(x.scalar_type()).unsqueeze(0) + e0).unbind(2);
 
+    // BROADCAST the per-frame modulation instead of materialising it.
+    //
+    // Each e[i] is one vector PER LATENT FRAME that has to reach every token of
+    // that frame. repeat_interleave did so by building a full [B,L,C] copy — 168
+    // MiB at 1280x704x121f — and it was called SIX times per block, so ~1 GiB of
+    // pure memcpy per block and ~30 GiB per forward, moving no information.
+    //
+    // The token axis is FRAME-MAJOR (x comes from [B,C,F,Hp,Wp].flatten(2)
+    // .transpose(1,2), so token l = f*Hp*Wp + ...), which means a plain view to
+    // [B,T,S,C] puts each frame's tokens on their own axis and e broadcasts along
+    // it as [B,T,1,C] at zero cost. Same arithmetic, same result, no copy.
+    const int64_t B = x.size(0), L = x.size(1), C = x.size(2);
+    const int64_t T = e[0].size(1);
+    // Escape hatch to force the old materialising path, for A/B verification that
+    // the broadcast is arithmetically identical rather than merely plausible.
+    static const bool kNoBcast = std::getenv("FOXBURROW_WAN_NO_BCAST") != nullptr;
+    const bool frame_major = (T > 0 && L % T == 0) && !kNoBcast;
+    const int64_t S = frame_major ? L / T : 0;
+
+    // ev(i) is e[i] shaped to broadcast over the tokens of its own frame.
+    auto ev = [&](int i) {
+        return frame_major ? e[static_cast<std::size_t>(i)].unsqueeze(2)   // [B,T,1,C]
+                           : repeat_e(e[static_cast<std::size_t>(i)], x);  // fallback
+    };
+    auto as_frames = [&](const torch::Tensor& t) {
+        return frame_major ? t.view({B, T, S, C}) : t;
+    };
+    auto as_tokens = [&](const torch::Tensor& t) {
+        return frame_major ? t.reshape({B, L, C}) : t;
+    };
+
     auto y = self_attn->forward(
-        torch::addcmul(repeat_e(e[0], x), layer_norm_no_affine(x, cfg_.eps),
-                       1 + repeat_e(e[1], x)),
+        as_tokens(torch::addcmul(ev(0), as_frames(layer_norm_no_affine(x, cfg_.eps)),
+                                 1 + ev(1))),
         freqs);
-    x = torch::addcmul(x, y, repeat_e(e[2], x));
+    x = as_tokens(torch::addcmul(as_frames(x), as_frames(y), ev(2)));
 
     // Cross-attention is NOT modulated (matches the reference).
     x = x + cross_attn->forward(norm3->forward(x), context);
 
-    auto h = torch::addcmul(repeat_e(e[3], x), layer_norm_no_affine(x, cfg_.eps),
-                            1 + repeat_e(e[4], x));
+    auto h = as_tokens(torch::addcmul(ev(3), as_frames(layer_norm_no_affine(x, cfg_.eps)),
+                                      1 + ev(4)));
     h = ffn_forward(h);
-    x = torch::addcmul(x, h, repeat_e(e[5], x));
+    x = as_tokens(torch::addcmul(as_frames(x), as_frames(h), ev(5)));
     return x;
 }
 
@@ -393,7 +425,19 @@ int apply_wan_lora(WanDiTImpl& dit, SafetensorsFile& f, float scale,
 
     dit.visit_linears([&](const std::string& base, nn::Linear& lin) {
         const std::string k = P + base;
-        const bool has_lr = f.get(k + ".lora_down.weight") && f.get(k + ".lora_up.weight");
+
+        // TWO naming conventions in the wild, both common for Wan:
+        //   kohya : lora_down / lora_up      (Kijai's turbo LoRA)
+        //   PEFT  : lora_A    / lora_B       (most CivitAI community LoRAs)
+        // Same math, same shapes — down/A is [r, in], up/B is [out, r]. Matching
+        // only one silently applies NOTHING to files using the other, which reads
+        // as "the LoRA had no effect" rather than as an error.
+        std::string dn = k + ".lora_down.weight", up = k + ".lora_up.weight";
+        if (!f.get(dn) || !f.get(up)) {
+            dn = k + ".lora_A.weight";
+            up = k + ".lora_B.weight";
+        }
+        const bool has_lr = f.get(dn) && f.get(up);
         const bool has_bd = static_cast<bool>(f.get(k + ".diff_b"));
         if (!has_lr && !has_bd) return;
 
@@ -410,8 +454,8 @@ int apply_wan_lora(WanDiTImpl& dit, SafetensorsFile& f, float scale,
         const auto dt = lin->bias.defined() && lin->bias.numel()
                             ? lin->bias.scalar_type() : torch::kFloat16;
         if (has_lr) {
-            rec.A = fetch(k + ".lora_down.weight", dev, dt);   // [r, in]
-            rec.B = fetch(k + ".lora_up.weight",   dev, dt);   // [out, r]
+            rec.A = fetch(dn, dev, dt);   // [r, in]
+            rec.B = fetch(up, dev, dt);   // [out, r]
             bytes += static_cast<std::size_t>(rec.A.numel() + rec.B.numel())
                      * static_cast<std::size_t>(rec.A.element_size());
             ++low_rank;

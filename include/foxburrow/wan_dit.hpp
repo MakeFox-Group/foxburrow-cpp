@@ -59,7 +59,12 @@ struct WanDiTConfig {
     // transient in the model — 782 MiB at 27280 tokens, doubled by gelu. It is
     // pointwise across tokens, so slicing is EXACT. This is what lets full
     // 720p/5s sampling fit on a 12 GiB card; see WanDiTBlockImpl::ffn_forward.
-    int64_t ffn_chunk_tokens = 8192;
+    // OFF by default. Slicing costs ~7% of sampling time once CFG is batched
+    // (2582 vs 2402 ms/step at 1280x704x61f) and buys 0.63 GiB — a poor trade on a
+    // card with headroom. Set it when VRAM is the binding constraint: it is what
+    // made 720p fit on a 12 GiB card, and video is 5080-only today only because
+    // the 4070 denies the DiT stage.
+    int64_t ffn_chunk_tokens = 0;
 
     // Use the in-tree SageAttention kernel (INT8 QK / FP8 PV) instead of SDPA.
     // Wan qualifies on every count: unmasked, head_dim 128, [B,H,L,D].

@@ -37,6 +37,7 @@
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 
+#include <cstdlib>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -82,7 +83,12 @@ torch::Tensor load_image_chw(const std::string& path, int width, int height) {
     auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);       // [H,W,C] u8
     if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
     if (hwc.size(0) != height || hwc.size(1) != width)
-        hwc = lanczos_resize_u8(hwc, width, height);
+        // (new_h, new_w) — HEIGHT FIRST. Passing (width, height) here produced a
+        // transposed init image, so a 1280x704 request encoded to a latent of
+        // H=80/W=44 and the sampler died with "size of tensor a (80) must match
+        // tensor b (44)". Invisible in every earlier test because the init image
+        // already matched the requested geometry, so this branch never ran.
+        hwc = lanczos_resize_u8(hwc, height, width);
     return hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(127.5f).sub_(1.0f);
 }
 
@@ -284,10 +290,36 @@ int wan_generate(const WanGenerateArgs& a) {
 
             auto tt = wan_frame_timesteps(frame_mask, s_cur, dev);
             Timer ts{"step"};
-            auto v = dit->forward(latent, tt, ctx_pos);
-            if (do_cfg) {
+            // CFG as ONE BATCHED forward instead of two sequential ones.
+            //
+            // Guidance needs the model evaluated on the same latent under the
+            // positive and the negative context. Run separately those are two B=1
+            // forwards, and at these shapes a B=1 GEMM is latency-bound rather than
+            // compute-bound — the card is waiting on launches, not arithmetic.
+            // Stacking them into a single B=2 forward does the identical arithmetic
+            // (every op here is batch-independent: RoPE broadcasts over B, the
+            // per-frame timestep is already [B,T], attention is [B,H,L,D]) while
+            // halving the number of launches.
+            //
+            // It costs VRAM: activations double. FOXBURROW_WAN_NO_CFG_BATCH forces
+            // the sequential path for A/B and for cards where the batched
+            // activation will not fit.
+            static const bool kNoCfgBatch = std::getenv("FOXBURROW_WAN_NO_CFG_BATCH") != nullptr;
+            torch::Tensor v;
+            if (do_cfg && !kNoCfgBatch) {
+                auto x2 = torch::cat({latent, latent}, 0);
+                auto t2 = torch::cat({tt, tt}, 0);
+                auto c2 = torch::cat({ctx_pos, ctx_neg}, 0);
+                auto v2 = dit->forward(x2, t2, c2);
+                auto v_pos = v2.narrow(0, 0, 1);
+                auto v_neg = v2.narrow(0, 1, 1);
+                v = v_neg + (v_pos - v_neg) * static_cast<float>(a.cfg);
+            } else if (do_cfg) {
+                v = dit->forward(latent, tt, ctx_pos);
                 auto v_neg = dit->forward(latent, tt, ctx_neg);
                 v = v_neg + (v - v_neg) * static_cast<float>(a.cfg);
+            } else {
+                v = dit->forward(latent, tt, ctx_pos);
             }
 
             // Flow-match Euler. The model predicts a velocity, so the update is

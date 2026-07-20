@@ -187,6 +187,11 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
 
     // Wan 2.2 TI2V-5B (video) signatures.
     bool wan_dit_patch_embed = false;      // bare patch_embedding.weight (5-D Conv3d, root level)
+    // ---- LTX-2.3 markers. Each is unique to exactly one of the four files. ----
+    bool ltx_dit_connector = false;   // model.diffusion_model.video_embeddings_connector.*
+    bool ltx_tae_enc0      = false;   // encoder.0.weight with 48 in-channels (3 * patch^2)
+    bool ltx_gemma_spiece  = false;   // the embedded SentencePiece model
+    bool ltx_text_proj     = false;   // text_embedding_projection.video_aggregate_embed.*
     bool wan_vae_z48         = false;      // bare conv2.weight with 48 out-channels (Wan 2.2 z_dim)
     bool umt5_shared_vocab   = false;      // shared.weight [256384, 4096] — umT5-XXL, unique vocab
     bool wan_lora_keys       = false;      // diffusion_model.blocks.N.{self_attn,cross_attn,ffn}.<bare>.lora_*
@@ -319,6 +324,15 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
         // `model.diffusion_model.` prefix — which no other checkpoint in the tree
         // has, so one key settles it.
         if (k == "patch_embedding.weight") wan_dit_patch_embed = true;
+        if (k.rfind("model.diffusion_model.video_embeddings_connector.", 0) == 0)
+            ltx_dit_connector = true;
+        if (k == "spiece_model") ltx_gemma_spiece = true;
+        if (k.rfind("text_embedding_projection.video_aggregate_embed.", 0) == 0)
+            ltx_text_proj = true;
+        // The TAE's first conv takes 48 in-channels (3 * patch^2, patch 4),
+        // which no other encoder.0 in the tree does.
+        if (k == "encoder.0.weight" && shape_at(it.value(), 1) == 48)
+            ltx_tae_enc0 = true;
         // umT5-XXL: the 256384-entry sentencepiece vocab is unique here (every
         // Qwen3 encoder is 151936), and 4096-d pins it to the XXL.
         if (k == "shared.weight" && shape_at(it.value(), 0) == 256384
@@ -422,6 +436,14 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
         out.kind = ModelKind::Flux2TextEncoder;
         return;
     }
+
+    // ---- LTX-2.3 classification. BEFORE Wan: the LTX text encoder is a Gemma
+    // checkpoint that would otherwise fall through to generic sniffing, and the
+    // TAE's bare encoder.N/decoder.N roots are shared with other tiny AEs. ----
+    if (ltx_dit_connector) { out.kind = ModelKind::LtxDiT;            return; }
+    if (ltx_text_proj)     { out.kind = ModelKind::LtxTextProjection; return; }
+    if (ltx_gemma_spiece)  { out.kind = ModelKind::LtxTextEncoder;    return; }
+    if (ltx_tae_enc0)      { out.kind = ModelKind::LtxTAE;            return; }
 
     // ---- Wan 2.2 (TI2V-5B video) classification — BEFORE Anima, because the
     // Wan 2.2 VAE and the Anima (Wan 2.1) VAE share the bare conv1/conv2 root
@@ -586,6 +608,7 @@ void ModelRegistry::start() {
     for (const auto& d : cfg_.flux2_dirs)      scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.anima_dirs)      scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.wan_dirs)        scan_directory(d, ModelKind::Unknown);
+    for (const auto& d : cfg_.ltx_dirs)        scan_directory(d, ModelKind::Unknown);
     auto t1 = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
 
@@ -646,6 +669,7 @@ void ModelRegistry::start() {
         seed(cfg_.flux2_dirs);
         seed(cfg_.anima_dirs);
         seed(cfg_.wan_dirs);
+        seed(cfg_.ltx_dirs);
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
     } else {
         spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
@@ -972,6 +996,10 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                         else if (kk->second == "an_vae") e->kind = ModelKind::AnimaVAE;
                         else if (kk->second == "an_te")  e->kind = ModelKind::AnimaTextEncoder;
                         else if (kk->second == "wn_dit") e->kind = ModelKind::WanDiT;
+                        else if (kk->second == "lt_dit") e->kind = ModelKind::LtxDiT;
+                        else if (kk->second == "lt_tae") e->kind = ModelKind::LtxTAE;
+                        else if (kk->second == "lt_te")  e->kind = ModelKind::LtxTextEncoder;
+                        else if (kk->second == "lt_proj") e->kind = ModelKind::LtxTextProjection;
                         else if (kk->second == "wn_vae") e->kind = ModelKind::WanVAE;
                         else if (kk->second == "wn_te")  e->kind = ModelKind::WanTextEncoder;
                     }
@@ -995,7 +1023,8 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                        e->kind == ModelKind::ZImageDiT ||
                        e->kind == ModelKind::Flux2DiT ||
                        e->kind == ModelKind::AnimaDiT ||
-                       e->kind == ModelKind::WanDiT) {
+                       e->kind == ModelKind::WanDiT ||
+                       e->kind == ModelKind::LtxDiT) {
                 // The DiT is the user-visible "checkpoint" for Z-Image / Flux2 / Anima / Wan;
                 // VAE/text_encoder are auto-discovered separately.
                 ckpt_by_lname_[lname] = e;
@@ -1201,6 +1230,10 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         else if (e->kind == ModelKind::WanDiT)            r.extras["kind"] = "wn_dit";
         else if (e->kind == ModelKind::WanVAE)            r.extras["kind"] = "wn_vae";
         else if (e->kind == ModelKind::WanTextEncoder)    r.extras["kind"] = "wn_te";
+        else if (e->kind == ModelKind::LtxDiT)            r.extras["kind"] = "lt_dit";
+        else if (e->kind == ModelKind::LtxTAE)            r.extras["kind"] = "lt_tae";
+        else if (e->kind == ModelKind::LtxTextEncoder)    r.extras["kind"] = "lt_te";
+        else if (e->kind == ModelKind::LtxTextProjection) r.extras["kind"] = "lt_proj";
         if (e->sdxl_v_pred) r.extras["v_pred"] = "1";
         if (e->sdxl_ztsnr)  r.extras["ztsnr"]  = "1";
         if (!e->lora_arch.empty()) r.extras["lora_arch"] = e->lora_arch;
@@ -1224,7 +1257,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             e->kind == ModelKind::ZImageDiT ||
             e->kind == ModelKind::Flux2DiT ||
             e->kind == ModelKind::AnimaDiT ||
-            e->kind == ModelKind::WanDiT) {
+            e->kind == ModelKind::WanDiT ||
+            e->kind == ModelKind::LtxDiT) {
             ckpt_by_lname_[lname] = e;
             lora_by_lname_.erase(lname);
         } else if (e->kind == ModelKind::LoRA) {

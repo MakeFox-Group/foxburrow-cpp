@@ -130,6 +130,9 @@ public:
     void unload_dit();  bool dit_loaded() const;
     LtxTinyAE&      load_tae();   void unload_tae();   bool tae_loaded()   const;
 
+    // Return freed blocks to the driver, not just to the caching allocator.
+    void release_free_vram();
+
 private:
     torch::Device   device_;
     c10::ScalarType dtype_;

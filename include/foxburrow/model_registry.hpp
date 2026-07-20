@@ -222,6 +222,7 @@ public:
         // Wan 2.2 bundle directories. Each holds a Wan DiT, the Wan 2.2 3D VAE
         // and umT5-XXL — auto-classified by header inspection.
         std::vector<std::filesystem::path> wan_dirs;
+        std::vector<std::filesystem::path> ltx_dirs;
         // Number of background hasher threads. CPU-bound (~500 MB/s per core).
         int hasher_threads = 4;
     };

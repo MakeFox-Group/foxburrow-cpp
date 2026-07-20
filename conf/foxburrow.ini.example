@@ -36,6 +36,11 @@ upscalers   = /var/lib/foxburrow/models/upscalers
 # Optional directories.
 # anima       = /var/lib/foxburrow/models/anima
 # flux2       = /var/lib/foxburrow/models/flux2
+# LTX-2.3 22B (video). One directory holding the DiT, the Gemma 3 12B text
+# encoder, ltx-2.3_text_projection_bf16.safetensors and taeltx2_3.safetensors;
+# all four are classified by header inspection.
+# ltx         = /var/lib/foxburrow/models/ltx23
+#
 # Wan 2.2 TI2V-5B (video). One directory holding the DiT, wan2.2_vae.safetensors
 # and the umT5-XXL text encoder; all three are classified by header inspection.
 # wan         = /var/lib/foxburrow/models/wan

@@ -64,6 +64,19 @@ public:
         decompose(const Job& job, const StageDecomposerCtx& ctx) override;
 };
 
+// LTX-2.3 22B (video). Five stages, each naming its OWN component so the VRAM
+// ledger sees true per-stage residency and can evict between them — Gemma 3
+// (10.9 GiB), the connector (1.9 GiB) and the DiT (13.5 GiB) do not co-fit on a
+// 16 GiB card:
+//   ltx_text_encode -> ltx_connect -> ltx_dit_sample -> ltx_vae_decode ->
+//   ltx_encode_video
+class LtxStageDecomposer : public StageDecomposer {
+public:
+    ModelFamily family() const override { return ModelFamily::LTX; }
+    std::vector<std::shared_ptr<Stage>>
+        decompose(const Job& job, const StageDecomposerCtx& ctx) override;
+};
+
 void register_all_stage_decomposers();
 
 // Release the per-job SDXL base context (CPU latents + hires host RGB)

@@ -57,6 +57,7 @@ public:
         std::vector<std::filesystem::path> flux2_dirs;
         std::vector<std::filesystem::path> anima_dirs;
         std::vector<std::filesystem::path> wan_dirs;
+        std::vector<std::filesystem::path> ltx_dirs;
         // RealESRGAN-style .pth (or .safetensors) upscalers. Looked up by file
         // stem in the hires-fix path (e.g. `?hires_upscaler=RealESRGAN_x2plus`).
         std::vector<std::filesystem::path> upscaler_dirs;

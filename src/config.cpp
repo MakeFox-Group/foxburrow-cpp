@@ -266,6 +266,14 @@ void compute_derived_caps(GpuConfig& g) {
                 "video_encode"})) {
         g.capabilities_derived.insert("wan");
     }
+    // LTX-2.3 (video). Same reasoning as Wan and the same leaf set: a text
+    // encode, a denoise, a decode and an NVENC encode. There is no vae_encode
+    // leaf because LTX is text-to-video only here — no image conditioning path
+    // exists yet, so demanding it would deny cards that could run every stage
+    // this family actually has.
+    if (allows({"clip_l_encode", "unet_sample", "vae_decode", "video_encode"})) {
+        g.capabilities_derived.insert("ltx");
+    }
     // SD15 is a documented PLACEHOLDER — no SD15Pipeline ships (the dispatcher pipeline factory has only
     // SDXL/ZImage/Flux2; model.hpp: SD15 "not hosted on burrows today"). Deriving the sd15 cap from the
     // op-set advertised a family the daemon can't run, so the bot routed SD15 jobs (e.g. EasyFluffV11.2)

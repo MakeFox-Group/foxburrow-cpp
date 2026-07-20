@@ -14,6 +14,7 @@
 #include "foxburrow/zimage_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/wan_pipeline.hpp"
+#include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/wan_vae.hpp"     // WanVAEImpl::predict_decode_bytes (decode cost truth)
 
 #include <spdlog/spdlog.h>
@@ -1932,6 +1933,26 @@ constexpr int kSlotWanClip     = 0;   // wan_vae_decode output ([T,H,W,3] uint8)
 // NVENC stage: uint8 NHWC, so 3 B per output pixel. At 1280×704×121 that is
 // 327 MiB — half what the decoder's bf16 chunks would cost, which is why
 // stage_vae_decode converts on the way out.
+
+// ---- LTX cost helpers ------------------------------------------------------
+
+// The decoded clip, [t,3,H,W] at 4 B/px (fp32 after the TAE's [0,1] clamp).
+std::size_t ltx_clip_bytes(const foxburrow::LtxPipeline::Geometry& g) {
+    return static_cast<std::size_t>(g.frames)
+         * static_cast<std::size_t>(g.width)
+         * static_cast<std::size_t>(g.height) * 3ull * 4ull;
+}
+
+// Denoise activation. Measured: 704x480x25f (1320 tokens) peaked 14.33 GiB
+// against 13.87 resident => ~0.46 GiB; 1280x704x41f (5280 tokens) peaked 15.32
+// => ~1.45 GiB. That is ~290 KiB per token, near enough linear because the
+// attention runs through a flash kernel and never materialises the L x L score
+// matrix. A quadratic term here would refuse 720p outright.
+std::size_t ltx_dit_activation_bytes(const foxburrow::LtxPipeline::Geometry& g) {
+    return static_cast<std::size_t>(g.tokens()) * 297ull * 1024ull
+         + 256ull * kMiB;
+}
+
 std::size_t wan_clip_bytes(const foxburrow::WanPipeline::Geometry& g) {
     return static_cast<std::size_t>(g.frames) * static_cast<std::size_t>(g.height)
          * static_cast<std::size_t>(g.width) * 3ull;
@@ -2178,6 +2199,226 @@ private:
     foxburrow::WanPipeline::Geometry geo_;
 };
 
+
+// ============================================================================
+// LTX-2.3 (video)
+// ============================================================================
+
+constexpr int kSlotLtxCtx    = 0;   // ltx_text_encode / ltx_connect output
+constexpr int kSlotLtxLatent = 0;   // ltx_dit_sample output
+constexpr int kSlotLtxClip   = 0;   // ltx_vae_decode output ([t,3,H,W] in [0,1])
+
+foxburrow::LtxPipeline*
+ensure_ltx_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
+{
+    auto* disp = dispatcher_for_generate();
+    if (!disp) {
+        throw std::runtime_error(
+            "LTX stage: no Dispatcher set "
+            "(set_dispatcher_for_generate not called from main)");
+    }
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    auto* lp = dynamic_cast<foxburrow::LtxPipeline*>(p);
+    if (!lp) {
+        throw std::runtime_error("LTX stage: prepared pipeline is not an LtxPipeline");
+    }
+    return lp;
+}
+
+// Gemma 3 12B -> the 49-state aggregation -> [1,1024,4096].
+class LtxTextEncodeStage : public Stage {
+public:
+    LtxTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid, std::move(op), sc, std::move(m))
+    {
+        declare_output({kSlotLtxCtx, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return vram_coeff::kLtxGemmaBytes + vram_coeff::kLtxTextActBytes;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        bus.publish(id(), kSlotLtxCtx, pipe->stage_text_encode(req), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+// video_embeddings_connector. Its OWN stage, not a tail of the text encode:
+// it is a distinct 1.9 GiB component, so splitting it lets the ledger drop
+// Gemma's 10.9 GiB before the 13.5 GiB DiT loads. It is timestep-independent,
+// so it runs exactly once per job rather than once per step.
+class LtxConnectStage : public Stage {
+public:
+    LtxConnectStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                    OutputRef ctx, int consumers)
+        : Stage(jid, std::move(op), sc, std::move(m))
+    {
+        declare_input(ctx);
+        declare_output({kSlotLtxCtx, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    bool retriable() const override { return true; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // Gemma is NOT counted: it ran in the previous stage and is expected to
+        // be evicted here. Only its output, already on the bus, is needed.
+        return vram_coeff::kLtxConnBytes + vram_coeff::kLtxTextActBytes;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto ctx = take_or_cached(bus, 0, g.device());
+        bus.publish(id(), kSlotLtxCtx, pipe->stage_connect(req, ctx), g.device());
+        set_state(StageState::Done);
+    }
+};
+
+// The denoise loop — the pixel-bound stage the per-card ceiling is really
+// gating on.
+class LtxDitSampleStage : public Stage {
+public:
+    LtxDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                      OutputRef ctx, int consumers,
+                      foxburrow::LtxPipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_input(ctx);
+        declare_output({kSlotLtxLatent, consumers});
+    }
+    StageRole role() const override { return StageRole::Denoise; }
+    // Takes its input via take_or_cached, so the runner can hard-evict and
+    // re-run THIS stage rather than failing the job and redoing an 11 GiB
+    // text encode to rebuild the context.
+    bool retriable() const override { return true; }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(geo_.tokens()) * 1024ull;
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return vram_coeff::kLtxDitBytes + ltx_dit_activation_bytes(geo_);
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto ctx = take_or_cached(bus, 0, g.device());
+        bus.publish(id(), kSlotLtxLatent,
+                    pipe->stage_dit_sample(req, geo_, ctx), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::LtxPipeline::Geometry geo_;
+};
+
+class LtxVaeDecodeStage : public Stage {
+public:
+    LtxVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                      OutputRef latent, int consumers,
+                      foxburrow::LtxPipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_input(latent);
+        declare_output({kSlotLtxClip, consumers});
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    bool retriable() const override { return true; }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(geo_.tokens()) * 1024ull;
+    }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return vram_coeff::kLtxTaeBytes + ltx_clip_bytes(geo_) * 3;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto latent = take_or_cached(bus, 0, g.device());
+        bus.publish(id(), kSlotLtxClip,
+                    pipe->stage_vae_decode(req, geo_, latent), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::LtxPipeline::Geometry geo_;
+};
+
+// NVENC -> MP4, and the job's finalize. Only the compressed bitstream crosses
+// PCIe, never the raw frames.
+class LtxEncodeVideoStage : public Stage {
+public:
+    LtxEncodeVideoStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                        OutputRef clip, foxburrow::LtxPipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_input(clip);
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        return ltx_clip_bytes(geo_)
+             + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height) * 3ull;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        JobResult r;
+        r.content_type = "video/mp4";
+        r.bytes = pipe->stage_encode_video(geo_, clip);
+        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::LtxPipeline::Geometry geo_;
+};
+
+}  // namespace
+
+std::vector<std::shared_ptr<Stage>>
+LtxStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
+    const auto& g   = as_generate(job);
+    const auto& jid = ctx.job_id;
+    const auto& label = g.params().model;
+    auto mk = [&](ModelSubkind sk) { return ModelRef{ModelFamily::LTX, sk, label}; };
+
+    // A LoRA'd DiT is a DISTINCT residency identity — the deltas attach
+    // at-output on the module, so crediting a clean resident DiT to a LoRA job
+    // would route it onto that card and then load a second 13.5 GiB variant
+    // there. A repeat of the SAME stack still matches its own warm variant.
+    std::string dit_label = label;
+    for (const auto& lr : g.params().loras)
+        dit_label += "#lora:" + lr.name + "@" + std::to_string(lr.scale);
+    auto mk_dit = [&]() { return ModelRef{ModelFamily::LTX, ModelSubkind::LtxDit, dit_label}; };
+
+    // Snap ONCE so every cost formula and the run itself see the same legal
+    // geometry (dims /32, frames 8N-7).
+    const auto geo = LtxPipeline::geometry_for(g.params());
+
+    std::vector<std::shared_ptr<Stage>> stages;
+    auto push = [&](std::shared_ptr<Stage> s) {
+        stages.push_back(std::move(s));
+        return static_cast<int>(stages.size()) - 1;
+    };
+
+    const int te = push(std::make_shared<LtxTextEncodeStage>(
+        jid, "ltx_text_encode", g.sched_class(), mk(ModelSubkind::LtxGemma), 1));
+    const int cn = push(std::make_shared<LtxConnectStage>(
+        jid, "ltx_connect", g.sched_class(), mk(ModelSubkind::LtxConnector),
+        OutputRef{te, kSlotLtxCtx}, 1));
+    const int dit = push(std::make_shared<LtxDitSampleStage>(
+        jid, "ltx_dit_sample", g.sched_class(), mk_dit(),
+        OutputRef{cn, kSlotLtxCtx}, 1, geo));
+    const int vae = push(std::make_shared<LtxVaeDecodeStage>(
+        jid, "ltx_vae_decode", g.sched_class(), mk(ModelSubkind::LtxTae),
+        OutputRef{dit, kSlotLtxLatent}, 1, geo));
+    push(std::make_shared<LtxEncodeVideoStage>(
+        jid, "ltx_encode_video", g.sched_class(), mk(ModelSubkind::LtxTae),
+        OutputRef{vae, kSlotLtxClip}, geo));
+    return stages;
+}
+
+namespace {
 }  // namespace
 
 std::vector<std::shared_ptr<Stage>>
@@ -2249,6 +2490,7 @@ void register_all_stage_decomposers() {
     reg.register_pipeline(std::make_shared<Flux2StageDecomposer>());
     reg.register_pipeline(std::make_shared<AnimaStageDecomposer>());
     reg.register_pipeline(std::make_shared<WanStageDecomposer>());
+    reg.register_pipeline(std::make_shared<LtxStageDecomposer>());
 }
 
 void sdxl_release_base_context(const JobId& jid) {

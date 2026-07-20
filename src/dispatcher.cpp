@@ -29,6 +29,7 @@
 #include "foxburrow/flux2_pipeline.hpp"
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/wan_pipeline.hpp"
+#include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/t5_tokenizer.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
@@ -152,6 +153,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     rcfg.flux2_dirs      = config_.flux2_dirs;
     rcfg.anima_dirs      = config_.anima_dirs;
     rcfg.wan_dirs        = config_.wan_dirs;
+    rcfg.ltx_dirs        = config_.ltx_dirs;
     rcfg.hasher_threads  = config_.hasher_threads;
     registry_ = std::make_unique<ModelRegistry>(std::move(rcfg));
     registry_->start();
@@ -1034,6 +1036,15 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 p = std::make_unique<WanPipeline>(w->device, c10::kBFloat16, *umt5_tok);
                 break;
             }
+            case ModelFamily::LTX: {
+                // Same resident-load-one-at-a-time story as Wan, tighter: Gemma
+                // (10.9 GiB), the connector (1.9) and the DiT (13.9) do NOT
+                // co-fit on 16 GiB, so the stage DAG + VRAM ledger sequence
+                // them. The tokenizer is read from the encoder checkpoint
+                // itself, so there is no external tokenizer to thread through.
+                p = std::make_unique<LtxPipeline>(w->device, c10::kBFloat16);
+                break;
+            }
             default:
                 throw std::runtime_error("no pipeline for family " +
                                           std::string(family_to_string(family)));
@@ -1407,6 +1418,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
       : (family == ModelFamily::Flux2)  ? "flux2"
       : (family == ModelFamily::Anima)  ? "anima"
       : (family == ModelFamily::Wan)    ? "wan"
+      : (family == ModelFamily::LTX)    ? "ltx"
       : "sdxl";
     {
         std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> loras_resolved;
@@ -1487,6 +1499,11 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         if (!te_e)  throw std::runtime_error("Wan: no umT5-XXL text encoder in registry");
         bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
         bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
+    } else if (family == ModelFamily::LTX) {
+        // Only the DiT comes through the bundle. The other three files (Gemma,
+        // the text projection, the TAE) are resolved by LtxPipeline out of
+        // [dirs].ltx — Bundle carries three handles and LTX needs four.
+        bundle.primary = cached_open(*ckpt_cache_, entry->path);
     } else if (family == ModelFamily::SDXL) {
         // VAE-override decision FIRST — it controls whether the
         // SDXLCheckpoint loader bothers materialising the embedded

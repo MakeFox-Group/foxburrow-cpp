@@ -3,6 +3,8 @@
 #include "foxburrow/video_encoder.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
 #include <filesystem>
@@ -139,6 +141,14 @@ LtxPipeline::~LtxPipeline() = default;
 
 void LtxPipeline::set_bundle(Bundle bundle) { bundle_ = std::move(bundle); }
 
+// Hand the freed blocks back to the driver. Dropping the module holder only
+// returns them to the caching allocator, which still counts as device_used and
+// will still OOM the next component's load.
+void LtxPipeline::release_free_vram() {
+    c10::cuda::CUDAGuard g(device_.index());
+    c10::cuda::CUDACachingAllocator::emptyCache();
+}
+
 void LtxPipeline::invalidate_loaded() {
     unload_text(); unload_conn(); unload_dit(); unload_tae();
 }
@@ -177,6 +187,14 @@ void LtxPipeline::unload_text() { text_ = LtxTextEncoder{nullptr}; }
 bool LtxPipeline::text_loaded() const { return static_cast<bool>(text_); }
 
 LtxConnector& LtxPipeline::load_conn() {
+    // Gemma (10.9 GiB) must be GONE before the connector's 1.9 lands: the two
+    // together exceed a 16 GiB card. The VRAM ledger cannot do this for us —
+    // these modules are held by the pipeline, not registered as tracked
+    // components, so from the registry's point of view the card is full of
+    // untracked memory it has no handle on (that is exactly what
+    // "tracked=0 | UNTRACKED-live=14719 MiB" in the OOM diagnostic meant).
+    // Releasing explicitly, in stage order, is what makes the DAG fit.
+    if (!conn_ && text_) { unload_text(); release_free_vram(); }
     if (!conn_) {
         auto df = bundle_.primary ? bundle_.primary
                                   : SafetensorsFile::open(g_ltx_dir / kDitFile);
@@ -194,6 +212,8 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     // stacks would apply the wrong ones. Reload when the stack changes.
     const std::string key = lora_key(req);
     if (dit_ && key != dit_lora_key_) unload_dit();
+    // Nothing else may be resident when the 13.9 GiB DiT loads.
+    if (!dit_ && (text_ || conn_)) { unload_text(); unload_conn(); release_free_vram(); }
     if (!dit_) {
         auto df = bundle_.primary ? bundle_.primary
                                   : SafetensorsFile::open(g_ltx_dir / kDitFile);
@@ -209,6 +229,11 @@ void LtxPipeline::unload_dit() { dit_ = LtxDiT{nullptr}; dit_lora_key_.clear(); 
 bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
 LtxTinyAE& LtxPipeline::load_tae() {
+    // The decode needs only the latent, so the DiT goes first — otherwise the
+    // clip allocation lands on a card still holding 13.9 GiB of weights.
+    if (!tae_ && (dit_ || text_ || conn_)) {
+        unload_text(); unload_conn(); unload_dit(); release_free_vram();
+    }
     if (!tae_) {
         auto tf = SafetensorsFile::open(g_ltx_dir / kTaeFile);
         tae_ = LtxTinyAE();

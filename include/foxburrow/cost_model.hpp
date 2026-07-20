@@ -140,6 +140,15 @@ inline constexpr std::size_t kWanDitFixedActBytes  = 1450ull * 1024 * 1024;
 inline constexpr std::size_t kWanDitBytesFp16      = 9830ull * 1024 * 1024;   // ~9.6 GiB
 inline constexpr std::size_t kWanDitBytesFp8       = 5325ull * 1024 * 1024;   // ~5.2 GiB
 // umT5-XXL bf16 (fp8-native file, dequant-free) and the Wan 2.2 3D VAE bf16.
+// LTX-2.3, measured on the 5080 (see the --ltx-generate logs): Gemma reports
+// 10.91 GiB resident, the DiT 13.87 with the connector already released, and
+// the DiT peaks 15.32 at 720p — which is why the connector is a separate stage.
+inline constexpr std::size_t kLtxGemmaBytes       = 11172ull * 1024 * 1024;  // ~10.9 GiB
+inline constexpr std::size_t kLtxConnBytes        = 1946ull * 1024 * 1024;   // ~1.9 GiB
+inline constexpr std::size_t kLtxDitBytes         = 14203ull * 1024 * 1024;  // ~13.9 GiB
+inline constexpr std::size_t kLtxTaeBytes         = 128ull * 1024 * 1024;
+// Gemma's 49 hidden states at 1024 tokens plus the 188160-wide projection.
+inline constexpr std::size_t kLtxTextActBytes     = 2048ull * 1024 * 1024;
 inline constexpr std::size_t kWanUmT5Bytes         = 6349ull * 1024 * 1024;   // ~6.2 GiB
 inline constexpr std::size_t kWanVaeBytes          = 1383ull * 1024 * 1024;   // ~1.35 GiB
 // Turbo LoRA, applied AT-OUTPUT (survives an fp8 base) — a flat adder, not a

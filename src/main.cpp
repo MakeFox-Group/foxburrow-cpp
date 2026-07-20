@@ -487,6 +487,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> flux2_dirs;
     std::vector<std::string> anima_dirs;
     std::vector<std::string> wan_dirs;
+    std::vector<std::string> ltx_dirs;
     std::string t5_tokenizer_dir;
     std::string umt5_tokenizer_dir;
     std::vector<std::string> upscalers_dirs;
@@ -538,6 +539,7 @@ int main(int argc, char** argv) {
         else if (a == "--flux2-dir")       flux2_dirs.push_back(need("--flux2-dir"));
         else if (a == "--anima-dir")       anima_dirs.push_back(need("--anima-dir"));
         else if (a == "--wan-dir")         wan_dirs.push_back(need("--wan-dir"));
+        else if (a == "--ltx-dir")         ltx_dirs.push_back(need("--ltx-dir"));
         else if (a == "--upscalers-dir")   upscalers_dirs.push_back(need("--upscalers-dir"));
         else if (a == "--taggers-dir")     taggers_dirs.push_back(need("--taggers-dir"));
         else if (a == "--bgremovers-dir")  bgremovers_dirs.push_back(need("--bgremovers-dir"));
@@ -611,7 +613,8 @@ int main(int argc, char** argv) {
         if (!ini.dirs.flux2.empty())       flux2_dirs.push_back(ini.dirs.flux2.string());
         if (!ini.dirs.anima.empty())       anima_dirs.push_back(ini.dirs.anima.string());
         if (!ini.dirs.wan.empty())         wan_dirs.push_back(ini.dirs.wan.string());
-        foxburrow::set_ltx_dir(ini.dirs.ltx);
+        if (!ini.dirs.ltx.empty())       { ltx_dirs.push_back(ini.dirs.ltx.string());
+                                           foxburrow::set_ltx_dir(ini.dirs.ltx); }
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
         if (!ini.dirs.bgremovers.empty())  bgremovers_dirs.push_back(ini.dirs.bgremovers.string());
@@ -798,6 +801,7 @@ int main(int argc, char** argv) {
     for (const auto& d : flux2_dirs)     cfg.flux2_dirs.emplace_back(d);
     for (const auto& d : anima_dirs)     cfg.anima_dirs.emplace_back(d);
     for (const auto& d : wan_dirs)       cfg.wan_dirs.emplace_back(d);
+    for (const auto& d : ltx_dirs)       cfg.ltx_dirs.emplace_back(d);
     for (const auto& d : upscalers_dirs) cfg.upscaler_dirs.emplace_back(d);
     for (const auto& d : taggers_dirs)   cfg.tagger_dirs.emplace_back(d);
     for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);

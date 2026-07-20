@@ -2089,6 +2089,7 @@ const char* model_kind_wire(ModelKind k) {
         case ModelKind::Flux2DiT:       return "flux2";
         case ModelKind::AnimaDiT:       return "anima";
         case ModelKind::WanDiT:         return "wan";
+        case ModelKind::LtxDiT:         return "ltx";
         case ModelKind::LoRA:           return "lora";
         default:                        return "unknown";
     }
@@ -3417,6 +3418,11 @@ void handle_one_request(
                     if (!req.keep_alive()) break;
                     continue;
                 }
+                if (path_only == "/models/ltx") {
+                    if (!write_json(ser(ckpts_of(ModelKind::LtxDiT)))) break;
+                    if (!req.keep_alive()) break;
+                    continue;
+                }
                 if (path_only == "/models/anima") {
                     if (!write_json(ser(ckpts_of(ModelKind::AnimaDiT)))) break;
                     if (!req.keep_alive()) break;
@@ -3430,6 +3436,7 @@ void handle_one_request(
                     for (auto& e : ckpts_of(ModelKind::Flux2DiT))       all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))       all.push_back(e);
                     for (auto& e : ckpts_of(ModelKind::WanDiT))         all.push_back(e);
+                    for (auto& e : ckpts_of(ModelKind::LtxDiT))         all.push_back(e);
                     if (!write_json(ser(all))) break;
                     if (!req.keep_alive()) break;
                     continue;

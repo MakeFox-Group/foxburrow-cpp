@@ -1094,10 +1094,12 @@ void WanVAEImpl::decode_streaming(const torch::Tensor& z_in, const DecodeSink& s
     const int64_t T_px = 1 + 4 * (iters - 1);
     auto frame_begin = [](int64_t i) { return i == 0 ? int64_t{0} : 1 + 4 * (i - 1); };
 
-    spdlog::info("[wan-vae] tiled decode: {}x{} latent -> {} tiles of {} "
-                 "(overlap {} latent / {} px), {} latent frames -> {} px frames",
-                 lh, lw, n_tiles, tiling.tile_latent, tiling.overlap_latent,
-                 feather_px, iters, T_px);
+    // Report the ACTUAL span sizes, not tiling.tile_latent — that is only the
+    // maximum the layout was allowed to use, and it usually shrinks it.
+    spdlog::info("[wan-vae] tiled decode: {}x{} latent -> {}x{} tiles of {}x{} latent "
+                 "(max {}, feather {} latent / {} px), {} latent frames -> {} px frames",
+                 lh, lw, hs.size(), ws.size(), hs[0].second, ws[0].second,
+                 tiling.tile_latent, tiling.overlap_latent, feather_px, iters, T_px);
 
     // Full-clip weighted accumulator. fp32 deliberately: the feather sums up to
     // four contributions per pixel and a half-precision accumulator would put

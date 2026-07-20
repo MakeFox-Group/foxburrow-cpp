@@ -294,6 +294,7 @@ int main(int argc, char** argv) {
             else if (o == "--cq")         a.cq          = std::atoi(next(j).c_str());
             else if (o == "--fp8")        a.fp8         = true;
             else if (o == "--sage")       a.sage        = true;
+            else if (o == "--no-sage")    a.sage        = false;
             else if (o == "--ffn-chunk")  a.ffn_chunk   = std::atol(next(j).c_str());
         }
         return foxburrow::wan_generate(a);

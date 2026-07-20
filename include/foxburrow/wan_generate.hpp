@@ -30,7 +30,7 @@ struct WanGenerateArgs {
     int    fps    = 24;
     int    cq     = 23;
     bool   fp8    = false;                  // quantize DiT blocks to E4M3
-    bool   sage   = false;                  // SageAttention instead of SDPA
+    bool   sage   = true;                   // SageAttention (--no-sage to disable)
     long   ffn_chunk = 8192;                // FFN token slice (0 = whole sequence)
 };
 

@@ -62,10 +62,15 @@ struct WanDiTConfig {
     int64_t ffn_chunk_tokens = 8192;
 
     // Use the in-tree SageAttention kernel (INT8 QK / FP8 PV) instead of SDPA.
-    // Wan qualifies on every count: unmasked, head_dim 128, [B,H,L,D]. Attention
-    // is the dominant cost at video token counts, so this is where a faster
-    // kernel matters. Quantized, hence opt-in rather than default.
-    bool use_sage = false;
+    // Wan qualifies on every count: unmasked, head_dim 128, [B,H,L,D].
+    //
+    // ON by default, unlike the image DiTs. Attention dominates at video token
+    // counts and the measurement is decisive: 6415 -> 4697 ms/step at
+    // 1280x704x121f, a 27% cut, with output that stays compositionally
+    // indistinguishable frame-for-frame. Quantization error in a 30-block
+    // network compounds and would visibly diverge if it mattered here; it does
+    // not. Set false to fall back to bit-exact SDPA.
+    bool use_sage = true;
 };
 
 // RMSNorm with a learned gain over the FULL model dim (not per-head). Applied to

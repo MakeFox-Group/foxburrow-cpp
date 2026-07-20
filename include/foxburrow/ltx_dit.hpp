@@ -1,0 +1,135 @@
+#pragma once
+
+// LtxDiT — the LTX-2.3 22B video transformer.
+//
+// Reference: ~/dev/comfyui-ref/comfy/ldm/lightricks/model.py. Config verified
+// against ltx-2.3-22b-distilled-1.1_transformer_only_fp8_scaled.safetensors:
+//
+//   48 transformer_blocks, dim 4096, 32 heads (head_dim 128), ff inner 16384
+//   patchify_proj [4096,128]  <- consumes the TAE's 128-channel latent
+//   proj_out      [128,4096]
+//   per-block scale_shift_table [9,4096] and prompt_scale_shift_table [2,4096]
+//
+// The checkpoint also carries a full AUDIO branch (audio_* blocks at dim 2048,
+// av_ca_{a2v,v2a} gates, audio/video_embeddings_connector). Video-only
+// generation does not touch it, so those tensors are loaded-and-ignored rather
+// than modelled — the alternative is porting a second transformer for output we
+// discard.
+//
+// TWO THINGS THAT LOOK STANDARD AND ARE NOT:
+//
+// 1. FeedForward. LTX defines its OWN (model.py:311) which IGNORES the `glu`
+//    flag it is passed and always uses GELU_approx(dim, inner) — a `.proj` that
+//    does NOT chunk. ComfyUI's shared GEGLU FeedForward would require a
+//    [32768,4096] projection; this checkpoint has [16384,4096]. Building the
+//    shared one here yields a silently wrong FF, not a load error.
+//
+// 2. cross_attention_adaln is ON (that is what the 9-row scale_shift_table and
+//    the prompt table mean). The cross-attention modulates BOTH the query side
+//    and the key/value side, rather than being an unmodulated attn2.
+//
+// Attention applies PER-HEAD GATING: gates = 2*sigmoid(to_gate_logits(x)), zero
+// init being identity, applied to the attention output before to_out.
+
+#include "foxburrow/no_init_layers.hpp"
+#include "foxburrow/safetensors.hpp"
+
+#include <torch/torch.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace foxburrow {
+
+struct LtxDiTConfig {
+    int64_t dim         = 4096;
+    int64_t ff_inner    = 16384;   // dim * 4
+    int     num_layers  = 48;
+    int     num_heads   = 32;      // head_dim = 128
+    int64_t latent_dim  = 128;     // the TAE's channel count
+    int64_t text_dim    = 4096;    // context width after the text projection
+    double  eps         = 1e-6;
+    // Stream blocks from host RAM instead of holding all 48 resident. The fp8
+    // checkpoint is 25.2 GiB against a 16.3 GiB card, so this is not an
+    // optimisation — nothing runs without it.
+    bool    stream_blocks = true;
+    int     stream_depth  = 2;
+};
+
+// q/k RMS norm with a learned gain, then per-head gated attention.
+struct LtxAttentionImpl : torch::nn::Cloneable<LtxAttentionImpl> {
+    LtxAttentionImpl(int64_t dim, int num_heads, double eps, int64_t ctx_dim);
+    void reset() override;
+    // `pe` is the {cos, sin} rotary pair, empty for cross-attention.
+    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
+                          const std::vector<torch::Tensor>& pe);
+
+    nn::Linear to_q{nullptr}, to_k{nullptr}, to_v{nullptr}, to_out0{nullptr};
+    nn::Linear to_gate_logits{nullptr};
+    torch::Tensor q_norm_w, k_norm_w;
+    int64_t dim_, ctx_dim_;
+    int     heads_;
+    double  eps_;
+};
+TORCH_MODULE(LtxAttention);
+
+struct LtxBlockImpl : torch::nn::Cloneable<LtxBlockImpl> {
+    LtxBlockImpl(const LtxDiTConfig& cfg);
+    void reset() override;
+    // ts        [B, Tt, 9*dim] adaLN parameters for this block's token stream
+    // prompt_ts [B, 1, 2*dim]  the global prompt modulation (see the header note)
+    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
+                          const torch::Tensor& ts, const torch::Tensor& prompt_ts,
+                          const std::vector<torch::Tensor>& pe);
+
+    LtxAttention attn1{nullptr}, attn2{nullptr};
+    nn::Linear   ff_in{nullptr}, ff_out{nullptr};
+    torch::Tensor scale_shift_table;          // [9, dim]
+    torch::Tensor prompt_scale_shift_table;   // [2, dim]
+    LtxDiTConfig cfg_;
+};
+TORCH_MODULE(LtxBlock);
+
+class LtxDiTImpl : public torch::nn::Module {
+public:
+    explicit LtxDiTImpl(const LtxDiTConfig& cfg = {});
+
+    // x       [B, L, 128]  patchified latent tokens
+    // context [B, Tc, 4096] projected text embeddings
+    // sigma   scalar timestep in [0,1]
+    // pos     [3, L] integer (t,h,w) grid positions for RoPE
+    // Returns [B, L, 128].
+    torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
+                          double sigma, const torch::Tensor& pos);
+
+    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+
+    const LtxDiTConfig& config() const { return cfg_; }
+
+    // Derive the architecture from the checkpoint (dim/layers/heads/latent),
+    // mirroring wan_dit_config_from — a new LTX revision should load without a
+    // new code path just to be read.
+    static LtxDiTConfig config_from(SafetensorsFile& f);
+
+private:
+    LtxDiTConfig cfg_;
+    nn::Linear patchify_proj{nullptr}, proj_out{nullptr};
+    // adaln_single: timestep_embedder.linear_1/linear_2 then a SiLU + linear that
+    // widens to the per-block modulation vector.
+    nn::Linear ts_lin1{nullptr}, ts_lin2{nullptr}, adaln_lin{nullptr};
+    // The prompt stream has its OWN adaLN module (prompt_adaln_single, a
+    // [2*dim, dim] projection), not a slice of the main one — confirmed by the
+    // checkpoint carrying a separate timestep_embedder for it.
+    nn::Linear pts_lin1{nullptr}, pts_lin2{nullptr}, prompt_adaln_lin{nullptr};
+    torch::Tensor scale_shift_table;   // [2, dim] final output modulation
+    std::vector<LtxBlock> blocks_;
+
+    std::vector<torch::Tensor> build_rope(const torch::Tensor& pos, torch::Device dev,
+                                          c10::ScalarType dt);
+};
+TORCH_MODULE(LtxDiT);
+
+int ltx_dit_selftest(const std::string& ckpt, int device_index, int tokens);
+
+}  // namespace foxburrow

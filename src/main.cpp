@@ -19,6 +19,7 @@
 #include "foxburrow/wan_generate.hpp"
 #include "foxburrow/wan14b.hpp"
 #include "foxburrow/ltx_tae.hpp"
+#include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -325,6 +326,14 @@ int main(int argc, char** argv) {
             return foxburrow::wan_selftest(md, arg(2, 0), arg(3, 640), arg(4, 640),
                                            arg(5, 13), arg(6, 4));
         }
+    }
+
+    // --ltx-dit-selftest <ckpt> [device tokens]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--ltx-dit-selftest") continue;
+        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
+        auto iv = [&](int k, int d) { return (i + k < argc) ? std::atoi(argv[i + k]) : d; };
+        return foxburrow::ltx_dit_selftest(sv(1, ""), iv(2, 0), iv(3, 512));
     }
 
     // --ltx-tae-selftest <ckpt> <image> [device frames dumpdir]

@@ -284,6 +284,38 @@ void WanDiTImpl::visit_norm_gains(const std::function<void(const std::string&, t
     }
 }
 
+int WanDiTImpl::quantize_blocks_to_fp8() {
+    // Quantize only the TRANSFORMER BLOCK linears (300 of them: 8 attention
+    // projections + 2 FFN per block). That is where essentially all of the 5B
+    // parameters live — the FFN pair alone is 3072x14336x2 per block — so this
+    // captures the whole VRAM win.
+    //
+    // The embeddings, time projection and output head are deliberately left at
+    // full precision. Together they are a rounding error in size, but they sit
+    // at the very start and very end of the network where a per-tensor E4M3
+    // scale has no neighbouring layers to absorb its error. Paying ~100 MiB to
+    // keep them exact is the right trade, and it matches what the reference fp8
+    // conversions ship.
+    //
+    // NOTE the dtype coupling: at::_scaled_mm emits bf16, so a DiT that will be
+    // quantized MUST be loaded bf16, not fp16. Loading fp16 and quantizing here
+    // yields bf16 GEMM outputs flowing into fp16 residuals — the same trap that
+    // silently knocked umT5 off its fp8 path.
+    int n = 0;
+    for (auto& blk : blocks_) {
+        for (nn::Linear* l : {&blk->self_attn->q, &blk->self_attn->k,
+                              &blk->self_attn->v, &blk->self_attn->o,
+                              &blk->cross_attn->q, &blk->cross_attn->k,
+                              &blk->cross_attn->v, &blk->cross_attn->o,
+                              &blk->ffn0, &blk->ffn2}) {
+            (*l)->quantize_to_fp8();
+            ++n;
+        }
+    }
+    spdlog::info("[wan-dit] quantized {} block linears to fp8 E4M3", n);
+    return n;
+}
+
 int apply_wan_lora(WanDiTImpl& dit, SafetensorsFile& f, float scale,
                    std::size_t* out_bytes) {
     torch::NoGradGuard ng;

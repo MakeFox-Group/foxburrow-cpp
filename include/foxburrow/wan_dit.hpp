@@ -146,6 +146,14 @@ public:
     // see lora_dirty().
     int clear_wan_loras();
 
+    // Quantize the transformer block linears to E4M3 and switch them onto the
+    // native fp8 GEMM, releasing their bf16 storage. Roughly halves resident
+    // weights, which is what lets the DiT sample at full geometry on a 12 GiB
+    // card. Requires the module to have been loaded BF16 (at::_scaled_mm emits
+    // bf16). At-output LoRA is unaffected and still applies — that is precisely
+    // why the LoRA path folds at output rather than into `weight`.
+    int quantize_blocks_to_fp8();
+
     // True once a LoRA's dense diffs have been folded into norm gains / the patch
     // embed bias, which cannot be undone in place. Switching LoRA sets after this
     // requires reloading the checkpoint.

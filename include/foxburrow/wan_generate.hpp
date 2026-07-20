@@ -29,6 +29,7 @@ struct WanGenerateArgs {
     long   seed   = 0;
     int    fps    = 24;
     int    cq     = 23;
+    bool   fp8    = false;                  // quantize DiT blocks to E4M3
 };
 
 int wan_generate(const WanGenerateArgs& args);

@@ -292,6 +292,7 @@ int main(int argc, char** argv) {
             else if (o == "--gpu")        a.device_index = std::atoi(next(j).c_str());
             else if (o == "--fps")        a.fps         = std::atoi(next(j).c_str());
             else if (o == "--cq")         a.cq          = std::atoi(next(j).c_str());
+            else if (o == "--fp8")        a.fp8         = true;
         }
         return foxburrow::wan_generate(a);
     }

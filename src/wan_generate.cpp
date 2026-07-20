@@ -170,7 +170,10 @@ int wan_generate(const WanGenerateArgs& a) {
     // The VAE runs bf16 (see wan_vae.hpp): it keeps fp32's exponent range, which
     // the decoder's late upsample stages need, at half the activation peak.
     const auto vae_dtype = torch::kBFloat16;
-    const auto dit_dtype = torch::kFloat16;
+    // fp8 forces bf16: at::_scaled_mm emits bf16, so an fp16 DiT would feed bf16
+    // GEMM outputs into fp16 residuals. fp16 is otherwise marginally preferred
+    // for the non-quantized path (slightly better mantissa at these magnitudes).
+    const auto dit_dtype = a.fp8 ? torch::kBFloat16 : torch::kFloat16;
 
     // ---- phase 1: text ----------------------------------------------------
     auto [ctx_pos, ctx_neg] = encode_prompts(dir, dev, a.prompt, a.negative, 512);
@@ -210,6 +213,17 @@ int wan_generate(const WanGenerateArgs& a) {
         dit->load(*dit_f, dev, dit_dtype);
         spdlog::info("[wan] DiT loaded in {:.1f}s", tl.ms() / 1000.0);
 
+        // Quantize BEFORE applying the LoRA. quantize_to_fp8 releases the bf16
+        // weight storage, so doing it second would be fine for the at-output
+        // factors but would briefly hold both representations resident — the
+        // opposite of the point. Order also keeps the LoRA factors themselves
+        // out of the quantizer, which is correct: they are low-rank and small,
+        // and quantizing a rank-64 factor would cost accuracy for ~1 MiB.
+        if (a.fp8) {
+            dit->quantize_blocks_to_fp8();
+            release_to_driver(a.device_index);
+            report(a.device_index, "DiT quantized fp8");
+        }
         if (!a.lora.empty()) {
             auto lf = SafetensorsFile::open(a.lora);
             std::size_t lora_bytes = 0;

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -242,11 +243,32 @@ SDXLCheckpoint load_sdxl_checkpoint(
         }
     };
 
+    // TWO terminate hazards here, both silent:
+    //   1. workers 1..N-1 ran as bare std::threads, so a throw inside one escaped
+    //      the thread entry — std::terminate, and the caller's catch (on the
+    //      thread blocked in join) could never see it;
+    //   2. worker(0) runs INLINE, so a throw there unwound through a live vector
+    //      of still-joinable std::threads, and ~std::thread on a joinable thread
+    //      also calls std::terminate. The second failure would destroy any report
+    //      the first was producing.
+    // Collect instead, always join, then rethrow on this thread where the
+    // caller's handler is.
     std::vector<std::thread> threads;
     threads.reserve(n_threads);
-    for (unsigned t = 1; t < n_threads; ++t) threads.emplace_back(worker, t);
-    worker(0);
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+    auto guarded = [&](unsigned t) {
+        try {
+            worker(t);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!first_err) first_err = std::current_exception();
+        }
+    };
+    for (unsigned t = 1; t < n_threads; ++t) threads.emplace_back(guarded, t);
+    guarded(0);
     for (auto& th : threads) th.join();
+    if (first_err) std::rethrow_exception(first_err);
 
     // Merge phase: serial, microseconds. Weights::insert moves a tensor
     // into params_; map insertion is the only real cost.

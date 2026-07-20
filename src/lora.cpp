@@ -1,4 +1,5 @@
 #include "foxburrow/lora.hpp"
+#include "foxburrow/thread_guard.hpp"
 #include "foxburrow/lora_bake.hpp"
 
 #include "foxburrow/no_init_layers.hpp"
@@ -1251,9 +1252,12 @@ static Weights bake_component_cpu(
         g_bake_stats.compute_ns += g_tl_bake.compute_ns;
         g_tl_bake = {};
     };
-    std::vector<std::thread> pool;
-    for (unsigned t = 0; t < bake_threads(); ++t) pool.emplace_back(worker);
-    for (auto& th : pool) th.join();
+    // run_pool rethrows the first worker exception ON THIS THREAD. Previously
+    // these were raw std::threads, so a c10::Error inside `worker` (host allocator
+    // exhaustion on the f32 upcast, a shape mismatch against a mismatched LoRA, a
+    // malformed safetensors) escaped the thread entry and hit std::terminate. The
+    // caller's catch could never fire: it sits on the thread blocked in join().
+    run_pool(bake_threads(), worker, "lora-bake-cpu");
     for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
     baked.finalize();
     return baked;
@@ -1457,10 +1461,9 @@ static Weights bake_clip_g_component(
             out[i] = running.defined() ? running.to(t0.scalar_type()).contiguous() : t0;
         }
     };
-    std::vector<std::thread> pool;
-    const unsigned nthreads = bake_threads();
-    for (unsigned t = 0; t < nthreads; ++t) pool.emplace_back(worker);
-    for (auto& th : pool) th.join();
+    // Same hazard as the UNet pool above, and this one runs for EVERY SDXL LoRA
+    // bake with no GPU alternative path.
+    run_pool(bake_threads(), worker, "lora-bake-clipg");
     for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
     baked.finalize();
     return baked;

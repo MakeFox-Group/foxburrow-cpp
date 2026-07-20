@@ -652,7 +652,19 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     const std::unordered_set<VRAMRegistry::Token> active{impl_->dit_token};
     wan_ensure_stage_vram(impl_->device, act, active, "dit_sample");
 
-    auto latent = x_init.to(impl_->device);
+    // THE DiT IS THE SOLE AUTHORITY ON DTYPE, and it must cast everything it is
+    // handed rather than trust the producer.
+    //
+    // fp8 (and therefore bf16-vs-fp16) is decided PER CARD, but stages MIGRATE
+    // between cards — init_latent legitimately ran on a 12 GiB card that chose
+    // fp8/bf16 while this sampler runs on a 16 GiB card that chose fp16, and the
+    // first GEMM died with "mat1 and mat2 must have the same dtype, but got
+    // BFloat16 and Half". Any per-card dtype choice is unsound unless the
+    // consumer normalises its inputs, because stage mobility is the whole point
+    // of the DAG. The casts are on a ~16 MiB latent and a 4 MiB context, so this
+    // is free next to the forward it feeds.
+    const auto dit_dtype = fp8_enabled(g) ? torch::kBFloat16 : torch::kFloat16;
+    auto latent = x_init.to(impl_->device).to(dit_dtype);
     // Per-frame denoise mask: conditioned frames are 0 (left alone), the rest 1.
     // wan_frame_timesteps turns this into the per-frame timestep vector the DiT's
     // modulation path consumes — the classic I2V failure is feeding a scalar here.
@@ -665,8 +677,8 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     const int steps = std::max(1, req.steps);
     const auto sigmas = wan_sigmas(steps, shift);
     const bool do_cfg = req.cfg_scale > 1.0f + 1e-3f;
-    auto ctx_pos = cond.pos.to(impl_->device);
-    auto ctx_neg = do_cfg ? cond.neg.to(impl_->device) : torch::Tensor();
+    auto ctx_pos = cond.pos.to(impl_->device).to(dit_dtype);
+    auto ctx_neg = do_cfg ? cond.neg.to(impl_->device).to(dit_dtype) : torch::Tensor();
 
     for (int i = 0; i < steps; ++i) {
         const double s_cur = sigmas[static_cast<std::size_t>(i)];
@@ -689,7 +701,7 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
         latent = latent + v.to(latent.scalar_type())
                             * static_cast<float>(s_nxt - s_cur);
     }
-    if (i2v) latent.select(2, 0).copy_(cond_latent.select(2, 0));
+    if (i2v) latent.select(2, 0).copy_(cond_latent.select(2, 0).to(dit_dtype));
     // Hand the VAE a RAW latent in ITS dtype — process_out is the sampler/VAE
     // boundary, exactly where ComfyUI applies it.
     return wan_process_out(latent.to(torch::kBFloat16)).contiguous();

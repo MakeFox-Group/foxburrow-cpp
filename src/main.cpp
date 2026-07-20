@@ -20,6 +20,7 @@
 #include "foxburrow/wan14b.hpp"
 #include "foxburrow/ltx_tae.hpp"
 #include "foxburrow/ltx_vae.hpp"
+#include "foxburrow/ltx_upsampler.hpp"
 #include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/gemma3_tokenizer.hpp"
 #include "foxburrow/gemma3_encoder.hpp"
@@ -332,6 +333,14 @@ int main(int argc, char** argv) {
             return foxburrow::wan_selftest(md, arg(2, 0), arg(3, 640), arg(4, 640),
                                            arg(5, 13), arg(6, 4));
         }
+    }
+
+    // --ltx-ups-check <upscaler ckpt> <dir> [device]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--ltx-ups-check") continue;
+        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
+        return foxburrow::ltx_upsampler_check(sv(1,""), sv(2,""),
+                                              (i+3<argc)?std::atoi(argv[i+3]):0);
     }
 
     // --ltx-vae-enc-check <vae ckpt> <dir> [device]

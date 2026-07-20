@@ -46,8 +46,6 @@
 #include "foxburrow/models.hpp"
 #include "foxburrow/models/aux_models.hpp"
 #include "foxburrow/models/upscaler_model.hpp"
-#include "foxburrow/pinned_host_cache.hpp"
-#include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/traffic_stats.hpp"
@@ -561,25 +559,6 @@ int main(int argc, char** argv) {
         cfg.t5_tokenizer_json = t5_tok_path;
     }
 
-    // Warm the pinned-host-memory pool BEFORE the dispatcher constructs.
-    // The dispatcher's startup loads pinned/preload checkpoints, which goes
-    // through SafetensorsFile::open → wants a pool slot. Kicking the warm
-    // thread off now means slot 0 is usually ready by the time the first
-    // load asks for it.
-    //
-    // Sizing: MAX slots = ceil(cache budget / typical model) — the ceiling the
-    // pool can grow to (consistent with the FileCache eviction budget). WARM
-    // slots = how many to pre-allocate at startup; the rest fill lazily on
-    // demand in acquire(). This makes startup fast and pins host RAM in
-    // proportion to actual load instead of allocating the whole budget upfront.
-    // SDXL checkpoints ~6.5 GiB; slots are 8 GiB for headroom (Z-Image / fp32
-    // VAE-embedded ckpts).
-    // Whether models are pinned (page-locked) at all. OFF by default: pinning
-    // locks huge non-reclaimable RAM (starves ARC + the OS) and every
-    // cudaHostAlloc serializes all cudaMalloc on the CUDA driver lock, freezing
-    // generation. When off we skip the pinned pools entirely and H2D from the
-    // mmap (pageable / ARC-backed).
-    foxburrow::set_pin_model_cache(ini.caches.pin_model_cache);
 
     // Per-device VRAM budget anchor: free_post.
     //
@@ -783,47 +762,14 @@ int main(int argc, char** argv) {
         foxburrow::PinnedStagingRing::instance().configure(cnt, bb);
     }
 
-    if (ini.caches.pin_model_cache)
-    {
-        const std::size_t large_slot         = 8ULL  * 1024 * 1024 * 1024;
-        const std::size_t medium_slot        = 1536ULL * 1024 * 1024;
-        const std::size_t typical_ckpt_bytes = 6500ULL * 1024 * 1024;
-        const std::size_t typical_med_bytes  =  768ULL * 1024 * 1024;
-        const std::size_t ckpt_bytes = static_cast<std::size_t>(ckpt_cache_gib) * 1024 * 1024 * 1024ULL;
-        const std::size_t aux_bytes  = static_cast<std::size_t>(lora_cache_gib + vae_cache_gib) * 1024 * 1024 * 1024ULL;
-        const std::size_t warm_bytes = static_cast<std::size_t>(ini.caches.pinned_warm_gib) * 1024 * 1024 * 1024ULL;
-
-        std::size_t large_max  = std::max<std::size_t>(2, (ckpt_bytes + typical_ckpt_bytes - 1) / typical_ckpt_bytes);
-        std::size_t medium_max = std::max<std::size_t>(4, (aux_bytes  + typical_med_bytes  - 1) / typical_med_bytes);
-        // Initial warm: pinned_warm_gib worth of large slots (0 ⇒ warm the full
-        // budget = legacy). Clamp to [2, large_max]. Aux pool warms a small
-        // fixed initial (it's cheap) and grows on demand.
-        std::size_t large_warm = (ini.caches.pinned_warm_gib <= 0)
-            ? large_max
-            : std::clamp<std::size_t>((warm_bytes + typical_ckpt_bytes - 1) / typical_ckpt_bytes,
-                                      2, large_max);
-        std::size_t medium_warm = std::min<std::size_t>(4, medium_max);
-        // Background grower keeps this many free, page-locked slots ready per
-        // NUMA node so cold loads don't pay the cudaHostAlloc page-lock inline.
-        const std::size_t free_watermark =
-            std::max<int>(0, ini.caches.pinned_free_watermark);
-        spdlog::info("pinned pools: large warm={} max={} ({} GiB cap), medium warm={} max={}, "
-                     "free-watermark={}/node",
-                     large_warm, large_max, ckpt_cache_gib, medium_warm, medium_max,
-                     free_watermark);
-        foxburrow::init_global_pinned_pools(large_slot, large_warm, large_max,
-                                            medium_slot, medium_warm, medium_max,
-                                            free_watermark);
-    }
-    else
-    {
-        spdlog::info("pinned pools: DISABLED (pin_model_cache=false) — SDXL "
-                     "checkpoints materialise into pageable heap (Weights bag, "
-                     "file closed after one read); legacy FileCache path "
-                     "(ZImage/Flux2/LoRA/aux) stays in mmap (page-cache/ARC). "
-                     "All H2D goes through the per-device PinnedStagingRing; "
-                     "no cudaHostAlloc on cached weights, no NUMA mirrors");
-    }
+    // The ONLY page-locked host memory in the process is the per-device
+    // PinnedStagingRing configured above. The pinned MODEL cache (cudaHostAlloc
+    // of whole safetensors data sections, plus bilateral NUMA mirrors) has been
+    // removed: it was off by default, so it was dead code, and it was the wrong
+    // trade anyway — a ~15 GB/s host memcpy into a small pinned buffer is fully
+    // hidden behind the ~5.7 GB/s PCIe ceiling, so pinning the cache bought no
+    // bandwidth while locking tens of GB away from the page cache / ZFS ARC that
+    // make the next cold load fast.
 
     // -------- foxburrow event bus must outlive Dispatcher so that its
     // ModelRegistry can attach before scanning. ----------------------
@@ -998,29 +944,7 @@ int main(int argc, char** argv) {
     foxburrow::register_all_aux_model_factories();
     foxburrow::register_all_stage_decomposers();
     foxburrow::DemandTracker::instance().attach(bus);
-    foxburrow::PinnedHostCacheConfig phcc;
-    phcc.cap_n0_bytes = static_cast<std::size_t>(ini.caches.pinned_n0_gib)
-                        * 1024ull * 1024 * 1024;
-    phcc.cap_n1_bytes = static_cast<std::size_t>(ini.caches.pinned_n1_gib)
-                        * 1024ull * 1024 * 1024;
-    phcc.mirror_demand_threshold = ini.caches.mirror_demand_threshold;
-    foxburrow::PinnedHostCache::instance().configure(phcc);
-    foxburrow::PinnedHostCache::instance().attach(
-        bus, &foxburrow::DemandTracker::instance());
 
-    // PinnedSlotReturned producer (§4 line 170): each pool release fires
-    // the catalog event so loaders parked on the pool can be woken.
-    auto& release_bus = bus;
-    if (auto* p = foxburrow::global_large_pinned_pool()) {
-        p->set_release_hook([&release_bus](int node, std::size_t bytes) {
-            release_bus.publish(foxburrow::PinnedSlotReturned{node, bytes});
-        });
-    }
-    if (auto* p = foxburrow::global_medium_pinned_pool()) {
-        p->set_release_hook([&release_bus](int node, std::size_t bytes) {
-            release_bus.publish(foxburrow::PinnedSlotReturned{node, bytes});
-        });
-    }
     foxburrow::WorkQueue::instance().attach(bus);
     // Wire every VRAMRegistry to publish ModelLoaded / ModelEvicted on
     // residency transitions (ARCHITECTURE.md §1.9).
@@ -1105,21 +1029,6 @@ int main(int argc, char** argv) {
             std::vector<std::string> applied;
             try {
                 auto new_ini = foxburrow::load_config_from_ini(ini_path);
-                // PinnedHostCache caps + mirror threshold (always
-                // applied; cheap to set).
-                foxburrow::PinnedHostCacheConfig phcc;
-                phcc.cap_n0_bytes = static_cast<std::size_t>(
-                    new_ini.caches.pinned_n0_gib) * 1024ull * 1024 * 1024;
-                phcc.cap_n1_bytes = static_cast<std::size_t>(
-                    new_ini.caches.pinned_n1_gib) * 1024ull * 1024 * 1024;
-                phcc.mirror_demand_threshold =
-                    new_ini.caches.mirror_demand_threshold;
-                foxburrow::PinnedHostCache::instance().configure(phcc);
-                applied.push_back("caches.pinned_n0_gib");
-                applied.push_back("caches.pinned_n1_gib");
-                applied.push_back("caches.mirror_demand_threshold");
-                spdlog::info("config reload: mirror_demand_threshold = {:.2f}",
-                             new_ini.caches.mirror_demand_threshold);
                 // Fragmentation teardown-escalation knobs (runtime-safe).
                 foxburrow::set_defrag_fragmentation_threshold(
                     new_ini.defaults.defrag_fragmentation_threshold);
@@ -1172,7 +1081,6 @@ int main(int argc, char** argv) {
 
     server.run();
     driver.stop();
-    foxburrow::PinnedHostCache::instance().detach();
     foxburrow::DemandTracker::instance().detach();
     foxburrow::set_vram_event_bus(nullptr);
     foxburrow::set_stage_bus_event_bus(nullptr);

@@ -2,8 +2,6 @@
 
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/numa.hpp"
-#include "foxburrow/pinned_host_cache.hpp"
-#include "foxburrow/pinned_slot_pool.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -25,17 +23,9 @@
 namespace foxburrow {
 
 // When false (DEFAULT), a loaded model's data section is left in its mmap
-// (OS page-cache / ZFS-ARC backed, pageable) and every H→D copy runs from
-// pageable memory — no per-model page-locking at all. When true, the whole
-// data section is copied into a page-locked pinned buffer for max-bandwidth
-// async DMA (legacy behavior), which locks up to [caches] checkpoint_gib of
-// RAM, serializes process-wide on cudaHostAlloc's mm-lock, and (via the host
-// cache) installs NUMA mirror copies — the cause of multi-minute burrow
-// stalls and ARC starvation under load. Set from [caches] pin_model_cache.
-static std::atomic<bool> g_pin_model_cache{false};
-void set_pin_model_cache(bool on) {
-    g_pin_model_cache.store(on, std::memory_order_relaxed);
-}
+// The data section stays in its mmap (OS page-cache / ZFS-ARC backed,
+// pageable); every H2D copy runs from pageable memory through the
+// PinnedStagingRing. No per-model page-locking at all.
 
 namespace {
 
@@ -106,146 +96,26 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
 
     const auto t_after_header = std::chrono::steady_clock::now();
 
-    // Allocate a pinned host buffer for the *data section* of the file. mmap+
-    // cudaHostRegister can fail on some kernels (we hit cudaErrorInvalidValue),
-    // so instead we pay an explicit pin allocation + one big memcpy from mmap
-    // up front. The result: every subsequent H→D copy is a true async DMA from
-    // page-locked memory (~PCIe bandwidth) instead of a synchronous transfer
-    // through libtorch's internal staging (~1-3 GB/s, the cause of the
-    // multi-second-per-component load times).
-    // Pinning is OPT-IN (off by default). When off, data_section_ keeps
-    // pointing at the mmap (set above) and H2D runs from pageable/ARC memory —
-    // no page-locking, no NUMA mirror. See g_pin_model_cache.
-    if (g_pin_model_cache.load(std::memory_order_relaxed)) {
-    auto t_alloc_start = std::chrono::steady_clock::now();
-    bool pool_hit = false;
-    if (auto* pool = pick_pinned_pool_for(data_section_bytes)) {
-        auto slot = pool->acquire(data_section_bytes);
-        if (slot.ptr && slot.id >= 0) {
-            // Pool slot — bookkeep so destructor returns it.
-            self->pinned_buffer_     = slot.ptr;
-            self->pinned_size_       = slot.bytes;
-            self->pinned_pool_       = pool;
-            self->pinned_slot_id_    = slot.id;
-            self->pinned_numa_node_  = slot.numa_node;
-            pool_hit = true;
-        } else if (slot.ptr) {
-            // Ad-hoc fallback from inside the pool (request exceeded slot size,
-            // or no slot free in time). We own the buffer.
-            self->pinned_buffer_   = slot.ptr;
-            self->pinned_size_     = slot.bytes;
-            self->pinned_pool_     = nullptr;
-            self->pinned_slot_id_  = -1;
-        }
-    } else {
-        // No pool initialized (early startup / tests). Direct hostAlloc.
-        if (auto err = cudaHostAlloc(&self->pinned_buffer_, data_section_bytes,
-                                     cudaHostAllocPortable);
-            err != cudaSuccess)
-        {
-            spdlog::warn("cudaHostAlloc({:.2f} GiB) failed: {}. Falling back to pageable transfers (slow).",
-                         data_section_bytes / (1024.0 * 1024.0 * 1024.0),
-                         cudaGetErrorString(err));
-            self->pinned_buffer_ = nullptr;
-        } else {
-            self->pinned_size_ = data_section_bytes;
-            self->pinned_pool_ = nullptr;
-            self->pinned_slot_id_ = -1;
-        }
-    }
-    if (self->pinned_buffer_) {
-        const auto t_alloc_end = std::chrono::steady_clock::now();
-        // Fill the pinned buffer by reading the data section straight from the
-        // fd with pread(), instead of memcpy()ing from the mmap. The old
-        // mmap→memcpy path moved the bytes through memory TWICE (disk → pageable
-        // page-cache pages via fault, then a second user-space copy into the
-        // pinned buffer) and serialized on per-page faults. pread() does the
-        // disk→pinned copy in one in-kernel pass with proper sequential I/O.
-        // read() caps a single call at ~2 GiB, so loop in ≤1 GiB chunks.
-        auto* dst = static_cast<std::byte*>(self->pinned_buffer_);
-        const off_t data_off = static_cast<off_t>(8 + header_len);
-        constexpr std::size_t kChunk = std::size_t{1} << 30;  // 1 GiB
-        std::size_t done = 0;
-        const char* fill_method = "pread";
-        while (done < data_section_bytes) {
-            const std::size_t want = std::min(kChunk, data_section_bytes - done);
-            const ssize_t got = ::pread(self->fd_, dst + done, want,
-                                        data_off + static_cast<off_t>(done));
-            if (got <= 0) {
-                // Short read / error → fall back to faulting the rest in via
-                // the mmap (the original path) so we never ship a partial buffer.
-                spdlog::warn("safetensors[{}]: pread fill stalled at {}/{} bytes "
-                             "(got={}, errno={}); falling back to mmap copy",
-                             path.filename().string(), done, data_section_bytes,
-                             got, errno);
-                std::memcpy(dst + done, mmap_data_section + done,
-                            data_section_bytes - done);
-                fill_method = "pread+mmap-fallback";
-                break;
-            }
-            done += static_cast<std::size_t>(got);
-        }
-        const auto t_copy_end = std::chrono::steady_clock::now();
-        self->pinned_data_section_ = static_cast<const std::byte*>(self->pinned_buffer_);
-        self->data_section_ = self->pinned_data_section_;
-
-        auto ms = [](auto a, auto b) {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
-        };
-        const auto alloc_ms = ms(t_alloc_start, t_alloc_end);
-        const auto copy_ms  = ms(t_alloc_end,   t_copy_end);
-        const double gib    = data_section_bytes / (1024.0 * 1024.0 * 1024.0);
-        const double gbps   = copy_ms > 0
-            ? (data_section_bytes / 1e9) / (copy_ms / 1000.0)
-            : 0.0;
-        spdlog::info("safetensors[{}] pinned-fill: {:.2f} GiB in {} ms ({:.2f} GB/s) "
-                     "[{} open+fadvise={}ms mmap={}ms header={}ms slot-acquire={}ms ({})]",
-                     path.filename().string(),
-                     gib, copy_ms, gbps,
-                     fill_method,
-                     ms(t_start,        t_after_open),
-                     ms(t_after_open,   t_after_mmap),
-                     ms(t_after_mmap,   t_after_header),
-                     alloc_ms,
-                     pool_hit ? "pool" : "ad-hoc");
-        // We're done streaming the file — release page-cache pages to RAM.
-        // The pinned buffer is now the source of truth, the mmap is just for
-        // tensor-pointer offsets and never read again after this point.
-        ::posix_fadvise(self->fd_, 0, self->map_size_, POSIX_FADV_DONTNEED);
-
-        // Bilateral pinning (EXPECTATIONS.md §5(5)): register this
-        // primary with the host cache so that — either immediately
-        // (high demand at load time) or reactively (demand crosses
-        // threshold later via DemandUpdated) — a mirror copy is
-        // installed on the other NUMA node. The cache owns the
-        // mirror slot lifetime; the destructor below tells the cache
-        // to release it.
-        if (pool_hit && self->pinned_pool_ && self->pinned_numa_node_ >= 0) {
-            self->mirror_label_ = path.stem().string();
-            PinnedHostCache::instance().register_primary(
-                self->mirror_label_,
-                self->pinned_buffer_,
-                data_section_bytes,
-                self->pinned_numa_node_,
-                self->pinned_pool_,
-                /*source_id=*/self.get());
-        }
-    }
-    }  // end if (g_pin_model_cache)
-    else {
-        // DEFAULT (unpinned): do NOT keep the raw safetensors file resident. The
-        // model cache is the LOADED, post-math tensors (materialize_ready → our
-        // malloc, evicted only by the FileCache LRU — never the kernel), not the
-        // on-disk file. The mmap here is only a TRANSIENT read source used to
-        // build those tensors; materialize_ready FADV_DONTNEEDs each range right
-        // after consuming it, so the raw bytes never accumulate in RAM (no
-        // raw+converted double-cache, and the discarded parts — e.g. the embedded
-        // VAE when a standalone VAE override is configured — are never cached at
-        // all). data_section_ already points at the mmap (set above). Hint the
-        // kernel to read the data section ahead sequentially so the first
-        // (cold) materialize streams from disk instead of seeking.
-        ::madvise(self->map_, self->map_size_, MADV_WILLNEED);
-    }
+    // The mmap is a TRANSIENT read source, not a cache. The model cache is the
+    // LOADED, post-math tensors (materialize_ready -> our malloc, evicted only by
+    // the FileCache LRU, never by the kernel) — not the on-disk file.
+    // materialize_ready FADV_DONTNEEDs each range right after consuming it, so the
+    // raw bytes never accumulate in RAM: no raw+converted double-cache, and the
+    // discarded parts (e.g. the embedded VAE when a standalone override is
+    // configured) are never cached at all. data_section_ already points at the
+    // mmap (set above); hint sequential readahead so the first cold materialize
+    // streams from disk instead of seeking.
+    //
+    // The page-locked alternative to this — pin_model_cache: cudaHostAlloc the
+    // whole data section plus a bilateral NUMA mirror — has been REMOVED. It was
+    // off by default and had been for a long time, so all of it was dead code. It
+    // was also the wrong trade: a host memcpy runs at ~15 GB/s against a ~5.7 GB/s
+    // PCIe ceiling, so copying from pageable cache into a small pinned staging
+    // buffer is fully hidden by double-buffering. Pinning the whole cache bought
+    // no throughput while locking tens of GB away from the page cache and ZFS ARC
+    // that make the NEXT cold load fast. Pin the transfer WINDOW
+    // (PinnedStagingRing), never the cache.
+    ::madvise(self->map_, self->map_size_, MADV_WILLNEED);
 
     self->index_.reserve(header.size());
     for (auto it = header.begin(); it != header.end(); ++it) {
@@ -322,21 +192,6 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
 }
 
 SafetensorsFile::~SafetensorsFile() {
-    if (!mirror_label_.empty()) {
-        PinnedHostCache::instance().unregister_primary(mirror_label_, this);
-    }
-    if (pinned_buffer_) {
-        if (pinned_pool_) {
-            spdlog::debug("safetensors[{}]: releasing slot {} ({:.2f} GiB) back to pool",
-                          debug_name_, pinned_slot_id_,
-                          pinned_size_ / (1024.0 * 1024.0 * 1024.0));
-            pinned_pool_->release(PinnedSlotPool::Slot{
-                pinned_buffer_, pinned_size_, pinned_slot_id_,
-                pinned_numa_node_});
-        } else {
-            cudaFreeHost(pinned_buffer_);
-        }
-    }
     if (resident_buffer_) {
         std::free(resident_buffer_);
     }
@@ -362,7 +217,7 @@ void SafetensorsFile::prefetch_data() {
     // When the data already lives in an owned buffer (pinned / resident
     // pageable copy filled by pread at open), the bytes are already in RAM
     // — nothing to do.
-    if (pinned_buffer_ || resident_buffer_) return;
+    if (resident_buffer_) return;
     if (!data_section_ || map_size_ <= 8) return;
 
     // Compute data section size. data_section_ points 8+header_len bytes

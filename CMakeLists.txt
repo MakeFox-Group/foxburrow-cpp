@@ -157,7 +157,6 @@ add_library(foxburrow_core STATIC
     src/esrgan_common.cpp
     src/event_bus.cpp
     src/eviction_planner.cpp
-    src/pinned_host_cache.cpp
     src/gpu.cpp
     src/gpus.cpp
     src/model.cpp
@@ -224,7 +223,6 @@ add_library(foxburrow_core STATIC
     src/safetensors.cpp
     src/sdxl_checkpoint_loader.cpp
     src/weights.cpp
-    src/pinned_slot_pool.cpp
     src/pinned_staging.cpp
     src/block_prefetcher.cpp
     src/fp8_native.cpp

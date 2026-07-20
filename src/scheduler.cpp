@@ -8,7 +8,6 @@
 #include "foxburrow/broker.hpp"   // spec §7.9 keeper-lease protection
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
-#include "foxburrow/pinned_host_cache.hpp"
 #include "foxburrow/vram_registry.hpp"
 #include "foxburrow/work_queue.hpp"
 
@@ -80,21 +79,16 @@ double transfer_ms(int source_gpu, int target_gpu,
         const double bw = std::min(card_pcie_gbps(source_gpu), card_pcie_gbps(target_gpu));
         return kPerTransferFixedMs + gb * 1000.0 / bw;
     }
-    // Source is host pinned. Start from the target card's real topology bandwidth, then
-    // apply the cross-NUMA derate if the pinned copy sits on the wrong socket (the H→D
-    // must cross the inter-socket link).
-    double bw = card_pcie_gbps(target_gpu);
-    if (!source_label.empty()) {
-        const auto pin = PinnedHostCache::instance().pin_state(source_label);
-        using Pin = PinnedHostCache::Pin;
-        if (pin != Pin::None) {
-            const int target_node = target.cpu_numa_node();
-            const bool local = (pin == Pin::Both)
-                            || (pin == Pin::N0 && target_node == 0)
-                            || (pin == Pin::N1 && target_node == 1);
-            if (!local) bw *= (kCrossNumaGbps / kPcieGbps);   // cross-socket link derate
-        }
-    }
+    // Source is host memory. Use the target card's real topology bandwidth.
+    //
+    // The cross-NUMA derate that used to live here is gone along with the pinned
+    // host cache. It keyed off PinnedHostCache::pin_state(), which only ever
+    // reported anything when pin_model_cache installed bilateral NUMA mirrors —
+    // a path that was off by default and has now been removed. With no mirrors
+    // there is no "the pinned copy is on the wrong socket" case to model: H2D
+    // runs from pageable memory through the per-device PinnedStagingRing, whose
+    // buffers are allocated node-local to their own device.
+    const double bw = card_pcie_gbps(target_gpu);
     return kPerTransferFixedMs + gb * 1000.0 / bw;
 }
 

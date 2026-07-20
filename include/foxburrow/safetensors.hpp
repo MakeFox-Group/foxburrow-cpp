@@ -60,9 +60,6 @@ public:
     // the resident buffer (no conversion, no extra RAM). Thread-safe.
     const torch::Tensor& materialize_ready(std::string_view key, c10::ScalarType dtype);
 
-    // True when the data section lives in page-locked (pinned) host memory and
-    // can be DMA'd to a GPU directly without staging (legacy pin_model_cache).
-    bool is_pinned() const { return pinned_buffer_ != nullptr; }
 
     // Force all data-section bytes into RAM via one sequential read pass.
     // Default-open's MADV_WILLNEED is async (the kernel may or may not have
@@ -104,33 +101,13 @@ private:
     std::size_t map_size_ = 0;
     bool host_registered_ = false;
 
-    // When non-null, weights live in pinned host memory backed by a
-    // PinnedSlotPool slot (preferred — zero hostAlloc cost on hot path)
-    // or an ad-hoc cudaHostAlloc fallback. Tensors materialize() as
-    // views into this buffer; H→D copies become fast DMA from page-locked
-    // memory at full PCIe bandwidth.
-    void* pinned_buffer_ = nullptr;
-    std::size_t pinned_size_ = 0;
-    const std::byte* pinned_data_section_ = nullptr;
-    // Slot bookkeeping — release path needs the pool that owns the slot
-    // and the slot's id. pinned_pool_ == nullptr ⟹ ad-hoc cudaHostAlloc
-    // fallback (we own the buffer and must cudaFreeHost it ourselves).
-    class PinnedSlotPool* pinned_pool_ = nullptr;
-    int pinned_slot_id_ = -1;
-    int pinned_numa_node_ = -1;
-    // When non-empty, this file's primary is registered with
-    // PinnedHostCache under this label. Destructor calls
-    // PinnedHostCache::unregister_primary(label, this) to release
-    // any cache-owned mirror copy on the other NUMA node.
-    std::string mirror_label_;
     std::string debug_name_;
     std::filesystem::path source_path_;
 
-    // Resident pageable cache of the data section (default, pin_model_cache
-    // off). Filled once with a single pread() pass at open() so the bytes are
-    // actually in RAM — parsed once, never re-read — without page-locking. NULL
-    // when pinning is on (pinned_buffer_ holds the bytes instead) or on the
-    // legacy mmap-only path. Freed in the destructor.
+    // Resident pageable cache of the data section. Filled once with a single
+    // pread() pass at open() so the bytes are actually in RAM — parsed once,
+    // never re-read — without page-locking. NULL on the mmap-only path. Freed in
+    // the destructor.
     void* resident_buffer_ = nullptr;
     std::size_t resident_size_ = 0;
 
@@ -149,11 +126,5 @@ private:
     std::unordered_map<std::string, std::string> metadata_;
 };
 
-// Toggle whether loaded model data sections are copied into page-locked pinned
-// host buffers (legacy: max-bandwidth async DMA, but locks huge RAM and
-// serializes every cudaMalloc on cudaHostAlloc's driver lock) or left in their
-// mmap and copied H2D from pageable/ARC memory (default: no page-locking).
-// Set once at startup from [caches] pin_model_cache. Default OFF.
-void set_pin_model_cache(bool on);
 
 }  // namespace foxburrow

@@ -3,7 +3,6 @@
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_loader_gate.hpp"
-#include "foxburrow/pinned_slot_pool.hpp"
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/job.hpp"
@@ -1745,26 +1744,6 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // (EXPECTATIONS §17 line 169 + PLAN §4 Step 5 acceptance gate).
     {
         nlohmann::json pools = nlohmann::json::array();
-        auto append_pool = [&](const char* name, foxburrow::PinnedSlotPool* p) {
-            if (!p) return;
-            auto st = p->stats();
-            nlohmann::json e;
-            e["name"]              = name;
-            e["num_slots"]         = st.num_slots;
-            e["slot_bytes"]        = st.slot_bytes;
-            e["in_use"]            = st.in_use;
-            e["allocated"]         = st.allocated;
-            e["ad_hoc_outstanding"]= st.ad_hoc_outstanding;
-            nlohmann::json by_node = nlohmann::json::object();
-            for (const auto& [n, b] : st.in_use_by_node) {
-                by_node[std::to_string(n)] = b;
-            }
-            e["in_use_by_node"] = std::move(by_node);
-            pools.push_back(std::move(e));
-        };
-        append_pool("large",  foxburrow::global_large_pinned_pool());
-        append_pool("medium", foxburrow::global_medium_pinned_pool());
-        out["pinned_pool_stats"] = std::move(pools);
     }
 
     // Operator-level capability advertisement (the new system —
@@ -4365,27 +4344,6 @@ void handle_one_request(
                 // Pinned-slot pool stats — soak leak gate.
                 {
                     nlohmann::json pools = nlohmann::json::array();
-                    auto append_pool = [&](const char* name,
-                                           foxburrow::PinnedSlotPool* p) {
-                        if (!p) return;
-                        auto st = p->stats();
-                        nlohmann::json e;
-                        e["name"]              = name;
-                        e["num_slots"]         = st.num_slots;
-                        e["slot_bytes"]        = st.slot_bytes;
-                        e["in_use"]            = st.in_use;
-                        e["allocated"]         = st.allocated;
-                        e["ad_hoc_outstanding"]= st.ad_hoc_outstanding;
-                        nlohmann::json by_node = nlohmann::json::object();
-                        for (const auto& [n, b] : st.in_use_by_node) {
-                            by_node[std::to_string(n)] = b;
-                        }
-                        e["in_use_by_node"] = std::move(by_node);
-                        pools.push_back(std::move(e));
-                    };
-                    append_pool("large",  foxburrow::global_large_pinned_pool());
-                    append_pool("medium", foxburrow::global_medium_pinned_pool());
-                    out["pinned_pool_stats"] = std::move(pools);
                 }
 
                 if (!write_json(out)) break;

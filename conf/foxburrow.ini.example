@@ -97,9 +97,6 @@ materialise_threads = 0
 # models load (each grow pays one slot-sized cudaHostAlloc). Keeps startup
 # quick and host-RAM use proportional to demand instead of pinning the whole
 # budget upfront. 0 = warm the full budget (legacy). E.g. a 9-GPU box:
-# checkpoint_gib=300, pinned_warm_gib=32; a 2-GPU box: checkpoint_gib=60,
-# pinned_warm_gib=20.
-pinned_warm_gib = 24
 
 # Per-NUMA-node pinned cache caps. Bilateral pinning (see ARCHITECTURE.md
 # §2.6) holds hot models on BOTH NUMA nodes so the scheduler can pick the
@@ -107,13 +104,10 @@ pinned_warm_gib = 24
 # checkpoint+lora+vae budget on each node). The PinnedSlotPool already
 # distributes slots across nodes; the mirror-policy controller wires these
 # knobs when bilateral pinning lands (Step 1.G.b).
-# pinned_n0_gib = 0
-# pinned_n1_gib = 0
 
 # Demand threshold (decay-weighted requests per 5-min half-life from
 # DemandTracker) above which a model is mirrored to the second NUMA node.
 # Hysteresis: drop the mirror when demand drops below threshold/2.
-# mirror_demand_threshold = 3.0
 
 # -----------------------------------------------------------------------------
 # Per-card defaults. Each [GPU-...] section may override any key listed below.

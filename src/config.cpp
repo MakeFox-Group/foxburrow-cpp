@@ -557,14 +557,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.vae_gib        = get_or<int>(*s, "vae_gib",        c.caches.vae_gib);
         c.caches.sdxl_baked_evict_priority =
             get_or<double>(*s, "sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
-        c.caches.pinned_warm_gib = get_or<int>(*s, "pinned_warm_gib", c.caches.pinned_warm_gib);
-        c.caches.pin_model_cache = get_or<bool>(*s, "pin_model_cache", c.caches.pin_model_cache);
-        c.caches.pinned_free_watermark =
-            get_or<int>(*s, "pinned_free_watermark", c.caches.pinned_free_watermark);
-        c.caches.pinned_n0_gib  = get_or<int>(*s, "pinned_n0_gib",  c.caches.pinned_n0_gib);
-        c.caches.pinned_n1_gib  = get_or<int>(*s, "pinned_n1_gib",  c.caches.pinned_n1_gib);
-        c.caches.mirror_demand_threshold =
-            get_or<double>(*s, "mirror_demand_threshold", c.caches.mirror_demand_threshold);
         c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);
         c.caches.staging_buffer_mib = get_or<int>(*s, "staging_buffer_mib", c.caches.staging_buffer_mib);
         c.caches.max_parallel_loads = get_or<int>(*s, "max_parallel_loads", c.caches.max_parallel_loads);
@@ -576,9 +568,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.checkpoint_gib  = std::max(0, c.caches.checkpoint_gib);
         c.caches.lora_gib        = std::max(0, c.caches.lora_gib);
         c.caches.vae_gib         = std::max(0, c.caches.vae_gib);
-        c.caches.pinned_warm_gib = std::max(0, c.caches.pinned_warm_gib);
-        c.caches.pinned_n0_gib   = std::max(0, c.caches.pinned_n0_gib);
-        c.caches.pinned_n1_gib   = std::max(0, c.caches.pinned_n1_gib);
         c.caches.staging_buffer_mib = std::max(0, c.caches.staging_buffer_mib);
     }
 

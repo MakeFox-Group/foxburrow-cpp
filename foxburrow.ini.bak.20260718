@@ -1,0 +1,261 @@
+# =============================================================================
+# foxburrow-cpp daemon configuration
+#
+# Copy to ./foxburrow.ini (or pass --config <path>). The daemon refuses to
+# start until [server] enabled = true.
+#
+# Per-GPU sections are keyed by canonical CUDA UUID. Get yours from:
+#     nvidia-smi -L
+# e.g. "GPU 0: NVIDIA GeForce RTX 4070 SUPER (UUID: GPU-521d36e6-...)".
+# Only GPUs with a matching enabled section will be used.
+# =============================================================================
+
+[server]
+address = 0.0.0.0
+port    = 15888
+io_threads     = 4
+hasher_threads = 8
+
+# Master safety switch — flip to true after reviewing the rest of this file.
+enabled = true
+
+# Shared bearer token for the API. Accepted as `Authorization: Bearer <t>`
+# header or `?apikey=<t>` query. Empty = auth disabled (dev mode, warning).
+# api_token = TESTSECRET12345
+
+[dirs]
+checkpoints = /home/makefoxbot/dev/foxburrow-cpp/models/sdxl
+loras       = /home/makefoxbot/dev/foxburrow-cpp/models/loras
+zimage      = /home/makefoxbot/dev/foxburrow-cpp/models/zimage
+anima       = /home/makefoxbot/dev/foxburrow-cpp/models/anima
+upscalers   = /home/makefoxbot/dev/foxburrow-cpp/models/upscalers
+taggers     = /home/makefoxbot/dev/foxburrow-cpp/models/taggers
+bgremovers  = /home/makefoxbot/dev/foxburrow-cpp/models/bgremovers
+vlm         = /home/makefoxbot/dev/foxburrow-cpp/models/vlm
+vaes        = /home/makefoxbot/dev/foxburrow-cpp/models/vae
+
+# Per-family default VAE override. Each value is either a bare stem (looked up
+# in [dirs].vaes as "<name>.safetensors") or an absolute path. Override at
+# call time with ?vae=<name>; pass ?vae=embedded to force the checkpoint's
+# bundled VAE.
+[vae]
+sdxl   = sdxl-vae-fp16-fix
+# sd15   =
+# zimage =
+standalone_dtype = bf16
+embedded_dtype   = bf16
+
+[tokenizers]
+# CLIP-L + CLIP-G share this dir (vocab.json + merges.txt).
+# Also used by SD 1.5 when that pipeline lands.
+clip  = /home/makefoxbot/dev/foxburrow-cpp/assets/tokenizer
+# Qwen3 tokenizer (tokenizer.json) — used by Z-Image.
+qwen3 = /home/makefoxbot/dev/foxburrow-cpp/assets/qwen3_tokenizer
+
+[caches]
+# Pinned host RAM for safetensors files. Silver: 2 GPUs, less system RAM.
+# Warm ~20 GiB at startup (fast), grow on demand up to a 60 GiB checkpoint cap.
+checkpoint_gib  = 60
+pinned_warm_gib = 20
+lora_gib       =  4
+vae_gib        =  4
+max_parallel_loads = 2
+
+# Bilateral-pinning trigger.
+mirror_demand_threshold = 11.0
+
+# Pinned staging ring (H2D path; pin_model_cache off). Per-device buffers.
+staging_ring_count = 16
+staging_buffer_mib = 128
+
+# -----------------------------------------------------------------------------
+# Per-card defaults. Each [GPU-...] section may override.
+# -----------------------------------------------------------------------------
+[defaults]
+# Request batching: wait up to `batch_window_ms` for compatible peers, then
+# fire a single UNet pass with up to `batch_max` samples. 0/1 disables.
+batch_window_ms = 0
+batch_max       = 1
+
+# VAE tile-batched decode — pack this many tiles into one VAE forward.
+# Set per-card based on the bench in scripts/bench_tile.sh:
+#   Cards with large L2 (4070 SUPER+) gain nothing → keep 1.
+#   Cards with smaller L2 (4060 Ti, 3060) win ~1.5–1.7× → set to 4.
+vae_tile_batch  = 2
+
+# Bytes (MiB) reserved on each GPU for cuDNN convolution workspaces. The
+# autotuner picks fast algorithms that allocate temporary buffers; 256 MiB is
+# enough for typical SDXL/Z-Image conv stacks at fp16. Bump higher if you see
+# OOM in the forward pass on tight 8 GB cards.
+# (The daemon also measures CUDA context overhead at startup — no fudge factor
+# for that, it's a real number per GPU.)
+cudnn_workspace_mib = 256
+
+# Maximum image edge (in pixels) the daemon will accept / produce.
+max_input_edge  = 4096
+max_output_edge = 4096
+
+# DeepCache — SDXL UNet block-level feature caching (Ma et al. 2023, arxiv
+# 2312.00858). On steps where step_idx % interval != 0, the deep input
+# blocks + entire middle_block + inner output_blocks are skipped and a
+# cached feature from the previous full step is reused.
+#
+# OFF by default — flip the values below to opt in. Per-request override
+# via /generate?cache_interval=N&cache_branch=B&hires_cache_interval=N.
+#
+#   cache_interval        Base pass: 1 = off, 3 = balanced (~1.8×, indistinguishable
+#                         visually on subject; some background softening with branch=0).
+#   cache_branch_id       0 = aggressive (most skipping, biggest speedup, more quality risk)
+#                         1 = balanced — recommended for SDXL
+#                         2 = conservative (only mid_block skipped, ~no speedup)
+#   hires_cache_interval  Hires denoise pass: 1 = off. Hires tolerates caching MUCH
+#                         better than base (shorter denoise trajectory). Recommended
+#                         setting if you want hires-only caching: 5 (with branch=1) —
+#                         delivers ~1.8× on the hires pass with no perceptible loss.
+cache_interval       = 1
+cache_branch_id      = 1
+hires_cache_interval = 1
+
+# -----------------------------------------------------------------------------
+# Per-GPU operator + model gates.
+#
+# allow_ops / deny_ops — operator tags (or group aliases). Empty allow_ops
+#   means "allow everything". deny_ops is always applied after.
+#
+#   Op tags:
+#     clip_l_encode    CLIP-L text encode (SDXL + SD1.5)
+#     clip_g_encode    CLIP-G text encode (SDXL only)
+#     unet_sample      UNet denoise loop (base or hires — same op, different
+#                      inputs). Heaviest op on the card.
+#     vae_encode       image → latent (img2img init + hires-fix encode)
+#     vae_decode       latent → image (final decode + hires-fix base decode)
+#     esrgan           RealESRGAN tile-batched upscale
+#     bicubic          pure-tensor bicubic resize (cheap; usually a CPU op)
+#     tag              JTP tagger forward
+#     bgremove         BiRefNet background removal
+#     vlm_caption      JoyCaption / LLaVA caption forward
+#
+#   Op groups (expanded at load):
+#     generate  → clip_l_encode, clip_g_encode, unet_sample, vae_encode,
+#                  vae_decode, esrgan, bicubic
+#     upscale   → esrgan, bicubic
+#     vae       → vae_encode, vae_decode
+#     tag       → tag
+#     bgremove  → bgremove
+#     caption   → vlm_caption
+#
+# allow_models / deny_models — model labels (or group aliases).
+#   Listing a checkpoint label (e.g. `yiffymix_v61XL`) matches every
+#   sub-component (`.clip_l`, `.clip_g`, `.unet`, `.vae`). Use
+#   `<label>.<subkind>` syntax for sub-component-level control.
+#
+#   Model groups (expanded after registry scan):
+#     sdxl_checkpoints  every SDXL checkpoint discovered in [dirs].checkpoints
+#     sd15_checkpoints  every SD1.5 checkpoint
+#     zimage_components every Z-Image DiT/VAE/text-encoder file
+#     loras             every LoRA file
+#     upscalers         every upscaler (ESRGAN-family)
+#     taggers           every tagger
+#     bgremovers        every bgremover
+#     vlms              every VLM
+#     standalone_vaes   operator-override VAEs (sdxl-vae-fp16-fix, ...)
+#
+# Combined gate: an operator runs on a card iff
+#     (allow_ops empty OR op ∈ allow_ops) AND op ∉ deny_ops
+#   AND every model it needs satisfies the same condition for allow/deny_models.
+#
+# Both lists empty = no restriction (any op, any model, fit-check decides).
+# -----------------------------------------------------------------------------
+
+[anima]
+# Anima (Cosmos-Predict2-2B DiT) training-free speedups — all default-ON, all stack.
+# (Formerly ANIMA_* env vars.) See conf/foxburrow.ini.example for full docs.
+sage                     = true
+fp8                      = true
+cfg_interval             = true
+fbcache                  = true
+fbcache_threshold        = 0.15
+fbcache_warmup           = 4
+fbcache_max_consec_skips = 2
+fbcache_taylor_order     = 1
+
+# --- 4070 SUPER: runs SDXL/SD15/Z-Image. Flux2 blacklisted here — its    ---
+# --- 16 GB DiT + 8 GB Qwen3-8B leave almost no headroom on this card vs.  ---
+# --- the 5080 (same VRAM, faster). TAGGING is also disabled here: this is ---
+# --- the tighter 12 GB card, so the tagger (model + ~440 MiB forward      ---
+# --- workspace reservation) lives exclusively on the 5080. Route all      ---
+# --- Flux2 and tag jobs to the 5080.                                      ---
+[GPU-521d36e6-59d0-2c51-bd0b-5a2cecc2151f]
+# Operator display name — surfaced to clients via /status and WS messages.
+# Leave empty to fall back to the nvidia-reported model ("RTX 4070 SUPER").
+name         = 4070S-1
+enabled      = true
+# Unrestricted ops + models except the tagger (deny_ops below). Flux2 now runs
+# here too — its DiT streams blocks so it fits the 12 GB card (~16.5s vs ~9.9s
+# on the 5080); flux2 is no longer cap-denied. The scheduler prefers the 5080
+# when it has headroom.
+deny_capabilities =
+# Tagging DISABLED on this card: deny the `tag` op so every tag job routes to
+# the 5080. JTP-3 is NOT pinned here — it must not consume VRAM on the 12 GB
+# card or churn (load/evict/reload) against generation.
+deny_ops     = tag
+pinned       =
+# 4070 SUPER's 48 MB L2 already keeps VAE weights warm — batching wastes VRAM
+vae_tile_batch  = 2
+# Batching is a tiny win on this card; leave off unless queue depth >1 sustains
+batch_window_ms = 0
+batch_max       = 1
+max_output_edge = 4096
+
+# --- 5080: 16 GB Blackwell (sm_120). Biggest card in the fleet — hires-     ---
+# --- capable end-to-end. Pinned ESRGAN keeps the cross-card hires-fix       ---
+# --- handoff working: a 4070-originated base job hands the ESRGAN +         ---
+# --- VAE-encode burst over to this card during hires-fix, freeing cuda:0    ---
+# --- to keep CLIP/UNet warm. With 16 GB it can ALSO do the hires UNet       ---
+# --- pass natively when the scheduler routes there. ALL tagging lives here  ---
+# --- (the 4070 denies the tag op): JTP-3 is pinned so it stays resident,    ---
+# --- never churns, and the ~440 MiB forward-workspace reservation holds.    ---
+[GPU-67a63e58-0817-9a91-197d-4d63ab18409f]
+name         = 5080-1
+enabled      = true
+# JTP-3 tagger pinned: this is the only card that tags (4070 denies it), and
+# pinning keeps it VRAM-resident so it never load/evict/reload-churns against
+# generation. 16 GB has the headroom for the model + forward workspace.
+pinned       = JTP-3
+# Unrestricted ops + models (both empty = allow everything). The fit
+# check is the runtime gate, not a static cap.
+# Upscalers intentionally NOT pinned. Pinning x2plus saves a ~150ms
+# first-use load + warm engine, but the TRT scratch buffer (~1.15 GB)
+# stays resident the whole time — which squeezes VAE decode at hires
+# resolutions where cuDNN may want multi-GB conv workspace. The
+# eager-load on first request + the on-disk plan cache (sm_120 plan
+# already built at models/upscalers/trt_cache/) keep cold-load cost
+# under ~200ms, vs. a recurring 1.15 GB VRAM tax. (Tagger IS pinned — see
+# `pinned = JTP-3` above; upscalers are deliberately not.)
+# 5080's 64 MB L2 is still well below the ~160 MB VAE weight set, so the
+# tile-batched decode pays off (same bench shape as the 4060 Ti). Start at 4
+# and rebench (scripts/bench_tile.sh) if you suspect a different sweet spot.
+vae_tile_batch  = 2
+# Blackwell prioritizes single-stream throughput; queue-coalesced batching is
+# unlikely to net a measurable win like it did on the 4060 Ti. Keep off for
+# now — rebench if sustained queue depth >1 becomes the norm.
+batch_window_ms = 0
+batch_max       = 1
+# Plenty of VRAM headroom — default 256 MiB cuDNN workspace is fine.
+# (Don't crank without need; bigger workspace just means more pinned scratch.)
+# cudnn_workspace_mib = 256
+max_output_edge = 4096
+
+[scheduler]
+bake_backend = gpu
+# Stage force-escalation budget (ms): a stage that cannot place forces (evicts to run locally) at this
+# accrued wait. Aggressively low (12s) so a starving stage finishes WHERE IT ALREADY PREPPED instead of
+# waiting for the job-level SLA or being lease-cancelled. Watch for forced-placement OOM->JobFailed under
+# heavy saturation (forcing can queue onto a tight card); raise if that appears.
+urgency_premium_budget_ms = 12000
+urgency_free_budget_ms = 12000
+# Daemon stall watchdog (s): a job non-terminal for this long is force-failed (visible JobFailed). Kept at
+# 5 min — it must sit ABOVE the longest legitimate render (a 2048^2 hires runs ~4-5 min of real compute), or
+# it scythes working jobs. The fast path for genuine wedges is the 12s force + the liveness-renewed lease,
+# NOT this watchdog; this is only the last-resort backstop for a truly dead job.
+job_stall_deadline_seconds = 300

@@ -94,7 +94,7 @@ torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
 // handle ordering, and a sync here would defeat the whole overlap.
 // Async H→D from the safetensors file's host buffer.
 //
-// When the file's data section is page-LOCKED (pin_model_cache on), the
+// Historical note: when the data section was page-LOCKED, the
 // source pointer is a real pinned buffer and we issue a raw cudaMemcpyAsync.
 // The libtorch path (Tensor::copy_(non_blocking=true)) was silently degrading
 // to a SYNCHRONOUS memcpy because tensors made via at::from_blob over a
@@ -103,7 +103,7 @@ torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
 // cudaMemcpyAsync with the known-pinned pointer recovers the real async
 // behavior the BlockPrefetcher relies on.
 //
-// When the source is PAGEABLE (pin_model_cache OFF, the prod default), an
+// The source is always PAGEABLE now, so an
 // async H→D directly from that pointer is UNSAFE: a non-blocking copy from
 // pageable memory may be staged by the driver behind the host's back, and the
 // async copy can race the source if its pages are reused/unmapped → torn or
@@ -113,17 +113,17 @@ torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
 // Values are identical either way; only the pageable path's copy is made safe.
 static inline void async_h2d_pinned(void* dst_gpu, const void* src_host,
                                     std::size_t bytes, cudaStream_t stream,
-                                    bool src_is_pinned, int device_index)
+                                    int device_index)
 {
-    if (src_is_pinned) {
-        cudaError_t err = cudaMemcpyAsync(dst_gpu, src_host, bytes,
-                                          cudaMemcpyHostToDevice, stream);
-        TORCH_CHECK(err == cudaSuccess,
-                    "cudaMemcpyAsync H→D failed: ", cudaGetErrorString(err));
-        return;
-    }
-    // Pageable source: stage through the device's pinned ring (async + ordered
-    // on `stream`, per-chunk host memcpy is synchronous so the source is safe).
+    // Always stage through the device's pinned ring: async + ordered on `stream`,
+    // with a synchronous per-chunk host memcpy so the pageable source is safe to
+    // reuse immediately on return.
+    //
+    // The direct cudaMemcpyAsync-from-source fast path is gone with the pinned
+    // model cache. It required the safetensors data section to be page-locked,
+    // which only happened under pin_model_cache — off by default, now removed.
+    // Copying pageable -> pinned at ~15 GB/s is fully hidden behind a ~5.7 GB/s
+    // PCIe ceiling by the ring's double buffering, so this costs nothing.
     PinnedStagingRing::instance().copy_h2d(dst_gpu, src_host, bytes,
                                            stream, device_index);
 }
@@ -146,10 +146,6 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         dev_idx = src.device.index();
         raw_stream = at::cuda::getCurrentCUDAStream(dev_idx).stream();
     }
-    // Is the file's host data section page-locked? When OFF (prod default),
-    // async_h2d_pinned must NOT async-copy directly from the pageable source;
-    // it stages through the pinned ring instead.
-    const bool src_pinned = src.file && src.file->is_pinned();
 
     // Build a map: "self_attn.q_proj" → LinearImpl* so the fp8 native
     // path can poke fp8 storage into the unregistered members
@@ -210,7 +206,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                 at::TensorOptions().device(src.device).dtype(torch::kUInt8));
             if (raw_stream) {
                 async_h2d_pinned(u8_gpu.data_ptr(), entry->data,
-                                 entry->bytes, raw_stream, src_pinned, dev_idx);
+                                 entry->bytes, raw_stream, dev_idx);
             } else {
                 auto u8_cpu = src.file->materialize(file_key);
                 u8_gpu.copy_(u8_cpu, /*non_blocking=*/true);
@@ -222,7 +218,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                 at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
             if (raw_stream) {
                 async_h2d_pinned(scale_gpu.data_ptr(), scale_entry->data,
-                                 scale_entry->bytes, raw_stream, src_pinned, dev_idx);
+                                 scale_entry->bytes, raw_stream, dev_idx);
             } else {
                 auto scale_cpu = src.file->materialize(file_key + "_scale");
                 scale_gpu.copy_(scale_cpu, /*non_blocking=*/true);
@@ -309,7 +305,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                 // Raw async H→D from the pinned safetensors buffer (bypass the
                 // libtorch copy_ path that was forcing this synchronous).
                 async_h2d_pinned(fp8_gpu.data_ptr(), entry->data,
-                                 entry->bytes, raw_stream, src_pinned, dev_idx);
+                                 entry->bytes, raw_stream, dev_idx);
                 dst.data().copy_(
                     fp8_gpu.to(torch::kFloat32).mul_(scale).to(torch::kBFloat16),
                     /*non_blocking=*/true);
@@ -332,7 +328,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             // safetensors buffer. Skips libtorch's copy_ which goes sync
             // on from_blob sources.
             async_h2d_pinned(dst.data_ptr(), entry->data, entry->bytes,
-                             raw_stream, src_pinned, dev_idx);
+                             raw_stream, dev_idx);
         } else {
             // Cross-dtype: CPU convert (rare for Qwen3 norms/embeds), then
             // pinned-host stage so the GPU copy is genuinely async too.

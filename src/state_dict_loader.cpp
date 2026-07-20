@@ -65,20 +65,6 @@ void copy_one(
     const bool same_dtype =
         safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type();
 
-    if (weights.is_pinned() && same_dtype) {
-        // Legacy pinned cache: the bytes are already page-locked AND in the
-        // dest dtype, so DMA them straight from the pinned buffer — no staging,
-        // no extra copy.
-        if (auto err = cudaMemcpyAsync(dst.data_ptr(), entry->data, entry->bytes,
-                                       cudaMemcpyHostToDevice, stream.stream());
-            err != cudaSuccess)
-        {
-            throw std::runtime_error(
-                std::string("cudaMemcpyAsync(") + key + "): " + cudaGetErrorString(err));
-        }
-        stats.bytes_copied += entry->bytes;
-        return;
-    }
 
     // Default path: the load source is ALWAYS our malloc'd, dest-dtype cache
     // tensor (materialize_ready), built once from the transient mmap — for both

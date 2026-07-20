@@ -253,12 +253,6 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
         const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
         const bool same_dtype =
             safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type();
-        if (file_->is_pinned() && same_dtype) {
-            // Legacy pinned cache: bytes are page-locked + dest dtype → direct DMA.
-            cudaMemcpyAsync(dst.data_ptr(), entry->data, entry->bytes,
-                            cudaMemcpyHostToDevice, stream.stream());
-            continue;
-        }
         // Default path: source from our malloc'd, dest-dtype cache tensor
         // (materialize_ready) for BOTH convert and same-dtype, so the block
         // weights live in our LRU-controlled RAM (raw file never retained) and

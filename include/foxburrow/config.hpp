@@ -130,53 +130,7 @@ struct CachesConfig {
     // of more memory bandwidth use during the convert. 0 = auto
     // (min(8, hw_threads)). Range 1–64.
     int materialise_threads = 0;
-    // INITIAL pinned host RAM to pre-allocate at startup for the checkpoint
-    // (large) slot pool. The pool warms this much fast, then grows on demand up
-    // to checkpoint_gib as models load (each grow pays one slot-sized
-    // cudaHostAlloc). Keeps startup quick and host-RAM use proportional to
-    // actual demand instead of pre-pinning the whole budget. 0 = warm the full
-    // budget (legacy behavior). Aux (lora/vae) pools warm a small fixed initial.
-    int pinned_warm_gib = 24;
-
-    // Copy each loaded model's data section into a page-locked pinned host
-    // buffer for max-bandwidth async H2D DMA. DEFAULT FALSE: pinning the model
-    // cache locks up to checkpoint_gib of RAM (non-reclaimable — starves ZFS
-    // ARC and the whole OS), and every cudaHostAlloc (primary fill, NUMA
-    // mirror, or pool grow) serializes ALL cudaMalloc on the CUDA driver's
-    // allocation lock — freezing every GPU mid-generation. With it off, models
-    // stay in their mmap (ARC-backed) and H2D copies run from pageable memory:
-    // slightly lower per-copy bandwidth, but zero page-locking and zero driver-
-    // lock contention. When false, the pinned slot pools are not created at all.
-    bool pin_model_cache = false;
-
-    // Background grower watermark: the minimum number of free, already
-    // page-locked checkpoint slots the pool keeps ready PER NUMA node, refilled
-    // by a maintainer thread ahead of demand. This hides the ~0.5s/GiB
-    // cudaHostAlloc page-lock from the cold-load hot path (the `slot-acquire`
-    // stalls) without raising the ceiling — it only pre-pays slots already
-    // within checkpoint_gib. 0 = disabled (lazy grow on the hot path). 1–2 is
-    // plenty; higher just commits more RAM eagerly. Applies to both pools.
-    int pinned_free_watermark = 1;
-
-    // Per-NUMA-node pinned host cache cap. Bilateral pinning lets
-    // hot models sit on BOTH nodes so the scheduler doesn't have to
-    // choose between cross-NUMA H2D and a worse GPU; the per-node cap
-    // bounds the host-RAM cost. Defaults to 0 = "auto-derive at
-    // startup as half the legacy checkpoint+lora+vae budget on each
-    // node". Step 1.G surfaced the slot pool's NUMA awareness; the
-    // mirror-policy controller (PinnedHostCache) wires these knobs in
-    // the deferred 1.G.b commit.
-    int pinned_n0_gib  = 0;
-    int pinned_n1_gib  = 0;
-
-    // Mirror trigger threshold from DemandTracker (decay-weighted
-    // requests per 5-min half-life). When a model's demand crosses
-    // this, the PinnedHostCache adds a copy on the other NUMA node.
-    // Hysteresis: drop the mirror when demand drops below
-    // threshold / 2. Step 1.G.b will read this.
-    double mirror_demand_threshold = 3.0;
-
-    // Pinned staging ring (the Option-B H2D path, used when pin_model_cache is
+    // Pinned staging ring — the ONLY page-locked host memory in the process
     // off). A small, FIXED set of page-locked buffers PER DEVICE, cudaHostAlloc'd
     // once (lazily on first use of each card) and reused forever — the only
     // pinned host memory in the process. Cached models live in pageable RAM; a

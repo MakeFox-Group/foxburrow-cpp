@@ -369,7 +369,13 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
 
   float block_max_val = vllm::blockReduceMax(max_val);
   float block_min_val = vllm::blockReduceMin(min_val);
-  float block_sum_val;
+  // Zero-init: only the sub_mean instantiation runs the sum reduction below, but
+  // s_mean_val was computed from this unconditionally — an uninitialised read (UB)
+  // in the !sub_mean case. The value never reached the output (mean_val is only
+  // applied under `if constexpr (sub_mean)` in the requantise loop), so this is a
+  // correctness-neutral fix. The reduction itself must stay OUTSIDE the
+  // thread_id==0 guard: blockReduceSum is block-wide and every thread must call it.
+  float block_sum_val = 0.0f;
 
   if constexpr (sub_mean)
   {
@@ -378,15 +384,17 @@ __global__ void MeanScaleKernel(T *__restrict__ input, int8_t *__restrict__ outp
 
   if (thread_id == 0)
   {
-    s_mean_val = block_sum_val / fp8_padded_num_tokens;
-
     if constexpr (sub_mean)
     {
+      s_mean_val = block_sum_val / fp8_padded_num_tokens;
       s_amax_val = fmaxf(fabsf(block_max_val - s_mean_val), fabsf(block_min_val - s_mean_val));
       mean[batch_id * stride_bz_mean + head_id * stride_h_mean + d_id] = s_mean_val;
     }
     else
     {
+      // Defined-but-unused: the requantise loop reads s_mean_val into mean_val
+      // unconditionally, so it must not be left indeterminate.
+      s_mean_val = 0.0f;
       s_amax_val = fmaxf(fabsf(block_max_val), fabsf(block_min_val));
     }
 

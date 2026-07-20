@@ -122,7 +122,9 @@ std::filesystem::path g_ltx_dir = "models/ltx23";
 // fourth (the text projection).
 constexpr const char* kGemmaFile = "gemma_3_12B_it_fp8_scaled.safetensors";
 constexpr const char* kProjFile  = "ltx-2.3_text_projection_bf16.safetensors";
-constexpr const char* kTaeFile   = "taeltx2_3.safetensors";
+// The FULL decoder, not taeltx2_3 (that one is a preview stand-in and
+// shimmers frame to frame).
+constexpr const char* kTaeFile   = "LTX23_video_vae_bf16.safetensors";
 constexpr const char* kDitFile   =
     "ltx-2.3-22b-distilled-1.1_transformer_only_fp8_scaled.safetensors";
 
@@ -231,7 +233,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
 void LtxPipeline::unload_dit() { dit_ = LtxDiT{nullptr}; dit_lora_key_.clear(); }
 bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
-LtxTinyAE& LtxPipeline::load_tae() {
+LtxVideoVAE& LtxPipeline::load_tae() {
     // The decode needs only the latent, so the DiT goes first — otherwise the
     // clip allocation lands on a card still holding 13.9 GiB of weights.
     if (!tae_ && (dit_ || text_ || conn_)) {
@@ -239,12 +241,12 @@ LtxTinyAE& LtxPipeline::load_tae() {
     }
     if (!tae_) {
         auto tf = SafetensorsFile::open(g_ltx_dir / kTaeFile);
-        tae_ = LtxTinyAE();
+        tae_ = LtxVideoVAE();
         tae_->load(*tf, device_, dtype_);
     }
     return tae_;
 }
-void LtxPipeline::unload_tae() { tae_ = LtxTinyAE{nullptr}; }
+void LtxPipeline::unload_tae() { tae_ = LtxVideoVAE{nullptr}; }
 bool LtxPipeline::tae_loaded() const { return static_cast<bool>(tae_); }
 
 // ---- stages --------------------------------------------------------------
@@ -296,7 +298,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     auto gen = at::cuda::detail::createCUDAGenerator(device_.index());
     gen.set_current_seed(static_cast<uint64_t>(seed));
 
-    auto x5 = torch::randn({1, geo.lt, LtxTinyAEImpl::kLatentChannels, geo.lh, geo.lw}, gen,
+    auto x5 = torch::randn({1, geo.lt, LtxVideoVAEImpl::kLatentChannels, geo.lh, geo.lw}, gen,
                            torch::TensorOptions().device(device_).dtype(torch::kFloat32));
     auto tok = ltx_patchify(x5.to(dtype_));
     auto x = tok.tokens.to(torch::kFloat32);
@@ -315,7 +317,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     if (cond.defined() && cond.numel() > 0) {
         cond_tok = cond.to(device_).to(torch::kFloat32)
                        .permute({0, 1, 3, 4, 2})              // [1,1,lh,lw,128]
-                       .reshape({1, n0, LtxTinyAEImpl::kLatentChannels});
+                       .reshape({1, n0, LtxVideoVAEImpl::kLatentChannels});
         x.narrow(1, 0, n0).copy_(cond_tok);
     }
 

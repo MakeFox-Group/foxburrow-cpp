@@ -68,6 +68,17 @@ struct LtxVaeUpsampleImpl : torch::nn::Module {
 };
 TORCH_MODULE(LtxVaeUpsample);
 
+// Encoder counterpart: causal conv, space-to-depth, plus a grouped-mean skip.
+// The skip is NOT optional — add_exchange_cache adds it on the first (and for a
+// non-streaming decode, only) call.
+struct LtxVaeDownsampleImpl : torch::nn::Module {
+    LtxVaeDownsampleImpl(int64_t in_ch, int64_t out_ch, int64_t st, int64_t sh, int64_t sw);
+    torch::Tensor forward(const torch::Tensor& x);
+    torch::nn::Conv3d conv{nullptr};
+    int64_t st_, sh_, sw_, out_ch_, group_size_;
+};
+TORCH_MODULE(LtxVaeDownsample);
+
 class LtxVideoVAEImpl : public torch::nn::Module {
 public:
     LtxVideoVAEImpl();
@@ -76,6 +87,10 @@ public:
     //   -> pixels [B, 8T, 3, h*32, w*32] in [0,1]
     // The caller trims the temporal warm-up; see ltx_pipeline.
     torch::Tensor decode(const torch::Tensor& z);
+
+    // pixels [B,T,3,H,W] in [0,1] -> latent [B,ceil(T/8),128,H/32,W/32],
+    // NORMALISED (per_channel_statistics applied), i.e. the DiT's space.
+    torch::Tensor encode(const torch::Tensor& x);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
@@ -86,6 +101,8 @@ public:
 
 private:
     torch::nn::Conv3d conv_in{nullptr}, conv_out{nullptr};
+    torch::nn::Conv3d enc_conv_in{nullptr}, enc_conv_out{nullptr};
+    std::vector<std::pair<int, torch::nn::AnyModule>> enc_blocks_;
     // Flat, in checkpoint order, so up_blocks.<i> maps straight on.
     std::vector<std::pair<int, torch::nn::AnyModule>> blocks_;
     torch::Tensor mean_of_means_, std_of_means_;

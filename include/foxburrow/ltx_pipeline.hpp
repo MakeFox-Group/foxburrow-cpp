@@ -21,6 +21,7 @@
 #include "foxburrow/job_params.hpp"
 #include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/ltx_tae.hpp"
+#include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/pipeline.hpp"
@@ -136,7 +137,7 @@ public:
     LtxConnector&   load_conn();  void unload_conn();  bool conn_loaded()  const;
     LtxDiT&         load_dit(const GenerateParams& req);
     void unload_dit();  bool dit_loaded() const;
-    LtxTinyAE&      load_tae();   void unload_tae();   bool tae_loaded()   const;
+    LtxVideoVAE&    load_tae();   void unload_tae();   bool tae_loaded()   const;
 
     // Return freed blocks to the driver, not just to the caching allocator.
     void release_free_vram();
@@ -149,7 +150,7 @@ private:
     LtxTextEncoder text_{nullptr};
     LtxConnector   conn_{nullptr};
     LtxDiT         dit_{nullptr};
-    LtxTinyAE      tae_{nullptr};
+    LtxVideoVAE    tae_{nullptr};
     // The DiT is mutated by the at-output LoRA stack, so a LoRA'd DiT is a
     // DISTINCT residency identity — see the Wan decomposer's dit_label note.
     std::string    dit_lora_key_;

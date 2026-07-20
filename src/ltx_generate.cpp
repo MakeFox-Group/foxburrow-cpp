@@ -131,8 +131,8 @@ int ltx_generate(const LtxGenerateArgs& in) {
     // and doing it later would mean holding both.
     torch::Tensor cond;
     if (!a.image.empty()) {
-        auto tf = SafetensorsFile::open(dir / "taeltx2_3.safetensors");
-        LtxTinyAE tae;
+        auto tf = SafetensorsFile::open(dir / "LTX23_video_vae_bf16.safetensors");
+        LtxVideoVAE tae;
         tae->load(*tf, dev, dt);
         std::ifstream f(a.image, std::ios::binary);
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(f)),
@@ -141,7 +141,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
         if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
         if (hwc.size(0) != a.height || hwc.size(1) != a.width)
             hwc = lanczos_resize_u8(hwc, a.height, a.width);   // (h, w) — height first
-        // TAE range is [0,1], not [-1,1].
+        // encode() takes [0,1] and converts internally.
         auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
         cond = tae->encode(img.unsqueeze(0).unsqueeze(0).to(dev).to(dt))
                    .narrow(1, 0, 1).contiguous();

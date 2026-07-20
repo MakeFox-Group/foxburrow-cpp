@@ -108,6 +108,98 @@ const std::vector<BlockSpec>& decoder_spec() {
 }
 }  // namespace
 
+
+// ---------------------------------------------------------------------------
+LtxVaeDownsampleImpl::LtxVaeDownsampleImpl(int64_t in_ch, int64_t out_ch,
+                                           int64_t st, int64_t sh, int64_t sw)
+    : st_(st), sh_(sh), sw_(sw), out_ch_(out_ch) {
+    const int64_t prod = st * sh * sw;
+    group_size_ = in_ch * prod / out_ch;
+    // The conv emits out/prod channels; space-to-depth multiplies them back up.
+    conv = register_module("conv", conv3d_k3(in_ch, out_ch / prod));
+}
+
+// "b c (d p1) (h p2) (w p3) -> b (c p1 p2 p3) d h w"  — c slowest, p3 fastest.
+static torch::Tensor space_to_depth(const torch::Tensor& x,
+                                    int64_t st, int64_t sh, int64_t sw) {
+    const int64_t B = x.size(0), C = x.size(1);
+    const int64_t T = x.size(2) / st, H = x.size(3) / sh, W = x.size(4) / sw;
+    return x.view({B, C, T, st, H, sh, W, sw})
+            .permute({0, 1, 3, 5, 7, 2, 4, 6})               // b c p1 p2 p3 d h w
+            .reshape({B, C * st * sh * sw, T, H, W})
+            .contiguous();
+}
+
+torch::Tensor LtxVaeDownsampleImpl::forward(const torch::Tensor& x_in_raw) {
+    auto x = x_in_raw;
+    // Temporal causal pad for a stride-2 compression: duplicate the first frame.
+    if (st_ == 2) x = torch::cat({x.narrow(2, 0, 1), x}, 2);
+
+    // Skip: space-to-depth of the padded input, averaged down in groups.
+    auto skip = space_to_depth(x, st_, sh_, sw_);
+    const int64_t B = skip.size(0);
+    skip = skip.view({B, out_ch_, group_size_, skip.size(2), skip.size(3), skip.size(4)})
+               .mean(2);
+
+    auto y = space_to_depth(causal_conv(conv, x), st_, sh_, sw_);
+
+    // add_exchange_cache with no prior cache is dest.add_(body), aligned from
+    // the front and truncated to y's temporal length.
+    const int64_t n = std::min(y.size(2), skip.size(2));
+    y.narrow(2, 0, n).add_(skip.narrow(2, 0, n));
+    return y;
+}
+
+namespace {
+// Encoder blocks, checkpoint order; mirrors decoder_spec().
+const std::vector<BlockSpec>& encoder_spec() {
+    static const std::vector<BlockSpec> spec = {
+        {4,  128, 0, 0, 0, 0, 0},              // 0: res x4 @128
+        {0, 0,  128,  256, 1, 2, 2},           // 1: compress_space -> 256
+        {6,  256, 0, 0, 0, 0, 0},              // 2
+        {0, 0,  256,  512, 2, 1, 1},           // 3: compress_time  -> 512
+        {4,  512, 0, 0, 0, 0, 0},              // 4
+        {0, 0,  512, 1024, 2, 2, 2},           // 5: compress_all/2 -> 1024
+        {2, 1024, 0, 0, 0, 0, 0},              // 6
+        {0, 0, 1024, 1024, 2, 2, 2},           // 7: compress_all/1 -> 1024
+        {2, 1024, 0, 0, 0, 0, 0},              // 8
+    };
+    return spec;
+}
+}  // namespace
+
+torch::Tensor LtxVideoVAEImpl::encode(const torch::Tensor& px) {
+    torch::NoGradGuard ng;
+    TORCH_CHECK(px.dim() == 5, "ltx-vae encode: expected [B,T,3,H,W]");
+
+    // [0,1] -> [-1,1], then [B,T,3,H,W] -> [B,3,T,H,W].
+    auto x = (px.to(torch::kFloat32) * 2.0f - 1.0f).to(px.scalar_type())
+                 .permute({0, 2, 1, 3, 4}).contiguous();
+
+    // patchify: RGB -> 48 channels by space-to-depth of 4 in H and W. Mirrors
+    // unpatchify, so h maps to the FASTEST channel index.
+    const int64_t B = x.size(0), T = x.size(2), H = x.size(3), W = x.size(4);
+    x = x.view({B, 3, T, H / kPatch, kPatch, W / kPatch, kPatch})   // b c d h q w r
+         .permute({0, 1, 6, 4, 2, 3, 5})                            // b c r q d h w
+         .reshape({B, 3 * kPatch * kPatch, T, H / kPatch, W / kPatch})
+         .contiguous();
+
+    x = causal_conv(enc_conv_in, x);
+    for (auto& [idx, m] : enc_blocks_) { (void)idx; x = m.forward<torch::Tensor>(x); }
+    x = causal_conv(enc_conv_out, torch::silu(pixel_norm(x)));      // [B,129,T,h,w]
+
+    // latent_log_var "uniform": 128 means + 1 shared logvar. Only means are used.
+    auto means = x.narrow(1, 0, kLatentChannels);
+
+    // Into the DiT's NORMALISED space.
+    if (mean_of_means_.defined()) {
+        auto m = mean_of_means_.view({1, -1, 1, 1, 1}).to(means.options());
+        auto s = std_of_means_.view({1, -1, 1, 1, 1}).to(means.options());
+        means = (means - m) / s;
+    }
+    return means.permute({0, 2, 1, 3, 4}).contiguous();             // [B,T,128,h,w]
+}
+
 LtxVideoVAEImpl::LtxVideoVAEImpl() {
     conv_in  = register_module("conv_in",  conv3d_k3(kLatentChannels, 1024));
     int i = 0;
@@ -127,6 +219,25 @@ LtxVideoVAEImpl::LtxVideoVAEImpl() {
     }
     // 48 = 3 * patch^2; the pixel-unshuffle to RGB happens after this conv.
     conv_out = register_module("conv_out", conv3d_k3(128, 3 * kPatch * kPatch));
+
+    enc_conv_in = register_module("enc_conv_in", conv3d_k3(3 * kPatch * kPatch, 128));
+    int j = 0;
+    for (const auto& b : encoder_spec()) {
+        if (b.res > 0) {
+            for (int r = 0; r < b.res; ++r) {
+                auto m = LtxVaeResBlock(b.ch);
+                register_module("e" + std::to_string(j) + "_r" + std::to_string(r), m);
+                enc_blocks_.emplace_back(j, torch::nn::AnyModule(m));
+            }
+        } else {
+            auto m = LtxVaeDownsample(b.up_in, b.up_out, b.st, b.sh, b.sw);
+            register_module("e" + std::to_string(j) + "_dn", m);
+            enc_blocks_.emplace_back(j, torch::nn::AnyModule(m));
+        }
+        ++j;
+    }
+    // 129 = 128 latent means + 1 uniform log-variance.
+    enc_conv_out = register_module("enc_conv_out", conv3d_k3(1024, kLatentChannels + 1));
 }
 
 torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
@@ -196,6 +307,20 @@ void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::Scalar
             put_conv(rb->conv2, p + ".res_blocks." + std::to_string(r) + ".conv2.conv");
         } else if (auto* ub = m.ptr()->as<LtxVaeUpsampleImpl>()) {
             put_conv(ub->conv, p + ".conv.conv");
+        }
+    }
+
+    put_conv(enc_conv_in,  "encoder.conv_in.conv");
+    put_conv(enc_conv_out, "encoder.conv_out.conv");
+    std::vector<int> eres_seen(encoder_spec().size(), 0);
+    for (auto& [idx, m] : enc_blocks_) {
+        const std::string p = "encoder.down_blocks." + std::to_string(idx);
+        if (auto* rb = m.ptr()->as<LtxVaeResBlockImpl>()) {
+            const int r = eres_seen[static_cast<std::size_t>(idx)]++;
+            put_conv(rb->conv1, p + ".res_blocks." + std::to_string(r) + ".conv1.conv");
+            put_conv(rb->conv2, p + ".res_blocks." + std::to_string(r) + ".conv2.conv");
+        } else if (auto* db = m.ptr()->as<LtxVaeDownsampleImpl>()) {
+            put_conv(db->conv, p + ".conv.conv");
         }
     }
 

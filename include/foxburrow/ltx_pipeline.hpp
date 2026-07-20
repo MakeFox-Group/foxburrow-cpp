@@ -116,8 +116,16 @@ public:
     torch::Tensor stage_text_encode(const GenerateParams& req);   // -> [1,T,4096]
     torch::Tensor stage_connect(const GenerateParams& req,
                                 const torch::Tensor& ctx);        // -> [1,T,4096]
+    // I2V ONLY. TAE-encodes req.init_image into the single clean conditioning
+    // latent frame [1,1,128,lh,lw]. An INDEPENDENT DAG root — it reads the
+    // request's image, not the text context, so it runs in parallel with the
+    // text encode and on a TAE-warm card rather than the Gemma-warm one.
+    torch::Tensor stage_image_encode(const GenerateParams& req, const Geometry& geo);
+
+    // `cond` is the [1,1,128,lh,lw] conditioning frame, or undefined for T2V.
     torch::Tensor stage_dit_sample(const GenerateParams& req, const Geometry& geo,
-                                   const torch::Tensor& ctx);     // -> latent
+                                   const torch::Tensor& ctx,
+                                   const torch::Tensor& cond = {});   // -> latent
     torch::Tensor stage_vae_decode(const GenerateParams& req, const Geometry& geo,
                                    const torch::Tensor& latent);  // -> [t,3,H,W] in [0,1]
     std::vector<std::uint8_t> stage_encode_video(const Geometry& geo,

@@ -2205,6 +2205,7 @@ private:
 // ============================================================================
 
 constexpr int kSlotLtxCtx    = 0;   // ltx_text_encode / ltx_connect output
+constexpr int kSlotLtxCond   = 0;   // ltx_image_encode output (I2V only)
 constexpr int kSlotLtxLatent = 0;   // ltx_dit_sample output
 constexpr int kSlotLtxClip   = 0;   // ltx_vae_decode output ([t,3,H,W] in [0,1])
 
@@ -2276,16 +2277,49 @@ public:
     }
 };
 
+// I2V ONLY. TAE-encodes the reference image into the single clean conditioning
+// latent frame. An INDEPENDENT DAG root: it needs nothing from the text encode
+// and runs in PARALLEL with it — and, being TAE-resident (0.1 GiB) rather than
+// Gemma-resident (10.9), happily on a DIFFERENT card.
+class LtxImageEncodeStage : public Stage {
+public:
+    LtxImageEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                        int consumers, foxburrow::LtxPipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_output({kSlotLtxCond, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    bool retriable() const override { return true; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // ONE pixel frame through the encoder — scales with image AREA alone,
+        // unlike every other LTX stage, which scale with area x frames.
+        return vram_coeff::kLtxTaeBytes
+             + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height) * 64ull;
+    }
+    void run(Gpu& g, foxburrow::StageBus& bus) override {
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        bus.publish(id(), kSlotLtxCond, pipe->stage_image_encode(req, geo_), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::LtxPipeline::Geometry geo_;
+};
+
 // The denoise loop — the pixel-bound stage the per-card ceiling is really
 // gating on.
 class LtxDitSampleStage : public Stage {
 public:
     LtxDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
-                      OutputRef ctx, int consumers,
+                      OutputRef ctx, std::optional<OutputRef> cond, int consumers,
                       foxburrow::LtxPipeline::Geometry geo)
-        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo),
+          has_cond_(cond.has_value())
     {
         declare_input(ctx);
+        if (cond) declare_input(*cond);          // input 1, I2V only
         declare_output({kSlotLtxLatent, consumers});
     }
     StageRole role() const override { return StageRole::Denoise; }
@@ -2303,13 +2337,15 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(g, req);
-        auto ctx = take_or_cached(bus, 0, g.device());
+        auto ctx  = take_or_cached(bus, 0, g.device());
+        auto cond = has_cond_ ? take_or_cached(bus, 1, g.device()) : torch::Tensor();
         bus.publish(id(), kSlotLtxLatent,
-                    pipe->stage_dit_sample(req, geo_, ctx), g.device());
+                    pipe->stage_dit_sample(req, geo_, ctx, cond), g.device());
         set_state(StageState::Done);
     }
 private:
     foxburrow::LtxPipeline::Geometry geo_;
+    bool has_cond_ = false;
 };
 
 class LtxVaeDecodeStage : public Stage {
@@ -2401,14 +2437,23 @@ LtxStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
         return static_cast<int>(stages.size()) - 1;
     };
 
+    const bool i2v = !g.params().init_image.empty();
+
     const int te = push(std::make_shared<LtxTextEncodeStage>(
         jid, "ltx_text_encode", g.sched_class(), mk(ModelSubkind::LtxGemma), 1));
+
+    std::optional<OutputRef> cond_ref;
+    if (i2v) {
+        const int ie = push(std::make_shared<LtxImageEncodeStage>(
+            jid, "ltx_image_encode", g.sched_class(), mk(ModelSubkind::LtxTae), 1, geo));
+        cond_ref = OutputRef{ie, kSlotLtxCond};
+    }
     const int cn = push(std::make_shared<LtxConnectStage>(
         jid, "ltx_connect", g.sched_class(), mk(ModelSubkind::LtxConnector),
         OutputRef{te, kSlotLtxCtx}, 1));
     const int dit = push(std::make_shared<LtxDitSampleStage>(
         jid, "ltx_dit_sample", g.sched_class(), mk_dit(),
-        OutputRef{cn, kSlotLtxCtx}, 1, geo));
+        OutputRef{cn, kSlotLtxCtx}, cond_ref, 1, geo));
     const int vae = push(std::make_shared<LtxVaeDecodeStage>(
         jid, "ltx_vae_decode", g.sched_class(), mk(ModelSubkind::LtxTae),
         OutputRef{dit, kSlotLtxLatent}, 1, geo));

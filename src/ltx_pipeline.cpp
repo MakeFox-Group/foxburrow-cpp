@@ -2,6 +2,9 @@
 
 #include "foxburrow/video_encoder.hpp"
 
+#include "foxburrow/image_io.hpp"
+#include "foxburrow/image_ops.hpp"
+
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -256,8 +259,35 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     return load_conn()->forward(ctx.to(device_));
 }
 
+torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const Geometry& geo) {
+    torch::NoGradGuard ng;
+    if (req.init_image.empty())
+        throw std::logic_error("ltx_image_encode: no init image (T2V DAGs must not emit this stage)");
+
+    auto hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);   // [H,W,C] u8
+    if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
+    if (hwc.size(0) != geo.height || hwc.size(1) != geo.width)
+        // (new_h, new_w) — HEIGHT FIRST. Passing (width, height) here silently
+        // transposes the init image and the sampler then dies on a latent shape
+        // mismatch; it only shows up when the image does not already match the
+        // requested geometry.
+        hwc = lanczos_resize_u8(hwc, geo.height, geo.width);
+
+    // The TAE works in [0,1], NOT [-1,1] — see ltx_tae.hpp. Feeding [-1,1] here
+    // does not fail, it just encodes a washed-out frame.
+    auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);      // [3,H,W]
+
+    auto& tae = load_tae();
+    // [1,T,3,H,W]: encode() repeat-pads T up to a multiple of 8, so one frame in
+    // gives exactly one latent frame out.
+    auto x = img.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_);
+    auto lat = tae->encode(x);                                               // [1,1,128,lh,lw]
+    return lat.narrow(1, 0, 1).contiguous();
+}
+
 torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geometry& geo,
-                                            const torch::Tensor& ctx) {
+                                            const torch::Tensor& ctx,
+                                            const torch::Tensor& cond) {
     torch::NoGradGuard ng;
     auto& dit = load_dit(req);
 
@@ -273,11 +303,28 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
 
     const auto sigmas = ltx_sigmas(req.steps, geo.tokens());
     auto c = ctx.to(device_).to(dtype_);
+
+    // I2V: the conditioning frame is latent frame 0, and token order is t-major,
+    // so it occupies the FIRST lh*lw tokens. Those tokens are held at the clean
+    // value across every step — the same "frame 0 overwritten every step at
+    // timestep 0" trick WanPipeline uses, and for the same reason: this is a T2V
+    // architecture (in_channels == out_channels == 128), so there is no channel
+    // concat to feed conditioning through.
+    const int64_t n0 = geo.lh * geo.lw;
+    torch::Tensor cond_tok;
+    if (cond.defined() && cond.numel() > 0) {
+        cond_tok = cond.to(device_).to(torch::kFloat32)
+                       .permute({0, 1, 3, 4, 2})              // [1,1,lh,lw,128]
+                       .reshape({1, n0, LtxTinyAEImpl::kLatentChannels});
+        x.narrow(1, 0, n0).copy_(cond_tok);
+    }
+
     for (int i = 0; i < req.steps; ++i) {
         auto v = dit->forward(x.to(dtype_), c, sigmas[static_cast<std::size_t>(i)],
                               tok.pos, static_cast<double>(geo.fps)).to(torch::kFloat32);
         x = x + v * (sigmas[static_cast<std::size_t>(i) + 1] -
                      sigmas[static_cast<std::size_t>(i)]);
+        if (cond_tok.defined()) x.narrow(1, 0, n0).copy_(cond_tok);
     }
     return ltx_unpatchify(x.to(dtype_), geo.lt, geo.lh, geo.lw);
 }

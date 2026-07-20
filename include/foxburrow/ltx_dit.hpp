@@ -127,6 +127,11 @@ public:
     torch::Tensor forward(const torch::Tensor& context);
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
+    // Single-block entry point, for the numerical diff against ComfyUI.
+    torch::Tensor block0_forward(const torch::Tensor& x, const torch::Tensor& ctx,
+                                 const torch::Tensor& ts, const torch::Tensor& pts,
+                                 const std::vector<torch::Tensor>& pe);
+
 private:
     LtxDiTConfig cfg_;
     std::vector<LtxConnBlock> blocks_;
@@ -155,6 +160,11 @@ public:
                           int64_t cond_tokens = 0);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+
+    // Single-block entry point, for the numerical diff against ComfyUI.
+    torch::Tensor block0_forward(const torch::Tensor& x, const torch::Tensor& ctx,
+                                 const torch::Tensor& ts, const torch::Tensor& pts,
+                                 const std::vector<torch::Tensor>& pe);
 
     // Attach a LoRA. Returns the number of linears that matched.
     //
@@ -198,5 +208,7 @@ inline int ltx_apply_lora(LtxDiTImpl& dit, SafetensorsFile& f, float scale,
 }
 
 int ltx_dit_selftest(const std::string& ckpt, int device_index, int tokens);
+int ltx_block_check(const std::string& ckpt, const std::string& dir, int device_index);
+int ltx_rope_dump(int64_t T, int64_t h, int64_t w, double fps, const std::string& out);
 
 }  // namespace foxburrow

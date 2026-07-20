@@ -11,6 +11,8 @@
 #include <cstring>
 #include <optional>
 #include <unordered_map>
+#include <cstdio>
+#include <fstream>
 #include <regex>
 
 namespace foxburrow {
@@ -73,8 +75,11 @@ void LtxAttentionImpl::reset() {
 torch::Tensor LtxAttentionImpl::forward(const torch::Tensor& x, const torch::Tensor& context,
                                         const std::vector<torch::Tensor>& pe) {
     const auto& ctx = context.defined() ? context : x;
-    auto q = rms_norm_w(to_q->forward(x),   q_norm_w, eps_);
-    auto k = rms_norm_w(to_k->forward(ctx), k_norm_w, eps_);
+    // q/k norm eps is 1e-5, NOT the block's 1e-6 — CrossAttention constructs
+    // its RMSNorms with eps=1e-5 (av_model.py -> model.py CrossAttention).
+    // Normalisation is over the FULL inner dim (4096), before the head split.
+    auto q = rms_norm_w(to_q->forward(x),   q_norm_w, 1e-5);
+    auto k = rms_norm_w(to_k->forward(ctx), k_norm_w, 1e-5);
     auto v = to_v->forward(ctx);
 
     if (pe.size() == 2 && pe[0].defined()) {
@@ -596,6 +601,13 @@ std::optional<std::string> find_up(SafetensorsFile& f, const std::string& base) 
 
 }  // namespace
 
+torch::Tensor LtxDiTImpl::block0_forward(const torch::Tensor& x, const torch::Tensor& ctx,
+                                         const torch::Tensor& ts, const torch::Tensor& pts,
+                                         const std::vector<torch::Tensor>& pe) {
+    blocks_[0]->cond_tokens_ = 0;
+    return blocks_[0]->forward(x, ctx, ts, pts, pe);
+}
+
 int LtxDiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device,
                            c10::ScalarType dtype) {
     torch::NoGradGuard ng;
@@ -657,6 +669,94 @@ int LtxDiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device
     if (applied == 0)
         spdlog::warn("[ltx-dit] LoRA matched NOTHING — check the key convention");
     return applied;
+}
+
+
+// Dump the rotary tables for a given latent geometry so they can be diffed
+// against ComfyUI's own generate_freqs/split_freqs_cis output. The DiT is the
+// one component never checked numerically; RoPE is the part of it most easily
+// got wrong by hand, and a temporal error there reads as inter-frame jitter.
+
+// Run transformer_blocks.0 on inputs produced by ComfyUI's own
+// BasicAVTransformerBlock and diff the outputs. This is the audit the DiT never
+// had: every other component was checked numerically, the DiT only ever got
+// "output is finite and the picture looks plausible".
+int ltx_block_check(const std::string& ckpt, const std::string& dir, int device_index) {
+    torch::NoGradGuard ng;
+    const torch::Device dev(torch::kCUDA, device_index);
+    c10::cuda::CUDAGuard guard(device_index);
+
+    auto rd = [&](const std::string& name, std::vector<int64_t> shape) {
+        std::ifstream f(dir + "/blk_" + name + ".bin", std::ios::binary);
+        int64_t n = 1; for (auto d : shape) n *= d;
+        std::vector<float> buf(static_cast<size_t>(n));
+        f.read(reinterpret_cast<char*>(buf.data()), n * 4);
+        return torch::from_blob(buf.data(), shape, torch::kFloat32).clone().to(dev);
+    };
+
+    auto f = SafetensorsFile::open(ckpt);
+    auto cfg = LtxDiTImpl::config_from(*f);
+    // ONE block: 48 of them in fp32 is ~28 GiB. The loader keys off num_layers,
+    // so this both builds and loads exactly transformer_blocks.0.
+    cfg.num_layers  = 1;
+    cfg.conn_layers = 0;
+    // fp32 so the comparison measures MATH, not bf16/fp8 rounding.
+    LtxDiT dit(cfg);
+    dit->load(*f, dev, torch::kFloat32);
+
+    const int64_t L = 64;
+    auto x    = rd("vx",  {1, L, 4096});
+    auto ctx  = rd("ctx", {1, 128, 4096});
+    auto ts   = rd("vts", {1, 1, 9 * 4096});
+    auto pts  = rd("pts", {1, 1, 2 * 4096});
+    auto cos  = rd("cos", {1, 32, L, 64}).select(0, 0).contiguous();
+    auto sin  = rd("sin", {1, 32, L, 64}).select(0, 0).contiguous();
+    auto want = rd("out", {1, L, 4096});
+
+    auto got = dit->block0_forward(x, ctx, ts, pts, {cos, sin});
+
+    auto a = got.to(torch::kFloat32).flatten(), b = want.flatten();
+    const double cosine = (a.dot(b) / (a.norm() * b.norm() + 1e-12)).item<double>();
+    const double rel    = ((a - b).norm() / (b.norm() + 1e-12)).item<double>();
+    const double mx     = (a - b).abs().max().item<double>();
+    spdlog::info("[ltx-block] mine mean {:.5f} std {:.5f} | ref mean {:.5f} std {:.5f}",
+                 a.mean().item<float>(), a.std().item<float>(),
+                 b.mean().item<float>(), b.std().item<float>());
+    spdlog::info("[ltx-block] cosine {:.8f}  rel {:.6f}  max|diff| {:.6f}", cosine, rel, mx);
+    const bool pass = cosine > 0.9999 && rel < 0.01;
+    spdlog::info("[ltx-block] {}", pass ? "MATCH" : "MISMATCH");
+    return pass ? 0 : 1;
+}
+
+int ltx_rope_dump(int64_t T, int64_t h, int64_t w, double fps, const std::string& out) {
+    torch::NoGradGuard ng;
+    const torch::Device dev(torch::kCPU);
+    auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+    auto ti = torch::arange(T, opt).view({T,1,1}).expand({T,h,w}).reshape({-1});
+    auto hi = torch::arange(h, opt).view({1,h,1}).expand({T,h,w}).reshape({-1});
+    auto wi = torch::arange(w, opt).view({1,1,w}).expand({T,h,w}).reshape({-1});
+    auto pos = torch::stack({ti,hi,wi}, 0);
+
+    auto frac = ltx_fractional_coords(pos, fps, dev);
+    auto pe = ltx_split_rope(frac, 4096, 32, 10000.0, dev, torch::kFloat32);
+
+    auto wr = [&](const torch::Tensor& t, const std::string& name) {
+        auto c = t.to(torch::kFloat32).contiguous().cpu();
+        std::FILE* f = std::fopen((out + "." + name).c_str(), "wb");
+        std::fwrite(c.data_ptr<float>(), sizeof(float), (size_t)c.numel(), f);
+        std::fclose(f);
+        spdlog::info("[ltx-rope] {} [{},{},{}] -> {}.{}", name,
+                     c.size(0), c.size(1), c.size(2), out, name);
+    };
+    wr(pe[0], "cos"); wr(pe[1], "sin");
+    auto fc = frac.to(torch::kFloat32).contiguous().cpu();
+    std::FILE* f = std::fopen((out + ".frac").c_str(), "wb");
+    std::fwrite(fc.data_ptr<float>(), sizeof(float), (size_t)fc.numel(), f);
+    std::fclose(f);
+    spdlog::info("[ltx-rope] frac [{},{}] first t={:.6f} y={:.6f} x={:.6f}",
+                 fc.size(0), fc.size(1), fc[0][0].item<float>(),
+                 fc[0][1].item<float>(), fc[0][2].item<float>());
+    return 0;
 }
 
 int ltx_dit_selftest(const std::string& ckpt, int device_index, int tokens) {

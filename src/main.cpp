@@ -334,6 +334,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --ltx-block-check <ckpt> <dir> [device]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--ltx-block-check") continue;
+        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
+        return foxburrow::ltx_block_check(sv(1,""), sv(2,""),
+                                          (i+3<argc)?std::atoi(argv[i+3]):0);
+    }
+
+    // --ltx-rope-dump T h w fps out
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--ltx-rope-dump") continue;
+        auto iv = [&](int k, int d) { return (i + k < argc) ? std::atoi(argv[i + k]) : d; };
+        return foxburrow::ltx_rope_dump(iv(1,4), iv(2,15), iv(3,22),
+                                        (i+4<argc)?std::atof(argv[i+4]):15.0,
+                                        (i+5<argc)?argv[i+5]:"rope");
+    }
+
     // --ltx-dit-selftest <ckpt> [device tokens]
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) != "--ltx-dit-selftest") continue;

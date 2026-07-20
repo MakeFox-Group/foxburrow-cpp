@@ -756,7 +756,19 @@ constexpr double kActBytesPerLatentPx   = 1.711e6;
 // 2-tile split is comfortable. Tiling redundancy is pure wasted compute, so an
 // inflated factor here is not "free safety" — it costs wall-clock on every decode.
 constexpr double kReservationFactorUntiled = 1.75;
-constexpr double kReservationFactorTiled   = 1.6;
+// The TILED factor must err HIGH, like the untiled one. Measured at
+// 1280x704x61f with a 1x2 split: predicted +8.75 GiB against an actual +10.53
+// GiB — 20% UNDER. An admission gate that under-predicts is wrong in the only
+// direction that matters; it is precisely how the original over-admission OOMs
+// happened. 1.6 -> 2.05 puts the same geometry at ~+11.2 GiB predicted, above
+// the measured peak with a little margin.
+//
+// Why tiled needs a BIGGER factor than untiled, counter-intuitively: the tiled
+// path holds a full-clip blend accumulator alongside the per-tile working set,
+// and emptyCache() between tiles leaves the allocator repeatedly re-growing, so
+// the driver-side high-water mark runs further above the live bytes than it does
+// for one continuous untiled pass.
+constexpr double kReservationFactorTiled   = 2.05;
 
 // Full-clip fp32 accumulator the tiled path blends into: 3 channels x T_px
 // pixel frames x 256 pixels per latent sample x 4 bytes.

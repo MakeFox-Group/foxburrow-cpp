@@ -37,6 +37,72 @@ void report_vram(int dev, const char* tag) {
 }
 }  // namespace
 
+// A14B-specific probe: infer the architecture from the checkpoint, load it as
+// NATIVE fp8, and run one forward at the concat-conditioning input width. This is
+// the cheap gate before any of the pipeline work — if the config inference or the
+// fp8 wiring is wrong, everything downstream is wasted effort.
+int wan14b_selftest(const std::string& ckpt_path, int device_index,
+                    int width, int height, int frames) {
+    torch::NoGradGuard ng;
+    const torch::Device dev(torch::kCUDA, device_index);
+    c10::cuda::CUDAGuard guard(device_index);
+
+    auto f = SafetensorsFile::open(ckpt_path);
+    auto cfg = wan_dit_config_from(*f);
+    cfg.prefer_fp8_native = true;
+
+    // A14B uses the Wan 2.1 VAE: 8x spatial, 4x temporal, 16 latent channels — so
+    // the geometry rule is /16 (8 x the 2x2 DiT patch), NOT the 5B's /32.
+    const int64_t lh = height / 8, lw = width / 8;
+    const int64_t lt = (frames - 1) / 4 + 1;
+    spdlog::info("[wan14b] {}x{} x{}f -> latent [1,{},{},{},{}] ({} tokens)",
+                 width, height, frames, cfg.out_dim, lt, lh, lw,
+                 lt * (lh / 2) * (lw / 2));
+
+    std::size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    const double before = (total_b - free_b) / 1073741824.0;
+
+    auto t0 = std::chrono::steady_clock::now();
+    WanDiT dit(cfg);
+    dit->load(*f, dev, torch::kBFloat16);   // fp8 GEMM emits bf16
+    const double load_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    cudaMemGetInfo(&free_b, &total_b);
+    const double after = (total_b - free_b) / 1073741824.0;
+    spdlog::info("[wan14b] loaded in {:.1f}s — resident {:.2f} GiB of {:.2f} GiB",
+                 load_s, after - before, total_b / 1073741824.0);
+
+    auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
+    auto x   = torch::randn({1, cfg.in_dim, lt, lh, lw}, opts);   // 36ch concat input
+    auto ctx = torch::zeros({1, 512, cfg.text_dim}, opts);
+    auto tt  = torch::full({1, lt}, 1000.0f,
+                           torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+
+    t0 = std::chrono::steady_clock::now();
+    auto v = dit->forward(x, tt, ctx);
+    torch::cuda::synchronize(device_index);
+    const double fwd_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    cudaMemGetInfo(&free_b, &total_b);
+    spdlog::info("[wan14b] forward -> [{},{},{},{},{}] in {:.0f} ms; peak {:.2f} GiB",
+                 v.size(0), v.size(1), v.size(2), v.size(3), v.size(4), fwd_ms,
+                 (total_b - free_b) / 1073741824.0);
+
+    const bool finite = torch::isfinite(v.to(torch::kFloat32)).all().item<bool>();
+    spdlog::info("[wan14b] out finite={} mean={:.4f} std={:.4f}", finite,
+                 v.to(torch::kFloat32).mean().item<float>(),
+                 v.to(torch::kFloat32).std().item<float>());
+    if (v.size(1) != cfg.out_dim) {
+        spdlog::error("[wan14b] head width wrong: got {} want {}", v.size(1), cfg.out_dim);
+        return 3;
+    }
+    spdlog::info("[wan14b] {}", finite ? "PASS" : "FAIL (non-finite)");
+    return finite ? 0 : 4;
+}
+
 int wan_selftest(const std::string& models_dir, int device_index,
                  int width, int height, int frames, int steps) {
     torch::NoGradGuard ng;

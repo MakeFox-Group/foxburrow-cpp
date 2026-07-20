@@ -100,6 +100,8 @@ void usage() {
 namespace foxburrow {
 // Defined in wan_selftest.cpp — loads the real Wan 2.2 weights and exercises the
 // DiT + VAE without needing the daemon, a job or the bot.
+int wan14b_selftest(const std::string& ckpt_path, int device_index,
+                    int width, int height, int frames);
 int wan_selftest(const std::string& models_dir, int device_index,
                  int width, int height, int frames, int steps);
 }
@@ -323,6 +325,14 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --wan14b-selftest <ckpt> [device w h frames]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--wan14b-selftest") continue;
+        const std::string ck = (i + 1 < argc) ? argv[i + 1] : "";
+        auto arg = [&](int k, int d) { return (i + k < argc) ? std::atoi(argv[i + k]) : d; };
+        return foxburrow::wan14b_selftest(ck, arg(2, 0), arg(3, 832), arg(4, 480), arg(5, 13));
+    }
+
     // --wan-generate --prompt "..." [--image f] [--out f.mp4] [--w N --h N
     //   --frames N --steps N --cfg F --shift F --seed N --gpu N --lora f
     //   --lora-scale F --fps N --cq N --models DIR --ckpt FILE --negative "..."]
@@ -354,6 +364,7 @@ int main(int argc, char** argv) {
             else if (o == "--fps")        a.fps         = std::atoi(next(j).c_str());
             else if (o == "--cq")         a.cq          = std::atoi(next(j).c_str());
             else if (o == "--fp8")        a.fp8         = true;
+            else if (o == "--sampler")    a.sampler     = next(j);
             else if (o == "--sage")       a.sage        = true;
             else if (o == "--no-sage")    a.sage        = false;
             else if (o == "--ffn-chunk")  a.ffn_chunk   = std::atol(next(j).c_str());

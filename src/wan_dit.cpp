@@ -513,6 +513,61 @@ int WanDiTImpl::clear_wan_loras() {
     return n;
 }
 
+WanDiTConfig wan_dit_config_from(SafetensorsFile& f) {
+    WanDiTConfig c;
+
+    auto shape_of = [&](const char* key) -> std::vector<int64_t> {
+        auto e = f.get(key);
+        if (!e) return {};
+        return std::vector<int64_t>(e->shape.begin(), e->shape.end());
+    };
+
+    // patch_embedding is Conv3d [dim, in_dim, pt, ph, pw] — it carries the model
+    // width, the input channel count AND the patch size in one tensor.
+    if (auto pe = shape_of("patch_embedding.weight"); pe.size() == 5) {
+        c.dim     = pe[0];
+        c.in_dim  = pe[1];
+        c.patch_t = pe[2];
+        c.patch_h = pe[3];
+        c.patch_w = pe[4];
+    }
+    // head.head is [prod(patch) * out_dim, dim] — divide out the patch volume.
+    if (auto hh = shape_of("head.head.weight"); hh.size() == 2) {
+        const int64_t patch_prod = std::max<int64_t>(1, c.patch_t * c.patch_h * c.patch_w);
+        c.out_dim = hh[0] / patch_prod;
+    }
+    if (auto ff = shape_of("blocks.0.ffn.0.weight"); ff.size() == 2) c.ffn_dim  = ff[0];
+    if (auto te = shape_of("text_embedding.0.weight"); te.size() == 2) c.text_dim = te[1];
+
+    // Layer count: highest blocks.<N>. index present.
+    int max_block = -1;
+    for (const auto& k : f.keys()) {
+        if (k.rfind("blocks.", 0) != 0) continue;
+        const auto dot = k.find('.', 7);
+        if (dot == std::string::npos) continue;
+        try { max_block = std::max(max_block, std::stoi(k.substr(7, dot - 7))); }
+        catch (...) {}
+    }
+    if (max_block >= 0) c.num_layers = max_block + 1;
+
+    // Wan fixes head_dim at 128 across every shipped variant, so the head count
+    // follows from the width rather than being another thing to guess.
+    c.num_heads = static_cast<int>(std::max<int64_t>(1, c.dim / 128));
+
+    // in != out means the conditioning is concatenated on the channel axis
+    // (A14B I2V: 4 mask + 16 cond + 16 noisy = 36 in, 16 out). Equal means the
+    // 5B's frame-0 overwrite scheme.
+    c.cond_mode = (c.in_dim != c.out_dim) ? WanCondMode::ChannelConcat
+                                          : WanCondMode::FrameZero;
+
+    spdlog::info("[wan-dit] config from checkpoint: dim {} ffn {} layers {} heads {} "
+                 "in {} out {} ({})",
+                 c.dim, c.ffn_dim, c.num_layers, c.num_heads, c.in_dim, c.out_dim,
+                 c.cond_mode == WanCondMode::ChannelConcat ? "channel-concat I2V"
+                                                           : "frame-0 T2V");
+    return c;
+}
+
 void WanDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     int missing = 0, loaded = 0;
@@ -535,8 +590,50 @@ void WanDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
         dst.data().copy_(cpu.to(tdt), /*non_blocking=*/true);
         ++loaded;
     };
+    // Comfy "fp8_scaled": an E4M3 weight beside an F32 `<mod>.scale_weight`, and
+    // for the A14B experts also a pre-calibrated `<mod>.scale_input` activation
+    // scale. Wiring those straight onto LinearImpl's native _scaled_mm path is the
+    // entire reason the file is 14.3 GiB rather than 28.6 — dequantising to bf16 on
+    // load would throw that away and put a 14B expert back out of reach of a 32 GiB
+    // card. Falls back to dequant when the device cannot do fp8 or the caller asked
+    // for a non-fp8 dtype.
+    int fp8_native = 0, fp8_dequant = 0;
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
-        put(l->weight, base + ".weight");
+        const std::string wkey = base + ".weight";
+        auto entry = f.get(wkey);
+        auto scale_e = f.get(base + ".scale_weight");
+
+        if (entry && scale_e && entry->dtype == "F8_E4M3" && cfg_.prefer_fp8_native) {
+            std::vector<int64_t> sizes(entry->shape.begin(), entry->shape.end());
+            const float wscale = f.materialize(base + ".scale_weight")
+                                     .to(torch::kFloat32).item<float>();
+            auto fp8_gpu = at::empty(sizes,
+                at::TensorOptions().device(device).dtype(c10::kFloat8_e4m3fn));
+            fp8_gpu.copy_(f.materialize(wkey).pin_memory(), /*non_blocking=*/true);
+
+            l->weight_fp8        = std::move(fp8_gpu);
+            l->weight_scale      = torch::full({1}, wscale,
+                                       at::TensorOptions().device(device).dtype(torch::kFloat32));
+            l->weight_scale_host = wscale;
+            l->fp8_gemm_         = true;
+            // The bf16 Parameter is dead weight once the fp8 GEMM owns the math;
+            // releasing it is what keeps the expert at its on-disk size.
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+
+            // A shipped scale_input means the activation scale was calibrated at
+            // export. Use it and skip calibration entirely — otherwise LinearImpl
+            // would spend the first generation deriving a scale it was handed.
+            if (f.get(base + ".scale_input")) {
+                l->set_fp8_act_scale(
+                    f.materialize(base + ".scale_input").to(torch::kFloat32).item<float>());
+            }
+            ++loaded; ++fp8_native;
+            if (l->bias.defined() && l->bias.numel() > 0) put(l->bias, base + ".bias");
+            return;
+        }
+        if (entry && entry->dtype == "F8_E4M3") ++fp8_dequant;
+        put(l->weight, wkey);
         if (l->bias.defined() && l->bias.numel() > 0) put(l->bias, base + ".bias");
     };
 
@@ -578,8 +675,11 @@ void WanDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
     put_lin(head_head, "head.head");
     put(head_modulation, "head.modulation");
 
-    spdlog::info("[wan-dit] loaded {} tensors ({} missing) onto {} as {}",
-                 loaded, missing, device.str(), c10::toString(dtype));
+    spdlog::info("[wan-dit] loaded {} tensors ({} missing) onto {} as {}"
+                 "{}{}",
+                 loaded, missing, device.str(), c10::toString(dtype),
+                 fp8_native  ? fmt::format(" — {} linears NATIVE fp8", fp8_native) : "",
+                 fp8_dequant ? fmt::format(" — {} fp8 DEQUANTISED (no native path)", fp8_dequant) : "");
     if (missing) throw std::runtime_error("wan-dit: " + std::to_string(missing) +
                                           " missing tensors — wrong checkpoint?");
 }

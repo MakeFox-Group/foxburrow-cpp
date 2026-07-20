@@ -78,6 +78,47 @@ std::vector<double> wan_sigmas(int steps, double shift);
 // The per-frame timestep vector for one sampling step. `frame_mask` is [T] with 0
 // for conditioned (clean) frames and 1 for frames being denoised; conditioned
 // frames get timestep 0 so the DiT leaves them alone.
+// ---------------------------------------------------------------------------
+// Samplers
+// ---------------------------------------------------------------------------
+//
+// Wan is a FLOW-MATCHING model: the DiT predicts a velocity, the ODE is
+// dx/dsigma = v, and ComfyUI's CONST parameterisation gives
+//     denoised = x - v*sigma      (comfy/model_sampling.py, class CONST)
+//     to_d(x,sigma,denoised) = (x - denoised)/sigma = v
+// so for this family the "derivative" the k-diffusion samplers work with IS the
+// model's own output. That is what makes higher-order methods cheap here: they
+// reuse the PREVIOUS step's velocity and need no extra forward.
+//
+// Euler is first-order and is what forces the high step count. The two multistep
+// methods below are second-order and typically reach comparable quality in
+// noticeably fewer steps, at identical cost per step.
+enum class WanSampler {
+    Euler,          // first-order; the reference, and the only one validated with turbo
+    DPMpp2M,        // DPM-Solver++(2M), ported from comfy sample_dpmpp_2m
+    ResMultistep,   // exponential-integrator 2nd order, comfy res_multistep at eta=0
+};
+
+WanSampler wan_sampler_from_name(const std::string& name);
+const char* wan_sampler_name(WanSampler s);
+
+// One sampler step, carrying whatever cross-step state the method needs.
+//
+// `v` is the model velocity at the CURRENT sigma. Deterministic only: the
+// ancestral/SDE variants are deliberately absent, since eps-style ancestral noise
+// blows up on flow-match models (already learned on Anima).
+struct WanStepper {
+    explicit WanStepper(WanSampler s) : sampler(s) {}
+
+    // Advance x from sigma_cur to sigma_next given the velocity at sigma_cur.
+    torch::Tensor step(const torch::Tensor& x, const torch::Tensor& v,
+                       double sigma_cur, double sigma_next, int step_index);
+
+    WanSampler    sampler;
+    torch::Tensor old_denoised;      // previous step's denoised estimate
+    double        sigma_prev = 0.0;  // sigma at the previous step
+};
+
 torch::Tensor wan_frame_timesteps(const torch::Tensor& frame_mask, double sigma,
                                   torch::Device dev);
 

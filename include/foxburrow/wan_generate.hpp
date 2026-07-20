@@ -30,6 +30,7 @@ struct WanGenerateArgs {
     int    fps    = 24;
     int    cq     = 23;
     bool   fp8    = false;                  // quantize DiT blocks to E4M3
+    std::string sampler = "euler";   // euler | dpmpp_2m | res_multistep
     bool   sage   = true;                   // SageAttention (--no-sage to disable)
     long   ffn_chunk = 8192;                // FFN token slice (0 = whole sequence)
 };

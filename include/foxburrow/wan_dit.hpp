@@ -39,6 +39,15 @@
 
 namespace foxburrow {
 
+// Which conditioning scheme the checkpoint uses. They are NOT interchangeable:
+// the 5B is a T2V-architecture model conditioned by overwriting latent frame 0,
+// while A14B I2V takes a 36-channel input that is [mask(4) | cond_latent(16) |
+// noisy(16)] concatenated on the channel axis.
+enum class WanCondMode {
+    FrameZero,   // 5B TI2V: in_dim == out_dim, frame-0 overwrite + per-frame timestep
+    ChannelConcat,  // A14B I2V: in_dim 36, out_dim 16
+};
+
 struct WanDiTConfig {
     int64_t dim         = 3072;
     int64_t ffn_dim     = 14336;
@@ -65,6 +74,16 @@ struct WanDiTConfig {
     // made 720p fit on a 12 GiB card, and video is 5080-only today only because
     // the 4070 denies the DiT stage.
     int64_t ffn_chunk_tokens = 0;
+
+    // Conditioning scheme — see WanCondMode.
+    WanCondMode cond_mode = WanCondMode::FrameZero;
+
+    // The checkpoint ships pre-quantized fp8 (Comfy-Org "fp8_scaled"): E4M3 weights
+    // beside an F32 `.scale_weight`, and often a pre-calibrated `.scale_input`
+    // activation scale. When true the loader wires those straight onto the native
+    // _scaled_mm path instead of dequantising to bf16 — which is the whole point of
+    // shipping fp8, and is what makes a 14B expert fit at 14.3 GiB instead of 28.6.
+    bool prefer_fp8_native = true;
 
     // Use the in-tree SageAttention kernel (INT8 QK / FP8 PV) instead of SDPA.
     // Wan qualifies on every count: unmasked, head_dim 128, [B,H,L,D].
@@ -199,6 +218,15 @@ private:
     torch::Tensor head_modulation;   // [1, 2, dim]
 };
 TORCH_MODULE(WanDiT);
+
+// Derive the architecture from the checkpoint rather than hardcoding a variant.
+// Every field that differs between the 5B and A14B is recoverable from tensor
+// shapes — dim and in_dim from patch_embedding, out_dim from the head width over
+// prod(patch), ffn_dim from ffn.0, and the layer count by scanning block indices —
+// so a new Wan variant does not need a new code path just to be loaded.
+//   5B TI2V : dim 3072, ffn 14336, 30 layers, 24 heads, in 48 / out 48
+//   A14B I2V: dim 5120, ffn 13824, 40 layers, 40 heads, in 36 / out 16
+WanDiTConfig wan_dit_config_from(SafetensorsFile& f);
 
 // Apply a Wan LoRA (Kijai / Comfy-Org convention) to a loaded DiT.
 //

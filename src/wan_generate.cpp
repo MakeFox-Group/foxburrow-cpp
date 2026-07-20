@@ -276,6 +276,8 @@ int wan_generate(const WanGenerateArgs& a) {
 
         const auto sigmas = wan_sigmas(a.steps, a.shift);
         const bool do_cfg = a.cfg > 1.0 + 1e-3;
+        WanStepper stepper(wan_sampler_from_name(a.sampler));
+        spdlog::info("[wan] sampler {}", wan_sampler_name(stepper.sampler));
 
         for (int i = 0; i < a.steps; ++i) {
             const double s_cur = sigmas[static_cast<std::size_t>(i)];
@@ -322,11 +324,10 @@ int wan_generate(const WanGenerateArgs& a) {
                 v = dit->forward(latent, tt, ctx_pos);
             }
 
-            // Flow-match Euler. The model predicts a velocity, so the update is
-            // a plain step along sigma — there is no scaling of the latent and
-            // no ancestral noise. dt is NEGATIVE (sigma descends to 0).
-            latent = latent + v.to(latent.scalar_type()) *
-                                  static_cast<float>(s_nxt - s_cur);
+            // Flow-match step. Euler is x + v*dsigma; the multistep methods reuse
+            // the previous step's estimate and cost no extra forward.
+            latent = stepper.step(latent, v.to(latent.scalar_type()),
+                                  s_cur, s_nxt, i);
 
             spdlog::info("[wan] step {}/{}  sigma {:.4f} -> {:.4f}  {:.0f} ms",
                          i + 1, a.steps, s_cur, s_nxt, ts.ms());

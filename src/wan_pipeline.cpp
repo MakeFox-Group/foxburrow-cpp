@@ -119,6 +119,97 @@ std::vector<double> wan_sigmas(int steps, double shift) {
     return sig;
 }
 
+// ---------------------------------------------------------------------------
+// Samplers — see wan_pipeline.hpp for why the model velocity IS the ODE
+// derivative for this family.
+// ---------------------------------------------------------------------------
+
+WanSampler wan_sampler_from_name(const std::string& name) {
+    if (name == "dpmpp_2m" || name == "dpm++_2m" || name == "dpmpp2m") return WanSampler::DPMpp2M;
+    if (name == "res_multistep" || name == "res_2m")                   return WanSampler::ResMultistep;
+    return WanSampler::Euler;
+}
+
+const char* wan_sampler_name(WanSampler s) {
+    switch (s) {
+        case WanSampler::DPMpp2M:      return "dpmpp_2m";
+        case WanSampler::ResMultistep: return "res_multistep";
+        case WanSampler::Euler:        break;
+    }
+    return "euler";
+}
+
+torch::Tensor WanStepper::step(const torch::Tensor& x, const torch::Tensor& v,
+                               double sigma_cur, double sigma_next, int step_index) {
+    // CONST parameterisation: denoised = x - v*sigma.
+    auto denoised = x - v * static_cast<float>(sigma_cur);
+
+    // First step, or landing exactly on sigma 0, degrades to Euler: a multistep
+    // method has no history yet, and both references special-case the terminal
+    // step the same way.
+    const bool first = (step_index == 0) || !old_denoised.defined();
+
+    torch::Tensor out;
+    if (sampler == WanSampler::Euler || (first && sigma_next <= 0.0) || sigma_next <= 0.0) {
+        // x + v*dsigma. Identical to k-diffusion's Euler once to_d is substituted.
+        out = x + v * static_cast<float>(sigma_next - sigma_cur);
+    } else if (sampler == WanSampler::DPMpp2M) {
+        // comfy sample_dpmpp_2m, with t = -log(sigma), sigma_fn(t) = exp(-t).
+        const double t      = -std::log(sigma_cur);
+        const double t_next = -std::log(sigma_next);
+        const double h      = t_next - t;
+        const double sfn_t      = std::exp(-t);
+        const double sfn_tnext  = std::exp(-t_next);
+        const double expm1_mh   = std::expm1(-h);
+        if (first) {
+            out = x * static_cast<float>(sfn_tnext / sfn_t)
+                - denoised * static_cast<float>(expm1_mh);
+        } else {
+            const double t_prev = -std::log(sigma_prev);
+            const double h_last = t - t_prev;
+            const double r      = h_last / h;
+            auto d_star = denoised * static_cast<float>(1.0 + 1.0 / (2.0 * r))
+                        - old_denoised * static_cast<float>(1.0 / (2.0 * r));
+            out = x * static_cast<float>(sfn_tnext / sfn_t)
+                - d_star * static_cast<float>(expm1_mh);
+        }
+    } else {  // ResMultistep, eta = 0 so sigma_down == sigma_next and no noise is added
+        if (first) {
+            out = x + v * static_cast<float>(sigma_next - sigma_cur);
+        } else {
+            // comfy res_multistep: exponential integrator with phi functions.
+            const double t      = -std::log(sigma_cur);
+            const double t_next = -std::log(sigma_next);
+            const double t_prev = -std::log(sigma_prev);
+            const double h      = t_next - t;
+            // eta=0 => old_sigma_down == sigma_prev, so t_old == t_prev and
+            // c2 collapses to (t_prev - t_prev)/h. Follow the reference shape but
+            // use the previous STEP's sigma for t_old, which is what eta=0 makes it.
+            // t_old is the PREVIOUS iteration's sigma_down, which at eta=0 is
+            // sigmas[i] — i.e. the CURRENT sigma, not the previous one. Setting it
+            // to t_prev makes c2 exactly 0, the second-order term drops out, and
+            // the method silently degrades to Euler: res_multistep at 22 steps came
+            // out pixel-identical to euler at 22 steps, which is what exposed it.
+            const double t_old  = t;
+            const double c2     = (t_prev - t_old) / h;
+            const double phi1   = std::expm1(-h) / (-h);
+            const double phi2   = (phi1 - 1.0) / (-h);
+            double b1 = phi1, b2 = 0.0;
+            if (std::isfinite(c2) && std::abs(c2) > 1e-12) {
+                b1 = phi1 - phi2 / c2;
+                b2 = phi2 / c2;
+            }
+            out = x * static_cast<float>(std::exp(-h))
+                + (denoised * static_cast<float>(b1) + old_denoised * static_cast<float>(b2))
+                      * static_cast<float>(h);
+        }
+    }
+
+    old_denoised = denoised;
+    sigma_prev   = sigma_cur;
+    return out;
+}
+
 torch::Tensor wan_frame_timesteps(const torch::Tensor& frame_mask, double sigma,
                                   torch::Device dev) {
     // ComfyUI (WAN22::process_timestep) averages the denoise mask over channel and

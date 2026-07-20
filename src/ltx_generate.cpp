@@ -3,6 +3,7 @@
 #include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 #include "foxburrow/ltx_tae.hpp"
+#include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/image_ops.hpp"
@@ -230,9 +231,10 @@ int ltx_generate(const LtxGenerateArgs& in) {
     // ---- 3. Decode + encode ---------------------------------------------
     std::vector<std::uint8_t> mp4;
     {
-        auto tf = SafetensorsFile::open(dir / "taeltx2_3.safetensors");
-        LtxTinyAE tae;
-        tae->load(*tf, dev, dt);
+        // Full VAE, not the TAE preview decoder.
+        auto tf = SafetensorsFile::open(dir / "LTX23_video_vae_bf16.safetensors");
+        LtxVideoVAE vae;
+        vae->load(*tf, dev, dt);
 
         VideoEncodeParams vp;
         vp.width   = a.width;
@@ -242,7 +244,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
         VideoEncoderSession enc(vp, a.device_index);
 
         Timer td{"decode"};
-        auto px = tae->decode(latent);          // [1, 8T-7, 3, H, W] in [0,1]
+        auto px = vae->decode(latent);          // [1, 8T-7, 3, H, W] in [0,1]
         latent = torch::Tensor();
         spdlog::info("[ltx] decoded {} frames in {:.1f}s, peak {:.2f} GiB",
                      px.size(1), td.ms() / 1000.0, gib(vram_used(a.device_index)));

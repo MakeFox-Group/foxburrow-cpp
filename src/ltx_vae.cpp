@@ -150,10 +150,15 @@ torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
     }
     x = causal_conv(conv_out, torch::silu(pixel_norm(x)));   // [B,48,T,H,W]
 
-    // 48 -> 3 by pixel-unshuffle of 4 in H and W.
+    // 48 -> 3 by pixel-unshuffle of 4. The channel axis decomposes as
+    // (c p r q) with p the temporal patch (1 here), and the output pairs
+    // h with q — the FASTEST index — and w with r, the middle one.
+    // Swapping those two is shape-compatible (both are 4) and transposes the
+    // pixels inside every 4x4 patch, which reads as a checkerboard dither over
+    // an otherwise plausible image.
     const int64_t B = x.size(0), T = x.size(2), H = x.size(3), W = x.size(4);
-    x = x.view({B, 3, kPatch, kPatch, T, H, W})
-         .permute({0, 4, 1, 5, 2, 6, 3})                     // b t c h p1 w p2
+    x = x.view({B, 3, kPatch, kPatch, T, H, W})              // dim2 = r, dim3 = q
+         .permute({0, 4, 1, 5, 3, 6, 2})                     // b f c h q w r
          .reshape({B, T, 3, H * kPatch, W * kPatch});
 
     // The decoder emits in [-1,1]; the encoder's input convention.

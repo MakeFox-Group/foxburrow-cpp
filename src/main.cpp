@@ -565,38 +565,28 @@ int main(int argc, char** argv) {
             return f;
         };
 
-        // Quiescence wait: poll until the card is BOTH settled (free stopped
-        // climbing read-to-read) AND substantially empty. The "empty" half is
-        // load-bearing: a predecessor daemon mid-shutdown can sit momentarily
-        // flat while STILL holding ~11 GiB (its tensors freed but the CUDA
-        // context not yet torn down), and "free stopped changing" alone would
-        // then anchor the budget to a near-empty card's worth — e.g. 968 MiB on
-        // a 12 GiB card → a near-unusable daemon. Require free ≥ 85% of total
-        // before accepting; if the card never empties within the cap (a genuine
-        // long-lived co-tenant) proceed with whatever's free, which is correctly
-        // conservative, but WARN so it's diagnosable. Cap ~20s (slower drains on
-        // 9-GPU hosts) — only paid at startup.
-        std::size_t prev = free_now();
-        const std::size_t empty_target =
-            static_cast<std::size_t>(static_cast<double>(card_total) * 0.85);
-        bool settled = false;
-        for (int spin = 0; spin < 100; ++spin) {   // 100 × 200ms = 20s cap
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            const std::size_t cur = free_now();
-            const std::size_t d = (cur > prev) ? (cur - prev) : (prev - cur);
-            prev = cur;
-            const bool stable = d < 64ULL * 1024 * 1024;
-            const bool empty  = cur >= empty_target;
-            if (stable && empty) { settled = true; break; }
-        }
-        if (!settled) {
-            spdlog::warn("gpu[{}] free never reached {:.0f} MiB within 20s "
-                         "(stuck at {:.0f} MiB free of {:.0f} MiB) — anchoring "
-                         "budget conservatively; a co-tenant or a slow-draining "
-                         "predecessor daemon is still holding VRAM",
-                         i, empty_target / (1024.0 * 1024.0),
-                         prev / (1024.0 * 1024.0), card_total / (1024.0 * 1024.0));
-        }
+        // Anchor immediately — no quiescence wait.
+        //
+        // There was a 20 s poll here that waited for the card to be both stable
+        // and >= 85% free before anchoring, to avoid picking up a budget while a
+        // PREDECESSOR foxburrowd was mid-shutdown (tensors freed, CUDA context
+        // not yet torn down). It is gone for two reasons.
+        //
+        // It could never be SATISFIED on a card with a long-lived co-tenant —
+        // Plex, a game, a notebook, any number of unrelated CUDA processes — so
+        // on those boxes it burned its full 20 s cap on every single launch and
+        // then anchored conservatively anyway.
+        //
+        // And it is now redundant. The scheduler driver re-derives the budget
+        // every tick from live driver-free plus our own reserved pool
+        // (VRAMRegistry::reanchor_budget), so a low or conservative first anchor
+        // is self-correcting within ~5 s rather than permanent for the life of
+        // the process — which was the actual harm the wait existed to prevent.
+        // Restarting into a still-draining predecessor now costs one tick of a
+        // small budget instead of a near-unusable daemon.
+        //
+        // The call populates card_total for the telemetry below.
+        (void)free_now();
 
         // VRAM pre-warm: create the one-time, OFF-POOL cuBLAS/cuDNN HANDLE
         // scratch NOW — on a settled card, with the current device already

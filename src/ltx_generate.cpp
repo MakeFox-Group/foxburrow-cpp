@@ -208,11 +208,19 @@ int ltx_generate(const LtxGenerateArgs& in) {
                               .to(torch::kFloat32);
                 v = vu + (v - vu) * a.cfg;
             }
-            // Flow matching: the model predicts the velocity from data to
-            // noise, so an Euler step is x += v * dsigma with dsigma negative.
-            const double dsig = sigmas[static_cast<std::size_t>(i) + 1] -
-                                sigmas[static_cast<std::size_t>(i)];
-            x = x + v * dsig;
+            // Ancestral Euler (CONST), matching the blueprint's base pass.
+            const double s_i = sigmas[static_cast<std::size_t>(i)];
+            const double s_n = sigmas[static_cast<std::size_t>(i) + 1];
+            auto denoised = x - v * s_i;
+            if (s_n <= 0.0) {
+                x = denoised;
+            } else {
+                const auto an = ltx_ancestral_step(s_i, s_n, 1.0);
+                auto dd = (x - denoised * an.alpha_s) / s_i;
+                x = denoised * an.alpha_t + dd * an.sigma_down;
+                if (an.sigma_up > 0.0)
+                    x = x + torch::randn_like(x, gen) * (an.alpha_t * an.sigma_up);
+            }
             if (cond_tok.defined()) x.narrow(1, 0, n0).copy_(cond_tok);
             spdlog::info("[ltx] step {}/{} sigma {:.3f} -> {:.3f} ({:.0f} ms)",
                          i + 1, a.steps, sigmas[static_cast<std::size_t>(i)],

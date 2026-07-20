@@ -52,6 +52,18 @@ int64_t ltx_latent_frames(int frames);
 // The shift is a function of TOKEN COUNT, so the schedule genuinely differs
 // between 480p and 720p — reusing one resolution's ladder at another is a real
 // quality change, not a rounding detail.
+// Ancestral Euler step for CONST (flow-matching) sigmas, matching
+// k_diffusion's sample_euler_ancestral_cfg_pp, which is what the official
+// blueprint's base pass uses.
+//
+// For CONST, half-logSNR is -logit(sigma), so alpha = 1 - sigma. At cfg 1.0 the
+// CFG++ term collapses (uncond == cond) and with eta=0 the whole thing reduces
+// algebraically to x + v*(s_next - s) — plain Euler. With eta=1 it does NOT:
+// it takes a shorter deterministic step and adds noise back, which is where the
+// base pass gets its detail.
+struct LtxAncestral { double sigma_down, sigma_up, alpha_t, alpha_s; };
+LtxAncestral ltx_ancestral_step(double sigma, double sigma_next, double eta);
+
 // The published 8-step ladder for the distilled checkpoint.
 const std::vector<double>& ltx_distilled_sigmas();
 

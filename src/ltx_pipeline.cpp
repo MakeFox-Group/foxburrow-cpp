@@ -60,6 +60,25 @@ void ltx_snap_geometry(int& width, int& height, int& frames) {
 //
 // (The blueprint's second, refinement pass after the spatial upscaler uses
 // 0.85, 0.725, 0.4219, 0.0 — not implemented here.)
+LtxAncestral ltx_ancestral_step(double sigma, double sigma_next, double eta) {
+    // alpha = 1 - sigma for CONST (see the header).
+    const double alpha_s = 1.0 - sigma;
+    const double alpha_t = 1.0 - sigma_next;
+    if (sigma_next <= 0.0 || alpha_s <= 0.0 || alpha_t <= 0.0)
+        return {0.0, 0.0, alpha_t, alpha_s};
+
+    // get_ancestral_step operates in the RESCALED sigma space s/alpha.
+    const double sf = sigma / alpha_s;
+    const double st = sigma_next / alpha_t;
+    double up = 0.0;
+    if (eta > 0.0 && sf > 0.0) {
+        const double v = (st * st) * (sf * sf - st * st) / (sf * sf);
+        up = std::min(st, eta * std::sqrt(std::max(0.0, v)));
+    }
+    const double down = std::sqrt(std::max(0.0, st * st - up * up));
+    return {down * alpha_t, up, alpha_t, alpha_s};
+}
+
 const std::vector<double>& ltx_distilled_sigmas() {
     static const std::vector<double> s = {
         1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0
@@ -137,6 +156,11 @@ torch::Tensor ltx_unpatchify(const torch::Tensor& tokens, int64_t T, int64_t h, 
 // ===========================================================================
 
 namespace {
+
+// eta for the base pass. The blueprint uses euler_ancestral_cfg_pp at its
+// default eta=1.0; euler_cfg_pp (the refinement pass) is the same routine at
+// eta=0, which reduces to plain Euler.
+constexpr double kLtxEta = 1.0;
 
 // Set once from main() out of [dirs].ltx. A process-wide value rather than a
 // constructor argument because pipelines are built per-GPU by the dispatcher,
@@ -434,11 +458,23 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     }
 
     for (int i = 0; i < req.steps; ++i) {
-        auto v = dit->forward(x.to(dtype_), c, sigmas[static_cast<std::size_t>(i)],
-                              tok.pos, static_cast<double>(geo.fps),
+        const double s_i = sigmas[static_cast<std::size_t>(i)];
+        const double s_n = sigmas[static_cast<std::size_t>(i) + 1];
+        auto v = dit->forward(x.to(dtype_), c, s_i, tok.pos,
+                              static_cast<double>(geo.fps),
                               cond_tok.defined() ? n0 : 0).to(torch::kFloat32);
-        x = x + v * (sigmas[static_cast<std::size_t>(i) + 1] -
-                     sigmas[static_cast<std::size_t>(i)]);
+        // CONST: denoised = x - v*sigma.
+        auto denoised = x - v * s_i;
+        if (s_n <= 0.0) {
+            x = denoised;                       // final step lands on the data
+        } else {
+            const auto a = ltx_ancestral_step(s_i, s_n, kLtxEta);
+            auto d = (x - denoised * a.alpha_s) / s_i;
+            x = denoised * a.alpha_t + d * a.sigma_down;
+            if (a.sigma_up > 0.0) {
+                x = x + torch::randn_like(x, gen) * (a.alpha_t * a.sigma_up);
+            }
+        }
         if (cond_tok.defined()) x.narrow(1, 0, n0).copy_(cond_tok);
     }
     return ltx_unpatchify(x.to(dtype_), geo.lt, geo.lh, geo.lw);

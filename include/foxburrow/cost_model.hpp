@@ -116,17 +116,25 @@ inline constexpr double kEsrganGateBpp        = 4500.0;
 // exactly 1024 × tokens — so one Bpp constant serves both the scheduler's
 // per-card pixel ceiling and the stages' own formulas.
 //
-// MEASURED on a 5080 (peak − resident), two points, fitted linear in tokens:
-//   832×480×49f  (T_lat 13,  5 070 tok) → 2.16 GiB activation (fp8 DiT)
-//   1280×704×121f (T_lat 31, 27 280 tok) → 5.27 GiB activation (fp16 DiT)
-//   ⇒ ~145 kB/token linear + ~1.6 GiB fixed (context/RoPE/cuBLAS workspace).
-// 145 kB/token ÷ 1024 = 141.9 B per effective pixel; 165 adds ~16% margin.
-inline constexpr double      kWanDitGateBpp        = 165.0;   // per (px × latent frame)
+// MEASURED (peak − resident), two points, fitted linear in tokens. RE-FITTED
+// after the FFN was token-sliced: the original fit predated that change and so
+// carried the cost of a full-sequence 3072→14336 intermediate that no longer
+// exists. It over-quoted dit_sample at 11620 MiB against a real 9.95 GiB peak,
+// which is more than the whole margin on a 12 GiB card — the accept gate then
+// refused 1280×704×121f outright. An estimate fitted to a superseded code path
+// is worse than no estimate, because it fails closed and looks principled.
+//   832×480×49f   (T_lat 13,  5 070 tok) → 1.85 GiB activation, fp8, 5080
+//   1280×704×121f (T_lat 31, 27 280 tok) → 4.63 GiB activation, fp8, 4070S
+//   ⇒ ~131 B per effective pixel + ~1.22 GiB fixed.
+// Shipped at 145 B (+10%) and 1450 MiB (+16%): at 27 280 tok that predicts
+// 5.19 GiB against a measured 4.63, and at 5 070 tok 2.12 against 1.85 — always
+// over, never under, which is the only safe direction for an admission gate.
+inline constexpr double      kWanDitGateBpp        = 145.0;   // per (px × latent frame)
 // The token-linear term does NOT extrapolate to zero: cross-attention over the
 // 512-token umT5 context, the RoPE tables and the cuBLAS workspace are geometry
 // independent. Carried as a separate additive term, never folded into the Bpp
 // (folding it would over-reserve ~4× at 1280×704×121 and under-reserve at 480p).
-inline constexpr std::size_t kWanDitFixedActBytes  = 1900ull * 1024 * 1024;
+inline constexpr std::size_t kWanDitFixedActBytes  = 1450ull * 1024 * 1024;
 // Resident DiT weights. fp16/bf16 is the default; quantize_blocks_to_fp8 roughly
 // halves it. Both MEASURED; the gate uses the fp16 figure unless [wan] fp8 is on.
 inline constexpr std::size_t kWanDitBytesFp16      = 9830ull * 1024 * 1024;   // ~9.6 GiB

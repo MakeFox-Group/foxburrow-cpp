@@ -654,24 +654,42 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     const std::size_t clip_bytes = static_cast<std::size_t>(g.frames)
                                  * static_cast<std::size_t>(g.height)
                                  * static_cast<std::size_t>(g.width) * 3ull;
-    const std::size_t act = WanVAEImpl::predict_decode_bytes(
-        g.lh, g.lw, g.lt, /*tile_latent=*/0, /*overlap_latent=*/0, torch::kBFloat16)
-        + clip_bytes;
     // Sampling is done: the latent is a plain tensor, so the DiT module (4.9 GiB) is
     // dead weight for the decode. Drop our holder so it is genuinely evictable —
     // holding it is what made this stage's first reserve free nothing and throw.
     wan_release_unused(*this, /*umt5=*/false, /*dit=*/false, /*vae=*/true);
-    wan_ensure_stage_vram(impl_->device, vram_coeff::kWanVaeBytes + act,
+
+    // Reserve against the FLOOR first — the cheapest tiling this decode could
+    // possibly run at — purely to get the VAE resident. Reserving the UNTILED
+    // figure here is what made a 1280x704x121f decode demand 20686 MiB and throw
+    // on a card that went on to decode it in ~6 GiB, because choose_tiling() was
+    // only consulted afterwards. Order matters: decide the tiling, THEN reserve
+    // what that tiling actually costs.
+    const std::size_t floor_act =
+        WanVAEImpl::predict_decode_floor_bytes(g.lh, g.lw, g.lt, torch::kBFloat16)
+        + clip_bytes;
+    wan_ensure_stage_vram(impl_->device, vram_coeff::kWanVaeBytes + floor_act,
                           {}, "vae_decode");
     auto& vae = load_vae();
     const std::unordered_set<VRAMRegistry::Token> active{impl_->vae_token};
+
+    // Now pick the tiling against the VRAM that is genuinely free with the VAE
+    // resident, and reserve exactly that. choose_tiling PREDICTS; it never
+    // generates-and-catches an OOM.
+    auto tiling = WanVAEImpl::choose_tiling(g.lh, g.lw, g.lt, impl_->device, torch::kBFloat16);
+    const std::size_t act = WanVAEImpl::predict_decode_bytes(
+        g.lh, g.lw, g.lt, tiling.tile_latent, tiling.overlap_latent, torch::kBFloat16)
+        + clip_bytes;
     wan_ensure_stage_vram(impl_->device, act, active, "vae_decode");
 
     // Chunks are converted to uint8 NHWC and dropped immediately: the decoder's
     // bf16 [1,3,t,H,W] chunk is never retained, so the resident clip is 3 B/px
     // instead of 6 and the allocator can reuse each chunk's block for the next.
     std::vector<torch::Tensor> chunks;
-    auto tiling = WanVAEImpl::choose_tiling(g.lh, g.lw, g.lt, impl_->device, torch::kBFloat16);
+    // `tiling` was decided above, BEFORE the reservation, so that what we
+    // reserved and what we run are the same thing. Do not re-derive it here:
+    // free VRAM has changed since, and a second call could pick a different rung
+    // than the one the reservation was sized for.
     vae->decode_streaming(latent.to(impl_->device), [&](torch::Tensor px, int64_t) {
         px = px.add(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);          // [-1,1] → [0,1]
         chunks.push_back(px.squeeze(0).permute({1, 2, 3, 0})       // [t,H,W,3]

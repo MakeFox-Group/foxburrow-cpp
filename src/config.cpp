@@ -115,6 +115,26 @@ model_groups_for(const ModelRegistry& registry) {
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::WanTextEncoder)) {
         out["wan_components"].insert(e.name);
     }
+    // LTX-2.3 components (DiT + Gemma 3 12B + text projection + TAE). The DiT
+    // goes in FIRST because the bot picks FirstOrDefault() from this set as the
+    // checkpoint name to request.
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxDiT)) {
+        out["ltx_components"].insert(e.name);
+        // ...and again under a DiT-only key. The bot names ONE checkpoint per
+        // video job and takes the first element of the set it is given; these
+        // sets are sorted, so a mixed bag would hand it "gemma_3_12B_it_..."
+        // (which sorts before "ltx-2.3-...") as the checkpoint to generate with.
+        out["ltx_checkpoints"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTextEncoder)) {
+        out["ltx_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTextProjection)) {
+        out["ltx_components"].insert(e.name);
+    }
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTAE)) {
+        out["ltx_components"].insert(e.name);
+    }
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LoRA)) {
         out["loras"].insert(e.name);
     }

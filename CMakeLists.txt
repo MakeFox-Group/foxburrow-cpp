@@ -248,6 +248,7 @@ add_library(foxburrow_core STATIC
     src/wan14b.cpp
     src/gemma3_tokenizer.cpp
     src/gemma3_encoder.cpp
+    src/ltx_text.cpp
     src/ltx_tae.cpp
     src/ltx_dit.cpp
     src/ltx_pipeline.cpp

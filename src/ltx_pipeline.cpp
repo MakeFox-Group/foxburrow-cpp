@@ -2,6 +2,12 @@
 
 #include "foxburrow/video_encoder.hpp"
 
+#include "foxburrow/component_id.hpp"
+#include "foxburrow/cost_model.hpp"
+#include "foxburrow/vram_registry.hpp"
+
+#include <unordered_set>
+#include "foxburrow/component_module_cache.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/image_ops.hpp"
 
@@ -136,6 +142,46 @@ std::string lora_key(const GenerateParams& req) {
 
 }  // namespace
 
+// One process-wide cache per component, so the VRAM ledger sees LTX residency
+// and can evict ACROSS families. Without these the pipeline held its modules
+// privately: the registry reported tracked=0 against 14.7 GiB of untracked
+// memory, and admission could neither account for LTX nor free SDXL to make
+// room for it.
+ComponentModuleCache<LtxTextEncoder>& ltx_text_cache() {
+    static ComponentModuleCache<LtxTextEncoder> inst; return inst;
+}
+ComponentModuleCache<LtxConnector>& ltx_conn_cache() {
+    static ComponentModuleCache<LtxConnector> inst; return inst;
+}
+ComponentModuleCache<LtxDiT>& ltx_dit_cache() {
+    static ComponentModuleCache<LtxDiT> inst; return inst;
+}
+ComponentModuleCache<LtxVideoVAE>& ltx_vae_cache() {
+    static ComponentModuleCache<LtxVideoVAE> inst; return inst;
+}
+
+
+// Ask the ledger to make room for `need` bytes, keeping `active` alive. This is
+// what lets LTX evict OTHER families: dropping our own handle only releases a
+// refcount — the component cache keeps the module resident for reuse, so the
+// memory does not come back until the registry actually evicts it.
+void ltx_ensure_vram(torch::Device dev, std::size_t need,
+                     const std::unordered_set<VRAMRegistry::Token>& active,
+                     const char* stage) {
+    if (need == 0) return;
+    auto* reg = vram_registry_for(dev);
+    if (!reg) return;
+    const std::size_t freed = reg->reserve_for(need, active);
+    reg->reclaim_pool_if_tight(need);
+    const std::size_t avail = reg->available_bytes();
+    if (avail < need)
+        throw std::runtime_error(
+            std::string("CUDA out of memory: ltx ") + stage + " working set ("
+            + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
+            + ": eviction freed " + std::to_string(freed >> 20)
+            + " MiB, only " + std::to_string(avail >> 20) + " MiB available");
+}
+
 void set_ltx_dir(const std::filesystem::path& p) { if (!p.empty()) g_ltx_dir = p; }
 std::filesystem::path ltx_dir() { return g_ltx_dir; }
 
@@ -183,12 +229,21 @@ LtxTextEncoder& LtxPipeline::load_text() {
     if (!text_) {
         auto gf = SafetensorsFile::open(g_ltx_dir / kGemmaFile);
         auto pf = SafetensorsFile::open(g_ltx_dir / kProjFile);
-        text_ = LtxTextEncoder();
-        text_->load(*gf, *pf, device_, dtype_);
+        const auto payload = payload_hash_of(content_tag(gf->path()) + ":ltx_text");
+        auto loaded = ltx_text_cache().get(
+            payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
+            /*evict_priority=*/1.0, gf,
+            [gf, pf](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt) {
+                m = LtxTextEncoder();
+                m->load(*gf, *pf, dev, dt);
+            },
+            /*family=*/"ltx");
+        text_ = loaded.model;
+        text_token_ = loaded.token;
     }
     return text_;
 }
-void LtxPipeline::unload_text() { text_ = LtxTextEncoder{nullptr}; }
+void LtxPipeline::unload_text() { text_token_ = VRAMRegistry::kInvalidToken; text_ = LtxTextEncoder{nullptr}; }
 bool LtxPipeline::text_loaded() const { return static_cast<bool>(text_); }
 
 LtxConnector& LtxPipeline::load_conn() {
@@ -199,16 +254,29 @@ LtxConnector& LtxPipeline::load_conn() {
     // untracked memory it has no handle on (that is exactly what
     // "tracked=0 | UNTRACKED-live=14719 MiB" in the OOM diagnostic meant).
     // Releasing explicitly, in stage order, is what makes the DAG fit.
-    if (!conn_ && text_) { unload_text(); release_free_vram(); }
     if (!conn_) {
+        unload_text();
+        ltx_ensure_vram(device_, vram_coeff::kLtxConnBytes + vram_coeff::kLtxTextActBytes,
+                        {}, "connect");
         auto df = bundle_.primary ? bundle_.primary
                                   : SafetensorsFile::open(g_ltx_dir / kDitFile);
-        conn_ = LtxConnector(LtxDiTImpl::config_from(*df));
-        conn_->load(*df, device_, dtype_);
+        const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_conn");
+        auto loaded = ltx_conn_cache().get(
+            payload, device_, dtype_, "ltx_connector", "LTX-Connector",
+            // Lowest retention of the four: 1.9 GiB that runs ONCE per job, so
+            // it is the cheapest thing on the card to give up.
+            /*evict_priority=*/0.25, df,
+            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt) {
+                m = LtxConnector(LtxDiTImpl::config_from(*df));
+                m->load(*df, dev, dt);
+            },
+            /*family=*/"ltx");
+        conn_ = loaded.model;
+        conn_token_ = loaded.token;
     }
     return conn_;
 }
-void LtxPipeline::unload_conn() { conn_ = LtxConnector{nullptr}; }
+void LtxPipeline::unload_conn() { conn_token_ = VRAMRegistry::kInvalidToken; conn_ = LtxConnector{nullptr}; }
 bool LtxPipeline::conn_loaded() const { return static_cast<bool>(conn_); }
 
 LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
@@ -221,37 +289,56 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     // VAE, which the i2v guide encode pulls in just before this stage. Leaving
     // its 1.56 GiB behind puts the denoise at 15.45 GiB against a 15.05 GiB
     // budget and OOMs at 720p; the decode stage reloads it afterwards.
-    if (!dit_ && (text_ || conn_ || tae_)) {
-        unload_text(); unload_conn(); unload_tae(); release_free_vram();
-    }
     if (!dit_) {
+        // Nothing of ours may be held when the 13.9 GiB DiT lands — including
+        // the VAE, which the i2v guide encode pulls in just beforehand.
+        unload_text(); unload_conn(); unload_tae();
+        ltx_ensure_vram(device_, vram_coeff::kLtxDitBytes, {}, "dit_sample");
         auto df = bundle_.primary ? bundle_.primary
                                   : SafetensorsFile::open(g_ltx_dir / kDitFile);
-        dit_ = LtxDiT(LtxDiTImpl::config_from(*df));
-        dit_->load(*df, device_, dtype_);
-        for (const auto& [file, scale] : req.resolved_loras)
-            dit_->apply_lora(*file, scale, device_, dtype_);
+        auto loras = req.resolved_loras;
+        const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_dit" + key);
+        auto loaded = ltx_dit_cache().get(
+            payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
+            /*evict_priority=*/1.0, df,
+            [df, loras](LtxDiT& m, torch::Device dev, c10::ScalarType dt) {
+                m = LtxDiT(LtxDiTImpl::config_from(*df));
+                m->load(*df, dev, dt);
+                for (const auto& [file, scale] : loras)
+                    m->apply_lora(*file, scale, dev, dt);
+            },
+            /*family=*/"ltx");
+        dit_ = loaded.model;
+        dit_token_ = loaded.token;
         dit_lora_key_ = key;
     }
     return dit_;
 }
-void LtxPipeline::unload_dit() { dit_ = LtxDiT{nullptr}; dit_lora_key_.clear(); }
+void LtxPipeline::unload_dit() { dit_token_ = VRAMRegistry::kInvalidToken; dit_ = LtxDiT{nullptr}; dit_lora_key_.clear(); }
 bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
 LtxVideoVAE& LtxPipeline::load_tae() {
     // The decode needs only the latent, so the DiT goes first — otherwise the
     // clip allocation lands on a card still holding 13.9 GiB of weights.
-    if (!tae_ && (dit_ || text_ || conn_)) {
-        unload_text(); unload_conn(); unload_dit(); release_free_vram();
-    }
     if (!tae_) {
+        unload_text(); unload_conn(); unload_dit();
+        ltx_ensure_vram(device_, vram_coeff::kLtxTaeBytes, {}, "vae");
         auto tf = SafetensorsFile::open(g_ltx_dir / kTaeFile);
-        tae_ = LtxVideoVAE();
-        tae_->load(*tf, device_, dtype_);
+        const auto payload = payload_hash_of(content_tag(tf->path()) + ":ltx_vae");
+        auto loaded = ltx_vae_cache().get(
+            payload, device_, dtype_, "ltx_tae", "LTX-VAE",
+            /*evict_priority=*/0.5, tf,
+            [tf](LtxVideoVAE& m, torch::Device dev, c10::ScalarType dt) {
+                m = LtxVideoVAE();
+                m->load(*tf, dev, dt);
+            },
+            /*family=*/"ltx");
+        tae_ = loaded.model;
+        tae_token_ = loaded.token;
     }
     return tae_;
 }
-void LtxPipeline::unload_tae() { tae_ = LtxVideoVAE{nullptr}; }
+void LtxPipeline::unload_tae() { tae_token_ = VRAMRegistry::kInvalidToken; tae_ = LtxVideoVAE{nullptr}; }
 bool LtxPipeline::tae_loaded() const { return static_cast<bool>(tae_); }
 
 // ---- stages --------------------------------------------------------------

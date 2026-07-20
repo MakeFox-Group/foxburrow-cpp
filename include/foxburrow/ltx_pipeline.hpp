@@ -24,6 +24,7 @@
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/model_family.hpp"
+#include "foxburrow/vram_registry.hpp"
 #include "foxburrow/pipeline.hpp"
 
 #include <torch/torch.h>
@@ -154,6 +155,12 @@ private:
     // The DiT is mutated by the at-output LoRA stack, so a LoRA'd DiT is a
     // DISTINCT residency identity — see the Wan decomposer's dit_label note.
     std::string    dit_lora_key_;
+    // Registry tokens: what makes this residency VISIBLE to the ledger, so it
+    // can be evicted for another family and counted against admission.
+    VRAMRegistry::Token text_token_ = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token conn_token_ = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token dit_token_  = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token tae_token_  = VRAMRegistry::kInvalidToken;
 };
 
 }  // namespace foxburrow

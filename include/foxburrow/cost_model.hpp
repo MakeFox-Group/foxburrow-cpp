@@ -144,11 +144,11 @@ inline constexpr std::size_t kWanDitBytesFp8       = 5325ull * 1024 * 1024;   //
 // 10.91 GiB resident, the DiT 13.87 with the connector already released, and
 // the DiT peaks 15.32 at 720p — which is why the connector is a separate stage.
 inline constexpr std::size_t kLtxGemmaBytes       = 11172ull * 1024 * 1024;  // ~10.9 GiB
-inline constexpr std::size_t kLtxConnBytes        = 1946ull * 1024 * 1024;   // ~1.9 GiB
-inline constexpr std::size_t kLtxDitBytes         = 14203ull * 1024 * 1024;  // ~13.9 GiB
+inline constexpr std::size_t kLtxConnBytes        = 3140ull * 1024 * 1024;   // registry-measured 3075.7 MiB
+inline constexpr std::size_t kLtxDitBytes         = 13900ull * 1024 * 1024;  // registry-measured 13768.9 MiB
 // The FULL CausalVideoAutoencoder decoder, not the 23 MB TAE. Measured
 // 7.04 GiB peak decoding 25 frames at 1280x704.
-inline constexpr std::size_t kLtxTaeBytes         = 1560ull * 1024 * 1024;
+inline constexpr std::size_t kLtxTaeBytes         = 1440ull * 1024 * 1024;   // registry-measured 1395.4 MiB
 // Gemma's 49 hidden states at 1024 tokens plus the 188160-wide projection.
 inline constexpr std::size_t kLtxTextActBytes     = 2048ull * 1024 * 1024;
 inline constexpr std::size_t kWanUmT5Bytes         = 6349ull * 1024 * 1024;   // ~6.2 GiB

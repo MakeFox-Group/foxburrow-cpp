@@ -867,8 +867,23 @@ VRAMRegistry::FragSample VRAMRegistry::sample_fragmentation() {
     // cheap driver re-alloc — the old inflight==0 skip let a real wall persist and
     // OOM the very next big allocation mid-contention.
     {
-        c10::cuda::CUDAGuard g(device_);
-        cca::emptyCache();
+        // GUARDED. Both CUDAGuard's ctor (C10_CUDA_CHECK(cudaSetDevice)) and
+        // emptyCache (ending in cudaFree) THROW c10::Error once the device
+        // context is in a sticky error state — an async Xid/ECC/IMA from an
+        // earlier kernel surfaces at the next checked call, which is often this
+        // one. sample_fragmentation is called from GpuRunner::loop at a point
+        // OUTSIDE that loop's try/catch, so the throw escaped the runner's thread
+        // entry and hit std::terminate with nothing logged: the stage had already
+        // finished and crash::clear() had already emptied the in-flight black box.
+        // Fragmentation sampling is advisory — failing to sample must never be
+        // fatal.
+        try {
+            c10::cuda::CUDAGuard g(device_);
+            cca::emptyCache();
+        } catch (const std::exception& e) {
+            spdlog::error("[{}] fragmentation emptyCache failed (device may be in a "
+                          "sticky error state): {}", device_.str(), e.what());
+        }
     }
     walk(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
     if (fs.reserved_default > 0)

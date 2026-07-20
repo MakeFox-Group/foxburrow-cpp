@@ -27,7 +27,30 @@
 namespace foxburrow {
 
 GpuRunner::GpuRunner(Gpu& gpu, foxburrow::StageBus& bus)
-    : gpu_(gpu), bus_(bus), thread_([this] { loop(); }) {}
+    // LAST-RESORT NET on the thread entry. loop() guards the work it executes,
+    // but it also runs CUDA outside that guard (the fragmentation sample at the
+    // job boundary) and calls throwing CUDA from inside its own OOM handler —
+    // and a throw from a catch block is NOT caught by a sibling catch. Anything
+    // that escapes loop() would otherwise escape the thread entry, which is an
+    // unconditional std::terminate for the whole daemon: nine GPUs' worth of
+    // in-flight work destroyed by one card's transient fault.
+    //
+    // Log it, take the card offline, and let the rest of the fleet carry on. A
+    // dead runner is recoverable; a dead process is not.
+    : gpu_(gpu), bus_(bus), thread_([this] {
+          try {
+              loop();
+          } catch (const std::exception& e) {
+              spdlog::critical("[gpu-{}] runner thread died with an unhandled "
+                               "exception (card going offline, daemon survives): {}",
+                               gpu_.index(), e.what());
+              try { gpu_.go_offline("runner thread died"); } catch (...) {}
+          } catch (...) {
+              spdlog::critical("[gpu-{}] runner thread died with a non-std exception "
+                               "(card going offline, daemon survives)", gpu_.index());
+              try { gpu_.go_offline("runner thread died"); } catch (...) {}
+          }
+      }) {}
 
 GpuRunner::~GpuRunner() {
     shutdown();
@@ -272,12 +295,31 @@ void GpuRunner::loop() {
                         for (const auto& s : reg->snapshot())
                             if (s.label == cur) keep.insert(s.token);
                     }
-                    reg->log_vram_breakdown("OOM-pre-teardown");   // DIAG: untracked-VRAM hunt
-                    freed = reg->hard_teardown(keep);   // evict all-but-current + emptyCache
-                    reg->log_vram_breakdown("OOM-post-teardown");  // what hard_teardown could NOT free
+                    // WE ARE INSIDE A CATCH HANDLER. A throw from here is NOT
+                    // caught by the sibling catch — it propagates straight out of
+                    // loop() and, before the thread-entry net was added, out of the
+                    // thread entry into std::terminate. And this is recovery code
+                    // reached BECAUSE the device is already unhappy, so hard_teardown
+                    // (registry unloads + emptyCache, i.e. cudaFree) is exactly where
+                    // a sticky context reports itself. Recovery failing must degrade
+                    // to "could not free anything", never to killing the daemon.
+                    try {
+                        reg->log_vram_breakdown("OOM-pre-teardown");
+                        freed = reg->hard_teardown(keep);   // evict all-but-current + emptyCache
+                        reg->log_vram_breakdown("OOM-post-teardown");
+                    } catch (const std::exception& te) {
+                        spdlog::error("[gpu-{}] OOM teardown itself failed (device may be "
+                                      "in a sticky error state): {}", gpu_.index(), te.what());
+                        freed = 0;
+                    }
                 } else {
-                    c10::cuda::CUDAGuard g(gpu_.device());
-                    c10::cuda::CUDACachingAllocator::emptyCache();
+                    try {
+                        c10::cuda::CUDAGuard g(gpu_.device());
+                        c10::cuda::CUDACachingAllocator::emptyCache();
+                    } catch (const std::exception& te) {
+                        spdlog::error("[gpu-{}] OOM emptyCache failed: {}",
+                                      gpu_.index(), te.what());
+                    }
                 }
                 // In-place retry after the hard-evict. Safe for atomic Jobs (their
                 // run() is self-contained/idempotent) AND for RETRIABLE stages: those

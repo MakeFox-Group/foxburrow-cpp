@@ -651,7 +651,20 @@ public:
         dispatcher_ = d;
         running_ = true;
         stop_ = false;
-        thr_ = std::thread(&StatusBroadcaster::loop, this);
+        // Guarded entry: this loop calls CUDAGuard/cudaMemGetInfo-bearing
+        // free_vram()/total_vram() every few seconds. Those throw c10::Error once
+        // a device context goes sticky, and an escape from a thread entry is an
+        // unconditional std::terminate — a periodic STATUS broadcast must never
+        // be able to kill nine GPUs of in-flight work.
+        thr_ = std::thread([this] {
+            try { loop(); }
+            catch (const std::exception& e) {
+                spdlog::error("status broadcaster died (status updates stop, daemon "
+                              "survives): {}", e.what());
+            } catch (...) {
+                spdlog::error("status broadcaster died with a non-std exception");
+            }
+        });
     }
 
     void shutdown() {
@@ -744,7 +757,17 @@ public:
         dispatcher_ = d;
         running_ = true;
         stop_ = false;
-        thr_ = std::thread(&InventoryDeltaBroadcaster::loop, this);
+        // Same reasoning as StatusBroadcaster: an unguarded thread entry turns
+        // any transient fault in inventory serialisation into a process kill.
+        thr_ = std::thread([this] {
+            try { loop(); }
+            catch (const std::exception& e) {
+                spdlog::error("inventory-delta broadcaster died (deltas stop, daemon "
+                              "survives): {}", e.what());
+            } catch (...) {
+                spdlog::error("inventory-delta broadcaster died with a non-std exception");
+            }
+        });
     }
 
     void shutdown() {

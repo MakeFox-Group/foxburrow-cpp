@@ -171,7 +171,21 @@ ComponentManager::~ComponentManager() {
     // hold dangling unload-hooks pointing at us. registry_->unload() erases
     // each entry under the registry lock regardless of the (now no-op) hook;
     // the GPU modules are freed by member destruction.
-    invalidate_loaded();
+    // NEVER let this throw. A destructor is implicitly noexcept, so an escaping
+    // exception is std::terminate — and with NO active exception, which is the
+    // case the terminate handler reports as "a throw out of a destructor". Worse,
+    // if this dtor runs during unwinding of another error, the terminate replaces
+    // that error's report with nothing. invalidate_loaded() calls registry
+    // unloads and emptyCache, both of which throw on a sticky device.
+    try {
+        invalidate_loaded();
+    } catch (const std::exception& e) {
+        spdlog::error("~ComponentManager: invalidate_loaded threw (suppressed — a "
+                      "destructor must not terminate the process): {}", e.what());
+    } catch (...) {
+        spdlog::error("~ComponentManager: invalidate_loaded threw a non-std exception "
+                      "(suppressed)");
+    }
 }
 
 void ComponentManager::set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoint> ckpt) {

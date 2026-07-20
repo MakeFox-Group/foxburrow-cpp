@@ -278,6 +278,28 @@ int main(int argc, char** argv) {
     foxburrow::crash::open_crash_log("foxburrowd.crash.log");
     foxburrow::crash::install_fatal_signal_handlers();
 
+    // --test-terminate [N] — deliberately die, to prove the post-mortem path
+    // still works. Crash reporting is the one subsystem that is never exercised
+    // until the moment it matters, so it needs a way to be tested on purpose.
+    //
+    // N threads throw a c10::Error at once (default 2), reproducing the race
+    // that truncated a real production report to a single line: the second
+    // thread into terminate used to _exit immediately and kill the reporter
+    // mid-write. A correct run writes type + what() + in-flight GPUs + backtrace
+    // to BOTH stderr and foxburrowd.crash.log.
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--test-terminate") continue;
+        const int n = (i + 1 < argc) ? std::max(1, std::atoi(argv[i + 1])) : 2;
+        foxburrow::crash::note(0, "sdxl_denoise_base", "fake-model", "30422183");
+        std::vector<std::thread> ts;
+        for (int k = 0; k < n; ++k)
+            ts.emplace_back([k] {
+                TORCH_CHECK(false, "deliberate --test-terminate fault from thread ", k);
+            });
+        for (auto& t : ts) t.join();
+        return 0;   // unreachable: the first thread's terminate _exit(134)s
+    }
+
     // cuDNN tuning. By default cuDNN's benchmark mode tries every algorithm
     // for each unique conv shape and picks the fastest — but "fastest" can
     // require multi-GB workspace scratch that doesn't show up in our memory

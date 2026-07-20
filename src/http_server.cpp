@@ -4378,6 +4378,7 @@ void handle_one_request(
                     jk["upscale"]        = ad.job_kinds.upscale;
                     jk["bgremove"]       = ad.job_kinds.bgremove;
                     jk["caption"]        = ad.job_kinds.caption;
+                    jk["video"]          = ad.job_kinds.video;
                     out["job_kinds"]     = std::move(jk);
 
                     auto lim = dispatcher.pixel_limits();

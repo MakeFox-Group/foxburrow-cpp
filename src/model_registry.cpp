@@ -142,7 +142,12 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        BOTH have a bare top-level conv2.weight, so an already-cached Wan VAE was stamped
 //        AnimaVAE; and a Wan LoRA matched the Anima diffusion_model.blocks. branch and was
 //        stamped arch=anima. Both need a re-classify.
-static constexpr const char* kClassifierVersion = "3";
+//   "4"  LTX-2.3 DiT / text projection / Gemma text encoder / TAE detection. The LTX branch was
+//        added to classify() WITHOUT bumping this, so every LTX file that had already been scanned
+//        kept its pre-LTX kind (Unknown) forever: the daemon advertised no ltx_checkpoints, the bot
+//        found none, PickWanModel() fell back to a Wan DiT, and every /video silently ran WAN. The
+//        LTX pipeline was never reached at all.
+static constexpr const char* kClassifierVersion = "4";
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
 // extract any per-kind markers. Forge's classification heuristics:

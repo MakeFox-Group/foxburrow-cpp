@@ -1000,6 +1000,14 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::WanDiT)) {
         ckpts.push_back(entry_to_slim_json(e));
     }
+    // LTX-2.3. Omitting this was why /video silently ran WAN: the bot builds its
+    // video model list from THIS inventory, found no LTX DiT, and PickWanModel()
+    // fell back to the Wan checkpoint. The registry classified the DiT correctly
+    // the whole time -- it just never reached the wire, so no amount of work on
+    // the LTX pipeline could change what a /video job actually executed.
+    for (const auto& e : reg.list_checkpoints_of_kind(ModelKind::LtxDiT)) {
+        ckpts.push_back(entry_to_slim_json(e));
+    }
     head["checkpoints"] = std::move(ckpts);
 
     // Pull the LoRA list up-front; we'll chunk it.

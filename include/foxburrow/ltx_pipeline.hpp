@@ -161,6 +161,8 @@ public:
     // 0.3 * sigma rather than 0, and the latent is BLENDED rather than pinned.
     // Pinning at 1.0 preserves the input frame exactly but gives the model no
     // freedom to reinterpret it, which reads as the subject twisting.
+    // LTXVPreprocess strength from the official distilled workflow.
+    static constexpr int    kGuideCrf = 18;
     static constexpr double kGuideStrength = 0.7;
 
     // `cond` is the [1,1,128,lh,lw] conditioning frame, or undefined for T2V.

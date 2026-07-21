@@ -1,5 +1,7 @@
 #include "foxburrow/ltx_pipeline.hpp"
 
+#include "foxburrow/ltx_preprocess.hpp"
+
 #include "foxburrow/video_encoder.hpp"
 
 #include "foxburrow/component_id.hpp"
@@ -598,6 +600,14 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     // background.
     if (hwc.size(0) != geo.height || hwc.size(1) != geo.width)
         hwc = ltx_letterbox_u8(hwc, geo.height, geo.width);
+
+    // LTXVPreprocess, crf 18 — what the reference workflow feeds the model. LTX
+    // is trained on frames that came out of a codec, so a pristine guide is out
+    // of distribution and the model has to reconcile a perfectly clean first
+    // frame against the codec-like statistics of everything it generates after.
+    // Runs AFTER the letterbox so the padding is compressed with the picture,
+    // exactly as a real frame would be.
+    hwc = ltx_preprocess(hwc, kGuideCrf);
 
     // The TAE works in [0,1], NOT [-1,1] — see ltx_tae.hpp. Feeding [-1,1] here
     // does not fail, it just encodes a washed-out frame.

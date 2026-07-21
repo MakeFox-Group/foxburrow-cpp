@@ -254,6 +254,7 @@ add_library(foxburrow_core STATIC
     src/ltx_upsampler.cpp
     src/ltx_dit.cpp
     src/ltx_pipeline.cpp
+    src/ltx_preprocess.cpp
     src/umt5.cpp
     src/video_encoder.cpp
     src/vae_tile_selector.cpp
@@ -317,3 +318,29 @@ target_link_libraries(foxburrowd PRIVATE
 target_compile_options(foxburrowd PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )
+
+# ---------------------------------------------------------------------------
+# LTXVPreprocess codecs (optional).
+#
+# The reference workflow round-trips the LTX guide image through H.264 at crf 18
+# before conditioning on it. libx264 is required for the ENCODE side because
+# encoder output is not standardised and only x264 reproduces the reference's
+# exact compressed frame; the DECODE side can be any conformant decoder, since
+# H.264 decoding is normative, so openh264 is used there.
+#
+# Both absent -> ltx_preprocess() is a warn-once no-op and the build still works.
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(X264 QUIET x264)
+    pkg_check_modules(OPENH264 QUIET openh264)
+endif()
+if(X264_FOUND AND OPENH264_FOUND)
+    message(STATUS "LTXVPreprocess: x264 ${X264_VERSION} + openh264 ${OPENH264_VERSION} — enabled")
+    target_compile_definitions(foxburrowd PRIVATE FOXBURROW_HAVE_X264 FOXBURROW_HAVE_OPENH264)
+    target_include_directories(foxburrowd PRIVATE ${X264_INCLUDE_DIRS} ${OPENH264_INCLUDE_DIRS})
+    target_link_libraries(foxburrowd PRIVATE ${X264_LIBRARIES} ${OPENH264_LIBRARIES})
+    target_link_directories(foxburrowd PRIVATE ${X264_LIBRARY_DIRS} ${OPENH264_LIBRARY_DIRS})
+else()
+    message(STATUS "LTXVPreprocess: x264/openh264 not found — guide images will NOT be "
+                   "round-tripped, which differs from the reference workflow")
+endif()

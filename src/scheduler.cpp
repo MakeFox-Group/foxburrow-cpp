@@ -385,6 +385,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
       : (gate_fam == GateFam::Flux2)  ? vram_coeff::kFlux2DitGateBpp
       : (gate_fam == GateFam::Anima)  ? vram_coeff::kAnimaDitGateBpp
       : (gate_fam == GateFam::Wan)    ? vram_coeff::kWanDitGateBpp
+      : (gate_fam == GateFam::Ltx)    ? vram_coeff::kLtxDitGateBpp
                                       : vram_coeff::kSdxlUnetGateBpp;
     // `assume_idle` = ignore OTHER jobs' transient stage pins, answering "could this
     // card ever host this stage" rather than "is it free this instant".

@@ -174,7 +174,23 @@ inline constexpr std::size_t kWanDitReserveBytes   = kWanDitBytesFp16;
 // What the scheduler keeps reserved for a resident LTX DiT when it has no
 // measured figure yet. Falling back to the SDXL UNet's number here would let
 // the gate admit work against 13.9 GiB of weights it thinks are ~2.
-inline constexpr std::size_t kLtxDitReserveBytes   = kLtxDitBytes;
+// Keep-reserve for the pixel gate: the streamed DiT's resident bytes (measured
+// 815 MiB: embeddings, projections and ONE block) plus the prefetch window,
+// which holds `depth` more blocks at ~490 MiB each. Fixed cost, so it belongs
+// here rather than in the per-pixel term.
+inline constexpr std::size_t kLtxDitReserveBytes   = 2048ull * 1024 * 1024;
+
+// Per-pixel term for the fit gate. LTX had NO branch in scheduler.cpp's
+// gate_bpp chain and silently inherited kSdxlUnetGateBpp (1280) -- a constant
+// calibrated for a fully-resident SDXL UNet at image sizes, which is meaningless
+// for a block-streamed video DiT. It refused work that fits comfortably: a
+// 960x960x97 job (11700 tokens = 11.98M gate px) was rejected against an
+// 11.57M px capacity while its real denoise peak is around 3.4 GiB on a 15.4 GiB
+// card.
+//
+// Derived from the same measurement as ltx_dit_activation_bytes: ~200 KiB per
+// token over 1024 gate-px per token = 200 B/px, rounded up for headroom.
+inline constexpr double      kLtxDitGateBpp        = 256.0;
 
 // Per-family "one kept model component" reserve the per-card pixel gate carves
 // out of total VRAM before dividing the remainder by the family Bpp. For SDXL

@@ -105,6 +105,34 @@ torch::Tensor LtxAttentionImpl::forward(const torch::Tensor& x, const torch::Ten
     return to_out0->forward(o.reshape({B, Lq, dim_}));
 }
 
+
+// Cross-modal attention with SEPARATE rotaries on the query and key sides.
+// The video side is a 3D grid and the audio side a 1D time axis, so they cannot
+// share one `pe` the way self-attention does. Output width follows to_out0,
+// which for a2v widens back to the video dim.
+torch::Tensor LtxAttentionImpl::forward_cross(const torch::Tensor& x,
+                                              const torch::Tensor& context,
+                                              const std::vector<torch::Tensor>& q_pe,
+                                              const std::vector<torch::Tensor>& k_pe) {
+    auto q = rms_norm_w(to_q->forward(x),       q_norm_w, 1e-5);
+    auto k = rms_norm_w(to_k->forward(context), k_norm_w, 1e-5);
+    auto v = to_v->forward(context);
+
+    if (q_pe.size() == 2 && q_pe[0].defined()) q = apply_split_rope(q, q_pe[0], q_pe[1], heads_);
+    if (k_pe.size() == 2 && k_pe[0].defined()) k = apply_split_rope(k, k_pe[0], k_pe[1], heads_);
+
+    const int64_t B = x.size(0), Lq = q.size(1), Lk = k.size(1);
+    const int64_t hd = q.size(2) / heads_;
+    auto qh = q.view({B, Lq, heads_, hd}).transpose(1, 2);
+    auto kh = k.view({B, Lk, heads_, hd}).transpose(1, 2);
+    auto vh = v.view({B, Lk, heads_, hd}).transpose(1, 2);
+    auto o  = at::scaled_dot_product_attention(qh, kh, vh).transpose(1, 2);
+
+    auto gates = 2.0 * torch::sigmoid(to_gate_logits->forward(x));
+    o = o * gates.unsqueeze(-1);
+    return to_out0->forward(o.reshape({B, Lq, q.size(2)}));
+}
+
 // ---------------------------------------------------------------------------
 LtxBlockImpl::LtxBlockImpl(const LtxDiTConfig& cfg) : cfg_(cfg) { LtxBlockImpl::reset(); }
 
@@ -119,6 +147,27 @@ void LtxBlockImpl::reset() {
                                                   torch::empty({9, cfg_.dim}));
     prompt_scale_shift_table = register_parameter("prompt_scale_shift_table",
                                                   torch::empty({2, cfg_.dim}));
+
+    if (!cfg_.audio_branch) return;
+    const int64_t ad = cfg_.audio_dim;
+    audio_attn1 = register_module("audio_attn1", LtxAttention(ad, cfg_.audio_heads, cfg_.eps, ad));
+    audio_attn2 = register_module("audio_attn2", LtxAttention(ad, cfg_.audio_heads, cfg_.eps, ad));
+    audio_ff_in  = register_module("audio_ff_in",  nn::Linear(ad, cfg_.audio_ff_inner, true));
+    audio_ff_out = register_module("audio_ff_out", nn::Linear(cfg_.audio_ff_inner, ad, true));
+    audio_scale_shift_table = register_parameter("audio_scale_shift_table",
+                                                 torch::empty({9, ad}));
+    audio_prompt_scale_shift_table = register_parameter("audio_prompt_scale_shift_table",
+                                                        torch::empty({2, ad}));
+    // a2v: query comes from the VIDEO stream (dim 4096) and the output goes
+    // back to it, while keys/values are audio (2048). v2a is the mirror.
+    a2v_attn = register_module("a2v_attn", LtxAttention(ad, cfg_.audio_heads, cfg_.eps, ad));
+    a2v_attn->to_q    = register_module("a2v_to_q",   nn::Linear(cfg_.dim, ad, true));
+    a2v_attn->to_out0 = register_module("a2v_to_out", nn::Linear(ad, cfg_.dim, true));
+    a2v_attn->to_gate_logits = register_module("a2v_gate",
+                                   nn::Linear(cfg_.dim, cfg_.audio_heads, true));
+    v2a_attn = register_module("v2a_attn", LtxAttention(ad, cfg_.audio_heads, cfg_.eps, cfg_.dim));
+    sst_a2v_ca_video = register_parameter("sst_a2v_ca_video", torch::empty({5, cfg_.dim}));
+    sst_a2v_ca_audio = register_parameter("sst_a2v_ca_audio", torch::empty({5, ad}));
 }
 
 torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
@@ -176,6 +225,95 @@ torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tens
     auto y = affine(rms_norm_plain(x, cfg_.eps), 4, 3);
     y = ff_out->forward(torch::gelu(ff_in->forward(y), "tanh"));
     return x + gate(y, 5);
+}
+
+
+// Joint audio+video block step (BasicAVTransformerBlock.forward, av_model.py:256).
+// Order matters: video self-attn -> video text-CA -> audio self-attn ->
+// audio text-CA -> a2v/v2a cross -> video FF -> audio FF.
+std::pair<torch::Tensor, torch::Tensor>
+LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
+                         const torch::Tensor& v_context, const torch::Tensor& a_context,
+                         const torch::Tensor& ts, const torch::Tensor& prompt_ts,
+                         const std::vector<torch::Tensor>& pe, const AVArgs& av) {
+    auto vx = vx_in, ax = ax_in;
+    const int64_t B = vx.size(0), D = cfg_.dim, AD = cfg_.audio_dim;
+    const auto dt = vx.scalar_type();
+
+    // ---- video self-attention + text cross-attention (as forward()) --------
+    auto m = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0)
+           + ts.view({B, ts.size(1), 9, D}).to(dt);
+    auto v_shift_msa = m.select(2,0), v_scale_msa = m.select(2,1), v_gate_msa = m.select(2,2);
+    auto v_shift_mlp = m.select(2,3), v_scale_mlp = m.select(2,4), v_gate_mlp = m.select(2,5);
+    auto v_shift_q   = m.select(2,6), v_scale_q   = m.select(2,7), v_gate_q   = m.select(2,8);
+
+    vx = vx + attn1->forward(rms_norm_plain(vx, cfg_.eps) * (1 + v_scale_msa) + v_shift_msa,
+                             torch::Tensor{}, pe) * v_gate_msa;
+    {
+        auto pst = prompt_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);
+        auto pm  = pst + prompt_ts.view({B, prompt_ts.size(1), 2, D}).to(dt);
+        auto ctx_mod = v_context * (1 + pm.select(2,1)) + pm.select(2,0);
+        vx = vx + attn2->forward(rms_norm_plain(vx, cfg_.eps) * (1 + v_scale_q) + v_shift_q,
+                                 ctx_mod, {}) * v_gate_q;
+    }
+
+    // ---- audio self-attention + text cross-attention -----------------------
+    torch::Tensor a_gate_mlp, a_scale_mlp, a_shift_mlp;
+    if (ax.numel() > 0) {
+        auto am = audio_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0)
+                + av.a_ts.view({B, av.a_ts.size(1), 9, AD}).to(dt);
+        auto a_shift_msa = am.select(2,0), a_scale_msa = am.select(2,1), a_gate_msa = am.select(2,2);
+        a_shift_mlp = am.select(2,3); a_scale_mlp = am.select(2,4); a_gate_mlp = am.select(2,5);
+        auto a_shift_q = am.select(2,6), a_scale_q = am.select(2,7), a_gate_q = am.select(2,8);
+
+        ax = ax + audio_attn1->forward(
+                      rms_norm_plain(ax, cfg_.eps) * (1 + a_scale_msa) + a_shift_msa,
+                      torch::Tensor{}, av.a_pe) * a_gate_msa;
+        auto apst = audio_prompt_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);
+        auto apm  = apst + av.a_prompt_ts.view({B, av.a_prompt_ts.size(1), 2, AD}).to(dt);
+        auto actx = a_context * (1 + apm.select(2,1)) + apm.select(2,0);
+        ax = ax + audio_attn2->forward(
+                      rms_norm_plain(ax, cfg_.eps) * (1 + a_scale_q) + a_shift_q,
+                      actx, {}) * a_gate_q;
+    }
+
+    // ---- cross-modal: a2v feeds the VIDEO stream ---------------------------
+    if (ax.numel() > 0) {
+        auto vn = rms_norm_plain(vx, cfg_.eps);
+        auto an = rms_norm_plain(ax, cfg_.eps);
+
+        auto vcs = sst_a2v_ca_video.narrow(0,0,4).to(dt).unsqueeze(0).unsqueeze(0)
+                 + av.v_cross_ss.view({B, av.v_cross_ss.size(1), 4, D}).to(dt);
+        auto acs = sst_a2v_ca_audio.narrow(0,0,4).to(dt).unsqueeze(0).unsqueeze(0)
+                 + av.a_cross_ss.view({B, av.a_cross_ss.size(1), 4, AD}).to(dt);
+        // get_ada_values(...)[:2] is (scale, shift) — scale first.
+        auto v_scaled = vn * (1 + vcs.select(2,0)) + vcs.select(2,1);
+        auto a_scaled = an * (1 + acs.select(2,0)) + acs.select(2,1);
+
+        auto a2v_out = a2v_attn->forward_cross(v_scaled, a_scaled, av.v_cross_pe, av.a_cross_pe);
+        auto vgate = sst_a2v_ca_video.narrow(0,4,1).to(dt).unsqueeze(0)
+                   + av.v_cross_gate.view({B, av.v_cross_gate.size(1), 1, D}).to(dt).select(2,0);
+        vx = vx + a2v_out * vgate;
+
+        // v2a keeps the audio stream informed by the video.
+        auto v2a_out = v2a_attn->forward_cross(a_scaled, v_scaled, av.a_cross_pe, av.v_cross_pe);
+        auto agate = sst_a2v_ca_audio.narrow(0,4,1).to(dt).unsqueeze(0)
+                   + av.a_cross_gate.view({B, av.a_cross_gate.size(1), 1, AD}).to(dt).select(2,0);
+        ax = ax + v2a_out * agate;
+    }
+
+    // ---- feed-forwards ------------------------------------------------------
+    {
+        auto y = rms_norm_plain(vx, cfg_.eps);
+        y = y * (1 + v_scale_mlp) + v_shift_mlp;
+        vx = vx + ff_out->forward(torch::gelu(ff_in->forward(y), "tanh")) * v_gate_mlp;
+    }
+    if (ax.numel() > 0) {
+        auto y = rms_norm_plain(ax, cfg_.eps);
+        y = y * (1 + a_scale_mlp) + a_shift_mlp;
+        ax = ax + audio_ff_out->forward(torch::gelu(audio_ff_in->forward(y), "tanh")) * a_gate_mlp;
+    }
+    return {vx, ax};
 }
 
 // ---------------------------------------------------------------------------
@@ -561,6 +699,28 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
     put_lin(blk->ff_out, b + "ff.net.2");
     put(blk->scale_shift_table,        P + b + "scale_shift_table");
     put(blk->prompt_scale_shift_table, P + b + "prompt_scale_shift_table");
+
+    if (cfg_.audio_branch) {
+        auto put_attn = [&](LtxAttention& a, const std::string& an) {
+            put_lin(a->to_q,   b + an + "to_q");
+            put_lin(a->to_k,   b + an + "to_k");
+            put_lin(a->to_v,   b + an + "to_v");
+            put_lin(a->to_out0, b + an + "to_out.0");
+            put_lin(a->to_gate_logits, b + an + "to_gate_logits");
+            put(a->q_norm_w, P + b + an + "q_norm.weight");
+            put(a->k_norm_w, P + b + an + "k_norm.weight");
+        };
+        put_attn(blk->audio_attn1, "audio_attn1.");
+        put_attn(blk->audio_attn2, "audio_attn2.");
+        put_attn(blk->a2v_attn,    "audio_to_video_attn.");
+        put_attn(blk->v2a_attn,    "video_to_audio_attn.");
+        put_lin(blk->audio_ff_in,  b + "audio_ff.net.0.proj");
+        put_lin(blk->audio_ff_out, b + "audio_ff.net.2");
+        put(blk->audio_scale_shift_table,        P + b + "audio_scale_shift_table");
+        put(blk->audio_prompt_scale_shift_table, P + b + "audio_prompt_scale_shift_table");
+        put(blk->sst_a2v_ca_video, P + b + "scale_shift_table_a2v_ca_video");
+        put(blk->sst_a2v_ca_audio, P + b + "scale_shift_table_a2v_ca_audio");
+    }
     if (missing)
         throw std::runtime_error("ltx-dit: block " + std::to_string(idx) + " missing " +
                                  std::to_string(missing) + " tensors");
@@ -584,9 +744,21 @@ void LtxDiTImpl::free_block(int idx) {
         (*a)->k_norm_w.set_data(torch::empty({0}, (*a)->k_norm_w.options()));
     }
     drop(blk->ff_in); drop(blk->ff_out);
-    blk->scale_shift_table.set_data(torch::empty({0}, blk->scale_shift_table.options()));
-    blk->prompt_scale_shift_table.set_data(
-        torch::empty({0}, blk->prompt_scale_shift_table.options()));
+    auto clear = [](torch::Tensor& t) { t.set_data(torch::empty({0}, t.options())); };
+    clear(blk->scale_shift_table);
+    clear(blk->prompt_scale_shift_table);
+    if (cfg_.audio_branch) {
+        for (auto* a : {&blk->audio_attn1, &blk->audio_attn2, &blk->a2v_attn, &blk->v2a_attn}) {
+            drop((*a)->to_q); drop((*a)->to_k); drop((*a)->to_v);
+            drop((*a)->to_out0); drop((*a)->to_gate_logits);
+            clear((*a)->q_norm_w); clear((*a)->k_norm_w);
+        }
+        drop(blk->audio_ff_in); drop(blk->audio_ff_out);
+        clear(blk->audio_scale_shift_table);
+        clear(blk->audio_prompt_scale_shift_table);
+        clear(blk->sst_a2v_ca_video);
+        clear(blk->sst_a2v_ca_audio);
+    }
 }
 
 void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {

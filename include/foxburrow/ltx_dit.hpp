@@ -36,11 +36,30 @@
 
 #include <torch/torch.h>
 
+#include <cmath>
 #include <cstdint>
+#include <utility>
 #include <string>
 #include <vector>
 
 namespace foxburrow {
+
+// Audio latent geometry, read from the dev checkpoint's own audio_vae config:
+//   sampling_rate 16000, stft hop_length 160, mel_bins 64, z_channels 8,
+//   LATENT_DOWNSAMPLE_FACTOR 4
+// so latents_per_second = 16000/160/4 = 25, frequency bins = 64/4 = 16, and a
+// token carries z_channels * bins = 128 features — which is exactly what
+// audio_patchify_proj [2048,128] consumes.
+struct LtxAudioGeom {
+    static constexpr double kLatentsPerSecond = 25.0;
+    static constexpr int64_t kZChannels = 8;
+    static constexpr int64_t kFreqBins  = 16;
+    static constexpr int64_t kFeatures  = kZChannels * kFreqBins;   // 128
+    static int64_t num_latents(int frames, double fps) {
+        return static_cast<int64_t>(
+            std::ceil((static_cast<double>(frames) / fps) * kLatentsPerSecond));
+    }
+};
 
 struct LtxDiTConfig {
     int64_t dim         = 4096;
@@ -50,6 +69,16 @@ struct LtxDiTConfig {
     int64_t latent_dim  = 128;     // the TAE's channel count
     int64_t text_dim    = 4096;    // context width after the text projection
     double  eps         = 1e-6;
+    int64_t audio_dim      = 2048; // audio branch width
+    int64_t audio_ff_inner = 8192;
+    int     audio_heads    = 32;   // head_dim 64
+    // Run the audio branch. NOT optional decoration: audio_to_video_attn adds a
+    // residual into the video stream in EVERY block, keyed on frame time with
+    // no spatial component — a per-frame temporal anchor. Ablating it leaves a
+    // static background intact while temporally-varying content loses
+    // coherence, worse the longer the clip. Every shipped LTX-2.3 workflow runs
+    // audio even for purely visual output.
+    bool    audio_branch   = true;
     int     conn_layers    = 8;    // video_embeddings_connector depth
     int64_t conn_registers = 128;  // learnable_registers rows
     // Stream blocks from host RAM instead of holding all 48 resident. The fp8
@@ -66,6 +95,12 @@ struct LtxAttentionImpl : torch::nn::Cloneable<LtxAttentionImpl> {
     // `pe` is the {cos, sin} rotary pair, empty for cross-attention.
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
                           const std::vector<torch::Tensor>& pe);
+
+    // Cross-modal attention: q and k carry DIFFERENT rotaries (the video side is
+    // a 3D grid, the audio side a 1D time axis), so they cannot share `pe`.
+    torch::Tensor forward_cross(const torch::Tensor& x, const torch::Tensor& context,
+                                const std::vector<torch::Tensor>& q_pe,
+                                const std::vector<torch::Tensor>& k_pe);
 
     nn::Linear to_q{nullptr}, to_k{nullptr}, to_v{nullptr}, to_out0{nullptr};
     nn::Linear to_gate_logits{nullptr};
@@ -85,10 +120,36 @@ struct LtxBlockImpl : torch::nn::Cloneable<LtxBlockImpl> {
                           const torch::Tensor& ts, const torch::Tensor& prompt_ts,
                           const std::vector<torch::Tensor>& pe);
 
+    // Joint audio+video step. Returns {vx, ax}. `av` carries the cross-modal
+    // adaLN vectors and rotaries.
+    struct AVArgs {
+        torch::Tensor a_ts, a_prompt_ts;        // audio adaLN
+        torch::Tensor v_cross_ss, a_cross_ss;   // av_ca scale/shift adaLN
+        torch::Tensor v_cross_gate, a_cross_gate;
+        std::vector<torch::Tensor> a_pe;        // audio self-attn rotary
+        std::vector<torch::Tensor> v_cross_pe, a_cross_pe;
+    };
+    std::pair<torch::Tensor, torch::Tensor>
+    forward_av(const torch::Tensor& vx, const torch::Tensor& ax,
+               const torch::Tensor& v_context, const torch::Tensor& a_context,
+               const torch::Tensor& ts, const torch::Tensor& prompt_ts,
+               const std::vector<torch::Tensor>& pe, const AVArgs& av);
+
     LtxAttention attn1{nullptr}, attn2{nullptr};
     nn::Linear   ff_in{nullptr}, ff_out{nullptr};
     torch::Tensor scale_shift_table;          // [9, dim]
     torch::Tensor prompt_scale_shift_table;   // [2, dim]
+
+    // ---- audio branch ----
+    LtxAttention audio_attn1{nullptr}, audio_attn2{nullptr};
+    nn::Linear   audio_ff_in{nullptr}, audio_ff_out{nullptr};
+    torch::Tensor audio_scale_shift_table;          // [9, 2048]
+    torch::Tensor audio_prompt_scale_shift_table;   // [2, 2048]
+    // a2v: video queries attend to audio (to_q is [2048,4096], to_out
+    // [4096,2048]); v2a is the mirror.
+    LtxAttention a2v_attn{nullptr}, v2a_attn{nullptr};
+    torch::Tensor sst_a2v_ca_video;   // [5, 4096] rows 0-1 scale/shift, row 4 gate
+    torch::Tensor sst_a2v_ca_audio;   // [5, 2048]
     LtxDiTConfig cfg_;
     // I2V: number of LEADING tokens carrying the conditioning timestep (row 0
     // of `ts`). 0 = every token shares one timestep.

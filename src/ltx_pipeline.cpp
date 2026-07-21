@@ -230,18 +230,25 @@ std::filesystem::path g_ltx_dir = "models/ltx23";
 // The four files that make up an LTX install. Kept here rather than in the
 // Bundle because Pipeline::Bundle carries only three handles and LTX needs a
 // fourth (the text projection).
-// Text encoder. The NVFP4 build is preferred when present: its weights stay
-// PACKED at 4 bits on a Blackwell card (~6 GiB resident against ~10.4 for the
-// fp8 build), which is what decides whether ltx_text_encode fits alongside
-// anything else. Falls back to the fp8 file, and the loader falls back again to
-// a software dequant on a card without fp4 tensor cores.
-constexpr const char* kGemmaFileNvfp4 = "Gemma3-12B-NVFP4-Sikaworld-HF.safetensors";
-constexpr const char* kGemmaFile      = "gemma_3_12B_it_fp8_scaled.safetensors";
+// Text encoder: the NVFP4 build, and ONLY that one.
+//
+// Its weights stay PACKED at 4 bits on a Blackwell card (~6 GiB resident
+// against ~10.4 for the fp8 build), and ltx_text_encode's declaration is the
+// single thing deciding whether video can share a card. Silently falling back
+// to a different encoder would change residency by 4 GiB and the conditioning
+// with it, so a missing file is an error rather than a quiet substitution --
+// "which text encoder did that job actually use" is not a question worth having
+// to ask of a log.
+constexpr const char* kGemmaFile = "Gemma3-12B-NVFP4-Sikaworld-HF.safetensors";
 
 std::filesystem::path ltx_gemma_path() {
-    const auto nv = g_ltx_dir / kGemmaFileNvfp4;
-    if (std::filesystem::exists(nv)) return nv;
-    return g_ltx_dir / kGemmaFile;
+    auto p = g_ltx_dir / kGemmaFile;
+    if (!std::filesystem::exists(p)) {
+        throw std::runtime_error(
+            "ltx: text encoder missing: " + p.string() +
+            " (the NVFP4 Gemma is required; there is deliberately no fp8 fallback)");
+    }
+    return p;
 }
 constexpr const char* kProjFile  = "ltx-2.3_text_projection_bf16.safetensors";
 // The FULL decoder, not taeltx2_3 (that one is a preview stand-in and

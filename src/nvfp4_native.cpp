@@ -130,6 +130,9 @@ bool has_nvfp4_tensorcores(torch::Device device) {
     return device_supports_nvfp4(device.index());
 }
 
+at::Tensor nvfp4_linear_native(const at::Tensor&, const at::Tensor&,
+                               const at::Tensor&, const at::Tensor&, const at::Tensor&);
+
 namespace {
 // Native-path trust, decided once per process on real weights.
 //
@@ -150,7 +153,7 @@ void verify_native_once(const at::Tensor& w_fp4, const at::Tensor& w_block_scale
             auto x = torch::randn({M, K},
                 torch::TensorOptions().device(w_fp4.device()).dtype(torch::kBFloat16));
 
-            auto got = nvfp4_linear(x, w_fp4, w_block_scale, w_global_scale, torch::Tensor{});
+            auto got = nvfp4_linear_native(x, w_fp4, w_block_scale, w_global_scale, torch::Tensor{});
 
             // Reference: dequantise the weights and use an ordinary GEMM. Slow,
             // but it is the path we already trust.
@@ -186,11 +189,15 @@ void verify_native_once(const at::Tensor& w_fp4, const at::Tensor& w_block_scale
 
 bool native_gemm_trusted() { return g_native_ok; }
 
-at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
-                        const at::Tensor& w_fp4,
-                        const at::Tensor& w_block_scale,
-                        const at::Tensor& w_global_scale,
-                        const at::Tensor& bias)
+// The raw hardware path. Called directly by the verifier: routing it through
+// nvfp4_linear() would re-enter std::call_once from inside its own callback,
+// which deadlocks -- the text encode hung on its first Linear and the job sat
+// unplaceable until the stall watchdog killed it.
+at::Tensor nvfp4_linear_native(const at::Tensor& x_bf16,
+                               const at::Tensor& w_fp4,
+                               const at::Tensor& w_block_scale,
+                               const at::Tensor& w_global_scale,
+                               const at::Tensor& bias)
 {
     TORCH_CHECK(x_bf16.dim() >= 2, "nvfp4_linear: input must be rank >= 2");
     TORCH_CHECK(w_fp4.dim() == 2,  "nvfp4_linear: weight must be 2-D");
@@ -201,17 +208,6 @@ at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
     TORCH_CHECK(w_fp4.size(1) * 2 == K,
                 "nvfp4_linear: packed weight in-dim ", w_fp4.size(1) * 2,
                 " != input last dim ", K);
-
-    verify_native_once(w_fp4, w_block_scale, w_global_scale);
-    if (!g_native_ok) {
-        // Verified-bad or unavailable: dequantise and use the ordinary GEMM.
-        auto w_bf16 = foxburrow::dequant_nvfp4_to_bf16(
-            w_fp4, w_block_scale, w_global_scale.to(torch::kFloat32).item<float>(),
-            K, /*blocked_scale=*/true).to(x_bf16.scalar_type());
-        auto y = at::matmul(x_bf16, w_bf16.t());
-        if (bias.defined() && bias.numel() > 0) y = y + bias.to(y.scalar_type());
-        return y;
-    }
 
     auto q = dynamic_quant_bf16_to_nvfp4(x_bf16);
 
@@ -250,6 +246,27 @@ at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
     auto out_sizes = orig_sizes;
     out_sizes.back() = N;
     return out.reshape(out_sizes);
+}
+
+
+at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
+                        const at::Tensor& w_fp4,
+                        const at::Tensor& w_block_scale,
+                        const at::Tensor& w_global_scale,
+                        const at::Tensor& bias)
+{
+    verify_native_once(w_fp4, w_block_scale, w_global_scale);
+    if (g_native_ok)
+        return nvfp4_linear_native(x_bf16, w_fp4, w_block_scale, w_global_scale, bias);
+
+    // Verified-bad or unavailable: dequantise and use the ordinary GEMM.
+    const int64_t K = w_fp4.size(1) * 2;
+    auto w_bf16 = foxburrow::dequant_nvfp4_to_bf16(
+        w_fp4, w_block_scale, w_global_scale.to(torch::kFloat32).item<float>(),
+        K, /*blocked_scale=*/true).to(x_bf16.scalar_type());
+    auto y = at::matmul(x_bf16, w_bf16.t());
+    if (bias.defined() && bias.numel() > 0) y = y + bias.to(y.scalar_type());
+    return y;
 }
 
 }  // namespace foxburrow::nvfp4

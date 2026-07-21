@@ -51,9 +51,12 @@ namespace foxburrow {
 // act-free residual pair: PixelNorm -> SiLU -> conv -> PixelNorm -> SiLU -> conv,
 // added to the input. in == out for every block in this checkpoint.
 struct LtxVaeResBlockImpl : torch::nn::Module {
-    LtxVaeResBlockImpl(int64_t channels);
+    // `causal` follows the half of the model this block belongs to: the encoder
+    // is causal, the decoder is NOT (checkpoint config causal_decoder=false).
+    LtxVaeResBlockImpl(int64_t channels, bool causal = false);
     torch::Tensor forward(const torch::Tensor& x);
     torch::nn::Conv3d conv1{nullptr}, conv2{nullptr};
+    bool causal_ = false;
 };
 TORCH_MODULE(LtxVaeResBlock);
 

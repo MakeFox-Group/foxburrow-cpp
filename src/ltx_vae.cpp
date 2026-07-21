@@ -27,18 +27,38 @@ torch::nn::Conv3d conv3d_k3(int64_t in_ch, int64_t out_ch) {
             .bias(true));
 }
 
-// Causal temporal padding: REPLICATE the first frame (kernel-1 = 2 copies).
-// Zero-padding here does not fail — it just darkens and destabilises the
-// opening frames, which is exactly the class of bug that survives a smoke test.
-torch::Tensor causal_pad_t(const torch::Tensor& x, int64_t pad = 2) {
-    if (pad <= 0 || x.size(2) == 0) return x;
-    auto first = x.narrow(2, 0, 1);
-    auto rep = first.repeat({1, 1, pad, 1, 1});
-    return torch::cat({rep, x}, 2);
+// Temporal padding by REPLICATION (never zeros — zeros darken and destabilise
+// the edge frames instead of failing).
+//
+// THIS DECODER IS NOT CAUSAL. The checkpoint config says
+// "causal_decoder": false, and ComfyUI honours it
+// (causal_video_autoencoder.py:1189). The two modes differ in every conv:
+//
+//   causal=true   front pad = kernel-1 = 2 copies of frame 0, NO tail pad
+//   causal=false  front pad = (kernel-1)/2 = 1 copy of frame 0,
+//                 PLUS 1 copy of the LAST frame at the tail
+//
+// Running the causal variant on a non-causal decoder shifts every temporal
+// convolution half a frame and loses the right-hand context, which smears
+// motion — the artefact is invisible on a static background and obvious on a
+// moving subject.
+torch::Tensor pad_t(const torch::Tensor& x, bool causal) {
+    if (x.size(2) == 0) return x;
+    const int64_t k = 3;
+    const int64_t front = causal ? (k - 1) : ((k - 1) / 2);
+    auto out = torch::cat({x.narrow(2, 0, 1).repeat({1, 1, front, 1, 1}), x}, 2);
+    if (!causal) {
+        const int64_t tail = (k - 1) / 2;
+        out = torch::cat({out, x.narrow(2, x.size(2) - 1, 1).repeat({1, 1, tail, 1, 1})}, 2);
+    }
+    return out;
 }
 
-torch::Tensor causal_conv(torch::nn::Conv3d& c, const torch::Tensor& x) {
-    return c->forward(causal_pad_t(x));
+// The decoder is non-causal for this checkpoint; the ENCODER remains causal.
+constexpr bool kDecoderCausal = false;
+
+torch::Tensor causal_conv(torch::nn::Conv3d& c, const torch::Tensor& x, bool causal) {
+    return c->forward(pad_t(x, causal));
 }
 
 // x / sqrt(mean(x^2, dim=1) + 1e-8) — parameter-free, over the CHANNEL axis.
@@ -51,14 +71,14 @@ torch::Tensor pixel_norm(const torch::Tensor& x) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-LtxVaeResBlockImpl::LtxVaeResBlockImpl(int64_t ch) {
+LtxVaeResBlockImpl::LtxVaeResBlockImpl(int64_t ch, bool causal) : causal_(causal) {
     conv1 = register_module("conv1", conv3d_k3(ch, ch));
     conv2 = register_module("conv2", conv3d_k3(ch, ch));
 }
 
 torch::Tensor LtxVaeResBlockImpl::forward(const torch::Tensor& x) {
-    auto h = causal_conv(conv1, torch::silu(pixel_norm(x)));
-    h = causal_conv(conv2, torch::silu(pixel_norm(h)));
+    auto h = causal_conv(conv1, torch::silu(pixel_norm(x)), causal_);
+    h = causal_conv(conv2, torch::silu(pixel_norm(h)), causal_);
     // norm3 is Identity and there is no conv_shortcut (in == out), so the
     // residual is the raw input.
     return x + h;
@@ -72,7 +92,7 @@ LtxVaeUpsampleImpl::LtxVaeUpsampleImpl(int64_t in_ch, int64_t out_ch,
 }
 
 torch::Tensor LtxVaeUpsampleImpl::forward(const torch::Tensor& x) {
-    auto y = causal_conv(conv, x);                       // [B, C*st*sh*sw, T, H, W]
+    auto y = causal_conv(conv, x, kDecoderCausal);       // [B, C*st*sh*sw, T, H, W]
     const int64_t B = y.size(0), T = y.size(2), H = y.size(3), W = y.size(4);
     const int64_t C = y.size(1) / (st_ * sh_ * sw_);
 
@@ -141,7 +161,7 @@ torch::Tensor LtxVaeDownsampleImpl::forward(const torch::Tensor& x_in_raw) {
     skip = skip.view({B, out_ch_, group_size_, skip.size(2), skip.size(3), skip.size(4)})
                .mean(2);
 
-    auto y = space_to_depth(causal_conv(conv, x), st_, sh_, sw_);
+    auto y = space_to_depth(causal_conv(conv, x, /*causal=*/true), st_, sh_, sw_);
 
     // add_exchange_cache with no prior cache is dest.add_(body), aligned from
     // the front and truncated to y's temporal length.
@@ -184,9 +204,9 @@ torch::Tensor LtxVideoVAEImpl::encode(const torch::Tensor& px) {
          .reshape({B, 3 * kPatch * kPatch, T, H / kPatch, W / kPatch})
          .contiguous();
 
-    x = causal_conv(enc_conv_in, x);
+    x = causal_conv(enc_conv_in, x, /*causal=*/true);
     for (auto& [idx, m] : enc_blocks_) { (void)idx; x = m.forward<torch::Tensor>(x); }
-    x = causal_conv(enc_conv_out, torch::silu(pixel_norm(x)));      // [B,129,T,h,w]
+    x = causal_conv(enc_conv_out, torch::silu(pixel_norm(x)), /*causal=*/true);   // [B,129,T,h,w]
 
     // latent_log_var "uniform": 128 means + 1 shared logvar. Only means are used.
     auto means = x.narrow(1, 0, kLatentChannels);
@@ -225,7 +245,7 @@ LtxVideoVAEImpl::LtxVideoVAEImpl() {
     for (const auto& b : encoder_spec()) {
         if (b.res > 0) {
             for (int r = 0; r < b.res; ++r) {
-                auto m = LtxVaeResBlock(b.ch);
+                auto m = LtxVaeResBlock(b.ch, /*causal=*/true);
                 register_module("e" + std::to_string(j) + "_r" + std::to_string(r), m);
                 enc_blocks_.emplace_back(j, torch::nn::AnyModule(m));
             }
@@ -254,12 +274,12 @@ torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
         x = x * s + m;
     }
 
-    x = causal_conv(conv_in, x);
+    x = causal_conv(conv_in, x, kDecoderCausal);
     for (auto& [idx, m] : blocks_) {
         (void)idx;
         x = m.forward<torch::Tensor>(x);
     }
-    x = causal_conv(conv_out, torch::silu(pixel_norm(x)));   // [B,48,T,H,W]
+    x = causal_conv(conv_out, torch::silu(pixel_norm(x)), kDecoderCausal);   // [B,48,T,H,W]
 
     // 48 -> 3 by pixel-unshuffle of 4. The channel axis decomposes as
     // (c p r q) with p the temporal patch (1 here), and the output pairs

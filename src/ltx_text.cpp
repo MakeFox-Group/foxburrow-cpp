@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <numeric>
 #include <fstream>
 #include <stdexcept>
 
@@ -87,7 +88,22 @@ torch::Tensor LtxTextEncoderImpl::encode(const std::string& prompt, torch::Devic
     auto mask = torch::from_blob(e.mask.data(), {1, T}, torch::kInt64).clone();
 
     auto hidden = gemma->encode_all_hidden(ids, mask, device, dtype);
-    return project(hidden, mask);
+
+    // TRIM the padding off before projecting (comfy/text_encoders/lt.py:167:
+    //   out = out[:, :, -sum(attention_mask):]
+    // ). Padding is on the LEFT, so the real tokens are the suffix.
+    //
+    // This is not cosmetic. Keeping all 1024 tokens hands the DiT ~1000 context
+    // vectors derived from PAD positions; trimming lets the connector pad back
+    // out to 1024 with its LEARNED REGISTERS instead, which is what the model
+    // was trained to attend to.
+    const int64_t n_real = static_cast<int64_t>(
+        std::accumulate(e.mask.begin(), e.mask.end(), int64_t{0}));
+    if (n_real > 0 && n_real < hidden.size(2))
+        hidden = hidden.narrow(2, hidden.size(2) - n_real, n_real).contiguous();
+    spdlog::info("[ltx-text] {} real tokens of {} (trimmed)", n_real, T);
+
+    return project(hidden);
 }
 
 

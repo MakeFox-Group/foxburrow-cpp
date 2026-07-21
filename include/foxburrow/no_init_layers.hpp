@@ -23,6 +23,7 @@
 // GPU via set_data(), then the safetensors loader writes real weights there.
 
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/nvfp4_native.hpp"
 
 #include <torch/torch.h>
 
@@ -98,7 +99,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
 
     torch::Tensor forward(const torch::Tensor& input) {
         torch::Tensor out;
-        if (fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel() > 0) {
+        if (nvfp4_gemm_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
+            // Native NVFP4 GEMM. Weights stay PACKED at 4 bits, so a 12B encoder
+            // is ~6 GiB resident rather than the ~24 GiB it would be dequantised
+            // to bf16 -- dequantising fp4 makes a model bigger than its fp8 copy,
+            // not smaller, which is the whole reason this path exists.
+            out = foxburrow::nvfp4::nvfp4_linear(input, weight_fp4, weight_scale_blocked,
+                                                 weight_scale_2, bias);
+        } else if (fp8_gemm_ && weight_fp8.defined() && weight_fp8.numel() > 0) {
             // Native fp8 E4M3 GEMM (Anima DiT large-M compute-bound path). See fp8_forward:
             // calibration gen records the per-layer activation scale, steady state uses a
             // frozen RAM scale + a single-pass bf16→fp8 cast (the win). Toggled by the loader.
@@ -241,6 +249,19 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // normally establishes that scale never runs on this path.
     void use_prequantized_fp8() { fp8_gemm_ = true; fp8_dynamic_ = true; }
 
+    /// Adopt pre-quantised NVFP4 weights and use the native Blackwell GEMM.
+    /// `block_scale` must be passed in the layout it was STORED in (swizzled);
+    /// do NOT un-swizzle it here -- that is only for the dequant path.
+    void use_nvfp4(torch::Tensor packed, torch::Tensor block_scale, torch::Tensor global_scale) {
+        weight_fp4           = std::move(packed);
+        weight_scale_blocked = std::move(block_scale);
+        weight_scale_2       = std::move(global_scale);
+        nvfp4_gemm_          = true;
+    }
+
+    bool is_nvfp4() const { return nvfp4_gemm_; }
+
+    bool  nvfp4_gemm_      = false;   // native NVFP4 GEMM path (set by use_nvfp4)
     bool  fp8_gemm_        = false;   // native fp8 GEMM path (set by quantize_to_fp8)
     bool  fp8_calibrating_ = false;   // first-gen dynamic-scale calibration in progress
     bool  fp8_dynamic_     = false;   // per-call device-side activation scale
@@ -252,6 +273,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     // pointer access; module iteration (named_parameters / named_buffers)
     // ignores them. Clear them out on unload to release GPU memory.
     torch::Tensor weight_fp8;
+
+    // NVFP4 (Blackwell native). weight_fp4 is the packed U8 blob, two values per
+    // byte; weight_scale_blocked is the fp8_e4m3 per-16 block scale in the
+    // SWIZZLED (32,4,4) layout it was stored in -- handed to the hardware as-is;
+    // weight_scale_2 is the fp32 per-tensor global scale.
+    torch::Tensor weight_fp4;
+    torch::Tensor weight_scale_blocked;
+    torch::Tensor weight_scale_2;
     torch::Tensor weight_scale;        // per-tensor fp32 scale (fp8 path)
     // Host-side cache of the per-tensor scale. Set alongside weight_scale
     // by the loader/promoter so forward() does NOT have to call

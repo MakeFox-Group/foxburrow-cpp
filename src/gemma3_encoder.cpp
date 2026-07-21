@@ -1,5 +1,8 @@
 #include "foxburrow/gemma3_encoder.hpp"
 
+#include "foxburrow/nvfp4.hpp"
+#include "foxburrow/nvfp4_native.hpp"
+
 #include "foxburrow/gemma3_tokenizer.hpp"
 
 #include <spdlog/spdlog.h>
@@ -213,7 +216,7 @@ Gemma3Config Gemma3EncoderImpl::config_from(SafetensorsFile& f) {
 
 void Gemma3EncoderImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
-    int loaded = 0, missing = 0, fp8n = 0;
+    int loaded = 0, missing = 0, fp8n = 0, nvfp4n = 0;
 
     auto put = [&](torch::Tensor dst, const std::string& key) {
         auto e = f.get(key);
@@ -233,7 +236,43 @@ void Gemma3EncoderImpl::load(SafetensorsFile& f, torch::Device device, c10::Scal
         auto e  = f.get(wk);
         auto se = f.get(base + ".weight_scale");
         if (!e) { spdlog::warn("[gemma3] missing {}", wk); ++missing; return; }
-        if (se && e->dtype == "F8_E4M3") {
+        auto se2 = f.get(base + ".weight_scale_2");
+        // NVFP4: packed U8 + fp8_e4m3 per-16 block scale + fp32 global scale.
+        // The weights stay PACKED -- a 12B encoder is ~6 GiB resident this way,
+        // against ~24 GiB if dequantised to bf16 (fp4 dequantised is BIGGER than
+        // the fp8 copy of the same model, not smaller).
+        //
+        // The block scale is uploaded exactly as stored, still swizzled: that is
+        // the layout the tensor cores want. Un-swizzling is only for the software
+        // dequant path, which reads scales positionally.
+        if (se && se2 && e->dtype == "U8"
+            && foxburrow::nvfp4::has_nvfp4_tensorcores(device)) {
+            std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
+            auto packed = at::empty(sizes, at::TensorOptions().device(device)
+                                               .dtype(torch::kUInt8));
+            packed.copy_(f.materialize(wk).pin_memory(), /*non_blocking=*/true);
+            l->use_nvfp4(std::move(packed),
+                         f.materialize(base + ".weight_scale").to(device),
+                         f.materialize(base + ".weight_scale_2").to(torch::kFloat32).to(device));
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++loaded; ++nvfp4n;
+        } else if (se && se2 && e->dtype == "U8") {
+            // Same weights, no fp4 tensor cores (Ada and older): dequantise to
+            // bf16 and use the ordinary GEMM. Correct, but it costs 4x the VRAM
+            // of the packed form, so this card should not be running the NVFP4
+            // checkpoint by choice.
+            const int64_t out_dim = static_cast<int64_t>(e->shape[0]);
+            const int64_t in_dim  = static_cast<int64_t>(e->shape[1]) * 2;
+            auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
+            auto sc = f.materialize(base + ".weight_scale").to(device, /*non_blocking=*/true);
+            const float g = f.materialize(base + ".weight_scale_2")
+                                .to(torch::kFloat32).item<float>();
+            l->weight.set_data(
+                dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true).to(dtype));
+            (void)out_dim;
+            ++loaded;
+        } else if (se && e->dtype == "F8_E4M3") {
             std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
             const float sc = f.materialize(base + ".weight_scale")
                                  .to(torch::kFloat32).item<float>();
@@ -281,8 +320,8 @@ void Gemma3EncoderImpl::load(SafetensorsFile& f, torch::Device device, c10::Scal
     }
     put(norm->weight, "model.norm.weight");
 
-    spdlog::info("[gemma3] loaded {} tensors ({} missing) onto {} as {} — {} native fp8",
-                 loaded, missing, device.str(), c10::toString(dtype), fp8n);
+    spdlog::info("[gemma3] loaded {} tensors ({} missing) onto {} as {} — {} native fp8, {} native NVFP4",
+                 loaded, missing, device.str(), c10::toString(dtype), fp8n, nvfp4n);
     if (missing) throw std::runtime_error("gemma3: " + std::to_string(missing) +
                                           " missing tensors");
 }

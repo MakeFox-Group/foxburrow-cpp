@@ -1,0 +1,185 @@
+#include "foxburrow/nvfp4_native.hpp"
+
+#include <ATen/BlasBackend.h>
+#include <ATen/ops/_scaled_mm_v2.h>
+
+#include <spdlog/spdlog.h>
+
+#include <cuda_runtime.h>
+
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace foxburrow::nvfp4 {
+
+namespace {
+
+constexpr double kE2M1Max = 6.0;     // largest magnitude representable in fp4 e2m1
+constexpr double kE4M3Max = 448.0;   // largest magnitude in the fp8 block scale
+constexpr int64_t kBlock  = 16;      // NVFP4 block size
+
+std::mutex g_caps_mu;
+std::unordered_map<int, bool> g_caps_cache;
+
+bool device_supports_nvfp4(int device_idx) {
+    {
+        std::lock_guard lk(g_caps_mu);
+        auto it = g_caps_cache.find(device_idx);
+        if (it != g_caps_cache.end()) return it->second;
+    }
+    cudaDeviceProp prop{};
+    bool ok = false;
+    if (cudaGetDeviceProperties(&prop, device_idx) == cudaSuccess) {
+        // NVFP4 tensor cores land with Blackwell: sm_100 (datacentre) and
+        // sm_120 (5080/5090). Ada (sm_89) has fp8 but no fp4.
+        ok = (prop.major >= 10);
+    }
+    std::lock_guard lk(g_caps_mu);
+    g_caps_cache[device_idx] = ok;
+    return ok;
+}
+
+// Quantise fp32 magnitudes to the fp4 e2m1 grid {0, .5, 1, 1.5, 2, 3, 4, 6} and
+// pack two values per byte, low nibble first -- the ordering ComfyUI's unpack
+// assumes (HIGH nibble = even column) read from the other side.
+at::Tensor pack_e2m1(const at::Tensor& x /* [M,K] fp32, already scaled */) {
+    static const float kGrid[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    auto grid = torch::from_blob(const_cast<float*>(kGrid), {8},
+                                 torch::TensorOptions().dtype(torch::kFloat32))
+                    .clone().to(x.device());
+
+    auto sign = (x < 0).to(torch::kLong) * 8;          // sign bit is 0b1000
+    auto mag  = x.abs().clamp(0.0, kE2M1Max);
+
+    // Nearest grid point: midpoints between consecutive levels.
+    auto mid = ((grid.narrow(0, 0, 7) + grid.narrow(0, 1, 7)) / 2).contiguous();
+    auto idx = torch::searchsorted(mid, mag.reshape({-1}).contiguous()).reshape(mag.sizes());
+    auto code = (idx + sign).to(torch::kUInt8);        // [M,K] nibble values 0..15
+
+    const int64_t M = code.size(0), K = code.size(1);
+    auto even = code.narrow(1, 0, K).slice(1, 0, K, 2);   // columns 0,2,4,...
+    auto odd  = code.narrow(1, 0, K).slice(1, 1, K, 2);   // columns 1,3,5,...
+    // HIGH nibble = even column, LOW = odd, matching dequant_nvfp4_to_bf16.
+    return (even.to(torch::kInt32) * 16 + odd.to(torch::kInt32)).to(torch::kUInt8).contiguous();
+}
+
+// ComfyUI float.to_blocked(): pad rows to 128 / cols to 4, then rearrange into
+// (32,16) tiles. The hardware wants the scales in exactly this layout when told
+// SwizzleType::SWIZZLE_32_4_4.
+at::Tensor to_blocked(const at::Tensor& scale /* [rows, cols] */) {
+    const int64_t rows = scale.size(0), cols = scale.size(1);
+    const int64_t nrb = (rows + 127) / 128;
+    const int64_t ncb = (cols + 3) / 4;
+    const int64_t prows = nrb * 128, pcols = ncb * 4;
+
+    auto padded = scale;
+    if (rows != prows || cols != pcols) {
+        padded = torch::zeros({prows, pcols}, scale.options());
+        padded.narrow(0, 0, rows).narrow(1, 0, cols).copy_(scale);
+    }
+    return padded.view({nrb, 128, ncb, 4})
+                 .permute({0, 2, 1, 3})
+                 .reshape({-1, 4, 32, 4})
+                 .transpose(1, 2)
+                 .reshape({prows, pcols})
+                 .contiguous();
+}
+
+struct QuantNvfp4 {
+    at::Tensor packed;        // [M, K/2] uint8
+    at::Tensor block_scale;   // fp8_e4m3, blocked/swizzled
+    at::Tensor global_scale;  // [1] fp32
+};
+
+// Dynamic activation quantisation, mirroring ComfyUI's
+// stochastic_round_quantize_nvfp4_block but with round-to-nearest: the block
+// scale absorbs the block's amax, the global scale keeps those block scales
+// inside e4m3's range.
+QuantNvfp4 dynamic_quant_bf16_to_nvfp4(const at::Tensor& x_bf16) {
+    const int64_t K = x_bf16.size(-1);
+    TORCH_CHECK(K % kBlock == 0, "nvfp4: K=", K, " must be a multiple of ", kBlock);
+
+    auto x = x_bf16.reshape({-1, K}).to(torch::kFloat32);
+    const int64_t M = x.size(0), NB = K / kBlock;
+
+    auto blocks = x.view({M, NB, kBlock});
+    auto amax   = blocks.abs().amax(-1);                          // [M, NB]
+
+    // Global scale chosen so the largest block scale lands at e4m3's ceiling.
+    auto gmax = amax.max().clamp_min(1e-12);
+    auto global_scale = (gmax / (kE2M1Max * kE4M3Max)).reshape({1});
+
+    auto bs = (amax / kE2M1Max / global_scale).clamp(0.0, kE4M3Max)
+                  .to(c10::kFloat8_e4m3fn);                        // [M, NB]
+    auto bs_f = bs.to(torch::kFloat32).clamp_min(1e-12);
+
+    auto scaled = blocks / (global_scale * bs_f).unsqueeze(-1);
+    auto packed = pack_e2m1(scaled.reshape({M, K}).nan_to_num());
+
+    return { packed, to_blocked(bs), global_scale };
+}
+
+}  // namespace
+
+bool has_nvfp4_tensorcores(torch::Device device) {
+    if (!device.is_cuda()) return false;
+    return device_supports_nvfp4(device.index());
+}
+
+at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
+                        const at::Tensor& w_fp4,
+                        const at::Tensor& w_block_scale,
+                        const at::Tensor& w_global_scale,
+                        const at::Tensor& bias)
+{
+    TORCH_CHECK(x_bf16.dim() >= 2, "nvfp4_linear: input must be rank >= 2");
+    TORCH_CHECK(w_fp4.dim() == 2,  "nvfp4_linear: weight must be 2-D");
+
+    const auto orig_sizes = x_bf16.sizes().vec();
+    const int64_t K = orig_sizes.back();
+    const int64_t N = w_fp4.size(0);
+    TORCH_CHECK(w_fp4.size(1) * 2 == K,
+                "nvfp4_linear: packed weight in-dim ", w_fp4.size(1) * 2,
+                " != input last dim ", K);
+
+    auto q = dynamic_quant_bf16_to_nvfp4(x_bf16);
+
+    // Both operands are reinterpreted as the packed fp4 type. The bytes are
+    // unchanged -- this only tells the GEMM how to read them.
+    auto a = q.packed.view(c10::kFloat4_e2m1fn_x2);
+    auto b = w_fp4.view(c10::kFloat4_e2m1fn_x2).t();   // (K, N) column-major, no copy
+
+    std::optional<at::Tensor> bias_opt;
+    if (bias.defined() && bias.numel() > 0)
+        bias_opt = bias.scalar_type() == torch::kBFloat16 ? bias : bias.to(torch::kBFloat16);
+
+    using at::blas::ScalingType;
+    using at::blas::SwizzleType;
+
+    // Two-level scaling, block then tensor, for each operand. The weight's block
+    // scales are passed in the layout they were STORED in -- swizzled -- which is
+    // what SWIZZLE_32_4_4 means.
+    std::vector<at::Tensor> scale_a{ q.block_scale, q.global_scale };
+    std::vector<at::Tensor> scale_b{ w_block_scale,
+                                     w_global_scale.to(torch::kFloat32).reshape({1}) };
+    std::vector<int64_t> recipe{ static_cast<int64_t>(ScalingType::BlockWise1x16),
+                                 static_cast<int64_t>(ScalingType::TensorWise) };
+    std::vector<int64_t> swizzle{ static_cast<int64_t>(SwizzleType::SWIZZLE_32_4_4),
+                                  static_cast<int64_t>(SwizzleType::NO_SWIZZLE) };
+
+    auto out = at::_scaled_mm_v2(
+        a, b,
+        scale_a, recipe, swizzle,
+        scale_b, recipe, swizzle,
+        bias_opt,
+        /*out_dtype=*/torch::kBFloat16,
+        /*contraction_dim=*/{},
+        /*use_fast_accum=*/false);
+
+    auto out_sizes = orig_sizes;
+    out_sizes.back() = N;
+    return out.reshape(out_sizes);
+}
+
+}  // namespace foxburrow::nvfp4

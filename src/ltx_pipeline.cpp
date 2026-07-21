@@ -230,7 +230,19 @@ std::filesystem::path g_ltx_dir = "models/ltx23";
 // The four files that make up an LTX install. Kept here rather than in the
 // Bundle because Pipeline::Bundle carries only three handles and LTX needs a
 // fourth (the text projection).
-constexpr const char* kGemmaFile = "gemma_3_12B_it_fp8_scaled.safetensors";
+// Text encoder. The NVFP4 build is preferred when present: its weights stay
+// PACKED at 4 bits on a Blackwell card (~6 GiB resident against ~10.4 for the
+// fp8 build), which is what decides whether ltx_text_encode fits alongside
+// anything else. Falls back to the fp8 file, and the loader falls back again to
+// a software dequant on a card without fp4 tensor cores.
+constexpr const char* kGemmaFileNvfp4 = "Gemma3-12B-NVFP4-Sikaworld-HF.safetensors";
+constexpr const char* kGemmaFile      = "gemma_3_12B_it_fp8_scaled.safetensors";
+
+std::filesystem::path ltx_gemma_path() {
+    const auto nv = g_ltx_dir / kGemmaFileNvfp4;
+    if (std::filesystem::exists(nv)) return nv;
+    return g_ltx_dir / kGemmaFile;
+}
 constexpr const char* kProjFile  = "ltx-2.3_text_projection_bf16.safetensors";
 // The FULL decoder, not taeltx2_3 (that one is a preview stand-in and
 // shimmers frame to frame).
@@ -363,7 +375,7 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
 
 LtxTextEncoder& LtxPipeline::load_text() {
     if (!text_) {
-        auto gf = SafetensorsFile::open(g_ltx_dir / kGemmaFile);
+        auto gf = SafetensorsFile::open(ltx_gemma_path());
         auto pf = SafetensorsFile::open(g_ltx_dir / kProjFile);
         const auto payload = payload_hash_of(content_tag(gf->path()) + ":ltx_text");
         auto loaded = ltx_text_cache().get(

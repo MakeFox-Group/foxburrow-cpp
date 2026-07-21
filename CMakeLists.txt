@@ -255,6 +255,7 @@ add_library(foxburrow_core STATIC
     src/ltx_dit.cpp
     src/ltx_pipeline.cpp
     src/nvfp4.cpp
+    src/nvfp4_native.cpp
     src/umt5.cpp
     src/video_encoder.cpp
     src/vae_tile_selector.cpp

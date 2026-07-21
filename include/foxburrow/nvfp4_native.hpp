@@ -1,0 +1,47 @@
+#pragma once
+
+// Native NVFP4 GEMM via at::_scaled_mm_v2, for Blackwell (sm_100 / sm_120).
+//
+// NVFP4 is TWO-LEVEL scaling, which is why _scaled_mm_v2 takes scale LISTS
+// rather than one tensor per operand:
+//   1. a per-16-element block scale in fp8_e4m3   -> ScalingType::BlockWise1x16
+//   2. a per-tensor global scale in fp32          -> ScalingType::TensorWise
+//
+// The block scales are stored SWIZZLED into (32,4,4) tiles -- ComfyUI writes
+// them that way via float.to_blocked(), and SwizzleType::SWIZZLE_32_4_4 is
+// exactly that layout. So on this path the swizzle is handed to the hardware
+// as-is: the software un-swizzle in nvfp4.hpp exists only for the DEQUANT path,
+// which has to read scales positionally.
+//
+// Weights stay PACKED at 4 bits (two values per byte, Float4_e2m1fn_x2), so a
+// 12B-parameter encoder is ~6 GiB resident instead of the ~24 GiB it would be
+// dequantised to bf16 -- which is the whole point. Dequantising NVFP4 to bf16
+// makes a model BIGGER than the fp8 copy of it, not smaller.
+//
+// Activations are quantised to NVFP4 per call. That is what "native" costs:
+// the hardware GEMM needs BOTH operands in fp4, so weight-only fp4 is not a
+// thing here -- it would be a dequant, not a native multiply.
+
+#include <torch/torch.h>
+
+namespace foxburrow::nvfp4 {
+
+// True iff the device has NVFP4 tensor cores reachable through _scaled_mm_v2
+// (compute capability >= 10.0: sm_100 datacentre, sm_120 consumer Blackwell).
+bool has_nvfp4_tensorcores(torch::Device device);
+
+// y = x @ W^T + bias, with W held as packed NVFP4.
+//
+//   x                  [..., K]  bf16
+//   w_fp4              [N, K/2]  uint8 / Float4_e2m1fn_x2, packed
+//   w_block_scale      fp8_e4m3, SWIZZLED (32,4,4) exactly as stored
+//   w_global_scale     fp32 scalar (weight_scale_2)
+//
+// Returns bf16 [..., N].
+at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
+                        const at::Tensor& w_fp4,
+                        const at::Tensor& w_block_scale,
+                        const at::Tensor& w_global_scale,
+                        const at::Tensor& bias);
+
+}  // namespace foxburrow::nvfp4

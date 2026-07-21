@@ -338,13 +338,6 @@ int main(int argc, char** argv) {
 
 
 
-    // --ltx-i2v-ts-check <ckpt> <dir> [device]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-i2v-ts-check") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        return foxburrow::ltx_i2v_ts_check(sv(1,""), sv(2,""),
-                                           (i+3<argc)?std::atoi(argv[i+3]):0);
-    }
 
 
 

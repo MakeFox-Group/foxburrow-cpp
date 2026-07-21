@@ -354,6 +354,5 @@ inline int ltx_apply_lora(LtxDiTImpl& dit, SafetensorsFile& f, float scale,
     return dit.apply_lora(f, scale, device, dtype);
 }
 
-int ltx_i2v_ts_check(const std::string& ckpt, const std::string& dir, int device_index);
 
 }  // namespace foxburrow

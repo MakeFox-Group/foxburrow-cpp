@@ -43,25 +43,23 @@ int64_t ltx_latent_frames(int frames) {
 // cost is the same whichever way the clip is oriented.
 namespace {
 struct LtxNativeSize { int w, h; };
-// TWO pixel budgets, ~0.52 MP (the workflow's own 960x544) and ~0.90 MP.
+// ONE budget, ~0.52 MP -- because that is what the reference generates at.
 //
-// An earlier revision capped this to the smaller budget after 704x1280 measured
-// worse than 544x960. That was the wrong conclusion: ComfyUI runs 960x544x121 =
-// 8160 tokens on this same fixed ladder without trouble, which is MORE tokens
-// than the 6160 that looked bad, so token count alone does not explain it and
-// the cap was not justified. Match the reference: do not restrict what the
-// caller can ask for.
+// LTX_2_3_HQ_PARAMS in Lightricks' ltx-pipelines sets stage_1 to
+// 1920//2 x 1088//2 = 960x544, with num_frames 121 and frame_rate 24. An earlier
+// revision capped this on a bad inference (blaming resolution for judder), then
+// uncapped it on the grounds that the cap was unjustified. Both were reasoning
+// from measurements; the actual answer was in the reference implementation's
+// constants all along.
+//
+// It also has to fit the card: 704x1280 at 121 frames is 14080 tokens and the
+// per-card gate refuses it, which bounced every video job.
 constexpr LtxNativeSize kLtxNativeSizes[] = {
     {960, 544},   // 16:9  landscape (the workflow default)
     {544, 960},   //  9:16 portrait
     {832, 608},   //  4:3  landscape
     {608, 832},   //  3:4  portrait
     {704, 704},   //  1:1  square
-    {1280, 704},  // 16:9  landscape, high budget
-    {704, 1280},  //  9:16 portrait,  high budget
-    {1152, 832},  //  4:3  landscape, high budget
-    {832, 1152},  //  3:4  portrait,  high budget
-    {960, 960},   //  1:1  square,    high budget
 };
 }  // namespace
 

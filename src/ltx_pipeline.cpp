@@ -180,6 +180,7 @@ constexpr const char* kProjFile  = "ltx-2.3_text_projection_bf16.safetensors";
 // The FULL decoder, not taeltx2_3 (that one is a preview stand-in and
 // shimmers frame to frame).
 constexpr const char* kTaeFile   = "LTX23_video_vae_bf16.safetensors";
+constexpr const char* kUpsFile   = "ltx-2.3-spatial-upscaler-x2-1.1.safetensors";
 constexpr const char* kDitFile   =
     "ltx-2.3-22b-distilled-1.1_transformer_only_fp8_scaled.safetensors";
 
@@ -207,6 +208,9 @@ ComponentModuleCache<LtxDiT>& ltx_dit_cache() {
 }
 ComponentModuleCache<LtxVideoVAE>& ltx_vae_cache() {
     static ComponentModuleCache<LtxVideoVAE> inst; return inst;
+}
+ComponentModuleCache<LtxLatentUpsampler>& ltx_ups_cache() {
+    static ComponentModuleCache<LtxLatentUpsampler> inst; return inst;
 }
 
 
@@ -269,6 +273,12 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
     g.lh = g.height / LtxTinyAEImpl::kSpatialScale;
     g.lw = g.width  / LtxTinyAEImpl::kSpatialScale;
     g.fps = req.fps > 0 ? req.fps : 24;
+    // Base pass runs at half resolution; the latent is upsampled x2 before the
+    // refinement pass. Snap the half geometry too so it is legal on its own.
+    int bw = g.width / 2, bh = g.height / 2, bf = g.frames;
+    ltx_snap_geometry(bw, bh, bf);
+    g.blh = bh / LtxVideoVAEImpl::kSpatialScale;
+    g.blw = bw / LtxVideoVAEImpl::kSpatialScale;
     return g;
 }
 
@@ -339,6 +349,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     // its 1.56 GiB behind puts the denoise at 15.45 GiB against a 15.05 GiB
     // budget and OOMs at 720p; the decode stage reloads it afterwards.
     if (!dit_) {
+        unload_ups();
         // Nothing of ours may be held when the 13.9 GiB DiT lands — including
         // the VAE, which the i2v guide encode pulls in just beforehand.
         unload_text(); unload_conn(); unload_tae();
@@ -366,11 +377,33 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
 void LtxPipeline::unload_dit() { dit_token_ = VRAMRegistry::kInvalidToken; dit_ = LtxDiT{nullptr}; dit_lora_key_.clear(); }
 bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
+LtxLatentUpsampler& LtxPipeline::load_ups() {
+    if (!ups_) {
+        unload_text(); unload_conn(); unload_dit();
+        ltx_ensure_vram(device_, 1200ull * 1024 * 1024, {}, "upsample");
+        auto uf = SafetensorsFile::open(g_ltx_dir / kUpsFile);
+        const auto payload = payload_hash_of(content_tag(uf->path()) + ":ltx_ups");
+        auto loaded = ltx_ups_cache().get(
+            payload, device_, dtype_, "ltx_ups", "LTX-Upsampler",
+            /*evict_priority=*/0.3, uf,
+            [uf](LtxLatentUpsampler& m, torch::Device dev, c10::ScalarType dt) {
+                m = LtxLatentUpsampler();
+                m->load(*uf, dev, dt);
+            },
+            /*family=*/"ltx");
+        ups_ = loaded.model;
+        ups_token_ = loaded.token;
+    }
+    return ups_;
+}
+void LtxPipeline::unload_ups() { ups_token_ = VRAMRegistry::kInvalidToken; ups_ = LtxLatentUpsampler{nullptr}; }
+bool LtxPipeline::ups_loaded() const { return static_cast<bool>(ups_); }
+
 LtxVideoVAE& LtxPipeline::load_tae() {
     // The decode needs only the latent, so the DiT goes first — otherwise the
     // clip allocation lands on a card still holding 13.9 GiB of weights.
     if (!tae_) {
-        unload_text(); unload_conn(); unload_dit();
+        unload_text(); unload_conn(); unload_dit(); unload_ups();
         ltx_ensure_vram(device_, vram_coeff::kLtxTaeBytes, {}, "vae");
         auto tf = SafetensorsFile::open(g_ltx_dir / kTaeFile);
         const auto payload = payload_hash_of(content_tag(tf->path()) + ":ltx_vae");
@@ -421,75 +454,110 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);      // [3,H,W]
 
     auto& tae = load_tae();
-    // [1,T,3,H,W]: encode() repeat-pads T up to a multiple of 8, so one frame in
-    // gives exactly one latent frame out.
-    auto x = img.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_);
-    auto lat = tae->encode(x);                                               // [1,1,128,lh,lw]
-    return lat.narrow(1, 0, 1).contiguous();
+    // Both resolutions in one pass while the VAE is resident: the base pass
+    // needs the half-res guide, the refinement pass the full-res one.
+    auto full = tae->encode(img.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_))
+                    .narrow(1, 0, 1).contiguous();                   // [1,1,128,lh,lw]
+
+    auto small = hwc;
+    if (small.size(0) != geo.height / 2 || small.size(1) != geo.width / 2)
+        small = lanczos_resize_u8(hwc, geo.blh * LtxVideoVAEImpl::kSpatialScale,
+                                       geo.blw * LtxVideoVAEImpl::kSpatialScale);
+    auto simg = small.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
+    auto base = tae->encode(simg.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_))
+                    .narrow(1, 0, 1).contiguous();                   // [1,1,128,blh,blw]
+
+    // Flattened and concatenated so one StageBus slot carries both; the sampler
+    // splits them by known element count.
+    return torch::cat({base.flatten(), full.flatten()}, 0);
 }
 
 torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geometry& geo,
                                             const torch::Tensor& ctx,
                                             const torch::Tensor& cond) {
     torch::NoGradGuard ng;
-    auto& dit = load_dit(req);
+    const int64_t C = LtxVideoVAEImpl::kLatentChannels;
+    const int64_t n_base = geo.lt > 0 ? geo.blh * geo.blw : 0;
+    const int64_t n_full = geo.lh * geo.lw;
+
+    // Split the packed guide (see stage_image_encode).
+    torch::Tensor g_base, g_full;
+    if (cond.defined() && cond.numel() > 0) {
+        const int64_t nb = C * n_base, nf = C * n_full;
+        TORCH_CHECK(cond.numel() == nb + nf, "ltx: packed guide size mismatch");
+        g_base = cond.narrow(0, 0, nb).view({1, 1, C, geo.blh, geo.blw})
+                     .permute({0, 1, 3, 4, 2}).reshape({1, n_base, C}).to(torch::kFloat32);
+        g_full = cond.narrow(0, nb, nf).view({1, 1, C, geo.lh, geo.lw})
+                     .permute({0, 1, 3, 4, 2}).reshape({1, n_full, C}).to(torch::kFloat32);
+    }
 
     int64_t seed = req.seed;
     if (seed == -1) seed = static_cast<int64_t>(std::random_device{}()) & 0x7fffffff;
     auto gen = at::cuda::detail::createCUDAGenerator(device_.index());
     gen.set_current_seed(static_cast<uint64_t>(seed));
 
-    auto x5 = torch::randn({1, geo.lt, LtxVideoVAEImpl::kLatentChannels, geo.lh, geo.lw}, gen,
-                           torch::TensorOptions().device(device_).dtype(torch::kFloat32));
-    auto tok = ltx_patchify(x5.to(dtype_));
-    auto x = tok.tokens.to(torch::kFloat32);
-
-    const auto sigmas = ltx_sigmas(req.steps, geo.tokens());
     auto c = ctx.to(device_).to(dtype_);
+    torch::Tensor latent;
 
-    // I2V: the conditioning frame is latent frame 0, and token order is t-major,
-    // so it occupies the FIRST lh*lw tokens. Those tokens are held at the clean
-    // value across every step — the same "frame 0 overwritten every step at
-    // timestep 0" trick WanPipeline uses, and for the same reason: this is a T2V
-    // architecture (in_channels == out_channels == 128), so there is no channel
-    // concat to feed conditioning through.
-    const int64_t n0 = geo.lh * geo.lw;
-    torch::Tensor cond_tok;
-    if (cond.defined() && cond.numel() > 0) {
-        cond_tok = cond.to(device_).to(torch::kFloat32)
-                       .permute({0, 1, 3, 4, 2})              // [1,1,lh,lw,128]
-                       .reshape({1, n0, LtxVideoVAEImpl::kLatentChannels});
-        // samplers.py: x = x*denoise_mask + latent_image*(1-denoise_mask),
-        // with denoise_mask = 1 - strength on the guide frames.
-        const double m = 1.0 - kGuideStrength;
-        x.narrow(1, 0, n0).mul_(m).add_(cond_tok * (1.0 - m));
-    }
+    // ---- Stage 1: base pass at HALF resolution --------------------------
+    {
+        auto& dit = load_dit(req);
+        auto x5 = torch::randn({1, geo.lt, C, geo.blh, geo.blw}, gen,
+                               torch::TensorOptions().device(device_).dtype(torch::kFloat32));
+        auto tok = ltx_patchify(x5.to(dtype_));
+        auto x = tok.tokens.to(torch::kFloat32);
 
-    for (int i = 0; i < req.steps; ++i) {
-        const double s_i = sigmas[static_cast<std::size_t>(i)];
-        const double s_n = sigmas[static_cast<std::size_t>(i) + 1];
-        auto v = dit->forward(x.to(dtype_), c, s_i, tok.pos,
-                              static_cast<double>(geo.fps),
-                              cond_tok.defined() ? n0 : 0,
-                              (1.0 - kGuideStrength) * s_i).to(torch::kFloat32);
-        // CONST: denoised = x - v*sigma.
-        auto denoised = x - v * s_i;
-        if (s_n <= 0.0) {
-            x = denoised;                       // final step lands on the data
-        } else {
-            const auto a = ltx_ancestral_step(s_i, s_n, kLtxEta);
-            auto d = (x - denoised * a.alpha_s) / s_i;
-            x = denoised * a.alpha_t + d * a.sigma_down;
-            if (a.sigma_up > 0.0) {
-                x = x + torch::randn_like(x, gen) * (a.alpha_t * a.sigma_up);
+        const double gm = 1.0 - kGuideStrength;
+        if (g_base.defined()) x.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
+
+        const auto sig = ltx_sigmas(req.steps, geo.base_tokens());
+        for (int i = 0; i < req.steps; ++i) {
+            const double s_i = sig[static_cast<std::size_t>(i)], s_n = sig[static_cast<std::size_t>(i) + 1];
+            auto v = dit->forward(x.to(dtype_), c, s_i, tok.pos, static_cast<double>(geo.fps),
+                                  g_base.defined() ? n_base : 0,
+                                  (1.0 - kGuideStrength) * s_i).to(torch::kFloat32);
+            auto den = x - v * s_i;
+            if (s_n <= 0.0) { x = den; }
+            else {
+                const auto a = ltx_ancestral_step(s_i, s_n, kLtxEta);
+                auto d = (x - den * a.alpha_s) / s_i;
+                x = den * a.alpha_t + d * a.sigma_down;
+                if (a.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a.alpha_t * a.sigma_up);
             }
+            if (g_base.defined()) x.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
         }
-        if (cond_tok.defined()) {
-            const double m = 1.0 - kGuideStrength;
-            x.narrow(1, 0, n0).mul_(m).add_(cond_tok * (1.0 - m));
-        }
+        latent = ltx_unpatchify(x.to(dtype_), geo.lt, geo.blh, geo.blw);
     }
-    return ltx_unpatchify(x.to(dtype_), geo.lt, geo.lh, geo.lw);
+
+    // ---- Stage 2: x2 latent upsample ------------------------------------
+    latent = load_ups()->forward(latent.to(dtype_));
+
+    // ---- Stage 3: 3-step refinement at full resolution -------------------
+    {
+        auto& dit = load_dit(req);
+        const auto rs = ltx_refine_sigmas();
+        auto rtok = ltx_patchify(latent.to(dtype_));
+        auto rx = rtok.tokens.to(torch::kFloat32);
+        const double s0 = rs[0];
+        rx = rx * (1.0 - s0) + torch::randn_like(rx, gen) * s0;
+        if (g_full.defined()) rx.narrow(1, 0, n_full).copy_(g_full);
+
+        for (std::size_t i = 0; i + 1 < rs.size(); ++i) {
+            auto v = dit->forward(rx.to(dtype_), c, rs[i], rtok.pos,
+                                  static_cast<double>(geo.fps),
+                                  g_full.defined() ? n_full : 0, 0.0).to(torch::kFloat32);
+            auto den = rx - v * rs[i];
+            if (rs[i + 1] <= 0.0) { rx = den; }
+            else {
+                const auto a = ltx_ancestral_step(rs[i], rs[i + 1], 0.0);   // euler_cfg_pp
+                auto d = (rx - den * a.alpha_s) / rs[i];
+                rx = den * a.alpha_t + d * a.sigma_down;
+            }
+            if (g_full.defined()) rx.narrow(1, 0, n_full).copy_(g_full);
+        }
+        latent = ltx_unpatchify(rx.to(dtype_), geo.lt, geo.lh, geo.lw);
+    }
+    return latent;
 }
 
 torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometry&,

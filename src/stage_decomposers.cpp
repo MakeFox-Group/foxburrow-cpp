@@ -2338,6 +2338,8 @@ public:
         return static_cast<std::size_t>(geo_.tokens()) * 1024ull;
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
+        // The stage now runs base + upsample + refine internally; the refine
+        // pass at FULL resolution is the peak.
         return vram_coeff::kLtxDitBytes + ltx_dit_activation_bytes(geo_);
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {

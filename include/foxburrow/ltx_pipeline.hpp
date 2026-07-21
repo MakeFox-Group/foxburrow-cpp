@@ -21,6 +21,7 @@
 #include "foxburrow/job_params.hpp"
 #include "foxburrow/ltx_dit.hpp"
 #include "foxburrow/ltx_tae.hpp"
+#include "foxburrow/ltx_upsampler.hpp"
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/model_family.hpp"
@@ -130,6 +131,9 @@ public:
         int64_t lt = 0, lh = 0, lw = 0;    // latent [1,lt,128,lh,lw]
         int     fps = 24;
         int64_t tokens() const { return lt * lh * lw; }
+        // The blueprint samples at HALF resolution and upsamples the latent x2.
+        int64_t blh = 0, blw = 0;             // base-pass latent dims
+        int64_t base_tokens() const { return lt * blh * blw; }
     };
     static Geometry geometry_for(const GenerateParams& req);
 
@@ -165,6 +169,7 @@ public:
     LtxDiT&         load_dit(const GenerateParams& req);
     void unload_dit();  bool dit_loaded() const;
     LtxVideoVAE&    load_tae();   void unload_tae();   bool tae_loaded()   const;
+    LtxLatentUpsampler& load_ups(); void unload_ups();  bool ups_loaded()   const;
 
     // Return freed blocks to the driver, not just to the caching allocator.
     void release_free_vram();
@@ -178,6 +183,7 @@ private:
     LtxConnector   conn_{nullptr};
     LtxDiT         dit_{nullptr};
     LtxVideoVAE    tae_{nullptr};
+    LtxLatentUpsampler ups_{nullptr};
     // The DiT is mutated by the at-output LoRA stack, so a LoRA'd DiT is a
     // DISTINCT residency identity — see the Wan decomposer's dit_label note.
     std::string    dit_lora_key_;
@@ -187,6 +193,7 @@ private:
     VRAMRegistry::Token conn_token_ = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token dit_token_  = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token tae_token_  = VRAMRegistry::kInvalidToken;
+    VRAMRegistry::Token ups_token_  = VRAMRegistry::kInvalidToken;
 };
 
 }  // namespace foxburrow

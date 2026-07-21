@@ -459,7 +459,23 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
     auto prompt_ts = prompt_adaln_lin->forward(torch::silu(pemb)).unsqueeze(1);
 
     auto pe = build_rope(pos, x.device(), dt);
-    for (auto& b : blocks_) { b->cond_tokens_ = cond_tokens; x = b->forward(x, context, ts, prompt_ts, pe); }
+    if (!cfg_.stream_blocks) {
+        for (auto& b : blocks_) {
+            b->cond_tokens_ = cond_tokens;
+            x = b->forward(x, context, ts, prompt_ts, pe);
+        }
+    } else {
+        // Stream: pull block i, forward, drop. Keeps resident weights to one
+        // block instead of all 48.
+        TORCH_CHECK(stream_src_ != nullptr, "ltx-dit: streaming without a source");
+        for (int i = 0; i < cfg_.num_layers; ++i) {
+            auto& b = blocks_[static_cast<std::size_t>(i)];
+            load_block(*stream_src_, i, stream_device_, stream_dtype_);
+            b->cond_tokens_ = cond_tokens;
+            x = b->forward(x, context, ts, prompt_ts, pe);
+            free_block(i);
+        }
+    }
 
     // Final modulation then project back to latent channels.
     // scale_shift_table[None,None] + embedded_timestep[:,:,None] — the raw
@@ -484,6 +500,95 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
 }
 
 // ---------------------------------------------------------------------------
+// Load exactly ONE transformer block's weights. Split out of load() so the
+// streaming path can pull a block on demand and drop it again — the full model
+// is 25 GiB of fp8 against a 15.4 GiB card once the audio branch exists, so
+// holding all 48 resident is not an option.
+void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
+                            c10::ScalarType dtype) {
+    torch::NoGradGuard ng;
+    const std::string P = "model.diffusion_model.";
+    int loaded = 0, missing = 0, fp8n = 0;
+    auto put = [&](torch::Tensor dst, const std::string& key) {
+        auto e = f.get(key);
+        if (!e) { ++missing; return; }
+        std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
+        dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
+        dst.data().copy_(f.materialize(key).to(dtype), true);
+        ++loaded;
+    };
+    auto put_lin = [&](nn::Linear& l, const std::string& base) {
+        const std::string wk = P + base + ".weight";
+        auto e  = f.get(wk);
+        auto se = f.get(P + base + ".weight_scale");
+        if (e && se && e->dtype == "F8_E4M3") {
+            std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
+            const float sc = f.materialize(P + base + ".weight_scale")
+                                 .to(torch::kFloat32).item<float>();
+            auto g8 = at::empty(sizes, at::TensorOptions().device(device)
+                                           .dtype(c10::kFloat8_e4m3fn));
+            g8.copy_(f.materialize(wk).pin_memory(), true);
+            l->weight_fp8        = std::move(g8);
+            l->weight_scale      = torch::full({1}, sc, at::TensorOptions()
+                                       .device(device).dtype(torch::kFloat32));
+            l->weight_scale_host = sc;
+            l->use_prequantized_fp8();
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++loaded; ++fp8n;
+        } else {
+            put(l->weight, wk);
+        }
+        // NOT gated on numel(): free_block() leaves the bias as a defined but
+        // EMPTY tensor, so a numel()>0 guard silently skips reloading it on the
+        // next stream-in and the forward then broadcasts against size 0.
+        if (l->bias.defined()) put(l->bias, P + base + ".bias");
+    };
+
+    const std::string b = "transformer_blocks." + std::to_string(idx) + ".";
+    auto& blk = blocks_[static_cast<std::size_t>(idx)];
+    for (auto* a : {&blk->attn1, &blk->attn2}) {
+        const std::string an = (a == &blk->attn1) ? "attn1." : "attn2.";
+        put_lin((*a)->to_q,   b + an + "to_q");
+        put_lin((*a)->to_k,   b + an + "to_k");
+        put_lin((*a)->to_v,   b + an + "to_v");
+        put_lin((*a)->to_out0, b + an + "to_out.0");
+        put_lin((*a)->to_gate_logits, b + an + "to_gate_logits");
+        put((*a)->q_norm_w, P + b + an + "q_norm.weight");
+        put((*a)->k_norm_w, P + b + an + "k_norm.weight");
+    }
+    put_lin(blk->ff_in,  b + "ff.net.0.proj");
+    put_lin(blk->ff_out, b + "ff.net.2");
+    put(blk->scale_shift_table,        P + b + "scale_shift_table");
+    put(blk->prompt_scale_shift_table, P + b + "prompt_scale_shift_table");
+    if (missing)
+        throw std::runtime_error("ltx-dit: block " + std::to_string(idx) + " missing " +
+                                 std::to_string(missing) + " tensors");
+}
+
+// Release a block's device weights. The module keeps its shape metadata so the
+// next load_block() can refill it in place.
+void LtxDiTImpl::free_block(int idx) {
+    auto& blk = blocks_[static_cast<std::size_t>(idx)];
+    auto drop = [](nn::Linear& l) {
+        l->weight_fp8 = torch::Tensor();
+        l->weight_scale = torch::Tensor();
+        l->fp8_gemm_ = false;
+        l->weight.set_data(torch::empty({0}, l->weight.options()));
+        if (l->bias.defined()) l->bias.set_data(torch::empty({0}, l->bias.options()));
+    };
+    for (auto* a : {&blk->attn1, &blk->attn2}) {
+        drop((*a)->to_q); drop((*a)->to_k); drop((*a)->to_v);
+        drop((*a)->to_out0); drop((*a)->to_gate_logits);
+        (*a)->q_norm_w.set_data(torch::empty({0}, (*a)->q_norm_w.options()));
+        (*a)->k_norm_w.set_data(torch::empty({0}, (*a)->k_norm_w.options()));
+    }
+    drop(blk->ff_in); drop(blk->ff_out);
+    blk->scale_shift_table.set_data(torch::empty({0}, blk->scale_shift_table.options()));
+    blk->prompt_scale_shift_table.set_data(
+        torch::empty({0}, blk->prompt_scale_shift_table.options()));
+}
+
 void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     const std::string P = "model.diffusion_model.";
@@ -539,23 +644,17 @@ void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
     put_lin(prompt_adaln_lin, "prompt_adaln_single.linear");
     put(scale_shift_table, P + "scale_shift_table");
 
-    for (int i = 0; i < cfg_.num_layers; ++i) {
-        const std::string b = "transformer_blocks." + std::to_string(i) + ".";
-        auto& blk = blocks_[static_cast<std::size_t>(i)];
-        for (auto* a : {&blk->attn1, &blk->attn2}) {
-            const std::string an = (a == &blk->attn1) ? "attn1." : "attn2.";
-            put_lin((*a)->to_q,   b + an + "to_q");
-            put_lin((*a)->to_k,   b + an + "to_k");
-            put_lin((*a)->to_v,   b + an + "to_v");
-            put_lin((*a)->to_out0, b + an + "to_out.0");
-            put_lin((*a)->to_gate_logits, b + an + "to_gate_logits");
-            put((*a)->q_norm_w, P + b + an + "q_norm.weight");
-            put((*a)->k_norm_w, P + b + an + "k_norm.weight");
-        }
-        put_lin(blk->ff_in,  b + "ff.net.0.proj");
-        put_lin(blk->ff_out, b + "ff.net.2");
-        put(blk->scale_shift_table,        P + b + "scale_shift_table");
-        put(blk->prompt_scale_shift_table, P + b + "prompt_scale_shift_table");
+    // Streaming keeps the per-block weights on the host and pulls them in
+    // during forward. The non-block parameters above are small and stay
+    // resident.
+    stream_src_    = &f;
+    stream_device_ = device;
+    stream_dtype_  = dtype;
+    if (!cfg_.stream_blocks) {
+        for (int i = 0; i < cfg_.num_layers; ++i) load_block(f, i, device, dtype);
+    } else {
+        spdlog::info("[ltx-dit] block streaming ENABLED ({} blocks held on host)",
+                     cfg_.num_layers);
     }
 
     spdlog::info("[ltx-dit] loaded {} tensors ({} missing) onto {} as {} — {} native fp8",

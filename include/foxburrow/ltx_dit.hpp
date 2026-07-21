@@ -127,6 +127,11 @@ public:
     torch::Tensor forward(const torch::Tensor& context);
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
+    // Per-block load/free, used by the streaming forward.
+    void load_block(SafetensorsFile& f, int idx, torch::Device device,
+                    c10::ScalarType dtype);
+    void free_block(int idx);
+
     // Single-block entry point, for the numerical diff against ComfyUI.
     torch::Tensor block0_forward(const torch::Tensor& x, const torch::Tensor& ctx,
                                  const torch::Tensor& ts, const torch::Tensor& pts,
@@ -160,6 +165,11 @@ public:
                           int64_t cond_tokens = 0, double cond_sigma = 0.0);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+
+    // Per-block load/free, used by the streaming forward.
+    void load_block(SafetensorsFile& f, int idx, torch::Device device,
+                    c10::ScalarType dtype);
+    void free_block(int idx);
 
     // Single-block entry point, for the numerical diff against ComfyUI.
     torch::Tensor block0_forward(const torch::Tensor& x, const torch::Tensor& ctx,
@@ -200,6 +210,12 @@ private:
     std::vector<LtxBlock> blocks_;
 
     double frame_rate_ = 25.0;           // set per forward; read by build_rope
+
+    // Streaming source. The safetensors mapping stays alive for the pipeline's
+    // lifetime, so blocks can be pulled per forward without re-opening.
+    SafetensorsFile* stream_src_ = nullptr;
+    torch::Device    stream_device_{torch::kCPU};
+    c10::ScalarType  stream_dtype_ = torch::kBFloat16;
 
     std::vector<torch::Tensor> build_rope(const torch::Tensor& pos, torch::Device dev,
                                           c10::ScalarType dt);

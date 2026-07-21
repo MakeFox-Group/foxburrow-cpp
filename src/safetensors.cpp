@@ -9,6 +9,8 @@
 #include <unistd.h>
 
 #include <cuda_runtime.h>
+
+#include <chrono>
 #include <spdlog/spdlog.h>
 
 #include <atomic>
@@ -204,6 +206,26 @@ SafetensorsFile::~SafetensorsFile() {
     if (fd_ >= 0) {
         ::close(fd_);
     }
+}
+
+bool SafetensorsFile::pin_host() {
+    if (host_registered_) return true;
+    if (!map_ || map_ == MAP_FAILED) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (auto e = cudaHostRegister(map_, map_size_, cudaHostRegisterDefault);
+        e != cudaSuccess) {
+        cudaGetLastError();   // clear the sticky error; the pageable path still works
+        spdlog::warn("[safetensors] cudaHostRegister({} MiB) failed: {} — "
+                     "uploads stay pageable", map_size_ / (1024 * 1024),
+                     cudaGetErrorString(e));
+        return false;
+    }
+    host_registered_ = true;
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    spdlog::info("[safetensors] page-locked {} MiB of {} in {:.0f} ms",
+                 map_size_ / (1024 * 1024), source_path_.filename().string(), ms);
+    return true;
 }
 
 std::vector<std::string> SafetensorsFile::keys() const {

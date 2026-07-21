@@ -61,6 +61,18 @@ public:
     const torch::Tensor& materialize_ready(std::string_view key, c10::ScalarType dtype);
 
 
+    // Page-lock the whole mapping (cudaHostRegister) so materialize() returns a
+    // zero-copy view over PINNED host memory. That makes a subsequent
+    // cudaMemcpyAsync a real async DMA: a copy out of pageable memory is
+    // synchronous whatever non_blocking says, and routing it through the pinned
+    // staging ring instead costs an extra full host memcpy per upload. For a
+    // model that streams its weights every step -- LTX pulls ~14 GiB per
+    // denoise step -- that difference is the whole budget.
+    //
+    // Idempotent; returns false if registration fails (falls back to the
+    // pageable path). Call prefetch_data() first so the pages are resident.
+    bool pin_host();
+
     // Force all data-section bytes into RAM via one sequential read pass.
     // Default-open's MADV_WILLNEED is async (the kernel may or may not have
     // started prefetching by the time materialize_ready hits a tensor),

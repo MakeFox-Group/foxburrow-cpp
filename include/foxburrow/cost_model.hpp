@@ -149,7 +149,14 @@ inline constexpr std::size_t kLtxConnBytes        = 3140ull * 1024 * 1024;   // 
 // so ~1/4 the parameters. Loaded in the SAME stage as the video connector, so
 // the connect stage must reserve both or it admits itself into an OOM.
 inline constexpr std::size_t kLtxAudioConnBytes   =  820ull * 1024 * 1024;
-inline constexpr std::size_t kLtxDitBytes         = 13900ull * 1024 * 1024;  // registry-measured 13768.9 MiB
+// The DiT BLOCK-STREAMS its 48 blocks: they live on the host and only the block
+// being computed is resident, so what stays on the card is the embeddings, the
+// connector-adjacent projections and ONE block. Measured 0.85 GiB resident and
+// a 2.55 GiB denoise peak at 960x544x73 (it was 13.88/15.19 before streaming).
+// Reserving the old full-weights figure made every LTX DAG cold_infeasible on a
+// 16 GiB card: 13.9 GiB of weights that are not there, plus real activations,
+// does not fit under the budget.
+inline constexpr std::size_t kLtxDitBytes         =  1024ull * 1024 * 1024;
 // The FULL CausalVideoAutoencoder decoder, not the 23 MB TAE. Measured
 // 7.04 GiB peak decoding 25 frames at 1280x704.
 inline constexpr std::size_t kLtxTaeBytes         = 1440ull * 1024 * 1024;   // registry-measured 1395.4 MiB

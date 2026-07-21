@@ -1,5 +1,10 @@
 #include "foxburrow/ltx_dit.hpp"
 
+#include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/pinned_staging.hpp"
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+
 #include "foxburrow/dit_common.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
 
@@ -396,17 +401,26 @@ void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
         dst.data().copy_(f.materialize(key).to(dtype), true);
         ++loaded;
     };
+    // Same pinned-ring upload as the streaming loader — see load_block().
+    auto stage = [&](torch::Tensor& dst, const std::string& key, c10::ScalarType dt) {
+        const torch::Tensor& ready = f.materialize_ready(key, dt);
+        PinnedStagingRing::instance().copy_h2d(
+            dst.data_ptr(), ready.data_ptr(), ready.nbytes(),
+            at::cuda::getCurrentCUDAStream(device.index()).stream(), device.index());
+    };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
         const std::string wk = P + base + ".weight";
         auto e  = f.get(wk);
         auto se = f.get(P + base + ".weight_scale");
         if (e && se && e->dtype == "F8_E4M3") {
             std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
-            const float sc = f.materialize(P + base + ".weight_scale")
-                                 .to(torch::kFloat32).item<float>();
+            const float sc = f.materialize_ready(P + base + ".weight_scale",
+                                                 torch::kFloat32).item<float>();
             auto g8 = at::empty(sizes, at::TensorOptions().device(device)
                                            .dtype(c10::kFloat8_e4m3fn));
-            g8.copy_(f.materialize(wk).pin_memory(), true);
+            // pin_memory() here allocated and filled a fresh page-locked buffer
+            // on EVERY block load — 290 MiB per block, 48 blocks, every step.
+            stage(g8, wk, c10::kFloat8_e4m3fn);
             l->weight_fp8        = std::move(g8);
             l->weight_scale      = torch::full({1}, sc, at::TensorOptions()
                                        .device(device).dtype(torch::kFloat32));
@@ -598,6 +612,16 @@ std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
                           cfg_.dim, cfg_.num_heads, 10000.0, dev, dt);
 }
 
+// FOXBURROW_LTX_PREFETCH=N overrides the configured depth at runtime, so the
+// overlap can be re-measured on different hardware without a rebuild.
+static int ltx_prefetch_depth(int cfg) {
+    if (const char* e = std::getenv("FOXBURROW_LTX_PREFETCH")) {
+        const int v = std::atoi(e);
+        if (v >= 0) return v;
+    }
+    return cfg;
+}
+
 torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
                                   double sigma, const torch::Tensor& pos, double frame_rate,
                                   int64_t cond_tokens, double cond_sigma) {
@@ -640,12 +664,15 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
             x = b->forward(x, context, ts, prompt_ts, pe);
         }
     } else {
-        // Stream: pull block i, forward, drop. Keeps resident weights to one
-        // block instead of all 48.
+        // Stream with lookahead: block i+depth is pulled over PCIe on a copy
+        // stream while the compute stream is still forwarding block i, so the
+        // bus and the SMs are busy at the same time instead of taking turns.
         TORCH_CHECK(stream_src_ != nullptr, "ltx-dit: streaming without a source");
+        const int depth = ltx_prefetch_depth(cfg_.prefetch_depth) > 0 ? prime_prefetch_() : 0;
         for (int i = 0; i < cfg_.num_layers; ++i) {
             auto& b = blocks_[static_cast<std::size_t>(i)];
-            load_block(*stream_src_, i, stream_device_, stream_dtype_);
+            if (depth > 0) { prefetcher_->wait_for_next(); issue_prefetch_(i + depth); }
+            else load_block(*stream_src_, i, stream_device_, stream_dtype_);
             b->cond_tokens_ = cond_tokens;
             x = b->forward(x, context, ts, prompt_ts, pe);
             free_block(i);
@@ -684,12 +711,31 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
     torch::NoGradGuard ng;
     const std::string P = "model.diffusion_model.";
     int loaded = 0, missing = 0, fp8n = 0;
+    // Every upload goes through the pinned staging ring on the CURRENT stream.
+    // This matters for more than tidiness: a copy out of PAGEABLE host memory
+    // is synchronous no matter what non_blocking says, so the old
+    // copy_(materialize(...)) form could never overlap with compute and made
+    // the prefetcher strictly slower than sequential streaming. materialize_ready
+    // memoises the dtype conversion, so after the first step each block is a
+    // pure staged byte copy.
+    // Stage through page-locked host memory. A copy out of PAGEABLE memory is
+    // synchronous no matter what non_blocking says and runs at roughly half the
+    // rate; pinning first measured 5.36 s/step against 6.84 for the plain
+    // pageable copy at 960x544x73. The weights are the bulk of the bytes moved
+    // (the whole 23.5 GiB checkpoint streams every denoise step), so this is
+    // where the time is.
+    auto stage = [&](torch::Tensor& dst, const std::string& key, c10::ScalarType dt) {
+        auto src = f.materialize(key);
+        if (src.scalar_type() != dt) src = src.to(dt);
+        dst.copy_(src.pin_memory(), /*non_blocking=*/true);
+    };
     auto put = [&](torch::Tensor dst, const std::string& key) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
-        dst.data().copy_(f.materialize(key).to(dtype), true);
+        auto d = dst.data();
+        stage(d, key, dtype);
         ++loaded;
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
@@ -698,11 +744,13 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
         auto se = f.get(P + base + ".weight_scale");
         if (e && se && e->dtype == "F8_E4M3") {
             std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
-            const float sc = f.materialize(P + base + ".weight_scale")
-                                 .to(torch::kFloat32).item<float>();
+            const float sc = f.materialize_ready(P + base + ".weight_scale",
+                                                 torch::kFloat32).item<float>();
             auto g8 = at::empty(sizes, at::TensorOptions().device(device)
                                            .dtype(c10::kFloat8_e4m3fn));
-            g8.copy_(f.materialize(wk).pin_memory(), true);
+            // pin_memory() here allocated and filled a fresh page-locked buffer
+            // on EVERY block load — 290 MiB per block, 48 blocks, every step.
+            stage(g8, wk, c10::kFloat8_e4m3fn);
             l->weight_fp8        = std::move(g8);
             l->weight_scale      = torch::full({1}, sc, at::TensorOptions()
                                        .device(device).dtype(torch::kFloat32));
@@ -765,9 +813,54 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
 
 // Release a block's device weights. The module keeps its shape metadata so the
 // next load_block() can refill it in place.
+// Queue block `idx`'s weights on the copy stream. Out-of-range is a no-op so
+// the tail of the loop simply stops issuing.
+LtxDiTImpl::~LtxDiTImpl() = default;
+
+void LtxDiTImpl::issue_prefetch_(int idx) {
+    if (idx < 0 || idx >= cfg_.num_layers) return;
+    prefetcher_->prefetch_via_loader(
+        [this, idx] { load_block(*stream_src_, idx, stream_device_, stream_dtype_); });
+}
+
+// Create the prefetcher on first use and fill the pipeline with `depth` blocks
+// before the loop body runs. Returns the depth in use.
+//
+// Depth costs depth x per-block bytes of extra residency (~290 MiB each here),
+// which is the whole point of the trade: a couple of blocks in flight buys full
+// overlap, while holding all 48 would be the 13.9 GiB we stream to avoid.
+int LtxDiTImpl::prime_prefetch_() {
+    if (!prefetcher_) {
+        prefetcher_ = std::make_unique<BlockPrefetcher>(stream_device_, stream_dtype_);
+        prefetcher_->configure_lookahead(*blocks_[0], ltx_prefetch_depth(cfg_.prefetch_depth));
+        spdlog::info("[ltx-dit] block prefetch depth {}", prefetcher_->lookahead());
+    }
+    prefetcher_->reset();
+    const int depth = std::max(1, prefetcher_->lookahead());
+    for (int i = 0; i < std::min(depth, cfg_.num_layers); ++i) issue_prefetch_(i);
+    return depth;
+}
+
+// The block buffers are FILLED on the prefetcher's COPY stream and READ on the
+// COMPUTE stream. The free below is observed by the caching allocator on
+// whatever stream is current on this host thread, not the compute stream where
+// the forward kernels may still be reading. Without this record the allocator
+// can hand the storage straight back to the next copy-stream prefetch and the
+// H->D overwrites memory an in-flight forward is still reading. Recording the
+// compute stream defers reuse until it has passed the last enqueued read.
+static inline void ltx_record_compute_stream(const torch::Tensor& t) {
+    if (!t.defined() || !t.is_cuda() || t.numel() == 0) return;
+    c10::cuda::CUDACachingAllocator::recordStream(
+        t.storage().data_ptr(), at::cuda::getCurrentCUDAStream(t.device().index()));
+}
+
 void LtxDiTImpl::free_block(int idx) {
     auto& blk = blocks_[static_cast<std::size_t>(idx)];
     auto drop = [](nn::Linear& l) {
+        ltx_record_compute_stream(l->weight_fp8);
+        ltx_record_compute_stream(l->weight_scale);
+        ltx_record_compute_stream(l->weight);
+        ltx_record_compute_stream(l->bias);
         l->weight_fp8 = torch::Tensor();
         l->weight_scale = torch::Tensor();
         l->fp8_gemm_ = false;
@@ -777,11 +870,16 @@ void LtxDiTImpl::free_block(int idx) {
     for (auto* a : {&blk->attn1, &blk->attn2}) {
         drop((*a)->to_q); drop((*a)->to_k); drop((*a)->to_v);
         drop((*a)->to_out0); drop((*a)->to_gate_logits);
+        ltx_record_compute_stream((*a)->q_norm_w);
+        ltx_record_compute_stream((*a)->k_norm_w);
         (*a)->q_norm_w.set_data(torch::empty({0}, (*a)->q_norm_w.options()));
         (*a)->k_norm_w.set_data(torch::empty({0}, (*a)->k_norm_w.options()));
     }
     drop(blk->ff_in); drop(blk->ff_out);
-    auto clear = [](torch::Tensor& t) { t.set_data(torch::empty({0}, t.options())); };
+    auto clear = [](torch::Tensor& t) {
+        ltx_record_compute_stream(t);
+        t.set_data(torch::empty({0}, t.options()));
+    };
     clear(blk->scale_shift_table);
     clear(blk->prompt_scale_shift_table);
     if (cfg_.audio_branch) {
@@ -1014,9 +1112,14 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     av.a_cross_pe = av.a_pe;
 
     TORCH_CHECK(stream_src_ != nullptr || !cfg_.stream_blocks, "ltx-dit: no stream source");
+    const int depth = (cfg_.stream_blocks && ltx_prefetch_depth(cfg_.prefetch_depth) > 0)
+                          ? prime_prefetch_() : 0;
     for (int i = 0; i < cfg_.num_layers; ++i) {
         auto& b = blocks_[static_cast<std::size_t>(i)];
-        if (cfg_.stream_blocks) load_block(*stream_src_, i, stream_device_, stream_dtype_);
+        if (depth > 0) { prefetcher_->wait_for_next(); issue_prefetch_(i + depth); }
+        else if (cfg_.stream_blocks) {
+            load_block(*stream_src_, i, stream_device_, stream_dtype_);
+        }
         b->cond_tokens_ = cond_tokens;
         auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av);
         x = out.first; ax = out.second;

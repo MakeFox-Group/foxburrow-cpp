@@ -37,6 +37,7 @@
 #include <torch/torch.h>
 
 #include <cmath>
+#include <memory>
 #include <cstdint>
 #include <utility>
 #include <string>
@@ -85,6 +86,24 @@ struct LtxDiTConfig {
     // checkpoint is 25.2 GiB against a 16.3 GiB card, so this is not an
     // optimisation — nothing runs without it.
     bool    stream_blocks = true;
+    // Lookahead for block streaming: 0 = off (pull block i, forward, drop),
+    // N > 0 = keep N blocks in flight on a copy stream while the compute stream
+    // forwards the current one. Overridable at runtime with
+    // FOXBURROW_LTX_PREFETCH.
+    //
+    // MEASURED at 960x544x73 on a 5080, AV branch live (23.5 GiB of weights
+    // move every denoise step, so this path is dominated by H2D):
+    //     pageable copies, sequential      6.84 s/step
+    //     pinned copies,   sequential      3.28 s/step
+    //     pinned copies,   depth 2         2.02 s/step
+    // Prefetch is worth 1.6x, but ONLY on top of pinned staging: a copy out of
+    // pageable host memory is synchronous whatever non_blocking says, so with
+    // pageable sources the copy stream cannot run ahead and lookahead just adds
+    // residency (it measured SLOWER that way). The two changes are a pair.
+    //
+    // Costs depth x ~490 MiB of extra VRAM; the auto-tuner caps depth by free
+    // VRAM, which is why asking for 4 still lands on 2 on a 16 GiB card.
+    int     prefetch_depth = 2;
     int     stream_depth  = 2;
 };
 
@@ -225,6 +244,8 @@ TORCH_MODULE(LtxConnector);
 
 class LtxDiTImpl : public torch::nn::Module {
 public:
+    // Out-of-line: prefetcher_ is a unique_ptr to an incomplete type here.
+    ~LtxDiTImpl();
     explicit LtxDiTImpl(const LtxDiTConfig& cfg = {});
 
     // x       [B, L, 128]  patchified latent tokens
@@ -256,6 +277,12 @@ public:
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
     // Per-block load/free, used by the streaming forward.
+    // Block streaming with lookahead: issue_prefetch_ queues a block's H2D on the
+    // copy stream, prime_prefetch_ fills the pipeline before the forward loop.
+    void issue_prefetch_(int idx);
+    int  prime_prefetch_();
+    std::unique_ptr<class BlockPrefetcher> prefetcher_;
+
     void load_block(SafetensorsFile& f, int idx, torch::Device device,
                     c10::ScalarType dtype);
     void free_block(int idx);

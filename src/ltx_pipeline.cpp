@@ -1,7 +1,5 @@
 #include "foxburrow/ltx_pipeline.hpp"
 
-#include "foxburrow/ltx_preprocess.hpp"
-
 #include "foxburrow/video_encoder.hpp"
 
 #include "foxburrow/component_id.hpp"
@@ -32,59 +30,41 @@ int64_t ltx_latent_frames(int frames) {
     return std::max<int64_t>(1, (static_cast<int64_t>(frames) + 7) / 8);
 }
 
-// LTX-2.3 is trained at a specific frame size, and Lightricks' own distilled
-// workflow generates at 960x544 -- not at whatever the caller happens to ask
-// for. Running it at an arbitrary SDXL-shaped resolution costs coherence for
-// nothing, so requests are snapped to the nearest NATIVE shape by aspect and
-// the guide image is letterboxed into it (see letterbox_u8 in the image stage)
-// rather than stretched.
+// Video geometry follows the SOURCE IMAGE's own aspect. LTX accepts any /32
+// frame size -- there is no trained-shape catalogue to snap to -- so forcing a
+// picture into one of a handful of fixed shapes only ever cost us: either black
+// bars, or a crop that discarded content the user framed.
 //
-// Every entry is /32 and carries roughly the 960x544 token budget, so the step
-// cost is the same whichever way the clip is oriented.
-namespace {
-struct LtxNativeSize { int w, h; };
-// ONE budget, ~0.52 MP -- because that is what the reference generates at.
+// The one real constraint is a cap on the long edge. The per-card fit gate
+// refuses a stage whose token count will not fit (704x1280 at 121 frames
+// measured "needs 14417920 px, capacity 11574067"), so an uncapped native size
+// bounces jobs outright.
 //
-// LTX_2_3_HQ_PARAMS in Lightricks' ltx-pipelines sets stage_1 to
-// 1920//2 x 1088//2 = 960x544, with num_frames 121 and frame_rate 24. An earlier
-// revision capped this on a bad inference (blaming resolution for judder), then
-// uncapped it on the grounds that the cap was unjustified. Both were reasoning
-// from measurements; the actual answer was in the reference implementation's
-// constants all along.
-//
-// It also has to fit the card: 704x1280 at 121 frames is 14080 tokens and the
-// per-card gate refuses it, which bounced every video job.
-constexpr LtxNativeSize kLtxNativeSizes[] = {
-    {960, 544},   // 16:9  landscape (the workflow default)
-    {544, 960},   //  9:16 portrait
-    {832, 608},   //  4:3  landscape
-    {608, 832},   //  3:4  portrait
-    {704, 704},   //  1:1  square
-};
-}  // namespace
-
+// Both axes round to /32 (the VAE's spatial factor), never below 32.
 void ltx_native_geometry(int& width, int& height) {
+    constexpr int kMaxSide = 960;
     if (width <= 0 || height <= 0) { width = 960; height = 544; return; }
-    const double want = static_cast<double>(width) / static_cast<double>(height);
-    const double want_px = static_cast<double>(width) * height;
-    const LtxNativeSize* best = &kLtxNativeSizes[0];
-    double best_err = 1e9;
-    for (const auto& c : kLtxNativeSizes) {
-        // Everything in log space, so 2:1 and 1:2 sit equally far from 1:1 and a
-        // half-size request is as far from a shape as a double-size one. Aspect
-        // is weighted above budget: a wrong shape distorts the subject, a wrong
-        // budget only changes detail.
-        const double a_err = std::abs(std::log((static_cast<double>(c.w) / c.h) / want));
-        const double p_err = std::abs(std::log((static_cast<double>(c.w) * c.h) / want_px));
-        const double err = a_err + 0.5 * p_err;
-        if (err < best_err) { best_err = err; best = &c; }
+
+    const int w0 = width, h0 = height;
+    double scale = 1.0;
+    const int big = std::max(width, height);
+    if (big > kMaxSide) scale = static_cast<double>(kMaxSide) / static_cast<double>(big);
+
+    auto snap32 = [](double v) {
+        return std::max(32, static_cast<int>(std::lround(v / 32.0)) * 32);
+    };
+    width  = snap32(width  * scale);
+    height = snap32(height * scale);
+    // Rounding can nudge the long edge past the cap; step it back rather than
+    // hand the fit gate something it will refuse.
+    while (std::max(width, height) > kMaxSide) {
+        if (width >= height) width  = std::max(32, width  - 32);
+        else                 height = std::max(32, height - 32);
     }
-    if (width != best->w || height != best->h)
-        spdlog::info("[ltx] {}x{} -> native {}x{} (aspect {:.3f} -> {:.3f}; "
-                     "guide image is letterboxed, not stretched)",
-                     width, height, best->w, best->h,
-                     want, static_cast<double>(best->w) / best->h);
-    width = best->w; height = best->h;
+
+    if (w0 != width || h0 != height)
+        spdlog::info("[ltx] {}x{} -> {}x{} (source aspect kept, /32, long edge <= {})",
+                     w0, h0, width, height, kMaxSide);
 }
 
 void ltx_snap_geometry(int& width, int& height, int& frames) {
@@ -591,25 +571,36 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     return torch::cat({v, a}, 2).contiguous();
 }
 
-// Scale [H,W,3] u8 to fit inside (out_h, out_w) preserving aspect, then centre
-// it on a black canvas. Returns exactly (out_h, out_w, 3).
-torch::Tensor ltx_letterbox_u8(const torch::Tensor& src, int64_t out_h, int64_t out_w) {
-    const int64_t sh = src.size(0), sw = src.size(1);
-    const double scale = std::min(static_cast<double>(out_h) / sh,
-                                  static_cast<double>(out_w) / sw);
-    // Round to even so the /2 guide downscale stays exact.
-    auto even = [](int64_t v) { return std::max<int64_t>(2, (v / 2) * 2); };
-    const int64_t nh = std::min(out_h, even(std::llround(sh * scale)));
-    const int64_t nw = std::min(out_w, even(std::llround(sw * scale)));
 
-    auto fitted = (nh == sh && nw == sw) ? src : lanczos_resize_u8(src, nh, nw);
-    if (nh == out_h && nw == out_w) return fitted.contiguous();
+// comfy.utils.common_upscale(x, width, height, "bilinear", "center").
+//
+// Crop first, to the TARGET aspect, then scale. The crop offsets follow the
+// reference exactly (round((old - old*(new_aspect/old_aspect))/2), symmetric),
+// because an off-by-one here shifts the framing of every generated clip.
+torch::Tensor ltx_center_crop_resize(const torch::Tensor& src, int64_t out_h, int64_t out_w) {
+    const int64_t old_h = src.size(0), old_w = src.size(1);
+    const double old_aspect = static_cast<double>(old_w) / static_cast<double>(old_h);
+    const double new_aspect = static_cast<double>(out_w) / static_cast<double>(out_h);
 
-    auto canvas = torch::zeros({out_h, out_w, src.size(2)}, src.options());
-    canvas.narrow(0, (out_h - nh) / 2, nh)
-          .narrow(1, (out_w - nw) / 2, nw)
-          .copy_(fitted);
-    return canvas.contiguous();
+    int64_t x = 0, y = 0;
+    if (old_aspect > new_aspect)
+        x = std::llround((old_w - old_w * (new_aspect / old_aspect)) / 2.0);
+    else if (old_aspect < new_aspect)
+        y = std::llround((old_h - old_h * (old_aspect / new_aspect)) / 2.0);
+
+    auto cropped = src.narrow(0, y, old_h - y * 2).narrow(1, x, old_w - x * 2).contiguous();
+    if (cropped.size(0) == out_h && cropped.size(1) == out_w) return cropped;
+
+    // Bilinear, matching the reference's upscale_method. Not lanczos: a sharper
+    // kernel leaves ringing the model reads as detail and animates.
+    auto chw = cropped.permute({2, 0, 1}).unsqueeze(0).to(torch::kFloat32);
+    auto out = torch::nn::functional::interpolate(
+        chw, torch::nn::functional::InterpolateFuncOptions()
+                 .size(std::vector<int64_t>{out_h, out_w})
+                 .mode(torch::kBilinear)
+                 .align_corners(false));
+    return out.squeeze(0).clamp(0, 255).round().to(torch::kUInt8)
+              .permute({1, 2, 0}).contiguous();
 }
 
 torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const Geometry& geo) {
@@ -619,23 +610,11 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
 
     auto hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);   // [H,W,C] u8
     if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
-    // LETTERBOX, never stretch. The frame size is one of LTX's native shapes
-    // (ltx_native_geometry), so a caller's portrait photo will not match it. A
-    // plain resize to the target changes every aspect ratio in the image, and
-    // the model then animates a distorted subject -- faces widen, limbs stretch
-    // -- for the whole clip. Scaling to fit and padding keeps the guide frame
-    // geometrically true; the bars are static and the model treats them as
-    // background.
+    // Geometry is derived FROM this image (see ltx_native_geometry), so the
+    // aspect already matches and this is a plain scale. The center-crop path
+    // stays for the odd case where a caller pins a size that does not match.
     if (hwc.size(0) != geo.height || hwc.size(1) != geo.width)
-        hwc = ltx_letterbox_u8(hwc, geo.height, geo.width);
-
-    // LTXVPreprocess, crf 18 — what the reference workflow feeds the model. LTX
-    // is trained on frames that came out of a codec, so a pristine guide is out
-    // of distribution and the model has to reconcile a perfectly clean first
-    // frame against the codec-like statistics of everything it generates after.
-    // Runs AFTER the letterbox so the padding is compressed with the picture,
-    // exactly as a real frame would be.
-    hwc = ltx_preprocess(hwc, kGuideCrf);
+        hwc = ltx_center_crop_resize(hwc, geo.height, geo.width);
 
     // The TAE works in [0,1], NOT [-1,1] — see ltx_tae.hpp. Feeding [-1,1] here
     // does not fail, it just encodes a washed-out frame.

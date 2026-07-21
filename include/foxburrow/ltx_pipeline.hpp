@@ -44,10 +44,15 @@ void ltx_snap_geometry(int& width, int& height, int& frames);
 // is trained at a specific frame size and loses coherence at arbitrary ones.
 void ltx_native_geometry(int& width, int& height);
 
-// Aspect-preserving fit + centre onto a black canvas of exactly (out_h, out_w).
-// Guide images MUST go through this rather than a plain resize: stretching the
-// first frame animates a distorted subject for the whole clip.
-torch::Tensor ltx_letterbox_u8(const torch::Tensor& src, int64_t out_h, int64_t out_w);
+// comfy.utils.common_upscale(..., "bilinear", "center"): centre-CROP to the
+// target aspect, then bilinear-resize to exactly (out_h, out_w).
+//
+// This is what the working reference workflow does to the guide frame, via
+// LTXVImgToVideoConditionOnly.encode_image. It is deliberately NOT a letterbox:
+// bars are content the model has to reconcile against a first frame that has
+// them and generated frames that do not.
+torch::Tensor ltx_center_crop_resize(const torch::Tensor& src, int64_t out_h, int64_t out_w);
+
 
 // Latent frame count for a pixel frame count (inverse of F = 8N-7).
 int64_t ltx_latent_frames(int frames);
@@ -166,8 +171,9 @@ public:
     //   factor = rescale*(cond.std()/pred.std()) + (1-rescale)
     static constexpr double kGuideRescale = 0.45;
 
-    // LTXVPreprocess strength from the official distilled workflow.
-    static constexpr int    kGuideCrf = 18;
+    // ResizeImageMaskNode long-edge target from the working workflow.
+    static constexpr int64_t kGuideLongEdge = 1536;
+
     static constexpr double kGuideStrength = 0.7;
 
     // `cond` is the [1,1,128,lh,lw] conditioning frame, or undefined for T2V.

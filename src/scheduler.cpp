@@ -881,6 +881,49 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         return RejectReason{last_reason, /*transient=*/deferred_busy};
     }
 
+    // ---- placement audit -------------------------------------------------
+    // Does affinity actually deliver? The whole justification for
+    // over-admission is that a larger candidate pool lets us land a stage on a
+    // card that ALREADY holds the model. That claim is worth measuring rather
+    // than assuming: this line says, per placement, whether the winner was warm
+    // and whether a warm candidate existed that we passed over.
+    //
+    // "cold winner, warm alternative existed" is the line to grep for. A few
+    // are fine (the warm card may be busy or too full); a steady stream means
+    // the scorer is paying the affinity cost without collecting the benefit.
+    if (spdlog::should_log(spdlog::level::info) && !sch.model_ref.label.empty()) {
+        auto warm_on = [&](int gi) -> bool {
+            auto* reg = vram_registry_for(gpus[gi].device());
+            if (!reg) return false;
+            for (const auto& e : reg->snapshot())
+                if (e.label == sch.model_ref.label) return true;
+            return false;
+        };
+        const bool winner_warm = warm_on(best.gpu_index);
+        int warm_total = 0, warm_idle = 0, idle_total = 0;
+        std::string warm_list;
+        for (std::size_t i = 0; i < gpus.count(); ++i) {
+            const int gi = static_cast<int>(i);
+            const bool idle = gpus[gi].busy_status() != Gpu::Busy::Busy
+                              && gpus[gi].pending_work() == 0;
+            if (idle) ++idle_total;
+            if (warm_on(gi)) {
+                ++warm_total;
+                if (idle) ++warm_idle;
+                if (!warm_list.empty()) warm_list += ",";
+                warm_list += std::to_string(gi) + (idle ? "i" : "b");
+            }
+        }
+        spdlog::info("[placement] {} model='{}' -> cuda:{} {} | warm cards={} (idle {}) [{}] "
+                     "| idle cards={}/{} | cands={}{}",
+                     sch.op_tag, sch.model_ref.label, best.gpu_index,
+                     winner_warm ? "WARM" : "cold",
+                     warm_total, warm_idle, warm_list.empty() ? "-" : warm_list,
+                     idle_total, gpus.count(), fcands.size(),
+                     (!winner_warm && warm_idle > 0)
+                         ? "  <<< COLD WINNER, WARM IDLE CARD PASSED OVER" : "");
+    }
+
     // §S.3.1 imminent_free look-ahead (DEFAULT OFF; gated by imminent_free_wait_ms). Unforced path ONLY
     // (zero on the forced path). If the winning card would have to LOAD M (M not resident there) while a
     // BUSY card already holds M and is predicted to FREE it within the wait window, DEFER so the stage

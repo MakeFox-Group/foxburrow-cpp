@@ -209,7 +209,38 @@ void GpuRunner::loop() {
                 auto& stage = **sp;
                 const std::int64_t t0_wall = foxburrow::now_utc_ms();
                 const auto t0 = std::chrono::steady_clock::now();
+
+                // ---- one-task-per-GPU audit ----------------------------------
+                // Placement rejects a card that is Busy or has pending_work, but
+                // that is checked ~200ms before occupancy is taken, so two stages
+                // can be placed onto the same "idle" card in the same instant.
+                // The loser is not queued -- it RUNS, and its kernels serialise
+                // behind the winner's on the hardware. Measured on prod: a
+                // TEXT_ENCODE billed 13.0s on a card simultaneously running
+                // another model's UNet load + denoise, of which ~12.5s was purely
+                // waiting for the other job's kernels.
+                //
+                // Counted here because it is the only place that knows a stage is
+                // actually executing. `overlap` is billed out of pure compute
+                // below: contention is real latency but it is not this stage's
+                // work, and charging it here is what makes two identical jobs
+                // report 12.9s and 27.4s.
+                const int concurrent = ++stages_in_flight_;
+                const auto contended_since = std::chrono::steady_clock::now();
+                if (concurrent > 1) {
+                    spdlog::warn("[gpu-{}] CONTENTION: stage {} (job {}) started while {} other "
+                                 "stage(s) already running on this card — one-task-per-GPU violated; "
+                                 "both will serialise on the hardware",
+                                 gpu_.index(), stage.op_tag(), stage.job_id(), concurrent - 1);
+                }
+
                 stage.run(gpu_, bus_);
+                const int still = --stages_in_flight_;
+                std::int64_t overlap_ms = 0;
+                if (concurrent > 1 || still > 0) {
+                    overlap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - contended_since).count();
+                }
                 // Success: the stage published its outputs and no longer needs its
                 // inputs — release the take_or_cached() retry cache now so the retained
                 // input tensors are freed (an OOM BEFORE this point leaves the cache
@@ -229,8 +260,18 @@ void GpuRunner::loop() {
                 // component-load time that ran inside it (loads publish their own LOAD_* rows via
                 // ComponentLoadScope). Clamp so an OOM-retried stage (loads counted twice) can't go < 0.
                 const std::int64_t load_ms = foxburrow::stage_load_total_ms();
+                // Contention and VRAM waits come out too — see the audit above.
+                // Without this, a stage that merely landed behind another job
+                // reports that other job's runtime as its own compute.
+                const std::int64_t wait_ms =
+                    foxburrow::stage_vram_wait_ms() + overlap_ms;
                 const std::int64_t comp_ms =
-                    std::max<std::int64_t>(0, (t1_wall - t0_wall) - load_ms);
+                    std::max<std::int64_t>(0, (t1_wall - t0_wall) - load_ms - wait_ms);
+                if (wait_ms > 0) {
+                    spdlog::info("[gpu-{}] stage {} billed {:.0f}ms wall = {}ms compute "
+                                 "+ {}ms load + {}ms contention/vram-wait",
+                                 gpu_.index(), stage.op_tag(), dur_ms, comp_ms, load_ms, wait_ms);
+                }
                 foxburrow::publish_stage_timing(
                     stage.id(), stage.job_id(), gpu_.index(),
                     foxburrow::stage_kind_or(foxburrow::stage_kind_from_op_tag(stage.op_tag())),

@@ -41,6 +41,19 @@ thread_local std::string  t_load_stage_id;
 thread_local int          t_load_gpu_index = -1;
 thread_local bool         t_load_active    = false;
 thread_local std::int64_t t_load_total_ms  = 0;   // load ms charged to the active stage (pure-compute)
+// Time the stage spent BLOCKED waiting for VRAM rather than doing work.
+//
+// A stage can be placed on a card that looks idle and then find itself behind
+// another job's pinned components -- placement and occupancy are decided ~200ms
+// apart, and the loser blocks inside ensure_vram until the winner's stage
+// finishes and its components become evictable. Measured on prod: a
+// TEXT_ENCODE billed 13.0s of which ~12.5s was this wait, on a card whose
+// components belonged to a different model entirely.
+//
+// That wait is real latency but it is NOT the stage's compute, and counting it
+// as such makes identical jobs read 12.9s or 27.4s depending on who they landed
+// behind. Billed out of pure-compute the same way component loads are.
+thread_local std::int64_t t_vram_wait_ms   = 0;
 thread_local std::int64_t t_lora_apply_us  = 0;   // at-output LoRA apply µs accrued this stage (z-image DiT)
 thread_local std::int64_t t_lora_read_us   = 0;   // LoRA delta read (materialize) µs accrued during the host-bake
 thread_local bool         t_lora_read_gate = false; // gate: only accrue lora-read µs while a bake is in flight
@@ -60,6 +73,7 @@ void set_stage_load_context(const std::string& job_id, const std::string& stage_
     t_load_gpu_index = gpu_index;
     t_load_active    = true;
     t_load_total_ms  = 0;
+    t_vram_wait_ms   = 0;
     t_lora_apply_us  = 0;
     t_lora_read_us   = 0;
     t_lora_read_gate = false;
@@ -73,6 +87,7 @@ void clear_stage_load_context() {
     t_load_stage_id.clear();
     t_load_gpu_index = -1;
     t_load_total_ms  = 0;
+    t_vram_wait_ms   = 0;
     t_lora_apply_us  = 0;
     t_lora_read_us   = 0;
     t_lora_read_gate = false;
@@ -102,6 +117,8 @@ std::int64_t now_utc_ms() {
 }
 
 std::int64_t stage_load_total_ms() { return t_load_total_ms; }
+std::int64_t stage_vram_wait_ms()   { return t_vram_wait_ms; }
+void add_stage_vram_wait_ms(std::int64_t ms) { if (t_load_active && ms > 0) t_vram_wait_ms += ms; }
 
 void publish_stage_timing(const std::string& stage_id, const std::string& job_id, int gpu_index,
                           StageKind kind, const std::string& model,

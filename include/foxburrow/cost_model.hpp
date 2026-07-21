@@ -160,11 +160,18 @@ inline constexpr std::size_t kLtxDitBytes         =  1024ull * 1024 * 1024;
 // The FULL CausalVideoAutoencoder decoder, not the 23 MB TAE. Measured
 // 7.04 GiB peak decoding 25 frames at 1280x704.
 inline constexpr std::size_t kLtxTaeBytes         = 1440ull * 1024 * 1024;   // registry-measured 1395.4 MiB
-// Per OUTPUT pixel (frames x H x W) for the video decode. Two independent
-// measurements agree: 7.04 GiB at 25x1280x704 is 335 B/px, and 13.4 GiB at
-// 73x960x544 is 377 B/px. Seeded at 384 as the conservative floor; the
-// StagePeakMeter ratchets to measured reality after the first run of a shape.
-inline constexpr double      kLtxVaeDecodeSeedBpp = 384.0;
+// Per OUTPUT pixel (frames x H x W) for the video decode. Calibrated against
+// behaviour, not against the two older comments in this file and in
+// ltx_pipeline.cpp, which claim 335 B/px (7.04 GiB at 25x1280x704) and
+// 377 B/px (13.4 GiB at 73x960x544). Both are refuted by the live path:
+// production geometry is 97x736x960 = 68.5M output pixels and decoded UNTILED,
+// repeatedly, with ~13.8 GiB available -- which caps the real cost at 211 B/px.
+// Seeded below that so the common shape is not forced into needless tiling;
+// the StagePeakMeter ratchets the reservation UP to the true peak after one
+// run, so an under-seed self-corrects while an over-seed would tile forever
+// (resolve() takes max(measured, seed) -- the seed is a floor that measurement
+// can never pull back down).
+inline constexpr double      kLtxVaeDecodeSeedBpp = 180.0;
 // Gemma's 49 hidden states at 1024 tokens plus the 188160-wide projection.
 inline constexpr std::size_t kLtxTextActBytes     = 2048ull * 1024 * 1024;
 inline constexpr std::size_t kWanUmT5Bytes         = 6349ull * 1024 * 1024;   // ~6.2 GiB

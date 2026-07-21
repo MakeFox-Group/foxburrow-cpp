@@ -41,21 +41,24 @@ int64_t ltx_latent_frames(int frames) {
 // cost is the same whichever way the clip is oriented.
 namespace {
 struct LtxNativeSize { int w, h; };
-// TWO pixel budgets, because the caller has tiers: ~0.52 MP (the workflow's own
-// 960x544) and ~0.90 MP. Picking on aspect ALONE would collapse a premium
-// 1280x704 request to 960x544 and silently downgrade it, so the choice scores
-// budget as well as shape and a request already on a native size is a no-op.
+// ONE pixel budget: ~0.52 MP, the workflow's own 960x544.
+//
+// The distilled checkpoint's sigma ladder is FIXED (ltx_distilled_sigmas, the
+// published ManualSigmas) and takes no resolution term, while LTX's shift is
+// genuinely resolution-dependent. That ladder is calibrated for 960x544 = 3570
+// tokens. Measured at the same seed, prompt and guide: 544x960 (3570 tokens)
+// gives flow CV 0.14 with zero >2x spikes, while 704x1280 (6160 tokens) gives
+// CV 0.98 with 14 spikes -- long near-static stretches broken by jumps of 13.6
+// against a median of 2.0, i.e. a subject that sits still and twitches.
+//
+// So a higher-resolution shape is not an upgrade here, it is a broken schedule.
+// Restore the larger set only together with a token-aware ladder for 8 steps.
 constexpr LtxNativeSize kLtxNativeSizes[] = {
     {960, 544},   // 16:9  landscape (the workflow default)
     {544, 960},   //  9:16 portrait
     {832, 608},   //  4:3  landscape
     {608, 832},   //  3:4  portrait
     {704, 704},   //  1:1  square
-    {1280, 704},  // 16:9  landscape, high budget
-    {704, 1280},  //  9:16 portrait,  high budget
-    {1152, 832},  //  4:3  landscape, high budget
-    {832, 1152},  //  3:4  portrait,  high budget
-    {960, 960},   //  1:1  square,    high budget
 };
 }  // namespace
 

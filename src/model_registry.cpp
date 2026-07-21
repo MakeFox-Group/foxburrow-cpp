@@ -142,12 +142,14 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        BOTH have a bare top-level conv2.weight, so an already-cached Wan VAE was stamped
 //        AnimaVAE; and a Wan LoRA matched the Anima diffusion_model.blocks. branch and was
 //        stamped arch=anima. Both need a re-classify.
+//   "5"  LTX text-encoder detection no longer keys on spiece_model alone -- umT5-XXL has one too and
+//        the LTX branch runs first, so umT5 was stamped LtxTextEncoder and Wan lost its encoder.
 //   "4"  LTX-2.3 DiT / text projection / Gemma text encoder / TAE detection. The LTX branch was
 //        added to classify() WITHOUT bumping this, so every LTX file that had already been scanned
 //        kept its pre-LTX kind (Unknown) forever: the daemon advertised no ltx_checkpoints, the bot
 //        found none, PickWanModel() fell back to a Wan DiT, and every /video silently ran WAN. The
 //        LTX pipeline was never reached at all.
-static constexpr const char* kClassifierVersion = "4";
+static constexpr const char* kClassifierVersion = "5";
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
 // extract any per-kind markers. Forge's classification heuristics:
@@ -196,6 +198,7 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     bool ltx_dit_connector = false;   // model.diffusion_model.video_embeddings_connector.*
     bool ltx_tae_enc0      = false;   // encoder.0.weight with 48 in-channels (3 * patch^2)
     bool ltx_gemma_spiece  = false;   // the embedded SentencePiece model
+    bool ltx_gemma_embed   = false;   // model.embed_tokens.weight [262208, 3840] — Gemma 3 12B
     bool ltx_text_proj     = false;   // text_embedding_projection.video_aggregate_embed.*
     bool wan_vae_z48         = false;      // bare conv2.weight with 48 out-channels (Wan 2.2 z_dim)
     bool umt5_shared_vocab   = false;      // shared.weight [256384, 4096] — umT5-XXL, unique vocab
@@ -332,6 +335,12 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
         if (k.rfind("model.diffusion_model.video_embeddings_connector.", 0) == 0)
             ltx_dit_connector = true;
         if (k == "spiece_model") ltx_gemma_spiece = true;
+        // spiece_model ALONE is not enough: umT5-XXL embeds one too, and the LTX
+        // branch runs before Wan, so keying on it stole Wan's text encoder and
+        // broke every Wan job with "no umT5-XXL text encoder in registry". Pair
+        // it with Gemma 3 12B's own embedding shape.
+        if (k == "model.embed_tokens.weight" && shape_at(it.value(), 1) == 3840)
+            ltx_gemma_embed = true;
         if (k.rfind("text_embedding_projection.video_aggregate_embed.", 0) == 0)
             ltx_text_proj = true;
         // The TAE's first conv takes 48 in-channels (3 * patch^2, patch 4),
@@ -447,7 +456,8 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     // TAE's bare encoder.N/decoder.N roots are shared with other tiny AEs. ----
     if (ltx_dit_connector) { out.kind = ModelKind::LtxDiT;            return; }
     if (ltx_text_proj)     { out.kind = ModelKind::LtxTextProjection; return; }
-    if (ltx_gemma_spiece)  { out.kind = ModelKind::LtxTextEncoder;    return; }
+    if (ltx_gemma_spiece && ltx_gemma_embed)
+                           { out.kind = ModelKind::LtxTextEncoder;    return; }
     if (ltx_tae_enc0)      { out.kind = ModelKind::LtxTAE;            return; }
 
     // ---- Wan 2.2 (TI2V-5B video) classification — BEFORE Anima, because the

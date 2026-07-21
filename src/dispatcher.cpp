@@ -2257,6 +2257,29 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
                 ModelKind::WanTextEncoder)) {
             add_if_allowed("wan_components", e.name);
         }
+        // LTX-2.3. Without these groups models_available never carried an
+        // "ltx_checkpoints" key, so the bot's PickWanModel() fell through to
+        // wan_components and EVERY /video job ran WAN 2.2 -- the LTX pipeline was
+        // unreachable no matter what it contained. ltx_checkpoints holds ONLY the
+        // DiTs, because the bot names its video model with FirstOrDefault() and
+        // must not get the text encoder.
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::LtxDiT)) {
+            add_if_allowed("ltx_checkpoints", e.name);
+            add_if_allowed("ltx_components",  e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::LtxTextEncoder)) {
+            add_if_allowed("ltx_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::LtxTextProjection)) {
+            add_if_allowed("ltx_components", e.name);
+        }
+        for (const auto& e : registry_->list_checkpoints_of_kind(
+                ModelKind::LtxTAE)) {
+            add_if_allowed("ltx_components", e.name);
+        }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LoRA)) {
             add_if_allowed("loras", e.name);
@@ -2326,7 +2349,10 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         && have_op("vae_encode")
         && have_op("vae_decode")
         && have_op("video_encode")
-        && !ad.models_available["wan_components"].empty();
+        // Either video family satisfies this: a burrow with LTX but no Wan must
+        // still advertise job_kind=video, or the bot will not dispatch to it.
+        && (!ad.models_available["ltx_checkpoints"].empty()
+            || !ad.models_available["wan_components"].empty());
     return ad;
 }
 

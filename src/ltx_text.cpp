@@ -47,7 +47,8 @@ void LtxTextEncoderImpl::load(SafetensorsFile& gemma_f, SafetensorsFile& proj_f,
                  in_f, out_f, cfg.layers + 1, cfg.hidden);
 }
 
-torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden) {
+torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden,
+                                          const torch::Tensor& mask) {
     TORCH_CHECK(hidden.dim() == 4, "ltx-text: expected [B,states,T,H]");
     const int64_t source_dim = hidden.size(3);
     const auto dt = hidden.scalar_type();
@@ -60,6 +61,14 @@ torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden) {
     // RMS-normalise each state's own 3840-vector independently (dim 2 is H).
     auto r = torch::rsqrt(x.pow(2).mean(2, /*keepdim=*/true) + 1e-6);
     x = (x * r).flatten(2);                       // [B, T, H*states]
+
+    // Zero the PADDING positions. Left padding means the pad block is the
+    // PREFIX, so without this the first ~1000 context tokens carry real
+    // activations instead of zeros.
+    if (mask.defined() && mask.numel() > 0) {
+        auto m = mask.to(x.device()).to(torch::kBool).unsqueeze(-1);   // [B,T,1]
+        x = torch::where(m, x, torch::zeros_like(x));
+    }
 
     // sqrt(out_features / source_dim) — source_dim is ONE state's width.
     const double scale = std::sqrt(static_cast<double>(kContextDim) /
@@ -78,7 +87,7 @@ torch::Tensor LtxTextEncoderImpl::encode(const std::string& prompt, torch::Devic
     auto mask = torch::from_blob(e.mask.data(), {1, T}, torch::kInt64).clone();
 
     auto hidden = gemma->encode_all_hidden(ids, mask, device, dtype);
-    return project(hidden);
+    return project(hidden, mask);
 }
 
 

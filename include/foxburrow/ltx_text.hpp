@@ -46,7 +46,14 @@ public:
                          c10::ScalarType dtype);
 
     // The aggregation itself, exposed for testing: [B,49,T,3840] -> [B,T,4096].
-    torch::Tensor project(const torch::Tensor& hidden);
+    //
+    // `mask` is the [B,T] token mask (1 = real, 0 = padding). Padding rows MUST
+    // be zeroed after the per-token RMS norm — norm_and_concat_per_token_rms in
+    // Lightricks' text_embeddings_connectors.py does exactly that. Leaving them
+    // populated hands the DiT ~1000 context tokens of real Gemma activations
+    // that every video token cross-attends to, which drowns the actual prompt.
+    torch::Tensor project(const torch::Tensor& hidden,
+                          const torch::Tensor& mask = {});
 
     static constexpr int64_t kContextDim = 4096;
     static constexpr int64_t kMinTokens  = 1024;

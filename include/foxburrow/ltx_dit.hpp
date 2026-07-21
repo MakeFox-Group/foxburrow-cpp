@@ -161,13 +161,16 @@ TORCH_MODULE(LtxBlock);
 // pre-norm self-attention + feed-forward pair with NO adaLN (it sees no
 // timestep) but WITH the same per-head gating as the main blocks.
 struct LtxConnBlockImpl : torch::nn::Cloneable<LtxConnBlockImpl> {
-    LtxConnBlockImpl(const LtxDiTConfig& cfg);
+    LtxConnBlockImpl(const LtxDiTConfig& cfg, int64_t dim = 0, int64_t ff = 0,
+                     int heads = 0);
     void reset() override;
     torch::Tensor forward(const torch::Tensor& x, const std::vector<torch::Tensor>& pe);
 
     LtxAttention attn1{nullptr};
     nn::Linear   ff_in{nullptr}, ff_out{nullptr};
     LtxDiTConfig cfg_;
+    int64_t dim_ = 0, ff_ = 0;
+    int     heads_ = 0;
 };
 TORCH_MODULE(LtxConnBlock);
 
@@ -182,10 +185,23 @@ TORCH_MODULE(LtxConnBlock);
 // loads keeps the peak where the DiT alone puts it.
 class LtxConnectorImpl : public torch::nn::Module {
 public:
-    explicit LtxConnectorImpl(const LtxDiTConfig& cfg = {});
+    // `dim` selects the video (4096) or audio (2048) connector; they are the
+    // same architecture at different widths.
+    explicit LtxConnectorImpl(const LtxDiTConfig& cfg = {}, int64_t dim = 0,
+                              bool audio = false);
 
     // [B, T, dim] -> [B, max(T, 1024), dim]
     torch::Tensor forward(const torch::Tensor& context);
+    // Joint audio+video forward. `ax` is [B, La, 128] patchified audio latent
+    // and `a_context` the 2048-wide audio text context. Returns {v_out, a_out}
+    // in latent space. Audio is discarded by the caller, but running it is what
+    // gives the video stream its per-frame temporal anchor via a2v.
+    std::pair<torch::Tensor, torch::Tensor>
+    forward_av(const torch::Tensor& x, const torch::Tensor& ax,
+               const torch::Tensor& v_context, const torch::Tensor& a_context,
+               double sigma, const torch::Tensor& pos, double frame_rate,
+               int64_t cond_tokens = 0, double cond_sigma = 0.0);
+
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
     // Per-block load/free, used by the streaming forward.
@@ -200,6 +216,8 @@ public:
 
 private:
     LtxDiTConfig cfg_;
+    int64_t dim_ = 0;
+    bool    audio_ = false;
     std::vector<LtxConnBlock> blocks_;
     torch::Tensor learnable_registers;   // [128, dim]
 };
@@ -224,6 +242,16 @@ public:
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
                           double sigma, const torch::Tensor& pos, double frame_rate = 25.0,
                           int64_t cond_tokens = 0, double cond_sigma = 0.0);
+
+    // Joint audio+video forward. `ax` is [B, La, 128] patchified audio latent
+    // and `a_context` the 2048-wide audio text context. Returns {v_out, a_out}
+    // in latent space. Audio is discarded by the caller, but running it is what
+    // gives the video stream its per-frame temporal anchor via a2v.
+    std::pair<torch::Tensor, torch::Tensor>
+    forward_av(const torch::Tensor& x, const torch::Tensor& ax,
+               const torch::Tensor& v_context, const torch::Tensor& a_context,
+               double sigma, const torch::Tensor& pos, double frame_rate,
+               int64_t cond_tokens = 0, double cond_sigma = 0.0);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
@@ -263,6 +291,17 @@ private:
     // adaln_single: timestep_embedder.linear_1/linear_2 then a SiLU + linear that
     // widens to the per-block modulation vector.
     nn::Linear ts_lin1{nullptr}, ts_lin2{nullptr}, adaln_lin{nullptr};
+    // ---- audio branch, DiT level ----
+    nn::Linear a_patchify{nullptr}, a_proj_out{nullptr};
+    nn::Linear a_ts1{nullptr}, a_ts2{nullptr}, a_adaln{nullptr};
+    nn::Linear a_pts1{nullptr}, a_pts2{nullptr}, a_prompt_adaln{nullptr};
+    // av_ca modulation: separate adaLN stacks for the scale/shift and the gate,
+    // on each side.
+    nn::Linear avv_ss1{nullptr}, avv_ss2{nullptr}, avv_ss{nullptr};
+    nn::Linear ava_ss1{nullptr}, ava_ss2{nullptr}, ava_ss{nullptr};
+    nn::Linear a2vg1{nullptr}, a2vg2{nullptr}, a2vg{nullptr};
+    nn::Linear v2ag1{nullptr}, v2ag2{nullptr}, v2ag{nullptr};
+    torch::Tensor audio_scale_shift_table;   // [2, 2048] final audio modulation
     // The prompt stream has its OWN adaLN module (prompt_adaln_single, a
     // [2*dim, dim] projection), not a slice of the main one — confirmed by the
     // checkpoint carrying a separate timestep_embedder for it.

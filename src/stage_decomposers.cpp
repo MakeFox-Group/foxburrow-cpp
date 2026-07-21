@@ -2272,7 +2272,8 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Gemma is NOT counted: it ran in the previous stage and is expected to
         // be evicted here. Only its output, already on the bus, is needed.
-        return vram_coeff::kLtxConnBytes + vram_coeff::kLtxTextActBytes;
+        return vram_coeff::kLtxConnBytes + vram_coeff::kLtxAudioConnBytes +
+               vram_coeff::kLtxTextActBytes;
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);

@@ -45,6 +45,16 @@ public:
     torch::Tensor encode(const std::string& prompt, torch::Device device,
                          c10::ScalarType dtype);
 
+    // Audio-side context (2048 wide) from the same 49 hidden states. Required
+    // once the audio branch runs: AVEmbeddingsProcessor builds both heads from
+    // one Gemma pass and the audio blocks cross-attend to this.
+    //
+    // Must be called immediately after encode() with the same prompt: it
+    // consumes the hidden stack that call left behind rather than paying for a
+    // second 11 GiB Gemma pass. The stack (385 MiB) is released here.
+    torch::Tensor encode_audio(const std::string& prompt, torch::Device device,
+                               c10::ScalarType dtype);
+
     // The aggregation itself, exposed for testing: [B,49,T,3840] -> [B,T,4096].
     //
     // `mask` is the [B,T] token mask (1 = real, 0 = padding). Padding rows MUST
@@ -60,7 +70,9 @@ public:
 
 public:
     nn::Linear    video_aggregate_embed{nullptr};
+    nn::Linear    audio_aggregate_embed{nullptr};
 private:
+    torch::Tensor last_hidden_;   // [B,49,T,3840] handoff from encode()
     Gemma3Encoder gemma{nullptr};
     std::optional<Gemma3Tokenizer> tok_;
 };

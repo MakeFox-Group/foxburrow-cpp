@@ -103,7 +103,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
     // 16 GiB card, so the encoder is loaded, used, and destroyed before the
     // DiT is touched. This is the same ordering the staged path gets for free
     // from the eviction ledger.
-    torch::Tensor ctx, ctx_neg;
+    torch::Tensor ctx, ctx_neg, actx;
     {
         Timer t{"text"};
         auto gf = SafetensorsFile::open(dir / "gemma_3_12B_it_fp8_scaled.safetensors");
@@ -111,6 +111,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
         LtxTextEncoder te;
         te->load(*gf, *pf, dev, dt);
         ctx = te->encode(a.prompt, dev, dt);
+        actx = te->encode_audio(a.prompt, dev, dt);
         if (a.cfg > 1.0) ctx_neg = te->encode(a.negative, dev, dt);
         spdlog::info("[ltx] text encoded -> [{},{},{}] in {:.1f}s",
                      ctx.size(0), ctx.size(1), ctx.size(2), t.ms() / 1000.0);
@@ -127,6 +128,11 @@ int ltx_generate(const LtxGenerateArgs& in) {
         conn->load(*df, dev, dt);
         ctx = conn->forward(ctx);
         if (ctx_neg.defined()) ctx_neg = conn->forward(ctx_neg);
+        if (actx.defined()) {
+            LtxConnector aconn(LtxDiTImpl::config_from(*df), 2048, /*audio=*/true);
+            aconn->load(*df, dev, dt);
+            actx = aconn->forward(actx);
+        }
         spdlog::info("[ltx] connector -> [{},{},{}] in {:.1f}s",
                      ctx.size(0), ctx.size(1), ctx.size(2), t.ms() / 1000.0);
     }
@@ -195,6 +201,17 @@ int ltx_generate(const LtxGenerateArgs& in) {
         auto x = tok.tokens.to(torch::kFloat32);   // integrate in fp32
         auto pos = tok.pos;
 
+        // Audio latents, denoised jointly with the video. The audio itself is
+        // discarded — what we need is the a2v cross-attention residual it feeds
+        // into the video stream in every one of the 48 blocks. Without it the
+        // video half of an AV model runs with a dead input and loses its
+        // per-frame temporal anchor.
+        const int64_t n_alat = LtxAudioGeom::num_latents(a.frames, a.fps);
+        auto ax = torch::randn({1, n_alat, LtxAudioGeom::kFeatures}, gen,
+                               torch::TensorOptions().device(dev).dtype(torch::kFloat32));
+        spdlog::info("[ltx] audio branch: {} latents x {} features",
+                     n_alat, LtxAudioGeom::kFeatures);
+
         const auto sigmas = ltx_sigmas(a.steps, L);
         {
             std::string s;
@@ -227,12 +244,17 @@ int ltx_generate(const LtxGenerateArgs& in) {
                 x_in = x.clone();
                 x_in.narrow(1, 0, n0).mul_(gm).add_(cond_tok * (1.0 - gm));
             }
-            auto v = dit->forward(x_in.to(dt), ctx, sigmas[static_cast<std::size_t>(i)], pos,
-                                      static_cast<double>(a.fps),
-                                      cond_tok.defined() ? n0 : 0,
-                                      (1.0 - LtxPipeline::kGuideStrength) *
-                                          sigmas[static_cast<std::size_t>(i)])
-                         .to(torch::kFloat32);
+            torch::Tensor v, av_out;
+            {
+                auto r = dit->forward_av(x_in.to(dt), ax.to(dt), ctx, actx,
+                                         sigmas[static_cast<std::size_t>(i)], pos,
+                                         static_cast<double>(a.fps),
+                                         cond_tok.defined() ? n0 : 0,
+                                         (1.0 - LtxPipeline::kGuideStrength) *
+                                             sigmas[static_cast<std::size_t>(i)]);
+                v = r.first.to(torch::kFloat32);
+                av_out = r.second.to(torch::kFloat32);
+            }
             if (a.cfg > 1.0) {
                 auto vu = dit->forward(x_in.to(dt), ctx_neg, sigmas[static_cast<std::size_t>(i)], pos,
                                            static_cast<double>(a.fps))
@@ -242,6 +264,17 @@ int ltx_generate(const LtxGenerateArgs& in) {
             // Ancestral Euler (CONST), matching the blueprint's base pass.
             const double s_i = sigmas[static_cast<std::size_t>(i)];
             const double s_n = sigmas[static_cast<std::size_t>(i) + 1];
+            // Advance the audio stream with the same ancestral rule so it is a
+            // real denoiser rather than frozen noise.
+            {
+                auto a_den = ax - av_out * s_i;
+                if (s_n <= 0.0) ax = a_den;
+                else {
+                    const auto an2 = ltx_ancestral_step(s_i, s_n, a.eta);
+                    auto ad = (ax - a_den * an2.alpha_s) / s_i;
+                    ax = a_den * an2.alpha_t + ad * an2.sigma_down;
+                }
+            }
             auto denoised = x_in - v * s_i;
             if (cond_tok.defined())
                 denoised.narrow(1, 0, n0).mul_(gm).add_(cond_tok * (1.0 - gm));

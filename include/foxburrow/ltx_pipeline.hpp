@@ -166,6 +166,7 @@ public:
     // Component load/unload, each independently evictable.
     LtxTextEncoder& load_text();  void unload_text();  bool text_loaded()  const;
     LtxConnector&   load_conn();  void unload_conn();  bool conn_loaded()  const;
+    LtxConnector&   load_audio_conn();
     LtxDiT&         load_dit(const GenerateParams& req);
     void unload_dit();  bool dit_loaded() const;
     LtxVideoVAE&    load_tae();   void unload_tae();   bool tae_loaded()   const;
@@ -191,6 +192,8 @@ private:
     // can be evicted for another family and counted against admission.
     VRAMRegistry::Token text_token_ = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token conn_token_ = VRAMRegistry::kInvalidToken;
+    LtxConnector        aconn_{nullptr};
+    VRAMRegistry::Token aconn_token_ = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token dit_token_  = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token tae_token_  = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token ups_token_  = VRAMRegistry::kInvalidToken;

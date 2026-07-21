@@ -317,14 +317,18 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
 }
 
 // ---------------------------------------------------------------------------
-LtxConnBlockImpl::LtxConnBlockImpl(const LtxDiTConfig& cfg) : cfg_(cfg) {
+LtxConnBlockImpl::LtxConnBlockImpl(const LtxDiTConfig& cfg, int64_t dim, int64_t ff,
+                                   int heads)
+    : cfg_(cfg), dim_(dim ? dim : cfg.dim), ff_(ff ? ff : cfg.ff_inner),
+      heads_(heads ? heads : cfg.num_heads) {
     LtxConnBlockImpl::reset();
 }
 
 void LtxConnBlockImpl::reset() {
-    attn1  = register_module("attn1",  LtxAttention(cfg_.dim, cfg_.num_heads, cfg_.eps, cfg_.dim));
-    ff_in  = register_module("ff_in",  nn::Linear(cfg_.dim, cfg_.ff_inner, true));
-    ff_out = register_module("ff_out", nn::Linear(cfg_.ff_inner, cfg_.dim, true));
+    if (dim_ == 0) { dim_ = cfg_.dim; ff_ = cfg_.ff_inner; heads_ = cfg_.num_heads; }
+    attn1  = register_module("attn1",  LtxAttention(dim_, heads_, cfg_.eps, dim_));
+    ff_in  = register_module("ff_in",  nn::Linear(dim_, ff_, true));
+    ff_out = register_module("ff_out", nn::Linear(ff_, dim_, true));
 }
 
 torch::Tensor LtxConnBlockImpl::forward(const torch::Tensor& x_in,
@@ -335,11 +339,15 @@ torch::Tensor LtxConnBlockImpl::forward(const torch::Tensor& x_in,
     return x + ff_out->forward(torch::gelu(ff_in->forward(rms_norm_plain(x, cfg_.eps)), "tanh"));
 }
 
-LtxConnectorImpl::LtxConnectorImpl(const LtxDiTConfig& cfg) : cfg_(cfg) {
+LtxConnectorImpl::LtxConnectorImpl(const LtxDiTConfig& cfg, int64_t dim, bool audio)
+    : cfg_(cfg), dim_(dim ? dim : cfg.dim), audio_(audio) {
+    const int64_t ff = audio ? cfg.audio_ff_inner : cfg.ff_inner;
+    const int heads  = audio ? cfg.audio_heads    : cfg.num_heads;
     for (int i = 0; i < cfg_.conn_layers; ++i)
-        blocks_.push_back(register_module("conn" + std::to_string(i), LtxConnBlock(cfg_)));
+        blocks_.push_back(register_module("conn" + std::to_string(i),
+                                          LtxConnBlock(cfg_, dim_, ff, heads)));
     learnable_registers = register_parameter("learnable_registers",
-                                             torch::empty({cfg_.conn_registers, cfg_.dim}));
+                                             torch::empty({cfg_.conn_registers, dim_}));
 }
 
 torch::Tensor LtxConnectorImpl::forward(const torch::Tensor& context) {
@@ -367,7 +375,8 @@ torch::Tensor LtxConnectorImpl::forward(const torch::Tensor& context) {
     auto frac = (torch::arange(x.size(1),
                      torch::TensorOptions().dtype(torch::kFloat64).device(x.device())) / 4096.0)
                     .unsqueeze(1);
-    auto pe = ltx_split_rope(frac, cfg_.dim, cfg_.num_heads, 10000.0, x.device(), dt);
+    auto pe = ltx_split_rope(frac, dim_, audio_ ? cfg_.audio_heads : cfg_.num_heads,
+                             10000.0, x.device(), dt);
 
     for (auto& b : blocks_) x = b->forward(x, pe);
     return rms_norm_plain(x, cfg_.eps);
@@ -375,7 +384,8 @@ torch::Tensor LtxConnectorImpl::forward(const torch::Tensor& context) {
 
 void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
     torch::NoGradGuard ng;
-    const std::string P = "model.diffusion_model.video_embeddings_connector.";
+    const std::string P = std::string("model.diffusion_model.") +
+        (audio_ ? "audio_embeddings_connector." : "video_embeddings_connector.");
     int loaded = 0, missing = 0;
 
     auto put = [&](torch::Tensor dst, const std::string& key) {
@@ -444,6 +454,33 @@ LtxDiTImpl::LtxDiTImpl(const LtxDiTConfig& cfg) : cfg_(cfg) {
     blocks_.reserve(cfg_.num_layers);
     for (int i = 0; i < cfg_.num_layers; ++i)
         blocks_.push_back(register_module("block" + std::to_string(i), LtxBlock(cfg_)));
+
+    if (cfg_.audio_branch) {
+        const int64_t AD = cfg_.audio_dim;
+        a_patchify = register_module("a_patchify", nn::Linear(LtxAudioGeom::kFeatures, AD, true));
+        a_proj_out = register_module("a_proj_out", nn::Linear(AD, LtxAudioGeom::kFeatures, true));
+        a_ts1   = register_module("a_ts1",   nn::Linear(256, AD, true));
+        a_ts2   = register_module("a_ts2",   nn::Linear(AD, AD, true));
+        a_adaln = register_module("a_adaln", nn::Linear(AD, 9 * AD, true));
+        a_pts1  = register_module("a_pts1",  nn::Linear(256, AD, true));
+        a_pts2  = register_module("a_pts2",  nn::Linear(AD, AD, true));
+        a_prompt_adaln = register_module("a_prompt_adaln", nn::Linear(AD, 2 * AD, true));
+        // av_ca scale/shift is 4 rows per side; the gates are 1 row each.
+        avv_ss1 = register_module("avv_ss1", nn::Linear(256, cfg_.dim, true));
+        avv_ss2 = register_module("avv_ss2", nn::Linear(cfg_.dim, cfg_.dim, true));
+        avv_ss  = register_module("avv_ss",  nn::Linear(cfg_.dim, 4 * cfg_.dim, true));
+        ava_ss1 = register_module("ava_ss1", nn::Linear(256, AD, true));
+        ava_ss2 = register_module("ava_ss2", nn::Linear(AD, AD, true));
+        ava_ss  = register_module("ava_ss",  nn::Linear(AD, 4 * AD, true));
+        a2vg1 = register_module("a2vg1", nn::Linear(256, cfg_.dim, true));
+        a2vg2 = register_module("a2vg2", nn::Linear(cfg_.dim, cfg_.dim, true));
+        a2vg  = register_module("a2vg",  nn::Linear(cfg_.dim, cfg_.dim, true));
+        v2ag1 = register_module("v2ag1", nn::Linear(256, AD, true));
+        v2ag2 = register_module("v2ag2", nn::Linear(AD, AD, true));
+        v2ag  = register_module("v2ag",  nn::Linear(AD, AD, true));
+        audio_scale_shift_table = register_parameter("audio_scale_shift_table",
+                                                     torch::empty({2, AD}));
+    }
 }
 
 LtxDiTConfig LtxDiTImpl::config_from(SafetensorsFile& f) {
@@ -816,6 +853,30 @@ void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
     put_lin(prompt_adaln_lin, "prompt_adaln_single.linear");
     put(scale_shift_table, P + "scale_shift_table");
 
+    if (cfg_.audio_branch) {
+        put_lin(a_patchify, "audio_patchify_proj");
+        put_lin(a_proj_out, "audio_proj_out");
+        put_lin(a_ts1,   "audio_adaln_single.emb.timestep_embedder.linear_1");
+        put_lin(a_ts2,   "audio_adaln_single.emb.timestep_embedder.linear_2");
+        put_lin(a_adaln, "audio_adaln_single.linear");
+        put_lin(a_pts1,  "audio_prompt_adaln_single.emb.timestep_embedder.linear_1");
+        put_lin(a_pts2,  "audio_prompt_adaln_single.emb.timestep_embedder.linear_2");
+        put_lin(a_prompt_adaln, "audio_prompt_adaln_single.linear");
+        put_lin(avv_ss1, "av_ca_video_scale_shift_adaln_single.emb.timestep_embedder.linear_1");
+        put_lin(avv_ss2, "av_ca_video_scale_shift_adaln_single.emb.timestep_embedder.linear_2");
+        put_lin(avv_ss,  "av_ca_video_scale_shift_adaln_single.linear");
+        put_lin(ava_ss1, "av_ca_audio_scale_shift_adaln_single.emb.timestep_embedder.linear_1");
+        put_lin(ava_ss2, "av_ca_audio_scale_shift_adaln_single.emb.timestep_embedder.linear_2");
+        put_lin(ava_ss,  "av_ca_audio_scale_shift_adaln_single.linear");
+        put_lin(a2vg1, "av_ca_a2v_gate_adaln_single.emb.timestep_embedder.linear_1");
+        put_lin(a2vg2, "av_ca_a2v_gate_adaln_single.emb.timestep_embedder.linear_2");
+        put_lin(a2vg,  "av_ca_a2v_gate_adaln_single.linear");
+        put_lin(v2ag1, "av_ca_v2a_gate_adaln_single.emb.timestep_embedder.linear_1");
+        put_lin(v2ag2, "av_ca_v2a_gate_adaln_single.emb.timestep_embedder.linear_2");
+        put_lin(v2ag,  "av_ca_v2a_gate_adaln_single.linear");
+        put(audio_scale_shift_table, P + "audio_scale_shift_table");
+    }
+
     // Streaming keeps the per-block weights on the host and pulls them in
     // during forward. The non-block parameters above are small and stay
     // resident.
@@ -887,6 +948,107 @@ torch::Tensor LtxDiTImpl::block0_forward_cond(const torch::Tensor& x, const torc
                                               int64_t cond_tokens) {
     blocks_[0]->cond_tokens_ = cond_tokens;
     return blocks_[0]->forward(x, ctx, ts, pts, pe);
+}
+
+
+// Joint audio+video forward. Mirrors LTXAVModel: both streams share the same
+// sigma, each has its own adaLN stack, and the cross-modal modulation has its
+// own four adaLN stacks (scale/shift per side, gate per direction).
+std::pair<torch::Tensor, torch::Tensor>
+LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
+                       const torch::Tensor& v_context, const torch::Tensor& a_context,
+                       double sigma, const torch::Tensor& pos, double frame_rate,
+                       int64_t cond_tokens, double cond_sigma) {
+    frame_rate_ = frame_rate;
+    const auto dt = x_in.scalar_type();
+    const int64_t B = x_in.size(0);
+
+    auto x  = patchify_proj->forward(x_in);
+    auto ax = a_patchify->forward(ax_in.to(dt));
+
+    // Timestep embeddings. cond_sigma only affects the VIDEO stream (the guide
+    // lives there); audio sees the plain sigma.
+    const bool i2v = cond_tokens > 0;
+    auto topts = torch::TensorOptions().dtype(torch::kFloat32).device(x.device());
+    auto tvals = i2v ? torch::tensor({static_cast<float>(cond_sigma * 1000.0),
+                                      static_cast<float>(sigma * 1000.0)}, topts)
+                     : torch::full({1}, static_cast<float>(sigma * 1000.0), topts);
+    auto t1 = torch::full({1}, static_cast<float>(sigma * 1000.0), topts);
+
+    auto emb = ts_lin2->forward(torch::silu(ts_lin1->forward(
+                   sinusoidal_timestep_embedding(tvals, 256).to(dt))));
+    auto ts      = adaln_lin->forward(torch::silu(emb)).unsqueeze(0);
+    auto emb_ts  = emb.unsqueeze(0);
+
+    auto tmax = torch::full({B}, static_cast<float>(sigma * 1000.0), topts);
+    auto pemb = pts_lin2->forward(torch::silu(pts_lin1->forward(
+                    sinusoidal_timestep_embedding(tmax, 256).to(dt))));
+    auto prompt_ts = prompt_adaln_lin->forward(torch::silu(pemb)).unsqueeze(1);
+
+    auto mk = [&](nn::Linear& l1, nn::Linear& l2, nn::Linear& out) {
+        auto e = l2->forward(torch::silu(l1->forward(
+                     sinusoidal_timestep_embedding(t1, 256).to(dt))));
+        return out->forward(torch::silu(e)).unsqueeze(0);      // [1,1,*]
+    };
+    LtxBlockImpl::AVArgs av;
+    av.a_ts         = mk(a_ts1,  a_ts2,  a_adaln);
+    av.a_prompt_ts  = mk(a_pts1, a_pts2, a_prompt_adaln);
+    av.v_cross_ss   = mk(avv_ss1, avv_ss2, avv_ss);
+    av.a_cross_ss   = mk(ava_ss1, ava_ss2, ava_ss);
+    av.v_cross_gate = mk(a2vg1, a2vg2, a2vg);
+    av.a_cross_gate = mk(v2ag1, v2ag2, v2ag);
+
+    auto pe = build_rope(pos, x.device(), dt);
+
+    // Audio rotary: 1D over latent index, max_pos 20 like the video time axis,
+    // expressed in SECONDS (index / latents_per_second).
+    auto afrac = (torch::arange(ax.size(1),
+                      torch::TensorOptions().dtype(torch::kFloat64).device(x.device()))
+                      / LtxAudioGeom::kLatentsPerSecond / 20.0).unsqueeze(1);
+    av.a_pe = ltx_split_rope(afrac, cfg_.audio_dim, cfg_.audio_heads, 10000.0, x.device(), dt);
+
+    // Cross-modal rotaries: the video side collapses to its TIME axis only (no
+    // spatial component), so both sides live on a common clock.
+    auto vt = ltx_fractional_coords(pos, frame_rate, x.device()).narrow(1, 0, 1);
+    av.v_cross_pe = ltx_split_rope(vt, cfg_.audio_dim, cfg_.audio_heads, 10000.0, x.device(), dt);
+    av.a_cross_pe = av.a_pe;
+
+    TORCH_CHECK(stream_src_ != nullptr || !cfg_.stream_blocks, "ltx-dit: no stream source");
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        auto& b = blocks_[static_cast<std::size_t>(i)];
+        if (cfg_.stream_blocks) load_block(*stream_src_, i, stream_device_, stream_dtype_);
+        b->cond_tokens_ = cond_tokens;
+        auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av);
+        x = out.first; ax = out.second;
+        if (cfg_.stream_blocks) free_block(i);
+    }
+
+    // Output modulation (video), same form as forward().
+    auto ssv = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0) + emb_ts.unsqueeze(2);
+    auto sh = ssv.select(2, 0), sc = ssv.select(2, 1);
+    auto xn = rms_norm_plain(x, cfg_.eps);
+    const int64_t rows = ssv.size(1);
+    if (cond_tokens > 0 && cond_tokens < xn.size(1)) {
+        auto a = xn.narrow(1, 0, cond_tokens) * (1 + sc.narrow(1, 0, 1)) + sh.narrow(1, 0, 1);
+        auto bb = xn.narrow(1, cond_tokens, xn.size(1) - cond_tokens)
+                    * (1 + sc.narrow(1, rows - 1, 1)) + sh.narrow(1, rows - 1, 1);
+        xn = torch::cat({a, bb}, 1);
+    } else {
+        xn = xn * (1 + sc.narrow(1, rows - 1, 1)) + sh.narrow(1, rows - 1, 1);
+    }
+    auto v_out = proj_out->forward(xn);
+
+    // Audio output modulation + projection (discarded downstream, but it must
+    // be produced so the branch is a real denoiser rather than a dead limb).
+    auto aemb = a_ts2->forward(torch::silu(a_ts1->forward(
+                    sinusoidal_timestep_embedding(t1, 256).to(dt))));
+    auto assv = audio_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0)
+              + aemb.unsqueeze(0).unsqueeze(2);
+    auto an = rms_norm_plain(ax, cfg_.eps);
+    an = an * (1 + assv.select(2, 1)) + assv.select(2, 0);
+    auto a_out = a_proj_out->forward(an);
+
+    return {v_out, a_out};
 }
 
 int LtxDiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device,

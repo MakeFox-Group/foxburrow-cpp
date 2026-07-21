@@ -12,6 +12,34 @@
 
 namespace foxburrow {
 
+namespace {
+// The two aggregate-embed heads are 1.44 GiB (video) and 0.72 GiB (audio) and
+// each is used exactly ONCE per generation. Holding them on the card alongside
+// Gemma's 10.9 GiB does not fit on 16 GiB, so they stay host-resident and are
+// streamed in for their single matmul. At ~5 GB/s that is ~0.3 s, against 2.2
+// GiB of VRAM that the DiT needs far more than we do.
+torch::Tensor linear_streamed(nn::Linear& l, const torch::Tensor& x) {
+    auto w = l->weight, b = l->bias;
+    if (w.device() == x.device())
+        return torch::nn::functional::linear(x, w.to(x.scalar_type()), b.to(x.scalar_type()));
+
+    // Uploading the head whole would need a 1.44 GiB contiguous block, which is
+    // not there once Gemma is resident. Stream it in column slices instead and
+    // accumulate: peak is one slice (~200 MiB) regardless of head size.
+    const int64_t in_f = w.size(1);
+    const int64_t chunk = 16384;
+    auto out = b.to(x.device()).to(x.scalar_type()).expand({x.size(0), x.size(1), b.size(0)})
+                   .clone();
+    for (int64_t o = 0; o < in_f; o += chunk) {
+        const int64_t n = std::min(chunk, in_f - o);
+        auto ws = w.narrow(1, o, n).contiguous().to(x.device()).to(x.scalar_type());
+        out += torch::matmul(x.narrow(2, o, n), ws.transpose(0, 1));
+    }
+    return out;
+}
+}  // namespace
+
+
 LtxTextEncoderImpl::LtxTextEncoderImpl() = default;
 
 void LtxTextEncoderImpl::load(SafetensorsFile& gemma_f, SafetensorsFile& proj_f,
@@ -39,10 +67,19 @@ void LtxTextEncoderImpl::load(SafetensorsFile& gemma_f, SafetensorsFile& proj_f,
 
     video_aggregate_embed = register_module("video_aggregate_embed",
                                             nn::Linear(in_f, out_f, true));
-    video_aggregate_embed->weight.set_data(
-        proj_f.materialize(base + ".weight").to(dtype).to(device));
-    video_aggregate_embed->bias.set_data(
-        proj_f.materialize(base + ".bias").to(dtype).to(device));
+    video_aggregate_embed->weight.set_data(proj_f.materialize(base + ".weight").to(dtype));
+    video_aggregate_embed->bias.set_data(proj_f.materialize(base + ".bias").to(dtype));
+
+    const std::string abase = "text_embedding_projection.audio_aggregate_embed";
+    if (auto ae = proj_f.get(abase + ".weight"); ae && ae->shape.size() == 2) {
+        audio_aggregate_embed = nn::Linear(ae->shape[1], ae->shape[0], true);
+        audio_aggregate_embed->weight.set_data(
+            proj_f.materialize(abase + ".weight").to(dtype));
+        audio_aggregate_embed->bias.set_data(
+            proj_f.materialize(abase + ".bias").to(dtype));
+        spdlog::info("[ltx-text] audio projection {} -> {} loaded",
+                     ae->shape[1], ae->shape[0]);
+    }
 
     spdlog::info("[ltx-text] projection {} -> {} loaded ({} states x {})",
                  in_f, out_f, cfg.layers + 1, cfg.hidden);
@@ -74,7 +111,21 @@ torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden,
     // sqrt(out_features / source_dim) — source_dim is ONE state's width.
     const double scale = std::sqrt(static_cast<double>(kContextDim) /
                                    static_cast<double>(source_dim));
-    return video_aggregate_embed->forward((x * scale).to(dt));
+    return linear_streamed(video_aggregate_embed, (x * scale).to(dt));
+}
+
+torch::Tensor LtxTextEncoderImpl::encode_audio(const std::string& prompt, torch::Device device,
+                                               c10::ScalarType dtype) {
+    torch::NoGradGuard ng;
+    TORCH_CHECK(audio_aggregate_embed, "ltx-text: no audio_aggregate_embed loaded");
+    TORCH_CHECK(last_hidden_.defined(), "ltx-text: encode() must run first");
+    auto x = last_hidden_.movedim(1, -1).to(torch::kFloat32);
+    auto r = torch::rsqrt(x.pow(2).mean(2, true) + 1e-6);
+    x = (x * r).flatten(2);
+    const double sc = std::sqrt(2048.0 / static_cast<double>(last_hidden_.size(3)));
+    auto out = linear_streamed(audio_aggregate_embed, (x * sc).to(dtype));
+    last_hidden_.reset();
+    return out;
 }
 
 torch::Tensor LtxTextEncoderImpl::encode(const std::string& prompt, torch::Device device,
@@ -103,6 +154,7 @@ torch::Tensor LtxTextEncoderImpl::encode(const std::string& prompt, torch::Devic
         hidden = hidden.narrow(2, hidden.size(2) - n_real, n_real).contiguous();
     spdlog::info("[ltx-text] {} real tokens of {} (trimmed)", n_real, T);
 
+    last_hidden_ = hidden;
     return project(hidden);
 }
 

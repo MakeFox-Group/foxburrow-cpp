@@ -145,6 +145,10 @@ inline constexpr std::size_t kWanDitBytesFp8       = 5325ull * 1024 * 1024;   //
 // the DiT peaks 15.32 at 720p — which is why the connector is a separate stage.
 inline constexpr std::size_t kLtxGemmaBytes       = 11172ull * 1024 * 1024;  // ~10.9 GiB
 inline constexpr std::size_t kLtxConnBytes        = 3140ull * 1024 * 1024;   // registry-measured 3075.7 MiB
+// Audio twin of the connector: same 8 blocks + 128 registers at half the width,
+// so ~1/4 the parameters. Loaded in the SAME stage as the video connector, so
+// the connect stage must reserve both or it admits itself into an OOM.
+inline constexpr std::size_t kLtxAudioConnBytes   =  820ull * 1024 * 1024;
 inline constexpr std::size_t kLtxDitBytes         = 13900ull * 1024 * 1024;  // registry-measured 13768.9 MiB
 // The FULL CausalVideoAutoencoder decoder, not the 23 MB TAE. Measured
 // 7.04 GiB peak decoding 25 frames at 1280x704.

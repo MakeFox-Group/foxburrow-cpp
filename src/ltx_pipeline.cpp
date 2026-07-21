@@ -217,6 +217,13 @@ std::string lora_key(const GenerateParams& req) {
 ComponentModuleCache<LtxTextEncoder>& ltx_text_cache() {
     static ComponentModuleCache<LtxTextEncoder> inst; return inst;
 }
+// Width of the LTX audio stream: 2048, half the video dim. Used for the audio
+// text head, the audio connector, and the DiT's audio modules.
+constexpr int64_t kLtxAudioDim = 2048;
+
+ComponentModuleCache<LtxConnector>& ltx_audio_conn_cache() {
+    static ComponentModuleCache<LtxConnector> inst; return inst;
+}
 ComponentModuleCache<LtxConnector>& ltx_conn_cache() {
     static ComponentModuleCache<LtxConnector> inst; return inst;
 }
@@ -333,7 +340,8 @@ LtxConnector& LtxPipeline::load_conn() {
     // Releasing explicitly, in stage order, is what makes the DAG fit.
     if (!conn_) {
         unload_text();
-        ltx_ensure_vram(device_, vram_coeff::kLtxConnBytes + vram_coeff::kLtxTextActBytes,
+        ltx_ensure_vram(device_, vram_coeff::kLtxConnBytes + vram_coeff::kLtxAudioConnBytes +
+                            vram_coeff::kLtxTextActBytes,
                         {}, "connect");
         auto df = bundle_.primary ? bundle_.primary
                                   : SafetensorsFile::open(g_ltx_dir / kDitFile);
@@ -353,7 +361,31 @@ LtxConnector& LtxPipeline::load_conn() {
     }
     return conn_;
 }
-void LtxPipeline::unload_conn() { conn_token_ = VRAMRegistry::kInvalidToken; conn_ = LtxConnector{nullptr}; }
+void LtxPipeline::unload_conn() {
+    conn_token_ = VRAMRegistry::kInvalidToken; conn_ = LtxConnector{nullptr};
+    aconn_token_ = VRAMRegistry::kInvalidToken; aconn_ = LtxConnector{nullptr};
+}
+
+// The audio connector is the 2048-wide twin of load_conn(). It is a quarter the
+// size and runs in the same stage, so it shares the connector's retention.
+LtxConnector& LtxPipeline::load_audio_conn() {
+    if (!aconn_) {
+        auto df = bundle_.primary ? bundle_.primary
+                                  : SafetensorsFile::open(g_ltx_dir / kDitFile);
+        const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_aconn");
+        auto loaded = ltx_audio_conn_cache().get(
+            payload, device_, dtype_, "ltx_audio_connector", "LTX-AudioConnector",
+            /*evict_priority=*/0.25, df,
+            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt) {
+                m = LtxConnector(LtxDiTImpl::config_from(*df), kLtxAudioDim, /*audio=*/true);
+                m->load(*df, dev, dt);
+            },
+            /*family=*/"ltx");
+        aconn_ = loaded.model;
+        aconn_token_ = loaded.token;
+    }
+    return aconn_;
+}
 bool LtxPipeline::conn_loaded() const { return static_cast<bool>(conn_); }
 
 LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
@@ -445,12 +477,23 @@ bool LtxPipeline::tae_loaded() const { return static_cast<bool>(tae_); }
 
 torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard ng;
-    return load_text()->encode(req.positive_prompt, device_, dtype_);
+    auto& te = load_text();
+    auto v = te->encode(req.positive_prompt, device_, dtype_);          // [1,T,4096]
+    auto a = te->encode_audio(req.positive_prompt, device_, dtype_);    // [1,T,2048]
+    // Packed as one tensor so the stage IO contract stays a single handle:
+    // [1,T,6144] = video context ++ audio context, split again in stage_connect.
+    // Both heads come from the same Gemma pass, so this costs nothing extra.
+    return torch::cat({v, a}, 2).contiguous();
 }
 
 torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Tensor& ctx) {
     torch::NoGradGuard ng;
-    return load_conn()->forward(ctx.to(device_));
+    auto packed = ctx.to(device_);
+    auto v = packed.narrow(2, 0, LtxTextEncoderImpl::kContextDim).contiguous();
+    auto a = packed.narrow(2, LtxTextEncoderImpl::kContextDim, kLtxAudioDim).contiguous();
+    v = load_conn()->forward(v);
+    a = load_audio_conn()->forward(a);
+    return torch::cat({v, a}, 2).contiguous();
 }
 
 torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const Geometry& geo) {
@@ -514,7 +557,9 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     auto gen = at::cuda::detail::createCUDAGenerator(device_.index());
     gen.set_current_seed(static_cast<uint64_t>(seed));
 
-    auto c = ctx.to(device_).to(dtype_);
+    auto packed = ctx.to(device_).to(dtype_);
+    auto c  = packed.narrow(2, 0, LtxTextEncoderImpl::kContextDim).contiguous();
+    auto ac = packed.narrow(2, LtxTextEncoderImpl::kContextDim, kLtxAudioDim).contiguous();
     torch::Tensor latent;
 
     // Single pass at the target resolution.
@@ -524,6 +569,15 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                                torch::TensorOptions().device(device_).dtype(torch::kFloat32));
         auto tok = ltx_patchify(x5.to(dtype_));
         auto x = tok.tokens.to(torch::kFloat32);
+
+        // Audio latents are denoised alongside the video and then thrown away.
+        // This model is an AV transformer: every block feeds an audio-to-video
+        // cross-attention residual into the video stream, and running it with a
+        // dead audio input costs the video its per-frame temporal anchor —
+        // which is what made subjects twitch in place instead of moving.
+        auto ax = torch::randn({1, LtxAudioGeom::num_latents(geo.frames, geo.fps),
+                                LtxAudioGeom::kFeatures}, gen,
+                               torch::TensorOptions().device(device_).dtype(torch::kFloat32));
 
         const double gm = 1.0 - kGuideStrength;
 
@@ -537,9 +591,20 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 x_in = x.clone();
                 x_in.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
             }
-            auto v = dit->forward(x_in.to(dtype_), c, s_i, tok.pos, static_cast<double>(geo.fps),
-                                  g_base.defined() ? n_base : 0,
-                                  (1.0 - kGuideStrength) * s_i).to(torch::kFloat32);
+            auto r = dit->forward_av(x_in.to(dtype_), ax.to(dtype_), c, ac, s_i, tok.pos,
+                                     static_cast<double>(geo.fps),
+                                     g_base.defined() ? n_base : 0,
+                                     (1.0 - kGuideStrength) * s_i);
+            auto v = r.first.to(torch::kFloat32);
+            {
+                auto a_den = ax - r.second.to(torch::kFloat32) * s_i;
+                if (s_n <= 0.0) ax = a_den;
+                else {
+                    const auto aa = ltx_ancestral_step(s_i, s_n, kLtxEta);
+                    auto ad = (ax - a_den * aa.alpha_s) / s_i;
+                    ax = a_den * aa.alpha_t + ad * aa.sigma_down;
+                }
+            }
             auto den = x_in - v * s_i;
             if (g_base.defined())
                 den.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));

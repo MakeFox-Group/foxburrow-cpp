@@ -41,23 +41,38 @@ int64_t ltx_latent_frames(int frames) {
 // cost is the same whichever way the clip is oriented.
 namespace {
 struct LtxNativeSize { int w, h; };
+// TWO pixel budgets, because the caller has tiers: ~0.52 MP (the workflow's own
+// 960x544) and ~0.90 MP. Picking on aspect ALONE would collapse a premium
+// 1280x704 request to 960x544 and silently downgrade it, so the choice scores
+// budget as well as shape and a request already on a native size is a no-op.
 constexpr LtxNativeSize kLtxNativeSizes[] = {
     {960, 544},   // 16:9  landscape (the workflow default)
-    {544, 960},   // 9:16  portrait
+    {544, 960},   //  9:16 portrait
     {832, 608},   //  4:3  landscape
     {608, 832},   //  3:4  portrait
     {704, 704},   //  1:1  square
+    {1280, 704},  // 16:9  landscape, high budget
+    {704, 1280},  //  9:16 portrait,  high budget
+    {1152, 832},  //  4:3  landscape, high budget
+    {832, 1152},  //  3:4  portrait,  high budget
+    {960, 960},   //  1:1  square,    high budget
 };
 }  // namespace
 
 void ltx_native_geometry(int& width, int& height) {
     if (width <= 0 || height <= 0) { width = 960; height = 544; return; }
     const double want = static_cast<double>(width) / static_cast<double>(height);
+    const double want_px = static_cast<double>(width) * height;
     const LtxNativeSize* best = &kLtxNativeSizes[0];
     double best_err = 1e9;
     for (const auto& c : kLtxNativeSizes) {
-        // Compare in log space so 2:1 and 1:2 are equally far from 1:1.
-        const double err = std::abs(std::log((static_cast<double>(c.w) / c.h) / want));
+        // Everything in log space, so 2:1 and 1:2 sit equally far from 1:1 and a
+        // half-size request is as far from a shape as a double-size one. Aspect
+        // is weighted above budget: a wrong shape distorts the subject, a wrong
+        // budget only changes detail.
+        const double a_err = std::abs(std::log((static_cast<double>(c.w) / c.h) / want));
+        const double p_err = std::abs(std::log((static_cast<double>(c.w) * c.h) / want_px));
+        const double err = a_err + 0.5 * p_err;
         if (err < best_err) { best_err = err; best = &c; }
     }
     if (width != best->w || height != best->h)

@@ -129,7 +129,7 @@ public:
     struct Geometry {
         int     width = 0, height = 0, frames = 0;
         int64_t lt = 0, lh = 0, lw = 0;    // latent [1,lt,128,lh,lw]
-        int     fps = 24;
+        int     fps = 25;
         int64_t tokens() const { return lt * lh * lw; }
         // The blueprint samples at HALF resolution and upsamples the latent x2.
         int64_t blh = 0, blw = 0;             // base-pass latent dims

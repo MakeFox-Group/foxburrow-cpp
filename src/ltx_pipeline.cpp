@@ -177,10 +177,12 @@ torch::Tensor ltx_unpatchify(const torch::Tensor& tokens, int64_t T, int64_t h, 
 
 namespace {
 
-// eta for the base pass. The blueprint uses euler_ancestral_cfg_pp at its
-// default eta=1.0; euler_cfg_pp (the refinement pass) is the same routine at
-// eta=0, which reduces to plain Euler.
-constexpr double kLtxEta = 1.0;
+// eta = 0 for the STANDALONE DISTILLED checkpoint. The dev+LoRA blueprint uses
+// euler_ancestral_cfg_pp at its default eta=1, but the workflow built on this
+// checkpoint sets SamplerEulerAncestral [eta=0, s_noise=1] — deterministic
+// Euler, no ancestral noise re-injected each step. With eta=0 the step reduces
+// algebraically to x + v*(s_next - s).
+constexpr double kLtxEta = 0.0;
 
 // Set once from main() out of [dirs].ltx. A process-wide value rather than a
 // constructor argument because pipelines are built per-GPU by the dispatcher,
@@ -287,7 +289,7 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
     g.lt = ltx_latent_frames(g.frames);
     g.lh = g.height / LtxTinyAEImpl::kSpatialScale;
     g.lw = g.width  / LtxTinyAEImpl::kSpatialScale;
-    g.fps = req.fps > 0 ? req.fps : 24;
+    g.fps = req.fps > 0 ? req.fps : 25;
     // SINGLE STAGE. Lightricks' own single-stage distilled workflow
     // (LTX-2.3_T2V_I2V_Single_Stage_Distilled_Full) generates directly at the
     // target resolution — EmptyLTXVLatentVideo 960x544x121 — with no latent

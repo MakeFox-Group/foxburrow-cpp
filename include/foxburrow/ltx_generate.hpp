@@ -37,13 +37,13 @@ struct LtxGenerateArgs {
     // does not want it.
     double cfg   = 1.0;
     int64_t seed = -1;
-    double  eta  = 1.0;      // ancestral noise; 0 = euler_cfg_pp
+    double  eta  = 0.0;      // distilled checkpoint: SamplerEulerAncestral[0,1]
 
     int device_index = 0;
     // 24: what the official blueprint conditions on (LTXVConditioning) and
     // outputs. The temporal rotary axis is in SECONDS, so this is not a
     // container detail — telling the model 15 changes the motion it generates.
-    int fps = 24;
+    int fps = 25;
     int cq  = 23;
 
     std::string out = "ltx.mp4";

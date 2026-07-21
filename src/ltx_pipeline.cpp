@@ -64,16 +64,31 @@ LtxAncestral ltx_ancestral_step(double sigma, double sigma_next, double eta) {
     // alpha = 1 - sigma for CONST (see the header).
     const double alpha_s = 1.0 - sigma;
     const double alpha_t = 1.0 - sigma_next;
-    if (sigma_next <= 0.0 || alpha_s <= 0.0 || alpha_t <= 0.0)
+    if (sigma_next <= 0.0 || alpha_t <= 0.0)
         return {0.0, 0.0, alpha_t, alpha_s};
 
     // get_ancestral_step operates in the RESCALED sigma space s/alpha.
-    const double sf = sigma / alpha_s;
     const double st = sigma_next / alpha_t;
+
+    // sigma == 1 makes alpha_s zero and sf infinite. That is NOT a degenerate
+    // case to skip — it is the FIRST step of every ladder (the distilled one
+    // starts at exactly 1.0). In the limit sf -> inf:
+    //     sigma_up = min(st, eta*st) , sigma_down = sqrt(st^2 - up^2)
+    // so with eta=1 the step is x = alpha_t*denoised + sigma_next*noise, the
+    // correct flow-matching re-noise. Returning up=0 here instead drops the
+    // noise term entirely, leaving x un-noised while the schedule believes it
+    // is at the next sigma — the model then denoises something that isn't
+    // there, which reads as frame-to-frame jitter and total loss of prompt
+    // adherence.
     double up = 0.0;
-    if (eta > 0.0 && sf > 0.0) {
-        const double v = (st * st) * (sf * sf - st * st) / (sf * sf);
-        up = std::min(st, eta * std::sqrt(std::max(0.0, v)));
+    if (eta > 0.0) {
+        if (alpha_s <= 0.0) {
+            up = std::min(st, eta * st);
+        } else {
+            const double sf = sigma / alpha_s;
+            const double v  = (st * st) * (sf * sf - st * st) / (sf * sf);
+            up = std::min(st, eta * std::sqrt(std::max(0.0, v)));
+        }
     }
     const double down = std::sqrt(std::max(0.0, st * st - up * up));
     return {down * alpha_t, up, alpha_t, alpha_s};

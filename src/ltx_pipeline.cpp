@@ -524,11 +524,14 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
 void LtxPipeline::unload_ups() { ups_token_ = VRAMRegistry::kInvalidToken; ups_ = LtxLatentUpsampler{nullptr}; }
 bool LtxPipeline::ups_loaded() const { return static_cast<bool>(ups_); }
 
-LtxVideoVAE& LtxPipeline::load_tae() {
+LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     // The decode needs only the latent, so the DiT goes first — otherwise the
-    // clip allocation lands on a card still holding 13.9 GiB of weights.
+    // clip allocation lands on a card still holding 13.9 GiB of weights. These
+    // run unconditionally: when the VAE is already resident the weights are a
+    // no-op, but the caller's working set still has to be made room for.
+    unload_text(); unload_conn(); unload_dit(); unload_ups();
+
     if (!tae_) {
-        unload_text(); unload_conn(); unload_dit(); unload_ups();
         ltx_ensure_vram(device_, vram_coeff::kLtxTaeBytes, {}, "vae");
         auto tf = bundle_.vae ? bundle_.vae : SafetensorsFile::open(ltx_vae_path());
         const auto payload = payload_hash_of(content_tag(tf->path()) + ":ltx_vae");
@@ -542,6 +545,17 @@ LtxVideoVAE& LtxPipeline::load_tae() {
             /*family=*/"ltx");
         tae_ = loaded.model;
         tae_token_ = loaded.token;
+    }
+
+    // Now make room for the stage's own working set, pinning the weights we just
+    // loaded so they are not evicted to fund their own activation. Best-effort
+    // by design: the decode path degrades to spatial tiling when the full clip
+    // will not fit, so a shortfall here must not throw the way the weights do.
+    if (activation_bytes) {
+        if (auto* reg = vram_registry_for(device_)) {
+            reg->reserve_for(activation_bytes, {tae_token_});
+            reg->reclaim_pool_if_tight(activation_bytes);
+        }
     }
     return tae_;
 }
@@ -810,34 +824,63 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // Decode peak scales with (pixel frames x frame area) and is the largest
     // single allocation in the whole job -- 73 frames at 960x544 measured
     // 13.4 GiB, which is already most of a 16 GiB card, and it grows linearly
-    // with length. Tile spatially once the estimate stops fitting, so longer
-    // clips and bigger frames degrade in speed instead of dying on an OOM.
+    // with length. Tile spatially once it stops fitting, so longer clips and
+    // bigger frames degrade in speed instead of dying on an OOM.
     const int64_t lt = z.size(1), lh = z.size(3), lw = z.size(4);
     const int64_t px_frames = 8 * lt - 7;
-    // ~26 bytes per output pixel-frame-pixel, from the measured 13.4 GiB at
-    // 73x960x544; deliberately generous, the cost of tiling early is seconds.
-    const double est = 26.0 * static_cast<double>(px_frames)
-                     * static_cast<double>(lh * LtxVideoVAEImpl::kSpatialScale)
-                     * static_cast<double>(lw * LtxVideoVAEImpl::kSpatialScale);
+
+    // One authority for the requirement, same as SDXL's decode: max(measured
+    // peak for this exact shape, conservative formula seed). The formula is
+    // only the floor -- the probe below ratchets it to reality after one run.
     auto* vreg = vram_registry_for(device_);
-    const double budget = vreg ? 0.55 * static_cast<double>(vreg->available_bytes()) : 0.0;
+    const auto cost_for = [&](int64_t h_lat, int64_t w_lat) -> std::size_t {
+        const StagePeakMeter::Key k{"ltx:vae_decode",
+                                    hash_shape({px_frames, h_lat, w_lat})};
+        const std::size_t seed = cost_formulas::ltx_vae_decode_activation_bytes(
+            static_cast<int>(px_frames), static_cast<int>(h_lat),
+            static_cast<int>(w_lat), dtype_);
+        if (!vreg) return seed;
+        return vram_cost::resolve(vreg->peaks(), k, seed, vram_coeff::kLtxTaeBytes)
+                   .transient_bytes;
+    };
+    const std::size_t full_cost = cost_for(lh, lw);
+
+    // State the whole stage requirement -- VAE weights plus the decode working
+    // set -- and let the ledger evict for it BEFORE anything is measured or
+    // loaded. Reading available_bytes() first sees a card that still holds the
+    // DiT, connectors and text encoder from earlier stages, i.e. memory that is
+    // about to be handed back: that mis-sized a decode to the 8-latent floor
+    // (budget 0.5 GiB) when eviction left 15 GiB free moments later, and an
+    // overlap of 8 against an 8 tile then failed decode_tiled's guard outright.
+    auto vae = load_tae(full_cost);
+
+    // Measured only now, against the card the decode will actually run on.
+    const std::size_t avail = vreg ? vreg->available_bytes() : 0;
 
     torch::Tensor px;
-    if (est > budget && budget > 0.0) {
-        // Halve the tile until the per-tile estimate fits.
+    if (vreg && full_cost > avail) {
+        // Largest tile whose own cost fits what eviction actually left us.
         int64_t tile = 32;
-        while (tile > 8) {
-            const double per = 26.0 * static_cast<double>(px_frames)
-                             * static_cast<double>(tile * LtxVideoVAEImpl::kSpatialScale)
-                             * static_cast<double>(tile * LtxVideoVAEImpl::kSpatialScale);
-            if (per <= budget) break;
-            tile /= 2;
-        }
-        spdlog::info("[ltx] tiled VAE decode: {} latent tile (est {:.1f} GiB > budget {:.1f} GiB)",
-                     tile, est / (1024.0 * 1024 * 1024), budget / (1024.0 * 1024 * 1024));
-        px = load_tae()->decode_tiled(z, tile, /*overlap_lat=*/8);
+        while (tile > 8 && cost_for(tile, tile) > avail) tile /= 2;
+        // Overlap has to track the tile rather than sit at a constant: the
+        // search bottoms out at tile == 8, and a fixed overlap of 8 is then not
+        // smaller than the tile, which trips decode_tiled's guard and kills the
+        // job. A quarter keeps the feather ratio the 32 case was tuned at, and
+        // leaves step == 0.75 * tile so progress is always positive.
+        const int64_t overlap = std::max<int64_t>(1, tile / 4);
+        spdlog::info("[ltx] tiled VAE decode: {} latent tile, {} overlap "
+                     "(need {:.1f} GiB > {:.1f} GiB free)",
+                     tile, overlap, full_cost / 1073741824.0, avail / 1073741824.0);
+        StagePeakMeter::Probe probe(vreg->peaks(),
+                                    StagePeakMeter::Key{"ltx:vae_decode",
+                                                        hash_shape({px_frames, tile, tile})});
+        px = vae->decode_tiled(z, tile, overlap);
     } else {
-        px = load_tae()->decode(z);                      // [1, 8T-7, 3, H, W] in [0,1]
+        std::optional<StagePeakMeter::Probe> probe;
+        if (vreg)
+            probe.emplace(vreg->peaks(),
+                          StagePeakMeter::Key{"ltx:vae_decode", hash_shape({px_frames, lh, lw})});
+        px = vae->decode(z);                             // [1, 8T-7, 3, H, W] in [0,1]
     }
     return px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
 }

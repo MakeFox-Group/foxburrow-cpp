@@ -261,6 +261,22 @@ std::size_t sdxl_vae_decode_activation_bytes(
     return output_pixels * bytes_per_output_pixel * batch;
 }
 
+std::size_t ltx_vae_decode_activation_bytes(
+    int px_frames, int latent_h, int latent_w, c10::ScalarType dtype) {
+    // Peak scales with the decoded volume: output frames x output area. The
+    // spatial scale is 32 (LtxVideoVAEImpl::kSpatialScale) -- not hardcoded 8
+    // like SDXL, which is why this needs its own formula rather than reusing
+    // the image path.
+    constexpr std::size_t kScale = 32;
+    if (px_frames <= 0 || latent_h <= 0 || latent_w <= 0) return 0;
+    const std::size_t out_px = static_cast<std::size_t>(px_frames)
+                             * static_cast<std::size_t>(latent_h) * kScale
+                             * static_cast<std::size_t>(latent_w) * kScale;
+    std::size_t bpp = static_cast<std::size_t>(vram_coeff::kLtxVaeDecodeSeedBpp);
+    if (scalar_type_size(dtype) == 4) bpp *= 2;
+    return out_px * bpp;
+}
+
 std::size_t clip_text_encode_activation_bytes(int batch, int seq,
                                               c10::ScalarType dtype,
                                               bool is_clip_g) {

@@ -160,6 +160,11 @@ inline constexpr std::size_t kLtxDitBytes         =  1024ull * 1024 * 1024;
 // The FULL CausalVideoAutoencoder decoder, not the 23 MB TAE. Measured
 // 7.04 GiB peak decoding 25 frames at 1280x704.
 inline constexpr std::size_t kLtxTaeBytes         = 1440ull * 1024 * 1024;   // registry-measured 1395.4 MiB
+// Per OUTPUT pixel (frames x H x W) for the video decode. Two independent
+// measurements agree: 7.04 GiB at 25x1280x704 is 335 B/px, and 13.4 GiB at
+// 73x960x544 is 377 B/px. Seeded at 384 as the conservative floor; the
+// StagePeakMeter ratchets to measured reality after the first run of a shape.
+inline constexpr double      kLtxVaeDecodeSeedBpp = 384.0;
 // Gemma's 49 hidden states at 1024 tokens plus the 188160-wide projection.
 inline constexpr std::size_t kLtxTextActBytes     = 2048ull * 1024 * 1024;
 inline constexpr std::size_t kWanUmT5Bytes         = 6349ull * 1024 * 1024;   // ~6.2 GiB
@@ -281,6 +286,12 @@ std::size_t sdxl_unet_activation_bytes(int batch, int height, int width,
 std::size_t sdxl_vae_decode_activation_bytes(
     int latent_h, int latent_w, int tile_size, int tile_batch,
     c10::ScalarType dtype);
+
+// LTX CausalVideoAutoencoder decode. `px_frames` is the OUTPUT frame count
+// (8T-7 for T latent frames); the latent dims are scaled by kSpatialScale to
+// output pixels inside. Pass the tile dims to cost a tiled decode.
+std::size_t ltx_vae_decode_activation_bytes(
+    int px_frames, int latent_h, int latent_w, c10::ScalarType dtype);
 
 // CLIP-L text encode (also covers CLIP-G with the larger-channel constant).
 // Small, near-trivial; included as a sanity-check baseline.

@@ -198,7 +198,11 @@ public:
     LtxConnector&   load_audio_conn();
     LtxDiT&         load_dit(const GenerateParams& req);
     void unload_dit();  bool dit_loaded() const;
-    LtxVideoVAE&    load_tae();   void unload_tae();   bool tae_loaded()   const;
+    // activation_bytes: the stage's own working set, reserved alongside the
+    // weights so the ledger evicts for the whole requirement up front rather
+    // than leaving the decode to discover a full card afterwards.
+    LtxVideoVAE&    load_tae(std::size_t activation_bytes = 0);
+    void unload_tae();   bool tae_loaded()   const;
     LtxLatentUpsampler& load_ups(); void unload_ups();  bool ups_loaded()   const;
 
     // Return freed blocks to the driver, not just to the caching allocator.

@@ -38,6 +38,13 @@
 namespace foxburrow {
 
 // Snap to what the TAE can represent: dims /32, frames to the nearest 8N-7.
+// Resolved paths of the four LTX weight files, so the dispatcher can pull them
+// through the shared checkpoint cache instead of each being opened per job.
+std::filesystem::path ltx_gemma_path();
+std::filesystem::path ltx_proj_path();
+std::filesystem::path ltx_vae_path();
+std::filesystem::path ltx_dit_path();
+
 void ltx_snap_geometry(int& width, int& height, int& frames);
 
 // Snap a requested frame size to the nearest LTX-native shape by aspect. LTX

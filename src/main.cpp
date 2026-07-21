@@ -460,6 +460,7 @@ int main(int argc, char** argv) {
     int ckpt_cache_gib = 20;
     int lora_cache_gib = 4;
     int vae_cache_gib  = 4;
+    int ltx_cache_gib  = 48;
     std::string vaes_dir;
     std::string vae_sdxl_default;
     std::string vae_sd15_default;
@@ -587,6 +588,7 @@ int main(int argc, char** argv) {
         ckpt_cache_gib = ini.caches.checkpoint_gib;
         lora_cache_gib = ini.caches.lora_gib;
         vae_cache_gib  = ini.caches.vae_gib;
+        ltx_cache_gib  = ini.caches.ltx_gib;
         vae_sdxl_default   = ini.vae.sdxl;
         vae_sd15_default   = ini.vae.sd15;
         vae_zimage_default = ini.vae.zimage;
@@ -769,6 +771,7 @@ int main(int argc, char** argv) {
     cfg.checkpoint_cache_bytes = static_cast<std::size_t>(ckpt_cache_gib) * 1024 * 1024 * 1024ULL;
     cfg.lora_cache_bytes       = static_cast<std::size_t>(lora_cache_gib) * 1024 * 1024 * 1024ULL;
     cfg.vae_cache_bytes        = static_cast<std::size_t>(vae_cache_gib)  * 1024 * 1024 * 1024ULL;
+    cfg.ltx_cache_bytes        = static_cast<std::size_t>(ltx_cache_gib)  * 1024 * 1024 * 1024ULL;
     cfg.sdxl_baked_evict_priority = ini.caches.sdxl_baked_evict_priority;
     if (!vaes_dir.empty()) cfg.vaes_dir = vaes_dir;
     cfg.vae_sdxl_default   = vae_sdxl_default;

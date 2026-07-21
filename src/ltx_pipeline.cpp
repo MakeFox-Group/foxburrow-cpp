@@ -227,29 +227,15 @@ constexpr double kLtxEta = 0.0;
 // which has no reason to know about a family's file layout.
 std::filesystem::path g_ltx_dir = "models/ltx23";
 
-// The four files that make up an LTX install. Kept here rather than in the
-// Bundle because Pipeline::Bundle carries only three handles and LTX needs a
-// fourth (the text projection).
-// Text encoder: the NVFP4 build, and ONLY that one.
+// The four files that make up an LTX install.
 //
-// Its weights stay PACKED at 4 bits on a Blackwell card (~6 GiB resident
-// against ~10.4 for the fp8 build), and ltx_text_encode's declaration is the
-// single thing deciding whether video can share a card. Silently falling back
-// to a different encoder would change residency by 4 GiB and the conditioning
-// with it, so a missing file is an error rather than a quiet substitution --
-// "which text encoder did that job actually use" is not a question worth having
-// to ask of a log.
-constexpr const char* kGemmaFile = "Gemma3-12B-NVFP4-Sikaworld-HF.safetensors";
-
-std::filesystem::path ltx_gemma_path() {
-    auto p = g_ltx_dir / kGemmaFile;
-    if (!std::filesystem::exists(p)) {
-        throw std::runtime_error(
-            "ltx: text encoder missing: " + p.string() +
-            " (the NVFP4 Gemma is required; there is deliberately no fp8 fallback)");
-    }
-    return p;
-}
+// Text encoder: the NVFP4 build is preferred when present. Its weights stay
+// PACKED at 4 bits on a Blackwell card (8.87 GiB resident against 10.36 for the
+// fp8 build), and ltx_text_encode's declaration is the single thing deciding
+// whether video can share a card. The fp8 file remains a fallback for a host
+// that has not been given the NVFP4 one.
+constexpr const char* kGemmaFileNvfp4 = "Gemma3-12B-NVFP4-Sikaworld-HF.safetensors";
+constexpr const char* kGemmaFile      = "gemma_3_12B_it_fp8_scaled.safetensors";
 constexpr const char* kProjFile  = "ltx-2.3_text_projection_bf16.safetensors";
 // The FULL decoder, not taeltx2_3 (that one is a preview stand-in and
 // shimmers frame to frame).
@@ -265,6 +251,19 @@ std::string lora_key(const GenerateParams& req) {
 }
 
 }  // namespace
+
+// Resolved paths of the four LTX weight files. Exported (not in the anonymous
+// namespace above) so the dispatcher can pull every one of them through the
+// dedicated LTX cache pool, rather than each being opened per job off disk.
+std::filesystem::path ltx_proj_path() { return g_ltx_dir / kProjFile; }
+std::filesystem::path ltx_vae_path()  { return g_ltx_dir / kTaeFile;  }
+std::filesystem::path ltx_dit_path()  { return g_ltx_dir / kDitFile;  }
+
+std::filesystem::path ltx_gemma_path() {
+    const auto nv = g_ltx_dir / kGemmaFileNvfp4;
+    if (std::filesystem::exists(nv)) return nv;
+    return g_ltx_dir / kGemmaFile;
+}
 
 // One process-wide cache per component, so the VRAM ledger sees LTX residency
 // and can evict ACROSS families. Without these the pipeline held its modules
@@ -382,8 +381,13 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
 
 LtxTextEncoder& LtxPipeline::load_text() {
     if (!text_) {
-        auto gf = SafetensorsFile::open(ltx_gemma_path());
-        auto pf = SafetensorsFile::open(g_ltx_dir / kProjFile);
+        // Cached handles: opening these per job re-read ~14 GiB from disk on
+        // the critical path. The cache keeps the parsed file (and its host
+        // buffer) alive across jobs, so a warm load is a header lookup.
+        auto gf = bundle_.text_encoder ? bundle_.text_encoder
+                                       : SafetensorsFile::open(ltx_gemma_path());
+        auto pf = bundle_.text_projection ? bundle_.text_projection
+                                          : SafetensorsFile::open(ltx_proj_path());
         const auto payload = payload_hash_of(content_tag(gf->path()) + ":ltx_text");
         auto loaded = ltx_text_cache().get(
             payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
@@ -526,7 +530,7 @@ LtxVideoVAE& LtxPipeline::load_tae() {
     if (!tae_) {
         unload_text(); unload_conn(); unload_dit(); unload_ups();
         ltx_ensure_vram(device_, vram_coeff::kLtxTaeBytes, {}, "vae");
-        auto tf = SafetensorsFile::open(g_ltx_dir / kTaeFile);
+        auto tf = bundle_.vae ? bundle_.vae : SafetensorsFile::open(ltx_vae_path());
         const auto payload = payload_hash_of(content_tag(tf->path()) + ":ltx_vae");
         auto loaded = ltx_vae_cache().get(
             payload, device_, dtype_, "ltx_tae", "LTX-VAE",

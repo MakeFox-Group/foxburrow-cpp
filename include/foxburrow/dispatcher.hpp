@@ -82,6 +82,13 @@ public:
         // Standalone VAE files (~300-700 MB each). Small budget — typical fleet
         // uses one or two override files (sdxl-vae-fp16-fix + maybe a sd15 one).
         std::size_t vae_cache_bytes        =  4ULL * 1024 * 1024 * 1024;  //  4 GiB
+        // LTX gets its OWN pool rather than sharing the checkpoint cache.
+        // The set is ~39 GiB (DiT 23.5 + Gemma 12 + projection 2.3 + video VAE
+        // 1.45) and a burrow doing video wants all of it hot permanently, so
+        // sharing an LRU with SDXL checkpoints means image traffic evicts it and
+        // every video job pays the cold read back. 48 GiB holds the set with
+        // room for a second DiT (dev alongside distilled).
+        std::size_t ltx_cache_bytes        = 48ULL * 1024 * 1024 * 1024;  // 48 GiB
 
         // Directory of standalone VAE .safetensors files, paired with the
         // [vae] family-default map below. Bare-name overrides resolve here.
@@ -277,6 +284,7 @@ public:
     Cache<CachedSafetensors>& checkpoint_cache() { return *ckpt_cache_; }
     Cache<CachedSafetensors>& lora_cache() { return *lora_cache_; }
     Cache<CachedSafetensors>& vae_cache()  { return *vae_cache_; }
+    Cache<CachedSafetensors>& ltx_cache()  { return *ltx_cache_; }
     Cache<Checkpoint>& sdxl_checkpoint_cache() { return *sdxl_ckpt_cache_; }
     const Cache<Checkpoint>& sdxl_checkpoint_cache() const { return *sdxl_ckpt_cache_; }
 
@@ -527,6 +535,8 @@ private:
     std::unique_ptr<Cache<CachedSafetensors>> ckpt_cache_;
     std::unique_ptr<Cache<CachedSafetensors>> lora_cache_;
     std::unique_ptr<Cache<CachedSafetensors>> vae_cache_;
+    // Dedicated LTX pool — see ltx_cache_bytes.
+    std::unique_ptr<Cache<CachedSafetensors>> ltx_cache_;
     // SDXL primary checkpoints, refactored to the typed-object shape. The
     // old `ckpt_cache_` still holds Z-Image + Flux2 primaries during the
     // transition; SDXL routes through this one. Shares the

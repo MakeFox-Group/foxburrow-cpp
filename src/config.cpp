@@ -625,6 +625,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.checkpoint_gib = get_or<int>(*s, "checkpoint_gib", c.caches.checkpoint_gib);
         c.caches.lora_gib       = get_or<int>(*s, "lora_gib",       c.caches.lora_gib);
         c.caches.vae_gib        = get_or<int>(*s, "vae_gib",        c.caches.vae_gib);
+        c.caches.ltx_gib        = get_or<int>(*s, "ltx_gib",        c.caches.ltx_gib);
         c.caches.sdxl_baked_evict_priority =
             get_or<double>(*s, "sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
         c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);
@@ -638,6 +639,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.caches.checkpoint_gib  = std::max(0, c.caches.checkpoint_gib);
         c.caches.lora_gib        = std::max(0, c.caches.lora_gib);
         c.caches.vae_gib         = std::max(0, c.caches.vae_gib);
+        c.caches.ltx_gib         = std::max(0, c.caches.ltx_gib);
         c.caches.staging_buffer_mib = std::max(0, c.caches.staging_buffer_mib);
     }
 

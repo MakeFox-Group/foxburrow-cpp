@@ -283,7 +283,12 @@ public:
         // SDXL          : { "sdxl_ckpt"=parsed checkpoint, "vae"=optional override file }
         std::shared_ptr<SafetensorsFile>        primary;       // ZImage/Flux2 DiT (NOT used by SDXL)
         std::shared_ptr<SafetensorsFile>        vae;           // ZImage/Flux2 VAE — OR — SDXL standalone override
-        std::shared_ptr<SafetensorsFile>        text_encoder;  // ZImage/Flux2 only
+        std::shared_ptr<SafetensorsFile>        text_encoder;  // ZImage/Flux2/LTX
+        // LTX only: the 49-state text projection. LTX is the one family with
+        // FOUR weight files, and every one of them has to come from the cache --
+        // opening any of them per job costs a cold disk read on the critical
+        // path (the video VAE alone measured 10.8s of a 64s job).
+        std::shared_ptr<SafetensorsFile>        text_projection;
         std::shared_ptr<const SDXLCheckpoint>   sdxl_ckpt;     // SDXL only; const is load-bearing
         // GPU-RESIDENT bake (bake_backend=gpu): the LoRA stack (+ canonical sig) to merge W+=Δ straight
         // into the resident device UNet in get_unet, on the denoise card — no host bag, no D2H/H2D

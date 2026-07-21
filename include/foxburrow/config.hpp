@@ -104,6 +104,11 @@ struct CachesConfig {
     int checkpoint_gib = 20;
     int lora_gib       =  4;
     int vae_gib        =  4;
+    // LTX's own pool. The set is ~39 GiB (DiT 23.5 + Gemma 12 + projection 2.3
+    // + video VAE 1.45) and a video burrow wants all of it hot for the life of
+    // the process, so it does not share an LRU with SDXL checkpoints — image
+    // traffic would evict it and hand the cold read back to every video job.
+    int ltx_gib        = 48;
 
     // ---- Baked-LoRA (SDXL) — LoRAs are always baked into the checkpoint. ----
     // Evict priority of a resident BAKED checkpoint variant (clean = 1.0). Lower

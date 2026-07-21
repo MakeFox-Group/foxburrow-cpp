@@ -83,6 +83,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     ckpt_cache_ = std::make_unique<Cache<CachedSafetensors>>(config_.checkpoint_cache_bytes);
     lora_cache_ = std::make_unique<Cache<CachedSafetensors>>(config_.lora_cache_bytes);
     vae_cache_  = std::make_unique<Cache<CachedSafetensors>>(config_.vae_cache_bytes);
+    ltx_cache_  = std::make_unique<Cache<CachedSafetensors>>(config_.ltx_cache_bytes);
     sdxl_ckpt_cache_ =
         std::make_unique<Cache<Checkpoint>>(config_.checkpoint_cache_bytes);
 
@@ -1500,10 +1501,20 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
         bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
     } else if (family == ModelFamily::LTX) {
-        // Only the DiT comes through the bundle. The other three files (Gemma,
-        // the text projection, the TAE) are resolved by LtxPipeline out of
-        // [dirs].ltx — Bundle carries three handles and LTX needs four.
-        bundle.primary = cached_open(*ckpt_cache_, entry->path);
+        // ALL FOUR LTX weight files, out of LTX's OWN pool.
+        //
+        // Previously only the DiT was cached; the other three were opened per job
+        // straight off [dirs].ltx, putting a cold disk read on the critical path
+        // every time -- the video VAE alone measured 10.8 s of a 64 s job, spent
+        // entirely between "connectors evicted" and "[ltx-vae] loaded 170 tensors".
+        //
+        // A separate pool because the set is ~39 GiB and a video burrow wants all
+        // of it hot for the life of the process. Sharing the checkpoint cache
+        // would let SDXL traffic evict it by LRU and hand the cold read back.
+        bundle.primary         = cached_open(*ltx_cache_, entry->path);
+        bundle.text_encoder    = cached_open(*ltx_cache_, foxburrow::ltx_gemma_path());
+        bundle.text_projection = cached_open(*ltx_cache_, foxburrow::ltx_proj_path());
+        bundle.vae             = cached_open(*ltx_cache_, foxburrow::ltx_vae_path());
     } else if (family == ModelFamily::SDXL) {
         // VAE-override decision FIRST — it controls whether the
         // SDXLCheckpoint loader bothers materialising the embedded

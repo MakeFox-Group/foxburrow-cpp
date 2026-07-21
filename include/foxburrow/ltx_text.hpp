@@ -78,8 +78,5 @@ private:
 };
 TORCH_MODULE(LtxTextEncoder);
 
-int ltx_proj_check(const std::string& proj_ckpt, const std::string& dir, int device_index);
-int ltx_text_selftest(const std::string& gemma_ckpt, const std::string& proj_ckpt,
-                      int device_index, const std::string& prompt);
 
 }  // namespace foxburrow

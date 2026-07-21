@@ -334,37 +334,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // --ltx-ups-check <upscaler ckpt> <dir> [device]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-ups-check") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        return foxburrow::ltx_upsampler_check(sv(1,""), sv(2,""),
-                                              (i+3<argc)?std::atoi(argv[i+3]):0);
-    }
 
-    // --ltx-vae-enc-check <vae ckpt> <dir> [device]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-vae-enc-check") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        return foxburrow::ltx_vae_enc_check(sv(1,""), sv(2,""),
-                                            (i+3<argc)?std::atoi(argv[i+3]):0);
-    }
 
-    // --ltx-vae-check <vae ckpt> <dir> [device]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-vae-check") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        return foxburrow::ltx_vae_check(sv(1,""), sv(2,""),
-                                        (i+3<argc)?std::atoi(argv[i+3]):0);
-    }
 
-    // --ltx-proj-check <projection ckpt> <dir> [device]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-proj-check") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        return foxburrow::ltx_proj_check(sv(1,""), sv(2,""),
-                                         (i+3<argc)?std::atoi(argv[i+3]):0);
-    }
 
     // --ltx-i2v-ts-check <ckpt> <dir> [device]
     for (int i = 1; i < argc; ++i) {
@@ -374,46 +346,10 @@ int main(int argc, char** argv) {
                                            (i+3<argc)?std::atoi(argv[i+3]):0);
     }
 
-    // --ltx-conn-check <ckpt> <dir> [device]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-conn-check") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        return foxburrow::ltx_conn_check(sv(1,""), sv(2,""),
-                                         (i+3<argc)?std::atoi(argv[i+3]):0);
-    }
 
-    // --ltx-block-check <ckpt> <dir> [device]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-block-check") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        return foxburrow::ltx_block_check(sv(1,""), sv(2,""),
-                                          (i+3<argc)?std::atoi(argv[i+3]):0);
-    }
 
-    // --ltx-rope-dump T h w fps out
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-rope-dump") continue;
-        auto iv = [&](int k, int d) { return (i + k < argc) ? std::atoi(argv[i + k]) : d; };
-        return foxburrow::ltx_rope_dump(iv(1,4), iv(2,15), iv(3,22),
-                                        (i+4<argc)?std::atof(argv[i+4]):15.0,
-                                        (i+5<argc)?argv[i+5]:"rope");
-    }
 
-    // --ltx-dit-selftest <ckpt> [device tokens]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-dit-selftest") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        auto iv = [&](int k, int d) { return (i + k < argc) ? std::atoi(argv[i + k]) : d; };
-        return foxburrow::ltx_dit_selftest(sv(1, ""), iv(2, 0), iv(3, 512));
-    }
 
-    // --ltx-tae-selftest <ckpt> <image> [device frames dumpdir]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-tae-selftest") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        auto iv = [&](int k, int d) { return (i + k < argc) ? std::atoi(argv[i + k]) : d; };
-        return foxburrow::ltx_tae_selftest(sv(1, ""), sv(2, ""), iv(3, 0), iv(4, 8), sv(5, ""));
-    }
 
     // --gemma3-tokenizer-selftest <text-encoder ckpt>
     for (int i = 1; i < argc; ++i) {
@@ -422,23 +358,7 @@ int main(int argc, char** argv) {
     }
 
 
-    // --ltx-vae-selftest <vae ckpt> [device] [dumpdir]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-vae-selftest") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        return foxburrow::ltx_vae_selftest(sv(1, ""), "",
-                                           (i + 2 < argc) ? std::atoi(argv[i + 2]) : 0,
-                                           sv(3, ""));
-    }
 
-    // --ltx-text-selftest <gemma ckpt> <projection ckpt> [device] [prompt]
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--ltx-text-selftest") continue;
-        auto sv = [&](int k, const char* d) { return (i + k < argc) ? argv[i + k] : d; };
-        return foxburrow::ltx_text_selftest(sv(1, ""), sv(2, ""),
-                                            (i + 3 < argc) ? std::atoi(argv[i + 3]) : 0,
-                                            sv(4, ""));
-    }
 
     // --gemma3-encoder-selftest <text-encoder ckpt> [device]
     for (int i = 1; i < argc; ++i) {

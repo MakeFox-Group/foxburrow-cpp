@@ -104,7 +104,5 @@ private:
 };
 TORCH_MODULE(LtxTinyAE);
 
-int ltx_tae_selftest(const std::string& ckpt, const std::string& image_path,
-                     int device_index, int frames, const std::string& dump_dir);
 
 }  // namespace foxburrow

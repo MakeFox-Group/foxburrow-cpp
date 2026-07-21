@@ -115,36 +115,5 @@ void LtxLatentUpsamplerImpl::load(SafetensorsFile& f, torch::Device device,
     if (missing) throw std::runtime_error("ltx-ups: missing tensors");
 }
 
-// ---------------------------------------------------------------------------
-int ltx_upsampler_check(const std::string& ckpt, const std::string& dir, int device_index) {
-    torch::NoGradGuard ng;
-    const torch::Device dev(torch::kCUDA, device_index);
-    c10::cuda::CUDAGuard guard(device_index);
-    auto rd = [&](const std::string& n, std::vector<int64_t> sh) {
-        std::ifstream f(dir + "/" + n + ".bin", std::ios::binary);
-        int64_t c = 1; for (auto d : sh) c *= d;
-        std::vector<float> buf(static_cast<size_t>(c));
-        f.read(reinterpret_cast<char*>(buf.data()), c * 4);
-        return torch::from_blob(buf.data(), sh, torch::kFloat32).clone().to(dev);
-    };
-    auto f = SafetensorsFile::open(ckpt);
-    LtxLatentUpsampler up;
-    up->load(*f, dev, torch::kFloat32);
-
-    auto in   = rd("ups_in",  {1, 128, 2, 8, 12}).permute({0, 2, 1, 3, 4}).contiguous();
-    auto want = rd("ups_out", {1, 128, 2, 16, 24});
-    auto got  = up->forward(in).permute({0, 2, 1, 3, 4}).contiguous();
-
-    auto a = got.to(torch::kFloat32).flatten(), b = want.flatten();
-    const double cosine = (a.dot(b) / (a.norm()*b.norm()+1e-12)).item<double>();
-    const double rel    = ((a-b).norm()/(b.norm()+1e-12)).item<double>();
-    spdlog::info("[ltx-ups] mine mean {:.5f} std {:.5f} | ref mean {:.5f} std {:.5f}",
-                 a.mean().item<float>(), a.std().item<float>(),
-                 b.mean().item<float>(), b.std().item<float>());
-    spdlog::info("[ltx-ups] cosine {:.8f}  rel {:.6f}", cosine, rel);
-    const bool pass = cosine > 0.9999 && rel < 0.01;
-    spdlog::info("[ltx-ups] {}", pass ? "MATCH" : "MISMATCH");
-    return pass ? 0 : 1;
-}
 
 }  // namespace foxburrow

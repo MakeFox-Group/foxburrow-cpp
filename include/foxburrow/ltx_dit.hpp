@@ -354,10 +354,6 @@ inline int ltx_apply_lora(LtxDiTImpl& dit, SafetensorsFile& f, float scale,
     return dit.apply_lora(f, scale, device, dtype);
 }
 
-int ltx_dit_selftest(const std::string& ckpt, int device_index, int tokens);
 int ltx_i2v_ts_check(const std::string& ckpt, const std::string& dir, int device_index);
-int ltx_conn_check(const std::string& ckpt, const std::string& dir, int device_index);
-int ltx_block_check(const std::string& ckpt, const std::string& dir, int device_index);
-int ltx_rope_dump(int64_t T, int64_t h, int64_t w, double fps, const std::string& out);
 
 }  // namespace foxburrow

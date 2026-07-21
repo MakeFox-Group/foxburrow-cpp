@@ -56,6 +56,5 @@ private:
 };
 TORCH_MODULE(LtxLatentUpsampler);
 
-int ltx_upsampler_check(const std::string& ckpt, const std::string& dir, int device_index);
 
 }  // namespace foxburrow

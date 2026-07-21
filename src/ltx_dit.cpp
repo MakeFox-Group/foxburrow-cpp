@@ -460,12 +460,14 @@ void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
             auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
             // Scale rows are padded up to a multiple of 128 in this checkpoint;
             // the dequant wants exactly out_dim rows.
-            auto sc = f.materialize(P + base + ".weight_scale");
-            if (sc.size(0) > out_dim) sc = sc.narrow(0, 0, out_dim);
-            sc = sc.to(device, /*non_blocking=*/true);
+            // Passed whole: the scale is in ComfyUI's blocked layout and the
+            // dequant undoes the swizzle and the padding together. Narrowing the
+            // rows here would silently keep the wrong 32 of 128.
+            auto sc = f.materialize(P + base + ".weight_scale")
+                          .to(device, /*non_blocking=*/true);
             const float g = f.materialize(P + base + ".weight_scale_2")
                                 .to(torch::kFloat32).item<float>();
-            auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim);
+            auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
             l->weight.set_data(bf.to(dtype));
             l->weight_fp8   = torch::Tensor();
             l->weight_scale = torch::Tensor();
@@ -826,12 +828,14 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
             auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
             // Scale rows are padded up to a multiple of 128 in this checkpoint;
             // the dequant wants exactly out_dim rows.
-            auto sc = f.materialize(P + base + ".weight_scale");
-            if (sc.size(0) > out_dim) sc = sc.narrow(0, 0, out_dim);
-            sc = sc.to(device, /*non_blocking=*/true);
+            // Passed whole: the scale is in ComfyUI's blocked layout and the
+            // dequant undoes the swizzle and the padding together. Narrowing the
+            // rows here would silently keep the wrong 32 of 128.
+            auto sc = f.materialize(P + base + ".weight_scale")
+                          .to(device, /*non_blocking=*/true);
             const float g = f.materialize(P + base + ".weight_scale_2")
                                 .to(torch::kFloat32).item<float>();
-            auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim);
+            auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
             l->weight.set_data(bf.to(dtype));
             l->weight_fp8   = torch::Tensor();
             l->weight_scale = torch::Tensor();

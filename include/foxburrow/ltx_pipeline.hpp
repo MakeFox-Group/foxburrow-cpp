@@ -161,6 +161,11 @@ public:
     // 0.3 * sigma rather than 0, and the latent is BLENDED rather than pinned.
     // Pinning at 1.0 preserves the input frame exactly but gives the model no
     // freedom to reinterpret it, which reads as the subject twisting.
+    // Guidance rescale, LTX_2_3_HQ_PARAMS.video_guider_params.rescale_scale in
+    // Lightricks' own ltx-pipelines constants. Applied after CFG:
+    //   factor = rescale*(cond.std()/pred.std()) + (1-rescale)
+    static constexpr double kGuideRescale = 0.45;
+
     // LTXVPreprocess strength from the official distilled workflow.
     static constexpr int    kGuideCrf = 18;
     static constexpr double kGuideStrength = 0.7;

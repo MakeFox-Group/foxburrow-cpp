@@ -754,8 +754,22 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             auto v = r.first.to(torch::kFloat32);
             if (do_cfg) {
                 // Row 0 conditioned, row 1 unconditioned.
-                auto v_c = v.narrow(0, 0, 1), v_u = v.narrow(0, 1, 1);
-                v = v_u + (v_c - v_u) * cfg_scale;
+                // MultiModalGuider.calculate (ltx_core/components/guiders.py):
+                //   pred = cond + (cfg-1)*(cond-uncond) ... which is exactly
+                //   uncond + cfg*(cond-uncond).
+                auto v_c = v.narrow(0, 0, 1).to(torch::kFloat32);
+                auto v_u = v.narrow(0, 1, 1).to(torch::kFloat32);
+                auto pred = v_u + (v_c - v_u) * cfg_scale;
+                // ...followed by the guidance RESCALE, which is not optional in
+                // the reference: it pulls the guided prediction's std back toward
+                // the conditioned one, blended by rescale_scale. Guidance at
+                // cfg 3 without it over-contrasts and stiffens motion.
+                if (kGuideRescale != 0.0) {
+                    const double f = (pred.std().item<double>() > 0.0)
+                        ? v_c.std().item<double>() / pred.std().item<double>() : 1.0;
+                    pred = pred * (kGuideRescale * f + (1.0 - kGuideRescale));
+                }
+                v = pred;
             }
             {
                 auto av_out = r.second.to(torch::kFloat32);

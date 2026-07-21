@@ -20,9 +20,22 @@
 
 namespace foxburrow {
 
+// `blocked_scale` selects the scale LAYOUT:
+//
+//   false — plain [out, in/16], one scale per block in natural order.
+//   true  — the cuBLAS block-scaling layout ComfyUI writes via float.to_blocked():
+//           rows padded to a multiple of 128, columns to a multiple of 4, then
+//           rearranged into (32,16) tiles. This CANNOT be detected from the
+//           shape: a [4096, 256] scale is the same size either way, and reading
+//           a blocked scale as a plain one applies every scale to the wrong
+//           weights and yields featureless mush rather than an obvious error.
+//
+// Checkpoints carrying `_quantization_metadata` with format "nvfp4" from
+// ComfyUI's quantiser are blocked.
 torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
                                     const torch::Tensor& weight_scale_fp8,
                                     float global_scale,
-                                    int64_t expected_in_dim);
+                                    int64_t expected_in_dim,
+                                    bool blocked_scale = false);
 
 }  // namespace foxburrow

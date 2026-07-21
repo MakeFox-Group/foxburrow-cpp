@@ -349,6 +349,13 @@ GeneratedImage LtxPipeline::generate(const GenerateParams&) {
         "LtxPipeline::generate: LTX is stage-decomposed; the atomic path is not valid");
 }
 
+// CFG is only meaningful on a checkpoint that was NOT distilled to run
+// guidance-free. The distilled 1.1 checkpoint is trained at cfg 1.0, where a
+// negative pass would both halve throughput and fight the distillation.
+bool ltx_cfg_enabled(const GenerateParams& req) {
+    return req.cfg_scale > 1.0f && !req.negative_prompt.empty();
+}
+
 // Audio branch toggle. Default ON.
 bool ltx_audio_enabled() {
     if (const char* e = std::getenv("FOXBURROW_LTX_AUDIO"))
@@ -547,6 +554,29 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     auto& te = load_text();
     auto v = te->encode(req.positive_prompt, device_, dtype_);          // [1,T,4096]
     auto a = te->encode_audio(req.positive_prompt, device_, dtype_);    // [1,T,2048]
+
+    // CFG: the negative prompt becomes a SECOND BATCH ROW rather than a second
+    // pass. Both rows then ride through the connector and the DiT together, so
+    // the streamed block weights are read once per step instead of twice --
+    // which on this pipeline is the difference between +0% and +100% wall clock,
+    // since the step is dominated by moving weights over PCIe, not by compute.
+    //
+    // Guidance is meaningless on the distilled checkpoint (trained guidance-free,
+    // cfg 1.0), so this only engages for the dev model.
+    if (ltx_cfg_enabled(req)) {
+        auto vn = te->encode(req.negative_prompt, device_, dtype_);
+        auto an = te->encode_audio(req.negative_prompt, device_, dtype_);
+        // The two prompts tokenise to different lengths; the connector emits a
+        // fixed 1024 either way, but the raw projections must be padded to a
+        // common length before they can share a batch.
+        const int64_t T = std::max(v.size(1), vn.size(1));
+        auto pad_to = [T](torch::Tensor t) {
+            if (t.size(1) >= T) return t;
+            return torch::constant_pad_nd(t, {0, 0, 0, T - t.size(1)}, 0.0);
+        };
+        v = torch::cat({pad_to(v), pad_to(vn)}, 0);                     // [2,T,4096]
+        a = torch::cat({pad_to(a), pad_to(an)}, 0);                     // [2,T,2048]
+    }
     // Packed as one tensor so the stage IO contract stays a single handle:
     // [1,T,6144] = video context ++ audio context, split again in stage_connect.
     // Both heads come from the same Gemma pass, so this costs nothing extra.
@@ -661,6 +691,9 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     auto packed = ctx.to(device_).to(dtype_);
     auto c  = packed.narrow(2, 0, LtxTextEncoderImpl::kContextDim).contiguous();
     auto ac = packed.narrow(2, LtxTextEncoderImpl::kContextDim, kLtxAudioDim).contiguous();
+    // Two context rows means stage_text_encode built a negative branch for us.
+    const bool  do_cfg    = (c.size(0) > 1);
+    const double cfg_scale = static_cast<double>(req.cfg_scale);
     torch::Tensor latent;
 
     // Single pass at the target resolution.
@@ -711,13 +744,26 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 }
                 continue;
             }
-            auto r = dit->forward_av(x_in.to(dtype_), ax.to(dtype_), c, ac, s_i, tok.pos,
+            // One batched forward covering both branches when CFG is on.
+            auto xb  = do_cfg ? torch::cat({x_in, x_in}, 0) : x_in;
+            auto axb = do_cfg ? torch::cat({ax, ax}, 0)     : ax;
+            auto r = dit->forward_av(xb.to(dtype_), axb.to(dtype_), c, ac, s_i, tok.pos,
                                      static_cast<double>(geo.fps),
                                      g_base.defined() ? n_base : 0,
                                      (1.0 - kGuideStrength) * s_i);
             auto v = r.first.to(torch::kFloat32);
+            if (do_cfg) {
+                // Row 0 conditioned, row 1 unconditioned.
+                auto v_c = v.narrow(0, 0, 1), v_u = v.narrow(0, 1, 1);
+                v = v_u + (v_c - v_u) * cfg_scale;
+            }
             {
-                auto a_den = ax - r.second.to(torch::kFloat32) * s_i;
+                auto av_out = r.second.to(torch::kFloat32);
+                if (do_cfg) {
+                    auto a_c = av_out.narrow(0, 0, 1), a_u = av_out.narrow(0, 1, 1);
+                    av_out = a_u + (a_c - a_u) * cfg_scale;
+                }
+                auto a_den = ax - av_out * s_i;
                 if (s_n <= 0.0) ax = a_den;
                 else {
                     const auto aa = ltx_ancestral_step(s_i, s_n, kLtxEta);

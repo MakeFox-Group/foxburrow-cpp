@@ -1,0 +1,28 @@
+#pragma once
+
+// NVFP4 dequantisation, shared by every family that loads ComfyUI-quantised
+// checkpoints (Qwen3 text encoder, LTX-2.3 dev DiT).
+//
+// Layout, per ComfyUI/comfy/float.py:
+//   weight        U8       [out, in/2]  packed fp4, HIGH nibble = even column
+//   weight_scale  F8_E4M3  [out, in/16] per-block scale, block_size 16. Some
+//                                       checkpoints pad `out` up to a multiple
+//                                       of 128 -- narrow it to the real out_dim
+//                                       before calling.
+//   weight_scale_2 F32 scalar           per-tensor global scale
+//
+// Quantisation divides by (per_tensor_scale * block_scale), so dequant
+// multiplies both back. Device-agnostic on purpose: passing GPU tensors keeps
+// the work on whatever stream is current, so a streaming loader can overlap it
+// with the previous block's compute instead of stalling the calling thread.
+
+#include <torch/torch.h>
+
+namespace foxburrow {
+
+torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
+                                    const torch::Tensor& weight_scale_fp8,
+                                    float global_scale,
+                                    int64_t expected_in_dim);
+
+}  // namespace foxburrow

@@ -1,6 +1,7 @@
 #include "foxburrow/ltx_dit.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
+#include "foxburrow/nvfp4.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -440,8 +441,39 @@ void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
         const std::string wk = P + base + ".weight";
-        auto e  = f.get(wk);
-        auto se = f.get(P + base + ".weight_scale");
+        auto e   = f.get(wk);
+        auto se  = f.get(P + base + ".weight_scale");
+        auto se2 = f.get(P + base + ".weight_scale_2");
+        // NVFP4 (the dev checkpoint): packed 4-bit weights, an F8_E4M3 per-16
+        // block scale and one F32 global scale. Only SOME tensors carry it --
+        // the file is mixed, block 0 is bf16 while block 10 is nvfp4 -- so the
+        // dispatch is per tensor, never per file.
+        //
+        // The packed bytes go to the GPU and the dequant runs there, so what
+        // crosses PCIe is 4 bits per weight rather than the 16 it expands to.
+        // On the streaming path that makes the dev model CHEAPER to move per
+        // step than the fp8 distilled one, which is the opposite of what its
+        // parameter count suggests.
+        if (e && se && se2 && e->dtype == "U8") {
+            const int64_t out_dim = static_cast<int64_t>(e->shape[0]);
+            const int64_t in_dim  = static_cast<int64_t>(e->shape[1]) * 2;
+            auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
+            // Scale rows are padded up to a multiple of 128 in this checkpoint;
+            // the dequant wants exactly out_dim rows.
+            auto sc = f.materialize(P + base + ".weight_scale");
+            if (sc.size(0) > out_dim) sc = sc.narrow(0, 0, out_dim);
+            sc = sc.to(device, /*non_blocking=*/true);
+            const float g = f.materialize(P + base + ".weight_scale_2")
+                                .to(torch::kFloat32).item<float>();
+            auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim);
+            l->weight.set_data(bf.to(dtype));
+            l->weight_fp8   = torch::Tensor();
+            l->weight_scale = torch::Tensor();
+            l->fp8_gemm_    = false;
+            ++loaded;
+            if (l->bias.defined()) put(l->bias, P + base + ".bias");
+            return;
+        }
         if (e && se && e->dtype == "F8_E4M3") {
             std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
             const float sc = f.materialize_ready(P + base + ".weight_scale",
@@ -672,8 +704,13 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
                                    torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
     auto emb = sinusoidal_timestep_embedding(tvals, 256).to(dt);
     emb = ts_lin2->forward(torch::silu(ts_lin1->forward(emb)));    // [rows,dim]
-    auto ts = adaln_lin->forward(torch::silu(emb)).unsqueeze(0);   // [1,rows,9*dim]
-    auto emb_ts = emb.unsqueeze(0);                                // [1,rows,dim]
+    // Expanded to the real batch: CFG batches cond+uncond so each streamed block
+    // is pulled over PCIe ONCE per step instead of once per branch. The timestep
+    // is identical across the batch, so this is a broadcast -- but the blocks
+    // reshape by B, so the rows have to actually be there.
+    auto ts = adaln_lin->forward(torch::silu(emb)).unsqueeze(0)
+                  .expand({B, -1, -1}).contiguous();               // [B,rows,9*dim]
+    auto emb_ts = emb.unsqueeze(0).expand({B, -1, -1}).contiguous();  // [B,rows,dim]
     // The prompt stream runs its OWN adaLN (prompt_adaln_single) from the same
     // global timestep — compute_prompt_timestep takes a max over tokens, which
     // with one timestep for the whole clip is that value. Slicing the main adaLN
@@ -770,8 +807,39 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
         const std::string wk = P + base + ".weight";
-        auto e  = f.get(wk);
-        auto se = f.get(P + base + ".weight_scale");
+        auto e   = f.get(wk);
+        auto se  = f.get(P + base + ".weight_scale");
+        auto se2 = f.get(P + base + ".weight_scale_2");
+        // NVFP4 (the dev checkpoint): packed 4-bit weights, an F8_E4M3 per-16
+        // block scale and one F32 global scale. Only SOME tensors carry it --
+        // the file is mixed, block 0 is bf16 while block 10 is nvfp4 -- so the
+        // dispatch is per tensor, never per file.
+        //
+        // The packed bytes go to the GPU and the dequant runs there, so what
+        // crosses PCIe is 4 bits per weight rather than the 16 it expands to.
+        // On the streaming path that makes the dev model CHEAPER to move per
+        // step than the fp8 distilled one, which is the opposite of what its
+        // parameter count suggests.
+        if (e && se && se2 && e->dtype == "U8") {
+            const int64_t out_dim = static_cast<int64_t>(e->shape[0]);
+            const int64_t in_dim  = static_cast<int64_t>(e->shape[1]) * 2;
+            auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
+            // Scale rows are padded up to a multiple of 128 in this checkpoint;
+            // the dequant wants exactly out_dim rows.
+            auto sc = f.materialize(P + base + ".weight_scale");
+            if (sc.size(0) > out_dim) sc = sc.narrow(0, 0, out_dim);
+            sc = sc.to(device, /*non_blocking=*/true);
+            const float g = f.materialize(P + base + ".weight_scale_2")
+                                .to(torch::kFloat32).item<float>();
+            auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim);
+            l->weight.set_data(bf.to(dtype));
+            l->weight_fp8   = torch::Tensor();
+            l->weight_scale = torch::Tensor();
+            l->fp8_gemm_    = false;
+            ++loaded;
+            if (l->bias.defined()) put(l->bias, P + base + ".bias");
+            return;
+        }
         if (e && se && e->dtype == "F8_E4M3") {
             std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
             const float sc = f.materialize_ready(P + base + ".weight_scale",
@@ -1105,18 +1173,26 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
 
     auto emb = ts_lin2->forward(torch::silu(ts_lin1->forward(
                    sinusoidal_timestep_embedding(tvals, 256).to(dt))));
-    auto ts      = adaln_lin->forward(torch::silu(emb)).unsqueeze(0);
-    auto emb_ts  = emb.unsqueeze(0);
+    // Expanded to the real batch: CFG runs cond+uncond as ONE batch so each
+    // streamed block crosses PCIe once per step rather than once per branch.
+    // The timestep is the same for both, so this is a broadcast -- but the
+    // blocks reshape by B, so the rows must exist.
+    auto ts      = adaln_lin->forward(torch::silu(emb)).unsqueeze(0)
+                       .expand({B, -1, -1}).contiguous();
+    auto emb_ts  = emb.unsqueeze(0).expand({B, -1, -1}).contiguous();
 
     auto tmax = torch::full({B}, static_cast<float>(sigma * 1000.0), topts);
     auto pemb = pts_lin2->forward(torch::silu(pts_lin1->forward(
                     sinusoidal_timestep_embedding(tmax, 256).to(dt))));
     auto prompt_ts = prompt_adaln_lin->forward(torch::silu(pemb)).unsqueeze(1);
 
+    // Same reasoning as ts/emb_ts above: everything the blocks reshape by B has
+    // to carry B rows.
     auto mk = [&](nn::Linear& l1, nn::Linear& l2, nn::Linear& out) {
         auto e = l2->forward(torch::silu(l1->forward(
                      sinusoidal_timestep_embedding(t1, 256).to(dt))));
-        return out->forward(torch::silu(e)).unsqueeze(0);      // [1,1,*]
+        return out->forward(torch::silu(e)).unsqueeze(0)
+                   .expand({B, -1, -1}).contiguous();             // [B,1,*]
     };
     LtxBlockImpl::AVArgs av;
     av.a_ts         = mk(a_ts1,  a_ts2,  a_adaln);

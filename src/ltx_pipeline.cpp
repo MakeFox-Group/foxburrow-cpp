@@ -346,6 +346,13 @@ GeneratedImage LtxPipeline::generate(const GenerateParams&) {
         "LtxPipeline::generate: LTX is stage-decomposed; the atomic path is not valid");
 }
 
+// Audio branch toggle. Default ON.
+bool ltx_audio_enabled() {
+    if (const char* e = std::getenv("FOXBURROW_LTX_AUDIO"))
+        return !(e[0] == '0' && e[1] == '\0');
+    return true;
+}
+
 LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
     Geometry g;
     g.width = req.width; g.height = req.height; g.frames = req.frames;
@@ -674,6 +681,25 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 x_in = x.clone();
                 x_in.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
             }
+            // FOXBURROW_LTX_AUDIO=0 runs the video-only forward, for isolating
+            // whether the audio stream is what destabilises long clips.
+            if (!ltx_audio_enabled()) {
+                auto v0 = dit->forward(x_in.to(dtype_), c, s_i, tok.pos,
+                                       static_cast<double>(geo.fps),
+                                       g_base.defined() ? n_base : 0,
+                                       (1.0 - kGuideStrength) * s_i).to(torch::kFloat32);
+                auto den0 = x_in - v0 * s_i;
+                if (g_base.defined())
+                    den0.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
+                if (s_n <= 0.0) { x = den0; }
+                else {
+                    const auto a0 = ltx_ancestral_step(s_i, s_n, kLtxEta);
+                    auto d0 = (x - den0 * a0.alpha_s) / s_i;
+                    x = den0 * a0.alpha_t + d0 * a0.sigma_down;
+                    if (a0.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a0.alpha_t * a0.sigma_up);
+                }
+                continue;
+            }
             auto r = dit->forward_av(x_in.to(dtype_), ax.to(dtype_), c, ac, s_i, tok.pos,
                                      static_cast<double>(geo.fps),
                                      g_base.defined() ? n_base : 0,
@@ -708,7 +734,40 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
 torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometry&,
                                             const torch::Tensor& latent) {
     torch::NoGradGuard ng;
-    auto px = load_tae()->decode(latent.to(device_));    // [1, 8T-7, 3, H, W] in [0,1]
+    auto z = latent.to(device_);
+
+    // Decode peak scales with (pixel frames x frame area) and is the largest
+    // single allocation in the whole job -- 73 frames at 960x544 measured
+    // 13.4 GiB, which is already most of a 16 GiB card, and it grows linearly
+    // with length. Tile spatially once the estimate stops fitting, so longer
+    // clips and bigger frames degrade in speed instead of dying on an OOM.
+    const int64_t lt = z.size(1), lh = z.size(3), lw = z.size(4);
+    const int64_t px_frames = 8 * lt - 7;
+    // ~26 bytes per output pixel-frame-pixel, from the measured 13.4 GiB at
+    // 73x960x544; deliberately generous, the cost of tiling early is seconds.
+    const double est = 26.0 * static_cast<double>(px_frames)
+                     * static_cast<double>(lh * LtxVideoVAEImpl::kSpatialScale)
+                     * static_cast<double>(lw * LtxVideoVAEImpl::kSpatialScale);
+    auto* vreg = vram_registry_for(device_);
+    const double budget = vreg ? 0.55 * static_cast<double>(vreg->available_bytes()) : 0.0;
+
+    torch::Tensor px;
+    if (est > budget && budget > 0.0) {
+        // Halve the tile until the per-tile estimate fits.
+        int64_t tile = 32;
+        while (tile > 8) {
+            const double per = 26.0 * static_cast<double>(px_frames)
+                             * static_cast<double>(tile * LtxVideoVAEImpl::kSpatialScale)
+                             * static_cast<double>(tile * LtxVideoVAEImpl::kSpatialScale);
+            if (per <= budget) break;
+            tile /= 2;
+        }
+        spdlog::info("[ltx] tiled VAE decode: {} latent tile (est {:.1f} GiB > budget {:.1f} GiB)",
+                     tile, est / (1024.0 * 1024 * 1024), budget / (1024.0 * 1024 * 1024));
+        px = load_tae()->decode_tiled(z, tile, /*overlap_lat=*/8);
+    } else {
+        px = load_tae()->decode(z);                      // [1, 8T-7, 3, H, W] in [0,1]
+    }
     return px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
 }
 

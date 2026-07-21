@@ -260,6 +260,62 @@ LtxVideoVAEImpl::LtxVideoVAEImpl() {
     enc_conv_out = register_module("enc_conv_out", conv3d_k3(1024, kLatentChannels + 1));
 }
 
+// Linear 0..1 ramp of `n` values, used to feather a tile edge.
+static torch::Tensor ramp_(int64_t n, const torch::TensorOptions& o) {
+    if (n <= 1) return torch::ones({1}, o);
+    return torch::arange(1, n + 1, o).div_(static_cast<double>(n + 1));
+}
+
+torch::Tensor LtxVideoVAEImpl::decode_tiled(const torch::Tensor& z,
+                                            int64_t tile_lat, int64_t overlap_lat) {
+    torch::NoGradGuard ng;
+    TORCH_CHECK(z.dim() == 5, "ltx-vae: expected [B,T,C,h,w]");
+    const int64_t lh = z.size(3), lw = z.size(4);
+    if (tile_lat <= 0 || (lh <= tile_lat && lw <= tile_lat)) return decode(z);
+    TORCH_CHECK(overlap_lat >= 0 && overlap_lat < tile_lat,
+                "ltx-vae: overlap must be smaller than the tile");
+
+    const int64_t S    = kSpatialScale;              // 32: latent -> pixel
+    const int64_t step = tile_lat - overlap_lat;
+
+    torch::Tensor out, wsum;
+    for (int64_t y = 0; y < lh; y += step) {
+        const int64_t th = std::min(tile_lat, lh - y);
+        for (int64_t x = 0; x < lw; x += step) {
+            const int64_t tw = std::min(tile_lat, lw - x);
+            auto sub = z.narrow(3, y, th).narrow(4, x, tw).contiguous();
+            auto dec = decode(sub);                  // [B,3,T,th*S,tw*S]
+
+            // Feather only the edges that actually abut another tile, so the
+            // outer border of the frame keeps full weight and cannot darken.
+            const int64_t ph = dec.size(3), pw = dec.size(4);
+            auto o1 = dec.options();
+            auto wy = torch::ones({ph}, o1), wx = torch::ones({pw}, o1);
+            const int64_t fo = overlap_lat * S;
+            if (fo > 0) {
+                if (y > 0)          wy.narrow(0, 0, std::min(fo, ph)).copy_(ramp_(std::min(fo, ph), o1));
+                if (y + th < lh)    wy.narrow(0, ph - std::min(fo, ph), std::min(fo, ph))
+                                      .copy_(ramp_(std::min(fo, ph), o1).flip(0));
+                if (x > 0)          wx.narrow(0, 0, std::min(fo, pw)).copy_(ramp_(std::min(fo, pw), o1));
+                if (x + tw < lw)    wx.narrow(0, pw - std::min(fo, pw), std::min(fo, pw))
+                                      .copy_(ramp_(std::min(fo, pw), o1).flip(0));
+            }
+            auto w = wy.view({1, 1, 1, ph, 1}) * wx.view({1, 1, 1, 1, pw});
+
+            if (!out.defined()) {
+                out  = torch::zeros({dec.size(0), dec.size(1), dec.size(2), lh * S, lw * S},
+                                    dec.options());
+                wsum = torch::zeros({1, 1, 1, lh * S, lw * S}, dec.options());
+            }
+            out .narrow(3, y * S, ph).narrow(4, x * S, pw).add_(dec * w);
+            wsum.narrow(3, y * S, ph).narrow(4, x * S, pw).add_(w);
+            if (x + tw >= lw) break;
+        }
+        if (y + std::min(tile_lat, lh - y) >= lh) break;
+    }
+    return out / wsum.clamp_min(1e-6);
+}
+
 torch::Tensor LtxVideoVAEImpl::decode(const torch::Tensor& z) {
     torch::NoGradGuard ng;
     TORCH_CHECK(z.dim() == 5, "ltx-vae: expected [B,T,C,h,w]");

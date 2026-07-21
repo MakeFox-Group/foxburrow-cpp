@@ -154,7 +154,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
         auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);
         if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
         if (hwc.size(0) != bh || hwc.size(1) != bw)
-            hwc = lanczos_resize_u8(hwc, bh, bw);   // (h, w) — height first
+            hwc = ltx_letterbox_u8(hwc, bh, bw);   // (h, w) — height first
         // encode() takes [0,1] and converts internally.
         auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
         cond = tae->encode(img.unsqueeze(0).unsqueeze(0).to(dev).to(dt))
@@ -165,7 +165,7 @@ int ltx_generate(const LtxGenerateArgs& in) {
         auto hwc2 = decode_image_bytes(bytes, /*prefer_rgba=*/false);
         if (hwc2.size(2) == 4) hwc2 = hwc2.narrow(2, 0, 3).contiguous();
         if (hwc2.size(0) != a.height || hwc2.size(1) != a.width)
-            hwc2 = lanczos_resize_u8(hwc2, a.height, a.width);
+            hwc2 = ltx_letterbox_u8(hwc2, a.height, a.width);
         auto img2 = hwc2.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
         cond_full = tae->encode(img2.unsqueeze(0).unsqueeze(0).to(dev).to(dt))
                         .narrow(1, 0, 1).contiguous();

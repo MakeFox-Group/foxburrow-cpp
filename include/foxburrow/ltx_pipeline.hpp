@@ -40,6 +40,15 @@ namespace foxburrow {
 // Snap to what the TAE can represent: dims /32, frames to the nearest 8N-7.
 void ltx_snap_geometry(int& width, int& height, int& frames);
 
+// Snap a requested frame size to the nearest LTX-native shape by aspect. LTX
+// is trained at a specific frame size and loses coherence at arbitrary ones.
+void ltx_native_geometry(int& width, int& height);
+
+// Aspect-preserving fit + centre onto a black canvas of exactly (out_h, out_w).
+// Guide images MUST go through this rather than a plain resize: stretching the
+// first frame animates a distorted subject for the whole clip.
+torch::Tensor ltx_letterbox_u8(const torch::Tensor& src, int64_t out_h, int64_t out_w);
+
 // Latent frame count for a pixel frame count (inverse of F = 8N-7).
 int64_t ltx_latent_frames(int frames);
 

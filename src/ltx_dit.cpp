@@ -245,21 +245,39 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     const int64_t B = vx.size(0), D = cfg_.dim, AD = cfg_.audio_dim;
     const auto dt = vx.scalar_type();
 
-    // ---- video self-attention + text cross-attention (as forward()) --------
+    // ---- video self-attention + text cross-attention ------------------------
+    // IDENTICAL row handling to forward(): with an I2V guide frame `ts` carries
+    // TWO timesteps (row 0 = the clean conditioning tokens, row 1 = the live
+    // sigma) and the leading cond_tokens_ take row 0. Broadcasting the [B,2,D]
+    // modulation straight onto [B,L,D] tokens is a shape error, not a silent
+    // one -- I2V crashed outright until this used the same slicing.
     auto m = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0)
            + ts.view({B, ts.size(1), 9, D}).to(dt);
-    auto v_shift_msa = m.select(2,0), v_scale_msa = m.select(2,1), v_gate_msa = m.select(2,2);
-    auto v_shift_mlp = m.select(2,3), v_scale_mlp = m.select(2,4), v_gate_mlp = m.select(2,5);
-    auto v_shift_q   = m.select(2,6), v_scale_q   = m.select(2,7), v_gate_q   = m.select(2,8);
+    const int64_t Tt = m.size(1);
+    const int64_t n0 = std::min<int64_t>(cond_tokens_, vx.size(1));
+    const bool split = (Tt > 1 && n0 > 0 && n0 < vx.size(1));
+    auto P = [&](int k, int64_t r) { return m.select(2, k).narrow(1, std::min(r, Tt - 1), 1); };
+    auto affine = [&](const torch::Tensor& y, int kscale, int kshift) {
+        if (!split) return y * (1 + P(kscale, 0)) + P(kshift, 0);
+        auto a = y.narrow(1, 0, n0) * (1 + P(kscale, 0)) + P(kshift, 0);
+        auto b = y.narrow(1, n0, y.size(1) - n0) * (1 + P(kscale, 1)) + P(kshift, 1);
+        return torch::cat({a, b}, 1);
+    };
+    auto gate = [&](const torch::Tensor& y, int kgate) {
+        if (!split) return y * P(kgate, 0);
+        auto a = y.narrow(1, 0, n0) * P(kgate, 0);
+        auto b = y.narrow(1, n0, y.size(1) - n0) * P(kgate, 1);
+        return torch::cat({a, b}, 1);
+    };
 
-    vx = vx + attn1->forward(rms_norm_plain(vx, cfg_.eps) * (1 + v_scale_msa) + v_shift_msa,
-                             torch::Tensor{}, pe) * v_gate_msa;
+    vx = vx + gate(attn1->forward(affine(rms_norm_plain(vx, cfg_.eps), 1, 0),
+                                  torch::Tensor{}, pe), 2);
     {
         auto pst = prompt_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);
         auto pm  = pst + prompt_ts.view({B, prompt_ts.size(1), 2, D}).to(dt);
         auto ctx_mod = v_context * (1 + pm.select(2,1)) + pm.select(2,0);
-        vx = vx + attn2->forward(rms_norm_plain(vx, cfg_.eps) * (1 + v_scale_q) + v_shift_q,
-                                 ctx_mod, {}) * v_gate_q;
+        vx = vx + gate(attn2->forward(affine(rms_norm_plain(vx, cfg_.eps), 7, 6),
+                                      ctx_mod, {}), 8);
     }
 
     // ---- audio self-attention + text cross-attention -----------------------
@@ -285,6 +303,13 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     // ---- cross-modal: a2v feeds the VIDEO stream ---------------------------
     if (ax.numel() > 0) {
         auto vn = rms_norm_plain(vx, cfg_.eps);
+        // v_cross_ss/gate follow the video stream, so they carry the same row
+        // structure and need the same prefix slicing when a guide frame exists.
+        const int64_t Tv = av.v_cross_ss.size(1);
+        auto Pv = [&](const torch::Tensor& t4, int k, int64_t r) {
+            return t4.select(2, k).narrow(1, std::min(r, t4.size(1) - 1), 1);
+        };
+        (void)Tv;
         auto an = rms_norm_plain(ax, cfg_.eps);
 
         auto vcs = sst_a2v_ca_video.narrow(0,0,4).to(dt).unsqueeze(0).unsqueeze(0)
@@ -292,13 +317,19 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
         auto acs = sst_a2v_ca_audio.narrow(0,0,4).to(dt).unsqueeze(0).unsqueeze(0)
                  + av.a_cross_ss.view({B, av.a_cross_ss.size(1), 4, AD}).to(dt);
         // get_ada_values(...)[:2] is (scale, shift) — scale first.
-        auto v_scaled = vn * (1 + vcs.select(2,0)) + vcs.select(2,1);
+        auto v_scaled = split
+            ? torch::cat({vn.narrow(1, 0, n0) * (1 + Pv(vcs,0,0)) + Pv(vcs,1,0),
+                          vn.narrow(1, n0, vn.size(1) - n0) * (1 + Pv(vcs,0,1)) + Pv(vcs,1,1)}, 1)
+            : vn * (1 + Pv(vcs,0,0)) + Pv(vcs,1,0);
         auto a_scaled = an * (1 + acs.select(2,0)) + acs.select(2,1);
 
         auto a2v_out = a2v_attn->forward_cross(v_scaled, a_scaled, av.v_cross_pe, av.a_cross_pe);
-        auto vgate = sst_a2v_ca_video.narrow(0,4,1).to(dt).unsqueeze(0)
-                   + av.v_cross_gate.view({B, av.v_cross_gate.size(1), 1, D}).to(dt).select(2,0);
-        vx = vx + a2v_out * vgate;
+        auto vgate4 = sst_a2v_ca_video.narrow(0,4,1).to(dt).unsqueeze(0).unsqueeze(0)
+                    + av.v_cross_gate.view({B, av.v_cross_gate.size(1), 1, D}).to(dt);
+        vx = vx + (split
+            ? torch::cat({a2v_out.narrow(1, 0, n0) * Pv(vgate4,0,0),
+                          a2v_out.narrow(1, n0, a2v_out.size(1) - n0) * Pv(vgate4,0,1)}, 1)
+            : a2v_out * Pv(vgate4,0,0));
 
         // v2a keeps the audio stream informed by the video.
         auto v2a_out = v2a_attn->forward_cross(a_scaled, v_scaled, av.a_cross_pe, av.v_cross_pe);
@@ -309,9 +340,8 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
 
     // ---- feed-forwards ------------------------------------------------------
     {
-        auto y = rms_norm_plain(vx, cfg_.eps);
-        y = y * (1 + v_scale_mlp) + v_shift_mlp;
-        vx = vx + ff_out->forward(torch::gelu(ff_in->forward(y), "tanh")) * v_gate_mlp;
+        auto y = affine(rms_norm_plain(vx, cfg_.eps), 4, 3);
+        vx = vx + gate(ff_out->forward(torch::gelu(ff_in->forward(y), "tanh")), 5);
     }
     if (ax.numel() > 0) {
         auto y = rms_norm_plain(ax, cfg_.eps);

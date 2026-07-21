@@ -30,7 +30,46 @@ int64_t ltx_latent_frames(int frames) {
     return std::max<int64_t>(1, (static_cast<int64_t>(frames) + 7) / 8);
 }
 
+// LTX-2.3 is trained at a specific frame size, and Lightricks' own distilled
+// workflow generates at 960x544 -- not at whatever the caller happens to ask
+// for. Running it at an arbitrary SDXL-shaped resolution costs coherence for
+// nothing, so requests are snapped to the nearest NATIVE shape by aspect and
+// the guide image is letterboxed into it (see letterbox_u8 in the image stage)
+// rather than stretched.
+//
+// Every entry is /32 and carries roughly the 960x544 token budget, so the step
+// cost is the same whichever way the clip is oriented.
+namespace {
+struct LtxNativeSize { int w, h; };
+constexpr LtxNativeSize kLtxNativeSizes[] = {
+    {960, 544},   // 16:9  landscape (the workflow default)
+    {544, 960},   // 9:16  portrait
+    {832, 608},   //  4:3  landscape
+    {608, 832},   //  3:4  portrait
+    {704, 704},   //  1:1  square
+};
+}  // namespace
+
+void ltx_native_geometry(int& width, int& height) {
+    if (width <= 0 || height <= 0) { width = 960; height = 544; return; }
+    const double want = static_cast<double>(width) / static_cast<double>(height);
+    const LtxNativeSize* best = &kLtxNativeSizes[0];
+    double best_err = 1e9;
+    for (const auto& c : kLtxNativeSizes) {
+        // Compare in log space so 2:1 and 1:2 are equally far from 1:1.
+        const double err = std::abs(std::log((static_cast<double>(c.w) / c.h) / want));
+        if (err < best_err) { best_err = err; best = &c; }
+    }
+    if (width != best->w || height != best->h)
+        spdlog::info("[ltx] {}x{} -> native {}x{} (aspect {:.3f} -> {:.3f}; "
+                     "guide image is letterboxed, not stretched)",
+                     width, height, best->w, best->h,
+                     want, static_cast<double>(best->w) / best->h);
+    width = best->w; height = best->h;
+}
+
 void ltx_snap_geometry(int& width, int& height, int& frames) {
+    ltx_native_geometry(width, height);
     const int w0 = width, h0 = height, f0 = frames;
 
     // /32: the TAE folds 4x by pixel-unshuffle and 8x more through three stride-2
@@ -496,6 +535,27 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     return torch::cat({v, a}, 2).contiguous();
 }
 
+// Scale [H,W,3] u8 to fit inside (out_h, out_w) preserving aspect, then centre
+// it on a black canvas. Returns exactly (out_h, out_w, 3).
+torch::Tensor ltx_letterbox_u8(const torch::Tensor& src, int64_t out_h, int64_t out_w) {
+    const int64_t sh = src.size(0), sw = src.size(1);
+    const double scale = std::min(static_cast<double>(out_h) / sh,
+                                  static_cast<double>(out_w) / sw);
+    // Round to even so the /2 guide downscale stays exact.
+    auto even = [](int64_t v) { return std::max<int64_t>(2, (v / 2) * 2); };
+    const int64_t nh = std::min(out_h, even(std::llround(sh * scale)));
+    const int64_t nw = std::min(out_w, even(std::llround(sw * scale)));
+
+    auto fitted = (nh == sh && nw == sw) ? src : lanczos_resize_u8(src, nh, nw);
+    if (nh == out_h && nw == out_w) return fitted.contiguous();
+
+    auto canvas = torch::zeros({out_h, out_w, src.size(2)}, src.options());
+    canvas.narrow(0, (out_h - nh) / 2, nh)
+          .narrow(1, (out_w - nw) / 2, nw)
+          .copy_(fitted);
+    return canvas.contiguous();
+}
+
 torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const Geometry& geo) {
     torch::NoGradGuard ng;
     if (req.init_image.empty())
@@ -503,12 +563,15 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
 
     auto hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);   // [H,W,C] u8
     if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
+    // LETTERBOX, never stretch. The frame size is one of LTX's native shapes
+    // (ltx_native_geometry), so a caller's portrait photo will not match it. A
+    // plain resize to the target changes every aspect ratio in the image, and
+    // the model then animates a distorted subject -- faces widen, limbs stretch
+    // -- for the whole clip. Scaling to fit and padding keeps the guide frame
+    // geometrically true; the bars are static and the model treats them as
+    // background.
     if (hwc.size(0) != geo.height || hwc.size(1) != geo.width)
-        // (new_h, new_w) — HEIGHT FIRST. Passing (width, height) here silently
-        // transposes the init image and the sampler then dies on a latent shape
-        // mismatch; it only shows up when the image does not already match the
-        // requested geometry.
-        hwc = lanczos_resize_u8(hwc, geo.height, geo.width);
+        hwc = ltx_letterbox_u8(hwc, geo.height, geo.width);
 
     // The TAE works in [0,1], NOT [-1,1] — see ltx_tae.hpp. Feeding [-1,1] here
     // does not fail, it just encodes a washed-out frame.
@@ -522,6 +585,8 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
 
     auto small = hwc;
     if (small.size(0) != geo.height / 2 || small.size(1) != geo.width / 2)
+        // Already letterboxed to the target aspect above, so a plain resize
+        // here is a pure scale and introduces no further distortion.
         small = lanczos_resize_u8(hwc, geo.blh * LtxVideoVAEImpl::kSpatialScale,
                                        geo.blw * LtxVideoVAEImpl::kSpatialScale);
     auto simg = small.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);

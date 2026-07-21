@@ -440,6 +440,7 @@ int main(int argc, char** argv) {
             else if (f == "--frames")      a.frames = std::atoi(nx(k).c_str());
             else if (f == "--steps")       a.steps  = std::atoi(nx(k).c_str());
             else if (f == "--cfg")         a.cfg    = std::atof(nx(k).c_str());
+            else if (f == "--eta")         a.eta    = std::atof(nx(k).c_str());
             else if (f == "--seed")        a.seed   = std::atoll(nx(k).c_str());
             else if (f == "--gpu")         a.device_index = std::atoi(nx(k).c_str());
             else if (f == "--fps")         a.fps    = std::atoi(nx(k).c_str());

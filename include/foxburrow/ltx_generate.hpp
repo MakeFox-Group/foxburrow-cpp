@@ -37,6 +37,7 @@ struct LtxGenerateArgs {
     // does not want it.
     double cfg   = 1.0;
     int64_t seed = -1;
+    double  eta  = 1.0;      // ancestral noise; 0 = euler_cfg_pp
 
     int device_index = 0;
     // 24: what the official blueprint conditions on (LTXVConditioning) and

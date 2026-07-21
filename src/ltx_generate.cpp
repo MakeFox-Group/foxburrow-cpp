@@ -78,12 +78,9 @@ int ltx_generate(const LtxGenerateArgs& in) {
 
     ltx_snap_geometry(a.width, a.height, a.frames);
     const int64_t T = ltx_latent_frames(a.frames);
-    // TWO-STAGE, as the official blueprint does it: sample at HALF resolution,
-    // upsample the LATENT x2, then refine. Generating straight at full
-    // resolution is a different operation and the distilled model is markedly
-    // worse at it — that is where the incoherence came from.
-    int bw = a.width / 2, bh = a.height / 2, bf = a.frames;
-    ltx_snap_geometry(bw, bh, bf);
+    // SINGLE STAGE — see ltx_pipeline.cpp: Lightricks' single-stage distilled
+    // workflow generates directly at the target resolution.
+    const int bw = a.width, bh = a.height;
     const int64_t blh = bh / LtxVideoVAEImpl::kSpatialScale;
     const int64_t blw = bw / LtxVideoVAEImpl::kSpatialScale;
     const int64_t lh = a.height / LtxVideoVAEImpl::kSpatialScale;
@@ -213,22 +210,31 @@ int ltx_generate(const LtxGenerateArgs& in) {
             cond_tok = cond.to(torch::kFloat32)
                            .permute({0, 1, 3, 4, 2})
                            .reshape({1, n0, LtxTinyAEImpl::kLatentChannels});
-            // Blend at the blueprint's base-pass strength rather than pinning.
-            const double gm = 1.0 - LtxPipeline::kGuideStrength;
-            x.narrow(1, 0, n0).mul_(gm).add_(cond_tok * (1.0 - gm));
         }
+        // denoise_mask = 1 - strength on the guide frames.
+        const double gm = 1.0 - LtxPipeline::kGuideStrength;
 
         Timer ts{"sample"};
         for (int i = 0; i < a.steps; ++i) {
             Timer tstep{"step"};
-            auto v = dit->forward(x.to(dt), ctx, sigmas[static_cast<std::size_t>(i)], pos,
+            // KSamplerX0Inpaint: the guide is blended into the MODEL INPUT and
+            // the denoised OUTPUT is blended back to it, but the sampler's own
+            // x stays UNMASKED. Overwriting the running x (what we did) hard-
+            // pins frame 0 while everything else evolves, and that
+            // inconsistency compounds over a long clip.
+            auto x_in = x;
+            if (cond_tok.defined()) {
+                x_in = x.clone();
+                x_in.narrow(1, 0, n0).mul_(gm).add_(cond_tok * (1.0 - gm));
+            }
+            auto v = dit->forward(x_in.to(dt), ctx, sigmas[static_cast<std::size_t>(i)], pos,
                                       static_cast<double>(a.fps),
                                       cond_tok.defined() ? n0 : 0,
                                       (1.0 - LtxPipeline::kGuideStrength) *
                                           sigmas[static_cast<std::size_t>(i)])
                          .to(torch::kFloat32);
             if (a.cfg > 1.0) {
-                auto vu = dit->forward(x.to(dt), ctx_neg, sigmas[static_cast<std::size_t>(i)], pos,
+                auto vu = dit->forward(x_in.to(dt), ctx_neg, sigmas[static_cast<std::size_t>(i)], pos,
                                            static_cast<double>(a.fps))
                               .to(torch::kFloat32);
                 v = vu + (v - vu) * a.cfg;
@@ -236,19 +242,17 @@ int ltx_generate(const LtxGenerateArgs& in) {
             // Ancestral Euler (CONST), matching the blueprint's base pass.
             const double s_i = sigmas[static_cast<std::size_t>(i)];
             const double s_n = sigmas[static_cast<std::size_t>(i) + 1];
-            auto denoised = x - v * s_i;
+            auto denoised = x_in - v * s_i;
+            if (cond_tok.defined())
+                denoised.narrow(1, 0, n0).mul_(gm).add_(cond_tok * (1.0 - gm));
             if (s_n <= 0.0) {
                 x = denoised;
             } else {
-                const auto an = ltx_ancestral_step(s_i, s_n, 1.0);
+                const auto an = ltx_ancestral_step(s_i, s_n, a.eta);
                 auto dd = (x - denoised * an.alpha_s) / s_i;
                 x = denoised * an.alpha_t + dd * an.sigma_down;
                 if (an.sigma_up > 0.0)
                     x = x + torch::randn_like(x, gen) * (an.alpha_t * an.sigma_up);
-            }
-            if (cond_tok.defined()) {
-                const double gm = 1.0 - LtxPipeline::kGuideStrength;
-                x.narrow(1, 0, n0).mul_(gm).add_(cond_tok * (1.0 - gm));
             }
             spdlog::info("[ltx] step {}/{} sigma {:.3f} -> {:.3f} ({:.0f} ms)",
                          i + 1, a.steps, sigmas[static_cast<std::size_t>(i)],
@@ -260,68 +264,6 @@ int ltx_generate(const LtxGenerateArgs& in) {
 
         latent = ltx_unpatchify(x.to(dt), T, blh, blw);
 
-    }
-    // ---- Stage 2: x2 latent upsample, then a 3-step refinement -----------
-    // Sequenced in separate scopes because none of these fit together: the DiT
-    // is 13.9 GiB, the upsampler 1.0, and the refine activation ~1.2 at 720p.
-    // Reloading the DiT costs ~1.7 s and is cheaper than not fitting.
-    c10::cuda::CUDACachingAllocator::emptyCache();
-    {
-        Timer tu{"upsample"};
-        auto uf = SafetensorsFile::open(dir / "ltx-2.3-spatial-upscaler-x2-1.1.safetensors");
-        LtxLatentUpsampler ups;
-        ups->load(*uf, dev, dt);
-        latent = ups->forward(latent);
-        spdlog::info("[ltx] latent upsampled to [{}x{}] in {:.1f}s",
-                     latent.size(4), latent.size(3), tu.ms() / 1000.0);
-    }
-    c10::cuda::CUDACachingAllocator::emptyCache();
-    {
-        auto df = SafetensorsFile::open(dir / a.checkpoint);
-        LtxDiT dit(LtxDiTImpl::config_from(*df));
-        dit->load(*df, dev, dt);
-        if (!a.lora.empty()) {
-            auto lf = SafetensorsFile::open(a.lora);
-            ltx_apply_lora(*dit, *lf, static_cast<float>(a.lora_scale), dev, dt);
-        }
-        auto gen2 = at::cuda::detail::createCUDAGenerator(a.device_index);
-        gen2.set_current_seed(static_cast<uint64_t>(seed) ^ 0x9e3779b9ull);
-
-        const auto rs = ltx_refine_sigmas();
-        auto rtok = ltx_patchify(latent.to(dt));
-        auto rx = rtok.tokens.to(torch::kFloat32);
-        // Guide at full resolution, strength 1.0 on this pass.
-        const int64_t rn0 = lh * lw;
-        torch::Tensor rcond;
-        if (cond_full.defined()) {
-            rcond = cond_full.to(dev).to(torch::kFloat32)
-                        .permute({0, 1, 3, 4, 2})
-                        .reshape({1, rn0, LtxVideoVAEImpl::kLatentChannels});
-        }
-        // Re-noise the upsampled latent to the first refine sigma: this is a
-        // refinement of existing content, not a fresh generation.
-        const double s0 = rs[0];
-        rx = rx * (1.0 - s0) + torch::randn_like(rx, gen2) * s0;
-        if (rcond.defined()) rx.narrow(1, 0, rn0).copy_(rcond);
-
-        Timer tr{"refine"};
-        for (std::size_t i = 0; i + 1 < rs.size(); ++i) {
-            auto v = dit->forward(rx.to(dt), ctx, rs[i], rtok.pos,
-                                  static_cast<double>(a.fps),
-                                  rcond.defined() ? rn0 : 0, 0.0).to(torch::kFloat32);
-            auto den = rx - v * rs[i];
-            if (rs[i + 1] <= 0.0) {
-                rx = den;                        // euler_cfg_pp is eta = 0
-            } else {
-                const auto an = ltx_ancestral_step(rs[i], rs[i + 1], 0.0);
-                auto dd = (rx - den * an.alpha_s) / rs[i];
-                rx = den * an.alpha_t + dd * an.sigma_down;
-            }
-            if (rcond.defined()) rx.narrow(1, 0, rn0).copy_(rcond);
-        }
-        spdlog::info("[ltx] refine ({} steps) in {:.1f}s, peak {:.2f} GiB",
-                     rs.size() - 1, tr.ms() / 1000.0, gib(vram_used(a.device_index)));
-        latent = ltx_unpatchify(rx.to(dt), T, lh, lw);
     }
     ctx = torch::Tensor();
     ctx_neg = torch::Tensor();

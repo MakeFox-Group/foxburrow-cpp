@@ -288,12 +288,13 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
     g.lh = g.height / LtxTinyAEImpl::kSpatialScale;
     g.lw = g.width  / LtxTinyAEImpl::kSpatialScale;
     g.fps = req.fps > 0 ? req.fps : 24;
-    // Base pass runs at half resolution; the latent is upsampled x2 before the
-    // refinement pass. Snap the half geometry too so it is legal on its own.
-    int bw = g.width / 2, bh = g.height / 2, bf = g.frames;
-    ltx_snap_geometry(bw, bh, bf);
-    g.blh = bh / LtxVideoVAEImpl::kSpatialScale;
-    g.blw = bw / LtxVideoVAEImpl::kSpatialScale;
+    // SINGLE STAGE. Lightricks' own single-stage distilled workflow
+    // (LTX-2.3_T2V_I2V_Single_Stage_Distilled_Full) generates directly at the
+    // target resolution — EmptyLTXVLatentVideo 960x544x121 — with no latent
+    // upsampler and no refinement pass. The two-stage upsample+refine belongs
+    // to the *dev* checkpoint's blueprint, not this one.
+    g.blh = g.lh;
+    g.blw = g.lw;
     return g;
 }
 
@@ -514,7 +515,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     auto c = ctx.to(device_).to(dtype_);
     torch::Tensor latent;
 
-    // ---- Stage 1: base pass at HALF resolution --------------------------
+    // Single pass at the target resolution.
     {
         auto& dit = load_dit(req);
         auto x5 = torch::randn({1, geo.lt, C, geo.blh, geo.blw}, gen,
@@ -523,15 +524,23 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         auto x = tok.tokens.to(torch::kFloat32);
 
         const double gm = 1.0 - kGuideStrength;
-        if (g_base.defined()) x.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
 
         const auto sig = ltx_sigmas(req.steps, geo.base_tokens());
         for (int i = 0; i < req.steps; ++i) {
             const double s_i = sig[static_cast<std::size_t>(i)], s_n = sig[static_cast<std::size_t>(i) + 1];
-            auto v = dit->forward(x.to(dtype_), c, s_i, tok.pos, static_cast<double>(geo.fps),
+            // Guide blends into the model INPUT and back onto the denoised
+            // OUTPUT; the running x stays unmasked (KSamplerX0Inpaint).
+            auto x_in = x;
+            if (g_base.defined()) {
+                x_in = x.clone();
+                x_in.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
+            }
+            auto v = dit->forward(x_in.to(dtype_), c, s_i, tok.pos, static_cast<double>(geo.fps),
                                   g_base.defined() ? n_base : 0,
                                   (1.0 - kGuideStrength) * s_i).to(torch::kFloat32);
-            auto den = x - v * s_i;
+            auto den = x_in - v * s_i;
+            if (g_base.defined())
+                den.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
             if (s_n <= 0.0) { x = den; }
             else {
                 const auto a = ltx_ancestral_step(s_i, s_n, kLtxEta);
@@ -539,39 +548,10 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 x = den * a.alpha_t + d * a.sigma_down;
                 if (a.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a.alpha_t * a.sigma_up);
             }
-            if (g_base.defined()) x.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
         }
         latent = ltx_unpatchify(x.to(dtype_), geo.lt, geo.blh, geo.blw);
     }
 
-    // ---- Stage 2: x2 latent upsample ------------------------------------
-    latent = load_ups()->forward(latent.to(dtype_));
-
-    // ---- Stage 3: 3-step refinement at full resolution -------------------
-    {
-        auto& dit = load_dit(req);
-        const auto rs = ltx_refine_sigmas();
-        auto rtok = ltx_patchify(latent.to(dtype_));
-        auto rx = rtok.tokens.to(torch::kFloat32);
-        const double s0 = rs[0];
-        rx = rx * (1.0 - s0) + torch::randn_like(rx, gen) * s0;
-        if (g_full.defined()) rx.narrow(1, 0, n_full).copy_(g_full);
-
-        for (std::size_t i = 0; i + 1 < rs.size(); ++i) {
-            auto v = dit->forward(rx.to(dtype_), c, rs[i], rtok.pos,
-                                  static_cast<double>(geo.fps),
-                                  g_full.defined() ? n_full : 0, 0.0).to(torch::kFloat32);
-            auto den = rx - v * rs[i];
-            if (rs[i + 1] <= 0.0) { rx = den; }
-            else {
-                const auto a = ltx_ancestral_step(rs[i], rs[i + 1], 0.0);   // euler_cfg_pp
-                auto d = (rx - den * a.alpha_s) / rs[i];
-                rx = den * a.alpha_t + d * a.sigma_down;
-            }
-            if (g_full.defined()) rx.narrow(1, 0, n_full).copy_(g_full);
-        }
-        latent = ltx_unpatchify(rx.to(dtype_), geo.lt, geo.lh, geo.lw);
-    }
     return latent;
 }
 

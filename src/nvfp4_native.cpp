@@ -3,11 +3,14 @@
 #include <ATen/BlasBackend.h>
 #include <ATen/ops/_scaled_mm_v2.h>
 
+#include "foxburrow/nvfp4.hpp"
+
 #include <spdlog/spdlog.h>
 
 #include <cuda_runtime.h>
 
 #include <mutex>
+#include <exception>
 #include <unordered_map>
 #include <vector>
 
@@ -127,6 +130,62 @@ bool has_nvfp4_tensorcores(torch::Device device) {
     return device_supports_nvfp4(device.index());
 }
 
+namespace {
+// Native-path trust, decided once per process on real weights.
+//
+// A wrong scale layout here does not throw -- it returns plausible-looking
+// numbers that are simply wrong, which is precisely how the blocked-scale bug
+// behaved (featureless output, sharpness 8 vs 879, no error anywhere). So the
+// first call checks the hardware GEMM against the software dequant and, if they
+// disagree, permanently falls back rather than quietly generating mush.
+std::once_flag g_verify_once;
+bool g_native_ok = true;
+
+void verify_native_once(const at::Tensor& w_fp4, const at::Tensor& w_block_scale,
+                        const at::Tensor& w_global_scale) {
+    std::call_once(g_verify_once, [&] {
+        try {
+            const int64_t N = w_fp4.size(0), K = w_fp4.size(1) * 2;
+            const int64_t M = 16;
+            auto x = torch::randn({M, K},
+                torch::TensorOptions().device(w_fp4.device()).dtype(torch::kBFloat16));
+
+            auto got = nvfp4_linear(x, w_fp4, w_block_scale, w_global_scale, torch::Tensor{});
+
+            // Reference: dequantise the weights and use an ordinary GEMM. Slow,
+            // but it is the path we already trust.
+            auto w_bf16 = foxburrow::dequant_nvfp4_to_bf16(
+                w_fp4, w_block_scale, w_global_scale.to(torch::kFloat32).item<float>(),
+                K, /*blocked_scale=*/true);
+            auto want = at::matmul(x.to(torch::kFloat32), w_bf16.to(torch::kFloat32).t());
+
+            auto a = got.to(torch::kFloat32).flatten();
+            auto b = want.flatten();
+            const double cosine =
+                (a.dot(b) / (a.norm() * b.norm() + 1e-12)).item<double>();
+
+            // fp4 is a coarse grid and the activation quant is lossy, so exact
+            // agreement is not the bar -- direction is. A correct GEMM lands well
+            // above 0.99; a mis-read scale layout collapses toward 0.
+            g_native_ok = (cosine > 0.97);
+            if (g_native_ok) {
+                spdlog::info("[nvfp4] native GEMM verified against dequant "
+                             "(cosine {:.5f}) on {}x{}", cosine, N, K);
+            } else {
+                spdlog::error("[nvfp4] native GEMM DISAGREES with dequant "
+                              "(cosine {:.5f}) — falling back to software dequant. "
+                              "Weights stay packed; expect the slower path.", cosine);
+            }
+        } catch (const std::exception& e) {
+            g_native_ok = false;
+            spdlog::error("[nvfp4] native GEMM unavailable ({}) — using dequant", e.what());
+        }
+    });
+}
+}  // namespace
+
+bool native_gemm_trusted() { return g_native_ok; }
+
 at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
                         const at::Tensor& w_fp4,
                         const at::Tensor& w_block_scale,
@@ -142,6 +201,17 @@ at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
     TORCH_CHECK(w_fp4.size(1) * 2 == K,
                 "nvfp4_linear: packed weight in-dim ", w_fp4.size(1) * 2,
                 " != input last dim ", K);
+
+    verify_native_once(w_fp4, w_block_scale, w_global_scale);
+    if (!g_native_ok) {
+        // Verified-bad or unavailable: dequantise and use the ordinary GEMM.
+        auto w_bf16 = foxburrow::dequant_nvfp4_to_bf16(
+            w_fp4, w_block_scale, w_global_scale.to(torch::kFloat32).item<float>(),
+            K, /*blocked_scale=*/true).to(x_bf16.scalar_type());
+        auto y = at::matmul(x_bf16, w_bf16.t());
+        if (bias.defined() && bias.numel() > 0) y = y + bias.to(y.scalar_type());
+        return y;
+    }
 
     auto q = dynamic_quant_bf16_to_nvfp4(x_bf16);
 

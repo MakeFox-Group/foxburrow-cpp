@@ -30,6 +30,10 @@ namespace foxburrow::nvfp4 {
 // (compute capability >= 10.0: sm_100 datacentre, sm_120 consumer Blackwell).
 bool has_nvfp4_tensorcores(torch::Device device);
 
+// False once the first call has found the hardware GEMM disagreeing with
+// the software dequant; nvfp4_linear then uses the dequant path.
+bool native_gemm_trusted();
+
 // y = x @ W^T + bias, with W held as packed NVFP4.
 //
 //   x                  [..., K]  bf16

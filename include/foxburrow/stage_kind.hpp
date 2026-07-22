@@ -14,6 +14,8 @@ enum class StageKind {
     LOAD_CHECKPOINT, LOAD_UNET, LOAD_VAE, LOAD_CLIP_L, LOAD_CLIP_G, LOAD_LORA, LOAD_ESRGAN,
     // Z-Image / Flux2 / atomic component loads (DiT, Qwen3 text encoder, VLM, bgremover)
     LOAD_DIT, LOAD_TEXT_ENCODER, LOAD_VLM, LOAD_BGREMOVE,
+    // LTX video/audio embeddings connector (cold disk read + H2D of the ~3 GiB connector).
+    LOAD_CONNECTOR,
     // LoRA application onto resident weights (SDXL bake-into-variant; at-output apply)
     BAKE_LORA, APPLY_LORA,
     // diffusion pipeline stages

@@ -48,4 +48,12 @@ at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
                         const at::Tensor& w_global_scale,
                         const at::Tensor& bias);
 
+// Fused activation quantisation (nvfp4_quant.cu). Returns
+//   {packed [M,K/2] u8, block_scale [M,NB] e4m3 UNswizzled, global_scale [1] f32}
+// -- the block scale is NOT yet in the hardware's blocked layout; the caller
+// runs to_blocked() on it (cheap; it is the small scale tensor, not the
+// activation). Bit-identical target to the reference ATen path.
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+quant_activation_cuda(const at::Tensor& x_bf16);
+
 }  // namespace foxburrow::nvfp4

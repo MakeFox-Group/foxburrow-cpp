@@ -192,6 +192,16 @@ inline constexpr std::size_t kWanDitReserveBytes   = kWanDitBytesFp16;
 // here rather than in the per-pixel term.
 inline constexpr std::size_t kLtxDitReserveBytes   = 2048ull * 1024 * 1024;
 
+// Activation headroom kept free when deciding whether the DiT can load
+// RESIDENT (all blocks on-card) instead of streaming them per step. The DiT
+// attends via SDPA, so no T×T score matrix is materialised and the real peak
+// is the token stream plus the [.,.,16384] FF intermediate — a couple of GiB
+// at video sizes. 3 GiB is a deliberately safe margin: choosing resident when
+// it does not fit would OOM the job, so this errs toward streaming. Packed
+// NVFP4 blocks (~9.8 GiB) clear this on a 16 GiB card; fp8 blocks (~13 GiB) do
+// not, so fp8 keeps streaming exactly as before.
+inline constexpr std::size_t kLtxDitResidentActReserve = 3072ull * 1024 * 1024;
+
 // Per-pixel term for the fit gate. LTX had NO branch in scheduler.cpp's
 // gate_bpp chain and silently inherited kSdxlUnetGateBpp (1280) -- a constant
 // calibrated for a fully-resident SDXL UNet at image sizes, which is meaningless

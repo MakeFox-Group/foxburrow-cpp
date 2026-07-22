@@ -444,6 +444,7 @@ LtxConnector& LtxPipeline::load_conn() {
             // it is the cheapest thing on the card to give up.
             /*evict_priority=*/0.25, df,
             [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt) {
+                ComponentLoadScope _ls(StageKind::LOAD_CONNECTOR, "LTX-Connector");
                 m = LtxConnector(LtxDiTImpl::config_from(*df));
                 m->load(*df, dev, dt);
             },
@@ -469,6 +470,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
             payload, device_, dtype_, "ltx_audio_connector", "LTX-AudioConnector",
             /*evict_priority=*/0.25, df,
             [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt) {
+                ComponentLoadScope _ls(StageKind::LOAD_CONNECTOR, "LTX-AudioConnector");
                 m = LtxConnector(LtxDiTImpl::config_from(*df), kLtxAudioDim, /*audio=*/true);
                 m->load(*df, dev, dt);
             },
@@ -558,8 +560,14 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                                            df->path().filename().string());
                     m->load(*df, dev, dt);
                 }
-                for (const auto& [file, scale] : loras)
+                // One APPLY_LORA row per LoRA, named by its file, so the queue log
+                // shows each LoRA that was applied and how long it took. LTX
+                // applies at-output (not baked into weights), hence APPLY_LORA.
+                for (const auto& [file, scale] : loras) {
+                    ComponentLoadScope _ls(StageKind::APPLY_LORA,
+                                           file->path().filename().string());
                     m->apply_lora(*file, scale, dev, dt);
+                }
             },
             /*family=*/"ltx");
         dit_ = loaded.model;
@@ -638,6 +646,9 @@ bool LtxPipeline::tae_loaded() const { return static_cast<bool>(tae_); }
 
 torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard ng;
+    // Report the ACTUAL text encoder (the Gemma file) on this TEXT_ENCODE row, not
+    // the DiT name the stage's ModelRef label carries for scheduling identity.
+    set_stage_model(ltx_gemma_path().filename().string());
     auto& te = load_text();
     auto v = te->encode(req.positive_prompt, device_, dtype_);          // [1,T,4096]
     auto a = te->encode_audio(req.positive_prompt, device_, dtype_);    // [1,T,2048]
@@ -714,6 +725,8 @@ torch::Tensor ltx_center_crop_resize(const torch::Tensor& src, int64_t out_h, in
 
 torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const Geometry& geo) {
     torch::NoGradGuard ng;
+    // I2V guide encode runs the VAE — name this VAE_ENCODE row after the VAE file.
+    set_stage_model(ltx_vae_path().filename().string());
     if (req.init_image.empty())
         throw std::logic_error("ltx_image_encode: no init image (T2V DAGs must not emit this stage)");
 
@@ -897,6 +910,8 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
 torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometry&,
                                             const torch::Tensor& latent) {
     torch::NoGradGuard ng;
+    // Name this VAE_DECODE row after the VAE file (not the DiT label).
+    set_stage_model(ltx_vae_path().filename().string());
     auto z = latent.to(device_);
 
     // Decode peak scales with (pixel frames x frame area) and is the largest
@@ -937,6 +952,9 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
 
     torch::Tensor px;
     if (vreg && full_cost > avail) {
+        // Report VAE_DECODE_TILED (not VAE_DECODE) when the decode actually tiled —
+        // VRAM-driven, matching how SDXL/Anima distinguish the two in queue_stages.
+        set_stage_kind(StageKind::VAE_DECODE_TILED);
         // Largest tile whose own cost fits what eviction actually left us.
         int64_t tile = 32;
         while (tile > 8 && cost_for(tile, tile) > avail) tile /= 2;

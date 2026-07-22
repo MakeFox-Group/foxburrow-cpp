@@ -189,6 +189,7 @@ public:
     void run(Gpu& g, foxburrow::StageBus&) override {
         foxburrow::CaptionParams params;
         params.input          = image_;
+        params.model          = model_ref().label;
         params.system_prompt  = system_prompt_;
         params.user_prompt    = user_prompt_;
         params.max_new_tokens = max_new_tokens_;

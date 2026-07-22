@@ -40,6 +40,7 @@ struct BgremoveParams {
 
 struct CaptionParams {
     std::vector<std::uint8_t> input;
+    std::string model;   // VLM model name (routes JoyCaption vs Qwen2.5-VL)
     std::string system_prompt = "You are a helpful image captioner.";
     std::string user_prompt   = "Write a descriptive caption for this image in a formal tone.";
     int    max_new_tokens = 256;

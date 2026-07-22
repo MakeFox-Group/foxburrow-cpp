@@ -294,16 +294,19 @@ public:
     const Cache<VLMModel>& vlm_cache() const { return *vlm_cache_; }
     const std::filesystem::path& vlm_dir() const { return config_.vlm_dir; }
 
-    // Synthetic, per-device cache key for the single VLM model: keeps the dir in
-    // the path (diagnostics) while weakly_canonical yields one stable distinct
-    // key per device. Mirrors the legacy VLMCache::make_key shape.
+    // Synthetic, per-device + per-model cache key: keeps the dir in the path
+    // (diagnostics) while weakly_canonical yields one stable distinct key per
+    // (model, device). `model_name` distinguishes JoyCaption from Qwen2.5-VL etc.
     std::filesystem::path vlm_key(const std::filesystem::path& vlm_dir,
+                                  const std::string& model_name,
                                   torch::Device device) const;
 
-    // The Cache<VLMModel> loader for `device`: opens the JoyCaption shards under
-    // the disk gate, releases the gate, then builds onto the device. Registers a
-    // single-owner VRAMRegistry Entry (family="vlm") consistent with the cache.
-    Cache<VLMModel>::Loader make_vlm_loader(torch::Device device);
+    // The Cache<VLMModel> loader for (`device`, `model_name`): opens the shards
+    // under the disk gate, releases it, then builds onto the device. Routes to
+    // the JoyCaption or Qwen2.5-VL backend by model_name. Registers a single-owner
+    // VRAMRegistry Entry (family="vlm") consistent with the cache.
+    Cache<VLMModel>::Loader make_vlm_loader(torch::Device device,
+                                            const std::string& model_name);
 
     // Access the per-worker VRAMRegistry (one per CUDA device). Returns
     // nullptr if the index is out of range or the worker is not CUDA-backed.

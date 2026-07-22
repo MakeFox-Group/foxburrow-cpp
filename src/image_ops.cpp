@@ -278,9 +278,11 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     // is held for the whole caption() — so a concurrent budget/registry eviction
     // can drop the cache entry but the physical weights survive until this last
     // holder releases.
+    const std::string model_name = params.model.empty() ? std::string(kVlmModelName)
+                                                         : params.model;
     auto vlm = dispatcher.vlm_cache().get_or_load(
-        dispatcher.vlm_key(dispatcher.vlm_dir(), device),
-        dispatcher.make_vlm_loader(device));
+        dispatcher.vlm_key(dispatcher.vlm_dir(), model_name, device),
+        dispatcher.make_vlm_loader(device, model_name));
 
     JoyCaptionOptions opts;
     opts.max_new_tokens = params.max_new_tokens;
@@ -288,8 +290,8 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     opts.top_p          = params.top_p;
     opts.seed           = params.seed;
 
-    auto run = [&]{ return vlm->jc->caption(params.input, params.system_prompt,
-                                            params.user_prompt, opts); };
+    auto run = [&]{ return vlm->caption(params.input, params.system_prompt,
+                                        params.user_prompt, opts); };
     std::string caption;
     if (reg) {
         std::unordered_set<VRAMRegistry::Token> keep;   // VLM now resident → protect it
@@ -303,7 +305,7 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     auto ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     nlohmann::json out;
-    out["model"]    = kVlmModelName;
+    out["model"]    = model_name;
     out["device"]   = device.str();
     out["caption"]  = caption;
     out["total_ms"] = ms;

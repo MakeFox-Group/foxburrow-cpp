@@ -190,6 +190,9 @@ add_library(foxburrow_core STATIC
     src/image_ops.cpp
     src/inpaint_common.cpp
     src/joycaption.cpp
+    src/qwen25_vl.cpp
+    src/qwen25_vl_vision.cpp
+    src/qwen25_vl_caption.cpp
     src/nf4.cpp
     src/fbcache.cpp
     src/runtime_tuning.cpp

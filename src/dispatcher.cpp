@@ -1117,8 +1117,9 @@ Cache<Checkpoint>::Loader Dispatcher::make_clean_sdxl_loader(
 // (cache.hpp) collapses it to one stable distinct string per device, while the
 // dir prefix keeps the diagnostics (`cache: <stem> ...`) meaningful.
 std::filesystem::path Dispatcher::vlm_key(const std::filesystem::path& vlm_dir,
+                                          const std::string& model_name,
                                           torch::Device device) const {
-    return vlm_dir / (std::string(kVlmModelName) + "@" + device.str());
+    return vlm_dir / (model_name + "@" + device.str());
 }
 
 // Cache<VLMModel> loader for `device`. Mirrors make_clean_sdxl_loader's gate
@@ -1131,47 +1132,65 @@ std::filesystem::path Dispatcher::vlm_key(const std::filesystem::path& vlm_dir,
 // Alongside the cache insert it registers a single-owner VRAMRegistry Entry
 // (family="vlm") and records (key -> token+device) so the cache's on_evict can
 // keep the ledger and the cache consistent in BOTH eviction directions.
-Cache<VLMModel>::Loader Dispatcher::make_vlm_loader(torch::Device device) {
+Cache<VLMModel>::Loader Dispatcher::make_vlm_loader(torch::Device device,
+                                                   const std::string& model_name) {
     const std::filesystem::path vlm_dir = config_.vlm_dir;
-    return [this, vlm_dir, device](Cache<VLMModel>::GateRelease release_gate)
+    const std::string mname = model_name.empty() ? std::string(kVlmModelName)
+                                                 : model_name;
+    // Route by name: anything containing "qwen" (case-insensitive) → Qwen2.5-VL,
+    // loaded from the `vlm_dir/<model_name>` subdirectory. Otherwise JoyCaption
+    // (legacy), loaded from vlm_dir directly.
+    std::string lc = mname;
+    for (auto& ch : lc) ch = (char)std::tolower((unsigned char)ch);
+    const bool is_qwen = lc.find("qwen") != std::string::npos;
+
+    return [this, vlm_dir, device, mname, is_qwen](Cache<VLMModel>::GateRelease release_gate)
                -> std::shared_ptr<const VLMModel> {
         if (vlm_dir.empty())
             throw std::runtime_error("vlm_cache: vlm_dir not configured");
 
-        // Bill the load under LOAD_VLM (timing only); moved here from the old
-        // VLMCache::get so the row reflects the gated load.
-        ComponentLoadScope load_scope(StageKind::LOAD_VLM, stage_model_or(kVlmModelName));
-        spdlog::info("vlm_cache: loading {} on {}", kVlmModelName, device.str());
+        ComponentLoadScope load_scope(StageKind::LOAD_VLM, stage_model_or(mname));
+        spdlog::info("vlm_cache: loading {} on {}", mname, device.str());
 
-        // --- Serial disk-read phase (under the gate) ---
-        auto shards = JoyCaption::open_shards(vlm_dir);
+        const auto key = std::filesystem::weakly_canonical(
+            vlm_key(vlm_dir, mname, device)).string();
 
-        // --- Parallel-safe GPU phase (gate released) ---
-        release_gate();
+        // --- Backend-specific build (serial disk read → release → GPU phase) ---
+        std::shared_ptr<JoyCaption>        jc;
+        std::shared_ptr<Qwen25VLCaptioner> qc;
+        std::size_t total_bytes = 0;
+        std::string subkind;
+        if (is_qwen) {
+            auto ss = Qwen25VLCaptioner::open_shards(vlm_dir / mname);
+            release_gate();
+            c10::cuda::OptionalCUDAGuard g(device.is_cuda()
+                ? c10::optional<c10::Device>(device) : c10::nullopt);
+            auto uniq = Qwen25VLCaptioner::build_from_shards(std::move(ss), device);
+            qc.reset(uniq.release());
+            // 7B bf16 (~15.3 GiB) + vision tower (~1.3 GiB) + KV/prefill transient.
+            total_bytes = std::size_t{20} << 30;
+            subkind = "qwen25vl";
+        } else {
+            auto ss = JoyCaption::open_shards(vlm_dir);
+            release_gate();
+            c10::cuda::OptionalCUDAGuard g(device.is_cuda()
+                ? c10::optional<c10::Device>(device) : c10::nullopt);
+            auto uniq = JoyCaption::build_from_shards(std::move(ss), device);
+            jc.reset(uniq.release());
+            total_bytes = std::size_t{6} << 30;
+            subkind = "joycaption";
+        }
+
+        // Single-owner VRAMRegistry entry (family="vlm"), consistent with the
+        // cache in both eviction directions (identical for either backend).
         if (device.is_cuda()) {
-            c10::cuda::CUDAGuard g(device);
-            auto jc_unique = JoyCaption::build_from_shards(std::move(shards), device);
-            std::shared_ptr<JoyCaption> jc(jc_unique.release());
-
-            // VRAM footprint: NF4 packed weights + bf16 embed/lm_head/norms +
-            // RoPE cache + ~LLM activations. ~5.66 GiB shards on disk plus the
-            // bf16 embed_tokens/lm_head copies (~2 GiB) — round to a 6 GiB budget
-            // so the placement planner can reason about residency.
-            const std::size_t total_bytes = std::size_t{6} << 30;
-
-            const auto key = std::filesystem::weakly_canonical(
-                vlm_key(vlm_dir, device)).string();
-
             if (auto* reg = vram_registry_for(device)) {
                 VRAMRegistry::Entry re;
                 re.family  = "vlm";
-                re.subkind = "joycaption";
-                re.label   = kVlmModelName;
+                re.subkind = subkind;
+                re.label   = mname;
                 re.bytes   = total_bytes;
                 re.pinned  = false;
-                // Single-owner unload: drop the cache's handle via erase(key),
-                // which fires on_evict -> forget(token) + deferred emptyCache.
-                // Always reports it freed (true) — the cache is the sole owner.
                 re.unload  = [this, key]() -> bool {
                     vlm_cache_->erase(key);
                     return true;
@@ -1180,19 +1199,12 @@ Cache<VLMModel>::Loader Dispatcher::make_vlm_loader(torch::Device device) {
                 std::lock_guard lg(vlm_reg_mu_);
                 vlm_reg_.insert_or_assign(key, VlmRegHandle{token, device});
             }
-
-            spdlog::info("vlm_cache: {} on {} resident ({} MiB)",
-                         kVlmModelName, device.str(), total_bytes / (1024 * 1024));
-            return std::make_shared<const VLMModel>(
-                VLMModel{std::move(jc), device, total_bytes});
         }
 
-        // CPU fallback (tests / non-CUDA): no registry entry.
-        auto jc_unique = JoyCaption::build_from_shards(std::move(shards), device);
-        std::shared_ptr<JoyCaption> jc(jc_unique.release());
-        const std::size_t total_bytes = std::size_t{6} << 30;
+        spdlog::info("vlm_cache: {} on {} resident ({} MiB)",
+                     mname, device.str(), total_bytes / (1024 * 1024));
         return std::make_shared<const VLMModel>(
-            VLMModel{std::move(jc), device, total_bytes});
+            VLMModel{std::move(jc), std::move(qc), mname, device, total_bytes});
     };
 }
 

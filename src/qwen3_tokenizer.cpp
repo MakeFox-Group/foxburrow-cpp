@@ -69,7 +69,9 @@ Qwen3Tokenizer Qwen3Tokenizer::load(const std::filesystem::path& tokenizer_json_
     // Byte-encoder map (byte → UTF-8-encoded marker char).
     auto be = byte_encoder();
     for (const auto& [b, cp] : be) {
-        t.byte_to_unicode_[b] = utf8_encode(cp);
+        auto marker = utf8_encode(cp);
+        t.byte_to_unicode_[b] = marker;
+        t.unicode_to_byte_[marker] = b;   // inverse, for decode()
     }
 
     // Vocab from `model.vocab`.
@@ -77,7 +79,9 @@ Qwen3Tokenizer Qwen3Tokenizer::load(const std::filesystem::path& tokenizer_json_
         throw std::runtime_error("tokenizer.json: missing model.vocab");
     }
     for (const auto& [tok, id] : j["model"]["vocab"].items()) {
-        t.token_to_id_[tok] = id.get<std::int64_t>();
+        auto tid = id.get<std::int64_t>();
+        t.token_to_id_[tok] = tid;
+        t.id_to_token_[tid] = tok;    // reverse, for decode()
     }
 
     // Merges from `model.merges` (each entry "a b" or ["a","b"]).
@@ -108,6 +112,8 @@ Qwen3Tokenizer Qwen3Tokenizer::load(const std::filesystem::path& tokenizer_json_
               [](const auto& a, const auto& b) {
                   return a.first.size() > b.first.size();
               });
+    for (const auto& [content, id] : t.special_tokens_)
+        t.id_to_special_[id] = content;   // for decode()'s special handling
 
     // Defaults already set in struct; could override from tokenizer_config.json.
     return t;
@@ -226,6 +232,38 @@ std::vector<std::int64_t> Qwen3Tokenizer::encode(const std::string& text) const 
         }
     }
     return ids;
+}
+
+std::string Qwen3Tokenizer::decode(const std::vector<int64_t>& ids,
+                                   bool skip_special) const {
+    std::string out;
+    std::string byte_buf;   // accumulated byte-level marker codepoints
+    // Map the marker codepoints in byte_buf back to raw bytes and append to out.
+    auto flush = [&]() {
+        for (std::size_t i = 0; i < byte_buf.size(); ) {
+            unsigned char c = static_cast<unsigned char>(byte_buf[i]);
+            std::size_t cp_len = (c < 0x80) ? 1 : (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
+            if (i + cp_len > byte_buf.size()) cp_len = byte_buf.size() - i;
+            auto marker = byte_buf.substr(i, cp_len);
+            auto it = unicode_to_byte_.find(marker);
+            if (it != unicode_to_byte_.end())
+                out.push_back(static_cast<char>(it->second));
+            i += cp_len;
+        }
+        byte_buf.clear();
+    };
+    for (auto id : ids) {
+        auto sp = id_to_special_.find(id);
+        if (sp != id_to_special_.end()) {          // special/added token
+            flush();
+            if (!skip_special) out += sp->second;
+            continue;
+        }
+        auto it = id_to_token_.find(id);
+        if (it != id_to_token_.end()) byte_buf += it->second;
+    }
+    flush();
+    return out;
 }
 
 std::vector<std::int64_t> Qwen3Tokenizer::encode_with_bos(const std::string& text) const {

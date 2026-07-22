@@ -29,6 +29,13 @@ struct Qwen3Tokenizer {
     // Encode a UTF-8 prompt into Qwen3 token ids. No special tokens prepended.
     std::vector<int64_t> encode(const std::string& text) const;
 
+    // Decode token ids back to a UTF-8 string (inverse of the byte-level BPE).
+    // `skip_special` drops added/special tokens (e.g. <|im_end|>) from the output.
+    // Needed for autoregressive generation (JoyCaption/Qwen2.5-VL captioning) —
+    // the encode-only diffusion pipelines never call this.
+    std::string decode(const std::vector<int64_t>& ids,
+                       bool skip_special = true) const;
+
     // Convenience: encode with the special tokens BOS prepended only.
     std::vector<int64_t> encode_with_bos(const std::string& text) const;
 
@@ -51,6 +58,10 @@ private:
 
     // token string → id (covers all vocab tokens including special ones).
     std::unordered_map<std::string, std::int64_t> token_to_id_;
+    // Reverse maps for decoding, built at load().
+    std::unordered_map<std::int64_t, std::string> id_to_token_;     // byte-level marker string
+    std::unordered_map<std::int64_t, std::string> id_to_special_;   // special content (verbatim)
+    std::unordered_map<std::string, unsigned char> unicode_to_byte_;  // marker codepoint → raw byte
     // BPE merges in priority order: pair of (left, right) tokens → rank.
     std::unordered_map<std::string, std::int32_t> merge_ranks_;
     // The byte-level byte→unicode mapping used by GPT-2/Qwen tokenizers.

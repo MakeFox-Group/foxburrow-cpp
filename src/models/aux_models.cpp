@@ -9,6 +9,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <cctype>
 #include <system_error>
 
 namespace foxburrow {
@@ -175,8 +176,9 @@ std::size_t VlmModel::host_pinned_cost() const {
 
 void VlmModel::load_to(Gpu& g, c10::ScalarType /*dtype*/) {
     if (auto* disp = dispatcher_for_generate()) {
-        disp->vlm_cache().get_or_load(disp->vlm_key(disp->vlm_dir(), g.device()),
-                                      disp->make_vlm_loader(g.device()));
+        disp->vlm_cache().get_or_load(
+            disp->vlm_key(disp->vlm_dir(), label(), g.device()),
+            disp->make_vlm_loader(g.device(), label()));
     }
     note_load();
 }
@@ -190,25 +192,24 @@ bool VlmModel::resident_on(const Gpu& g) const {
     auto* disp = dispatcher_for_generate();
     if (!disp) return false;
     return disp->vlm_cache().get_if_present(
-               disp->vlm_key(disp->vlm_dir(), g.device())) != nullptr;
+               disp->vlm_key(disp->vlm_dir(), label(), g.device())) != nullptr;
 }
 
 void VlmModel::register_factory() {
     Models::instance().register_factory(
         ModelSubkind::JoyCapLlama3,  // JoyCaption is a stack; use the head as the key
         [](const ModelRef& ref) -> std::shared_ptr<Model> {
-            if (ref.label != kVlmModelName) {
-                spdlog::debug("VlmModel: only '{}' supported; got '{}'",
-                              kVlmModelName, ref.label);
-                return nullptr;
-            }
             auto* disp = dispatcher_for_generate();
             if (!disp) return nullptr;
             auto dir = disp->vlm_dir();
             if (dir.empty()) return nullptr;
-            // Use the directory itself as the path identity — VLM is
-            // multi-file (Llama3 + projector + Siglip).
-            return std::make_shared<VlmModel>(ref, dir);
+            // Qwen2.5-VL models live in a `vlm_dir/<label>` subdirectory; the
+            // legacy JoyCaption stack lives in vlm_dir itself. The directory is
+            // the path identity — VLM is multi-file.
+            std::string lc = ref.label;
+            for (auto& ch : lc) ch = (char)std::tolower((unsigned char)ch);
+            const bool is_qwen = lc.find("qwen") != std::string::npos;
+            return std::make_shared<VlmModel>(ref, is_qwen ? (dir / ref.label) : dir);
         });
 }
 

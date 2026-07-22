@@ -19,7 +19,7 @@ enum class StageKind {
     // LoRA application onto resident weights (SDXL bake-into-variant; at-output apply)
     BAKE_LORA, APPLY_LORA,
     // diffusion pipeline stages
-    TEXT_ENCODE, INIT_LATENT, DENOISE_BASE, DENOISE_HIRES, DIT_SAMPLE,
+    TEXT_ENCODE, CONNECT, INIT_LATENT, DENOISE_BASE, DENOISE_HIRES, DIT_SAMPLE,
     VAE_ENCODE, VAE_DECODE, VAE_DECODE_TILED, ESRGAN, FINALIZE, ENHANCE_SOURCE,
     // atomic jobs (whole job is one operation)
     UPSCALE, TAG, CAPTION, BGREMOVE, VLM,

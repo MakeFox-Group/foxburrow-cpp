@@ -276,6 +276,7 @@ const char* to_string(StageKind k) {
         case StageKind::BAKE_LORA:        return "BAKE_LORA";
         case StageKind::APPLY_LORA:       return "APPLY_LORA";
         case StageKind::TEXT_ENCODE:      return "TEXT_ENCODE";
+        case StageKind::CONNECT:          return "CONNECT";
         case StageKind::INIT_LATENT:      return "INIT_LATENT";
         case StageKind::DENOISE_BASE:     return "DENOISE_BASE";
         case StageKind::DENOISE_HIRES:    return "DENOISE_HIRES";
@@ -307,6 +308,8 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
         }
     }
     if (op == "text_encode")             return StageKind::TEXT_ENCODE;
+    // LTX embeddings-connector compute stage (text ctx -> DiT conditioning).
+    if (op == "connect")                 return StageKind::CONNECT;
     if (op == "init_latent")             return StageKind::INIT_LATENT;
     if (op == "denoise_base")            return StageKind::DENOISE_BASE;
     if (op == "denoise_hires")           return StageKind::DENOISE_HIRES;

@@ -683,6 +683,8 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
 
 torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Tensor& ctx) {
     torch::NoGradGuard ng;
+    // Name the CONNECT row after the connector, not the DiT label.
+    set_stage_model("LTX-Connector");
     auto packed = ctx.to(device_);
     auto v = packed.narrow(2, 0, LtxTextEncoderImpl::kContextDim).contiguous();
     auto a = packed.narrow(2, LtxTextEncoderImpl::kContextDim, kLtxAudioDim).contiguous();

@@ -1007,7 +1007,17 @@ std::vector<std::uint8_t> LtxPipeline::stage_encode_video(const Geometry& geo,
     vp.cq      = 23;
     VideoEncoderSession enc(vp, device_.index());
     enc.submit(clip.to(device_));
-    return enc.finish();
+    auto out = enc.finish();
+
+    // Job's over — hand the caching allocator's freed blocks (the decode's large
+    // pixel/activation buffers) back to the driver so the card doesn't ratchet
+    // toward full across successive gens. WSL2 otherwise keeps that VRAM reserved
+    // and, once near-full, silently spills new allocations to system RAM (sysmem
+    // fallback), which pages the DiT weights over PCIe and slows the sample loop
+    // gen-over-gen. Resident (tracked) models are untouched — only unused cached
+    // blocks are released. Cheap next to a ~25 s video gen.
+    release_free_vram();
+    return out;
 }
 
 }  // namespace foxburrow

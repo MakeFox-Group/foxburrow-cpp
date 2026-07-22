@@ -312,11 +312,15 @@ ComponentModuleCache<LtxLatentUpsampler>& ltx_ups_cache() {
 // memory does not come back until the registry actually evicts it.
 void ltx_ensure_vram(torch::Device dev, std::size_t need,
                      const std::unordered_set<VRAMRegistry::Token>& active,
-                     const char* stage) {
+                     const char* stage,
+                     const std::unordered_set<VRAMRegistry::Token>& soft_active = {}) {
     if (need == 0) return;
     auto* reg = vram_registry_for(dev);
     if (!reg) return;
-    const std::size_t freed = reg->reserve_for(need, active);
+    // soft_active entries are evicted only as a LAST resort (phase-2), after all
+    // stale entries — so a small model we'll want back next stage (the VAE)
+    // survives on a roomy card yet still yields on a tight one rather than OOM.
+    const std::size_t freed = reg->reserve_for(need, active, soft_active);
     reg->reclaim_pool_if_tight(need);
     const std::size_t avail = reg->available_bytes();
     if (avail < need)
@@ -506,10 +510,15 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     // budget and OOMs at 720p; the decode stage reloads it afterwards.
     if (!dit_) {
         unload_ups();
-        // Nothing of ours may be held when the 13.9 GiB DiT lands — including
-        // the VAE, which the i2v guide encode pulls in just beforehand.
+        // The tiny (1.4 GiB) VAE was pulled in by the i2v guide encode and the
+        // decode needs it AGAIN right after sampling. Soft-keep it through the
+        // DiT reserve so a roomy card (32 GB) never sheds+reloads it (~3.5 s on
+        // the WSL bus), while a 16 GiB card — where the DiT + VAE don't co-fit at
+        // 720p — still evicts it as a LAST resort instead of OOMing. Gemma /
+        // connectors are large and unused after their stages, so they still go.
+        const auto keep_vae = tae_token_;
         unload_text(); unload_conn(); unload_tae();
-        ltx_ensure_vram(device_, vram_coeff::kLtxDitBytes, {}, "dit_sample");
+        ltx_ensure_vram(device_, vram_coeff::kLtxDitBytes, {}, "dit_sample", {keep_vae});
         auto df = bundle_.primary ? bundle_.primary
                                   : SafetensorsFile::open(g_ltx_dir / kDitFile);
         auto loras = req.resolved_loras;
@@ -517,7 +526,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         auto loaded = ltx_dit_cache().get(
             payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
             /*evict_priority=*/1.0, df,
-            [df, loras](LtxDiT& m, torch::Device dev, c10::ScalarType dt) {
+            [df, loras, keep_vae](LtxDiT& m, torch::Device dev, c10::ScalarType dt) {
                 auto cfg = LtxDiTImpl::config_from(*df);
                 // Prefer RESIDENT — load all blocks on-card and skip per-step
                 // streaming (and its per-block pinned-copy churn) — but ONLY
@@ -537,9 +546,11 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                     // refcount-dropped above and stay cache-resident until
                     // evicted, so available_bytes() must be read AFTER a
                     // reserve_for or it understates what resident could use.
-                    // Safe with an empty keep-set here because this callback
-                    // only runs on a COLD load — there is no warm DiT to evict.
-                    reg->reserve_for(need, {});
+                    // keep_vae is soft-held so the small VAE survives here when
+                    // the card has room (evicted only as a last resort on a tight
+                    // 16 GiB card). This callback only runs on a COLD DiT load,
+                    // so there is no warm DiT to protect.
+                    reg->reserve_for(need, {}, {keep_vae});
                     reg->reclaim_pool_if_tight(need);
                     resident = reg->available_bytes() >= need;
                 }

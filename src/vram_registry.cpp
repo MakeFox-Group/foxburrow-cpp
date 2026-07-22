@@ -1169,6 +1169,18 @@ std::size_t VRAMRegistry::refresh_drv_free_() const {
     // Fresh driver-visible free; also refreshes the telemetry cache. Takes NO
     // registry lock (CUDAGuard only) — the deadlock-safety cornerstone.
     const std::size_t f = device_free_phys(device_);
+    if (f == 0) {
+        // device_free_phys returns 0 when cudaMemGetInfo FAILS — observed on
+        // WSL2 once the card is near-full, where the driver query itself starts
+        // erroring. Caching that 0 poisons the Honest-Floor math: off_ledger
+        // inflates to the whole card, available_bytes() collapses to 0, and the
+        // fit gate then defers EVERY stage forever — a 300 s stall out of one
+        // flaky syscall. Keep the last good value instead: a slightly stale free
+        // degrades gracefully (an over-admit merely trips the over-budget fence
+        // and retries) where a hard 0 wedges the daemon. Never taken on a healthy
+        // driver, where cudaMemGetInfo succeeds and reports > 0 free.
+        return drv_free_cached_bytes_.load(std::memory_order_relaxed);
+    }
     drv_free_cached_bytes_.store(f, std::memory_order_relaxed);
     drv_free_stamp_ns_.store(
         std::chrono::steady_clock::now().time_since_epoch().count(),

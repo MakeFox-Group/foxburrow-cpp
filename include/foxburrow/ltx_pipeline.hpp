@@ -122,6 +122,11 @@ torch::Tensor ltx_unpatchify(const torch::Tensor& tokens, int64_t T, int64_t h, 
 void set_ltx_dir(const std::filesystem::path& p);
 std::filesystem::path ltx_dir();
 
+// [ltx] cuda_graph — capture+replay the resident DiT step. Set once at startup
+// from the INI; read by LtxDiTImpl::forward_av_graphed. Default off.
+void ltx_set_cuda_graph(bool on);
+bool ltx_cuda_graph_enabled();
+
 // ---------------------------------------------------------------------------
 // LtxPipeline — the staged (production) LTX-2.3 path.
 //

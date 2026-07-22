@@ -1347,14 +1347,8 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
 }
 
 // ---- CUDA-graph capture for the resident forward_av (opt-in, self-verifying) --
-namespace {
-bool ltx_cuda_graph_enabled() {
-    if (const char* e = std::getenv("FOXBURROW_LTX_CUDA_GRAPH"))
-        return e[0] == '1' && e[1] == '\0';
-    return false;
-}
-}  // namespace
-
+// The toggle (ltx_cuda_graph_enabled) comes from the [ltx] cuda_graph INI knob via
+// ltx_pipeline.hpp, set at startup — NOT an env var.
 bool LtxDiTImpl::ltx_graph_try_capture_(
         const torch::Tensor& x_in, const torch::Tensor& ax_in,
         const torch::Tensor& v_context, const torch::Tensor& a_context,

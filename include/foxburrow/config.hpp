@@ -308,6 +308,16 @@ struct WanConfig {
     std::string fp8 = "auto";
 };
 
+// [ltx] — LTX-2.3 (video) family tunables.
+struct LtxConfig {
+    // Capture the resident DiT step into a CUDA graph and replay it each sampler
+    // step, cutting per-step kernel-launch overhead. Self-verifying (diffed
+    // against eager on first replay; disables itself on mismatch/capture failure)
+    // so it is safe to leave on. Applies only to the RESIDENT path (a streaming
+    // DiT stays eager). Default off. See LtxDiTImpl::forward_av_graphed.
+    bool cuda_graph = false;
+};
+
 // Scheduler weights — INI knobs surfacing the Scheduler scoring
 // formula's coefficients (per ARCHITECTURE.md §4 + COMPONENTS.md §K).
 // `[scheduler]` section of foxburrow.ini. (The legacy Σweight scoring knobs are
@@ -491,6 +501,7 @@ struct Config {
     VAEConfig        vae;
     AnimaConfig      anima;                 // [anima] section — Cosmos DiT family tunables
     WanConfig        wan;                   // [wan] section — Wan 2.2 video family tunables
+    LtxConfig        ltx;                    // [ltx] section — LTX-2.3 video family tunables
     std::vector<GpuConfig> gpus;            // one per [GPU-...] section
 };
 

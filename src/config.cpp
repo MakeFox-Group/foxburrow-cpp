@@ -704,6 +704,11 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.wan.fp8 = get_or<std::string>(*s, "fp8", c.wan.fp8);
     }
 
+    // [ltx] — LTX-2.3 (video) family tunables.
+    if (auto* s = find_section(ini, "ltx")) {
+        c.ltx.cuda_graph = get_or<bool>(*s, "cuda_graph", c.ltx.cuda_graph);
+    }
+
     if (auto* s = find_section(ini, "scheduler")) {
         // (legacy Σweight scoring knobs removed — placement is value()-argmax now)
         c.scheduler.metadata_ttl_seconds =

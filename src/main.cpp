@@ -576,6 +576,7 @@ int main(int argc, char** argv) {
         if (!ini.dirs.wan.empty())         wan_dirs.push_back(ini.dirs.wan.string());
         if (!ini.dirs.ltx.empty())       { ltx_dirs.push_back(ini.dirs.ltx.string());
                                            foxburrow::set_ltx_dir(ini.dirs.ltx); }
+        foxburrow::ltx_set_cuda_graph(ini.ltx.cuda_graph);
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
         if (!ini.dirs.bgremovers.empty())  bgremovers_dirs.push_back(ini.dirs.bgremovers.string());

@@ -334,6 +334,12 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
 void set_ltx_dir(const std::filesystem::path& p) { if (!p.empty()) g_ltx_dir = p; }
 std::filesystem::path ltx_dir() { return g_ltx_dir; }
 
+// [ltx] cuda_graph toggle — set once at startup from the INI (never mid-run), so
+// a plain bool read lock-free is fine.
+static bool g_ltx_cuda_graph = false;
+void ltx_set_cuda_graph(bool on) { g_ltx_cuda_graph = on; }
+bool ltx_cuda_graph_enabled() { return g_ltx_cuda_graph; }
+
 LtxPipeline::LtxPipeline(torch::Device device, c10::ScalarType inference_dtype)
     : device_(device), dtype_(inference_dtype) {}
 

@@ -194,6 +194,7 @@ add_library(foxburrow_core STATIC
     src/fbcache.cpp
     src/runtime_tuning.cpp
     src/nf4_kernel.cu
+    src/nvfp4_quant.cu
     src/rgb_to_nv12.cu
     src/sage/fused/fused.cu
     src/sage/qattn/sm89_qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.cu

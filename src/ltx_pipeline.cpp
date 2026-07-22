@@ -940,40 +940,30 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     };
     const std::size_t full_cost = cost_for(lh, lw);
 
-    // Load the VAE weights but DO NOT pre-evict for the full untiled decode:
-    // the DiT / connectors / text encoder are done with THIS job but are the
-    // FIRST things the NEXT job needs, so evicting them here forces a ~20 GiB
-    // cold reload at that job's opening stages -- brutal on a slow bus. Keep
-    // them resident and size the decode to what is free WITH them in place;
-    // evict (min-subset, coldest-first) only if even the floor tile will not
-    // fit. Passing 0 skips the activation reserve; the VAE weights still land.
-    // (This used to reserve full_cost up front -- evicting the whole card --
-    // then tile down to a fraction of it: pure over-eviction of warm models.)
-    auto vae = load_tae(0);
+    // The DiT, connectors and text encoder are ALL done with this job — the
+    // decode needs only the VAE. So reserve the FULL untiled decode working set
+    // up front and let the ledger evict those finished models (min-subset,
+    // coldest-first, keeping only tae_token_) to fund it. That hands the decode
+    // the whole card, so it runs in ONE untiled pass (what ComfyUI does at this
+    // resolution) instead of being throttled to tiny 8-latent tiles by weights
+    // it no longer needs. The small-tile path does 10x+ the VAE forwards + blend
+    // passes and is far slower than the reload it "saves" — and loads are pinned
+    // + cheap now anyway. Reading available_bytes() AFTER this reserve is
+    // deliberate: reading it before eviction sees a card still full of
+    // about-to-be-freed weights and mis-sizes the decode to the floor tile when
+    // 15+ GiB frees moments later.
+    auto vae = load_tae(full_cost);
 
-    std::size_t avail = vreg ? vreg->available_bytes() : 0;
+    const std::size_t avail = vreg ? vreg->available_bytes() : 0;
 
     torch::Tensor px;
     if (vreg && full_cost > avail) {
         // Report VAE_DECODE_TILED (not VAE_DECODE) when the decode actually tiled —
         // VRAM-driven, matching how SDXL/Anima distinguish the two in queue_stages.
         set_stage_kind(StageKind::VAE_DECODE_TILED);
-        // Largest tile whose own cost fits what is free RIGHT NOW, completed
-        // models still resident.
+        // Largest tile whose own cost fits what eviction actually left us.
         int64_t tile = 32;
         while (tile > 8 && cost_for(tile, tile) > avail) tile /= 2;
-        // Only if even the floor (8-latent) tile does not fit do we evict, and
-        // then min-subset for just that floor: reserve_for sheds the coldest
-        // completed models and only as many as this needs. Whatever survives
-        // stays warm for the next job.
-        if (cost_for(8, 8) > avail) {
-            const std::size_t floor_cost = cost_for(8, 8);
-            vreg->reserve_for(floor_cost, {tae_token_});
-            vreg->reclaim_pool_if_tight(floor_cost);
-            avail = vreg->available_bytes();
-            tile = 32;
-            while (tile > 8 && cost_for(tile, tile) > avail) tile /= 2;
-        }
         // Overlap has to track the tile rather than sit at a constant: the
         // search bottoms out at tile == 8, and a fixed overlap of 8 is then not
         // smaller than the tile, which trips decode_tiled's guard and kills the

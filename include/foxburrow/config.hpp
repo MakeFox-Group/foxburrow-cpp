@@ -393,15 +393,6 @@ struct GpuConfig {
     std::string uuid;                       // canonical "GPU-1a2b..." form
     std::string name;                       // human label (display only)
     bool enabled = true;
-    // Hard-pin the LTX component weights (DiT / Gemma / connectors / VAE)
-    // resident on this card: once loaded they are marked non-evictable, so the
-    // per-stage reserve_for never sheds them and the NEXT job reuses them warm
-    // instead of reloading ~20 GiB. ONLY safe on a card that can hold the whole
-    // LTX weight set (~22 GiB) alongside a tiled VAE-decode working set — i.e. a
-    // 32 GB+ card. A 16 GB card cannot fit the weights AND the decode, so
-    // pinning there would OOM with no escape (pinned weights can't be evicted).
-    // Default off; enable only on big dedicated LTX cards.
-    bool pin_ltx = false;
     GpuRole role = GpuRole::Mixed;
     // Model stems (e.g. "RealESRGAN_x2plus", "RMBG-2.0", "JTP_PILOT2") that
     // should NEVER be evicted from this card. ComponentManager + the caches

@@ -430,7 +430,7 @@ void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
         if (!e) { spdlog::warn("[ltx-conn] missing {}", key); ++missing; return; }
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
-        dst.data().copy_(f.materialize(key).to(dtype), true);
+        dst.data().copy_(f.materialize(key).to(dtype).pin_memory(), true);   // pinned H2D
         ++loaded;
     };
     // Same pinned-ring upload as the streaming loader — see load_block().
@@ -1077,7 +1077,7 @@ void LtxDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
         const auto tdt = at::isFloatingType(cpu.scalar_type()) ? dtype : cpu.scalar_type();
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(tdt)));
-        dst.data().copy_(cpu.to(tdt), /*non_blocking=*/true);
+        dst.data().copy_(cpu.to(tdt).pin_memory(), /*non_blocking=*/true);   // pinned H2D
         ++loaded;
     };
 

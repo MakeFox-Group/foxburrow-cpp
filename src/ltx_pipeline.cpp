@@ -330,25 +330,6 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
 void set_ltx_dir(const std::filesystem::path& p) { if (!p.empty()) g_ltx_dir = p; }
 std::filesystem::path ltx_dir() { return g_ltx_dir; }
 
-// CUDA device indices whose LTX weights are hard-pinned resident (never
-// evicted). Populated once at startup from [GPU-...] pin_ltx = true. Only ever
-// added to before any generation runs, so a plain set read lock-free is fine.
-static std::unordered_set<int> g_ltx_pin_devices;
-void ltx_set_pin_device(int dev, bool on) {
-    if (on) g_ltx_pin_devices.insert(dev);
-    else    g_ltx_pin_devices.erase(dev);
-}
-static bool ltx_device_pins(int dev) { return g_ltx_pin_devices.count(dev) > 0; }
-
-// Mark a freshly-loaded LTX component non-evictable when this card is a pinned
-// LTX card. Idempotent — re-pinning an already-pinned token is a no-op, so it is
-// safe to call every time a stage re-acquires a still-resident component.
-static void ltx_pin_if_configured(torch::Device dev, VRAMRegistry::Token token) {
-    if (token == VRAMRegistry::kInvalidToken) return;
-    if (!ltx_device_pins(dev.index())) return;
-    if (auto* reg = vram_registry_for(dev)) reg->pin(token, true);
-}
-
 LtxPipeline::LtxPipeline(torch::Device device, c10::ScalarType inference_dtype)
     : device_(device), dtype_(inference_dtype) {}
 
@@ -435,7 +416,6 @@ LtxTextEncoder& LtxPipeline::load_text() {
             /*family=*/"ltx");
         text_ = loaded.model;
         text_token_ = loaded.token;
-        ltx_pin_if_configured(device_, text_token_);
     }
     return text_;
 }
@@ -471,7 +451,6 @@ LtxConnector& LtxPipeline::load_conn() {
             /*family=*/"ltx");
         conn_ = loaded.model;
         conn_token_ = loaded.token;
-        ltx_pin_if_configured(device_, conn_token_);
     }
     return conn_;
 }
@@ -498,7 +477,6 @@ LtxConnector& LtxPipeline::load_audio_conn() {
             /*family=*/"ltx");
         aconn_ = loaded.model;
         aconn_token_ = loaded.token;
-        ltx_pin_if_configured(device_, aconn_token_);
     }
     return aconn_;
 }
@@ -594,7 +572,6 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             /*family=*/"ltx");
         dit_ = loaded.model;
         dit_token_ = loaded.token;
-        ltx_pin_if_configured(device_, dit_token_);
         dit_lora_key_ = key;
     }
     return dit_;
@@ -618,7 +595,6 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
             /*family=*/"ltx");
         ups_ = loaded.model;
         ups_token_ = loaded.token;
-        ltx_pin_if_configured(device_, ups_token_);
     }
     return ups_;
 }
@@ -649,7 +625,6 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
             /*family=*/"ltx");
         tae_ = loaded.model;
         tae_token_ = loaded.token;
-        ltx_pin_if_configured(device_, tae_token_);
     }
 
     // Now make room for the stage's own working set, pinning the weights we just

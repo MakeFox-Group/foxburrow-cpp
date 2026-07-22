@@ -224,7 +224,7 @@ void Gemma3EncoderImpl::load(SafetensorsFile& f, torch::Device device, c10::Scal
         auto cpu = f.materialize(key);
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
-        dst.data().copy_(cpu.to(dtype), /*non_blocking=*/true);
+        dst.data().copy_(cpu.to(dtype).pin_memory(), /*non_blocking=*/true);   // pinned H2D
         ++loaded;
     };
 

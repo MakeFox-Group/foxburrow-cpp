@@ -361,7 +361,10 @@ void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::Scalar
         if (!e) { spdlog::warn("[ltx-vae] missing {}", key); ++missing; return; }
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
-        dst.data().copy_(f.materialize(key).to(dtype), /*non_blocking=*/true);
+        // Page-locked source so the H2D is a real pinned DMA, not a pageable
+        // copy the driver silently double-buffers (measured ~0.25 GB/s pageable
+        // vs ~0.85 GB/s pinned across the WSL bus). The VAE reloads every decode.
+        dst.data().copy_(f.materialize(key).to(dtype).pin_memory(), /*non_blocking=*/true);
         ++loaded;
     };
     auto put_conv = [&](torch::nn::Conv3d& c, const std::string& base) {

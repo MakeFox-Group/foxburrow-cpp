@@ -814,6 +814,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         g.max_output_edge       = get_opt_int(s, "max_output_edge");
         g.overprovision_resident = get_opt_int(s, "overprovision_resident");
         g.overprovision_cold    = get_opt_int(s, "overprovision_cold");
+        g.pin_ltx               = get_or<bool>(s, "pin_ltx", g.pin_ltx);
         c.gpus.push_back(std::move(g));
     }
 

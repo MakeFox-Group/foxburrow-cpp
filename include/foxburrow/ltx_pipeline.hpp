@@ -122,6 +122,10 @@ torch::Tensor ltx_unpatchify(const torch::Tensor& tokens, int64_t T, int64_t h, 
 void set_ltx_dir(const std::filesystem::path& p);
 std::filesystem::path ltx_dir();
 
+// Register a CUDA device index whose LTX component weights should be hard-pinned
+// resident (never evicted). Driven at startup from [GPU-...] pin_ltx = true.
+void ltx_set_pin_device(int dev, bool on);
+
 // ---------------------------------------------------------------------------
 // LtxPipeline — the staged (production) LTX-2.3 path.
 //

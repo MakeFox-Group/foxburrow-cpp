@@ -330,6 +330,25 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
 void set_ltx_dir(const std::filesystem::path& p) { if (!p.empty()) g_ltx_dir = p; }
 std::filesystem::path ltx_dir() { return g_ltx_dir; }
 
+// CUDA device indices whose LTX weights are hard-pinned resident (never
+// evicted). Populated once at startup from [GPU-...] pin_ltx = true. Only ever
+// added to before any generation runs, so a plain set read lock-free is fine.
+static std::unordered_set<int> g_ltx_pin_devices;
+void ltx_set_pin_device(int dev, bool on) {
+    if (on) g_ltx_pin_devices.insert(dev);
+    else    g_ltx_pin_devices.erase(dev);
+}
+static bool ltx_device_pins(int dev) { return g_ltx_pin_devices.count(dev) > 0; }
+
+// Mark a freshly-loaded LTX component non-evictable when this card is a pinned
+// LTX card. Idempotent — re-pinning an already-pinned token is a no-op, so it is
+// safe to call every time a stage re-acquires a still-resident component.
+static void ltx_pin_if_configured(torch::Device dev, VRAMRegistry::Token token) {
+    if (token == VRAMRegistry::kInvalidToken) return;
+    if (!ltx_device_pins(dev.index())) return;
+    if (auto* reg = vram_registry_for(dev)) reg->pin(token, true);
+}
+
 LtxPipeline::LtxPipeline(torch::Device device, c10::ScalarType inference_dtype)
     : device_(device), dtype_(inference_dtype) {}
 
@@ -416,6 +435,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
             /*family=*/"ltx");
         text_ = loaded.model;
         text_token_ = loaded.token;
+        ltx_pin_if_configured(device_, text_token_);
     }
     return text_;
 }
@@ -451,6 +471,7 @@ LtxConnector& LtxPipeline::load_conn() {
             /*family=*/"ltx");
         conn_ = loaded.model;
         conn_token_ = loaded.token;
+        ltx_pin_if_configured(device_, conn_token_);
     }
     return conn_;
 }
@@ -477,6 +498,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
             /*family=*/"ltx");
         aconn_ = loaded.model;
         aconn_token_ = loaded.token;
+        ltx_pin_if_configured(device_, aconn_token_);
     }
     return aconn_;
 }
@@ -572,6 +594,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             /*family=*/"ltx");
         dit_ = loaded.model;
         dit_token_ = loaded.token;
+        ltx_pin_if_configured(device_, dit_token_);
         dit_lora_key_ = key;
     }
     return dit_;
@@ -595,6 +618,7 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
             /*family=*/"ltx");
         ups_ = loaded.model;
         ups_token_ = loaded.token;
+        ltx_pin_if_configured(device_, ups_token_);
     }
     return ups_;
 }
@@ -625,6 +649,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
             /*family=*/"ltx");
         tae_ = loaded.model;
         tae_token_ = loaded.token;
+        ltx_pin_if_configured(device_, tae_token_);
     }
 
     // Now make room for the stage's own working set, pinning the weights we just
@@ -940,26 +965,40 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     };
     const std::size_t full_cost = cost_for(lh, lw);
 
-    // State the whole stage requirement -- VAE weights plus the decode working
-    // set -- and let the ledger evict for it BEFORE anything is measured or
-    // loaded. Reading available_bytes() first sees a card that still holds the
-    // DiT, connectors and text encoder from earlier stages, i.e. memory that is
-    // about to be handed back: that mis-sized a decode to the 8-latent floor
-    // (budget 0.5 GiB) when eviction left 15 GiB free moments later, and an
-    // overlap of 8 against an 8 tile then failed decode_tiled's guard outright.
-    auto vae = load_tae(full_cost);
+    // Load the VAE weights but DO NOT pre-evict for the full untiled decode:
+    // the DiT / connectors / text encoder are done with THIS job but are the
+    // FIRST things the NEXT job needs, so evicting them here forces a ~20 GiB
+    // cold reload at that job's opening stages -- brutal on a slow bus. Keep
+    // them resident and size the decode to what is free WITH them in place;
+    // evict (min-subset, coldest-first) only if even the floor tile will not
+    // fit. Passing 0 skips the activation reserve; the VAE weights still land.
+    // (This used to reserve full_cost up front -- evicting the whole card --
+    // then tile down to a fraction of it: pure over-eviction of warm models.)
+    auto vae = load_tae(0);
 
-    // Measured only now, against the card the decode will actually run on.
-    const std::size_t avail = vreg ? vreg->available_bytes() : 0;
+    std::size_t avail = vreg ? vreg->available_bytes() : 0;
 
     torch::Tensor px;
     if (vreg && full_cost > avail) {
         // Report VAE_DECODE_TILED (not VAE_DECODE) when the decode actually tiled —
         // VRAM-driven, matching how SDXL/Anima distinguish the two in queue_stages.
         set_stage_kind(StageKind::VAE_DECODE_TILED);
-        // Largest tile whose own cost fits what eviction actually left us.
+        // Largest tile whose own cost fits what is free RIGHT NOW, completed
+        // models still resident.
         int64_t tile = 32;
         while (tile > 8 && cost_for(tile, tile) > avail) tile /= 2;
+        // Only if even the floor (8-latent) tile does not fit do we evict, and
+        // then min-subset for just that floor: reserve_for sheds the coldest
+        // completed models and only as many as this needs. Whatever survives
+        // stays warm for the next job.
+        if (cost_for(8, 8) > avail) {
+            const std::size_t floor_cost = cost_for(8, 8);
+            vreg->reserve_for(floor_cost, {tae_token_});
+            vreg->reclaim_pool_if_tight(floor_cost);
+            avail = vreg->available_bytes();
+            tile = 32;
+            while (tile > 8 && cost_for(tile, tile) > avail) tile /= 2;
+        }
         // Overlap has to track the tile rather than sit at a constant: the
         // search bottoms out at tile == 8, and a fixed overlap of 8 is then not
         // smaller than the tile, which trips decode_tiled's guard and kills the

@@ -726,6 +726,11 @@ int main(int argc, char** argv) {
             }
             devices.emplace_back(torch::Device(torch::kCUDA, i));
             per_gpu.push_back(*it->second);
+            if (it->second->pin_ltx) {
+                foxburrow::ltx_set_pin_device(i, true);
+                spdlog::info("device {} ({}): pin_ltx = true — LTX weights hard-pinned resident",
+                             i, uuid);
+            }
         }
         if (devices.empty()) {
             spdlog::error("no enabled GPUs from config — exiting");

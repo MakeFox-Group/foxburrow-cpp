@@ -50,7 +50,21 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
         if (g.defragging()) return false;
         if (auto* reg = foxburrow::vram_registry_for(g.device())) {
             const std::size_t cost = s.expected_vram_cost(g);
-            if (cost > 0 && cost > reg->reclaimable_bytes()) return false;
+            // STRUCTURAL feasibility ONLY: reject cold_infeasible when the stage
+            // cannot fit an EMPTY card — its cost exceeds the usable VRAM budget.
+            // "Fits but not right NOW" is a transient wait, NOT infeasibility:
+            // place() below gates stage execution on real available_bytes() and
+            // leaves a stage that doesn't fit yet POOLED, retrying the instant a
+            // card frees. reclaimable_bytes() (available + NON-pinned resident)
+            // was the wrong denominator here — it counted a RUNNING job's pinned
+            // resident weights as unavailable, so the next identical job read as
+            // cold_infeasible for the whole duration of the first (which the
+            // large resident LTX DiT made routine). budget_bytes() answers the
+            // right question: could this card EVER run it once idle? Everything
+            // else — including another job's currently-pinned weights, which free
+            // when it finishes — is reclaimable later, so it only defers.
+            const std::size_t cap = reg->budget_bytes();
+            if (cap > 0 && cost > 0 && cost > cap) return false;
         }
         return true;
     }

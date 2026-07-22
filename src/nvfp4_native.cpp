@@ -103,6 +103,17 @@ QuantNvfp4 dynamic_quant_bf16_to_nvfp4(const at::Tensor& x_bf16) {
     const int64_t K = x_bf16.size(-1);
     TORCH_CHECK(K % kBlock == 0, "nvfp4: K=", K, " must be a multiple of ", kBlock);
 
+    // Fused CUDA path: the whole per-element quant+pack in two passes over the
+    // activation instead of the ~10-op ATen chain that made NVFP4 slower than
+    // fp8. Returns the packed weights, the UNswizzled [M,NB] e4m3 block scale
+    // and the fp32 global scale; only the small block-scale swizzle stays in
+    // ATen (to_blocked), which is cheap relative to the [M,K] activation.
+    if (x_bf16.is_cuda() && x_bf16.scalar_type() == torch::kBFloat16) {
+        auto [packed, bs, global_scale] = quant_activation_cuda(x_bf16);
+        return { packed, to_blocked(bs), global_scale };
+    }
+
+    // Reference fallback (CPU / non-bf16): identical numerics via ATen ops.
     auto x = x_bf16.reshape({-1, K}).to(torch::kFloat32);
     const int64_t M = x.size(0), NB = K / kBlock;
 

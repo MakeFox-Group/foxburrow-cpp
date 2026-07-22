@@ -1,0 +1,189 @@
+// Fused NVFP4 activation quantisation.
+//
+// Replaces the ~10-op ATen chain in dynamic_quant_bf16_to_nvfp4 (upcast to
+// fp32, blockwise amax, global amax, two divisions, searchsorted-based e2m1
+// packing, e4m3 block-scale cast) with two passes over the activation. That
+// chain ran on EVERY quantised linear -- ~20 per LTX-DiT block x 48 blocks x
+// 8 steps ~= 7,700 times per video, each materialising several tensors 4x the
+// bf16 size -- and was the whole reason the NVFP4 checkpoint ran 2.2x SLOWER
+// than the fp8 one instead of faster. fp8's activation quant is a single fused
+// cast; this brings NVFP4's down to the same order.
+//
+// Numerically identical target to the reference (same e2m1 grid, same
+// round-half-down searchsorted semantics, same e4m3 block scale, same global
+// scale); the swizzle of the small [M,NB] block-scale tensor stays in ATen
+// (to_blocked) because it is cheap and already correct.
+//
+// Multi-arch: compiled for sm_89 and sm_120 (see CMAKE_CUDA_ARCHITECTURES),
+// though NVFP4 only runs where has_nvfp4_tensorcores() is true (Blackwell).
+
+#include <torch/types.h>
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+
+#include "foxburrow/nvfp4_native.hpp"
+
+namespace foxburrow::nvfp4 {
+
+namespace {
+
+constexpr int   kBlock    = 16;      // NVFP4 block size
+constexpr float kE2M1Max  = 6.0f;
+constexpr float kE4M3Max  = 448.0f;
+constexpr float kGlobalDen = kE2M1Max * kE4M3Max;   // 2688
+
+// e2m1 magnitude grid {0,.5,1,1.5,2,3,4,6}; the 7 midpoints between levels.
+// searchsorted(mid, mag, right=False) == count of midpoints strictly < mag,
+// which rounds a value sitting exactly on a midpoint DOWN — matched here with
+// a strict `<` so the packed output is bit-identical to the ATen path.
+__device__ __forceinline__ int e2m1_code(float mag) {
+    mag = fminf(fmaxf(mag, 0.0f), kE2M1Max);
+    int idx = 0;
+    idx += (0.25f < mag);
+    idx += (0.75f < mag);
+    idx += (1.25f < mag);
+    idx += (1.75f < mag);
+    idx += (2.50f < mag);
+    idx += (3.50f < mag);
+    idx += (5.00f < mag);
+    return idx;                       // 0..7
+}
+
+// Pass 1: per-16-element block amax, plus a global amax via atomicMax. amax is
+// non-negative, so the int reinterpretation preserves ordering.
+__global__ void blockamax_kernel(const __nv_bfloat16* __restrict__ x,
+                                 float* __restrict__ amax,
+                                 int* __restrict__ gmax_bits,
+                                 int64_t total_blocks, int64_t K) {
+    const int64_t bidx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (bidx >= total_blocks) return;
+    const int64_t base = bidx * kBlock;
+    float a = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kBlock; ++i)
+        a = fmaxf(a, fabsf(__bfloat162float(x[base + i])));
+    amax[bidx] = a;
+    // Warp-reduce before hitting the global atomic to cut contention.
+    for (int off = 16; off > 0; off >>= 1)
+        a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, off));
+    if ((threadIdx.x & 31) == 0)
+        atomicMax(gmax_bits, __float_as_int(a));
+    (void)K;
+}
+
+__global__ void global_scale_kernel(const int* __restrict__ gmax_bits,
+                                    float* __restrict__ global_scale) {
+    const float gmax = fmaxf(__int_as_float(*gmax_bits), 1e-12f);
+    *global_scale = gmax / kGlobalDen;
+}
+
+// Pass 2: one thread per OUTPUT byte (two adjacent columns, always in the same
+// 16-block since 16 is even). Computes the block's e4m3 scale, divides, rounds
+// to e2m1, packs HIGH nibble = even column / LOW = odd column, and — once per
+// block — writes the e4m3 block scale.
+__global__ void pack_kernel(const __nv_bfloat16* __restrict__ x,
+                            const float* __restrict__ amax,
+                            const float* __restrict__ global_scale,
+                            uint8_t* __restrict__ packed,
+                            __nv_fp8_storage_t* __restrict__ bs,
+                            int64_t M, int64_t K, int64_t NB) {
+    const int64_t tid = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    const int64_t Kh  = K >> 1;                 // output bytes per row
+    const int64_t total = M * Kh;
+    if (tid >= total) return;
+
+    const int64_t m = tid / Kh;
+    const int64_t j = tid - m * Kh;             // output-byte column, 0..K/2-1
+    const int64_t col_even = j << 1;            // input column 2j
+    const int64_t nb = col_even / kBlock;       // 2j and 2j+1 share a block
+
+    const float gs = *global_scale;
+    const float A  = amax[m * NB + nb];
+    // e4m3 block scale, exactly as the reference: cast the clamped ratio to
+    // e4m3, then read it back to float for the divisor (the rounding matters).
+    const float bs_val = fminf(A / kE2M1Max / gs, kE4M3Max);
+    const __nv_fp8_e4m3 bs_f8(bs_val);
+    const float bs_f = fmaxf(float(bs_f8), 1e-12f);
+    const float denom = gs * bs_f;
+
+    const int64_t xbase = m * K + col_even;
+    const float ve = __bfloat162float(x[xbase])     / denom;
+    const float vo = __bfloat162float(x[xbase + 1]) / denom;
+
+    auto nib = [](float v) -> int {
+        int code = e2m1_code(fabsf(v));
+        return (v < 0.0f) ? (code | 8) : code;
+    };
+    // HIGH nibble = even column, LOW = odd column — matches dequant_nvfp4_to_bf16.
+    packed[m * Kh + j] = (uint8_t)((nib(ve) << 4) | nib(vo));
+
+    // First byte of each block writes that block's scale (plain [M,NB] layout;
+    // the swizzle to the hardware's blocked layout is done in ATen).
+    if ((col_even % kBlock) == 0)
+        bs[m * NB + nb] = bs_f8.__x;
+}
+
+}  // namespace
+
+// Returns {packed [M,K/2] u8, block_scale [M,NB] e4m3 (UNswizzled), global_scale [1] f32}.
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+quant_activation_cuda(const at::Tensor& x_bf16) {
+    TORCH_CHECK(x_bf16.scalar_type() == torch::kBFloat16,
+                "quant_activation_cuda: input must be bf16");
+    const int64_t K = x_bf16.size(-1);
+    TORCH_CHECK(K % kBlock == 0, "quant_activation_cuda: K=", K,
+                " must be a multiple of ", kBlock);
+
+    auto x = x_bf16.reshape({-1, K}).contiguous();
+    const int64_t M  = x.size(0);
+    const int64_t NB = K / kBlock;
+    const auto dev = x.device();
+
+    // CRITICAL: raw <<<>>> launches go to the AMBIENT current device, not x's.
+    // Without this guard a job on cuda:1 launches on cuda:0 and reads x's
+    // pointer as a wild address — a single IMA bricks the daemon's context.
+    c10::cuda::CUDAGuard guard(dev);
+    auto stream = at::cuda::getCurrentCUDAStream(dev.index());
+
+    auto packed  = at::empty({M, K / 2}, at::TensorOptions().device(dev)
+                                             .dtype(torch::kUInt8));
+    auto bs      = at::empty({M, NB}, at::TensorOptions().device(dev)
+                                          .dtype(torch::kFloat8_e4m3fn));
+    auto amax    = at::empty({M, NB}, at::TensorOptions().device(dev)
+                                          .dtype(torch::kFloat32));
+    auto global_scale = at::empty({1}, at::TensorOptions().device(dev)
+                                           .dtype(torch::kFloat32));
+    auto gmax_bits = at::zeros({1}, at::TensorOptions().device(dev)
+                                        .dtype(torch::kInt32));
+
+    const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+    const int64_t total_blocks = M * NB;
+    const int threads = 256;
+
+    const int64_t blk1 = (total_blocks + threads - 1) / threads;
+    blockamax_kernel<<<blk1, threads, 0, stream.stream()>>>(
+        xp, amax.data_ptr<float>(), gmax_bits.data_ptr<int>(), total_blocks, K);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    global_scale_kernel<<<1, 1, 0, stream.stream()>>>(
+        gmax_bits.data_ptr<int>(), global_scale.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const int64_t total_bytes = M * (K / 2);
+    const int64_t blk2 = (total_bytes + threads - 1) / threads;
+    pack_kernel<<<blk2, threads, 0, stream.stream()>>>(
+        xp, amax.data_ptr<float>(), global_scale.data_ptr<float>(),
+        packed.data_ptr<uint8_t>(),
+        reinterpret_cast<__nv_fp8_storage_t*>(bs.data_ptr()),
+        M, K, NB);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return {packed, bs, global_scale};
+}
+
+}  // namespace foxburrow::nvfp4

@@ -474,6 +474,18 @@ LtxConnector& LtxPipeline::load_audio_conn() {
 }
 bool LtxPipeline::conn_loaded() const { return static_cast<bool>(conn_); }
 
+// Resident footprint of the 48 transformer blocks at their STORED dtype
+// (packed NVFP4 U8, fp8, or bf16) — what load_block allocates when not
+// streaming. Summed from the file header, so it reflects the real on-card cost
+// whichever quantisation the checkpoint uses.
+static std::size_t ltx_block_resident_bytes(SafetensorsFile& f) {
+    std::size_t total = 0;
+    for (const auto& k : f.keys())
+        if (k.find("transformer_blocks.") != std::string::npos)
+            if (auto e = f.get(k)) total += e->bytes;
+    return total;
+}
+
 LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     // A LoRA'd DiT is a DIFFERENT residency identity: the deltas are attached
     // at-output on the module, so reusing a resident DiT across different LoRA
@@ -498,7 +510,39 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
             /*evict_priority=*/1.0, df,
             [df, loras](LtxDiT& m, torch::Device dev, c10::ScalarType dt) {
-                m = LtxDiT(LtxDiTImpl::config_from(*df));
+                auto cfg = LtxDiTImpl::config_from(*df);
+                // Prefer RESIDENT — load all blocks on-card and skip per-step
+                // streaming (and its per-block pinned-copy churn) — but ONLY
+                // when the packed blocks plus a bounded SDPA activation reserve
+                // measurably fit in what is free right now. text/conn/tae/ups
+                // are already unloaded above, so `available` here is close to
+                // the whole card. Going resident when it does not fit would
+                // OOM the job, so this errs toward streaming. Packed NVFP4
+                // (~9.8 GiB) clears it on a 16 GiB card; fp8 (~13 GiB) does not
+                // and keeps streaming, unchanged.
+                const std::size_t block_bytes = ltx_block_resident_bytes(*df);
+                const std::size_t need =
+                    block_bytes + vram_coeff::kLtxDitResidentActReserve;
+                bool resident = false;
+                if (auto* reg = vram_registry_for(dev)) {
+                    // Actually free the space first: text/conn/tae were only
+                    // refcount-dropped above and stay cache-resident until
+                    // evicted, so available_bytes() must be read AFTER a
+                    // reserve_for or it understates what resident could use.
+                    // Safe with an empty keep-set here because this callback
+                    // only runs on a COLD load — there is no warm DiT to evict.
+                    reg->reserve_for(need, {});
+                    reg->reclaim_pool_if_tight(need);
+                    resident = reg->available_bytes() >= need;
+                }
+                cfg.stream_blocks = !resident;
+                spdlog::info("[ltx-dit] {} load: blocks {:.1f} GiB + {:.1f} GiB "
+                             "act reserve vs need {:.1f} GiB",
+                             resident ? "RESIDENT" : "STREAMING",
+                             block_bytes / 1073741824.0,
+                             vram_coeff::kLtxDitResidentActReserve / 1073741824.0,
+                             need / 1073741824.0);
+                m = LtxDiT(cfg);
                 m->load(*df, dev, dt);
                 for (const auto& [file, scale] : loras)
                     m->apply_lora(*file, scale, dev, dt);

@@ -2,6 +2,7 @@
 
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/nvfp4.hpp"
+#include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -449,11 +450,39 @@ void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
         // the file is mixed, block 0 is bf16 while block 10 is nvfp4 -- so the
         // dispatch is per tensor, never per file.
         //
+        // The packed bytes go to the GPU and — on Blackwell — stay packed for a
+        // native fp4 tensor-core GEMM. What crosses PCIe is 4 bits per weight,
+        // half of fp8's 8, so a streamed block is the CHEAPEST of the three to
+        // move; and the fp4 GEMM runs at fp4 rates. Dequantising to bf16 (the
+        // fallback below, for pre-Blackwell cards) does neither: it inflates the
+        // block 4x on the bus and drops to a bf16 GEMM, which is exactly what
+        // made this checkpoint 2.2x SLOWER than the fp8 one instead of faster.
+        if (e && se && se2 && e->dtype == "U8"
+            && foxburrow::nvfp4::has_nvfp4_tensorcores(device)) {
+            std::vector<int64_t> wsizes(e->shape.begin(), e->shape.end());
+            auto packed = at::empty(wsizes, at::TensorOptions()
+                                                .device(device).dtype(torch::kUInt8));
+            stage(packed, wk, torch::kUInt8);
+            // Block scale uploaded EXACTLY as stored (still swizzled + row-padded
+            // to a multiple of 128) — that is the layout the tensor cores read.
+            // Un-swizzling is only for the software dequant path below.
+            std::vector<int64_t> ssizes(se->shape.begin(), se->shape.end());
+            auto sc = at::empty(ssizes, at::TensorOptions()
+                                            .device(device).dtype(c10::kFloat8_e4m3fn));
+            stage(sc, P + base + ".weight_scale", c10::kFloat8_e4m3fn);
+            auto g2 = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32)
+                          .to(device);
+            l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++loaded;
+            if (l->bias.defined()) put(l->bias, P + base + ".bias");
+            return;
+        }
         // The packed bytes go to the GPU and the dequant runs there, so what
         // crosses PCIe is 4 bits per weight rather than the 16 it expands to.
-        // On the streaming path that makes the dev model CHEAPER to move per
-        // step than the fp8 distilled one, which is the opposite of what its
-        // parameter count suggests.
+        // Pre-Blackwell only: no fp4 tensor cores, so unpack to bf16 and use the
+        // ordinary GEMM.
         if (e && se && se2 && e->dtype == "U8") {
             const int64_t out_dim = static_cast<int64_t>(e->shape[0]);
             const int64_t in_dim  = static_cast<int64_t>(e->shape[1]) * 2;
@@ -817,11 +846,39 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
         // the file is mixed, block 0 is bf16 while block 10 is nvfp4 -- so the
         // dispatch is per tensor, never per file.
         //
+        // The packed bytes go to the GPU and — on Blackwell — stay packed for a
+        // native fp4 tensor-core GEMM. What crosses PCIe is 4 bits per weight,
+        // half of fp8's 8, so a streamed block is the CHEAPEST of the three to
+        // move; and the fp4 GEMM runs at fp4 rates. Dequantising to bf16 (the
+        // fallback below, for pre-Blackwell cards) does neither: it inflates the
+        // block 4x on the bus and drops to a bf16 GEMM, which is exactly what
+        // made this checkpoint 2.2x SLOWER than the fp8 one instead of faster.
+        if (e && se && se2 && e->dtype == "U8"
+            && foxburrow::nvfp4::has_nvfp4_tensorcores(device)) {
+            std::vector<int64_t> wsizes(e->shape.begin(), e->shape.end());
+            auto packed = at::empty(wsizes, at::TensorOptions()
+                                                .device(device).dtype(torch::kUInt8));
+            stage(packed, wk, torch::kUInt8);
+            // Block scale uploaded EXACTLY as stored (still swizzled + row-padded
+            // to a multiple of 128) — that is the layout the tensor cores read.
+            // Un-swizzling is only for the software dequant path below.
+            std::vector<int64_t> ssizes(se->shape.begin(), se->shape.end());
+            auto sc = at::empty(ssizes, at::TensorOptions()
+                                            .device(device).dtype(c10::kFloat8_e4m3fn));
+            stage(sc, P + base + ".weight_scale", c10::kFloat8_e4m3fn);
+            auto g2 = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32)
+                          .to(device);
+            l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++loaded;
+            if (l->bias.defined()) put(l->bias, P + base + ".bias");
+            return;
+        }
         // The packed bytes go to the GPU and the dequant runs there, so what
         // crosses PCIe is 4 bits per weight rather than the 16 it expands to.
-        // On the streaming path that makes the dev model CHEAPER to move per
-        // step than the fp8 distilled one, which is the opposite of what its
-        // parameter count suggests.
+        // Pre-Blackwell only: no fp4 tensor cores, so unpack to bf16 and use the
+        // ordinary GEMM.
         if (e && se && se2 && e->dtype == "U8") {
             const int64_t out_dim = static_cast<int64_t>(e->shape[0]);
             const int64_t in_dim  = static_cast<int64_t>(e->shape[1]) * 2;
@@ -963,9 +1020,19 @@ void LtxDiTImpl::free_block(int idx) {
         ltx_record_compute_stream(l->weight_scale);
         ltx_record_compute_stream(l->weight);
         ltx_record_compute_stream(l->bias);
+        // NVFP4 packed weights live in their own slots, off the bf16 `weight`.
+        // free_block must release them too or a streamed-out block keeps its
+        // 4-bit blob resident and nvfp4_gemm_ stays set against a freed weight.
+        ltx_record_compute_stream(l->weight_fp4);
+        ltx_record_compute_stream(l->weight_scale_blocked);
+        ltx_record_compute_stream(l->weight_scale_2);
         l->weight_fp8 = torch::Tensor();
         l->weight_scale = torch::Tensor();
+        l->weight_fp4 = torch::Tensor();
+        l->weight_scale_blocked = torch::Tensor();
+        l->weight_scale_2 = torch::Tensor();
         l->fp8_gemm_ = false;
+        l->nvfp4_gemm_ = false;
         l->weight.set_data(torch::empty({0}, l->weight.options()));
         if (l->bias.defined()) l->bias.set_data(torch::empty({0}, l->bias.options()));
     };

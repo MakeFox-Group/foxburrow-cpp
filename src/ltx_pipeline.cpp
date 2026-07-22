@@ -4,6 +4,7 @@
 
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/cost_model.hpp"
+#include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / LoraBakeScope — per-component LOAD_* timing rows
 #include "foxburrow/vram_registry.hpp"
 
 #include <unordered_set>
@@ -404,6 +405,11 @@ LtxTextEncoder& LtxPipeline::load_text() {
             payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
             /*evict_priority=*/1.0, gf,
             [gf, pf](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt) {
+                // Cold disk read + H2D of the Gemma text encoder — its own timed
+                // LOAD_TEXT_ENCODER row, named by the actual file so the queue log
+                // shows which encoder (nvfp4 vs fp8) this job used.
+                ComponentLoadScope _ls(StageKind::LOAD_TEXT_ENCODER,
+                                       gf->path().filename().string());
                 m = LtxTextEncoder();
                 m->load(*gf, *pf, dev, dt);
             },
@@ -543,7 +549,15 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                              vram_coeff::kLtxDitResidentActReserve / 1073741824.0,
                              need / 1073741824.0);
                 m = LtxDiT(cfg);
-                m->load(*df, dev, dt);
+                {
+                    // Cold DiT disk read + H2D — its own LOAD_DIT row named by the
+                    // checkpoint file. For a streamed DiT this is the resident head
+                    // (embeddings/projections/first block); the per-step block
+                    // streaming is not a one-shot load and is not timed here.
+                    ComponentLoadScope _ls(StageKind::LOAD_DIT,
+                                           df->path().filename().string());
+                    m->load(*df, dev, dt);
+                }
                 for (const auto& [file, scale] : loras)
                     m->apply_lora(*file, scale, dev, dt);
             },
@@ -594,6 +608,9 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
             payload, device_, dtype_, "ltx_tae", "LTX-VAE",
             /*evict_priority=*/0.5, tf,
             [tf](LtxVideoVAE& m, torch::Device dev, c10::ScalarType dt) {
+                // Cold VAE disk read + H2D — its own LOAD_VAE row named by the file.
+                ComponentLoadScope _ls(StageKind::LOAD_VAE,
+                                       tf->path().filename().string());
                 m = LtxVideoVAE();
                 m->load(*tf, dev, dt);
             },

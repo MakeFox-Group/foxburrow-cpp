@@ -365,10 +365,17 @@ void SchedulerDriver::loop() {
         };
         std::stable_sort(atomic_pending.begin(), atomic_pending.end(),
             [&](const std::shared_ptr<Job>& a, const std::shared_ptr<Job>& b) {
-                const auto ua = broker_instance().urgency(urgency_wait_ms(a), a->service_tier(), a->urgency_budget_ms());
-                const auto ub = broker_instance().urgency(urgency_wait_ms(b), b->service_tier(), b->urgency_budget_ms());
-                if (ua.force != ub.force) return ua.force;   // forced classes first
-                return ua.bonus_ms > ub.bonus_ms;            // then urgency descending
+                const double wa = urgency_wait_ms(a), wb = urgency_wait_ms(b);
+                const auto ua = broker_instance().urgency(wa, a->service_tier(), a->urgency_budget_ms());
+                const auto ub = broker_instance().urgency(wb, b->service_tier(), b->urgency_budget_ms());
+                if (ua.force != ub.force) return ua.force;        // forced classes first
+                if (ua.bonus_ms != ub.bonus_ms) return ua.bonus_ms > ub.bonus_ms;
+                // bonus_ms SATURATES at max the moment a job is forced, so every forced
+                // job ties here — which let a premium that just breached its 2 min budget
+                // leap a free job that had been starving far longer. Break the tie by real
+                // wait: the most over-budget job goes next. Without this the burrow does not
+                // take a long-starved job any more seriously than a freshly-forced one.
+                return wa > wb;
             });
         for (auto& j : atomic_pending) {
             auto decision = scheduler_.place(*j);

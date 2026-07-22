@@ -1311,6 +1311,10 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         case ModelKind::AnimaDiT:          kind_str = "anima/dit"; break;
         case ModelKind::AnimaVAE:          kind_str = "anima/vae"; break;
         case ModelKind::AnimaTextEncoder:  kind_str = "anima/qwen3-0.6b"; break;
+        case ModelKind::LtxDiT:            kind_str = "ltx/dit"; break;
+        case ModelKind::LtxTAE:            kind_str = "ltx/tae"; break;
+        case ModelKind::LtxTextEncoder:    kind_str = "ltx/gemma3-12b"; break;
+        case ModelKind::LtxTextProjection: kind_str = "ltx/text-proj"; break;
         case ModelKind::LoRA:
             kind_str = e->lora_arch.empty() ? "lora" : "lora/" + e->lora_arch;
             break;

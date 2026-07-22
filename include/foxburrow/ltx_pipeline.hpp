@@ -93,9 +93,20 @@ const std::vector<double>& ltx_distilled_sigmas();
 // starting at 0.85 — it is a refinement, not a re-generation.
 const std::vector<double>& ltx_refine_sigmas();
 
+// manual_8step_ladder: when true (the historical default) an 8-step job returns
+// the fixed ManualSigmas ladder the base distilled-1.1 checkpoint was trained on.
+// Set false to fall through to the LTXVScheduler formula even at 8 steps — the
+// schedule Sulphur's published workflow specifies. Selected per-job from
+// GenerateParams::scheduler, so it is a DB setting flip, not a rebuild.
 std::vector<double> ltx_sigmas(int steps, int64_t tokens,
                                double base_shift = 0.95, double max_shift = 2.05,
-                               bool stretch = true, double terminal = 0.1);
+                               bool stretch = true, double terminal = 0.1,
+                               bool manual_8step_ladder = true);
+
+// True when the scheduler string selects the LTXVScheduler formula ("ltxv" /
+// "ltxvscheduler", case-insensitive). Anything else — including the empty
+// string and the SDXL default "karras" — keeps the distilled manual ladder.
+bool ltx_scheduler_is_ltxv(const std::string& scheduler);
 
 // [B,T,C,h,w] latent -> [B, T*h*w, C] tokens, plus a [3, L] (t,h,w) position grid.
 struct LtxTokens {

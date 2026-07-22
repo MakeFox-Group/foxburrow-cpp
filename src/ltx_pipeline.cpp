@@ -21,6 +21,7 @@
 #include <stdexcept>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 
 namespace foxburrow {
@@ -144,12 +145,22 @@ const std::vector<double>& ltx_refine_sigmas() {
     return s;
 }
 
+bool ltx_scheduler_is_ltxv(const std::string& scheduler) {
+    std::string s;
+    s.reserve(scheduler.size());
+    for (char c : scheduler) s += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s == "ltxv" || s == "ltxvscheduler" || s == "ltxv_scheduler";
+}
+
 std::vector<double> ltx_sigmas(int steps, int64_t tokens,
                                double base_shift, double max_shift,
-                               bool stretch, double terminal) {
-    // The distilled checkpoint is an 8-step model with a fixed, published
-    // ladder. Resolution-dependent shift does not apply to it.
-    if (steps == 8) return ltx_distilled_sigmas();
+                               bool stretch, double terminal,
+                               bool manual_8step_ladder) {
+    // The base distilled checkpoint is an 8-step model with a fixed, published
+    // ladder; resolution-dependent shift does not apply to it. Sulphur ships a
+    // workflow that instead drives the 8-step model with the LTXVScheduler
+    // formula, so that path is selectable (manual_8step_ladder=false).
+    if (manual_8step_ladder && steps == 8) return ltx_distilled_sigmas();
 
     std::vector<double> s;
     s.reserve(static_cast<std::size_t>(steps) + 1);
@@ -729,7 +740,13 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
 
         const double gm = 1.0 - kGuideStrength;
 
-        const auto sig = ltx_sigmas(req.steps, geo.base_tokens());
+        const bool use_ltxv = ltx_scheduler_is_ltxv(req.scheduler);
+        spdlog::info("[ltx] schedule: {} ({} steps, scheduler='{}')",
+                     use_ltxv ? "ltxv-formula" : "distilled-manual",
+                     req.steps, req.scheduler);
+        const auto sig = ltx_sigmas(req.steps, geo.base_tokens(),
+                                    0.95, 2.05, true, 0.1,
+                                    /*manual_8step_ladder=*/!use_ltxv);
         for (int i = 0; i < req.steps; ++i) {
             const double s_i = sig[static_cast<std::size_t>(i)], s_n = sig[static_cast<std::size_t>(i) + 1];
             // Guide blends into the model INPUT and back onto the denoised

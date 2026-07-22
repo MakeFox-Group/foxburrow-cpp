@@ -43,6 +43,11 @@
 #include <string>
 #include <vector>
 
+// Forward-declared so the widely-included header doesn't pull in the full
+// <ATen/cuda/CUDAGraph.h>; LtxDiTImpl holds it via unique_ptr and its
+// destructor is already out-of-line (see ~LtxDiTImpl).
+namespace at { namespace cuda { struct CUDAGraph; } }
+
 namespace foxburrow {
 
 // Audio latent geometry, read from the dev checkpoint's own audio_vae config:
@@ -272,7 +277,26 @@ public:
     forward_av(const torch::Tensor& x, const torch::Tensor& ax,
                const torch::Tensor& v_context, const torch::Tensor& a_context,
                double sigma, const torch::Tensor& pos, double frame_rate,
-               int64_t cond_tokens = 0, double cond_sigma = 0.0);
+               int64_t cond_tokens = 0, double cond_sigma = 0.0,
+               // When defined, a [2] f32 GPU tensor {cond_sigma*1000, sigma*1000}
+               // is read INSTEAD of materialising the timesteps from the scalar
+               // args — the one op that made the forward un-capturable. Set only
+               // by the CUDA-graph path; empty everywhere else (eager).
+               const torch::Tensor& sigma_override = {});
+
+    // CUDA-graph-accelerated wrapper around forward_av for the RESIDENT path.
+    // Captures the 48-block loop once (per input shape) and replays it each
+    // sampler step, collapsing thousands of per-step kernel launches into one
+    // replay. Self-verifying: the first replay is diffed against an eager run and
+    // the graph is permanently disabled on any mismatch or capture failure, so a
+    // bad capture degrades to eager, never to a broken video. Falls back to eager
+    // for the streaming path, on input-shape change, or when the env toggle
+    // FOXBURROW_LTX_CUDA_GRAPH is unset.
+    std::pair<torch::Tensor, torch::Tensor>
+    forward_av_graphed(const torch::Tensor& x, const torch::Tensor& ax,
+                       const torch::Tensor& v_context, const torch::Tensor& a_context,
+                       double sigma, const torch::Tensor& pos, double frame_rate,
+                       int64_t cond_tokens, double cond_sigma);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
@@ -337,6 +361,21 @@ private:
     std::vector<LtxBlock> blocks_;
 
     double frame_rate_ = 25.0;           // set per forward; read by build_rope
+
+    // ---- CUDA-graph capture state for forward_av_graphed (opt-in, self-verifying) ----
+    std::unique_ptr<at::cuda::CUDAGraph> graph_;
+    bool graph_ready_    = false;        // captured AND verified against eager
+    bool graph_disabled_ = false;        // toggle off / capture threw / verify failed → eager forever
+    std::vector<int64_t> graph_x_shape_; // shape the graph was captured for (re-capture on change)
+    std::vector<int64_t> graph_ax_shape_;
+    torch::Tensor g_x_, g_ax_, g_sig_;   // static graph INPUTS — overwritten in-place before each replay
+    torch::Tensor g_v_out_, g_a_out_;    // captured graph OUTPUTS — read (and copied out) after each replay
+    // One-time setup + capture; returns false if capture/verify failed (→ disabled).
+    bool ltx_graph_try_capture_(const torch::Tensor& x, const torch::Tensor& ax,
+                                const torch::Tensor& v_context, const torch::Tensor& a_context,
+                                double sigma, const torch::Tensor& pos, double frame_rate,
+                                int64_t cond_tokens, double cond_sigma,
+                                const std::pair<torch::Tensor, torch::Tensor>& eager_ref);
 
     // Streaming source. The safetensors mapping stays alive for the pipeline's
     // lifetime, so blocks can be pulled per forward without re-opening.

@@ -865,10 +865,10 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             // One batched forward covering both branches when CFG is on.
             auto xb  = do_cfg ? torch::cat({x_in, x_in}, 0) : x_in;
             auto axb = do_cfg ? torch::cat({ax, ax}, 0)     : ax;
-            auto r = dit->forward_av(xb.to(dtype_), axb.to(dtype_), c, ac, s_i, tok.pos,
-                                     static_cast<double>(geo.fps),
-                                     g_base.defined() ? n_base : 0,
-                                     (1.0 - kGuideStrength) * s_i);
+            auto r = dit->forward_av_graphed(xb.to(dtype_), axb.to(dtype_), c, ac, s_i, tok.pos,
+                                             static_cast<double>(geo.fps),
+                                             g_base.defined() ? n_base : 0,
+                                             (1.0 - kGuideStrength) * s_i);
             auto v = r.first.to(torch::kFloat32);
             if (do_cfg) {
                 // Row 0 conditioned, row 1 unconditioned.

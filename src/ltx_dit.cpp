@@ -5,7 +5,9 @@
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include "foxburrow/dit_common.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
@@ -1225,7 +1227,8 @@ std::pair<torch::Tensor, torch::Tensor>
 LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
                        const torch::Tensor& v_context, const torch::Tensor& a_context,
                        double sigma, const torch::Tensor& pos, double frame_rate,
-                       int64_t cond_tokens, double cond_sigma) {
+                       int64_t cond_tokens, double cond_sigma,
+                       const torch::Tensor& sigma_override) {
     frame_rate_ = frame_rate;
     const auto dt = x_in.scalar_type();
     const int64_t B = x_in.size(0);
@@ -1237,10 +1240,23 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     // lives there); audio sees the plain sigma.
     const bool i2v = cond_tokens > 0;
     auto topts = torch::TensorOptions().dtype(torch::kFloat32).device(x.device());
-    auto tvals = i2v ? torch::tensor({static_cast<float>(cond_sigma * 1000.0),
-                                      static_cast<float>(sigma * 1000.0)}, topts)
-                     : torch::full({1}, static_cast<float>(sigma * 1000.0), topts);
-    auto t1 = torch::full({1}, static_cast<float>(sigma * 1000.0), topts);
+    // tvals/t1/tmax normally materialise from the double args. The CUDA-graph path
+    // passes a static [2] buffer {cond_sigma*1000, sigma*1000} instead, overwritten
+    // before each replay, so no per-step host->device tensor is created INSIDE the
+    // captured region — the single op that made this forward un-capturable.
+    torch::Tensor tvals, t1, tmax;
+    if (sigma_override.defined()) {
+        const auto& so = sigma_override;                 // [2]
+        tvals = i2v ? so : so.narrow(0, 1, 1);
+        t1    = so.narrow(0, 1, 1);
+        tmax  = so.narrow(0, 1, 1).expand({B}).contiguous();
+    } else {
+        tvals = i2v ? torch::tensor({static_cast<float>(cond_sigma * 1000.0),
+                                     static_cast<float>(sigma * 1000.0)}, topts)
+                    : torch::full({1}, static_cast<float>(sigma * 1000.0), topts);
+        t1    = torch::full({1}, static_cast<float>(sigma * 1000.0), topts);
+        tmax  = torch::full({B}, static_cast<float>(sigma * 1000.0), topts);
+    }
 
     auto emb = ts_lin2->forward(torch::silu(ts_lin1->forward(
                    sinusoidal_timestep_embedding(tvals, 256).to(dt))));
@@ -1252,7 +1268,6 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
                        .expand({B, -1, -1}).contiguous();
     auto emb_ts  = emb.unsqueeze(0).expand({B, -1, -1}).contiguous();
 
-    auto tmax = torch::full({B}, static_cast<float>(sigma * 1000.0), topts);
     auto pemb = pts_lin2->forward(torch::silu(pts_lin1->forward(
                     sinusoidal_timestep_embedding(tmax, 256).to(dt))));
     auto prompt_ts = prompt_adaln_lin->forward(torch::silu(pemb)).unsqueeze(1);
@@ -1329,6 +1344,141 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     auto a_out = a_proj_out->forward(an);
 
     return {v_out, a_out};
+}
+
+// ---- CUDA-graph capture for the resident forward_av (opt-in, self-verifying) --
+namespace {
+bool ltx_cuda_graph_enabled() {
+    if (const char* e = std::getenv("FOXBURROW_LTX_CUDA_GRAPH"))
+        return e[0] == '1' && e[1] == '\0';
+    return false;
+}
+}  // namespace
+
+bool LtxDiTImpl::ltx_graph_try_capture_(
+        const torch::Tensor& x_in, const torch::Tensor& ax_in,
+        const torch::Tensor& v_context, const torch::Tensor& a_context,
+        double sigma, const torch::Tensor& pos, double frame_rate,
+        int64_t cond_tokens, double cond_sigma,
+        const std::pair<torch::Tensor, torch::Tensor>& eager_ref) {
+    torch::NoGradGuard ng;
+    const auto dev = x_in.device();
+    try {
+        c10::cuda::CUDAGuard dguard(dev.index());
+
+        // Static I/O the graph reads/writes at FIXED addresses across replays.
+        g_x_   = torch::empty_like(x_in);
+        g_ax_  = torch::empty_like(ax_in);
+        g_sig_ = torch::empty({2}, torch::TensorOptions()
+                                       .dtype(torch::kFloat32).device(dev));
+        auto set_sig = [&]() {
+            float sv[2] = { static_cast<float>(cond_sigma * 1000.0),
+                            static_cast<float>(sigma * 1000.0) };
+            g_sig_.copy_(torch::from_blob(sv, {2}, torch::kFloat32),
+                         /*non_blocking=*/false);
+        };
+        g_x_.copy_(x_in);
+        g_ax_.copy_(ax_in);
+        set_sig();
+
+        // Flush ALL default-stream work (context/pos, the eager reference) before
+        // capturing on a side stream, so the graph reads fully-materialised inputs.
+        at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
+
+        // Capture requires a non-default stream; the allocator also keys its
+        // graph-private memory pool off the capturing stream.
+        auto stream = at::cuda::getStreamFromPool(/*isHighPriority=*/false, dev.index());
+        at::cuda::CUDAStreamGuard sguard(stream);
+
+        // Warm up so the caching allocator, cuDNN autotune, and the ONE-SHOT nvfp4
+        // native-vs-dequant verify all run BEFORE capture — capture forbids the
+        // syncs/first-touch allocations they perform.
+        for (int w = 0; w < 3; ++w) {
+            auto warm = forward_av(g_x_, g_ax_, v_context, a_context, sigma, pos,
+                                   frame_rate, cond_tokens, cond_sigma, g_sig_);
+            (void)warm;
+        }
+        stream.synchronize();
+
+        graph_ = std::make_unique<at::cuda::CUDAGraph>();
+        graph_->capture_begin();
+        auto cap = forward_av(g_x_, g_ax_, v_context, a_context, sigma, pos,
+                              frame_rate, cond_tokens, cond_sigma, g_sig_);
+        graph_->capture_end();
+        g_v_out_ = cap.first;
+        g_a_out_ = cap.second;
+        stream.synchronize();
+
+        // Replay once and diff against the eager result for THIS step.
+        graph_->replay();
+        stream.synchronize();
+
+        auto ev = eager_ref.first.to(torch::kFloat32);
+        auto gv = g_v_out_.to(torch::kFloat32);
+        const double diff = (gv - ev).abs().max().item<double>();
+        const double refm = ev.abs().max().item<double>();
+        const double tol  = 1e-2 * std::max(1.0, refm);
+        if (!std::isfinite(diff) || diff > tol) {
+            spdlog::warn("[ltx-dit] CUDA-graph verify FAILED (max|delta|={:.4g} > tol {:.4g}) "
+                         "-- disabling graph, staying eager.", diff, tol);
+            graph_.reset();
+            return false;
+        }
+        spdlog::info("[ltx-dit] CUDA graph captured + verified (max|delta|={:.4g}); "
+                     "replaying the {}-block DiT step from one launch.",
+                     diff, cfg_.num_layers);
+        return true;
+    } catch (const std::exception& e) {
+        spdlog::warn("[ltx-dit] CUDA-graph capture threw ({}) -- staying eager.", e.what());
+        graph_.reset();
+        return false;
+    }
+}
+
+std::pair<torch::Tensor, torch::Tensor>
+LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& ax_in,
+                               const torch::Tensor& v_context, const torch::Tensor& a_context,
+                               double sigma, const torch::Tensor& pos, double frame_rate,
+                               int64_t cond_tokens, double cond_sigma) {
+    // Streaming does per-step H2D + alloc/free → never capturable. Also bail if the
+    // toggle is off or a prior attempt permanently disabled the graph.
+    if (graph_disabled_ || cfg_.stream_blocks || !ltx_cuda_graph_enabled())
+        return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate,
+                          cond_tokens, cond_sigma);
+
+    const auto xs  = x_in.sizes().vec();
+    const auto axs = ax_in.sizes().vec();
+    if (graph_ready_ && (xs != graph_x_shape_ || axs != graph_ax_shape_)) {
+        graph_ready_ = false;              // resolution / CFG batch changed → recapture
+        graph_.reset();
+    }
+
+    if (!graph_ready_) {
+        auto eager = forward_av(x_in, ax_in, v_context, a_context, sigma, pos,
+                                frame_rate, cond_tokens, cond_sigma);
+        if (!ltx_graph_try_capture_(x_in, ax_in, v_context, a_context, sigma, pos,
+                                    frame_rate, cond_tokens, cond_sigma, eager)) {
+            graph_disabled_ = true;
+            return eager;
+        }
+        graph_ready_    = true;
+        graph_x_shape_  = xs;
+        graph_ax_shape_ = axs;
+        return eager;                      // step 0 returns the verified eager result
+    }
+
+    // Steady state: overwrite inputs in place, replay, return COPIES (the captured
+    // output buffers are clobbered by the next replay).
+    c10::cuda::CUDAGuard dguard(x_in.device().index());
+    g_x_.copy_(x_in,  /*non_blocking=*/true);
+    g_ax_.copy_(ax_in, /*non_blocking=*/true);
+    {
+        float sv[2] = { static_cast<float>(cond_sigma * 1000.0),
+                        static_cast<float>(sigma * 1000.0) };
+        g_sig_.copy_(torch::from_blob(sv, {2}, torch::kFloat32), /*non_blocking=*/false);
+    }
+    graph_->replay();
+    return { g_v_out_.clone(), g_a_out_.clone() };
 }
 
 int LtxDiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device,

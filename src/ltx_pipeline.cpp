@@ -1,5 +1,6 @@
 #include "foxburrow/ltx_pipeline.hpp"
 
+#include "foxburrow/oom_recovery.hpp"   // is_cuda_oom (tiled-VAE shrink-on-OOM)
 #include "foxburrow/video_encoder.hpp"
 
 #include "foxburrow/component_id.hpp"
@@ -978,22 +979,39 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
         // Report VAE_DECODE_TILED (not VAE_DECODE) when the decode actually tiled —
         // VRAM-driven, matching how SDXL/Anima distinguish the two in queue_stages.
         set_stage_kind(StageKind::VAE_DECODE_TILED);
-        // Largest tile whose own cost fits what eviction actually left us.
+        // We only reach here AFTER the full_cost reserve above has evicted every
+        // finished model — eviction is ALWAYS preferred over tiling (a reload is far
+        // cheaper than the extra VAE forwards + blends a small tile costs). Now make
+        // the decode NEVER OOM: pick the largest tile whose modeled cost fits what
+        // eviction left, then — if it still OOMs because the cost model under-counts
+        // the tail — free the failed pass and retry at a smaller tile, all the way
+        // down to a 2-latent floor (overlap 1, step 1). The per-tile working set
+        // shrinks with the tile, so a small enough tile always fits.
         int64_t tile = 32;
-        while (tile > 8 && cost_for(tile, tile) > avail) tile /= 2;
-        // Overlap has to track the tile rather than sit at a constant: the
-        // search bottoms out at tile == 8, and a fixed overlap of 8 is then not
-        // smaller than the tile, which trips decode_tiled's guard and kills the
-        // job. A quarter keeps the feather ratio the 32 case was tuned at, and
-        // leaves step == 0.75 * tile so progress is always positive.
-        const int64_t overlap = std::max<int64_t>(1, tile / 4);
-        spdlog::info("[ltx] tiled VAE decode: {} latent tile, {} overlap "
-                     "(need {:.1f} GiB > {:.1f} GiB free)",
-                     tile, overlap, full_cost / 1073741824.0, avail / 1073741824.0);
-        StagePeakMeter::Probe probe(vreg->peaks(),
-                                    StagePeakMeter::Key{"ltx:vae_decode",
-                                                        hash_shape({px_frames, tile, tile})});
-        px = vae->decode_tiled(z, tile, overlap);
+        while (tile > 2 && cost_for(tile, tile) > avail) tile /= 2;
+        while (true) {
+            // Overlap tracks the tile (never >= it, or decode_tiled's guard trips):
+            // a quarter keeps the feather ratio the 32 case was tuned at; the 2-latent
+            // floor uses overlap 1 (step 1).
+            const int64_t overlap = std::max<int64_t>(1, tile / 4);
+            spdlog::info("[ltx] tiled VAE decode: {} latent tile, {} overlap "
+                         "(untiled needs {:.1f} GiB, {:.1f} GiB free)",
+                         tile, overlap, full_cost / 1073741824.0, avail / 1073741824.0);
+            try {
+                StagePeakMeter::Probe probe(vreg->peaks(),
+                                            StagePeakMeter::Key{"ltx:vae_decode",
+                                                                hash_shape({px_frames, tile, tile})});
+                px = vae->decode_tiled(z, tile, overlap);
+                break;
+            } catch (const std::exception& e) {
+                if (tile <= 2 || !foxburrow::is_cuda_oom(e)) throw;
+                const int64_t smaller = tile / 2;
+                spdlog::warn("[ltx] tiled VAE decode OOM at {} latent tile — freeing "
+                             "and retrying at {}", tile, smaller);
+                release_free_vram();   // drop the failed pass's fragments before retry
+                tile = smaller;
+            }
+        }
     } else {
         std::optional<StagePeakMeter::Probe> probe;
         if (vreg)

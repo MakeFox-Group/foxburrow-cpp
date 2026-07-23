@@ -530,10 +530,22 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                                   : SafetensorsFile::open(g_ltx_dir / kDitFile);
         auto loras = req.resolved_loras;
         const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_dit" + key);
+
+        // Activation the DiT will actually need at THIS job's geometry (tokens × ~200 KiB — the
+        // same calibration as kLtxDitGateBpp / ltx_dit_activation_bytes). The resident-vs-stream
+        // decision below MUST reserve THIS, not a fixed constant: a 10 s 960×960 clip is ~29k
+        // tokens ≈ 5.9 GiB of activation, so loading all 48 blocks resident (~9.2 GiB) would leave
+        // no room for it and OOM — the exact failure we hit. Floored at kLtxDitResidentActReserve
+        // so a short/small clip keeps the original safe margin and still loads resident when it fits.
+        const auto dit_geo = geometry_for(req);
+        const std::size_t job_act_bytes = std::max<std::size_t>(
+            static_cast<std::size_t>(dit_geo.tokens()) * 200ull * 1024ull + 64ull * 1024 * 1024,
+            vram_coeff::kLtxDitResidentActReserve);
+
         auto loaded = ltx_dit_cache().get(
             payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
             /*evict_priority=*/1.0, df,
-            [df, loras, keep_vae](LtxDiT& m, torch::Device dev, c10::ScalarType dt) {
+            [df, loras, keep_vae, job_act_bytes](LtxDiT& m, torch::Device dev, c10::ScalarType dt) {
                 auto cfg = LtxDiTImpl::config_from(*df);
                 // Prefer RESIDENT — load all blocks on-card and skip per-step
                 // streaming (and its per-block pinned-copy churn) — but ONLY
@@ -545,8 +557,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 // (~9.8 GiB) clears it on a 16 GiB card; fp8 (~13 GiB) does not
                 // and keeps streaming, unchanged.
                 const std::size_t block_bytes = ltx_block_resident_bytes(*df);
-                const std::size_t need =
-                    block_bytes + vram_coeff::kLtxDitResidentActReserve;
+                const std::size_t need = block_bytes + job_act_bytes;
                 bool resident = false;
                 if (auto* reg = vram_registry_for(dev)) {
                     // Actually free the space first: text/conn/tae were only
@@ -563,10 +574,10 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 }
                 cfg.stream_blocks = !resident;
                 spdlog::info("[ltx-dit] {} load: blocks {:.1f} GiB + {:.1f} GiB "
-                             "act reserve vs need {:.1f} GiB",
+                             "job act reserve vs need {:.1f} GiB",
                              resident ? "RESIDENT" : "STREAMING",
                              block_bytes / 1073741824.0,
-                             vram_coeff::kLtxDitResidentActReserve / 1073741824.0,
+                             job_act_bytes / 1073741824.0,
                              need / 1073741824.0);
                 m = LtxDiT(cfg);
                 {

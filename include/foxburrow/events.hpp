@@ -97,6 +97,14 @@ inline ErrorClass classify_error(const std::string& s) {
      || s.find("CUDA out of memory") != std::string::npos
      || s.find("ALLOC_FAILED") != std::string::npos
      || s.find("alloc failed") != std::string::npos)       return ErrorClass::OutOfMemoryHard;
+    // A placement CAPACITY reject ("won't fit on cuda:N (resolution too large for this GPU)"):
+    // this stage does not fit on ANY card of THIS burrow, but a roomier burrow (e.g. a 32 GiB
+    // card) may host it. It is a capacity condition, NOT a permanent bad-input error — so classify
+    // it OutOfMemoryHard (cap-exempt re-queue → the bot re-routes to another burrow), NOT
+    // ParamInvalid. MUST precede the "cuda" catch-all below, since the reject text names "cuda:N"
+    // and would otherwise be mis-read as a fatal device/param error and terminalized here.
+    if (s.find("won't fit on cuda") != std::string::npos
+     || s.find("resolution too large") != std::string::npos) return ErrorClass::OutOfMemoryHard;
     // Deterministic "the named model can't be resolved" — terminal. Covers
     // the dispatcher's resolve throws: "unknown checkpoint: X",
     // "unknown lora: X", "lora failed: X", and the bundle-resolve misses

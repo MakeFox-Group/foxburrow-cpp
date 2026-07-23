@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace foxburrow {
 
@@ -46,8 +47,17 @@ int64_t sample_token(torch::Tensor logits, double temperature, double top_p,
     if (rep_penalty != 1.0 && !ctx.empty()) {
         auto acc = logits.accessor<float, 1>();
         const int64_t V = logits.size(0);
+        // Penalize each token value ONCE, not once per occurrence. HF's
+        // RepetitionPenaltyLogitsProcessor gathers/scatters so a token repeated K
+        // times is still divided by `penalty` a single time. Applying it per
+        // occurrence divides by penalty^K, which over a long context crushes
+        // high-frequency tokens (spaces, common words) into impossibility —
+        // dropping spaces ("furwith") and spiraling into degenerate repetition.
+        std::unordered_set<int64_t> seen;
+        seen.reserve(ctx.size());
         for (int64_t id : ctx) {
             if (id < 0 || id >= V) continue;
+            if (!seen.insert(id).second) continue;
             float& l = acc[id];
             l = (l > 0.f) ? (float)(l / rep_penalty) : (float)(l * rep_penalty);
         }

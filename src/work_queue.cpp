@@ -38,6 +38,8 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
     JobKind kind;
     ModelRef primary;
     bool refloated = false;   // true => fresh re-submit DROPPED, live job preserved (no install, no publish)
+    bool redeliver_done = false;   // true => existing job already Done w/ cached result; re-deliver it, no re-run
+    std::size_t done_bytes = 0;
     {
         std::lock_guard lk(mu_);
         id      = job->id();
@@ -72,14 +74,30 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
             // for this id is still LIVE (non-terminal), drop the fresh job and keep the original intact,
             // regardless of whether it has decomposed yet. (A terminal id falls through to a normal
             // install — true id-reuse after completion is still allowed.)
-            if (live)
+            if (live) {
                 refloated = true;
+            }
+            else if (st == JobState::Done && ex->second->result().bytes.size() > 0) {
+                // RESULT-STILL-CACHED RE-DELIVERY: the bot lost the original result_ready (its WS
+                // was torn down by a restart just as this job finished) and re-submitted the same
+                // id. The result is still on the (not-yet-reaped) Done job, so don't re-run it —
+                // re-deliver the cached result to the reclaiming session, which register_submitter
+                // already re-pointed. Drop the fresh job like a refloat; re-publish JobDone below.
+                refloated      = true;
+                redeliver_done = true;
+                done_bytes     = ex->second->result().bytes.size();
+            }
         }
         if (!refloated)
             jobs_[id] = std::move(job);   // true first-submit, or post-terminal id reuse: unchanged
     }
-    if (refloated)
+    if (redeliver_done) {
+        spdlog::info("[reclaim] job {} re-submit: re-delivering cached result ({} bytes), no re-run", id, done_bytes);
+        if (bus_) bus_->publish(JobDone{id, done_bytes});
+    }
+    else if (refloated) {
         spdlog::info("[reclaim] job {} re-submit preserved live decomposed DAG (fresh job dropped)", id);
+    }
     if (bus_ && !refloated) {
         bus_->publish(JobSubmitted{id, static_cast<int>(kind)});
         // Demand signal — every submission counts as 1.0 request for

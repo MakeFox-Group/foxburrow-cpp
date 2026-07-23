@@ -94,6 +94,7 @@ SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
         }
     }
     accept_pins_.assign(runners_.size(), 0);   // §B2 per-GPU accept-counter (driver-loop-only access)
+    active_job_.assign(runners_.size(), JobId{});   // one active generation job per GPU (serialization)
     // §S.2 stage-pool-exec: the whole-DAG ACCEPT gate over the real feasibility predicate.
     // num_gpus = runner count; stages_of returns the job's WHOLE DAG.
     // The old F2 re-float bond is subsumed by the per-tick place()-over-all_claimable() residency
@@ -559,6 +560,19 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
     }
 
+    // Release a GPU's active-job hold once that job is terminal or gone (its whole
+    // pipeline is finished/failed/cancelled), so the next accepted job can take the
+    // card. This is the ONLY place active_job_ is cleared — a card stays owned by its
+    // job across the gaps between its stages (incl. while the job runs a CPU prep),
+    // which is exactly what prevents another job from interleaving onto a busy card.
+    for (std::size_t g = 0; g < active_job_.size(); ++g) {
+        if (active_job_[g].empty()) continue;
+        auto pj = wq.get_job(active_job_[g]);
+        if (!pj || pj->state() == JobState::Done || pj->state() == JobState::Failed
+                || pj->state() == JobState::Cancelled)
+            active_job_[g].clear();
+    }
+
     // Re-float stages returned to Ready by WorkQueue::requeue_stage (unrecoverable OOM
     // on one card). try_claim already moved their pool entry Pooled->Claimed, and
     // all_claimable() lists only Pooled, so without this they are invisible to the
@@ -681,7 +695,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             continue;
         }
         const int g = pl->gpu_index;
+        // OVERCOMMIT GATE — one active job per GPU: if this card is already committed
+        // to a DIFFERENT job's pipeline, leave this stage Pooled. It re-evaluates next
+        // tick and claims once the owning job goes terminal (active_job_ cleared at the
+        // top of the tick). Extra accepted jobs therefore WAIT here — they never load
+        // weights or run denoise on a card another job is mid-pipeline on, which on a
+        // tight card would OOM both. The card is claimed for this job on first dispatch.
+        if (g >= 0 && g < static_cast<int>(active_job_.size())
+            && !active_job_[g].empty() && active_job_[g] != ps.job_id)
+            continue;
         if (ready_pool_.try_claim(ps.stage->id(), ps.enqueued_epoch, g)) {
+            if (g >= 0 && g < static_cast<int>(active_job_.size()))
+                active_job_[g] = ps.job_id;   // this GPU is now this job's until it terminates
             if (auto cj = wq.get_job(ps.job_id)) {                      // soft -> hard at first CLAIM
                 const int h = cj->home_gpu();
                 if (cj->firm_pin() && h >= 0 && h < static_cast<int>(accept_pins_.size()))

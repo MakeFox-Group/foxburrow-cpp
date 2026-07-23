@@ -85,6 +85,14 @@ private:
     // (a denoise isn't pooled until its head completes), but this is bumped at ACCEPT itself — no gap.
     // Driver-loop-only access (ACCEPT / CLAIM / terminal-reconcile / gpu_load all run on that thread).
     std::vector<int>         accept_pins_;
+    // ONE ACTIVE GENERATION JOB PER GPU. A GPU runs stages from exactly one job's
+    // pipeline at a time; a card holds its active job's id until that job goes
+    // terminal, and no other job's GPU stage may claim it meanwhile. This is what
+    // makes overcommit "wait, don't touch the card": extra accepted jobs stay
+    // pooled (and may warm RAM via a CPU prep) instead of interleaving their loads/
+    // denoise onto a busy card — which on a tight card OOMs both. Empty = free.
+    // Driver-loop-only access (same thread as accept_pins_).
+    std::vector<JobId>       active_job_;
     BondLedger               bond_ledger_;
     TailDrainGrouper         tail_grouper_;
     std::unique_ptr<FeasibilityPredicate> feasibility_;

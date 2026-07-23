@@ -1068,8 +1068,15 @@ void VRAMRegistry::set_budget(std::size_t free_post_bytes,
     // non-pool overhead (cuBLAS/cuDNN handle scratch) is absorbed by the safety
     // margin — raise it from 0 if real driver OOMs ever appear at the fence.
     if (total > 0 && budget_bytes_ > 0) {
-        const double fraction = static_cast<double>(budget_bytes_)
-                              / static_cast<double>(total);
+        // Clamp to [0,1]. setMemoryFraction REQUIRES a fraction ≤ 1.0 (it throws
+        // otherwise). budget_bytes_ can exceed `total` here: reanchor_budget anchors to
+        // driver-free + our pool, and the driver's physical total (the basis for
+        // cudaMemGetInfo free) can read slightly higher than total_vram(), so the anchor
+        // overshoots card_total by a few hundred MiB when the card is mostly free. The
+        // fence is only a backstop (ledger admission is the primary guard), so capping at
+        // 1.0 — "the allocator may use the whole card" — is the correct, safe ceiling.
+        const double fraction = std::min(
+            1.0, static_cast<double>(budget_bytes_) / static_cast<double>(total));
         // The fence is a BACKSTOP, never load-bearing — the ledger admission
         // math is the primary guard. So it must NEVER take the daemon down: if
         // the allocator can't accept the fraction here (e.g. it hasn't been

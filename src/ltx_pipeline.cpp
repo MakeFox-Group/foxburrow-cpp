@@ -998,8 +998,16 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
         // the tail — free the failed pass and retry at a smaller tile, all the way
         // down to a 2-latent floor (overlap 1, step 1). The per-tile working set
         // shrinks with the tile, so a small enough tile always fits.
-        int64_t tile = 32;
-        while (tile > 2 && cost_for(tile, tile) > avail) tile /= 2;
+        // Largest square tile (latent units) whose modeled cost fits what eviction left,
+        // capped at the actual latent extent (no point tiling larger than the image). Step
+        // DOWN by 2 rather than halving, so we use the headroom instead of dropping straight
+        // to the next power of two — e.g. a card with room for a 24-latent tile (4 tiles)
+        // must not be throttled to 16 (9 tiles) by a coarse halve. The OOM-retry below still
+        // halves as a safe backstop if the cost model under-counts the tail.
+        const int64_t max_tile = std::max<int64_t>(2, std::max(lh, lw));
+        int64_t tile = std::min<int64_t>(32, max_tile);
+        while (tile > 2 && cost_for(tile, tile) > avail) tile -= 2;
+        if (tile < 2) tile = 2;
         while (true) {
             // Overlap tracks the tile (never >= it, or decode_tiled's guard trips):
             // a quarter keeps the feather ratio the 32 case was tuned at; the 2-latent

@@ -13,6 +13,7 @@
 // This module takes EMBEDDINGS (after the vision splice at the image_pad token)
 // and 3-D position ids, and returns logits. Mirrors Llama3Model's KV-cache API.
 
+#include "foxburrow/no_init_layers.hpp"   // foxburrow::nn::Linear (fp8-capable)
 #include "foxburrow/safetensors.hpp"
 
 #include <torch/torch.h>
@@ -23,7 +24,9 @@
 
 namespace foxburrow {
 
-namespace qnn = torch::nn;
+// The decoder's projections use foxburrow::nn::Linear (not torch::nn::Linear):
+// after loading the bf16 weight, quantize_to_fp8() drops each to E4M3 + a
+// per-tensor scale (at::_scaled_mm GEMM), so the 7B decoder fits a 16 GB card.
 
 struct Qwen25Config {
     int64_t vocab_size        = 152064;
@@ -73,10 +76,11 @@ public:
                           int64_t pos_offset,
                           Qwen25KVCacheLayer* cache,
                           const torch::Tensor& attn_mask);
-    void load_from(SafetensorsFile& f, const std::string& prefix,
+    void load_from(const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
+                   const std::string& prefix,
                    torch::Device device, c10::ScalarType dt);
 
-    qnn::Linear q_proj{nullptr}, k_proj{nullptr}, v_proj{nullptr}, o_proj{nullptr};
+    nn::Linear q_proj{nullptr}, k_proj{nullptr}, v_proj{nullptr}, o_proj{nullptr};
     Qwen25Config cfg_;
 };
 TORCH_MODULE(Qwen25Attention);
@@ -85,9 +89,10 @@ class Qwen25MLPImpl : public torch::nn::Module {
 public:
     Qwen25MLPImpl(const Qwen25Config& cfg);
     torch::Tensor forward(const torch::Tensor& x);
-    void load_from(SafetensorsFile& f, const std::string& prefix,
+    void load_from(const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
+                   const std::string& prefix,
                    torch::Device device, c10::ScalarType dt);
-    qnn::Linear gate_proj{nullptr}, up_proj{nullptr}, down_proj{nullptr};
+    nn::Linear gate_proj{nullptr}, up_proj{nullptr}, down_proj{nullptr};
 };
 TORCH_MODULE(Qwen25MLP);
 
@@ -98,7 +103,8 @@ public:
                           const torch::Tensor& cos, const torch::Tensor& sin,
                           int64_t pos_offset, Qwen25KVCacheLayer* cache,
                           const torch::Tensor& attn_mask);
-    void load_from(SafetensorsFile& f, const std::string& prefix,
+    void load_from(const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
+                   const std::string& prefix,
                    torch::Device device, c10::ScalarType dt);
     Qwen25Attention self_attn{nullptr};
     Qwen25MLP       mlp{nullptr};

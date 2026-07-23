@@ -30,19 +30,23 @@ torch::Tensor find_and_load(const std::vector<std::shared_ptr<SafetensorsFile>>&
     if (required) throw std::runtime_error("qwen25: key not found in any shard: " + key);
     return {};
 }
-SafetensorsFile* find_shard_for(const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
-                                const std::string& key) {
-    for (auto& s : shards) if (s->get(key)) return s.get();
-    return nullptr;
-}
-// Load a linear's weight (+ optional bias) from a shard into an qnn::Linear.
-void load_linear(qnn::Linear& l, SafetensorsFile& f, const std::string& base,
+// Load a linear's weight (+ optional bias) into a foxburrow::nn::Linear (then
+// quantize to fp8), searching ALL
+// shards per tensor (a single decoder layer can straddle a shard boundary).
+void load_linear(nn::Linear& l,
+                 const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
+                 const std::string& base,
                  torch::Device device, c10::ScalarType dt, bool has_bias) {
-    auto w = f.materialize(base + ".weight").to(device, dt).contiguous();
-    l->weight.set_data(w);
-    if (has_bias) {
-        auto b = f.materialize(base + ".bias").to(device, dt).contiguous();
-        l->bias.set_data(b);
+    l->weight.set_data(find_and_load(shards, base + ".weight", device, dt, true));
+    if (has_bias)
+        l->bias.set_data(find_and_load(shards, base + ".bias", device, dt, true));
+    // Quantize bf16 → E4M3 + per-tensor scale so the 7B decoder fits a 16 GB
+    // card; use the device-side per-call dynamic activation scale (accurate, no
+    // host sync). CPU fallback keeps bf16 (no _scaled_mm on CPU).
+    if (device.is_cuda()) {
+        l->quantize_to_fp8();
+        l->fp8_dynamic_     = true;
+        l->fp8_calibrating_ = false;
     }
 }
 
@@ -63,17 +67,18 @@ torch::Tensor Qwen25RMSNormImpl::forward(const torch::Tensor& x) {
 Qwen25AttentionImpl::Qwen25AttentionImpl(const Qwen25Config& cfg) : cfg_(cfg) {
     const int q_out  = cfg_.num_heads    * cfg_.head_dim;
     const int kv_out = cfg_.num_kv_heads * cfg_.head_dim;
-    q_proj = register_module("q_proj", qnn::Linear(qnn::LinearOptions(cfg_.hidden_size, q_out).bias(true)));
-    k_proj = register_module("k_proj", qnn::Linear(qnn::LinearOptions(cfg_.hidden_size, kv_out).bias(true)));
-    v_proj = register_module("v_proj", qnn::Linear(qnn::LinearOptions(cfg_.hidden_size, kv_out).bias(true)));
-    o_proj = register_module("o_proj", qnn::Linear(qnn::LinearOptions(q_out, cfg_.hidden_size).bias(false)));
+    q_proj = register_module("q_proj", nn::Linear(cfg_.hidden_size, q_out,  /*bias=*/true));
+    k_proj = register_module("k_proj", nn::Linear(cfg_.hidden_size, kv_out, /*bias=*/true));
+    v_proj = register_module("v_proj", nn::Linear(cfg_.hidden_size, kv_out, /*bias=*/true));
+    o_proj = register_module("o_proj", nn::Linear(q_out, cfg_.hidden_size, /*bias=*/false));
 }
-void Qwen25AttentionImpl::load_from(SafetensorsFile& f, const std::string& prefix,
-                                    torch::Device device, c10::ScalarType dt) {
-    load_linear(q_proj, f, prefix + "q_proj", device, dt, /*bias=*/true);
-    load_linear(k_proj, f, prefix + "k_proj", device, dt, /*bias=*/true);
-    load_linear(v_proj, f, prefix + "v_proj", device, dt, /*bias=*/true);
-    load_linear(o_proj, f, prefix + "o_proj", device, dt, /*bias=*/false);
+void Qwen25AttentionImpl::load_from(
+    const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
+    const std::string& prefix, torch::Device device, c10::ScalarType dt) {
+    load_linear(q_proj, shards, prefix + "q_proj", device, dt, /*bias=*/true);
+    load_linear(k_proj, shards, prefix + "k_proj", device, dt, /*bias=*/true);
+    load_linear(v_proj, shards, prefix + "v_proj", device, dt, /*bias=*/true);
+    load_linear(o_proj, shards, prefix + "o_proj", device, dt, /*bias=*/false);
 }
 torch::Tensor Qwen25AttentionImpl::forward(const torch::Tensor& x,
                                            const torch::Tensor& cos, const torch::Tensor& sin,
@@ -113,15 +118,16 @@ torch::Tensor Qwen25AttentionImpl::forward(const torch::Tensor& x,
 
 // ---- MLP (SwiGLU, no bias) -------------------------------------------------
 Qwen25MLPImpl::Qwen25MLPImpl(const Qwen25Config& cfg) {
-    gate_proj = register_module("gate_proj", qnn::Linear(qnn::LinearOptions(cfg.hidden_size, cfg.intermediate_size).bias(false)));
-    up_proj   = register_module("up_proj",   qnn::Linear(qnn::LinearOptions(cfg.hidden_size, cfg.intermediate_size).bias(false)));
-    down_proj = register_module("down_proj", qnn::Linear(qnn::LinearOptions(cfg.intermediate_size, cfg.hidden_size).bias(false)));
+    gate_proj = register_module("gate_proj", nn::Linear(cfg.hidden_size, cfg.intermediate_size, /*bias=*/false));
+    up_proj   = register_module("up_proj",   nn::Linear(cfg.hidden_size, cfg.intermediate_size, /*bias=*/false));
+    down_proj = register_module("down_proj", nn::Linear(cfg.intermediate_size, cfg.hidden_size, /*bias=*/false));
 }
-void Qwen25MLPImpl::load_from(SafetensorsFile& f, const std::string& prefix,
-                              torch::Device device, c10::ScalarType dt) {
-    load_linear(gate_proj, f, prefix + "gate_proj", device, dt, false);
-    load_linear(up_proj,   f, prefix + "up_proj",   device, dt, false);
-    load_linear(down_proj, f, prefix + "down_proj", device, dt, false);
+void Qwen25MLPImpl::load_from(
+    const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
+    const std::string& prefix, torch::Device device, c10::ScalarType dt) {
+    load_linear(gate_proj, shards, prefix + "gate_proj", device, dt, false);
+    load_linear(up_proj,   shards, prefix + "up_proj",   device, dt, false);
+    load_linear(down_proj, shards, prefix + "down_proj", device, dt, false);
 }
 torch::Tensor Qwen25MLPImpl::forward(const torch::Tensor& x) {
     return down_proj->forward(torch::silu(gate_proj->forward(x)) * up_proj->forward(x));
@@ -134,12 +140,15 @@ Qwen25LayerImpl::Qwen25LayerImpl(const Qwen25Config& cfg) {
     input_layernorm = register_module("input_layernorm", Qwen25RMSNorm(cfg.hidden_size, cfg.rms_norm_eps));
     post_attention_layernorm = register_module("post_attention_layernorm", Qwen25RMSNorm(cfg.hidden_size, cfg.rms_norm_eps));
 }
-void Qwen25LayerImpl::load_from(SafetensorsFile& f, const std::string& prefix,
-                                torch::Device device, c10::ScalarType dt) {
-    self_attn->load_from(f, prefix + "self_attn.", device, dt);
-    mlp->load_from(f, prefix + "mlp.", device, dt);
-    input_layernorm->weight.set_data(f.materialize(prefix + "input_layernorm.weight").to(device, dt).contiguous());
-    post_attention_layernorm->weight.set_data(f.materialize(prefix + "post_attention_layernorm.weight").to(device, dt).contiguous());
+void Qwen25LayerImpl::load_from(
+    const std::vector<std::shared_ptr<SafetensorsFile>>& shards,
+    const std::string& prefix, torch::Device device, c10::ScalarType dt) {
+    self_attn->load_from(shards, prefix + "self_attn.", device, dt);
+    mlp->load_from(shards, prefix + "mlp.", device, dt);
+    input_layernorm->weight.set_data(
+        find_and_load(shards, prefix + "input_layernorm.weight", device, dt, true));
+    post_attention_layernorm->weight.set_data(
+        find_and_load(shards, prefix + "post_attention_layernorm.weight", device, dt, true));
 }
 torch::Tensor Qwen25LayerImpl::forward(const torch::Tensor& x,
                                        const torch::Tensor& cos, const torch::Tensor& sin,
@@ -170,9 +179,7 @@ void Qwen25ModelImpl::load_from(const std::vector<std::shared_ptr<SafetensorsFil
     embed_tokens_.set_data(find_and_load(shards, "model.embed_tokens.weight", device, dt, true));
     for (int i = 0; i < cfg_.num_layers; ++i) {
         const std::string lp = "model.layers." + std::to_string(i) + ".";
-        auto* sh = find_shard_for(shards, lp + "self_attn.q_proj.weight");
-        if (!sh) throw std::runtime_error("qwen25: no shard owns layer " + std::to_string(i));
-        layers_[i]->load_from(*sh, lp, device, dt);
+        layers_[i]->load_from(shards, lp, device, dt);
     }
     norm_->weight.set_data(find_and_load(shards, "model.norm.weight", device, dt, true));
     // Qwen2.5-VL: tie_word_embeddings is false → lm_head is a real tensor.

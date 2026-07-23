@@ -262,7 +262,13 @@ std::string Qwen25VLCaptioner::caption(const std::vector<std::uint8_t>& image_by
         last = lg.index({0, 0}).to(at::kCPU, at::kFloat);
     }
 
-    return tok_.decode(generated, /*skip_special=*/true);
+    // The model emits a leading newline after "<|im_start|>assistant\n"; trim
+    // surrounding whitespace so the caller gets a clean caption.
+    auto text = tok_.decode(generated, /*skip_special=*/true);
+    const auto b = text.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    const auto e = text.find_last_not_of(" \t\r\n");
+    return text.substr(b, e - b + 1);
 }
 
 }  // namespace foxburrow

@@ -226,6 +226,16 @@ void GpuRunner::loop() {
                 // work, and charging it here is what makes two identical jobs
                 // report 12.9s and 27.4s.
                 const int concurrent = ++stages_in_flight_;
+                // Decrement on EVERY exit, including a throwing stage.run(). Without
+                // this, an OOM (or any stage exception) skips the trailing decrement
+                // and leaks +1 — the counter then climbs across failures and the next
+                // stage reports a phantom "N other stage(s) already running". There is
+                // exactly one runner per GPU and run_and_finish is synchronous, so at
+                // most one stage is ever truly executing here.
+                struct InFlightGuard {
+                    std::atomic<int>& n;
+                    ~InFlightGuard() { n.fetch_sub(1, std::memory_order_acq_rel); }
+                } inflight_guard{ stages_in_flight_ };
                 const auto contended_since = std::chrono::steady_clock::now();
                 if (concurrent > 1) {
                     spdlog::warn("[gpu-{}] CONTENTION: stage {} (job {}) started while {} other "
@@ -235,7 +245,8 @@ void GpuRunner::loop() {
                 }
 
                 stage.run(gpu_, bus_);
-                const int still = --stages_in_flight_;
+                // Others still running (self is released by inflight_guard at scope exit).
+                const int still = stages_in_flight_.load(std::memory_order_acquire) - 1;
                 std::int64_t overlap_ms = 0;
                 if (concurrent > 1 || still > 0) {
                     overlap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -120,6 +120,11 @@ public:
 
     // Pooled stages this GPU may pull: honor the home-GPU pin (latent-locality, §S.2.1).
     // Caller feasibility-filters + value()-ranks; the pool only lists candidates.
+    // OLDEST-FIRST (enqueued_epoch asc): FAIRNESS. Without a deterministic age order the caller
+    // drains in arbitrary hash order, so under GPU contention a large/old stage can be starved
+    // indefinitely while newer smaller stages keep grabbing the freed card first (observed: a
+    // 1280x1536 hires job unplaceable for 300s+ while dozens of others completed). Oldest-first
+    // guarantees the longest-waiting stage gets first pick of any freed feasible GPU.
     std::vector<PooledStage> claimable_for_gpu(int gpu_index) const {
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<PooledStage> out;
@@ -129,6 +134,9 @@ public:
             if (ps.pinned_gpu >= 0 && ps.pinned_gpu != gpu_index) continue;
             out.push_back(ps);
         }
+        std::sort(out.begin(), out.end(), [](const PooledStage& a, const PooledStage& b) {
+            return a.enqueued_epoch < b.enqueued_epoch;
+        });
         return out;
     }
 
@@ -140,6 +148,13 @@ public:
         std::vector<PooledStage> out;
         for (const auto& kv : by_stage_)
             if (kv.second.status == ClaimStatus::Pooled) out.push_back(kv.second);
+        // OLDEST-FIRST (enqueued_epoch asc): the driver's claim-drain iterates this vector and places
+        // each stage onto its argmax GPU; processing the longest-waiting stage FIRST gives it first
+        // pick of any freed feasible card, so no placeable stage is ever starved behind newer ones
+        // (a structurally-unplaceable stage still falls to on_stage_failed — run-or-fail, never hang).
+        std::sort(out.begin(), out.end(), [](const PooledStage& a, const PooledStage& b) {
+            return a.enqueued_epoch < b.enqueued_epoch;
+        });
         return out;
     }
 

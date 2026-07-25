@@ -949,8 +949,10 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
     }
 
     for (auto& de : std::filesystem::recursive_directory_iterator(dir, ec)) {
-        if (ec) break;
-        if (!de.is_regular_file(ec)) continue;
+        if (ec) break;                            // ITERATOR error only
+        std::error_code fec;                      // per-file stat ec: MUST NOT pollute the loop-top
+        if (!de.is_regular_file(fec)) continue;   // break, or one unreadable file silently truncates
+                                                  // the entire model walk (every later file skipped).
         if (de.path().extension() != ".safetensors") continue;
 
         // Per-subdirectory fpcache: each containing directory gets its own
@@ -960,7 +962,7 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
         auto e = std::make_shared<ModelEntry>();
         e->path = de.path();
         e->name = de.path().stem().string();
-        e->size_bytes = std::filesystem::file_size(de.path(), ec);
+        e->size_bytes = std::filesystem::file_size(de.path(), fec);
         e->mtime_ns = file_mtime_ns(de.path());
         e->kind = hint;  // refined after header inspection
 
@@ -1170,17 +1172,21 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     // on a raw hasher thread; an unexpected throw here would std::terminate the daemon. Treat any
     // failure as a FAILED entry (same as an unreadable header above), never a crash.
     try {
-        classify(header, *e);
-
-        // Pull the kohya `__metadata__` block while we still have the parsed
-        // header in hand. The block is conventionally an object whose values
-        // are all strings (kohya nests JSON-as-strings); we keep the whole
-        // object verbatim as a JSON string for downstream consumers (trigger
-        // words, training set, dataset hashes, etc.).
+        // Dump the kohya `__metadata__` block OUTSIDE the lock (it can be large), then
+        // commit the classified fields (kind / lora_arch / sdxl_v_pred / sdxl_ztsnr)
+        // AND metadata_json under mu_ — the same lock HTTP readers copy the entry
+        // under. Writing them bare (as before) raced every /api/v1/models reader that
+        // copied a still-Hashing entry, tearing kind/metadata mid-classify.
+        std::string meta_local;
         if (header.contains("__metadata__") && header["__metadata__"].is_object()
             && !header["__metadata__"].empty())
         {
-            e->metadata_json = header["__metadata__"].dump();
+            meta_local = header["__metadata__"].dump();
+        }
+        {
+            std::unique_lock lock(mu_);
+            classify(header, *e);   // free function — writes *e only, never touches mu_
+            e->metadata_json = std::move(meta_local);
         }
     } catch (const std::exception& ex) {
         {

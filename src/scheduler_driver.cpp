@@ -163,7 +163,14 @@ void SchedulerDriver::stop() {
 }
 
 void SchedulerDriver::wake() {
-    wake_pending_.store(true, std::memory_order_release);
+    // Set the predicate flag UNDER mu_ — the same mutex loop() holds while evaluating
+    // its wait predicate. Storing it lock-free (as before) let a notify land in the
+    // window between the waiter's predicate check and its sleep, so the wake was lost
+    // and scheduling stalled until the 5 s reap tick.
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        wake_pending_.store(true, std::memory_order_release);
+    }
     cv_.notify_one();
 }
 
@@ -626,7 +633,20 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 s->set_state(StageState::Assigned);   // leaves ready_stages() — not lost, not re-dispatched
                 std::shared_ptr<Stage> ps = s;
                 std::thread([this, ps, is_load] {
-                    run_prep_on_cpu(ps);
+                    // Exception net: run_prep_on_cpu (disk load / LoRA bake) can throw. An
+                    // uncaught throw on a detached thread std::terminates the daemon AND
+                    // skips the in_flight decrement below (leaking the lane permit forever).
+                    // Fail the stage instead so the job doesn't wedge, then always release
+                    // the permit + wake.
+                    try {
+                        run_prep_on_cpu(ps);
+                    } catch (const std::exception& ex) {
+                        spdlog::error("[prep] {} (job {}) threw: {}", ps->op_tag(), ps->job_id(), ex.what());
+                        try { WorkQueue::instance().on_stage_failed(ps->id(),
+                                  std::string("cpu-prep threw: ") + ex.what()); } catch (...) {}
+                    } catch (...) {
+                        try { WorkQueue::instance().on_stage_failed(ps->id(), "cpu-prep threw (unknown)"); } catch (...) {}
+                    }
                     (is_load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
                     wake();
                 }).detach();

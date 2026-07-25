@@ -646,14 +646,19 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 break;
             default:                                    // Atomic (single-stage whole-job): local-staple on home
                 if (home >= 0 && home < static_cast<int>(runners_.size())) {
-                    // ONE-ACTIVE-JOB SERIALIZATION: a generation atomic stage (e.g. the ESRGAN /
-                    // enhance-source pass in an img2img/hires pipeline) must NOT run on a card that
-                    // another job is mid-pipeline on — its model + scratch load would evict the
-                    // holder's checkpoint and force a reload (the interleave-thrash). Defer it (leave
-                    // Ready → re-evaluated next tick / on the holder's GpuReady) if the card is held by
-                    // a different job. Aux forwards (tagger/caption/bgremove/vlm) are the documented
-                    // overlap exception and are never gated.
-                    if (!overlap_exempt_op(s->op_tag()) && !card_free_for(home, s->job_id())) {
+                    // ONE-ACTIVE-JOB SERIALIZATION (one task per GPU). An atomic stage must NOT
+                    // run on a card another job is mid-pipeline on — its model + scratch load would
+                    // evict the holder's checkpoint and force a reload (the interleave-thrash). This
+                    // covers BOTH a generation job's own atomic stages (esrgan / enhance-source, which
+                    // pass here as the owner: active_job == job) AND standalone aux atomic jobs
+                    // (upscale / bgremove / caption, which decompose to a single atomic stage and now
+                    // serialize behind any active generation instead of interleaving). Defer (leave
+                    // Ready → re-evaluated next tick / on the holder's GpuReady) if held by another job.
+                    //
+                    // No op-name exemption: the ONLY legitimate overlap is the pinned tagger, and it
+                    // runs on a SEPARATE direct path (http_server tagjob->run) with reserved workspace
+                    // — it never reaches this gate, so nothing here needs to be exempted.
+                    if (!card_free_for(home, s->job_id())) {
                         prep_pending_.store(true, std::memory_order_release);   // arm a 20ms re-check
                         break;   // leave Ready; do NOT set Assigned/push
                     }

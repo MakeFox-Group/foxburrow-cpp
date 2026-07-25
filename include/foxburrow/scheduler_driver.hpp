@@ -113,16 +113,10 @@ private:
         if (g >= 0 && g < static_cast<int>(active_job_.size()) && active_job_[g].empty())
             active_job_[g] = job;
     }
-    // Small aux forwards (tagger / caption / bgremove / VLM) never load a
-    // generation checkpoint and are the DOCUMENTED overlap exception (the pinned
-    // tagger runs alongside generation). They are exempt from the one-job hold so
-    // moderation/caption throughput isn't serialized behind generation pipelines.
-    static bool overlap_exempt_op(std::string_view op) {
-        return op.find("tag")      != std::string_view::npos
-            || op.find("caption")  != std::string_view::npos
-            || op.find("bgremove") != std::string_view::npos
-            || op.find("vlm")      != std::string_view::npos;
-    }
+    // NOTE: there is deliberately no op-name overlap exemption. Every GPU-touching
+    // stage serializes under the one-active-job hold (one task per GPU). The only
+    // legitimate overlap — the pinned tagger — runs on a separate direct dispatch
+    // path with reserved workspace and never reaches the scheduler stage gate.
 
     BondLedger               bond_ledger_;
     TailDrainGrouper         tail_grouper_;

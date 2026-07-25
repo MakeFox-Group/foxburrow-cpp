@@ -297,6 +297,16 @@ set_property(TARGET foxburrow_core APPEND PROPERTY
     INTERFACE_LINK_OPTIONS
         "-Wl,-rpath,${NVSHMEM_LIB_DIR}"
         "-Wl,--disable-new-dtags")
+# libtorch 2.13 bundles fmt v12 (header-only) under its include tree; the
+# -isystem libtorch/include ordering makes those headers win over the system
+# fmt v11 headers, so code compiles against fmt::v12 symbols while the system
+# libfmt (v11) only provides fmt::v11 — undefined reference to fmt::v12::vformat
+# at link. Force fmt fully header-only so every symbol is defined inline from
+# libtorch's bundled headers, with no dependency on the system libfmt version.
+# Harmless with older libtorch (fmt is already effectively header-only here via
+# spdlog::spdlog_header_only, and 2.12 bundled the matching fmt v11).
+target_compile_definitions(foxburrow_core PUBLIC FMT_HEADER_ONLY)
+
 target_compile_options(foxburrow_core PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU>>:-Wall -Wextra -Wpedantic>
 )

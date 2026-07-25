@@ -441,11 +441,21 @@ void GpuRunner::loop() {
                 bool requeued = false;
                 if (is_oom(e)) {
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
-                        requeued = WorkQueue::instance().requeue_stage((*sp)->id());
-                        if (!requeued)
-                            spdlog::error("[gpu-{}] OOM: stage {} exhausted its re-queue budget "
-                                          "({} attempts) — failing the job",
-                                          gpu_.index(), (*sp)->id(), Stage::kMaxRequeues);
+                        // Only re-queue a RETRIABLE stage. A non-retriable stage has already
+                        // consumed its bus inputs (the latent was taken), so re-running it on
+                        // another card throws "Expected a proper Tensor but got None" — which
+                        // masks the OOM as a tensor error. Fail it honestly with the OOM message.
+                        if ((*sp)->retriable()) {
+                            requeued = WorkQueue::instance().requeue_stage((*sp)->id());
+                            if (!requeued)
+                                spdlog::error("[gpu-{}] OOM: stage {} exhausted its re-queue budget "
+                                              "({} attempts) — failing the job",
+                                              gpu_.index(), (*sp)->id(), Stage::kMaxRequeues);
+                        } else {
+                            spdlog::warn("[gpu-{}] OOM: stage {} not retriable (inputs consumed) — "
+                                         "failing with the OOM error, not re-queuing",
+                                         gpu_.index(), (*sp)->id());
+                        }
                     }
                 }
                 if (!requeued) {

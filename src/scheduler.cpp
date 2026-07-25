@@ -499,6 +499,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             continue;
         }
         if (g.defragging()) {
+            // Sub-second teardown+rebuild; re-wakes via set_defragging(false). Mark the
+            // reject TRANSIENT (deferred_busy) so the stage stays Pooled and retries,
+            // instead of a STRUCTURAL reject that hard-fails the whole DAG over a 1-3s
+            // quarantine. (Genuine offline stays structural → the bot reroutes.)
+            deferred_busy = true;
             last_reason = "cuda:" + std::to_string(i) + " defragging (transient)";
             continue;
         }

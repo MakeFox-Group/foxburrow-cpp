@@ -781,16 +781,25 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             lead = s.get(); break;
         }
         if (!lead) continue;
+        // §one-active-job: a tail decode must not land on a card another job is mid-
+        // pipeline on. Take place()'s residency pick only if it is free for the lead's
+        // job; else fall back to the lead job's home. take_card (below) records the
+        // hold so later claims see the card owned — but ONLY when it is free for this
+        // job, so the tail never STEALS a card another job holds.
         int dst = -1;
         auto decision = scheduler_.place(*lead);
         if (auto* pl = std::get_if<Placement>(&decision);
-            pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size()))
+            pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size())
+            && card_free_for(pl->gpu_index, lead->job_id()))
             dst = pl->gpu_index;
-        if (dst < 0) {   // all cards busy -> queue the bucket on the lead job's home (always a valid card)
+        if (dst < 0) {   // place busy/held -> the lead job's home (always a valid card)
             auto lj = wq.get_job(lead->job_id());
             dst = (lj && lj->home_gpu() >= 0 && lj->home_gpu() < static_cast<int>(runners_.size()))
                 ? lj->home_gpu() : 0;
         }
+        if (dst >= 0 && dst < static_cast<int>(active_job_.size())
+            && card_free_for(dst, lead->job_id()))
+            take_card(dst, lead->job_id());   // this job owns the card it decodes on
         events_.publish(TailDrainReady{component_group(lead->model_ref().label), dst});
         for (auto& s : bucket) {
             if (!s) continue;

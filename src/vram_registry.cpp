@@ -335,7 +335,19 @@ std::size_t VRAMRegistry::unload(Token t) {
     // Hook runs OUTSIDE the lock so it can do heavy work (CUDA frees, empty_cache) +
     // take the owning cache's mutex without lock-order inversion against get()/register.
     // Returns true iff it physically freed; false iff a shared module declined.
-    const bool released = hook ? hook() : true;
+    bool released;
+    try {
+        released = hook ? hook() : true;
+    } catch (...) {
+        // Hook threw — clear the single-shot claim so the entry stays EVICTABLE (a
+        // later unload can retry and debit its bytes) instead of stranding
+        // unloading=true forever, which made the entry permanently unevictable and
+        // its bytes never debited (a slow VRAM leak that wedges admission). Rethrow.
+        std::unique_lock lk(mu_);
+        auto it = entries_.find(t);
+        if (it != entries_.end()) it->second.unloading = false;
+        throw;
+    }
     if (!released) {
         // Shared module kept by another holder — entry stays tracked. Clear the
         // single-shot claim so a LATER unload (once the other holder releases)

@@ -71,16 +71,34 @@ int Gpu::read_numa_node(int cuda_index) {
     return node < 0 ? 0 : node;
 }
 
-Gpu::Gpu(int index, std::string uuid, std::string name,
+Gpu::Gpu(int index, int cuda_index, int split_slot, int split_count,
+         std::string uuid, std::string name,
          cudaDeviceProp props, EventBus* bus)
     : index_(index),
+      cuda_index_(cuda_index),
+      split_slot_(split_slot),
+      split_count_(split_count > 1 ? split_count : 1),
       uuid_(std::move(uuid)),
       name_(std::move(name)),
       props_(props),
       arch_(arch_from_cc(props.major, props.minor)),
       cc_(props.major * 10 + props.minor),
-      numa_node_(read_numa_node(index)),
-      bus_(bus) {}
+      numa_node_(read_numa_node(cuda_index)),   // NUMA is a PHYSICAL-device property
+      bus_(bus) {
+    // Split lanes each get a distinct pool stream on the physical device so their
+    // kernels overlap; a non-split card keeps the default stream (identical
+    // scheduling to pre-split). getStreamFromPool touches the device, so guard it.
+    if (split_count_ > 1) {
+        c10::cuda::CUDAGuard g(static_cast<int8_t>(cuda_index_));
+        stream_ = c10::cuda::getStreamFromPool(/*isHighPriority=*/false,
+                                               static_cast<c10::DeviceIndex>(cuda_index_));
+    }
+}
+
+c10::cuda::CUDAStream Gpu::stream() const {
+    return stream_ ? *stream_
+                   : c10::cuda::getDefaultCUDAStream(static_cast<c10::DeviceIndex>(cuda_index_));
+}
 
 // audit: move ctor/assignment DELETED (gpu.hpp) — they abandoned the running probe threads
 // (UAF on the moved-from `this`) and mutated fields under a live thread. Gpu is pinned once
@@ -118,7 +136,7 @@ std::size_t Gpu::total_vram_bytes() const {
 }
 
 std::size_t Gpu::free_vram_bytes() const {
-    c10::cuda::CUDAGuard guard(static_cast<int8_t>(index_));
+    c10::cuda::CUDAGuard guard(static_cast<int8_t>(cuda_index_));   // PHYSICAL device
     std::size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
     return free_b;
@@ -327,7 +345,7 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
     // leaves the thread joinable).
     if (recovery_probe_thread_.joinable()) recovery_probe_thread_.join();
 
-    const int idx = index_;
+    const int idx = cuda_index_;   // recovery probe targets the PHYSICAL device
     const int interval = std::max(1, probe_interval_s);
     recovery_probe_thread_ = std::thread([this, idx, interval]{
       try {

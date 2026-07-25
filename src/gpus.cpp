@@ -44,7 +44,8 @@ std::unique_ptr<Gpus>& Gpus::instance_holder() {
     return ptr;
 }
 
-void Gpus::init(EventBus& bus) {
+void Gpus::init(EventBus& bus,
+                const std::unordered_map<std::string, int>& split_by_uuid) {
     auto& holder = instance_holder();
     if (holder) throw GpusError("Gpus::init called twice");
 
@@ -60,6 +61,7 @@ void Gpus::init(EventBus& bus) {
     }
 
     holder.reset(new Gpus());
+    int logical = 0;   // logical scheduler index, contiguous across all lanes
     for (int i = 0; i < device_count; ++i) {
         cudaDeviceProp props{};
         if (cudaGetDeviceProperties(&props, i) != cudaSuccess) {
@@ -68,14 +70,26 @@ void Gpus::init(EventBus& bus) {
         }
         std::string uuid = uuid_to_canonical(props.uuid);
         std::string name = props.name;
-        auto gpu = std::make_unique<Gpu>(i, std::move(uuid), std::move(name),
-                                         props, &bus);
-        spdlog::info("Gpus: discovered #{} {} ({}) cc={}.{} arch={} numa={}",
-                     i, gpu->name(), gpu->uuid(),
-                     props.major, props.minor,
-                     to_string(gpu->arch()),
-                     gpu->cpu_numa_node());
-        holder->gpus_.push_back(std::move(gpu));
+
+        // GPU-split width for THIS physical device (config keyed by UUID). Clamp to
+        // >= 1; N>1 expands the card into N logical lanes sharing cuda_index i.
+        int splits = 1;
+        if (auto it = split_by_uuid.find(uuid); it != split_by_uuid.end())
+            splits = std::max(1, it->second);
+
+        for (int slot = 0; slot < splits; ++slot) {
+            auto gpu = std::make_unique<Gpu>(logical, /*cuda_index=*/i,
+                                             /*split_slot=*/slot, /*split_count=*/splits,
+                                             uuid, name, props, &bus);
+            spdlog::info("Gpus: logical #{} -> cuda:{} {} ({}) split {}/{} cc={}.{} arch={} numa={}",
+                         logical, i, gpu->name(), gpu->uuid(),
+                         slot + 1, splits,
+                         props.major, props.minor,
+                         to_string(gpu->arch()),
+                         gpu->cpu_numa_node());
+            holder->gpus_.push_back(std::move(gpu));
+            ++logical;
+        }
     }
     if (holder->gpus_.empty()) {
         holder.reset();

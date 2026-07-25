@@ -467,6 +467,16 @@ struct GpuConfig {
     std::optional<int> prefetch_depth;
     std::optional<int> overprovision_resident;
     std::optional<int> overprovision_cold;
+    // GPU-split: run this many stages in PARALLEL on this physical card, as if
+    // it were N separate GPUs. Each split is a distinct logical Gpu (own
+    // busy/ready state + own CUDA stream) that shares the physical device's
+    // VRAM registry — so the per-device VRAM ledger still gates admission and
+    // an over-subscribed card evicts/waits rather than OOMing. 1 = no split
+    // (one stage at a time, the historical behavior). Only worth >1 on a card
+    // whose VRAM comfortably holds N concurrent working sets (e.g. a 32 GB 5090
+    // running small SDXL checkpoints) and whose single-stream utilisation is
+    // low. Clamped to >= 1 at load.
+    int parallel_stages = 1;
 };
 
 // Per-family default VAE overrides. Each entry is either a bare stem

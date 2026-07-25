@@ -15,7 +15,9 @@
 #include <functional>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace foxburrow {
@@ -27,7 +29,14 @@ public:
     // Initialise the singleton. Enumerates CUDA devices, builds a Gpu for
     // each, resolves UUID + NUMA. Throws on second init or if no CUDA
     // runtime is available.
-    static void init(EventBus& bus);
+    //
+    // GPU-split: `split_by_uuid` maps a physical device's UUID to its
+    // parallel_stages count. A device listed with N>1 is expanded into N
+    // logical Gpu siblings (distinct logical index, shared cuda_index) so the
+    // scheduler drives it as N independent lanes on one physical card. Absent
+    // or 1 → one logical Gpu per physical device (pre-split behaviour).
+    static void init(EventBus& bus,
+                     const std::unordered_map<std::string, int>& split_by_uuid = {});
 
     // Reset the singleton — TEST ONLY. Releases the Gpu vector so a
     // subsequent init() can re-enumerate.

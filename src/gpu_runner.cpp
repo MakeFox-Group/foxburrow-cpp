@@ -200,6 +200,12 @@ void GpuRunner::loop() {
             }
             // ===== END TEST INJECTION =====
 #endif
+            // GPU-split: pin this lane's work to its own CUDA stream so concurrent
+            // lanes on the same physical card overlap on the hardware. When not split
+            // this is the physical device's DEFAULT stream — identical scheduling to
+            // pre-split. CUDAStreamGuard also sets the current device to the physical
+            // card (cuda_index) for the duration of the work.
+            c10::cuda::CUDAStreamGuard fox_stream_guard(gpu_.stream());
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 auto& job = **jp;
                 job.run(gpu_);

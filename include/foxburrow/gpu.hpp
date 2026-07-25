@@ -24,11 +24,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
 #include <cuda_runtime.h>
 #include <torch/torch.h>
+#include <c10/cuda/CUDAStream.h>
 
 namespace foxburrow {
 
@@ -55,7 +57,14 @@ public:
     enum class Busy  : std::uint8_t { Ready,  Busy };
 
     // Constructed by Gpus during init. Not for direct use.
-    Gpu(int index, std::string uuid, std::string name,
+    // `index`      logical scheduler slot (runners_/active_job_/events key on this).
+    // `cuda_index` physical CUDA device ordinal (ALL CUDA calls target this). With
+    //              GPU-split (parallel_stages>1) several logical Gpus share one
+    //              cuda_index — they are N independent lanes on one physical card.
+    // `split_slot`/`split_count` this logical Gpu's position within its physical
+    //              card's split, and the split width (1 = not split).
+    Gpu(int index, int cuda_index, int split_slot, int split_count,
+        std::string uuid, std::string name,
         cudaDeviceProp props, EventBus* bus);
 
     // audit: Gpu owns running probe threads that capture `this`; the old move ops copied the data
@@ -69,10 +78,18 @@ public:
     ~Gpu();
 
     // ------- Identity -------
-    int                 index()                  const { return index_; }
+    int                 index()                  const { return index_; }        // logical scheduler slot
+    int                 cuda_index()             const { return cuda_index_; }   // physical CUDA device ordinal
+    int                 split_slot()             const { return split_slot_; }   // 0..split_count-1 within the card
+    int                 split_count()            const { return split_count_; }  // 1 = not split
+    bool                is_split()               const { return split_count_ > 1; }
     const std::string&  uuid()                   const { return uuid_; }
     const std::string&  name()                   const { return name_; }
-    torch::Device       device()                 const { return torch::Device(torch::kCUDA, index_); }
+    torch::Device       device()                 const { return torch::Device(torch::kCUDA, cuda_index_); }
+    // The CUDA stream this logical lane executes on. Distinct per split sibling so
+    // concurrent lanes on one physical card overlap on the GPU; the physical
+    // device's DEFAULT stream when not split (byte-identical to pre-split behaviour).
+    c10::cuda::CUDAStream stream() const;
     GpuArch             arch()                   const { return arch_; }
     int                 compute_capability()     const { return cc_; }  // 89, 120, ...
     const cudaDeviceProp& properties()           const { return props_; }
@@ -198,7 +215,11 @@ public:
     void                record_error();
 
 private:
-    int                 index_;
+    int                 index_;                     // logical scheduler slot
+    int                 cuda_index_;                // physical CUDA device ordinal
+    int                 split_slot_  = 0;           // position within the physical card's split
+    int                 split_count_ = 1;           // split width (1 = not split)
+    std::optional<c10::cuda::CUDAStream> stream_;   // per-lane stream; nullopt = physical default stream
     std::string         uuid_;
     std::string         name_;
     cudaDeviceProp      props_{};

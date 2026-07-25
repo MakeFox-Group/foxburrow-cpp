@@ -819,6 +819,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         g.max_output_edge       = get_opt_int(s, "max_output_edge");
         g.overprovision_resident = get_opt_int(s, "overprovision_resident");
         g.overprovision_cold    = get_opt_int(s, "overprovision_cold");
+        g.parallel_stages       = std::max(1, get_or<int>(s, "parallel_stages", 1));
         c.gpus.push_back(std::move(g));
     }
 

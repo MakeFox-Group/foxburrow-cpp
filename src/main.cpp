@@ -667,6 +667,11 @@ int main(int argc, char** argv) {
 
     std::vector<torch::Device> devices;
     std::vector<foxburrow::GpuConfig> per_gpu;
+    // GPU-split: physical-device UUID -> parallel_stages. Passed to Gpus::init so
+    // it expands each card into N logical lanes in the SAME cuda order the
+    // devices/per_gpu vectors are expanded below (they must stay index-aligned:
+    // runners_ index by logical Gpu, dispatcher by per_gpu[i]).
+    std::unordered_map<std::string, int> split_by_uuid;
 
     // Confine CUDA to ONLY the enabled cards, by UUID, BEFORE the first CUDA
     // call. The UUID is unambiguous across CUDA / NVML / PCI orderings (unlike
@@ -725,8 +730,15 @@ int main(int argc, char** argv) {
                 spdlog::info("device {} ({}): [GPU-...] enabled=false, skipping", i, uuid);
                 continue;
             }
-            devices.emplace_back(torch::Device(torch::kCUDA, i));
-            per_gpu.push_back(*it->second);
+            // Expand into parallel_stages logical lanes (default 1). N torch::Device
+            // + N GpuConfig entries per physical card, matching the N logical Gpu
+            // siblings Gpus::init builds for this cuda_index.
+            const int splits = std::max(1, it->second->parallel_stages);
+            split_by_uuid[uuid] = splits;
+            for (int s = 0; s < splits; ++s) {
+                devices.emplace_back(torch::Device(torch::kCUDA, i));
+                per_gpu.push_back(*it->second);
+            }
         }
         if (devices.empty()) {
             spdlog::error("no enabled GPUs from config — exiting");
@@ -1044,7 +1056,7 @@ int main(int argc, char** argv) {
     foxburrow::Dispatcher dispatcher(std::move(cfg));
     dispatcher.registry().attach(bus);
 
-    foxburrow::Gpus::init(bus);
+    foxburrow::Gpus::init(bus, split_by_uuid);
     // Start NVML thermal/power probe per GPU. Drives the GpuThrottle
     // event (EXPECTATIONS.md §4 line 181). Silently no-ops on hosts
     // where NVML init fails.
@@ -1150,8 +1162,16 @@ int main(int argc, char** argv) {
             const std::size_t safety_bytes =
                 static_cast<std::size_t>(ini.defaults.vram_safety_margin_mib)
                 * 1024ULL * 1024ULL;
-            const std::size_t free_post = (i < per_device_free_post.size())
+            std::size_t free_post = (i < per_device_free_post.size())
                 ? per_device_free_post[i] : 0;
+            // GPU-split: N logical lanes share this physical card's VRAM. Partition
+            // the budget evenly so the lanes don't each claim the whole card. This is
+            // the fair per-lane SOFT cap; the fresh-cudaMemGetInfo check on every
+            // admission is the hard physical-overcommit gate. split_count==1 → unchanged.
+            const int split_n = (foxburrow::Gpus::initialised()
+                                 && static_cast<int>(i) < static_cast<int>(foxburrow::Gpus::instance().count()))
+                ? foxburrow::Gpus::instance()[static_cast<int>(i)].split_count() : 1;
+            if (split_n > 1) free_post /= static_cast<std::size_t>(split_n);
             // Off-pool constant = card_total − free_post (post-warm) = CUDA
             // context + warmed cuBLAS/cuDNN handle scratch. This is exactly
             // per_device_ctx_bytes[i]. Record it BEFORE set_budget so the

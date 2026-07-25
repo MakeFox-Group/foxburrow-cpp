@@ -1093,9 +1093,9 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // Per-call CUDA generator (matches Z-Image / Flux2 — isolates this
     // request's noise from any other RNG-consuming ops that ran on the
     // same device, including the VAE encode above when img2img/inpaint
-    // is active). torch::manual_seed kept as a belt-and-suspenders fallback
-    // for any libtorch path that still consults the global RNG.
-    torch::manual_seed(static_cast<uint64_t>(seed));
+    // is active). NO torch::manual_seed here — it mutates the process-global
+    // default generator and is raced by every other GPU runner thread; the
+    // per-job `gen` below is the only RNG this path consumes.
     auto gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(seed));
 
     // Forge inpainting_fill latent modes (processing.py:1834-1840): mode 2 (latent

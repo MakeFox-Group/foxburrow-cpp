@@ -23,6 +23,7 @@
 #include "foxburrow/nf4.hpp"
 #include "foxburrow/safetensors.hpp"
 
+#include <mutex>
 #include <torch/torch.h>
 
 #include <memory>
@@ -230,6 +231,10 @@ private:
     torch::Tensor                         sin_cache_;
     int64_t                               rope_built_for_ = 0;
     torch::Device                         device_{torch::kCPU};
+    // Serializes forward()/forward_decode(): the shared RoPE cache is grown in-place
+    // when a sequence exceeds rope_built_for_, which would otherwise race a concurrent
+    // caption reading cos_cache_/sin_cache_. Uncontended when the instance is per-GPU.
+    mutable std::mutex                    fwd_mu_;
 };
 TORCH_MODULE(Llama3Model);
 

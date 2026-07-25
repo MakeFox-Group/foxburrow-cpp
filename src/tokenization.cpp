@@ -316,9 +316,10 @@ std::vector<PromptFragment> parse_attention(std::string_view prompt) {
     auto emit_text = [&](std::string s, float w) {
         if (s.empty()) return;
         // Split on "BREAK " or trailing "BREAK" to emit BREAK sentinels.
-        std::size_t pos = 0;
+        std::size_t pos = 0;      // EMIT cursor: start of not-yet-emitted text
+        std::size_t search = 0;   // SEARCH cursor: where to look for the next "BREAK"
         while (true) {
-            auto br = s.find("BREAK", pos);
+            auto br = s.find("BREAK", search);
             if (br == std::string::npos) break;
             // BREAK must be a whole word (boundary on both sides).
             bool left_ok = (br == 0) || !std::isalnum(static_cast<unsigned char>(s[br - 1]));
@@ -327,8 +328,12 @@ std::vector<PromptFragment> parse_attention(std::string_view prompt) {
                 if (br > pos) out.push_back({s.substr(pos, br - pos), w});
                 out.push_back({"BREAK", -1.0f});
                 pos = br + 5;
+                search = br + 5;
             } else {
-                pos = br + 5;
+                // A non-word "BREAK" (e.g. "BREAKING"): skip it for searching only —
+                // do NOT advance the emit cursor, or the text up to here (and the
+                // matched substring itself) is silently deleted.
+                search = br + 5;
             }
         }
         if (pos < s.size()) out.push_back({s.substr(pos), w});

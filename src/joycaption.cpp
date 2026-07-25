@@ -243,7 +243,11 @@ std::string JoyCaption::caption_from_tensor(
     const int64_t T_prefill = prefill_embeds.size(1);
 
     // ---- KV cache: size for prefill + max_new_tokens ----
-    const int64_t max_seq = T_prefill + opts.max_new_tokens + 8;
+    // Clamp max_new_tokens: the KV cache AND the generation loop are sized from it, but
+    // admission reserves a flat budget — an unclamped caller value would OOM the card.
+    // 4096 covers any real caption.
+    const int64_t max_new = std::clamp<int64_t>(opts.max_new_tokens, 1, 4096);
+    const int64_t max_seq = T_prefill + max_new + 8;
     auto caches = llm_->alloc_kv_cache(/*batch=*/1, max_seq, device_);
 
     // ---- Prefill ----
@@ -277,7 +281,7 @@ std::string JoyCaption::caption_from_tensor(
     }
 
     std::vector<std::int64_t> out_ids;
-    out_ids.reserve(opts.max_new_tokens);
+    out_ids.reserve(max_new);
 
     // Sample first token. The result is a 0-D int64 CUDA tensor; one .item()
     // here is the only host↔device sync in the per-token critical path.
@@ -305,7 +309,7 @@ std::string JoyCaption::caption_from_tensor(
         torch::TensorOptions().dtype(at::kLong).device(device_));
 
     int generated = 1;
-    while (generated < opts.max_new_tokens) {
+    while (generated < max_new) {
         tok_buf.view({1}).copy_(next_id_dev.view({1}));
         auto emb = llm_->embed(tok_buf);
         auto step_logits = llm_->forward(emb,

@@ -430,6 +430,7 @@ torch::Tensor Llama3ModelImpl::forward(const torch::Tensor& embeddings,
                                        std::vector<LlamaKVCacheLayer>& caches,
                                        const torch::Tensor& attn_mask)
 {
+    std::lock_guard<std::mutex> lk(fwd_mu_);   // serialize RoPE-cache grow vs concurrent reads
     TORCH_CHECK(embeddings.dim() == 3,
                 "Llama3::forward: embeddings must be [B, T, hidden]");
     TORCH_CHECK(static_cast<int>(caches.size()) == cfg_.num_layers,

@@ -793,8 +793,11 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     // Seed: per feedback, ONLY -1 means random; every other value is a valid seed.
     int64_t seed = req.seed;
     if (seed == -1) seed = static_cast<int64_t>(std::random_device{}());
-    torch::manual_seed(static_cast<uint64_t>(seed));   // seeds CPU + all CUDA device generators
-    auto noise = torch::randn({1, 16, Hlat, Wlat},
+    // Per-JOB generator — never torch::manual_seed, which mutates the process-global
+    // default generator and is raced by every other GPU runner thread (concurrent
+    // jobs corrupt each other's seeds). Mirrors the sampler-noise path below.
+    auto gen = make_job_generator(impl_->device, static_cast<uint64_t>(seed));
+    auto noise = torch::randn({1, 16, Hlat, Wlat}, gen,
                               torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
 
     // txt2img: pure noise (the sampler scales it by sigmas[0] ≈ 1). img2img/hires: VAE-encode the

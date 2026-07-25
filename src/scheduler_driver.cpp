@@ -646,6 +646,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 break;
             default:                                    // Atomic (single-stage whole-job): local-staple on home
                 if (home >= 0 && home < static_cast<int>(runners_.size())) {
+                    // ONE-ACTIVE-JOB SERIALIZATION: a generation atomic stage (e.g. the ESRGAN /
+                    // enhance-source pass in an img2img/hires pipeline) must NOT run on a card that
+                    // another job is mid-pipeline on — its model + scratch load would evict the
+                    // holder's checkpoint and force a reload (the interleave-thrash). Defer it (leave
+                    // Ready → re-evaluated next tick / on the holder's GpuReady) if the card is held by
+                    // a different job. Aux forwards (tagger/caption/bgremove/vlm) are the documented
+                    // overlap exception and are never gated.
+                    if (!overlap_exempt_op(s->op_tag()) && !card_free_for(home, s->job_id())) {
+                        prep_pending_.store(true, std::memory_order_release);   // arm a 20ms re-check
+                        break;   // leave Ready; do NOT set Assigned/push
+                    }
+                    take_card(home, s->job_id());       // first GPU stage → this job holds its card for the whole pipeline
                     s->set_state(StageState::Assigned);
                     runners_[home]->push(s);
                 } else {                                // §S.2 Finding-5: unroutable home (gpu-count drift) ->

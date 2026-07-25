@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -93,6 +94,36 @@ private:
     // denoise onto a busy card — which on a tight card OOMs both. Empty = free.
     // Driver-loop-only access (same thread as accept_pins_).
     std::vector<JobId>       active_job_;
+
+    // --- one-active-job-per-GPU serialization helpers (enforce the invariant
+    // documented on active_job_ above at EVERY GPU push site, not just the pooled
+    // Head/Denoise claim). A job takes its card on its FIRST GPU-touching stage
+    // and holds it until terminal; any other (non-aux) job's GPU stage defers.
+    // This is what stops overcommit/claim-ahead jobs from interleaving their
+    // loads onto a busy card and evicting the holder's checkpoint (the reload-
+    // thrash). Driver-loop-only access, like active_job_ itself. ---
+    //
+    // The card is available to `job` iff nobody holds it or `job` already does.
+    bool card_free_for(int g, const JobId& job) const {
+        return g < 0 || g >= static_cast<int>(active_job_.size())
+            || active_job_[g].empty() || active_job_[g] == job;
+    }
+    // Take the hold for `job` if the card is unheld (idempotent for the holder).
+    void take_card(int g, const JobId& job) {
+        if (g >= 0 && g < static_cast<int>(active_job_.size()) && active_job_[g].empty())
+            active_job_[g] = job;
+    }
+    // Small aux forwards (tagger / caption / bgremove / VLM) never load a
+    // generation checkpoint and are the DOCUMENTED overlap exception (the pinned
+    // tagger runs alongside generation). They are exempt from the one-job hold so
+    // moderation/caption throughput isn't serialized behind generation pipelines.
+    static bool overlap_exempt_op(std::string_view op) {
+        return op.find("tag")      != std::string_view::npos
+            || op.find("caption")  != std::string_view::npos
+            || op.find("bgremove") != std::string_view::npos
+            || op.find("vlm")      != std::string_view::npos;
+    }
+
     BondLedger               bond_ledger_;
     TailDrainGrouper         tail_grouper_;
     std::unique_ptr<FeasibilityPredicate> feasibility_;

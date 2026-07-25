@@ -108,10 +108,21 @@ private:
         return g < 0 || g >= static_cast<int>(active_job_.size())
             || active_job_[g].empty() || active_job_[g] == job;
     }
-    // Take the hold for `job` if the card is unheld (idempotent for the holder).
+    // Give `job` the EXCLUSIVE hold of card g: first release any OTHER card this
+    // job still holds (its mobile stages moved on to g), then mark g. A job owns
+    // exactly ONE card at a time — the one it is currently running a stage on — so
+    // a card it has moved off of is freed immediately instead of sitting held-but-
+    // idle. Without this a job accumulated a hold on every GPU its stages ever
+    // touched (pooled claim on one, atomic take on home, tail on a third) and
+    // released them only at terminal, so the fleet wedged: every card held by some
+    // job that was only actively using one. Callers must have passed card_free_for
+    // (g is unheld or already this job's). Driver-loop-only, like active_job_.
     void take_card(int g, const JobId& job) {
-        if (g >= 0 && g < static_cast<int>(active_job_.size()) && active_job_[g].empty())
-            active_job_[g] = job;
+        if (g < 0 || g >= static_cast<int>(active_job_.size())) return;
+        for (std::size_t o = 0; o < active_job_.size(); ++o)
+            if (static_cast<int>(o) != g && active_job_[o] == job)
+                active_job_[o].clear();
+        active_job_[g] = job;
     }
     // NOTE: there is deliberately no op-name overlap exemption. Every GPU-touching
     // stage serializes under the one-active-job hold (one task per GPU). The only

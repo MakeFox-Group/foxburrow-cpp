@@ -722,8 +722,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             && !active_job_[g].empty() && active_job_[g] != ps.job_id)
             continue;
         if (ready_pool_.try_claim(ps.stage->id(), ps.enqueued_epoch, g)) {
-            if (g >= 0 && g < static_cast<int>(active_job_.size()))
-                active_job_[g] = ps.job_id;   // this GPU is now this job's until it terminates
+            take_card(g, ps.job_id);   // exclusive: this job's current card; frees any it moved off of
             if (auto cj = wq.get_job(ps.job_id)) {                      // soft -> hard at first CLAIM
                 const int h = cj->home_gpu();
                 if (cj->firm_pin() && h >= 0 && h < static_cast<int>(accept_pins_.size()))

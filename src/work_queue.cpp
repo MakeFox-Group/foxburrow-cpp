@@ -564,6 +564,13 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
             it->second->set_result(std::move(result));
             it->second->set_state(JobState::Done);   // stamps completed_at
             became_done = true;
+            // Release the DAG-decomposition index on the Done transition — same as the
+            // cancel / on_stage_failed / on_job_failed doors already do. Without this a
+            // later same-id re-submit is skipped by jobs_needing_decomposition() (the
+            // stages_by_job_ entry still hits), so it wedges in Queued forever and
+            // permanently burns a main-lane slot — the burrow degrades to zero capacity
+            // one wedged id at a time.
+            stages_by_job_.erase(id);
 
             // Map the JobKind to a TrafficKind. Unknown has no traffic kind →
             // leave record_traffic false. set_state(Done) above stamped
@@ -790,6 +797,11 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
             job->set_state(JobState::Failed);     // stamps completed_at → reap_terminal cleans it later
             reaped.push_back(std::move(r));
         }
+        // Release the decomposition index for every job just failed here. The terminal
+        // doors erase it, but reap_stalled sets Failed directly (no on_job_failed), so
+        // without this a re-submit of the same id within the reap_terminal cleanup
+        // window is skipped by jobs_needing_decomposition() and wedges in Queued.
+        for (const auto& r : reaped) stages_by_job_.erase(r.id);
     }
     // Outside the lock (StageBus + EventBus both take their own): wake any
     // runner parked in take() on a reaped slot, then publish the terminals.

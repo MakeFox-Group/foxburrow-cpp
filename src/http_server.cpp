@@ -406,13 +406,30 @@ public:
         bool             is_claim = false;
         std::string      job_id;
         foxburrow::Epoch attempt_epoch{};
+        // Abandon deadline: a submit/claim stashes here awaiting its binary frame. If
+        // the frame never arrives, the entry must not wedge every later binary-bearing
+        // submit on this session — it expires and is treated as absent.
+        std::chrono::steady_clock::time_point deadline{};
     };
-    void set_pending_submit(PendingSubmit p) { std::lock_guard<std::mutex> lk(mu_); pending_submit_ = std::move(p); }
+    void set_pending_submit(PendingSubmit p) {
+        std::lock_guard<std::mutex> lk(mu_);
+        p.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        pending_submit_ = std::move(p);
+    }
     std::optional<PendingSubmit> take_pending_submit() {
         std::lock_guard<std::mutex> lk(mu_);
+        if (pending_submit_ && std::chrono::steady_clock::now() > pending_submit_->deadline)
+            pending_submit_.reset();   // abandoned (binary frame never arrived)
         auto p = std::move(pending_submit_); pending_submit_.reset(); return p;
     }
-    bool has_pending_submit() const { std::lock_guard<std::mutex> lk(mu_); return pending_submit_.has_value(); }
+    bool has_pending_submit() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (pending_submit_ && std::chrono::steady_clock::now() > pending_submit_->deadline) {
+            pending_submit_.reset();   // expired → absent, so a new submit isn't wedged
+            return false;
+        }
+        return pending_submit_.has_value();
+    }
 
 private:
     struct InFrame { bool binary = false; std::string data; };
@@ -518,7 +535,7 @@ private:
     bool writing_ = false;   // io_strand_-local
     bool closed_  = false;   // io_strand_-local
     std::unordered_set<std::string> subs_{"all"};   // default
-    std::optional<PendingSubmit> pending_submit_;
+    mutable std::optional<PendingSubmit> pending_submit_;   // mutable: has_pending_submit() clears an expired entry
     bool closing_ = false;   // mu_-protected
 };
 
@@ -1430,7 +1447,12 @@ void ws_handle_claim(WSSession& session,
             session.push_json(e);
             return;
         }
-        g_claim_fence[job_id] = attempt_epoch;
+        // The fence is COMMITTED only at the accept point below (just before
+        // WorkQueue::submit), never here. Committing before the intervening
+        // rejection paths (missing_payload / model_not_ready / bad_params /
+        // unknown_kind / wont_fit) would poison a rejected (job_id, epoch) forever:
+        // no job enters the queue, so no terminal ever prunes the fence, and the
+        // bot's re-offer at the same epoch then fails the strictly-greater check.
     }
 
     std::shared_ptr<foxburrow::Job> job;
@@ -1585,6 +1607,14 @@ void ws_handle_claim(WSSession& session,
         // hash<string> of it) so two distinct job_ids can't hash-collide into
         // one gate entry and wrongly fence/dedupe each other.
         foxburrow::broker_instance().accept_gate().accept(id, attempt_epoch);
+    }
+
+    // Commit the burrow-local claim fence HERE — past every rejection path — so only
+    // a genuinely accepted claim advances it (a later terminal prunes it via
+    // prune_claim_fence). Read/compared at the epoch-fence check above.
+    if (!bot_job_id.empty()) {
+        std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+        g_claim_fence[job_id] = attempt_epoch;
     }
 
     WSManager::get().register_submitter(
@@ -2758,13 +2788,17 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
             foxburrow::WorkQueue::instance().get_job(jid))
         {
             const auto s = jp->state();
-            if (s == foxburrow::JobState::Queued
-                || s == foxburrow::JobState::Assigned)
+            // Cancel anything not already terminal — WorkQueue::cancel supports a
+            // Running job (it cascade-cancels its live stages). Refusing Running left
+            // a user unable to stop an in-flight job.
+            if (s != foxburrow::JobState::Done
+                && s != foxburrow::JobState::Failed
+                && s != foxburrow::JobState::Cancelled)
             {
                 foxburrow::WorkQueue::instance().cancel(jid);
                 ok = true;
             } else {
-                reason = "already past Queued";
+                reason = "already terminal";
             }
         } else {
             reason = "no such job";
@@ -3125,7 +3159,6 @@ void handle_one_request(
                     }
                     const std::uint64_t sid = WSManager::get().next_session_id();
                     auto session = std::make_shared<WSSession>(std::move(ws), sid, dispatcher, events, asio::make_strand(ws_handler_pool().get_executor()));
-                    WSManager::get().add(session);
 
                     // Welcome frame — instance metadata + capability union
                     // + per-kind concurrency ceiling so the bot can route
@@ -3263,6 +3296,11 @@ void handle_one_request(
                     // pre-populate its routing decisions; later changes
                     // arrive as deltas + via status_update.
                     ws_push_inventory(*session, dispatcher);
+
+                    // Register for broadcasts ONLY AFTER welcome + inventory are pushed,
+                    // so a status_update / inventory_delta can never overtake the base
+                    // snapshot on a freshly-connected session.
+                    WSManager::get().add(session);
 
                     // Async lifecycle: every Beast stream op (read/write -- and Beast internal
                     // auto-pong, emitted while servicing async_read) runs on the session io_strand,
@@ -3627,10 +3665,13 @@ void handle_one_request(
                             // placement (credit, claim CAS), so this path just enqueues. Its
                             // leftovers (lane_keys + a `resident` scan) survived as pure dead
                             // computation on every submit and are now removed.
+                            // Clamp BOTH ends: a caller-supplied wait_timeout with no
+                            // upper bound pins this (blocking) io thread — which also
+                            // pumps WebSocket sessions — for as long as the client asks.
                             const auto deadline =
                                 std::chrono::steady_clock::now()
                                 + std::chrono::milliseconds(
-                                    std::max(1, get_or<int>(q, "wait_timeout", 60000)));
+                                    std::clamp(get_or<int>(q, "wait_timeout", 60000), 1, 120000));
                             // §U.7 service tier from the REST request (premium/free); absent => Premium.
                             j->set_service_tier(get_or<std::string>(q, "tier", "premium") == "free"
                                 ? foxburrow::ServiceTier::Free : foxburrow::ServiceTier::Premium);
@@ -3990,14 +4031,16 @@ void handle_one_request(
                         continue;
                     }
 
-                    // DELETE /jobs/<id> → cancel a queued/assigned job.
+                    // DELETE /jobs/<id> → cancel any non-terminal job (Running too:
+                    // WorkQueue::cancel cascade-cancels its live stages).
                     const auto s = jp->state();
-                    if (s != foxburrow::JobState::Queued
-                        && s != foxburrow::JobState::Assigned)
+                    if (s == foxburrow::JobState::Done
+                        || s == foxburrow::JobState::Failed
+                        || s == foxburrow::JobState::Cancelled)
                     {
                         auto r = make_error_response(req.version(), req.keep_alive(),
                             http::status::conflict,
-                            "cannot cancel (already past Queued)",
+                            "cannot cancel (already terminal)",
                             "cancel_too_late");
                         http::write(socket, r, ec);
                         if (ec || !req.keep_alive()) break;

@@ -249,7 +249,10 @@ torch::Tensor tiled_vae_encode_mean_impl(const torch::Tensor& img, int tile_size
     int tile_h = std::min(tile_size, Hi);
     int tile_w = std::min(tile_size, Wi);
     const int min_tile_axis = std::min(tile_h, tile_w);
-    if (overlap >= min_tile_axis) overlap = min_tile_axis / 4;
+    // Degenerate overlap → back off to ~1/4 of the tile, but SNAP to a multiple of 8:
+    // this encode core scatters on the /8 latent lattice, and a raw /4 (e.g. 24/4=6)
+    // would misalign the pixel tile starts against it.
+    if (overlap >= min_tile_axis) overlap = (min_tile_axis / 4 / 8) * 8;
 
     // Per-axis tile starts. This core slices in PIXELS, so the stride floor is 8 — the same
     // one-latent-unit minimum the decode core spells as 1 on its latent lattice.

@@ -747,13 +747,16 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
         int te_patched = 0;
         {
             ComponentLoadScope te_scope(StageKind::APPLY_LORA, stage_model_or("Anima-Qwen3"));
+            // Arm the revert guard BEFORE the attach loop: if apply_lora throws partway,
+            // the already-attached deltas must still be reverted, or they leak permanently
+            // onto the SHARED Qwen3 module and contaminate every later job. (No-op revert
+            // when nothing was patched.)
+            te_guard.q = &*q;
             for (const auto& [lfile, lscale] : req.resolved_loras)
                 if (lfile) te_patched += foxburrow::apply_lora(*q, *lfile, "lora_te_", lscale);
         }
-        if (te_patched > 0) {
-            te_guard.q = &*q;
+        if (te_patched > 0)
             spdlog::info("[anima] text-encoder LoRA: patched {} Qwen3 module(s) at-output", te_patched);
-        }
     }
 
     // Per-stage check-and-evict for the Qwen3 forward (sequence-bounded → modest working set).

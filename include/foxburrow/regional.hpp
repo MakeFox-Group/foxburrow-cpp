@@ -127,6 +127,10 @@ public:
 private:
     struct CachedMask { int64_t seq_len; torch::Tensor mask; };
     std::vector<CachedMask> cache_;
+    // Identity of the region_masks the cache_ entries were derived from. When
+    // region_masks is reassigned (e.g. a hires pass rebuilds it at a new resolution),
+    // mask_for_seq_len detects the change and drops the now-stale cache.
+    const void*             cache_basis_ = nullptr;
 };
 
 // Thread-local active state pointer. Set to non-null by the pipeline

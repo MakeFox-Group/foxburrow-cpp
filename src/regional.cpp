@@ -336,6 +336,11 @@ torch::Tensor build_region_masks(const std::vector<RegionInfo>& regions,
 // ---------------------------------------------------------------------------
 
 torch::Tensor RegionalAttnState::mask_for_seq_len(int64_t seq_len) {
+    // Drop the cache when region_masks itself changed (a hires pass rebuilt it at a new
+    // resolution): entries are derived from the PREVIOUS masks, so a colliding seq_len
+    // would otherwise return a stale mask.
+    const void* cur = region_masks.defined() ? region_masks.data_ptr() : nullptr;
+    if (cur != cache_basis_) { cache_.clear(); cache_basis_ = cur; }
     for (const auto& c : cache_) if (c.seq_len == seq_len) return c.mask;
 
     TORCH_CHECK(region_masks.defined(), "RegionalAttnState: region_masks not set");

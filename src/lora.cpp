@@ -1097,12 +1097,32 @@ static bool bake_module_into(
                 }
             }
         } else {  // is_b
+            bool matched_b = false;
             for (int ci = 0; ci < nc; ++ci) {
                 if (lf->get(cands[ci] + ".b_norm")) {
                     ensure();
                     auto b = lf->materialize(cands[ci] + ".b_norm").to(running.device(), running.scalar_type()).flatten();
                     if (b.numel() == numel) { running.add_(b, ls); touched = true; }
+                    matched_b = true;
                     break;
+                }
+            }
+            // `diff`-style LoRAs (Kohya `full` / difference-extracted networks)
+            // carry a Linear/Conv bias delta as <module>.diff_b. reconstruct_lora
+            // fills rec.bias_delta from it and the at-output path folds it in
+            // (LinearImpl/Conv2dImpl forward), but every BAKE path consumed only
+            // rec.D — so baking such a LoRA silently produced a different image
+            // than applying it at-output, with no diagnostic. Probe it here so
+            // the bake paths reach parity.
+            if (!matched_b) {
+                for (int ci = 0; ci < nc; ++ci) {
+                    if (lf->get(cands[ci] + ".diff_b")) {
+                        ensure();
+                        auto b = lf->materialize(cands[ci] + ".diff_b")
+                                     .to(running.device(), running.scalar_type()).flatten();
+                        if (b.numel() == numel) { running.add_(b, ls); touched = true; }
+                        break;
+                    }
                 }
             }
         }
@@ -1178,6 +1198,14 @@ int bake_module_inplace(
         const std::string& name = kv.key();
         if (lin || cv) {
             merge(lin ? lin->weight : cv->weight, name + ".weight", /*is_wt=*/true, /*is_nw=*/false);
+            // Linear/Conv BIAS. diff-style LoRAs carry a bias delta as
+            // <module>.diff_b, which the at-output path folds in; this walk
+            // previously visited only .weight, so the in-place bake could not
+            // reach it even now that bake_module_into probes for it. Modules
+            // constructed with bias=false leave this undefined.
+            auto& lcb = lin ? lin->bias : cv->bias;
+            if (lcb.defined())
+                merge(lcb, name + ".bias", /*is_wt=*/false, /*is_nw=*/false);
         } else {   // LayerNorm / GroupNorm: affine weight (w_norm) + bias (b_norm), no matmul fold
             merge(ln ? ln->weight : gn->weight, name + ".weight", /*is_wt=*/false, /*is_nw=*/true);
             merge(ln ? ln->bias   : gn->bias,   name + ".bias",   /*is_wt=*/false, /*is_nw=*/false);

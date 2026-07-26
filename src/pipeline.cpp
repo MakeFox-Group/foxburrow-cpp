@@ -706,18 +706,39 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     std::vector<EncodedSide> region_neg_sides;
     torch::Tensor region_embeds_stack;          // [N, 77*chunks, 2048] bf16/fp16
     torch::Tensor uncond_region_embeds_stack;   // [N, 77*chunks, 2048] when per-region-neg
+    torch::Tensor base_embeds_stack;            // [1, 77*chunks, 2048] ADDBASE layer
     if (regional_active) {
         region_pos_sides.reserve(rp_parsed.regions.size());
         for (const auto& r : rp_parsed.regions) {
             region_pos_sides.push_back(
                 encode_prompt(clip_l, clip_g, bpe, r.prompt, device));
         }
-        // Align all positive regions to the same chunk count.
+        // ADDBASE: parse_regional_prompt strips the text before ADDBASE out of
+        // the body and parks it in base_prompt. Nothing here used to read it,
+        // so those words were removed from the prompt and then conditioned
+        // NOTHING — with base_ratio defaulting to 0 the ADDBASE branch in
+        // CrossAttentionImpl::forward never fired either. Encode it as a
+        // full-image (unmasked) layer, exactly as the Anima path does.
+        EncodedSide base_side;
+        const bool have_base = !rp_parsed.base_prompt.empty();
+        if (have_base)
+            base_side = encode_prompt(clip_l, clip_g, bpe,
+                                      rp_parsed.base_prompt, device);
+
+        // Align all positive regions to the same chunk count. The base layer
+        // participates in the max: it is concatenated against the same token
+        // axis, so a longer base prompt must widen everyone, not get truncated.
         int max_pos_chunks = 0;
         for (const auto& s : region_pos_sides)
             max_pos_chunks = std::max(max_pos_chunks, s.num_chunks);
+        if (have_base)
+            max_pos_chunks = std::max(max_pos_chunks, base_side.num_chunks);
         for (auto& s : region_pos_sides)
             pad_encoded_to(s, max_pos_chunks, clip_l, clip_g, bpe, device);
+        if (have_base) {
+            pad_encoded_to(base_side, max_pos_chunks, clip_l, clip_g, bpe, device);
+            base_embeds_stack = base_side.sequence.to(dtype);   // [1, 77*chunks, 2048]
+        }
         std::vector<torch::Tensor> seq_pieces;
         for (auto& s : region_pos_sides) seq_pieces.push_back(s.sequence);
         region_embeds_stack = torch::cat(seq_pieces, /*dim=*/0).to(dtype);
@@ -1403,6 +1424,11 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             rstate.uncond_region_embeds = uncond_region_embeds_stack;
         } else {
             rstate.uncond_text_embeds = neg.sequence.to(dtype);
+        }
+        if (base_embeds_stack.defined()) {
+            rstate.base_embeds = base_embeds_stack;
+            rstate.base_ratio  = req.regional_base_ratio > 0.0f
+                               ? req.regional_base_ratio : 0.2f;
         }
         rstate.region_masks = build_region_masks(
             rp_parsed.regions, H_latent, W_latent, device, dtype);

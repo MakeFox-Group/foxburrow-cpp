@@ -230,9 +230,17 @@ public:
     // Returns total bytes freed across both phases. Verbose log shows
     // the residency snapshot before, candidates considered per tier,
     // and exact picks with rationale.
+    // `allow_soft = false` confines eviction to the STALE tier: the loop
+    // stops when stale is exhausted instead of widening to soft. Admission
+    // STEP 2 requires this. Its `EV >= deficit` guard sums DECLARED bytes
+    // while the loop credits MEASURED live deltas, so an unload that frees
+    // less than it declared (a declined unload frees 0) could otherwise run
+    // stale dry and spill into soft entries the caller's own stage is about
+    // to reuse — the exact outcome STEP 2 exists to prevent.
     std::size_t reserve_for(std::size_t bytes_needed,
                             const std::unordered_set<Token>& hard_active,
-                            const std::unordered_set<Token>& soft_active);
+                            const std::unordered_set<Token>& soft_active,
+                            bool allow_soft = true);
 
     // Single-tier overload — back-compat for legacy callers. Treats
     // `active` as hard_active; soft_active is empty.

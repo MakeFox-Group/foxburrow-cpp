@@ -529,7 +529,8 @@ VRAMRegistry::EvictionEstimate VRAMRegistry::estimate_eviction(
 
 std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
                                       const std::unordered_set<Token>& hard_active,
-                                      const std::unordered_set<Token>& soft_active)
+                                      const std::unordered_set<Token>& soft_active,
+                                      bool allow_soft)
 {
     if (bytes_needed == 0) return 0;
     const auto now = std::chrono::steady_clock::now();
@@ -617,6 +618,17 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
     for (std::size_t idx = 0; ; ++idx) {
         if (freed >= bytes_needed) break;
         if (idx >= ordered.size()) {
+            if (!allow_soft) {
+                // STALE-ONLY caller: stop at the tier boundary. The shortfall
+                // is reported by the caller's own post-eviction re-poll.
+                if (freed < bytes_needed)
+                    spdlog::info("[{}] vram-registry: stale-only reserve stopped at "
+                                 "tier boundary — freed {:.1f} of {:.1f} MiB "
+                                 "(soft entries left intact by request)",
+                                 device_.str(), freed/(1024.0*1024.0),
+                                 bytes_needed/(1024.0*1024.0));
+                break;
+            }
             if (!widened) { widen_to_soft(); }
             if (idx >= ordered.size()) break;   // everything evictable is gone
         }
@@ -1573,7 +1585,7 @@ AdmissionResult VRAMRegistry::admit_activation(
             // STEP 2 — STALE-ONLY eviction when stale alone covers the deficit
             // (never widen to soft before the structural-reject decision).
             if (EV >= deficit) {
-                reserve_for(deficit, hard_active, soft_active);
+                reserve_for(deficit, hard_active, soft_active, /*allow_soft=*/false);
                 avail = available_bytes();   // re-polls the driver itself
             }
 

@@ -1,4 +1,6 @@
 build/
+# Out-of-tree / per-toolchain build dirs (build-213, build-cu126, ...).
+build-*/
 .cache/
 compile_commands.json
 *.o
@@ -46,6 +48,10 @@ engines.jsonl
 .fpcache
 
 # Logs / scratch
+logs/
+*.csv
+foxburrow.ini.bak*
+conf/foxburrow.ini.bak*
 *.log
 foxburrowd.crash.log
 models/wan/

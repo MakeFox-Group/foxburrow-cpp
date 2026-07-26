@@ -1218,13 +1218,35 @@ void ws_handle_submit(WSSession& session,
         // leak the slot.
         global_traffic_stats().lane_admit({"tag"});
         asio::post(tagger_pool().get_executor(),
-            [wsess, tagjob, dev_index, rq]() {
+            [wsess, tagjob, dev_index, rq, resolved]() {
                 std::string error;
+                // Time the forward so the tag endpoint reports real latency. This path
+                // BYPASSES the WorkQueue, and on_complete() — the ONLY thing that feeds
+                // completed_lifetime / completed_last_hour / p50 / p95 — is called from
+                // exactly one place: the WorkQueue's Running->Done transition. So tagging
+                // could run all day while /status reported endpoints.tag as all-zero, on
+                // every burrow, by construction. lane_admit/lane_release below track
+                // OCCUPANCY only; they are not completion counters. Record it here.
+                const auto tag_t0 = std::chrono::steady_clock::now();
                 try {
                     // Gpus is a process-lifetime singleton — the ref is stable.
                     tagjob->run(foxburrow::Gpus::instance()[dev_index]);
                 } catch (const std::exception& e) { error = e.what(); }
                 catch (...) { error = "tagger forward failed"; }
+                const double tag_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tag_t0).count();
+                // Failures are recorded too, per TrafficStats' documented contract, so the
+                // histogram includes failure-mode latency.
+                global_traffic_stats().on_complete(foxburrow::TrafficKind::Tag,
+                                                   resolved, dev_index, tag_ms);
+                // ...and SAY SO, in ONE line like the upscale/bgremove paths. This path
+                // had no spdlog call anywhere (nor does TagJob::run), so tagging was
+                // invisible on both axes at once: no counter and no log line. An operator
+                // reading a burrow's log saw upscale/bgremove traffic and concluded the
+                // card was not tagging, when it may have been serving every tag in the fleet.
+                spdlog::info("tag: gpu={} model={} {} in {:.0f}ms",
+                             dev_index, resolved,
+                             error.empty() ? "ok" : ("FAILED: " + error), tag_ms);
                 global_traffic_stats().lane_release({"tag"});
                 auto s = wsess.lock();
                 if (!s) return;   // client disconnected; drop quietly

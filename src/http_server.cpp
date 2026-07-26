@@ -1602,6 +1602,31 @@ void ws_handle_claim(WSSession& session,
     // denoise is committed LATER by a separate per-stage CLAIM CAS, fired when the
     // denoise stage becomes ready (scheduler_driver) — so a job whose provisional
     // pin loses a race never wastes the denoise.
+    // Commit the burrow-local claim fence HERE — past every rejection path — so only
+    // a genuinely accepted claim advances it (a later terminal prunes it via
+    // prune_claim_fence). Read/compared at the epoch-fence check above.
+    if (!bot_job_id.empty()) {
+        std::lock_guard<std::mutex> lk(g_claim_fence_mu);
+        auto& fenced = g_claim_fence[job_id];
+        // MONOTONE + RE-CHECKED. The check at the top of this function and this commit
+        // are separate lock acquisitions, so two concurrent claims for the same job can
+        // both pass the check; and a blind assign could also move the fence BACKWARDS
+        // (a slower, lower-epoch claim committing after a higher one). Both would let a
+        // superseded denoise through. Re-verify under this hold and only ever advance:
+        // whoever commits second and is not strictly greater loses and is refused.
+        if (fenced != foxburrow::Epoch{} && !(attempt_epoch > fenced)) {
+            nlohmann::json e;
+            e["type"]    = "claim_error";
+            e["req_id"]  = req_id;
+            e["code"]    = "superseded";
+            e["job_id"]  = job_id;
+            e["message"] = "claim attempt_epoch superseded by a concurrent accepted claim";
+            session.push_json(e);
+            return;
+        }
+        fenced = attempt_epoch;
+    }
+
     {
         // Key the exactly-once ACCEPT fence on the FULL job_id string (not a
         // hash<string> of it) so two distinct job_ids can't hash-collide into
@@ -1609,13 +1634,6 @@ void ws_handle_claim(WSSession& session,
         foxburrow::broker_instance().accept_gate().accept(id, attempt_epoch);
     }
 
-    // Commit the burrow-local claim fence HERE — past every rejection path — so only
-    // a genuinely accepted claim advances it (a later terminal prunes it via
-    // prune_claim_fence). Read/compared at the epoch-fence check above.
-    if (!bot_job_id.empty()) {
-        std::lock_guard<std::mutex> lk(g_claim_fence_mu);
-        g_claim_fence[job_id] = attempt_epoch;
-    }
 
     WSManager::get().register_submitter(
         id,

@@ -194,7 +194,17 @@ auto with_oom_recovery(torch::Device device,
                       term_freed / (1024.0 * 1024.0));
         if (device.is_cuda() && Gpus::initialised()) {
             try {
-                auto& g = Gpus::instance()[device.index()];
+                // Resolve by PHYSICAL cuda_index, not by subscripting Gpus with it:
+                // Gpus is indexed by LOGICAL lane, and with GPU-split several lanes share
+                // one cuda ordinal — so Gpus[device.index()] could offline a DIFFERENT
+                // card's lane while leaving the OOMing one in rotation. Every lane on the
+                // faulting physical card is affected (they share its VRAM), so offline
+                // them all; identical to the old behaviour when the card is not split.
+                std::vector<Gpu*> lanes;
+                for (auto* cand : Gpus::instance().all())
+                    if (cand && cand->cuda_index() == device.index()) lanes.push_back(cand);
+                for (auto* lp : lanes) {
+                auto& g = *lp;
                 // announce=FALSE. An exhausted OOM is a SOFTWARE condition on ONE card, not a
                 // hardware fault on the burrow. Announcing publishes GpuOffline, which the bot
                 // turns into MarkBurrowDown (FoxBurrowWorker.OnGpuOffline) — dropping the WS and
@@ -213,6 +223,7 @@ auto with_oom_recovery(torch::Device device,
                 // Start the probe so the card auto-recovers when the
                 // driver/allocator state settles. No-op if already running.
                 g.start_recovery_probe();
+                }   // per-lane loop
             } catch (...) {
                 // Best effort — singleton race during shutdown shouldn't
                 // suppress the original OOM throw.

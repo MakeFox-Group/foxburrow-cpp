@@ -895,6 +895,20 @@ Pipeline* ensure_pipeline(WorkerT* w,
                           double baked_evict_priority = 1.0,
                           AuxDeviceFinder aux_finder = {})
 {
+    // GPU-split terminal-OOM: a peer lane on this physical card exhausted its OOM ladder
+    // and marked us. Drop OUR pipelines now — we are on this lane's own runner thread,
+    // between stages, so it is safe here and nowhere else. Frees the VRAM the peer could
+    // not reach, which is what stops the card wedging permanently.
+    // MUST be before the family dispatch: this used to sit inside the SDXL branch, so an
+    // Anima/Wan/LTX/Z-Image/Flux2 lane never drained the marker and never released its
+    // VRAM for the OOMed peer — the exact permanent wedge the marker exists to prevent.
+    if (w->pending_drop_all.exchange(false, std::memory_order_acq_rel)) {
+        spdlog::warn("worker[{}]: dropping ALL pipelines (peer lane hit a terminal OOM on {})",
+                     w->index, w->device.str());
+        for (auto& [label, p] : w->sdxl_pipelines) if (p) p->invalidate_loaded();
+        for (auto& [fam, p]   : w->pipelines)      if (p) p->invalidate_loaded();
+    }
+
     // Cross-family pipeline eviction (regardless of which branch
     // below handles the new family). ZImage + Flux2 Pipeline objects
     // retain internal tensor state (block prefetcher buffers, Qwen3
@@ -948,17 +962,6 @@ Pipeline* ensure_pipeline(WorkerT* w,
         // between stages, so nothing is using them. Never drop the checkpoint
         // we're about to use (its pipeline is still valid even though the file
         // left the FileCache — the ComponentManager holds the loaded weights).
-        // GPU-split terminal-OOM: a peer lane on this card exhausted its OOM ladder and
-        // marked us. Drop OUR pipelines now — we're on this lane's own runner thread,
-        // between stages, so it's safe here and nowhere else. Frees the VRAM the peer
-        // couldn't reach, which is what stops the card wedging permanently.
-        if (w->pending_drop_all.exchange(false, std::memory_order_acq_rel)) {
-            spdlog::warn("worker[{}]: dropping ALL pipelines (peer lane hit a terminal "
-                         "OOM on {})", w->index, w->device.str());
-            for (auto& [label, p] : w->sdxl_pipelines) if (p) p->invalidate_loaded();
-            for (auto& [fam, p]   : w->pipelines)      if (p) p->invalidate_loaded();
-        }
-
         {
             std::set<std::string> drops;
             {

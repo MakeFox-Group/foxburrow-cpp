@@ -328,16 +328,22 @@ private:
         torch::Device bake_dev);
 
     struct Worker {
-        Worker(int idx, torch::Device d, GpuConfig g, Dispatcher* p)
+        // `reg` is the PHYSICAL card's registry. With GPU-split (parallel_stages>1)
+        // every logical lane on a cuda_index is handed the SAME registry — one ledger
+        // per card, never one per lane (a per-lane ledger split-brains residency,
+        // aliases tokens across lanes, and fences the shared allocator at 1/N).
+        Worker(int idx, torch::Device d, GpuConfig g, Dispatcher* p,
+               std::shared_ptr<VRAMRegistry> reg)
             : index(idx), device(d), gpu(std::move(g)),
-              vram(std::make_unique<VRAMRegistry>(d)), parent(p) {}
+              vram(std::move(reg)), parent(p) {}
         int index;
         torch::Device device;
         GpuConfig gpu;
 
-        // Per-device VRAM registry — single source of truth for what's
-        // resident on this card.
-        std::unique_ptr<VRAMRegistry> vram;
+        // Per-PHYSICAL-device VRAM registry — single source of truth for what's
+        // resident on this card. SHARED by every split lane of the same card, so
+        // w->vram.get() == vram_registry_for(device) for all of them.
+        std::shared_ptr<VRAMRegistry> vram;
 
         // Z-Image / Flux2 pipelines (single-instance per worker).
         std::unordered_map<ModelFamily, std::unique_ptr<Pipeline>> pipelines;
@@ -357,6 +363,13 @@ private:
         // returning their pinned host slots to the pool. Guarded by its mutex.
         std::mutex pending_sdxl_drop_mu;
         std::set<std::string> pending_sdxl_drops;
+
+        // GPU-split terminal-OOM marker: a PEER lane on this same physical card hit an
+        // unrecoverable OOM and needs this lane's pipelines dropped too (they pin VRAM
+        // the peer can't reach). Set by the drop_all_pipelines hook, consumed by THIS
+        // lane's own runner thread at its next ensure_pipeline — the only thread allowed
+        // to touch these pipeline maps.
+        std::atomic<bool> pending_drop_all{false};
 
         // ---- Worker health ----
         // The foxburrow scheduler reads `Quarantined` to mask a card from
@@ -559,6 +572,10 @@ private:
     std::unordered_map<std::string, VlmRegHandle> vlm_reg_;
 
     std::vector<std::unique_ptr<Worker>> workers_;
+    // GPU-split: owning map of PHYSICAL cuda_index -> that card's single VRAMRegistry.
+    // Every logical lane's Worker holds a shared_ptr to its card's entry, so the ledger
+    // (residency, tokens, budget, allocator fence) is per CARD, never per lane.
+    std::map<int, std::shared_ptr<VRAMRegistry>> registries_by_cuda_index_;
 
     // Round-robin cursor for tagger_device() — spreads direct (parallel)
     // tagger forwards across the tagger-loaded GPUs.

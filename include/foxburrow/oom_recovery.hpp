@@ -84,13 +84,18 @@ inline void drain_cache(torch::Device device) {
 // registry's teardown reach — so it must be dropped at the terminal step or the card wedges forever.
 // MUST run on the device's own runner thread (the only thread allowed to touch the worker's pipeline
 // maps); phase-4 and the runner backstop both run there. Set-once before any OOM → no lock needed.
-inline std::function<std::size_t(torch::Device)>& drop_all_pipelines_hook() {
-    static std::function<std::size_t(torch::Device)> hook;
+// `logical_lane` identifies WHICH lane is calling (GPU-split: several logical lanes
+// share one cuda device, each with its own runner thread). The hook drops the calling
+// lane's pipelines inline — safe, we are on its thread — and hands peer lanes a marker
+// they honour on their OWN thread, since touching a peer's pipeline maps from here
+// would race its in-flight forward. -1 = caller unknown → no lane is touched inline.
+inline std::function<std::size_t(torch::Device, int)>& drop_all_pipelines_hook() {
+    static std::function<std::size_t(torch::Device, int)> hook;
     return hook;
 }
-inline std::size_t drop_all_pipelines(torch::Device device) {
+inline std::size_t drop_all_pipelines(torch::Device device, int logical_lane = -1) {
     auto& h = drop_all_pipelines_hook();
-    return h ? h(device) : 0;
+    return h ? h(device, logical_lane) : 0;
 }
 
 }  // namespace detail

@@ -1079,7 +1079,18 @@ int main(int argc, char** argv) {
                          enabled_cuda_index[i], e.what());
             continue;
         }
-        foxburrow::Gpu* gp = foxburrow::Gpus::instance().by_uuid(g_uuid);
+        // Resolve the LANE at this position, not by_uuid — every split sibling of a
+        // card shares a uuid, so by_uuid always returned lane 0 and lanes >=1 never
+        // got set_reserved_overhead (their reserved_vram_bytes stayed 0, over-stating
+        // the activation budget). enabled_cuda_index and Gpus are both per-lane in the
+        // same order, so position i IS this lane; uuid is verified as a sanity check.
+        foxburrow::Gpu* gp = nullptr;
+        if (foxburrow::Gpus::initialised()
+            && i < foxburrow::Gpus::instance().count()) {
+            auto& cand = foxburrow::Gpus::instance()[static_cast<int>(i)];
+            if (cand.uuid() == g_uuid) gp = &cand;
+        }
+        if (!gp) gp = foxburrow::Gpus::instance().by_uuid(g_uuid);   // fallback
         if (!gp) {
             spdlog::warn("per-card wiring: enabled device cuda:{} ({}) not found in "
                          "Gpus collection — skipping", enabled_cuda_index[i], g_uuid);
@@ -1162,16 +1173,15 @@ int main(int argc, char** argv) {
             const std::size_t safety_bytes =
                 static_cast<std::size_t>(ini.defaults.vram_safety_margin_mib)
                 * 1024ULL * 1024ULL;
-            std::size_t free_post = (i < per_device_free_post.size())
+            const std::size_t free_post = (i < per_device_free_post.size())
                 ? per_device_free_post[i] : 0;
-            // GPU-split: N logical lanes share this physical card's VRAM. Partition
-            // the budget evenly so the lanes don't each claim the whole card. This is
-            // the fair per-lane SOFT cap; the fresh-cudaMemGetInfo check on every
-            // admission is the hard physical-overcommit gate. split_count==1 → unchanged.
-            const int split_n = (foxburrow::Gpus::initialised()
-                                 && static_cast<int>(i) < static_cast<int>(foxburrow::Gpus::instance().count()))
-                ? foxburrow::Gpus::instance()[static_cast<int>(i)].split_count() : 1;
-            if (split_n > 1) free_post /= static_cast<std::size_t>(split_n);
+            // GPU-split: the registry is per PHYSICAL card and SHARED by its lanes, so
+            // the budget is the whole card's honest free_post — never free_post/N. (An
+            // earlier /N partition fenced the shared allocator at 1/N of the card, so a
+            // single lane's normal working set threw over-budget.) Split lanes on one
+            // card contend on this one ledger, which is the physical truth; per-lane
+            // fairness is an occupancy question, not a budget one. Called once per lane
+            // with identical values — idempotent.
             // Off-pool constant = card_total − free_post (post-warm) = CUDA
             // context + warmed cuBLAS/cuDNN handle scratch. This is exactly
             // per_device_ctx_bytes[i]. Record it BEFORE set_budget so the
@@ -1193,13 +1203,33 @@ int main(int argc, char** argv) {
     // The diffusion checkpoints that the node-affinity scheduler actually
     // routes are loaded later on the node-bound GpuRunner threads.)
     {
+        // Index by PHYSICAL cuda_index, not by logical-lane position: ring_for() is
+        // called with real CUDA device indices, and with GPU-split there are more
+        // lanes than devices — sizing by lane count made preallocate CUDAGuard a
+        // non-existent ordinal (uncaught c10::Error -> std::terminate at startup) and
+        // mis-keyed every later ring lookup. Slots for absent devices stay -1 (skipped);
+        // split siblings share their card's single ring.
         std::vector<int> device_nodes;
         const auto ngpu = foxburrow::Gpus::instance().count();
-        device_nodes.reserve(ngpu);
-        for (std::size_t i = 0; i < ngpu; ++i)
-            device_nodes.push_back(
-                foxburrow::Gpus::instance()[static_cast<int>(i)].cpu_numa_node());
-        foxburrow::PinnedStagingRing::instance().preallocate(device_nodes);
+        for (std::size_t i = 0; i < ngpu; ++i) {
+            auto& g = foxburrow::Gpus::instance()[static_cast<int>(i)];
+            const int ci = g.cuda_index();
+            if (ci < 0) continue;
+            if (static_cast<std::size_t>(ci) >= device_nodes.size())
+                device_nodes.resize(static_cast<std::size_t>(ci) + 1, -1);
+            // Clamp to >=0: a present device must never look like the -1 "absent"
+            // sentinel (cpu_numa_node() returns -1 when sysfs is unreadable, which
+            // would otherwise silently skip a real card's ring). 0 = "the only node".
+            device_nodes[static_cast<std::size_t>(ci)] = std::max(0, g.cpu_numa_node());
+        }
+        // A staging-ring failure must never take the daemon down — copy_h2d already
+        // falls back to pageable copies.
+        try {
+            foxburrow::PinnedStagingRing::instance().preallocate(device_nodes);
+        } catch (const std::exception& e) {
+            spdlog::error("PinnedStagingRing::preallocate failed: {} — H2D falls back "
+                          "to pageable copies", e.what());
+        }
     }
 
     // §D/§18 tuning manifest: validate the cross-knob ordering lints at startup so

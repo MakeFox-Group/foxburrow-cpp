@@ -31,6 +31,11 @@ void PinnedStagingRing::preallocate(const std::vector<int>& device_nodes) {
     rings_.resize(device_nodes.size());
     for (std::size_t dev = 0; dev < device_nodes.size(); ++dev) {
         const int node = device_nodes[dev];
+        // device_nodes is indexed by PHYSICAL cuda_index; a slot of -1 means "no such
+        // enabled device at this ordinal" (e.g. a partially-enabled box). Skip it —
+        // CUDAGuard on a non-existent ordinal throws and would kill startup. Its ring
+        // stays null and ring_for() returns nullptr -> pageable-copy fallback.
+        if (node < 0) continue;
         auto dr = std::make_unique<DeviceRing>();
         dr->numa_node = node;
 

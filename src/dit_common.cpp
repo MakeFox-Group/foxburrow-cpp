@@ -1,6 +1,9 @@
 #include "foxburrow/dit_common.hpp"
 
+#include <c10/cuda/CUDAStream.h>   // per-lane stream key for the freqs cache (GPU-split)
+
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -33,11 +36,24 @@ torch::Tensor sinusoidal_timestep_embedding(const torch::Tensor& t,
     torch::Tensor freqs;
     if (cache) {
         static std::mutex freqs_mu;
-        static std::map<std::tuple<int, double, int8_t, int8_t>, torch::Tensor> freqs_cache;
-        const std::tuple<int, double, int8_t, int8_t> key{
+        static std::map<std::tuple<int, double, int8_t, int8_t, std::int64_t>, torch::Tensor> freqs_cache;
+        // Key includes the CURRENT CUDA STREAM. GPU-split runs several logical lanes on
+        // ONE physical device index, each on its own stream: keyed by device alone, lane
+        // A would publish a tensor whose arange/exp is still only ENQUEUED on stream A,
+        // and lane B would consume it on stream B before those kernels ran — reading
+        // uninitialised device memory (garbage timestep embeddings). Per-stream entries
+        // keep every consumer on the stream that produced its table; memoisation still
+        // works per lane, and unsplit behaviour is unchanged (one stream per device).
+        const std::int64_t stream_key = fdev.is_cuda()
+            ? static_cast<std::int64_t>(
+                  c10::cuda::getCurrentCUDAStream(
+                      static_cast<c10::DeviceIndex>(fdev.index())).id())
+            : 0;
+        const std::tuple<int, double, int8_t, int8_t, std::int64_t> key{
             half, max_period,
             static_cast<int8_t>(fdev.type()),
-            static_cast<int8_t>(fdev.has_index() ? fdev.index() : -1)};
+            static_cast<int8_t>(fdev.has_index() ? fdev.index() : -1),
+            stream_key};
         std::lock_guard<std::mutex> lk(freqs_mu);
         auto it = freqs_cache.find(key);
         freqs = (it != freqs_cache.end())

@@ -472,7 +472,10 @@ void GpuRunner::loop() {
                 // actually free for the re-queued fresh run. No-op if with_oom_recovery's phase-4 already
                 // dropped them. Runs on this runner thread → safe to touch the worker's pipelines.
                 if (is_oom(e)) {
-                    const std::size_t dropped = foxburrow::detail::drop_all_pipelines(gpu_.device());
+                    // Pass the LOGICAL lane so the hook drops OUR pipelines inline (we are
+                    // on this lane's thread) and only defers peer lanes on a split card.
+                    const std::size_t dropped =
+                        foxburrow::detail::drop_all_pipelines(gpu_.device(), gpu_.index());
                     if (dropped > 0)
                         spdlog::warn("[gpu-{}] OOM backstop: dropped all pipelines, freed {:.0f} MiB — "
                                      "card cleared for the re-queued run",

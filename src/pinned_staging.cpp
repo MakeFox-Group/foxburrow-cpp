@@ -3,14 +3,69 @@
 #include <chrono>
 
 #include "foxburrow/numa.hpp"
+#include "foxburrow/events.hpp"   // is_sticky_gpu_fault
+#include "foxburrow/gpus.hpp"     // local sticky-fault exclusion
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
+#include <set>
 
 namespace foxburrow {
+
+namespace {
+
+// A CUDA error in the staging ring used to be logged and silently degraded to a
+// pageable copy. That is right for a transient/allocation failure, but WRONG for a
+// STICKY context fault ("unspecified launch failure", illegal memory access,
+// device-side assert, misaligned address): a poisoned context fails EVERY later
+// operation on that device, so degrading just keeps feeding a dead card. Observed in
+// prod: one 4070-Ti threw 8110 identical errors while the scheduler happily kept
+// placing work on it, and nothing in the fleet's health surface reflected that the
+// card was gone.
+//
+// A sticky fault is per-PROCESS (the context is poisoned, the silicon is usually
+// fine), so it cannot be recovered in-process — the card must leave rotation. Offline
+// it LOCALLY (announce=false: the scheduler stops placing, capacity drops, the bot
+// routes elsewhere, and the burrow stays up serving its healthy cards) and say so ONCE
+// per device instead of thousands of times.
+void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) {
+    const char* msg = cudaGetErrorString(e);
+    if (!is_sticky_gpu_fault(msg ? msg : "")) {
+        spdlog::error("PinnedStagingRing[dev {}]: {}: {}", device_index, what, msg);
+        return;
+    }
+    static std::mutex mu;
+    static std::set<int> poisoned;
+    bool first = false;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        first = poisoned.insert(device_index).second;
+    }
+    if (!first) return;   // already excluded — do not spam
+    spdlog::error("PinnedStagingRing[dev {}]: {}: {} — STICKY CUDA FAULT: this device's "
+                  "context is poisoned and every later operation on it will fail. Taking "
+                  "cuda:{} OUT OF ROTATION locally (the burrow keeps serving its other "
+                  "cards). A DAEMON RESTART is required to clear the context; the silicon "
+                  "is usually fine.",
+                  device_index, what, msg, device_index);
+    try {
+        if (Gpus::initialised()) {
+            for (auto* g : Gpus::instance().all()) {
+                if (!g || g->cuda_index() != device_index) continue;
+                // announce=false → LOCAL exclusion (audit B3): the scheduler skips the
+                // card and capacity shrinks, but the whole burrow is NOT marked down.
+                g->go_offline(std::string("sticky CUDA fault in staging ring: ") + msg,
+                              /*announce=*/false);
+            }
+        }
+    } catch (...) { /* never let health bookkeeping throw out of the copy path */ }
+}
+
+}  // namespace
 
 PinnedStagingRing& PinnedStagingRing::instance() {
     static PinnedStagingRing ring;
@@ -126,8 +181,7 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
             // the depth is right (see DeviceRing's counters).
             const auto t0 = std::chrono::steady_clock::now();
             if (auto e = cudaEventSynchronize(b.ev); e != cudaSuccess)
-                spdlog::error("PinnedStagingRing[dev {}]: cudaEventSynchronize: {}",
-                              device_index, cudaGetErrorString(e));
+                note_staging_cuda_error(device_index, "cudaEventSynchronize", e);
             const auto dt = std::chrono::steady_clock::now() - t0;
             dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
             dr.ev_block_ns.fetch_add(
@@ -142,11 +196,9 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
         std::memcpy(b.ptr, s + off, n);                                      // pageable -> pinned
         if (auto e = cudaMemcpyAsync(d + off, b.ptr, n, cudaMemcpyHostToDevice, stream);
             e != cudaSuccess)
-            spdlog::error("PinnedStagingRing[dev {}]: cudaMemcpyAsync({} bytes): {}",
-                          device_index, n, cudaGetErrorString(e));
+            note_staging_cuda_error(device_index, "cudaMemcpyAsync", e);
         if (auto e = cudaEventRecord(b.ev, stream); e != cudaSuccess)
-            spdlog::error("PinnedStagingRing[dev {}]: cudaEventRecord: {}",
-                          device_index, cudaGetErrorString(e));
+            note_staging_cuda_error(device_index, "cudaEventRecord", e);
         b.ev_pending = true;
 
         {

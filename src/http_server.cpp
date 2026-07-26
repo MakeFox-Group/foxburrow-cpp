@@ -1639,13 +1639,19 @@ void ws_handle_claim(WSSession& session,
 // Factored out of status_snapshot_json so the welcome frame can carry gpus[]
 // too (the bot needs model-aware residency present on (re)connect, not just on
 // the next status_update).
-nlohmann::json build_gpus_json(Dispatcher& dispatcher) {
+// `pre` lets a caller that ALREADY fetched worker_statuses() pass it in: that call
+// does per-GPU cudaGetDeviceProperties + two cudaMemGetInfo, and the status snapshot
+// needs the same data twice (here and for models_resident). nullptr = fetch our own.
+nlohmann::json build_gpus_json(Dispatcher& dispatcher,
+                               const std::vector<Dispatcher::WorkerStatus>* pre = nullptr) {
     // Per-GPU snapshot — names, free/used VRAM, the resident model set.
     // Indexed loop: worker_statuses() iterates workers_ in order, so position
     // `wi` maps to gpu_config(wi)/worker_generate_pixels(wi) for the per-card
     // caps + pixel ceiling (those take a worker POSITION, not a device index).
     nlohmann::json gpus = nlohmann::json::array();
-    const auto worker_status_list = dispatcher.worker_statuses();
+    std::vector<Dispatcher::WorkerStatus> fetched;
+    if (!pre) fetched = dispatcher.worker_statuses();
+    const auto& worker_status_list = pre ? *pre : fetched;
     for (int wi = 0; wi < static_cast<int>(worker_status_list.size()); ++wi) {
         const auto& wst = worker_status_list[wi];
         nlohmann::json g;
@@ -1881,13 +1887,16 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // Per-GPU snapshot — names, free/used VRAM, the resident model set, the
     // per-card caps + the dedicated `idle` admittability bool. Factored into
     // build_gpus_json so the welcome frame carries the same gpus[] shape.
-    out["gpus"] = build_gpus_json(dispatcher);
+    // ONE worker_statuses() fetch for the whole snapshot — shared with models_resident
+    // below (it was fetched twice, paying the per-GPU CUDA queries each time).
+    const auto snapshot_workers = dispatcher.worker_statuses();
+    out["gpus"] = build_gpus_json(dispatcher, &snapshot_workers);
 
     // Daemon-wide resident-checkpoint set (label union across all cards) for
     // models_resident. Re-derived from worker_statuses() here rather than
     // threaded out of build_gpus_json so that helper stays a pure gpus[] view.
     std::unordered_set<std::string> resident;
-    for (const auto& wst : dispatcher.worker_statuses())
+    for (const auto& wst : snapshot_workers)
         for (const auto& r : wst.loaded_models)
             resident.insert(r.label);
     nlohmann::json mr = nlohmann::json::array();

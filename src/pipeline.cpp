@@ -564,11 +564,15 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             foxburrow::clear_loras(**clip_l_ptr);   // ptr -> holder -> Impl& (torch::nn::Module&)
             foxburrow::clear_loras(**clip_g_ptr);
             int nl = 0, ng = 0;
+            const std::size_t before = allocated_bytes_on(device);
             for (const auto& [lfile, lscale] : req.resolved_loras) {
                 if (!lfile) continue;
                 nl += apply_lora(**clip_l_ptr, *lfile, "lora_te1_text_model_", lscale);
                 ng += apply_lora_clip_g(**clip_g_ptr, *lfile, lscale);
             }
+            const std::size_t after = allocated_bytes_on(device);
+            mgr.register_lora_residency(ComponentManager::LoraSlot::Clip,
+                                        after > before ? after - before : 0);
             spdlog::info("sdxl: applied CLIP LoRAs at-output for local encode (te1={} + te2={} modules, "
                          "{} lora(s)) — gpu-resident bake / regional / advanced-cond path", nl, ng,
                          req.resolved_loras.size());
@@ -1839,10 +1843,14 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             // re-merged the stack W+=Δ in place, so applying them again at-output would double them.
             if (use_esrgan && !mgr.has_pending_bake()) {
                 foxburrow::clear_loras(*unet);  // no stacking onto a reused UNet
+                const std::size_t before = allocated_bytes_on(device);
                 for (const auto& [lfile, lscale] : req.resolved_loras) {
                     if (!lfile) continue;
                     apply_lora(*unet, *lfile, "lora_unet_", lscale);
                 }
+                const std::size_t after = allocated_bytes_on(device);
+                mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
+                                            after > before ? after - before : 0);
             }
         }
 
@@ -2049,6 +2057,11 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
     foxburrow::clear_loras(*clip_l);  // apply exactly this batch's set
     foxburrow::clear_loras(*clip_g);
+    // Measure what the at-output factors cost on-device so the VRAM ledger can
+    // see (and evict) them. Allocator delta is the same technique the component
+    // cache uses; the one-active-job-per-GPU gate keeps a concurrent runner from
+    // polluting it.
+    const std::size_t lora_alloc_before = allocated_bytes_on(device);
     for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
         if (!lfile) continue;
         int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
@@ -2057,6 +2070,12 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // apply lora_te2_ as well. Omitting it changed every such LoRA's result.
         int g = apply_lora_clip_g(*clip_g, *lfile, lscale);
         if (g > 0) spdlog::info("[batch] lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
+    }
+    {
+        const std::size_t after = allocated_bytes_on(device);
+        mgr.register_lora_residency(
+            ComponentManager::LoraSlot::Clip,
+            after > lora_alloc_before ? after - lora_alloc_before : 0);
     }
 
     std::vector<EncodedSide> negs, poses;
@@ -2174,11 +2193,15 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // W+=Δ into the resident UNet, so applying it again at-output would double the deltas.
     if (!mgr.has_pending_bake()) {
         foxburrow::clear_loras(*unet);  // apply exactly this batch's set
+        const std::size_t before = allocated_bytes_on(device);
         for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
             if (!lfile) continue;
             int n = apply_lora(*unet, *lfile, "lora_unet_", lscale);
             spdlog::info("[batch] lora: applied {} UNet params (scale={:.2f})", n, lscale);
         }
+        const std::size_t after = allocated_bytes_on(device);
+        mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
+                                    after > before ? after - before : 0);
     }
 
     // Per-sample CFG scales broadcast to [N, 1, 1, 1].
@@ -2434,6 +2457,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     auto& clip_g = mgr_.get_clip_g();
     foxburrow::clear_loras(*clip_l);  // apply exactly this request's set
     foxburrow::clear_loras(*clip_g);
+    const std::size_t lora_before = allocated_bytes_on(mgr_.device());
     for (const auto& [lfile, lscale] : req.resolved_loras) {
         if (!lfile) continue;
         int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
@@ -2441,6 +2465,12 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
         // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
         int g = apply_lora_clip_g(*clip_g, *lfile, lscale);
         if (g > 0) spdlog::info("lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
+    }
+    {
+        const std::size_t after = allocated_bytes_on(mgr_.device());
+        mgr_.register_lora_residency(
+            ComponentManager::LoraSlot::Clip,
+            after > lora_before ? after - lora_before : 0);
     }
     torch::NoGradGuard no_grad;
     auto pos = encode_prompt(clip_l, clip_g, bpe_, req.positive_prompt,

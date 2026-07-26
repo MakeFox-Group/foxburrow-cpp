@@ -253,20 +253,23 @@ void ComponentManager::clear_loras_all() {
         registry_->forget(tok_lora_);
         tok_lora_ = VRAMRegistry::kInvalidToken;
     }
+    lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
 }
 
-void ComponentManager::register_lora_residency(std::size_t bytes) {
-    // Replace any prior entry (a stale set was just cleared by the caller).
+void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes) {
+    lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
+    const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
+    // Retire any prior entry; re-register below at the new cross-slot total.
     if (tok_lora_ != VRAMRegistry::kInvalidToken) {
         registry_->forget(tok_lora_);
         tok_lora_ = VRAMRegistry::kInvalidToken;
     }
-    if (bytes == 0) return;
+    if (total == 0) return;   // nothing attached anywhere → no entry
     VRAMRegistry::Entry e;
     e.family         = "lora";
     e.subkind        = "at_output";
     e.label          = label_;     // the checkpoint these LoRAs decorate
-    e.bytes          = bytes;
+    e.bytes          = total;
     e.loaded_at      = std::chrono::steady_clock::now();
     e.last_used      = e.loaded_at;
     e.access_count   = 1;          // non-zero so the score reflects evict_priority
@@ -282,6 +285,8 @@ void ComponentManager::register_lora_residency(std::size_t bytes) {
         if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
         if (unet_loaded_)   foxburrow::clear_loras(*unet_);
         tok_lora_ = VRAMRegistry::kInvalidToken;
+        // Factors are gone from every component; a later apply starts fresh.
+        lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
         return true;
     };
     tok_lora_ = registry_->register_entry(std::move(e));

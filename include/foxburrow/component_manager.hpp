@@ -142,9 +142,26 @@ public:
     // the LoRA residency entry. Call before applying a new (or empty) set.
     void clear_loras_all();
 
-    // Register/replace the LoRA residency entry sized at `bytes` (sum of the
-    // at-output factors just applied across components). No-op when bytes==0.
-    void register_lora_residency(std::size_t bytes);
+    // Which group of components a batch of at-output factors was applied to.
+    // The pipeline always clears and re-applies a whole group at once (both
+    // CLIP encoders together; the UNet on its own), so a group is the unit
+    // that can be independently replaced.
+    enum class LoraSlot { Clip = 0, Unet = 1 };
+
+    // Record that `bytes` of at-output factors are now attached to `slot`,
+    // REPLACING whatever that slot held before, and re-register the LoRA
+    // residency entry at the new total across slots.
+    //
+    // Per-slot replacement (not a running sum) is what makes this correct:
+    // callers drop the old factors with foxburrow::clear_loras() on the
+    // modules directly, which cannot reset any counter held here, so summing
+    // would re-add the same stack on every job — measured growing 55 -> 110 ->
+    // 165 -> 220 MiB across four identical jobs. Slots are still needed
+    // because CLIP and UNet are applied at different points in a job, so one
+    // must not clobber the other. Pass bytes==0 to empty a slot; when every
+    // slot is empty the entry is released. Slots also reset in
+    // clear_loras_all() and when the registry evicts the entry.
+    void register_lora_residency(LoraSlot slot, std::size_t bytes);
 
     // Return free VRAM in bytes (or SIZE_MAX for CPU).
     std::size_t free_vram() const;
@@ -300,6 +317,9 @@ private:
     VRAMRegistry::Token tok_unet_   = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token tok_vae_    = VRAMRegistry::kInvalidToken;
     VRAMRegistry::Token tok_lora_   = VRAMRegistry::kInvalidToken;
+    // At-output LoRA factor bytes currently attached, per LoraSlot. The
+    // registry entry is sized at the sum (see register_lora_residency).
+    std::size_t         lora_slot_bytes_[2] = {0, 0};
 
     bool v_pred_detected_ = false;
     bool ztsnr_detected_  = false;

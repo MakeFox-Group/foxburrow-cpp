@@ -1056,6 +1056,12 @@ int main(int argc, char** argv) {
 
     foxburrow::Dispatcher dispatcher(std::move(cfg));
     dispatcher.registry().attach(bus);
+    // Expand allow_models / deny_models group aliases now that the registry has scanned
+    // (finalize_gpu_model_gates needs it, so INI parse stores the raw tokens). This was
+    // never called, so a group alias like `sdxl_checkpoints` stayed an opaque literal
+    // that matched nothing — an allow_models gate silently allowed no model, a
+    // deny_models gate silently denied none.
+    dispatcher.finalize_model_gates();
 
     foxburrow::Gpus::init(bus, split_by_uuid);
     // Start NVML thermal/power probe per GPU. Drives the GpuThrottle

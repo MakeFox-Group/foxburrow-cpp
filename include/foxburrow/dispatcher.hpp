@@ -222,6 +222,14 @@ public:
     // Throws std::out_of_range on bad index. Used by capability gates outside
     // the dispatcher worker loop (e.g. the /tag and /bgremove endpoints).
     GpuConfig gpu_config(int worker_index) const;
+
+    // Expand allow_models / deny_models GROUP ALIASES (e.g. `sdxl_checkpoints`) into
+    // concrete model names for every worker. Needs the registry, so it can't run during
+    // INI parse — call it once after construction (the directory scan completes in the
+    // ctor). Without it finalize_gpu_model_gates() was never called at all and a group
+    // alias stayed an opaque literal that matched no model, silently inverting the
+    // documented meaning of both gates.
+    void finalize_model_gates();
     torch::Device worker_device(int worker_index) const;
     // Read-only view of the [defaults] section. Used by per-call routes
     // (e.g. /upscale) to resolve per-card defaults the same way the

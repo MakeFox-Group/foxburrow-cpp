@@ -1710,6 +1710,15 @@ Dispatcher::generate_batch_direct(int worker_index,
 }
 
 
+void Dispatcher::finalize_model_gates() {
+    if (!registry_) return;
+    for (auto& w : workers_) {
+        if (!w) continue;
+        // Split lanes each hold their own GpuConfig copy, so expand per lane.
+        finalize_gpu_model_gates(w->gpu, *registry_);
+    }
+}
+
 GpuConfig Dispatcher::gpu_config(int worker_index) const {
     if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
         throw std::out_of_range("Dispatcher::gpu_config: index " +

@@ -330,10 +330,26 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
     // honest-floor free (credits our reusable cached pool), so if `need` already
     // fits, evict nothing; otherwise free only need−avail. (Admission already
     // passes a deficit; the family pipelines wrongly passed the full need.)
+    // TIGHT-CARD EXCEPTION. Evicting only the shortfall is right on a roomy card (it
+    // keeps components warm), but it wedges a card whose working set nearly fills it:
+    // registry entries UNDER-count their true footprint (the LTX DiT registers ~7.0 GiB
+    // for ~9.8 GiB of resident blocks), so once big components are left resident the
+    // eviction planner adds up entry.bytes, concludes it cannot reach `need`, and
+    // scheduler.cpp's silent "can't fit + evictable insufficient" branch DEFERS the stage
+    // forever on an idle, healthy card. Physically clearing the card would free far more
+    // than the ledger believes. So when this stage needs a large fraction of the budget,
+    // fall back to the old behaviour and reserve the FULL need — which drops the stale
+    // components and starts from a clean card. Roomy cards (need well under the budget)
+    // keep the shortfall-only fast path and stay warm.
     const std::size_t avail0 = reg->available_bytes();
-    const std::size_t freed  = (need > avail0)
-        ? reg->reserve_for(need - avail0, active, soft_active)
-        : 0;
+    const std::size_t budget = reg->budget_bytes();
+    const bool tight = budget > 0 && need * 10 >= budget * 6;   // need >= 60% of budget
+    std::size_t freed = 0;
+    if (tight) {
+        freed = reg->reserve_for(need, active, soft_active);
+    } else if (need > avail0) {
+        freed = reg->reserve_for(need - avail0, active, soft_active);
+    }
     reg->reclaim_pool_if_tight(need);
     const std::size_t avail = reg->available_bytes();
     if (avail < need)

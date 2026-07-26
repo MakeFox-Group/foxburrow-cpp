@@ -715,6 +715,29 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                         + std::to_string(effective_cost / (1024 * 1024)) + " MiB"
                         + " (free " + std::to_string(free_b / (1024 * 1024))
                         + " MiB + evictable insufficient) — deferring";
+            // This defer was SILENT, and it is the one that wedges a card: if the
+            // eviction planner can never reach effective_cost (entry.bytes under-counts
+            // real footprints, so a physically-clearable card looks unclearable), the
+            // stage re-defers every tick forever on a card that is idle, online and
+            // unpinned — with nothing in the log to say why. Warn, rate-limited per
+            // (gpu, op), so this failure mode is never invisible again.
+            {
+                static std::mutex s_mu;
+                static std::map<std::pair<int, std::string>,
+                                std::chrono::steady_clock::time_point> s_last;
+                const auto tnow = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lk(s_mu);
+                auto& stamp = s_last[{static_cast<int>(i), sch.op_tag}];
+                if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
+                    stamp = tnow;
+                    spdlog::warn("[cuda:{}] placement DEFER {}: needs {:.0f} MiB, free {:.0f} MiB, "
+                                 "eviction plan cannot cover the {:.0f} MiB deficit — stage waits. "
+                                 "If this repeats the card is wedged (ledger under-counts residency).",
+                                 i, sch.op_tag, effective_cost / (1024.0 * 1024.0),
+                                 free_b / (1024.0 * 1024.0),
+                                 (effective_cost - free_b) / (1024.0 * 1024.0));
+                }
+            }
             deferred_busy = true;
             continue;
         }

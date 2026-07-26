@@ -678,6 +678,12 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     // No op-name exemption: the ONLY legitimate overlap is the pinned tagger, and it
                     // runs on a SEPARATE direct path (http_server tagjob->run) with reserved workspace
                     // — it never reaches this gate, so nothing here needs to be exempted.
+                    // Deadlock-break (as in the pooled claim): this stage is placed on home,
+                    // so release any OTHER card this job still holds before contending for it —
+                    // otherwise a deferred atomic keeps its stale hold and can circular-deadlock.
+                    for (std::size_t o = 0; o < active_job_.size(); ++o)
+                        if (static_cast<int>(o) != home && active_job_[o] == s->job_id())
+                            active_job_[o].clear();
                     if (!card_free_for(home, s->job_id())) {
                         prep_pending_.store(true, std::memory_order_release);   // arm a 20ms re-check
                         break;   // leave Ready; do NOT set Assigned/push
@@ -732,6 +738,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             continue;
         }
         const int g = pl->gpu_index;
+        // DEADLOCK-BREAK (all-stage mobility): this job's next ready stage is placed on
+        // card g, so the job has MOVED here — release any OTHER card it still holds NOW,
+        // before contending for g. Without this, take_card frees stale holds only on a
+        // SUCCESSFUL claim; a gate-blocked stage never reaches take_card, so the job kept
+        // holding its old card while waiting for g — and two such jobs (X holds g0 wants
+        // g1, Y holds g1 wants g0) circular-deadlocked, wedging the fleet in a tight
+        // re-place loop. Releasing is safe: the job's NEXT stage being ready means its
+        // prior stage on the old card already completed, so nothing runs there anymore.
+        if (g >= 0 && g < static_cast<int>(active_job_.size()))
+            for (std::size_t o = 0; o < active_job_.size(); ++o)
+                if (static_cast<int>(o) != g && active_job_[o] == ps.job_id)
+                    active_job_[o].clear();
         // OVERCOMMIT GATE — one active job per GPU: if this card is already committed
         // to a DIFFERENT job's pipeline, leave this stage Pooled. It re-evaluates next
         // tick and claims once the owning job goes terminal (active_job_ cleared at the

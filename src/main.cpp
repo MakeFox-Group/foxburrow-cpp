@@ -973,7 +973,22 @@ int main(int argc, char** argv) {
                 auto y = torch::conv2d(x, w, /*bias=*/{}, /*stride=*/1, /*pad=*/1);  // cuDNN handle
                 c.sum().item<float>();
                 y.sum().item<float>();                         // sync so the handle allocs happen
-                if (ini.defaults.vram_prewarm_fp8) {
+                // fp8 (_scaled_mm) requires compute capability >= 8.9 (Ada/Hopper+).
+                // ASK FIRST rather than attempt-and-catch: on an Ampere card (a 3090 Ti
+                // is sm_86) the throw is guaranteed, and libtorch puts a full C++
+                // backtrace in what() — so every restart dumped a dozen stack frames
+                // into the log for a condition we can read off the device properties.
+                int cc_major = 0, cc_minor = 0;
+                cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev.index());
+                cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev.index());
+                const int cc = cc_major * 10 + cc_minor;
+                const bool fp8_capable = cc >= 89;
+                if (ini.defaults.vram_prewarm_fp8 && !fp8_capable) {
+                    spdlog::info("gpu[{}] fp8 pre-warm skipped: sm_{} has no _scaled_mm "
+                                 "(needs sm_89+); cuBLAS/cuDNN scratch still anchored",
+                                 i, cc);
+                }
+                if (ini.defaults.vram_prewarm_fp8 && fp8_capable) {
                     try {
                         auto fa = torch::randn({64, 64}, opt).to(torch::kFloat8_e4m3fn);
                         auto fb = torch::randn({64, 64}, opt).to(torch::kFloat8_e4m3fn);

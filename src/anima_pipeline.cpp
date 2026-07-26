@@ -905,6 +905,40 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // encode_one reloads it if a sibling stage evicted it — the once-per-gen advanced path).
     // The common case (no editing markup) leaves pos_conds/neg_conds EMPTY and rides the
     // single pre-encoded `cond`, so Qwen still evicts and nothing on the hot path changes.
+    // TE-LoRA parity for the RE-ENCODES below. stage_text_encode attaches the
+    // `lora_te_` factors to the SHARED Qwen3 encoder under an RAII guard that clears
+    // them when that stage returns — but prompt-editing segments and regional prompts
+    // are re-encoded HERE, in a later stage, so they were encoded with a CLEAN encoder
+    // while the primary conditioning had the LoRA. That silently mixed two different
+    // text embeddings in one gen. Re-attach for the duration of these encodes and clear
+    // on every exit, exactly as stage_text_encode does.
+    // The guard holds the PIPELINE (not the module) and re-checks liveness at exit:
+    // this scope spans the whole sampler, during which Qwen is deliberately evicted to
+    // make room for the DiT. A raw module pointer captured now would dangle by then —
+    // clearing through it would be a use-after-free. qwen_loaded==false simply means
+    // the module is gone (and a fresh load carries no factors), so there is nothing to
+    // clear. Holding a strong module ref instead would pin ~4-8 GiB resident through
+    // sampling, so that is deliberately avoided.
+    struct TeLoraClearGuard {
+        AnimaPipeline::Impl* impl;
+        ~TeLoraClearGuard() {
+            if (impl && impl->qwen_loaded && impl->qwen)
+                foxburrow::clear_loras(*impl->qwen);
+        }
+    } te_reencode_guard{ nullptr };
+    if (!req.resolved_loras.empty()) {
+        auto& q = load_qwen();
+        foxburrow::clear_loras(*q);        // drop anything an aborted prior job left
+        te_reencode_guard.impl = impl_.get();   // arm BEFORE attaching (throw-safe revert)
+        int te_patched = 0;
+        for (const auto& [lfile, lscale] : req.resolved_loras)
+            if (lfile) te_patched += foxburrow::apply_lora(*q, *lfile, "lora_te_", lscale);
+        if (te_patched > 0)
+            spdlog::info("[anima] re-encode: re-applied text-encoder LoRA to {} Qwen3 "
+                         "module(s) so edited/regional segments match the primary cond",
+                         te_patched);
+    }
+
     const int nsteps = std::max(1, static_cast<int>(sig.size()) - 1);
     auto pos_sched = parse_prompt_schedule(req.positive_prompt, nsteps);
     auto neg_sched = parse_prompt_schedule(req.negative_prompt, nsteps);

@@ -163,7 +163,23 @@ void GpuRunner::loop() {
                 WorkQueue::instance().on_job_started((*jp)->id(), gpu_.index());
             }
         } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
-            (*sp)->set_state(StageState::Running);
+            // Same hazard as the Job branch above: a cancel or a stall-reap can
+            // make this stage terminal between placement and run-start. Honour
+            // the refusal — running it anyway would execute moot work and
+            // publish outputs for a job nobody is waiting on, and would leave
+            // WorkQueue counting a start that never legitimately happened.
+            if (!(*sp)->set_state(StageState::Running)) {
+                spdlog::info("[gpu-{}] stage {} went terminal before run-start "
+                             "— skipping", gpu_.index(), (*sp)->id());
+                // Run the SAME teardown as the loop tail before short-circuiting:
+                // set_busy() and the context fields were already applied above,
+                // and set_ready() is the loop's last line, so a bare `continue`
+                // would leave this card Busy forever and strand it.
+                gpu_.clear_active_model();
+                clear_stage_load_context();
+                gpu_.set_ready();
+                continue;
+            }
             WorkQueue::instance().on_stage_started((*sp)->id(), gpu_.index());
         }
 

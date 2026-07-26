@@ -11,8 +11,26 @@ Stage::Stage(JobId job_id, OpTag op_tag,
 
 Stage::~Stage() = default;
 
-void Stage::set_state(StageState s) {
+bool Stage::set_state(StageState s) {
+    const bool to_live = (s == StageState::Pending  || s == StageState::Ready
+                       || s == StageState::Assigned || s == StageState::Running);
+    if (to_live) {
+        // CAS rather than load-then-store: the reaper and the runner can race
+        // here, and a plain check would let both pass and one resurrect a
+        // terminal stage.
+        StageState cur = state_.load(std::memory_order_acquire);
+        for (;;) {
+            if (cur == StageState::Done || cur == StageState::Failed
+                || cur == StageState::Cancelled)
+                return false;
+            if (state_.compare_exchange_weak(cur, s,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire))
+                return true;
+        }
+    }
     state_.store(s, std::memory_order_release);
+    return true;
 }
 
 void Stage::set_progress(double pct) {

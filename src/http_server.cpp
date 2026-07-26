@@ -4012,11 +4012,13 @@ void handle_one_request(
                 if (auto p = j.pinned_gpu()) out["pinned_gpu"] = *p;
                 const auto& err = j.error_message();
                 if (!err.empty()) out["error"] = err;
-                const auto& rr = j.result();
+                // Metadata only — this runs for EVERY job in the map, so
+                // copying each full payload here would be gratuitous.
+                const auto rm = j.result_meta();
                 if (j.state() == foxburrow::JobState::Done
-                    && !rr.content_type.empty()) {
-                    out["content_type"] = rr.content_type;
-                    out["content_length"] = rr.bytes.size();
+                    && !rm.content_type.empty()) {
+                    out["content_type"] = rm.content_type;
+                    out["content_length"] = rm.size;
                 }
                 return out;
             };

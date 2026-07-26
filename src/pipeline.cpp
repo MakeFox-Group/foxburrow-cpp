@@ -2410,7 +2410,19 @@ SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
                                       const EncodedPrompts* pre) {
     apply_vae_dtype(req);
     GenerateParams patched = req;
+    const bool is_hires_job = req.hires_upscale > 1.001f;
     patched.hires_upscale = 1.0f;
+    // Clearing hires_upscale marks this as "the base pass", but it also
+    // defeats the inpaint_full_res guard, which reads
+    // `req.inpaint_full_res && req.hires_upscale <= 1.001f` to mean "not a
+    // hires job". On an inpaint+hires request the base pass would then crop
+    // to the padded mask bbox and Lanczos-blow that crop up to the full
+    // canvas; the final decode still sees the ORIGINAL hires_upscale > 1 and
+    // so skips the paste-back, and the hires resume block rebuilds a
+    // WHOLE-FRAME mask over cropped content. Net effect: a zoomed-in crop is
+    // delivered as the finished image. Only-masked cropping belongs to the
+    // single-pass path; suppress it here exactly as the monolithic path does.
+    if (is_hires_job) patched.inpaint_full_res = false;
     SdxlSplitDecodeOut split;
     split.skip_decode = true;
     SdxlPreEncodedIn pin{};

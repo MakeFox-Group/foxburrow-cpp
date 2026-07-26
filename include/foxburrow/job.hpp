@@ -171,8 +171,25 @@ public:
     }
 
     // Result accessor (for HTTP/WS handler to ship to the client).
-    const JobResult& result()       const;
+    //
+    // Returns BY VALUE — a copy taken under the lock. It must not return a
+    // reference: release_result() (the bot's result_ack path) move-assigns
+    // result_ from a different thread and frees the payload buffer, so a
+    // reference handed out here dangles the moment the caller's lock guard
+    // goes out of scope, and readers copying the bytes afterwards would read
+    // freed heap. Callers that only need to describe the result should use
+    // result_meta(), which avoids copying the payload at all.
+    JobResult        result()       const;
     void             set_result(JobResult r);
+
+    // Payload-free description of the result, taken under the same lock.
+    // Used by listing endpoints that report content type and size for every
+    // job — copying each full payload there would be gratuitous.
+    struct ResultMeta {
+        std::string content_type;
+        std::size_t size = 0;
+    };
+    ResultMeta       result_meta()  const;
 
     // Decomposition: composite jobs override decomposes()→true and
     // implement decompose(); atomic jobs override and implement run().

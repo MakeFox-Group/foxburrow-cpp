@@ -100,9 +100,14 @@ void Job::set_pinned_gpu(int gpu_index) {
     pinned_gpu_ = gpu_index;
 }
 
-const JobResult& Job::result() const {
+JobResult Job::result() const {
     std::lock_guard lk(mu_);
-    return result_;
+    return result_;               // copy under the lock — see job.hpp
+}
+
+Job::ResultMeta Job::result_meta() const {
+    std::lock_guard lk(mu_);
+    return ResultMeta{result_.content_type, result_.bytes.size()};
 }
 
 void Job::set_result(JobResult r) {

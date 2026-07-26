@@ -119,7 +119,12 @@ public:
 
     // State
     StageState  state()         const { return state_.load(std::memory_order_acquire); }
-    void        set_state(StageState s);
+    // Returns false if REFUSED because the stage is already terminal
+    // (Done/Failed/Cancelled) — terminal is FINAL and can never be overwritten
+    // by a live state, exactly as for Job::set_state (D#6). Callers moving a
+    // stage to a LIVE state must check the result and skip the now-moot work:
+    // a stage can be cancelled or reaped after the runner dequeued it.
+    bool        set_state(StageState s);
     double      progress_pct()  const { return progress_.load(std::memory_order_acquire); }
     void        set_progress(double pct);
     std::string error_message() const;

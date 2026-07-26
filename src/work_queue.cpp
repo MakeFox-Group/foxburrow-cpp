@@ -77,7 +77,7 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
             if (live) {
                 refloated = true;
             }
-            else if (st == JobState::Done && ex->second->result().bytes.size() > 0) {
+            else if (st == JobState::Done && ex->second->result_meta().size > 0) {
                 // RESULT-STILL-CACHED RE-DELIVERY: the bot lost the original result_ready (its WS
                 // was torn down by a restart just as this job finished) and re-submitted the same
                 // id. The result is still on the (not-yet-reaped) Done job, so don't re-run it —
@@ -85,7 +85,7 @@ void WorkQueue::submit(std::shared_ptr<Job> job) {
                 // already re-pointed. Drop the fresh job like a refloat; re-publish JobDone below.
                 refloated      = true;
                 redeliver_done = true;
-                done_bytes     = ex->second->result().bytes.size();
+                done_bytes     = ex->second->result_meta().size;
             }
         }
         if (!refloated)
@@ -617,7 +617,7 @@ void WorkQueue::on_job_complete(const JobId& id, JobResult result) {
                 record_traffic = true;
             }
         }
-        result_bytes = it->second->result().bytes.size();
+        result_bytes = it->second->result_meta().size;
         bus = bus_;
     }
     if (record_traffic) {
@@ -686,7 +686,7 @@ bool WorkQueue::release_result(const JobId& id) {
         JobResult empty;
         // Preserve content_type so a later /result poll sees something
         // semantically correct (or 410 Gone via empty bytes check).
-        empty.content_type = it->second->result().content_type;
+        empty.content_type = it->second->result_meta().content_type;
         it->second->set_result(std::move(empty));
         bus = bus_;
     }

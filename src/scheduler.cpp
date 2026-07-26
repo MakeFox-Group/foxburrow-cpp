@@ -270,15 +270,41 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         return RejectReason{"no GPUs available"};
     }
 
+    // ---- per-decision VRAM snapshot memo -----------------------------------
+    // snapshot() takes the registry lock, deep-copies AND re-scores every
+    // resident entry, then sorts the result. Five independent consumers in
+    // this function each wanted one per GPU — the keeper-warm reconcile, the
+    // cross-checkpoint payload map, the pixel-capacity gate, the resident-
+    // request credit, and the eviction-cost build — so a single place() call
+    // on an N-GPU fleet paid ~3N snapshots. place() runs per ready stage per
+    // scheduler tick, so that cost lands on the hot path.
+    //
+    // Memoizing per call makes the decision MORE coherent rather than less:
+    // this function already samples registry state per-GPU without any
+    // fleet-wide lock (see the accepted-by-design race note below), and now
+    // every consumer within one decision reasons about the same instant for a
+    // given card instead of three different ones.
+    using VramSnapVec = std::vector<VRAMRegistry::EntrySnapshot>;
+    std::vector<VramSnapVec> snap_cache(gpus.count());
+    std::vector<char>        snap_taken(gpus.count(), 0);
+    auto gpu_snapshot = [&](std::size_t idx) -> const VramSnapVec& {
+        static const VramSnapVec kEmpty;
+        if (idx >= gpus.count()) return kEmpty;
+        if (!snap_taken[idx]) {
+            snap_taken[idx] = 1;
+            if (auto* r = vram_registry_for(gpus[static_cast<int>(idx)].device()))
+                snap_cache[idx] = r->snapshot();
+        }
+        return snap_cache[idx];
+    };
+
     // Spec §7.9: reconcile the fleet keeper-lease against current residency + heat,
     // so the eviction-candidate build below protects the top-N hot models
     // (evict-LAST). Warm copy = first resident GPU per logical model.
     {
         std::unordered_map<std::string, std::pair<int, std::uint64_t>> warm;
         for (std::size_t i = 0; i < gpus.count(); ++i) {
-            auto* wreg = vram_registry_for(gpus[static_cast<int>(i)].device());
-            if (!wreg) continue;
-            for (const auto& e : wreg->snapshot())
+            for (const auto& e : gpu_snapshot(i))
                 if (!e.label.empty() && !warm.count(e.label))
                     warm[e.label] = {static_cast<int>(i), e.bytes};
         }
@@ -412,7 +438,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (total == 0) return SIZE_MAX;
         std::size_t keep_reserve = 0;
         std::size_t pinned = reg->pinned_workspace_bytes();
-        for (const auto& e : reg->snapshot()) {
+        for (const auto& e : gpu_snapshot(static_cast<std::size_t>(idx))) {
             // For Flux2 the DiT is block-streamed (resident bytes << file), so the
             // streamed-peak constant is the right keep-reserve — don't ratchet it
             // up from the (small) resident window. For SDXL/Z-Image the DiT/UNet is
@@ -470,9 +496,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     std::unordered_map<std::string, std::size_t> m_payload_bytes;
     if (!sch.model_ref.label.empty()) {
         for (std::size_t gi = 0; gi < gpus.count(); ++gi) {
-            auto* r2 = vram_registry_for(gpus[static_cast<int>(gi)].device());
-            if (!r2) continue;
-            for (const auto& e : r2->snapshot())
+            for (const auto& e : gpu_snapshot(gi))
                 if (e.label == sch.model_ref.label && e.payload.valid())
                     m_payload_bytes.emplace(e.payload.digest.hex(), e.bytes);
         }
@@ -616,7 +640,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // co-location (EXPECTATIONS §5).
         std::size_t resident_request_bytes = 0;
         if (!sch.model_ref.label.empty() && reg) {
-            auto snap = reg->snapshot();
+            const auto& snap = gpu_snapshot(i);
             std::unordered_set<std::string> credited;   // payload hexes credited (dedup)
             // (1) M's OWN components resident here, by label (works even with no
             //     payloads populated — the always-correct baseline).
@@ -658,7 +682,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const std::size_t deficit = effective_cost - free_b;
             if (reg) {
                 std::vector<foxburrow::eviction::Candidate> cands;
-                auto snap = reg->snapshot();
+                const auto& snap = gpu_snapshot(i);
                 cands.reserve(snap.size());
                 const double now_ms = static_cast<double>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -938,9 +962,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // the scorer is paying the affinity cost without collecting the benefit.
     if (spdlog::should_log(spdlog::level::info) && !sch.model_ref.label.empty()) {
         auto warm_on = [&](int gi) -> bool {
-            auto* reg = vram_registry_for(gpus[gi].device());
-            if (!reg) return false;
-            for (const auto& e : reg->snapshot())
+            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi)))
                 if (e.label == sch.model_ref.label) return true;
             return false;
         };
@@ -979,9 +1001,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         && urg.phase != foxburrow::UrgencyPhase::Forcing
         && !sch.model_ref.label.empty()) {
         auto m_resident_on = [&](int gi) -> bool {
-            auto* reg = vram_registry_for(gpus[gi].device());
-            if (!reg) return false;
-            for (const auto& e : reg->snapshot())
+            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi)))
                 if (e.label == sch.model_ref.label) return true;
             return false;
         };

@@ -44,6 +44,15 @@ namespace foxburrow::honest_floor {
 // landing event records current() at fire-time as its settle_gen and releases its
 // standing reservation only once settled(settle_gen) is true AND the transfer
 // completed. One counter, no second store, no free-side double-count.
+// ⚠ NOT WIRED UP. bump() is called (vram_registry.cpp, on every fresh honest-floor
+// poll), but NOTHING calls settled()/current() — the consumer half of this hand-off
+// was never implemented, so the settle-window provides NO protection today. The block
+// prefetcher instead holds a STATIC reserve (vram_prefetch_reserve_bytes(), default
+// 512 MiB) rather than a standing reservation released on settle. Treat this class as
+// design intent, not a live guarantee: do not assume a prefetch landing is gated on
+// the poll generation. Wiring it means giving the prefetcher a real standing
+// reservation and a correct release condition — release too early and you reintroduce
+// the D1 OOM this was meant to close; never release and you leak the reservation.
 class PollGeneration {
 public:
     [[nodiscard]] std::uint64_t current() const noexcept {

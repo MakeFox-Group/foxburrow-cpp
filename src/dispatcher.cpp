@@ -84,8 +84,19 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     lora_cache_ = std::make_unique<Cache<CachedSafetensors>>(config_.lora_cache_bytes);
     vae_cache_  = std::make_unique<Cache<CachedSafetensors>>(config_.vae_cache_bytes);
     ltx_cache_  = std::make_unique<Cache<CachedSafetensors>>(config_.ltx_cache_bytes);
+    // NOTE the budget semantics: checkpoint_cache_bytes is applied to BOTH the parsed
+    // safetensors cache (non-SDXL families) and the materialised SDXL checkpoint cache,
+    // so `[caches] checkpoint_gib` is a PER-CACHE ceiling, not a combined one — host RAM
+    // can reach 2x it in the worst case. They serve disjoint families, so in practice a
+    // box skewed to one family fills only one of them; splitting the budget instead
+    // would trade a rarely-hit RAM ceiling for more cold reloads on the hot family.
+    // Log the real ceiling so the number is never a surprise.
     sdxl_ckpt_cache_ =
         std::make_unique<Cache<Checkpoint>>(config_.checkpoint_cache_bytes);
+    spdlog::info("caches: checkpoint budget {:.0f} GiB applied to EACH of the parsed-file "
+                 "and SDXL caches — worst-case host RAM for checkpoints is {:.0f} GiB",
+                 config_.checkpoint_cache_bytes / 1073741824.0,
+                 2.0 * config_.checkpoint_cache_bytes / 1073741824.0);
 
     // JoyCaption VLM cache — one immutable VLMModel per device (~6 GiB each).
     // Budget = (num GPUs) * 6 GiB so every card can hold its own resident copy

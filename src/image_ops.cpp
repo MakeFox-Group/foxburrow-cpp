@@ -144,8 +144,29 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
             // taggers are already sized at startup — this is the lazy-load fallback,
             // so keep retrying until a clean window, then freeze.
             if (alloc_after == alloc_before && resv_after > resv_before) {
-                reg->reserve_pinned_workspace(resv_after - resv_before);
-                ds->ws_set.store(true, std::memory_order_relaxed);
+                // CEILING. reserved_bytes is a per-DEVICE counter, but only other TAGS
+                // are serialized here — a concurrent GENERATION growing the shared pool
+                // lands in this delta, and if its allocations happen to be back at
+                // baseline the "uncontaminated window" test above still passes. Because
+                // reserve_pinned_workspace only ever ratchets UP (it keeps the max), one
+                // such sample permanently carves multi-GiB out of the budget and silently
+                // shrinks what generation may use for the life of the process.
+                //
+                // A tagger forward at fixed resolution has a bounded working set, so a
+                // delta far above that is definitionally not ours. Clamp it and say so:
+                // under-reserving here only costs a tag-time re-measure, while
+                // over-reserving is permanent.
+                constexpr std::size_t kTaggerWorkspaceCeiling = 1ull << 30;   // 1 GiB
+                const std::size_t raw = resv_after - resv_before;
+                if (raw > kTaggerWorkspaceCeiling) {
+                    spdlog::warn("[{}] tagger workspace measure saw {:.0f} MiB of pool growth "
+                                 "— far beyond a tagger forward; treating it as contaminated by "
+                                 "concurrent work and NOT freezing the reservation",
+                                 device.str(), raw / (1024.0 * 1024.0));
+                } else {
+                    reg->reserve_pinned_workspace(raw);
+                    ds->ws_set.store(true, std::memory_order_relaxed);
+                }
             }
         }
     } else {

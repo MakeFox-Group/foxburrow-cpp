@@ -728,6 +728,7 @@ private:
 // for params, entry_to_json for inventory entries).
 nlohmann::json entry_to_json(const ModelEntry& e);
 nlohmann::json entry_to_slim_json(const ModelEntry& e);
+nlohmann::json entry_to_slim_json(const ModelIdentity& e);
 std::optional<std::string> validate_models_ready(
     ModelRegistry& reg, const GenerateParams& p);
 GenerateParams parse_generate_query(
@@ -1027,8 +1028,10 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     }
     head["checkpoints"] = std::move(ckpts);
 
-    // Pull the LoRA list up-front; we'll chunk it.
-    const auto all_loras = reg.list_loras_of_arch("");
+    // Pull the LoRA list up-front; we'll chunk it. Identity-only: the slim
+    // serializer below reads nothing else, and full ModelEntry copies drag
+    // every cached kohya metadata blob through this snapshot.
+    const auto all_loras = reg.list_lora_identities_of_arch("");
     head["loras_total"] = all_loras.size();
 
     // Slim items are ~10× smaller than the old full form, so a larger page
@@ -2186,7 +2189,11 @@ const char* model_kind_wire(ModelKind k) {
 // essential subset makefoxsrv (and the scheduler) actually consume — name,
 // checksum, kind, and the cheap routing flags. The heavy bits (size, full
 // status, sha256_data, the kohya `metadata` blob) are full-only.
-void entry_fill_identity(nlohmann::json& j, const ModelEntry& e) {
+// Templated over ModelEntry and its identity-only projection ModelIdentity —
+// the two share these field names exactly, and the slim contract must stay
+// byte-identical whichever one the caller snapshotted.
+template <typename E>
+void entry_fill_identity(nlohmann::json& j, const E& e) {
     j["name"]   = e.name;
     j["sha256"] = e.sha256;                 // A1111/Forge full-file hash
     if (!e.sha256.empty()) j["short_hash"] = e.sha256.substr(0, 10);
@@ -2204,6 +2211,12 @@ void entry_fill_identity(nlohmann::json& j, const ModelEntry& e) {
 // the heavy `sha256_data`/`metadata` blob. ~150–200 B/item vs ~2 KB for the
 // full form. Full metadata is fetched on demand per item via /…/detail.
 nlohmann::json entry_to_slim_json(const ModelEntry& e) {
+    nlohmann::json j;
+    entry_fill_identity(j, e);
+    return j;
+}
+
+nlohmann::json entry_to_slim_json(const ModelIdentity& e) {
     nlohmann::json j;
     entry_fill_identity(j, e);
     return j;
@@ -3426,6 +3439,18 @@ void handle_one_request(
                             out.push_back(e);
                     return out;
                 };
+                // Serialized LoRA list. The default view (slim + Ready-only,
+                // i.e. !want_full — which subsumes !want_unhashed) reads
+                // nothing beyond the identity fields, so snapshot identities
+                // and leave the cached kohya metadata blobs unread. Only the
+                // explicit ?full=1 / ?include_unhashed views pay for entries.
+                auto loras_json = [&](std::string_view arch) -> nlohmann::json {
+                    if (want_full) return ser(loras_of(arch));
+                    nlohmann::json arr = nlohmann::json::array();
+                    for (const auto& e : reg.list_lora_identities_of_arch(arch))
+                        arr.push_back(entry_to_slim_json(e));
+                    return arr;
+                };
                 // On-demand FULL metadata for a handful of items, by checksum
                 // or name — "all the metadata, but not all at once". Resolves
                 // each key as hash (full/short/data) then checkpoint/lora name;
@@ -3483,7 +3508,7 @@ void handle_one_request(
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
                     for (auto& e : ckpts_of(ModelKind::AnimaDiT))
                         body["checkpoints"].push_back(want_full ? entry_to_json(e) : entry_to_slim_json(e));
-                    body["loras"] = ser(loras_of(""));
+                    body["loras"] = loras_json("");
                     if (!write_json(body)) break;
                     if (!req.keep_alive()) break;
                     continue;
@@ -3537,17 +3562,17 @@ void handle_one_request(
                     continue;
                 }
                 if (path_only == "/loras") {
-                    if (!write_json(ser(loras_of("")))) break;
+                    if (!write_json(loras_json(""))) break;
                     if (!req.keep_alive()) break;
                     continue;
                 }
                 if (path_only == "/loras/sdxl") {
-                    if (!write_json(ser(loras_of("sdxl")))) break;
+                    if (!write_json(loras_json("sdxl"))) break;
                     if (!req.keep_alive()) break;
                     continue;
                 }
                 if (path_only == "/loras/sd15") {
-                    if (!write_json(ser(loras_of("sd15")))) break;
+                    if (!write_json(loras_json("sd15"))) break;
                     if (!req.keep_alive()) break;
                     continue;
                 }

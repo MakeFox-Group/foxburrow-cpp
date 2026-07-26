@@ -203,6 +203,21 @@ struct ModelEntry {
     std::string metadata_json;
 };
 
+// Identity-only projection of a ModelEntry — precisely the fields the SLIM
+// wire contract serializes (see entry_fill_identity). Listing paths that feed
+// the wire copy these instead of whole ModelEntry objects: `metadata_json`
+// alone can dwarf every other field combined, and the slim serializer never
+// reads it, so copying (and sorting) full entries meant moving the entire
+// kohya blob set per inventory push just to emit name+hash.
+struct ModelIdentity {
+    std::string name;
+    std::string sha256;
+    std::string lora_arch;
+    ModelKind kind = ModelKind::Unknown;
+    bool sdxl_v_pred = false;
+    bool sdxl_ztsnr  = false;
+};
+
 class ModelRegistry {
 public:
     struct Config {
@@ -310,6 +325,15 @@ public:
     // Filtered listings (alphabetical) for the typed endpoints.
     std::vector<ModelEntry> list_checkpoints_of_kind(ModelKind kind) const;
     std::vector<ModelEntry> list_loras_of_arch(std::string_view arch) const;
+
+    // Identity-only listing, sorted by name. Same Ready-filter and ordering as
+    // list_loras_of_arch, but copies a handful of short strings per entry
+    // rather than the full ModelEntry. Preferred for every path that only
+    // serializes the slim contract (WS inventory frames, REST list endpoints);
+    // the snapshot is still taken under the lock, so it stays race-free
+    // against in-place entry mutation (rename re-keys AND mutates name/path).
+    std::vector<ModelIdentity> list_lora_identities_of_arch(
+        std::string_view arch) const;
     std::vector<ModelEntry> list_all() const;
 
     // Z-Image components (multi-file family). The "name" is the DiT short name;

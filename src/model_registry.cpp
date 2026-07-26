@@ -1556,6 +1556,25 @@ std::vector<ModelEntry> ModelRegistry::list_loras_of_arch(std::string_view arch)
     return out;
 }
 
+std::vector<ModelIdentity> ModelRegistry::list_lora_identities_of_arch(
+    std::string_view arch) const
+{
+    std::vector<ModelIdentity> out;
+    std::shared_lock lock(mu_);
+    out.reserve(lora_by_lname_.size());
+    for (auto& [_, e] : lora_by_lname_) {
+        if (e->status != HashStatus::Ready) continue;
+        if (!arch.empty() && e->lora_arch != arch) continue;
+        out.push_back(ModelIdentity{e->name, e->sha256, e->lora_arch,
+                                    e->kind, e->sdxl_v_pred, e->sdxl_ztsnr});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ModelIdentity& a, const ModelIdentity& b){
+                  return a.name < b.name;
+              });
+    return out;
+}
+
 std::vector<ModelEntry> ModelRegistry::list_all() const {
     std::vector<ModelEntry> out;
     std::shared_lock lock(mu_);

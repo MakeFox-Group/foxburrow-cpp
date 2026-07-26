@@ -57,6 +57,20 @@
 
 namespace foxburrow {
 
+// nlohmann's dump() THROWS type_error.316 on any byte sequence that is not
+// valid UTF-8. Model and LoRA names are raw filesystem bytes (ModelEntry::name
+// is path().stem().string()), so one Latin-1 / Shift-JIS filename — routine
+// for CivitAI downloads — makes serialization throw. On the WS path that throw
+// escapes ws_push_inventory BEFORE the session is registered, so the bot can
+// never complete a handshake: a single badly-named file deterministically
+// takes the whole burrow off the fleet, and it stays off until somebody
+// notices and renames the file. Substitute U+FFFD for the offending bytes
+// instead; a mangled character in one name is vastly preferable to an
+// unreachable daemon.
+inline std::string json_dump(const nlohmann::json& j) {
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 namespace asio = boost::asio;
 namespace beast = boost::beast;
 namespace http = beast::http;
@@ -358,7 +372,7 @@ public:
 
     void push_text(std::string frame)   { push_frame(false, std::move(frame)); }
     void push_binary(std::string bytes) { push_frame(true,  std::move(bytes)); }
-    void push_json(const nlohmann::json& j) { push_text(j.dump()); }
+    void push_json(const nlohmann::json& j) { push_text(json_dump(j)); }
 
     // Text+binary pushed atomically (result_ready: the bot reads the text to learn
     // the attachment size, then expects the very next binary frame). The per-session
@@ -569,6 +583,13 @@ public:
     // Fan out a frame to all sessions whose subscription set intersects
     // `topics` (or who are subscribed to "all"). Each matching session
     // receives the frame exactly once even if multiple topics match.
+    // JSON overload — serializes via json_dump so an unpaintable name in a
+    // status/inventory frame cannot throw out of the broadcaster and kill it.
+    void broadcast(std::initializer_list<std::string> topics,
+                   const nlohmann::json& j) {
+        broadcast(topics, json_dump(j));
+    }
+
     void broadcast(std::initializer_list<std::string> topics,
                    const std::string& frame) {
         std::vector<std::shared_ptr<WSSession>> sinks;
@@ -884,7 +905,7 @@ private:
             f["added"]   = std::move(add_arr);
             f["removed"] = std::move(rm_arr);
             f["renamed"] = std::move(renamed_arr);
-            WSManager::get().broadcast({"status"}, f.dump());
+            WSManager::get().broadcast({"status"}, f);
         }
     }
 
@@ -2013,7 +2034,7 @@ void StatusBroadcaster::loop() {
         nlohmann::json snap = build_snapshot();
         snap["type"] = "status_update";
         snap["seq"]  = seq_.fetch_add(1, std::memory_order_relaxed) + 1;
-        WSManager::get().broadcast({"status"}, snap.dump());
+        WSManager::get().broadcast({"status"}, snap);
 
         // Credit advertisement REMOVED (push-scheduler redesign): the bot makes ALL placement
         // decisions from the burrow ledger it builds out of status_update; no credit_grant frames
@@ -4864,7 +4885,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["started_at_ms"] = ev.started_at_ms;
         f["ended_at_ms"]   = ev.ended_at_ms;
         f["duration_ms"]   = ev.ended_at_ms - ev.started_at_ms;
-        WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f.dump());
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f);
     });
     // A composite stage reaching terminal drops its per-stage GPU record, so a
     // job no longer looks "on" a card whose stage has already finished. Without
@@ -4914,7 +4935,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["new_state"]   = "failed";
         f["error"]       = ev.error;
         f["error_class"] = foxburrow::to_string(ev.error_class);
-        WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f.dump());
+        WSManager::get().broadcast({"jobs", "job:" + ev.job_id}, f);
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
                 ws_push_result_ready(*sp, *info, ev.job_id);
@@ -5004,7 +5025,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["gpu_index"] = ev.index;
         f["reason"]    = ev.reason;
         f["in_flight"] = affected;
-        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+        WSManager::get().broadcast({"gpus", "status"}, f);
 
         // Terminate them AFTER broadcasting the offline frame — the resulting
         // terminal (JobCancelled for composite, JobFailed for atomic) releases
@@ -5025,7 +5046,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         nlohmann::json f;
         f["type"]      = "gpu_online";
         f["gpu_index"] = ev.index;
-        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+        WSManager::get().broadcast({"gpus", "status"}, f);
     });
 
     // Bilateral-pinning observability — the soak harness and ops dashboards
@@ -5038,7 +5059,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["model_label"] = ev.model_label;
         f["numa_node"]   = ev.numa_node;
         f["bytes"]       = ev.bytes;
-        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+        WSManager::get().broadcast({"gpus", "status"}, f);
     });
     bus.subscribe<PinnedMirrorEvicted>([](const PinnedMirrorEvicted& ev) {
         nlohmann::json f;
@@ -5046,7 +5067,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["model_label"] = ev.model_label;
         f["numa_node"]   = ev.numa_node;
         f["bytes"]       = ev.bytes;
-        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+        WSManager::get().broadcast({"gpus", "status"}, f);
     });
     bus.subscribe<GpuThrottle>([](const GpuThrottle& ev) {
         nlohmann::json f;
@@ -5055,13 +5076,13 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["temperature_c"] = ev.temperature_c;
         f["throttling"]    = ev.throttling;
         f["reason"]        = ev.reason;   // e.g. "hw_thermal", "sw_power_cap"
-        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+        WSManager::get().broadcast({"gpus", "status"}, f);
     });
     bus.subscribe<ConfigReloaded>([](const ConfigReloaded& ev) {
         nlohmann::json f;
         f["type"] = "config_reloaded";
         f["path"] = ev.path;
-        WSManager::get().broadcast({"status"}, f.dump());
+        WSManager::get().broadcast({"status"}, f);
     });
     bus.subscribe<ModelDiscovered>([](const ModelDiscovered& ev) {
         nlohmann::json f;
@@ -5070,7 +5091,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["subkind"] = ev.subkind;
         f["label"]   = ev.label;
         f["path"]    = ev.path;
-        WSManager::get().broadcast({"status"}, f.dump());
+        WSManager::get().broadcast({"status"}, f);
     });
     bus.subscribe<ModelRemoved>([](const ModelRemoved& ev) {
         nlohmann::json f;
@@ -5078,7 +5099,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["family"]  = ev.family;
         f["subkind"] = ev.subkind;
         f["label"]   = ev.label;
-        WSManager::get().broadcast({"status"}, f.dump());
+        WSManager::get().broadcast({"status"}, f);
     });
     // Hot-drop propagation: ModelReady (post-hash) → coalesced inventory_delta
     // `added`; ModelRemoved → `removed`. The legacy model_discovered/
@@ -5100,14 +5121,14 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         f["source_gpu"]      = ev.source_gpu;
         f["dest_gpu"]        = ev.dest_gpu;
         f["bytes"]           = ev.bytes;
-        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+        WSManager::get().broadcast({"gpus", "status"}, f);
     });
     bus.subscribe<AllocatorFragmented>([](const AllocatorFragmented& ev) {
         nlohmann::json f;
         f["type"]                = "allocator_fragmented";
         f["gpu_index"]           = ev.gpu_index;
         f["fragmentation_ratio"] = ev.fragmentation_ratio;
-        WSManager::get().broadcast({"gpus", "status"}, f.dump());
+        WSManager::get().broadcast({"gpus", "status"}, f);
     });
 
     // 1 Hz heartbeat. The bot detects a dead daemon by missing 3
@@ -5125,7 +5146,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             hb["type"] = "heartbeat";
             hb["ts_ms"] = static_cast<std::int64_t>(now_ms);
             // Broadcast on a reserved topic so subscribing is opt-in.
-            WSManager::get().broadcast({"heartbeat"}, hb.dump());
+            WSManager::get().broadcast({"heartbeat"}, hb);
         }
     });
 }

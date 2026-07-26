@@ -7,6 +7,20 @@
 
 namespace foxburrow {
 
+namespace {
+// `file` here is a raw filesystem path, and nlohmann's dump() THROWS
+// type_error.316 on bytes that are not valid UTF-8. This runs on the HASHER
+// thread, where an escaping exception reaches std::terminate and kills the
+// whole daemon — observed doing exactly that on a dev burrow the moment a
+// Latin-1-named .safetensors appeared in the loras dir, taking two in-flight
+// production jobs down with it. Filenames are attacker-agnostic input we do
+// not control (CivitAI downloads routinely carry non-UTF-8 names), so this
+// must never throw: substitute U+FFFD for the offending bytes.
+std::string safe_dump(const nlohmann::json& j) {
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+}  // namespace
+
 FpCache::FpCache(std::filesystem::path dir) : dir_(std::move(dir)) {
     cache_path_ = dir_ / ".fpcache";
 }
@@ -76,7 +90,7 @@ void FpCache::append_line_locked(const FpRow& row) {
         spdlog::warn("fp_cache: cannot open {} for append", cache_path_.string());
         return;
     }
-    f << j.dump() << "\n";
+    f << safe_dump(j) << "\n";
 }
 
 void FpCache::put(const FpRow& row) {
@@ -107,7 +121,7 @@ void FpCache::rewrite_all_locked() {
                 for (auto& [k, v] : row.extras) e[k] = v;
                 j["extras"] = e;
             }
-            f << j.dump() << "\n";
+            f << safe_dump(j) << "\n";
         }
     }
     std::filesystem::rename(tmp, cache_path_, ec);

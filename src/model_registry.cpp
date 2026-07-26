@@ -1072,7 +1072,25 @@ void ModelRegistry::hasher_loop() {
             e = std::move(queue_.front());
             queue_.pop_front();
         }
-        process_entry(std::move(e));
+        // EXCEPTION NET. hasher_loop is a raw std::thread entry point, so any
+        // escaping exception goes straight to std::terminate and kills the
+        // ENTIRE daemon along with every in-flight GPU job — observed for real
+        // when a .safetensors with a non-UTF-8 filename appeared in the loras
+        // dir and FpCache's json dump threw type_error.316. The individual
+        // throw sites get fixed as they are found, but a file dropped into a
+        // watched directory is untrusted input arriving on a background
+        // thread: one poisonous file must cost us that file, never the
+        // process. Swallow, log, and keep draining the queue.
+        const std::string ename = e ? e->name : std::string("<null>");
+        try {
+            process_entry(std::move(e));
+        } catch (const std::exception& ex) {
+            spdlog::error("model-registry: hashing '{}' threw ({}) — skipping "
+                          "this file; the catalog continues", ename, ex.what());
+        } catch (...) {
+            spdlog::error("model-registry: hashing '{}' threw a non-standard "
+                          "exception — skipping this file", ename);
+        }
         // Count the file as done (whether it hashed cleanly or failed — either
         // way it left the queue) and tick the progress reporter.
         hash_done_.fetch_add(1, std::memory_order_relaxed);

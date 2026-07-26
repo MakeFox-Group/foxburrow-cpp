@@ -695,14 +695,55 @@ int main(int argc, char** argv) {
     // [GPU-...] INI order — `?gpu=N` and device-index references are now 0-based
     // over the enabled cards.
     if (have_ini && ::getenv("CUDA_VISIBLE_DEVICES") == nullptr) {
+        // Enumerate the UUIDs that are PHYSICALLY PRESENT first, via NVML — it does not
+        // create a CUDA context and is not affected by CUDA_VISIBLE_DEVICES, so it is
+        // safe to call before the confinement below.
+        //
+        // WHY THIS MATTERS: CUDA_VISIBLE_DEVICES is TRUNCATED AT THE FIRST INVALID
+        // ENTRY. A stale [GPU-...] section for a card that has been pulled does not just
+        // waste its own slot — it makes every card listed AFTER it invisible. On a
+        // 8-GPU host with one removed card sitting 7th in the list, the daemon came up
+        // with SIX workers and cheerfully logged "set to 9 enabled card(s)", with two
+        // perfectly healthy GPUs dark and nothing in the log to explain it. Filter the
+        // list to cards that actually exist and WARN about the rest.
+        std::unordered_set<std::string> present_uuids;
+        bool nvml_ok = false;
+        if (nvmlInit_v2() == NVML_SUCCESS) {
+            nvml_ok = true;
+            unsigned int ndev = 0;
+            if (nvmlDeviceGetCount_v2(&ndev) == NVML_SUCCESS) {
+                for (unsigned int i = 0; i < ndev; ++i) {
+                    nvmlDevice_t dev{};
+                    char uuid[NVML_DEVICE_UUID_V2_BUFFER_SIZE] = {0};
+                    if (nvmlDeviceGetHandleByIndex_v2(i, &dev) == NVML_SUCCESS
+                        && nvmlDeviceGetUUID(dev, uuid, sizeof(uuid)) == NVML_SUCCESS)
+                        present_uuids.insert(uuid);
+                }
+            }
+            nvmlShutdown();
+        }
+        if (!nvml_ok)
+            spdlog::warn("NVML unavailable — cannot verify configured GPU UUIDs exist; "
+                         "a stale [GPU-...] entry will hide every card listed after it");
+
         std::string vis;
         int n_enabled = 0;
+        std::vector<std::string> missing;
         for (const auto& g : ini.gpus) {
             if (!g.enabled) continue;
+            if (nvml_ok && !present_uuids.count(g.uuid)) {
+                missing.push_back(g.uuid + (g.name.empty() ? "" : " ('" + g.name + "')"));
+                continue;   // MUST be dropped, not just skipped-later: see truncation note
+            }
             if (!vis.empty()) vis += ',';
             vis += g.uuid;
             ++n_enabled;
         }
+        for (const auto& m : missing)
+            spdlog::warn("configured GPU {} is enabled but NOT PRESENT on this host — "
+                         "dropping it from CUDA_VISIBLE_DEVICES (leaving it in would hide "
+                         "every card listed after it). Remove or disable its [GPU-...] "
+                         "section.", m);
         if (!vis.empty()) {
             ::setenv("CUDA_VISIBLE_DEVICES", vis.c_str(), /*overwrite=*/1);
             spdlog::info("CUDA_VISIBLE_DEVICES set to {} enabled card(s) by UUID: {}",

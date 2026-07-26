@@ -795,10 +795,10 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);      // [3,H,W]
 
     auto& tae = load_tae();
-    // Both resolutions in one pass while the VAE is resident: the base pass
-    // needs the half-res guide, the refinement pass the full-res one.
-    auto full = tae->encode(img.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_))
-                    .narrow(1, 0, 1).contiguous();                   // [1,1,128,lh,lw]
+    // Only the HALF-RES guide is produced. A full-resolution encode used to be packed
+    // alongside it for "the refinement pass", but nothing ever consumed it: the sampler
+    // unpacked it into g_full and then only ever applied g_base. That made every i2v job
+    // pay a second, full-resolution VAE encode whose output was discarded.
 
     auto small = hwc;
     if (small.size(0) != geo.height / 2 || small.size(1) != geo.width / 2)
@@ -810,9 +810,8 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     auto base = tae->encode(simg.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_))
                     .narrow(1, 0, 1).contiguous();                   // [1,1,128,blh,blw]
 
-    // Flattened and concatenated so one StageBus slot carries both; the sampler
-    // splits them by known element count.
-    return torch::cat({base.flatten(), full.flatten()}, 0);
+    // Flattened into the single StageBus slot the sampler unpacks by element count.
+    return base.flatten();
 }
 
 torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geometry& geo,
@@ -821,17 +820,15 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     torch::NoGradGuard ng;
     const int64_t C = LtxVideoVAEImpl::kLatentChannels;
     const int64_t n_base = geo.lt > 0 ? geo.blh * geo.blw : 0;
-    const int64_t n_full = geo.lh * geo.lw;
 
-    // Split the packed guide (see stage_image_encode).
-    torch::Tensor g_base, g_full;
+    // Unpack the guide (see stage_image_encode). Half-res base only — the full-res
+    // half was never applied by this sampler, so it is no longer produced.
+    torch::Tensor g_base;
     if (cond.defined() && cond.numel() > 0) {
-        const int64_t nb = C * n_base, nf = C * n_full;
-        TORCH_CHECK(cond.numel() == nb + nf, "ltx: packed guide size mismatch");
+        const int64_t nb = C * n_base;
+        TORCH_CHECK(cond.numel() == nb, "ltx: packed guide size mismatch");
         g_base = cond.narrow(0, 0, nb).view({1, 1, C, geo.blh, geo.blw})
                      .permute({0, 1, 3, 4, 2}).reshape({1, n_base, C}).to(torch::kFloat32);
-        g_full = cond.narrow(0, nb, nf).view({1, 1, C, geo.lh, geo.lw})
-                     .permute({0, 1, 3, 4, 2}).reshape({1, n_full, C}).to(torch::kFloat32);
     }
 
     int64_t seed = req.seed;

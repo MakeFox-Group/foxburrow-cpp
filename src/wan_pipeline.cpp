@@ -279,7 +279,12 @@ void wan_ensure_stage_vram(torch::Device dev, std::size_t need,
     if (need == 0) return;
     auto* reg = vram_registry_for(dev);
     if (!reg) return;
-    const std::size_t freed = reg->reserve_for(need + kWanChurnFloorBytes, active);
+    // Evict only the SHORTFALL — reserve_for(n) evicts n UNCONDITIONALLY (no free-room
+    // check), so passing the full target cleared resident weights every stage even with
+    // ample room (component thrash). available_bytes() credits the reusable cached pool.
+    const std::size_t target = need + kWanChurnFloorBytes;
+    const std::size_t avail0 = reg->available_bytes();
+    const std::size_t freed  = (target > avail0) ? reg->reserve_for(target - avail0, active) : 0;
     reg->reclaim_pool_if_tight(need);
     const std::size_t avail = reg->available_bytes();
     if (avail < need)

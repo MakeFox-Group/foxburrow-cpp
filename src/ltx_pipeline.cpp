@@ -321,7 +321,19 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
     // soft_active entries are evicted only as a LAST resort (phase-2), after all
     // stale entries — so a small model we'll want back next stage (the VAE)
     // survives on a roomy card yet still yields on a tight one rather than OOM.
-    const std::size_t freed = reg->reserve_for(need, active, soft_active);
+    //
+    // Evict only the SHORTFALL. reserve_for(bytes_needed) evicts bytes_needed
+    // UNCONDITIONALLY — it never checks free room — so passing the full `need`
+    // evicted a whole component's worth EVERY stage even with tens of GiB free,
+    // thrashing the LTX pipeline (every component cold-reloaded every job:
+    // ~11s/job of avoidable LOAD_* on a 32 GB card). available_bytes() is the
+    // honest-floor free (credits our reusable cached pool), so if `need` already
+    // fits, evict nothing; otherwise free only need−avail. (Admission already
+    // passes a deficit; the family pipelines wrongly passed the full need.)
+    const std::size_t avail0 = reg->available_bytes();
+    const std::size_t freed  = (need > avail0)
+        ? reg->reserve_for(need - avail0, active, soft_active)
+        : 0;
     reg->reclaim_pool_if_tight(need);
     const std::size_t avail = reg->available_bytes();
     if (avail < need)
@@ -568,7 +580,14 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                     // the card has room (evicted only as a last resort on a tight
                     // 16 GiB card). This callback only runs on a COLD DiT load,
                     // so there is no warm DiT to protect.
-                    reg->reserve_for(need, {}, {keep_vae});
+                    // Evict only the SHORTFALL (see ltx_ensure_vram): passing the full
+                    // `need` cleared text/conn/tae every job even when the DiT fit
+                    // alongside them on a 32 GB card — forcing their cold reload next
+                    // job. The resident decision below is unchanged (still resident iff
+                    // `need` fits); we just stop evicting components that already fit.
+                    const std::size_t avail_pre = reg->available_bytes();
+                    if (need > avail_pre)
+                        reg->reserve_for(need - avail_pre, {}, {keep_vae});
                     reg->reclaim_pool_if_tight(need);
                     resident = reg->available_bytes() >= need;
                 }
@@ -662,7 +681,9 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     // will not fit, so a shortfall here must not throw the way the weights do.
     if (activation_bytes) {
         if (auto* reg = vram_registry_for(device_)) {
-            reg->reserve_for(activation_bytes, {tae_token_});
+            const std::size_t avail = reg->available_bytes();   // evict only the shortfall
+            if (activation_bytes > avail)
+                reg->reserve_for(activation_bytes - avail, {tae_token_});
             reg->reclaim_pool_if_tight(activation_bytes);
         }
     }

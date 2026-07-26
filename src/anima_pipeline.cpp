@@ -378,9 +378,12 @@ void ensure_stage_vram(torch::Device dev, std::size_t need,
     auto* reg = vram_registry_for(dev);
     if (!reg) return;
     // Target need + churn floor so the forward runs with caching headroom (prevents
-    // the near-ceiling syscall thrash). reserve_for still evicts only if the card is
-    // actually short of the target, and stops the instant it reaches it.
-    reg->reserve_for(need + kStageChurnFloorBytes, active);
+    // the near-ceiling syscall thrash). reserve_for(n) evicts n UNCONDITIONALLY (it does
+    // NOT check free room first — the old comment here was wrong), so evict only the
+    // SHORTFALL or a roomy card thrashes its resident weights every stage.
+    const std::size_t target = need + kStageChurnFloorBytes;
+    const std::size_t avail0 = reg->available_bytes();
+    if (target > avail0) reg->reserve_for(target - avail0, active);
     // The reserved-but-free caching pool bloats to nearly the whole card across stages/gens
     // (freed tensors held as reserved, never returned) and FRAGMENTS — so a fresh contiguous
     // alloc faults against a "full" driver (device_free tiny) even though available_bytes()

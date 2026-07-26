@@ -187,9 +187,13 @@ torch::Tensor sdxl_vae_decode_to_image(
     auto do_local_decode = [&]() {
         auto vae_ref = mgr.get_vae();
         auto z_for_vae = (x_latent.to(torch::kFloat32) / kSDXLScalingFactor);
-        spdlog::info("z_for_vae: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
-                     z_for_vae.mean().item<float>(), z_for_vae.std().item<float>(),
-                     z_for_vae.min().item<float>(), z_for_vae.max().item<float>());
+        // Latent stats are diagnostic only. Each .item() is a blocking D2H sync, and
+        // the args are evaluated even when the log level would drop the line — so gate
+        // the whole thing behind a debug-level check to keep 4 syncs off the hot path.
+        if (spdlog::should_log(spdlog::level::debug))
+            spdlog::debug("z_for_vae: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                          z_for_vae.mean().item<float>(), z_for_vae.std().item<float>(),
+                          z_for_vae.min().item<float>(), z_for_vae.max().item<float>());
 
         // Tile-fallback OOM recovery. with_oom_recovery handles
         // "evict and retry SAME config" — but for high-tile-size

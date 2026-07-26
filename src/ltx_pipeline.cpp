@@ -1045,7 +1045,11 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
                 break;
             } catch (const std::exception& e) {
                 if (tile <= 2 || !foxburrow::is_cuda_oom(e)) throw;
-                const int64_t smaller = tile / 2;
+                // Floor at 2: an odd tile (e.g. 3) would integer-halve to 1, and
+                // decode_tiled(1) trips a TORCH_CHECK on the tile lattice — masking the
+                // OOM as a non-retryable error. Dropping to 2 then throwing the real OOM
+                // at tile<=2 keeps it an honest, retryable OOM.
+                const int64_t smaller = std::max<int64_t>(2, tile / 2);
                 spdlog::warn("[ltx] tiled VAE decode OOM at {} latent tile — freeing "
                              "and retrying at {}", tile, smaller);
                 release_free_vram();   // drop the failed pass's fragments before retry

@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <set>
 #include <string>
 #include <variant>
 #include <vector>
@@ -35,6 +36,13 @@ namespace foxburrow {
 // place(Job&) and place(Stage&); their construction is the only
 // difference between the two paths.
 struct Schedulable {
+    // Cards the CALLER has already committed to a different job's pipeline (the
+    // scheduler-driver's one-active-job hold). place() must not recommend one: the
+    // driver's gate would reject it, leave the stage pooled, and re-place it next
+    // tick onto the SAME card forever — a tight re-place loop that pins the fleet
+    // idle. Placement has to see the constraint the gate enforces, or the two
+    // disagree with no feedback between them. Empty = no constraint.
+    std::set<int>   blocked_gpus{};
     OpTag           op_tag;
     ModelRef        model_ref;
     SchedulingClass sched_class = SchedulingClass::Generate;
@@ -97,6 +105,8 @@ public:
     // OR no GPU can fit even after eviction).
     PlacementDecision place(const Job& job) const;
     PlacementDecision place(const Stage& stage) const;
+    // Same, but excluding cards committed to another job (see Schedulable::blocked_gpus).
+    PlacementDecision place(const Stage& stage, const std::set<int>& blocked_gpus) const;
 
     // The shared scoring core. Public for tests; in production
     // called only by the two place() methods.

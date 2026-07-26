@@ -735,7 +735,16 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             ready_pool_.withdraw(ps.stage->id());
             continue;
         }
-        auto decision = scheduler_.place(*ps.stage);
+        // Cards committed to a DIFFERENT job — hand them to place() so it cannot
+        // recommend one. Without this the scorer kept returning the same held card
+        // every tick, the gate below rejected it, the stage stayed pooled, and the
+        // pair span a ~21ms re-place loop with every card idle: observed on an 8-GPU
+        // burrow with three stages all pinned to cuda:0 and nothing running.
+        std::set<int> blocked;
+        for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
+            if (!active_job_[bg].empty() && active_job_[bg] != ps.job_id)
+                blocked.insert(static_cast<int>(bg));
+        auto decision = scheduler_.place(*ps.stage, blocked);
         auto* pl = std::get_if<Placement>(&decision);
         if (!pl || pl->gpu_index < 0 || pl->gpu_index >= static_cast<int>(runners_.size())) {
             // A pooled (head/denoise) stage place() rejects is EITHER transient (best GPU busy right now →

@@ -207,7 +207,13 @@ PlacementDecision Scheduler::place(const Job& job) const {
 }
 
 PlacementDecision Scheduler::place(const Stage& stage) const {
+    return place(stage, {});
+}
+
+PlacementDecision Scheduler::place(const Stage& stage,
+                                   const std::set<int>& blocked_gpus) const {
     Schedulable s;
+    s.blocked_gpus = blocked_gpus;
     s.op_tag      = stage.op_tag();
     s.model_ref   = stage.model_ref();
     s.sched_class = stage.sched_class();
@@ -496,6 +502,17 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         auto& g = gpus[static_cast<int>(i)];
         if (g.power_status() != Gpu::Power::Online) {
             last_reason = "all candidates offline";
+            continue;
+        }
+        // Committed to ANOTHER job's pipeline (driver's one-active-job hold). Skipping
+        // it here is what stops the re-place loop: with this card out of the running the
+        // scorer picks one of the genuinely free cards instead of re-recommending the
+        // card the gate is about to reject. Transient — the hold clears when that job
+        // finishes, so the stage stays pooled rather than failing.
+        if (!sch.blocked_gpus.empty()
+            && sch.blocked_gpus.count(static_cast<int>(i)) > 0) {
+            deferred_busy = true;
+            last_reason = "cuda:" + std::to_string(i) + " committed to another job (transient)";
             continue;
         }
         if (g.defragging()) {

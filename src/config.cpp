@@ -682,6 +682,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.prefetch_depth_override = get_or<int>(*s, "prefetch_depth_override", c.defaults.prefetch_depth_override);
         c.defaults.test_fault_inject     = get_or<int>(*s, "test_fault_inject",     c.defaults.test_fault_inject);
         c.defaults.nvenc_max_sessions    = get_or<int>(*s, "nvenc_max_sessions",    c.defaults.nvenc_max_sessions);
+        c.defaults.thermal_trace         = get_or<std::string>(*s, "thermal_trace", c.defaults.thermal_trace);
     }
 
     // [anima] — Cosmos DiT family tunables (all formerly env vars).

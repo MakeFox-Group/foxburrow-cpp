@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 // Process-global runtime tuning — populated ONCE by main() from the INI, read by deep modules
 // that can't reach the threaded config object (cosmos_dit, fbcache, block_prefetcher, gpu_runner).
 // This is the single home for settings that used to be env vars: per the project rule, every
@@ -40,6 +42,7 @@ struct RuntimeTuning {
     int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead
     int test_fault_inject       = 0;   // [defaults] test_fault_inject: FOX_DEBUG-only fault injection (0 = off)
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions: concurrent NVENC encode sessions
+    std::string thermal_trace_path;    // [defaults] thermal_trace: per-GPU thermal CSV ('' = off)
 };
 
 // The one process-global instance. main() writes it at startup from the parsed INI; everything

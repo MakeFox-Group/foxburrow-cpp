@@ -287,6 +287,9 @@ struct DefaultsConfig {
     // Concurrent NVENC encode sessions. GeForce caps at 8; default 6 leaves room for
     // other processes. Runtime-configurable via the INI (never an env var).
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions
+    // [defaults] thermal_trace: path for the per-GPU thermal/power CSV trace.
+    // Empty = disabled. Must be on disk: an Xid 79 node-condemn destroys RAM state.
+    std::string thermal_trace;
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

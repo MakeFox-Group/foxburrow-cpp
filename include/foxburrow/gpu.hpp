@@ -157,6 +157,11 @@ public:
     // ------- Thermal / power (Step 2: NVML; for now: stubs) -------
     int                 temperature_c()          const { return temperature_c_.load(std::memory_order_acquire); }
     int                 power_draw_watts()       const { return power_draw_w_.load(std::memory_order_acquire); }
+    // Degrees of margin remaining to the card's memory-junction / core limits
+    // (-1 = the driver does not expose it). Small and shrinking under load is the
+    // degraded thermal-interface signature that precedes an Xid 79 bus drop.
+    int                 mem_margin_c()           const { return mem_margin_c_.load(std::memory_order_relaxed); }
+    int                 gpu_margin_c()           const { return gpu_margin_c_.load(std::memory_order_relaxed); }
     bool                throttled_now()          const { return throttled_.load(std::memory_order_acquire); }
 
     // Producer for GpuThrottle event. Idempotent on same value — only
@@ -246,6 +251,18 @@ private:
     std::atomic<double> frag_ratio_{0.0};   // default-pool frag ratio (scheduler signal)
     std::atomic<bool>   defragging_{false}; // healthy transient: out of placement for a teardown
     std::atomic<bool>   nvml_stop_{false};
+    // Thermal margins to the card's own limits (degrees remaining), -1 = unavailable.
+    // Consumer cards do not expose a raw hotspot reading; these margins are what a
+    // degrading thermal interface actually eats into, and they move long before core
+    // temperature looks alarming. Sampled by the NVML probe.
+    std::atomic<int>    mem_margin_c_{-1};   // memory-junction margin
+    std::atomic<int>    gpu_margin_c_{-1};   // core-max margin
+    std::chrono::steady_clock::time_point last_thermal_warn_{};
+    // Append one telemetry sample to the on-disk trace. MUST hit disk: an Xid 79 /
+    // node-condemn event takes every in-memory sample with it, so a trace that only
+    // lives in RAM is worthless for exactly the failure it exists to diagnose.
+    void append_thermal_trace(int core_c, int mem_margin_c, int gpu_margin_c,
+                              int slowdown_margin_c, int watts, bool throttling);
     std::thread         nvml_probe_thread_;
     std::atomic<bool>   recovery_probe_running_{false};
     std::atomic<bool>   recovery_probe_stop_{false};

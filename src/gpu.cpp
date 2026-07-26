@@ -6,6 +6,8 @@
 
 #include <cuda_runtime.h>
 #include <nvml.h>
+#include "foxburrow/runtime_tuning.hpp"
+#include <filesystem>
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -408,6 +410,33 @@ void Gpu::start_recovery_probe(int probe_interval_s) {
     });
 }
 
+// On-disk thermal trace. One CSV line per sample per GPU, appended and FLUSHED, so
+// the last samples before an Xid 79 / node-condemn survive the event that destroys
+// every in-memory copy. Small and bounded: the file is truncated at ~8 MiB.
+// Path is [defaults] thermal_trace (INI); empty disables it.
+void Gpu::append_thermal_trace(int core_c, int mem_margin_c, int gpu_margin_c,
+                               int slowdown_margin_c, int watts, bool throttling) {
+    const std::string& path = runtime_tuning().thermal_trace_path;
+    if (path.empty()) return;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)
+        && std::filesystem::file_size(path, ec) > (8ull << 20)) {
+        std::filesystem::remove(path, ec);   // simple bounded rotation
+    }
+    std::ofstream f(path, std::ios::app);
+    if (!f) return;
+    const auto now = std::chrono::system_clock::now();
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+        now.time_since_epoch()).count();
+    f << secs << ',' << uuid_ << ",cuda:" << cuda_index_
+      << ',' << core_c << ',' << mem_margin_c << ',' << gpu_margin_c
+      << ',' << slowdown_margin_c << ',' << watts
+      << ',' << (throttling ? 1 : 0) << '\n';
+    f.flush();   // the whole point: it must be on disk before the card dies
+}
+
 void Gpu::start_nvml_probe() {
     if (nvml_probe_thread_.joinable()) return;
     ensure_nvml_init();
@@ -452,6 +481,66 @@ void Gpu::start_nvml_probe() {
                                       : std::string{});
             power_draw_w_.store(static_cast<int>(power_mw / 1000),
                                 std::memory_order_release);
+
+            // THERMAL MARGINS + PERSISTED TRACE.
+            //
+            // Core temperature alone does NOT predict the failure we actually hit: a card
+            // whose thermal interface has degraded reads a comfortable core temp while its
+            // HOTSPOT / memory junction runs 30 C hotter, and the first symptom is Xid 79
+            // ("GPU has fallen off the bus") — which condemns the whole node, so every
+            // in-memory sample dies with it. Consumer cards expose the margin-to-limit
+            // fields rather than a raw hotspot, so sample those and APPEND TO DISK: the
+            // trace has to outlive the crash to be worth anything.
+            {
+                nvmlFieldValue_t f[3]{};
+                f[0].fieldId = NVML_FI_DEV_TEMPERATURE_MEM_MAX_TLIMIT;   // memory-junction margin
+                f[1].fieldId = NVML_FI_DEV_TEMPERATURE_GPU_MAX_TLIMIT;   // core-max margin
+                f[2].fieldId = NVML_FI_DEV_TEMPERATURE_SLOWDOWN_TLIMIT;  // margin to slowdown
+                auto val = [&](const nvmlFieldValue_t& v) -> int {
+                    if (v.nvmlReturn != NVML_SUCCESS) return -1;
+                    switch (v.valueType) {
+                        case NVML_VALUE_TYPE_SIGNED_INT:   return v.value.siVal;
+                        case NVML_VALUE_TYPE_UNSIGNED_INT: return static_cast<int>(v.value.uiVal);
+                        case NVML_VALUE_TYPE_UNSIGNED_LONG:return static_cast<int>(v.value.ulVal);
+                        case NVML_VALUE_TYPE_UNSIGNED_LONG_LONG:
+                                                           return static_cast<int>(v.value.ullVal);
+                        default: return -1;
+                    }
+                };
+                int mem_margin = -1, gpu_margin = -1, slow_margin = -1;
+                if (nvmlDeviceGetFieldValues(dev, 3, f) == NVML_SUCCESS) {
+                    mem_margin  = val(f[0]);
+                    gpu_margin  = val(f[1]);
+                    slow_margin = val(f[2]);
+                }
+                mem_margin_c_.store(mem_margin, std::memory_order_relaxed);
+                gpu_margin_c_.store(gpu_margin, std::memory_order_relaxed);
+
+                // A shrinking margin under load is the degraded-interface signature the
+                // operator can act on (repaste / repad) BEFORE the card drops off the bus.
+                // Rate-limited so a hot run doesn't flood the log.
+                const int worst = (mem_margin >= 0 && gpu_margin >= 0)
+                                ? std::min(mem_margin, gpu_margin)
+                                : std::max(mem_margin, gpu_margin);
+                if (worst >= 0 && worst <= 5) {
+                    const auto tnow = std::chrono::steady_clock::now();
+                    if (last_thermal_warn_.time_since_epoch().count() == 0
+                        || tnow - last_thermal_warn_ >= std::chrono::seconds(60)) {
+                        last_thermal_warn_ = tnow;
+                        spdlog::warn("[cuda:{}] THERMAL MARGIN {} C from limit (core {} C, "
+                                     "mem-junction margin {} C, core margin {} C, {} W){} — a "
+                                     "shrinking margin under load is the classic degraded "
+                                     "thermal-interface signature; consider repaste/repad "
+                                     "before this card falls off the bus.",
+                                     index_, worst, static_cast<int>(temp),
+                                     mem_margin, gpu_margin, power_mw / 1000,
+                                     throttling ? " THROTTLING" : "");
+                    }
+                }
+                append_thermal_trace(static_cast<int>(temp), mem_margin, gpu_margin,
+                                     slow_margin, static_cast<int>(power_mw / 1000),
+                                     throttling);
+            }
             for (int i = 0; i < 50 && !nvml_stop_.load(std::memory_order_acquire); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }

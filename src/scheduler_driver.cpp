@@ -159,6 +159,25 @@ void SchedulerDriver::stop() {
     // callback before unsubscribe and run regardless of later detach).
     events_.flush();
     sub_job_submitted_ = sub_stage_ready_ = sub_gpu_ready_ = sub_gpu_online_ = 0;
+    // Drain the DETACHED CPU-prep threads (cold disk load / LoRA bake). They capture
+    // `this` and were never waited on, so a shutdown landing mid-prep left them running
+    // against a destroyed driver — a use-after-free on wake()/the in-flight counters.
+    // They are bounded (cpu_load_slots + cpu_bake_slots) and finite, so wait them out;
+    // cap the wait so a wedged prep can't block shutdown forever.
+    {
+        using namespace std::chrono;
+        const auto deadline = steady_clock::now() + seconds(30);
+        while (steady_clock::now() < deadline
+               && (load_in_flight_.load(std::memory_order_acquire) > 0
+                   || bake_in_flight_.load(std::memory_order_acquire) > 0)) {
+            std::this_thread::sleep_for(milliseconds(20));
+        }
+        const auto still = load_in_flight_.load(std::memory_order_acquire)
+                         + bake_in_flight_.load(std::memory_order_acquire);
+        if (still > 0)
+            spdlog::warn("scheduler driver: {} CPU-prep thread(s) still running at "
+                         "shutdown after 30s — proceeding", still);
+    }
     runners_.clear();   // joins each runner thread
 }
 

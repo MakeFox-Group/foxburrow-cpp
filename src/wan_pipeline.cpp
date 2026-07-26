@@ -781,6 +781,21 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     auto ctx_pos = cond.pos.to(impl_->device).to(dit_dtype);
     auto ctx_neg = do_cfg ? cond.neg.to(impl_->device).to(dit_dtype) : torch::Tensor();
 
+    // Decide batched-vs-sequential CFG ONCE per job, not per step. The batched path is
+    // not bit-identical to the sequential one (cuBLAS picks different kernels at B=2),
+    // so re-deciding each step from LIVE free VRAM made a job's output depend on what
+    // neighbouring jobs happened to be holding at each step — the same job could switch
+    // paths mid-trajectory and was not reproducible. Evaluate the headroom once, up
+    // front, and keep that choice for the whole schedule.
+    bool batch_cfg = false;
+    if (do_cfg) {
+        const std::size_t extra_once = static_cast<std::size_t>(
+            vram_coeff::kWanDitGateBpp * static_cast<double>(g.effective_pixels()));
+        if (auto* reg = vram_registry_for(impl_->device))
+            batch_cfg = reg->available_bytes() == SIZE_MAX
+                     || reg->available_bytes() > extra_once;
+    }
+
     for (int i = 0; i < steps; ++i) {
         const double s_cur = sigmas[static_cast<std::size_t>(i)];
         const double s_nxt = sigmas[static_cast<std::size_t>(i) + 1];
@@ -809,13 +824,7 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
         // the ledger says that headroom exists; otherwise fall back to sequential
         // rather than trade an OOM for 22%.
         torch::Tensor v;
-        bool batched = false;
-        if (do_cfg) {
-            const std::size_t extra = static_cast<std::size_t>(
-                vram_coeff::kWanDitGateBpp * static_cast<double>(g.effective_pixels()));
-            if (auto* reg = vram_registry_for(impl_->device))
-                batched = reg->available_bytes() == SIZE_MAX || reg->available_bytes() > extra;
-        }
+        const bool batched = batch_cfg;   // fixed for the whole schedule (see above)
         if (do_cfg && batched) {
             auto v2 = dit->forward(torch::cat({latent, latent}, 0),
                                    torch::cat({tt, tt}, 0),

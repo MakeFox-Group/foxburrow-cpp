@@ -576,6 +576,20 @@ private:
         // unload double-invokes the hook). The hook runs outside the lock, so
         // this flag is what serializes the at-most-once invocation.
         bool unloading = false;
+
+        // Pin REFERENCE COUNT. `e.pinned` is the derived boolean view kept in
+        // sync with (pin_count > 0) so every existing reader is unchanged.
+        //
+        // A plain bool made pins destructively shared: two live
+        // VRAMReservations that both cover this entry would each pin it, and
+        // whichever released FIRST cleared the flag outright — unpinning an
+        // entry the other reservation still depends on, mid-stage, right where
+        // eviction and OOM recovery decide what is safe to drop. Counting makes
+        // the last release win instead of the first.
+        //
+        // Permanent pins (bgremover/upscaler caches pin once and never unpin)
+        // simply sit at a count that never returns to zero, exactly as before.
+        int  pin_count = 0;
     };
 
     mutable std::shared_mutex mu_;

@@ -238,6 +238,9 @@ VRAMRegistry::Token VRAMRegistry::register_entry(Entry e) {
     std::unique_lock lk(mu_);
     InternalEntry ie;
     ie.e = std::move(e);
+    // Seed the refcount from the caller's initial pinned flag so a pre-pinned
+    // entry needs exactly one matching unpin, not zero.
+    ie.pin_count = ie.e.pinned ? 1 : 0;
     resident_bytes_ += ie.e.bytes;
     entries_.emplace(tok, std::move(ie));
     spdlog::info("[{}] vram-registry: + {}:{} '{}' ({:.1f} MiB) — resident now {:.1f} MiB",
@@ -296,7 +299,13 @@ void VRAMRegistry::pin(Token t, bool pinned) {
     std::unique_lock lk(mu_);
     auto it = entries_.find(t);
     if (it == entries_.end()) return;
-    it->second.e.pinned = pinned;
+    if (pinned) {
+        ++it->second.pin_count;
+    } else if (it->second.pin_count > 0) {
+        --it->second.pin_count;
+    }
+    // Derived view — every existing reader of e.pinned keeps working.
+    it->second.e.pinned = (it->second.pin_count > 0);
 }
 
 bool VRAMRegistry::is_pinned(Token t) {

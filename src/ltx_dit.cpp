@@ -1375,6 +1375,18 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
         g_ax_.copy_(ax_in);
         set_sig();
 
+        // Persistent conditioning buffers. The graph binds whatever tensors the capture
+        // sees BY POINTER, so capturing against the caller's transient context/RoPE made
+        // every later replay re-read the capturing job's conditioning (wrong output) —
+        // and read freed memory once that job's tensors died. Own them, capture against
+        // them, refresh them before each replay.
+        g_ctx_  = torch::empty_like(v_context);
+        g_actx_ = a_context.defined() ? torch::empty_like(a_context) : torch::Tensor{};
+        g_pos_  = torch::empty_like(pos);
+        g_ctx_.copy_(v_context);
+        if (g_actx_.defined()) g_actx_.copy_(a_context);
+        g_pos_.copy_(pos);
+
         // Flush ALL default-stream work (context/pos, the eager reference) before
         // capturing on a side stream, so the graph reads fully-materialised inputs.
         at::cuda::getCurrentCUDAStream(dev.index()).synchronize();
@@ -1388,7 +1400,7 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
         // native-vs-dequant verify all run BEFORE capture — capture forbids the
         // syncs/first-touch allocations they perform.
         for (int w = 0; w < 3; ++w) {
-            auto warm = forward_av(g_x_, g_ax_, v_context, a_context, sigma, pos,
+            auto warm = forward_av(g_x_, g_ax_, g_ctx_, g_actx_, sigma, g_pos_,
                                    frame_rate, cond_tokens, cond_sigma, g_sig_);
             (void)warm;
         }
@@ -1396,7 +1408,7 @@ bool LtxDiTImpl::ltx_graph_try_capture_(
 
         graph_ = std::make_unique<at::cuda::CUDAGraph>();
         graph_->capture_begin();
-        auto cap = forward_av(g_x_, g_ax_, v_context, a_context, sigma, pos,
+        auto cap = forward_av(g_x_, g_ax_, g_ctx_, g_actx_, sigma, g_pos_,
                               frame_rate, cond_tokens, cond_sigma, g_sig_);
         graph_->capture_end();
         g_v_out_ = cap.first;
@@ -1440,10 +1452,19 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
         return forward_av(x_in, ax_in, v_context, a_context, sigma, pos, frame_rate,
                           cond_tokens, cond_sigma);
 
-    const auto xs  = x_in.sizes().vec();
-    const auto axs = ax_in.sizes().vec();
-    if (graph_ready_ && (xs != graph_x_shape_ || axs != graph_ax_shape_)) {
-        graph_ready_ = false;              // resolution / CFG batch changed → recapture
+    const auto xs   = x_in.sizes().vec();
+    const auto axs  = ax_in.sizes().vec();
+    // Conditioning shapes are part of the capture identity: the replay copy_()s the
+    // caller's context/RoPE into the captured buffers, which requires identical shapes.
+    // A different prompt LENGTH (same latent shape) previously slipped through this
+    // check entirely.
+    const auto ctxs  = v_context.defined() ? v_context.sizes().vec() : std::vector<int64_t>{};
+    const auto actxs = a_context.defined() ? a_context.sizes().vec() : std::vector<int64_t>{};
+    const auto poss  = pos.defined()       ? pos.sizes().vec()       : std::vector<int64_t>{};
+    if (graph_ready_ && (xs != graph_x_shape_ || axs != graph_ax_shape_
+                         || ctxs != graph_ctx_shape_ || actxs != graph_actx_shape_
+                         || poss != graph_pos_shape_)) {
+        graph_ready_ = false;              // resolution / CFG batch / prompt shape changed → recapture
         graph_.reset();
     }
 
@@ -1455,9 +1476,12 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
             graph_disabled_ = true;
             return eager;
         }
-        graph_ready_    = true;
-        graph_x_shape_  = xs;
-        graph_ax_shape_ = axs;
+        graph_ready_      = true;
+        graph_x_shape_    = xs;
+        graph_ax_shape_   = axs;
+        graph_ctx_shape_  = ctxs;          // conditioning shapes are part of the capture identity
+        graph_actx_shape_ = actxs;
+        graph_pos_shape_  = poss;
         return eager;                      // step 0 returns the verified eager result
     }
 
@@ -1466,6 +1490,14 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     c10::cuda::CUDAGuard dguard(x_in.device().index());
     g_x_.copy_(x_in,  /*non_blocking=*/true);
     g_ax_.copy_(ax_in, /*non_blocking=*/true);
+    // Refresh the CONDITIONING too — the graph reads these buffers by pointer. Without
+    // this, every replay re-used the capturing job's text context / RoPE: a later job
+    // with the same latent shape but a different prompt silently produced the FIRST
+    // job's conditioning (and read freed memory once that job's tensors were released).
+    g_ctx_.copy_(v_context, /*non_blocking=*/true);
+    if (g_actx_.defined() && a_context.defined())
+        g_actx_.copy_(a_context, /*non_blocking=*/true);
+    g_pos_.copy_(pos, /*non_blocking=*/true);
     {
         float sv[2] = { static_cast<float>(cond_sigma * 1000.0),
                         static_cast<float>(sigma * 1000.0) };

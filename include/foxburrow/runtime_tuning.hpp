@@ -39,6 +39,7 @@ struct RuntimeTuning {
     WanTuning   wan;
     int prefetch_depth_override = 0;   // [defaults] prefetch_depth_override: 0 = net-benefit formula, >0 = force lookahead
     int test_fault_inject       = 0;   // [defaults] test_fault_inject: FOX_DEBUG-only fault injection (0 = off)
+    int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions: concurrent NVENC encode sessions
 };
 
 // The one process-global instance. main() writes it at startup from the parsed INI; everything

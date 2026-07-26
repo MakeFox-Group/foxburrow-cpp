@@ -284,6 +284,9 @@ struct DefaultsConfig {
     // Migrated from env vars (all daemon tunables live in the INI, never env):
     int prefetch_depth_override = 0;   // FOXBURROW_PREFETCH_DEPTH → 0 = net-benefit formula, >0 = force
     int test_fault_inject       = 0;   // FOXBURROW_TEST_INJECT → FOX_DEBUG-only fault injection (0 = off)
+    // Concurrent NVENC encode sessions. GeForce caps at 8; default 6 leaves room for
+    // other processes. Runtime-configurable via the INI (never an env var).
+    int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

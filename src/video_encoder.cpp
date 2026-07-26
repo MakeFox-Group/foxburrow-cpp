@@ -25,6 +25,7 @@
 //     distinctly if it ever does slip through.
 
 #include "foxburrow/video_encoder.hpp"
+#include "foxburrow/runtime_tuning.hpp"   // [defaults] nvenc_max_sessions (INI, not env)
 
 #include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -280,10 +281,11 @@ public:
 private:
     SessionGate() {
         // Default 6, two below the GeForce cap of 8, so other processes (or a
-        // stray ffmpeg) still have room. Tunable at runtime rather than compiled in.
+        // stray ffmpeg) still have room. Sourced from the INI ([defaults]
+        // nvenc_max_sessions) — the daemon's config system, never an env var.
         limit_ = 6;
-        if (const char* env = std::getenv("FOXBURROW_NVENC_MAX_SESSIONS")) {
-            const int v = std::atoi(env);
+        {
+            const int v = runtime_tuning().nvenc_max_sessions;
             if (v > 0 && v <= 32) limit_ = v;
         }
         spdlog::debug("nvenc: session gate limit = {}", limit_);

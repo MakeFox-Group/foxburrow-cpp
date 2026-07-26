@@ -368,7 +368,16 @@ private:
     bool graph_disabled_ = false;        // toggle off / capture threw / verify failed → eager forever
     std::vector<int64_t> graph_x_shape_; // shape the graph was captured for (re-capture on change)
     std::vector<int64_t> graph_ax_shape_;
+    std::vector<int64_t> graph_ctx_shape_;   // text-context / RoPE shapes are ALSO part of the
+    std::vector<int64_t> graph_actx_shape_;  // capture identity — a same-x-shape job with a different
+    std::vector<int64_t> graph_pos_shape_;   // prompt length must recapture, not silently replay.
     torch::Tensor g_x_, g_ax_, g_sig_;   // static graph INPUTS — overwritten in-place before each replay
+    // The conditioning is captured BY POINTER into the graph, so it must live in
+    // persistent buffers we own and refresh before every replay. Binding the caller's
+    // transient tensors meant every replay re-read the CAPTURING job's context/RoPE
+    // (silent wrong output for later jobs, and a use-after-free once that memory was
+    // released) — the replay only ever refreshed x/ax/sigma.
+    torch::Tensor g_ctx_, g_actx_, g_pos_;
     torch::Tensor g_v_out_, g_a_out_;    // captured graph OUTPUTS — read (and copied out) after each replay
     // One-time setup + capture; returns false if capture/verify failed (→ disabled).
     bool ltx_graph_try_capture_(const torch::Tensor& x, const torch::Tensor& ax,

@@ -570,10 +570,17 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             static_cast<std::size_t>(dit_geo.tokens()) * 200ull * 1024ull + 64ull * 1024 * 1024,
             vram_coeff::kLtxDitResidentActReserve);
 
+        // TRUE-FOOTPRINT floor for the ledger. The automatic measures under-count this
+        // component (the DiT registered ~7.0 GiB for ~9.8 GiB of resident blocks), and an
+        // under-recorded entry makes the eviction planner conclude the card can never be
+        // cleared -> silent permanent placement defer. The loader knows the real number,
+        // so it publishes it here and the cache records max(measured, floor). Left 0 on
+        // the STREAMING path, whose resident footprint really is just the head.
+        auto resident_floor = std::make_shared<std::size_t>(0);
         auto loaded = ltx_dit_cache().get(
             payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
             /*evict_priority=*/1.0, df,
-            [df, loras, keep_vae, job_act_bytes](LtxDiT& m, torch::Device dev, c10::ScalarType dt) {
+            [df, loras, keep_vae, job_act_bytes, resident_floor](LtxDiT& m, torch::Device dev, c10::ScalarType dt) {
                 auto cfg = LtxDiTImpl::config_from(*df);
                 // Prefer RESIDENT — load all blocks on-card and skip per-step
                 // streaming (and its per-block pinned-copy churn) — but ONLY
@@ -608,6 +615,9 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                     resident = reg->available_bytes() >= need;
                 }
                 cfg.stream_blocks = !resident;
+                // Publish the true resident footprint so the registry entry cannot
+                // under-state it (streaming keeps 0 — its resident set is just the head).
+                if (resident) *resident_floor = block_bytes;
                 spdlog::info("[ltx-dit] {} load: blocks {:.1f} GiB + {:.1f} GiB "
                              "job act reserve vs need {:.1f} GiB",
                              resident ? "RESIDENT" : "STREAMING",
@@ -633,7 +643,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                     m->apply_lora(*file, scale, dev, dt);
                 }
             },
-            /*family=*/"ltx");
+            /*family=*/"ltx", resident_floor);
         dit_ = loaded.model;
         dit_token_ = loaded.token;
         dit_lora_key_ = key;

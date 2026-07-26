@@ -78,7 +78,15 @@ public:
                double evict_priority,
                std::shared_ptr<const void> src_pin,
                const LoadFn& loader,
-               const char* family = "sdxl")
+               const char* family = "sdxl",
+               // FLOOR for the recorded footprint, when the caller already knows the
+               // true resident size (e.g. LTX computes ltx_block_resident_bytes before
+               // deciding resident-vs-streaming). Both automatic measures can UNDER-count:
+               // the allocator delta misses storage the loader did not allocate fresh, and
+               // the module walk only sees tensors reachable via named_parameters/buffers.
+               // An under-recorded entry makes the eviction planner believe the card
+               // cannot be cleared, which silently wedges placement. 0 = no floor.
+               std::shared_ptr<std::size_t> min_bytes = nullptr)
     {
         Key k{payload.digest.hi, payload.digest.lo, device.str(),
               static_cast<int>(dtype)};
@@ -152,7 +160,19 @@ public:
         const auto after = allocated_bytes_on(device);
         const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
         const std::size_t module_bytes = resident_module_bytes(*model, device);
-        const std::size_t measured     = std::max(delta_bytes, module_bytes);
+        std::size_t measured           = std::max(delta_bytes, module_bytes);
+        if (min_bytes && *min_bytes > measured) {
+            // Caller-known footprint wins. Log it: a large gap means an automatic
+            // measure is blind to part of this component, which is exactly the
+            // condition that starves the eviction planner.
+            spdlog::info("ComponentModuleCache: {} measured {:.1f} MiB but caller floor is "
+                         "{:.1f} MiB — recording the floor (automatic measure is blind to "
+                         "{:.1f} MiB of this component)",
+                         subkind, measured / (1024.0 * 1024.0),
+                         *min_bytes / (1024.0 * 1024.0),
+                         (*min_bytes - measured) / (1024.0 * 1024.0));
+            measured = *min_bytes;
+        }
 
         // §7.6.4 bandwidth-ledger feed — the H2D load is a real upstream-PCIe sample,
         // identical to the UNet / VAE feeds. Fed under the broker lock.

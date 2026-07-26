@@ -1125,6 +1125,15 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // alternation, composable AND, regional contexts) has already run above,
         // deliberately ordered "before the VRAM reserve below evicts Qwen", and the
         // VAE belongs to the NEXT stage.
+        // Revert the TE-LoRA BEFORE dropping our handle. unload_qwen() only releases
+        // THIS pipeline's reference — the module stays alive and resident in the
+        // content-addressed cache — but it clears qwen_loaded, which made the RAII
+        // guard below a no-op on every normal exit. The factors then leaked onto the
+        // SHARED encoder and the next job without LoRAs silently encoded through them
+        // (wrong conditioning, no error, until the cache entry was evicted). Clear here,
+        // while the module is still ours to touch; the guard remains as the throw path.
+        if (impl_->qwen_loaded && impl_->qwen) foxburrow::clear_loras(*impl_->qwen);
+        te_reencode_guard.impl = nullptr;   // reverted — disarm so the guard can't double-clear
         unload_qwen();
         unload_vae();
 

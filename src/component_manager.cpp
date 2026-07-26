@@ -259,10 +259,27 @@ void ComponentManager::clear_loras_all() {
 void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes) {
     lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
     const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
-    // Retire any prior entry; re-register below at the new cross-slot total.
+
     if (tok_lora_ != VRAMRegistry::kInvalidToken) {
-        registry_->forget(tok_lora_);
-        tok_lora_ = VRAMRegistry::kInvalidToken;
+        if (total == 0) {                    // nothing attached anywhere
+            registry_->forget(tok_lora_);
+            tok_lora_ = VRAMRegistry::kInvalidToken;
+            return;
+        }
+        // RESIZE IN PLACE — never forget+re-register a live entry here.
+        // ensure_vram_for_stage_adm pins the tok_lora_ it observes at
+        // admission and transfers that exact token to the stage's
+        // VRAMReservation, which unpins precisely that token on release.
+        // Swapping in a fresh (unpinned) token afterwards would leave the
+        // LoRA factors evictable for the whole denoise: an OOM inside the
+        // forward runs recover_one_oom, which skips only pinned+active
+        // entries, and this entry's evict_priority of 0.10 makes it the
+        // lowest-scored thing on the card. Its unload hook calls
+        // clear_loras() on the live modules, so the retry and every
+        // remaining sampler step would silently run on a CLEAN UNet and the
+        // job would report success with the LoRA missing from the output.
+        if (registry_->set_bytes(tok_lora_, total)) return;
+        tok_lora_ = VRAMRegistry::kInvalidToken;   // evicted under us → re-register
     }
     if (total == 0) return;   // nothing attached anywhere → no entry
     VRAMRegistry::Entry e;
@@ -304,6 +321,11 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
         if (t != VRAMRegistry::kInvalidToken) active.insert(t);
     };
     add(tok_clip_l_); add(tok_clip_g_); add(tok_unet_); add(tok_vae_);
+    // tok_lora_ too: evicting the at-output factors while loading a sibling
+    // component does not fail loudly — it strips the LoRA from modules the
+    // caller still intends to run, yielding a successful job with the LoRA
+    // silently missing. A tighter load budget is the better trade.
+    add(tok_lora_);
 
     const auto t0_load = std::chrono::steady_clock::now();
     with_oom_recovery(device_, *registry_, active, [&]{

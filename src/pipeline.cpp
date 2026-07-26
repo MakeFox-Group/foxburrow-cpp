@@ -1299,7 +1299,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
                 auto model_out = with_oom_recovery(
                     mgr.device(), mgr.registry(),
-                    std::unordered_set<VRAMRegistry::Token>{mgr.token_unet()},
+                    std::unordered_set<VRAMRegistry::Token>{mgr.token_unet(), mgr.token_lora()},
                     [&]{ return unet->forward(x_batched, t_batched,
                                               ctx_i, added_i,
                                               /*cache=*/nullptr); });
@@ -1354,7 +1354,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             auto t_b  = torch::full({B}, t, torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
             auto mo = with_oom_recovery(
                 mgr.device(), mgr.registry(),
-                std::unordered_set<VRAMRegistry::Token>{mgr.token_unet()},
+                std::unordered_set<VRAMRegistry::Token>{mgr.token_unet(), mgr.token_lora()},
                 [&]{ return unet->forward(x_b, t_b, ctx, addc, /*cache=*/&deepcache); });
             auto ch = mo.chunk(B, /*dim=*/0);
             auto out_un = ch[0];
@@ -1368,7 +1368,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);
         auto model_out = with_oom_recovery(
             mgr.device(), mgr.registry(),
-            std::unordered_set<VRAMRegistry::Token>{mgr.token_unet()},
+            std::unordered_set<VRAMRegistry::Token>{mgr.token_unet(), mgr.token_lora()},
             [&]{ return unet->forward(x_batched, t_batched, context_batch,
                                        added_cond_batch, /*cache=*/&deepcache); });
         auto chunks = model_out.chunk(2, /*dim=*/0);
@@ -2244,7 +2244,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // drain→per-entry-evict→teardown in-place recovery. Mirror the single-shot paths.
         auto model_out = with_oom_recovery(
             mgr.device(), mgr.registry(),
-            std::unordered_set<VRAMRegistry::Token>{mgr.token_unet()},
+            std::unordered_set<VRAMRegistry::Token>{mgr.token_unet(), mgr.token_lora()},
             [&]{ return unet->forward(x_batched, t_batched, context_batch, added_cond_batch); });
         auto chunks = model_out.chunk(2, /*dim=*/0);
         auto out_uncond = chunks[0];                       // [N, 4, H, W]

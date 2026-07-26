@@ -224,6 +224,13 @@ public:
     VRAMRegistry::Token token_clip_g() const { return tok_clip_g_; }
     VRAMRegistry::Token token_unet()   const { return tok_unet_; }
     VRAMRegistry::Token token_vae()    const { return tok_vae_; }
+    // The at-output LoRA factor entry. Include this in the `active` set of any
+    // with_oom_recovery around a forward that depends on the factors: OOM
+    // recovery skips only pinned+active entries, and this entry's low
+    // evict_priority (0.10) makes it the first victim otherwise. Evicting it
+    // strips the factors from the live modules, so the retry would complete
+    // successfully with the LoRA silently absent from the output.
+    VRAMRegistry::Token token_lora()   const { return tok_lora_; }
 
     // True if any of this manager's loaded components is currently pinned (an
     // in-flight stage holds it). Lets the dispatcher decide whether an idle

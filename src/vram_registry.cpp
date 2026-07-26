@@ -265,6 +265,25 @@ VRAMRegistry::Token VRAMRegistry::register_entry(Entry e) {
     return tok;
 }
 
+bool VRAMRegistry::set_bytes(Token t, std::size_t bytes) {
+    std::unique_lock lk(mu_);
+    auto it = entries_.find(t);
+    if (it == entries_.end()) return false;
+    const std::size_t old = it->second.e.bytes;
+    if (old == bytes) return true;
+    // resident_bytes_ is unsigned; adjust by the signed delta in two steps.
+    if (bytes > old) resident_bytes_ += (bytes - old);
+    else             resident_bytes_ -= (old - bytes);
+    it->second.e.bytes = bytes;
+    spdlog::info("[{}] vram-registry: ~ {}:{} '{}' ({:.1f} -> {:.1f} MiB) — "
+                 "resident now {:.1f} MiB",
+                 device_.str(), it->second.e.family, it->second.e.subkind,
+                 it->second.e.label, old / (1024.0 * 1024.0),
+                 bytes / (1024.0 * 1024.0),
+                 resident_bytes_ / (1024.0 * 1024.0));
+    return true;
+}
+
 void VRAMRegistry::touch(Token t) {
     std::unique_lock lk(mu_);
     auto it = entries_.find(t);

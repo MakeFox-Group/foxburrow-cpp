@@ -170,6 +170,19 @@ public:
     Token register_entry(Entry e);
 
     // Mark the entry "used now" — moves it to the front of the LRU list.
+    // Resize a live entry IN PLACE, keeping its token identity. Returns false
+    // if the token is unknown (already evicted/forgotten).
+    //
+    // This exists so a caller whose entry grows or shrinks does not have to
+    // forget+re-register. Token churn is dangerous for anything that has been
+    // admitted: a stage reservation pins the token it saw at admission time
+    // and unpins exactly that token on release, so swapping in a fresh token
+    // afterwards leaves the live entry UNPINNED (evictable mid-stage) while
+    // the reservation's release unpins a token that no longer exists. Setting
+    // bytes in place preserves pin state, reservation membership, load time
+    // and access history.
+    bool set_bytes(Token t, std::size_t bytes);
+
     void touch(Token t);
 
     // Set/clear pinned status. Pinned entries are never evicted.

@@ -1197,6 +1197,29 @@ void VRAMRegistry::reanchor_budget() {
 
     // set_budget takes its own unique_lock — call it with NO lock held.
     set_budget(anchor, safety);   // recomputes budget + fence + card_total_ + drv_free seed
+
+    // RE-DERIVE THE OFF-POOL ANCHOR TOO, or the foreign tenant is charged twice.
+    // The new budget already excludes it (anchor = free_now + pool means
+    // budget = card_total − our_offpool − foreign − safety), but available_bytes()
+    // independently subtracts off_ledger = off_pool_now − offpool0_, and offpool0_
+    // was measured ONCE at startup, before the co-tenant existed. With
+    // our_offpool ≈ offpool0_ that leaves off_ledger ≈ foreign, so a 4 GiB
+    // co-tenant removed ~8 GiB of admissible headroom and pushed stages onto the
+    // eviction ladder (or, on the SDXL last-resort path, into evicting warm
+    // same-model components) for room that was never actually missing.
+    //
+    // Anchoring offpool0_ to the same instant makes off_ledger mean "off-pool
+    // GROWTH since the re-anchor", which is exactly what the Honest-Floor math
+    // wants, and keeps foreign subtracted exactly once — by the budget.
+    {
+        std::size_t total_now;
+        { std::shared_lock lk(mu_); total_now = card_total_; }
+        if (total_now > anchor) {
+            const std::size_t offpool_now = total_now - anchor;
+            std::unique_lock lk(mu_);
+            offpool0_ = offpool_now;
+        }
+    }
     spdlog::info("[{}] vram-registry: budget RE-ANCHORED to {:.0f} MiB "
                  "(driver-free {:.0f} + our pool {:.0f}, safety {:.0f}) — "
                  "foreign arrive/depart reconciliation",

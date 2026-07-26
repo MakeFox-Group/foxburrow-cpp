@@ -830,10 +830,22 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     // take its lead — so a lone VAE on the just-idle producing card decodes immediately (zero gap), not
     // after the coalesce window. Coalescing still applies only when every card is busy. place() is pure
     // (no claim), so the per-bucket place() in the flush below re-decides the actual dst.
+    // Cards another job currently holds are NOT candidates for a tail drain —
+    // same rule the pooled claim-drain applies. Without this the gate reports
+    // "placeable" against a held card, the bucket is flushed, and the fallback
+    // below used to push it there anyway.
+    auto blocked_for = [&](const JobId& jid) {
+        std::set<int> blocked;
+        for (std::size_t bg = 0; bg < active_job_.size(); ++bg)
+            if (!active_job_[bg].empty() && active_job_[bg] != jid)
+                blocked.insert(static_cast<int>(bg));
+        return blocked;
+    };
     auto tail_can_place = [&](Stage& lead) -> bool {
-        auto d = scheduler_.place(lead);
+        auto d = scheduler_.place(lead, blocked_for(lead.job_id()));
         auto* pl = std::get_if<Placement>(&d);
-        return pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size());
+        return pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size())
+            && card_free_for(pl->gpu_index, lead.job_id());
     };
     for (auto& bucket : tail_grouper_.drainable_or_placeable(now, tail_can_place)) {  // §S.2.4 tail-flush
         // §S.2.4 all-stage mobility: PLACE the grouped tail drain residency-aware (onto the GPU that
@@ -853,15 +865,40 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         // hold so later claims see the card owned — but ONLY when it is free for this
         // job, so the tail never STEALS a card another job holds.
         int dst = -1;
-        auto decision = scheduler_.place(*lead);
+        auto decision = scheduler_.place(*lead, blocked_for(lead->job_id()));
         if (auto* pl = std::get_if<Placement>(&decision);
             pl && pl->gpu_index >= 0 && pl->gpu_index < static_cast<int>(runners_.size())
             && card_free_for(pl->gpu_index, lead->job_id()))
             dst = pl->gpu_index;
-        if (dst < 0) {   // place busy/held -> the lead job's home (always a valid card)
-            auto lj = wq.get_job(lead->job_id());
-            dst = (lj && lj->home_gpu() >= 0 && lj->home_gpu() < static_cast<int>(runners_.size()))
-                ? lj->home_gpu() : 0;
+        if (dst < 0) {
+            // The lead job's home was the old fallback, but it is NOT necessarily
+            // free — under load it is typically held by a third job, and the code
+            // then pushed the whole bucket (up to width_cap stages, spanning
+            // several jobs) onto that held card anyway. take_card was correctly
+            // skipped, which only meant the tail ran with no hold at all: the one
+            // active job per GPU invariant broke silently, exactly the condition
+            // the rest of this file exists to maintain.
+            //
+            // drainable_or_placeable REMOVED this bucket, so simply skipping it
+            // would strand the stages forever. Put them back and retry on a later
+            // tick; the place-now gate drains them the instant a card frees, and
+            // the 20 ms failsafe tick below guarantees we re-examine promptly.
+            int requeued = 0;
+            for (auto& s : bucket) {
+                if (!s) continue;
+                const auto sst = s->state();
+                if (sst == StageState::Done || sst == StageState::Failed
+                    || sst == StageState::Cancelled) continue;
+                tail_grouper_.enqueue(s, component_group(s->model_ref().label));
+                ++requeued;
+            }
+            if (requeued)
+                spdlog::debug("tail-drain: no free feasible card for job {} — "
+                              "re-queued {} stage(s)", lead->job_id(), requeued);
+            // The failsafe short-tick at the end of this function derives from
+            // bucket_count(), which the re-enqueue above has just made non-zero,
+            // so the retry is already scheduled.
+            continue;
         }
         if (dst >= 0 && dst < static_cast<int>(active_job_.size())
             && card_free_for(dst, lead->job_id()))

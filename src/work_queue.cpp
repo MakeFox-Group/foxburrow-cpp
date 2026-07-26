@@ -190,11 +190,28 @@ bool WorkQueue::admit_stage_dag(const JobId& job_id,
     }
     // POSITIONAL IDENTITY: a stage's index in `stages` IS its identity. Mint each id as
     // job_id + "#" + index, then resolve every input/after OutputRef.producer_index → the producer's id.
+    // GENERATIONAL NAMESPACE. Positional ids alone are not unique across RE-admission:
+    // reap_stalled can fail a job whose stages are still executing (nothing interrupts
+    // the GpuRunner), the bot re-offers the same job_id, and re-decomposition would mint
+    // byte-identical ids ON TOP of the live records — wiping the Cancelled marker that
+    // the late-done guard in on_stage_complete depends on. The zombie's completion then
+    // lands on the FRESH record and stamps a stage Done that never ran (silently wrong or
+    // falsely-completed result). Bumping a per-job generation keeps every re-admission in
+    // its own id space, so the zombie resolves to its OWN (Cancelled) record and is
+    // correctly dropped. Generation 0 is byte-identical to the old format, so first
+    // admissions — the overwhelming majority — are unchanged on the wire and in logs.
+    const std::uint32_t gen = admit_gen_[job_id]++;
+    const std::string id_prefix =
+        (gen == 0) ? job_id : (job_id + "~" + std::to_string(gen));
     std::vector<StageId> index_to_id(stages.size());
     for (std::size_t i = 0; i < stages.size(); ++i) {
-        index_to_id[i] = job_id + "#" + std::to_string(i);
+        index_to_id[i] = id_prefix + "#" + std::to_string(i);
         stages[i]->set_id(index_to_id[i]);
     }
+    if (gen > 0)
+        spdlog::info("work_queue: job {} re-admitted (generation {}) — minting stage ids "
+                     "under '{}' so they cannot alias a prior run's live stages",
+                     job_id, gen, id_prefix);
     // Topological lint: every edge must point at a STRICTLY-earlier stage (producer before consumer in the
     // vector). That guarantees acyclicity, a single producer per index, and an in-range index — so a take()
     // or `after` can never block forever on a missing or future producer. A violation is a decomposer bug,
@@ -708,6 +725,8 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
                 drained.push_back(std::move(sit->second));
                 stages_by_job_.erase(sit);
             }
+            admit_gen_.erase(it->first);   // job fully swept — its old stage ids are gone,
+                                           // so a future re-submit may restart at gen 0
             it = jobs_.erase(it);
             ++reaped;
         }

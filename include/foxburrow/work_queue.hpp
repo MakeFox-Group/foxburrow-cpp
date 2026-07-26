@@ -174,6 +174,12 @@ private:
     std::unordered_map<StageId, StageBookkeeping>   stages_;
     // job_id → stage_ids in that job (for cascade-fail + cleanup)
     std::unordered_map<JobId, std::vector<StageId>> stages_by_job_;
+    // Per-job ADMISSION GENERATION. Bumped on every admit_stage_dag for a job_id so a
+    // re-admission mints stage ids in its own namespace and can never alias the live
+    // stages of a prior run (see admit_stage_dag). Generation 0 reproduces the original
+    // `job_id#i` format exactly. Erased with the job in reap_terminal — by then the old
+    // stage records are gone, so restarting at 0 cannot alias anything.
+    std::unordered_map<JobId, std::uint32_t> admit_gen_;
 
     EventBus*               bus_       = nullptr;
     foxburrow::StageBus*    stage_bus_ = nullptr;

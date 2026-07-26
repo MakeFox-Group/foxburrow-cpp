@@ -553,7 +553,6 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // connectors are large and unused after their stages, so they still go.
         const auto keep_vae = tae_token_;
         unload_text(); unload_conn(); unload_tae();
-        ltx_ensure_vram(device_, vram_coeff::kLtxDitBytes, {}, "dit_sample", {keep_vae});
         auto df = bundle_.primary ? bundle_.primary
                                   : SafetensorsFile::open(g_ltx_dir / kDitFile);
         auto loras = req.resolved_loras;
@@ -569,6 +568,20 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         const std::size_t job_act_bytes = std::max<std::size_t>(
             static_cast<std::size_t>(dit_geo.tokens()) * 200ull * 1024ull + 64ull * 1024 * 1024,
             vram_coeff::kLtxDitResidentActReserve);
+
+        // STICKY-RESIDENCY FIX. The resident-vs-streaming choice is made INSIDE the cache
+        // loader, but the cache key is geometry-free — so a warm DiT loaded RESIDENT for a
+        // small clip is a cache HIT for a much larger one, the loader never runs, and the
+        // big job's activation was never reserved. The pre-reserve below used a FIXED
+        // constant (kLtxDitBytes), which is exactly the blind spot: it does not scale with
+        // geometry. Reserve THIS job's real need instead — the resident blocks (when the
+        // cached DiT is resident, i.e. not streaming) plus this geometry's activation — so
+        // a cache hit is gated on the same headroom a cold load would have demanded.
+        const bool cached_resident = dit_loaded() && !dit_->config().stream_blocks;
+        const std::size_t dit_need =
+            cached_resident ? (ltx_block_resident_bytes(*df) + job_act_bytes)
+                            : std::max<std::size_t>(vram_coeff::kLtxDitBytes, job_act_bytes);
+        ltx_ensure_vram(device_, dit_need, {}, "dit_sample", {keep_vae});
 
         // TRUE-FOOTPRINT floor for the ledger. The automatic measures under-count this
         // component (the DiT registered ~7.0 GiB for ~9.8 GiB of resident blocks), and an

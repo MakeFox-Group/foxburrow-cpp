@@ -4673,7 +4673,29 @@ void handle_one_request(
 struct HttpServer::Impl {
     asio::io_context ioc;
     tcp::acceptor acceptor;
-    Impl(uint16_t port) : acceptor(ioc) {
+
+    // Dedicated pool for SYNCHRONOUS HTTP connection handling.
+    //
+    // handle_one_request blocks in http::read_header for as long as a
+    // keep-alive connection stays open, and there is no socket read timeout.
+    // Run on the io_context threads (io_threads defaults to 4), a handful of
+    // ordinary idle clients — a browser, a pooled HttpClient, a Prometheus
+    // scraper, the web UI — consumed every thread. The bot's WebSocket session
+    // strand belongs to that SAME io_context, so its reads and writes could no
+    // longer be dispatched: no claim frames processed, no result_ready or
+    // heartbeat delivered, and async_accept unable to complete, i.e. the whole
+    // burrow silently off the fleet while looking healthy.
+    //
+    // Sync socket operations do not use the socket's executor, so servicing the
+    // connection from a pool thread is safe; the io_context outlives it and
+    // keeps only the acceptor and the WS sessions, which is what must stay
+    // responsive.
+    asio::thread_pool http_pool;
+
+    Impl(uint16_t port, int http_pool_threads)
+        : acceptor(ioc),
+          http_pool(static_cast<std::size_t>(http_pool_threads > 0
+                                             ? http_pool_threads : 8)) {
         // Build the acceptor manually so we can set SO_REUSEADDR
         // BEFORE bind. The convenient acceptor(ioc, endpoint)
         // constructor binds immediately, so a restart-after-kill
@@ -4694,7 +4716,10 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                        std::string api_token)
     : dispatcher_(dispatcher), events_(bus), port_(port),
       io_threads_(io_threads), api_token_(std::move(api_token)),
-      impl_(std::make_unique<Impl>(port))
+      // Size the HTTP pool generously relative to io threads: these threads
+      // spend their lives BLOCKED on keep-alive reads, so the pool is sized for
+      // concurrent idle connections, not for CPU parallelism.
+      impl_(std::make_unique<Impl>(port, io_threads > 0 ? io_threads * 8 : 32))
 {
     // Start the live-status broadcaster — pushes per-kind capacity over
     // WS to all sessions subscribed to the `status` topic. Sleeping
@@ -5158,6 +5183,10 @@ void HttpServer::stop() {
     impl_->ioc.stop();
     for (auto& t : threads_) if (t.joinable()) t.join();
     threads_.clear();
+    // Drop connections still parked in the HTTP pool, then wait for its
+    // threads. stop() first so blocked handlers are not waited on forever.
+    impl_->http_pool.stop();
+    impl_->http_pool.join();
     if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
 }
 
@@ -5181,15 +5210,21 @@ void HttpServer::run() {
                 }
                 return;
             }
-            // Run the connection synchronously on this io thread. Wrap in
-            // catch-all so an unexpected throw can't kill the io thread.
-            try {
-                handle_one_request(dispatcher_, events_, std::move(socket), api_token_);
-            } catch (const std::exception& e) {
-                spdlog::error("http handler escaped: {}", e.what());
-            } catch (...) {
-                spdlog::error("http handler escaped: unknown");
-            }
+            // Hand the connection to the dedicated HTTP pool. It is serviced
+            // SYNCHRONOUSLY and blocks for the lifetime of a keep-alive
+            // connection, so it must not occupy an io_context thread — those
+            // also carry the bot's WebSocket strand and the acceptor. The
+            // catch-all stays: an escaping throw must not kill a pool thread.
+            asio::post(impl_->http_pool,
+                       [this, sock = std::move(socket)]() mutable {
+                try {
+                    handle_one_request(dispatcher_, events_, std::move(sock), api_token_);
+                } catch (const std::exception& e) {
+                    spdlog::error("http handler escaped: {}", e.what());
+                } catch (...) {
+                    spdlog::error("http handler escaped: unknown");
+                }
+            });
         });
     };
     do_accept();

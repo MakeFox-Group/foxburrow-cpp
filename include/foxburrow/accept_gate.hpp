@@ -107,7 +107,8 @@ private:
 // §S.2.2 / §7.2.2 / §7.7.2 stage-pool-exec ACCEPT — the WHOLE-DAG feasibility gate
 // (DISTINCT from the broker's epoch-CAS AcceptGate above). Runs the feasibility
 // predicate at demotion level D over ALL stages of a job and, on pass, pins the
-// whole DAG to ONE home GPU (§S.2.1 latent-locality) + installs a soft (revocable)
+// DAG to a home GPU (§S.2.1 latent-locality -- one card when one can host every
+// stage, else a per-stage split) + installs a soft (revocable)
 // reservation; the driver then local-staples + launches the head stage so first-
 // visible progress exists BEFORE the job is reported ACCEPTED. Feasibility is a hard
 // PREDICATE here, never a value() term. The FeasibilityPredicate is the sibling
@@ -148,7 +149,9 @@ public:
         : pred_(&pred), num_gpus_(num_gpus),
           stages_of_(std::move(stages_of)), gpu_load_(std::move(gpu_load)) {}
 
-    // ACCEPT: whole-DAG feasibility at level D over ALL stages on ONE home GPU.
+    // ACCEPT: whole-DAG feasibility at level D over ALL stages -- on one home GPU
+    // where possible, otherwise split across any combination of cards that covers
+    // every stage. per_stage_gpu carries the assignment.
     AcceptDecision try_accept(const std::string& job, int demotion_D) {
         AcceptDecision d;
         int home = -1; std::vector<int> per; std::string cause;
@@ -166,12 +169,28 @@ public:
     }
 
 private:
-    // §S.2.2: ONE home GPU on which EVERY stage of the DAG is feasible-at-D (latent-locality:
-    // no cross-host/cross-GPU DAG split). cold_infeasible below the forcing band, fleet_infeasible at D>=3.
+    // Feasibility of the whole DAG at demotion level D. A SINGLE home GPU is
+    // preferred (§S.2.1 latent-locality: no handoff at all), but it is NOT a
+    // requirement -- if no one card can host every stage, the job is still
+    // runnable so long as SOME combination of cards covers all of them.
+    //
+    // Requiring one home was too strong, and it made per-card stage restrictions
+    // unexpressible: an LTX DAG whose text-encode only fits the Blackwell card
+    // (packed NVFP4) and whose VAE decode is pushed to the other card had NO
+    // single feasible home and was rejected cold_infeasible -- even though every
+    // individual stage had a card that could run it. Execution was always able to
+    // split: scheduler_driver places each pooled stage on its own value()-argmax
+    // feasible GPU and drains tails residency-aware, so the gate was refusing
+    // work the runtime could already do.
+    //
+    // cold_infeasible below the forcing band, fleet_infeasible at D>=3 -- reported
+    // only when some stage has no feasible card ANYWHERE.
     bool whole_dag_feasible_at_D(const std::string& job, int D, int& home_out,
                                  std::vector<int>& per_out, std::string& cause) {
         auto stages = stages_of_(job);
         if (stages.empty()) { cause = "no_stages"; return false; }
+
+        // PASS 1 -- single home. Still the preferred answer whenever it exists.
         int best = -1; std::size_t best_load = static_cast<std::size_t>(-1);
         for (int g = 0; g < num_gpus_; ++g) {
             bool all = true;
@@ -182,8 +201,35 @@ private:
             if (load < best_load) { best_load = load; best = g; }
         }
         if (best >= 0) { home_out = best; per_out.assign(stages.size(), best); return true; }
-        cause = (D >= 3) ? "fleet_infeasible" : "cold_infeasible";
-        return false;
+
+        // PASS 2 -- SPLIT across cards. Per stage, prefer the card the previous
+        // stage landed on (keeps the latent put and avoids a handoff we don't
+        // need), otherwise the least-loaded card that can run it.
+        per_out.assign(stages.size(), -1);
+        int prev = -1;
+        for (std::size_t i = 0; i < stages.size(); ++i) {
+            const auto& s = stages[i];
+            if (!s) { cause = (D >= 3) ? "fleet_infeasible" : "cold_infeasible"; return false; }
+            int pick = -1; std::size_t pick_load = static_cast<std::size_t>(-1);
+            if (prev >= 0 && pred_->stage_feasible_at_D(*s, prev, D)) {
+                pick = prev;
+            } else {
+                for (int g = 0; g < num_gpus_; ++g) {
+                    if (!pred_->stage_feasible_at_D(*s, g, D)) continue;
+                    const std::size_t load = gpu_load_(g);
+                    if (load < pick_load) { pick_load = load; pick = g; }
+                }
+            }
+            // No card anywhere can run this stage -> the DAG is genuinely
+            // infeasible, which is what the reject cause is actually for.
+            if (pick < 0) { cause = (D >= 3) ? "fleet_infeasible" : "cold_infeasible"; return false; }
+            per_out[i] = pick;
+            prev = pick;
+        }
+        // The pin (and the atomic local-staple path) still wants one number; the
+        // head stage's card is the honest choice. per_stage_gpu carries the truth.
+        home_out = per_out.front();
+        return true;
     }
 
     const FeasibilityPredicate* pred_;

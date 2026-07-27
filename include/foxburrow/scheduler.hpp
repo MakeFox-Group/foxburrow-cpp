@@ -49,6 +49,14 @@ struct Schedulable {
     ServiceTier     tier = ServiceTier::Premium;   // §U.7 premium/free → urgency coupled-quad
     std::optional<double> urgency_budget_ms{};   // §U.7 bot-supplied SLA ceiling (nullopt -> INI)
     std::size_t     expected_vram_cost = 0;
+    // Per-candidate re-query of the above. expected_vram_cost is DEVICE-DEPENDENT
+    // for some stages -- LTX's Gemma is 8.87 GiB packed on a Blackwell card but
+    // ~24 GiB once dequantised to BF16 on Ada -- so sampling it once on GPU 0 and
+    // charging that figure to every card is wrong on a mixed-arch box. It made
+    // ltx_text_encode declare the Ada number against the Blackwell card and defer
+    // forever. When set, the placer calls this per candidate GPU; when empty it
+    // falls back to the sampled scalar, so device-independent costs are unchanged.
+    std::function<std::size_t(const Gpu&)> vram_cost_for{};
     // How long this work has waited since submit (ms). Drives two-phase urgency:
     // once it crosses the forcing threshold the placement MUST NOT reject if any
     // GPU is feasible (§ forcing constraint), and picks the argmin-externality

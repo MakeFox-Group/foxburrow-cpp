@@ -194,10 +194,12 @@ PlacementDecision Scheduler::place(const Job& job) const {
     if (job.timings().enqueued_at.time_since_epoch().count() != 0)
         s.wait_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - job.timings().enqueued_at).count();
-    // expected_vram_cost is per-GPU; sample on the first online GPU
-    // as a baseline (the score_and_pick re-queries per candidate).
+    // expected_vram_cost is per-GPU; sample on the first online GPU as a
+    // baseline AND hand the placer a re-query so mixed-arch boxes are priced
+    // against the card actually being considered, not against GPU 0.
     if (Gpus::initialised() && Gpus::instance().count() > 0) {
         s.expected_vram_cost = job.expected_vram_cost(Gpus::instance()[0]);
+        s.vram_cost_for = [&job](const Gpu& g) { return job.expected_vram_cost(g); };
     }
     // Atomic Job: one external input (the submit payload). For Step
     // 2 we don't have its byte size here without a payload field on
@@ -234,6 +236,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
     }
     if (Gpus::initialised() && Gpus::instance().count() > 0) {
         s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance()[0]);
+        s.vram_cost_for = [&stage](const Gpu& g) { return stage.expected_vram_cost(g); };
     }
     s.output_pixels = stage.footprint_pixels();   // 0 for non-pixel-bounded stages
     // One input per upstream OutputRef. Look up the GPU the producer stage RAN on (WorkQueue records it
@@ -692,9 +695,15 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 }
             }
         }
+        // Price against THIS candidate, not against GPU 0. For a device-dependent
+        // cost (LTX Gemma: 8.87 GiB packed on Blackwell, ~24 GiB dequantised on
+        // Ada) the sampled scalar is the wrong card's number, and charging it here
+        // deferred ltx_text_encode forever on the only card that could run it.
+        const std::size_t card_cost =
+            sch.vram_cost_for ? sch.vram_cost_for(g) : sch.expected_vram_cost;
         const std::size_t effective_cost =
-            (sch.expected_vram_cost > resident_request_bytes)
-                ? sch.expected_vram_cost - resident_request_bytes
+            (card_cost > resident_request_bytes)
+                ? card_cost - resident_request_bytes
                 : 0;
         // No capacity hard-reject. Per standing directive: the scheduler's job
         // is to SCORE which card runs the job, not to gate jobs out of the

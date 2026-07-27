@@ -20,7 +20,9 @@
 #include <spdlog/spdlog.h>
 
 #include <filesystem>
+#include <mutex>
 #include <random>
+#include <set>
 #include <stdexcept>
 
 #include <algorithm>
@@ -284,8 +286,26 @@ std::size_t ltx_gemma_resident_bytes(torch::Device device) {
     // whether the packed form survives. Resolve both, never assume.
     const bool nvfp4_build =
         ltx_gemma_path().filename() == std::filesystem::path(kGemmaFileNvfp4);
+    const bool fp4_cores = foxburrow::nvfp4::has_nvfp4_tensorcores(device);
+    // This decision moves the declaration by 15 GiB, which is the difference
+    // between placeable and permanently deferred. Say it out loud, once per
+    // device, so a wrong answer is visible instead of inferred from a DEFER.
+    {
+        static std::mutex mu;
+        static std::set<int> seen;
+        const int idx = device.is_cuda() ? device.index() : -1;
+        std::lock_guard lk(mu);
+        if (seen.insert(idx).second) {
+            spdlog::info("[ltx-gemma] cuda:{} nvfp4_build={} fp4_tensorcores={} -> declaring {} MiB",
+                         idx, nvfp4_build, fp4_cores,
+                         (!nvfp4_build ? vram_coeff::kLtxGemmaBytesFp8
+                                       : fp4_cores ? vram_coeff::kLtxGemmaBytesNvfp4
+                                                   : vram_coeff::kLtxGemmaBytesNvfp4OnAda)
+                             / (1024 * 1024));
+        }
+    }
     if (!nvfp4_build) return vram_coeff::kLtxGemmaBytesFp8;
-    if (foxburrow::nvfp4::has_nvfp4_tensorcores(device)) return vram_coeff::kLtxGemmaBytesNvfp4;
+    if (fp4_cores) return vram_coeff::kLtxGemmaBytesNvfp4;
     // NVFP4 weights on a card with no fp4 tensor cores get dequantised to BF16
     // at load. Report that honestly so the stage is refused rather than OOMing
     // partway through materialising a 12B model.

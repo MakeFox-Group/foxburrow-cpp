@@ -476,6 +476,11 @@ void Gpu::start_nvml_probe() {
               | nvmlClocksThrottleReasonNone;
             const unsigned long long real = throttle_reasons & ~kNonThrottle;
             const bool throttling = real != 0;
+            // Thermal throttling SPECIFICALLY — a power cap is not heat, and the
+            // margin check below uses this as corroboration.
+            const bool thermal_throttle =
+                (throttle_reasons & (nvmlClocksThrottleReasonHwThermalSlowdown
+                                   | nvmlClocksThrottleReasonSwThermalSlowdown)) != 0;
             set_throttling(throttling, static_cast<int>(temp),
                            throttling ? decode_throttle_reasons(real)
                                       : std::string{});
@@ -519,9 +524,27 @@ void Gpu::start_nvml_probe() {
                 // A shrinking margin under load is the degraded-interface signature the
                 // operator can act on (repaste / repad) BEFORE the card drops off the bus.
                 // Rate-limited so a hot run doesn't flood the log.
-                const int worst = (mem_margin >= 0 && gpu_margin >= 0)
-                                ? std::min(mem_margin, gpu_margin)
-                                : std::max(mem_margin, gpu_margin);
+                // NVML coverage for these fields is UNEVEN, and the naive combine
+                // (max over the two, so a missing field can't mask a real one) was
+                // exactly backwards: on this fleet the mem-junction field returns
+                // NOT_SUPPORTED (-1) while the core-max field returns SUCCESS with a
+                // constant 0, so max(-1, 0) = 0 tripped the threshold on every card at
+                // every temperature — including a 27 C card idling at 24 W. Months of
+                // "consider repaste" on healthy hardware.
+                //
+                // The mem-junction margin is the reading this check EXISTS for: core
+                // can look comfortable while the junction runs 30 C hotter, which is
+                // the whole premise. So require that field to be valid. A core-only
+                // margin is not evidence of a degraded interface by itself — the core
+                // number is the one we already have as a plain temperature — and is
+                // only trusted when the card is genuinely THERMALLY throttling (a power
+                // cap doesn't count).
+                const bool mem_valid = mem_margin >= 0;
+                const bool gpu_valid = gpu_margin >= 0;
+                int worst = -1;
+                if (mem_valid && gpu_valid)        worst = std::min(mem_margin, gpu_margin);
+                else if (mem_valid)                worst = mem_margin;
+                else if (gpu_valid && thermal_throttle) worst = gpu_margin;
                 if (worst >= 0 && worst <= 5) {
                     const auto tnow = std::chrono::steady_clock::now();
                     if (last_thermal_warn_.time_since_epoch().count() == 0

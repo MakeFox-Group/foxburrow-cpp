@@ -288,6 +288,7 @@ const char* to_string(StageKind k) {
         case StageKind::ESRGAN:           return "ESRGAN";
         case StageKind::FINALIZE:         return "FINALIZE";
         case StageKind::ENHANCE_SOURCE:   return "ENHANCE_SOURCE";
+        case StageKind::EVICT:            return "EVICT";
         case StageKind::XFER_OUT:         return "XFER_OUT";
         case StageKind::XFER_IN:          return "XFER_IN";
         case StageKind::UPSCALE:          return "UPSCALE";

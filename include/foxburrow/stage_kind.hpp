@@ -21,6 +21,12 @@ enum class StageKind {
     // diffusion pipeline stages
     TEXT_ENCODE, CONNECT, INIT_LATENT, DENOISE_BASE, DENOISE_HIRES, DIT_SAMPLE,
     VAE_ENCODE, VAE_DECODE, VAE_DECODE_TILED, ESRGAN, FINALIZE, ENHANCE_SOURCE,
+    // VRAM eviction performed to make room for a stage. Previously invisible AND
+    // uncharged: unlike a load (ComponentLoadScope) the time was billed to
+    // whichever stage happened to trigger it, which is why TEXT_ENCODE measured
+    // 3176 ms on a pressured card when the encode itself is ~30 ms. One row per
+    // evicted component, named for the model being dropped.
+    EVICT,
     // Cross-GPU latent handoff, reported as a PAIR so the cost is attributed to
     // both cards: XFER_OUT on the source, XFER_IN on the destination. The copy
     // itself is one operation, so its elapsed time is split evenly between the

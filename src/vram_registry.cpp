@@ -5,6 +5,8 @@
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/stage_bus.hpp"     // ComponentLoadScope — times + charges out EVICT
+#include "foxburrow/stage_kind.hpp"    // StageKind::EVICT
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -685,7 +687,15 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
         // nothing shows a ~0 delta and the loop moves to the next victim.
         const std::size_t live_before = device_live_bytes(device_);
         ++attempted;
-        const std::size_t hook_freed = unload(c->token);   // drops the holder → live falls
+        // Timed + named as its own EVICT stage row, and — like ComponentLoadScope
+        // does for loads — CHARGED OUT of the stage that triggered it. Without
+        // this the unload was billed to whatever stage happened to need room,
+        // which is what made TEXT_ENCODE read 3176 ms for ~30 ms of encoding.
+        std::size_t hook_freed = 0;
+        {
+            ComponentLoadScope evict_scope(StageKind::EVICT, c->label);
+            hook_freed = unload(c->token);                 // drops the holder → live falls
+        }
         // Only TALLY this victim as evicted if the unload hook actually released
         // the storage. A still-shared content-addressed module DECLINES (hook
         // returns false → unload returns 0): it stays resident, so reporting it
@@ -715,6 +725,10 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
     // the tight homogeneous fleet — the old `inflight==0` skip is what left evicted
     // room pool-trapped and invisible to the physical allocator mid-contention.
     if (!evicted_stale.empty() || !evicted_soft.empty()) {
+        // Returning segments to the driver is a real, often DOMINANT part of the
+        // eviction cost (cudaFree serialises against the device), so it gets its
+        // own timed row rather than hiding inside the caller's stage.
+        ComponentLoadScope empty_scope(StageKind::EVICT, "<emptyCache>");
         c10::cuda::CUDAGuard g(device_);
         c10::cuda::CUDACachingAllocator::emptyCache();
     }

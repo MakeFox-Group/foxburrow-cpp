@@ -8,9 +8,19 @@ if(NOT DEFINED CMAKE_CUDA_COMPILER)
     set(CMAKE_CUDA_COMPILER "/usr/local/cuda/bin/nvcc")
 endif()
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    # 86  — Ampere (RTX 30-series, e.g. the 3090 Ti in Maltose)
     # 89  — Ada Lovelace (RTX 40-series)
     # 120 — Blackwell consumer (RTX 50-series)
-    set(CMAKE_CUDA_ARCHITECTURES 89-real 120-real 120-virtual)
+    #
+    # 86 is NOT optional just because 89 and 120 are present: a `-virtual`
+    # entry ships PTX that JITs FORWARD to newer architectures only, never
+    # backward to an older one. Without an 86 image an Ampere card has no
+    # executable code for any custom kernel here at all — it runs stock
+    # libtorch fine and then dies the moment it reaches one of ours with
+    # "no kernel image is available for execution on the device", which the
+    # sticky-context rule turns into that GPU being offline until restart.
+    # That is exactly how Maltose silently lost its fastest card.
+    set(CMAKE_CUDA_ARCHITECTURES 86-real 89-real 120-real 120-virtual)
 endif()
 
 project(foxburrow LANGUAGES CXX CUDA)

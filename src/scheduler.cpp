@@ -713,6 +713,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // need little or no eviction, so a card that's genuinely too small
         // gets out-scored naturally without anyone hard-rejecting.
 
+        // Bytes on this card that eviction can NEVER reach (pinned, or
+        // keeper/hard-active). Everything else is clearable on demand, whatever
+        // the planner's byte-optimal subset happens to select. Used by the
+        // physical-clearability fallback in the capacity gate below.
+        std::size_t unevictable_b = 0;
+
         // Eviction COST (for SCORING only — prefer cards that need little or
         // no eviction / already hold the model). NOT a reject: the capacity
         // check above already proved the card can host it; the runtime frees
@@ -755,6 +761,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                         foxburrow::classify_evict_tier(ti));
                     c.reload_cost_ms =
                         foxburrow::eviction::estimate_reload_ms(e.bytes);
+                    if (c.hard_active || c.pinned) unevictable_b += c.bytes;
                     cands.push_back(std::move(c));
                 }
                 // §S.1.13 TIERED eviction: satisfy the deficit from the LOWEST tier
@@ -789,8 +796,55 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // One-task-per-GPU already routed us to IDLE cards only, and an idle card
         // with room always passes this gate → a GPU is never left idle while a
         // stage waits, and the wait is bounded by stage completion (~seconds).
+        // PHYSICAL-CLEARABILITY FALLBACK. plan.sufficient() asks "does my
+        // byte-optimal eviction subset cover the deficit?", which is a LEDGER
+        // question, and entry.bytes is known to under-count real footprints —
+        // the warning below has always said so. A card can therefore look
+        // unclearable while being physically clearable, and the stage then
+        // defers every tick forever on an idle, online, unpinned card.
+        //
+        // Observed: ltx_text_encode needed an 882 MiB deficit covered, the only
+        // evictable resident was an 815 MiB stale DiT, and the planner refused
+        // over a 67 MiB shortfall — for 210+ seconds, with the card idle.
+        // Evicting and retrying costs one reload; refusing costs the whole job.
+        //
+        // So also ask the PHYSICAL question: with everything evictable actually
+        // gone, does the stage fit under this card's budget? That is the same
+        // question stage_feasible_at_D asks to decide cold_infeasible, minus the
+        // bytes eviction genuinely cannot reach. If yes, place — reserve_for +
+        // emptyCache do the clearing at load time, and OOM recovery is the
+        // backstop, exactly as the no-hard-reject directive above intends.
+        bool physically_clearable = false;
+        if (reg) {
+            const std::size_t cap = reg->budget_bytes();
+            physically_clearable = cap > 0 && cap >= unevictable_b
+                                && (cap - unevictable_b) >= effective_cost;
+        }
         if (effective_cost > free_b
-            && (!reg || !plan.sufficient(effective_cost - free_b))) {
+            && (!reg || !plan.sufficient(effective_cost - free_b))
+            && physically_clearable) {
+            static std::mutex s_cmu;
+            static std::map<std::pair<int, std::string>,
+                            std::chrono::steady_clock::time_point> s_clast;
+            const auto tnow = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lk(s_cmu);
+            auto& stamp = s_clast[{static_cast<int>(i), sch.op_tag}];
+            if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
+                stamp = tnow;
+                spdlog::info("[cuda:{}] placement PRESSING ON {}: needs {:.0f} MiB, free {:.0f} MiB, "
+                             "eviction plan short by {:.0f} MiB — but only {:.0f} MiB is un-evictable "
+                             "against a {:.0f} MiB budget, so the card IS clearable. Placing; "
+                             "reserve_for + emptyCache will make the room.",
+                             i, sch.op_tag, effective_cost / (1024.0 * 1024.0),
+                             free_b / (1024.0 * 1024.0),
+                             (effective_cost - free_b - plan.total_freeable_bytes()) / (1024.0 * 1024.0),
+                             unevictable_b / (1024.0 * 1024.0),
+                             reg->budget_bytes() / (1024.0 * 1024.0));
+            }
+        }
+        if (effective_cost > free_b
+            && (!reg || !plan.sufficient(effective_cost - free_b))
+            && !physically_clearable) {
             last_reason = "cuda:" + std::to_string(i) + " can't fit "
                         + std::to_string(effective_cost / (1024 * 1024)) + " MiB"
                         + " (free " + std::to_string(free_b / (1024 * 1024))

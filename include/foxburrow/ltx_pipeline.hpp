@@ -45,6 +45,13 @@ std::filesystem::path ltx_proj_path();
 std::filesystem::path ltx_vae_path();
 std::filesystem::path ltx_dit_path();
 
+// Resident bytes the INSTALLED Gemma build will occupy ON `device`. The NVFP4
+// file stays packed at 4 bits only where there are fp4 tensor cores (Blackwell,
+// sm_100/sm_120); on Ada it is dequantised to BF16 at load, which is a different
+// order of magnitude. Admission has to see the device-specific figure or it will
+// happily place the text encoder on a card that cannot hold it.
+std::size_t ltx_gemma_resident_bytes(torch::Device device);
+
 void ltx_snap_geometry(int& width, int& height, int& frames);
 
 // Snap a requested frame size to the nearest LTX-native shape by aspect. LTX

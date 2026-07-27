@@ -5,6 +5,7 @@
 
 #include "foxburrow/component_id.hpp"
 #include "foxburrow/cost_model.hpp"
+#include "foxburrow/nvfp4_native.hpp"   // has_nvfp4_tensorcores — packed-vs-dequant residency
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / LoraBakeScope — per-component LOAD_* timing rows
 #include "foxburrow/vram_registry.hpp"
 
@@ -276,6 +277,19 @@ std::filesystem::path ltx_gemma_path() {
     const auto nv = g_ltx_dir / kGemmaFileNvfp4;
     if (std::filesystem::exists(nv)) return nv;
     return g_ltx_dir / kGemmaFile;
+}
+
+std::size_t ltx_gemma_resident_bytes(torch::Device device) {
+    // Which FILE is installed decides the floor; which CARD it lands on decides
+    // whether the packed form survives. Resolve both, never assume.
+    const bool nvfp4_build =
+        ltx_gemma_path().filename() == std::filesystem::path(kGemmaFileNvfp4);
+    if (!nvfp4_build) return vram_coeff::kLtxGemmaBytesFp8;
+    if (foxburrow::nvfp4::has_nvfp4_tensorcores(device)) return vram_coeff::kLtxGemmaBytesNvfp4;
+    // NVFP4 weights on a card with no fp4 tensor cores get dequantised to BF16
+    // at load. Report that honestly so the stage is refused rather than OOMing
+    // partway through materialising a 12B model.
+    return vram_coeff::kLtxGemmaBytesNvfp4OnAda;
 }
 
 // One process-wide cache per component, so the VRAM ledger sees LTX residency

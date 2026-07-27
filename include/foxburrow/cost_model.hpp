@@ -143,7 +143,21 @@ inline constexpr std::size_t kWanDitBytesFp8       = 5325ull * 1024 * 1024;   //
 // LTX-2.3, measured on the 5080 (see the --ltx-generate logs): Gemma reports
 // 10.91 GiB resident, the DiT 13.87 with the connector already released, and
 // the DiT peaks 15.32 at 720p — which is why the connector is a separate stage.
-inline constexpr std::size_t kLtxGemmaBytes       = 11172ull * 1024 * 1024;  // ~10.9 GiB
+// Gemma's resident cost is NOT a single number -- it depends on which file was
+// installed AND on the card it lands on, so use ltx_gemma_resident_bytes(device)
+// rather than any one of these directly.
+//
+//   fp8 build              : 10.91 GiB, measured on the 5080.
+//   NVFP4 build, Blackwell : 8.87 GiB, weights stay PACKED at 4 bits.
+//   NVFP4 build, Ada       : gemma3_encoder.cpp runs dequant_nvfp4_to_bf16 at
+//                            load, materialising 12B params in BF16. Declaring
+//                            the packed figure here would admit the stage onto a
+//                            card where it cannot possibly fit, so the honest
+//                            (huge) number is what makes admission refuse it.
+inline constexpr std::size_t kLtxGemmaBytesFp8    = 11172ull * 1024 * 1024;  // ~10.9 GiB
+inline constexpr std::size_t kLtxGemmaBytesNvfp4  =  9083ull * 1024 * 1024;  // ~8.87 GiB packed
+inline constexpr std::size_t kLtxGemmaBytesNvfp4OnAda = 24576ull * 1024 * 1024;  // ~24 GiB BF16
+inline constexpr std::size_t kLtxGemmaBytes       = kLtxGemmaBytesFp8;
 inline constexpr std::size_t kLtxConnBytes        = 3140ull * 1024 * 1024;   // registry-measured 3075.7 MiB
 // Audio twin of the connector: same 8 blocks + 128 registers at half the width,
 // so ~1/4 the parameters. Loaded in the SAME stage as the video connector, so

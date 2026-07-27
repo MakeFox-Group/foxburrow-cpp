@@ -2242,8 +2242,13 @@ public:
         declare_output({kSlotLtxCtx, consumers});
     }
     StageRole role() const override { return StageRole::Head; }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return vram_coeff::kLtxGemmaBytes + vram_coeff::kLtxTextActBytes;
+    std::size_t expected_vram_cost(const Gpu& g) const override {
+        // Device-aware: the installed Gemma build costs a different amount on a
+        // Blackwell card (NVFP4 stays packed) than on Ada (dequantised to BF16).
+        // The old flat kLtxGemmaBytes over-declared the packed case by ~2 GiB,
+        // which put this stage over the whole 12 GiB card and made every LTX DAG
+        // cold_infeasible there.
+        return foxburrow::ltx_gemma_resident_bytes(g.device()) + vram_coeff::kLtxTextActBytes;
     }
     void run(Gpu& g, foxburrow::StageBus& bus) override {
         auto gj = generate_job_for(*this);

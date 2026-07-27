@@ -257,8 +257,15 @@ constexpr const char* kProjFile  = "ltx-2.3_text_projection_bf16.safetensors";
 // shimmers frame to frame).
 constexpr const char* kTaeFile   = "LTX23_video_vae_bf16.safetensors";
 constexpr const char* kUpsFile   = "ltx-2.3-spatial-upscaler-x2-1.1.safetensors";
-constexpr const char* kDitFile   =
-    "ltx-2.3-22b-distilled-1.1_transformer_only_fp8_scaled.safetensors";
+// DiT: the NVFP4 sulphur build is THE production model. Prod ran
+// ltx-2.3-22b-distilled-1.1_transformer_only_fp8_scaled for 171 jobs between
+// 21:13 and 21:56 on 2026-07-23 and has run sulphur-nvfp4 for every one of the
+// 15,714 since, so the old distilled file was pointed at by kDitFile while
+// serving no traffic at all. Same preference shape as the Gemma pair above: the
+// NVFP4 build when present, the fp8 twin as the fallback for a host that has
+// not been given it (or a card with no fp4 tensor cores).
+constexpr const char* kDitFileNvfp4 = "sulphur-2-ltx-2.3-distill-nvfp4.safetensors";
+constexpr const char* kDitFileFp8   = "sulphur-2-ltx-2.3-distill-fp8.safetensors";
 
 std::string lora_key(const GenerateParams& req) {
     std::string k;
@@ -273,7 +280,11 @@ std::string lora_key(const GenerateParams& req) {
 // dedicated LTX cache pool, rather than each being opened per job off disk.
 std::filesystem::path ltx_proj_path() { return g_ltx_dir / kProjFile; }
 std::filesystem::path ltx_vae_path()  { return g_ltx_dir / kTaeFile;  }
-std::filesystem::path ltx_dit_path()  { return g_ltx_dir / kDitFile;  }
+std::filesystem::path ltx_dit_path()  {
+    const auto nv = g_ltx_dir / kDitFileNvfp4;
+    if (std::filesystem::exists(nv)) return nv;
+    return g_ltx_dir / kDitFileFp8;
+}
 
 std::filesystem::path ltx_gemma_path() {
     const auto nv = g_ltx_dir / kGemmaFileNvfp4;
@@ -509,7 +520,7 @@ LtxConnector& LtxPipeline::load_conn() {
                             vram_coeff::kLtxTextActBytes,
                         {}, "connect");
         auto df = bundle_.primary ? bundle_.primary
-                                  : SafetensorsFile::open(g_ltx_dir / kDitFile);
+                                  : SafetensorsFile::open(ltx_dit_path());
         const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_conn");
         auto loaded = ltx_conn_cache().get(
             payload, device_, dtype_, "ltx_connector", "LTX-Connector",
@@ -537,7 +548,7 @@ void LtxPipeline::unload_conn() {
 LtxConnector& LtxPipeline::load_audio_conn() {
     if (!aconn_) {
         auto df = bundle_.primary ? bundle_.primary
-                                  : SafetensorsFile::open(g_ltx_dir / kDitFile);
+                                  : SafetensorsFile::open(ltx_dit_path());
         const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_aconn");
         auto loaded = ltx_audio_conn_cache().get(
             payload, device_, dtype_, "ltx_audio_connector", "LTX-AudioConnector",
@@ -588,7 +599,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         const auto keep_vae = tae_token_;
         unload_text(); unload_conn(); unload_tae();
         auto df = bundle_.primary ? bundle_.primary
-                                  : SafetensorsFile::open(g_ltx_dir / kDitFile);
+                                  : SafetensorsFile::open(ltx_dit_path());
         auto loras = req.resolved_loras;
         const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_dit" + key);
 

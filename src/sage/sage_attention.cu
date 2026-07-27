@@ -12,12 +12,49 @@
 #include "qattn/attn_cuda_sm89.h"
 
 #include <c10/cuda/CUDAGuard.h>
+#include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <cmath>
 
 namespace foxburrow {
 
 // (sage_available REMOVED — declared and defined, zero call sites.)
+
+namespace {
+
+// Per-device compute capability cache. 0 = not yet probed. Indexed by CUDA
+// device ordinal; anything outside the table is reported unsupported rather
+// than guessed.
+constexpr int kSageMaxDevices = 32;
+std::atomic<int> g_sage_cc[kSageMaxDevices];
+std::atomic<bool> g_sage_warned[kSageMaxDevices];
+
+}  // namespace
+
+bool sage_fp8_supported(const torch::Device& device)
+{
+    if (!device.is_cuda()) return false;
+
+    int idx = device.index();
+    if (idx < 0 && cudaGetDevice(&idx) != cudaSuccess) return false;
+    if (idx < 0 || idx >= kSageMaxDevices) return false;
+
+    int cc = g_sage_cc[idx].load(std::memory_order_relaxed);
+    if (cc == 0) {
+        cudaDeviceProp props{};
+        if (cudaGetDeviceProperties(&props, idx) != cudaSuccess) {
+            // Probe failed: report unsupported. Falling back to SDPA costs
+            // throughput; guessing "supported" costs the card.
+            return false;
+        }
+        cc = props.major * 10 + props.minor;
+        g_sage_cc[idx].store(cc, std::memory_order_relaxed);
+    }
+
+    // sm_89 (Ada) introduced FP8 E4M3 tensor-core support; sm_90/sm_120 keep it.
+    return cc >= 89;
+}
 
 torch::Tensor sage_attn_fp8(const torch::Tensor& q_in,
                             const torch::Tensor& k_in,
@@ -25,6 +62,20 @@ torch::Tensor sage_attn_fp8(const torch::Tensor& q_in,
                             bool   is_causal,
                             double sm_scale_in)
 {
+    // HARDWARE GATE — must come before any kernel launch. See the header: an FP8
+    // launch on a pre-Ada card is a sticky context fault that costs the whole GPU
+    // until restart, so this is checked here as well as by callers.
+    if (!sage_fp8_supported(v_in.device())) {
+        const int idx = v_in.device().is_cuda() ? v_in.device().index() : -1;
+        if (idx >= 0 && idx < kSageMaxDevices
+            && !g_sage_warned[idx].exchange(true, std::memory_order_relaxed)) {
+            spdlog::info("[cuda:{}] sage-attn: FP8 unsupported on this card "
+                         "(needs sm_89+) — using bf16/fp16 SDPA instead", idx);
+        }
+        return at::scaled_dot_product_attention(
+            q_in, k_in, v_in, /*attn_mask=*/{}, /*dropout_p=*/0.0, is_causal);
+    }
+
     // The kernels require the calling thread's current CUDA device to be the tensors'
     // device (raw kernel launches with no stream arg → a wrong current device is a
     // cross-device launch / IMA). Mirror core.py's torch.cuda.set_device(v.device).

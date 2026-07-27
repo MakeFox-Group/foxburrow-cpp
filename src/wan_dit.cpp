@@ -135,7 +135,8 @@ torch::Tensor attend(const torch::Tensor& q, const torch::Tensor& k,
     torch::Tensor o;
     // The kernel requires a contiguous last dim and head_dim in {64,128}; the
     // transpose above leaves D contiguous, but be explicit rather than assume.
-    if (use_sage && (d == 64 || d == 128) &&
+    if (use_sage && foxburrow::sage_fp8_supported(qh.device()) &&
+        (d == 64 || d == 128) &&
         (qh.scalar_type() == torch::kHalf || qh.scalar_type() == torch::kBFloat16)) {
         o = sage_attn_fp8(qh.contiguous(), kh.contiguous(), vh.contiguous(),
                           /*is_causal=*/false);

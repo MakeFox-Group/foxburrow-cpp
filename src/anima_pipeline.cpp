@@ -27,6 +27,7 @@
 #include "foxburrow/cost_model.hpp"             // vram_coeff::kAnimaDitGateBpp
 #include "foxburrow/cosmos_dit.hpp"
 #include "foxburrow/image_io.hpp"                // decode_image_bytes / lanczos_resize_u8 (img2img)
+#include "foxburrow/fp8_native.hpp"        // has_fp8_tensorcores (sm_89+ gate)
 #include "foxburrow/lora.hpp"                    // bake_module_inplace (GPU-resident LoRA bake)
 #include "foxburrow/noise_blend.hpp"            // make_job_generator (per-job stochastic sampler RNG)
 #include "foxburrow/oom_recovery.hpp"           // with_oom_recovery (ESRGAN hires forward)
@@ -639,7 +640,13 @@ AnimaDiT& AnimaPipeline::load_dit(
                 // GEMM (compute-bound win on Ada). Per-arch first-gen calibration; the activation
                 // scales persist in RAM (survive DiT eviction). LoRA stacks stay bf16 — a baked Δ
                 // merges into the bf16 `weight`, which the fp8 GEMM bypasses. Toggle ANIMA_FP8=1.
-                const bool fp8_on = foxburrow::runtime_tuning().anima.fp8_enabled;  // INI [anima] fp8
+                // The INI toggle is intent, not capability. fp8 E4M3 tensor cores
+                // exist only on sm_89+, so on Ampere or older this must stay bf16
+                // however the INI is set — `arch` below is a calibration key, not
+                // a gate, and quantizing anyway would hand _scaled_mm work to a
+                // card that cannot execute it.
+                const bool fp8_on = foxburrow::runtime_tuning().anima.fp8_enabled
+                                 && foxburrow::fp8::has_fp8_tensorcores(dev);
                 if (fp8_on) {
                     int arch = 0;
                     if (dev.is_cuda()) {

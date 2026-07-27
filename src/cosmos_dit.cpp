@@ -163,6 +163,7 @@ torch::Tensor CosmosAttentionImpl::forward(const torch::Tensor& x,
     torch::Tensor o;
     const bool self_attn = !context.defined();
     if (self_attn && anima_sage_enabled()
+        && foxburrow::sage_fp8_supported(q.device())
         && (q.scalar_type() == torch::kBFloat16 || q.scalar_type() == torch::kHalf)
         && (head_dim_ == 64 || head_dim_ == 128)) {
         o = foxburrow::sage_attn_fp8(q, k, v, /*is_causal=*/false);   // [B, H, Lq, Dh]

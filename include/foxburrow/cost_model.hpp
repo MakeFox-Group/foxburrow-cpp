@@ -155,7 +155,14 @@ inline constexpr std::size_t kWanDitBytesFp8       = 5325ull * 1024 * 1024;   //
 //                            card where it cannot possibly fit, so the honest
 //                            (huge) number is what makes admission refuse it.
 inline constexpr std::size_t kLtxGemmaBytesFp8    = 11172ull * 1024 * 1024;  // ~10.9 GiB
-inline constexpr std::size_t kLtxGemmaBytesNvfp4  =  9083ull * 1024 * 1024;  // ~8.87 GiB packed
+// REGISTRY-MEASURED, not derived from the "8.87 GiB" prose elsewhere in the
+// tree: ComponentModuleCache loads this at 8860.5-8865.5 MiB on cuda:1 across
+// runs. Converting the rounded-up prose figure gave 9083 MiB, and those extra
+// ~220 MiB were not free -- ltx_text_encode declared 11131 against a card with
+// 10249 free and 815 MiB of evictable DiT, an 882 MiB deficit the planner could
+// miss by 67 MiB. It then deferred forever rather than evicting. Seeded just
+// above the measurement so the true peak still fits.
+inline constexpr std::size_t kLtxGemmaBytesNvfp4  =  8900ull * 1024 * 1024;  // measured 8865.5
 inline constexpr std::size_t kLtxGemmaBytesNvfp4OnAda = 24576ull * 1024 * 1024;  // ~24 GiB BF16
 inline constexpr std::size_t kLtxGemmaBytes       = kLtxGemmaBytesFp8;
 inline constexpr std::size_t kLtxConnBytes        = 3140ull * 1024 * 1024;   // registry-measured 3075.7 MiB

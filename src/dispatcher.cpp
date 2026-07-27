@@ -1899,10 +1899,36 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
 // was discarded. lane_overprovision_budget below is unaffected — the /capacity JSON
 // passes its `resident` flag as a literal to report ovp_resident/ovp_cold.)
 
+namespace {
+// A card advertising a family capability does NOT necessarily constitute a job
+// slot for that family. It may hold the capability only to run a PERIPHERAL
+// stage: Silver's 4070S advertises `ltx` purely so it can take ltx_image_encode
+// and ltx_vae_decode off the Blackwell card, while deny_stages keeps
+// text-encode/connect/DiT off it entirely. Counting it made the burrow report
+// ltx=2/2 with one real LTX pipeline, and the bot dispatched two jobs against a
+// single card that could actually run them.
+//
+// So a FAMILY lane counts a card only if it can run that family's DEFINING
+// stage -- the one that occupies the card for the bulk of the job. Non-family
+// capabilities (tag/upscale/bgremove/vlm) have no such stage; for those the
+// capability itself is the honest answer and the count is unchanged.
+const char* family_defining_stage(const std::string& cap) {
+    if (cap == "ltx")                              return "ltx_dit_sample";
+    if (cap == "wan")                              return "wan_dit_sample";
+    if (cap == "anima"  || cap == "anima_hires")   return "anima_dit_sample";
+    if (cap == "zimage" || cap == "zimage_hires")  return "zimage_dit_sample";
+    if (cap == "flux2"  || cap == "flux2_hires")   return "flux2_dit_sample";
+    if (cap == "sdxl"   || cap == "sdxl_hires")    return "sdxl_denoise_base";
+    if (cap == "sd15"   || cap == "sd15_hires")    return "sd15_denoise_base";
+    return nullptr;
+}
+}  // namespace
+
 std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
                                                   bool resident) const {
     if (cap.empty()) return 0;
     // main_lane is the ONE honest single-GPU-pool lane the bot's dispatch ceiling gates on (every
+    // (family_defining_stage is defined just above this function.)
     // per-capability lane is backed by the SAME physical cards, so summing per-card budgets across them
     // over-provisions Nx). Its overprovision is therefore a FLAT per-burrow buffer from the INI
     // ([scheduler] overprovision_slots, default 2) — NOT the per-card sum below. Resident jobs may burst
@@ -1931,7 +1957,9 @@ std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
         // before the cap lane's budget is even consulted).
         const bool capable = (cap == "main_lane")
             ? has_main_lane_capability(caps)
-            : (caps.count(cap) > 0);
+            : (caps.count(cap) > 0
+               && (!family_defining_stage(cap)
+                   || gpu_allows_op(w->gpu, family_defining_stage(cap))));
         if (!capable) continue;
         const int v = resident
             ? eff_overprovision_resident(w->gpu, config_.defaults)
@@ -2007,6 +2035,7 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
 
 std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
     if (cap.empty()) return 0;
+    const char* defining = family_defining_stage(cap);
     std::size_t n = 0;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
@@ -2016,7 +2045,11 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
             && (Gpus::instance()[w->index].power_status() != Gpu::Power::Online
                 || Gpus::instance()[w->index].defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
-        if (w->gpu.capabilities_derived.count(cap)) ++n;
+        if (!w->gpu.capabilities_derived.count(cap)) continue;
+        // Capability alone is not a slot — the card must be able to run the
+        // family's defining stage, or it is only an assistant to someone else's job.
+        if (defining && !gpu_allows_op(w->gpu, defining)) continue;
+        ++n;
     }
     return n;
 }

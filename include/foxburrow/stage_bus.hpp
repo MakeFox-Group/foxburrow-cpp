@@ -157,6 +157,22 @@ public:
     // failed/cancelled job — are freed rather than pinned for process life.
     void clear_stages(const std::vector<std::string>& stage_ids);
 
+    // HOST LIMBO. Move every published-but-untaken slot produced by `stage_ids`
+    // off its GPU and onto the host, returning the number of slots moved.
+    //
+    // This exists to break hold-and-wait. A job used to keep owning its card
+    // while its next stage waited for a DIFFERENT card, because the intermediate
+    // was sitting in VRAM there. Two split jobs then deadlocked outright: one
+    // held cuda:0 after ltx_image_encode and wanted cuda:1, the other held cuda:1
+    // after ltx_dit_sample and wanted cuda:0, and neither could ever move.
+    //
+    // Parking the tensor on the host lets the card be released while the job
+    // waits. take() already migrates from wherever the slot lives to the
+    // consumer's device, so a host-parked slot is picked up transparently when a
+    // card finally frees -- it costs one extra H2D on a path that was otherwise
+    // stalled indefinitely.
+    std::size_t evacuate_to_host(const std::vector<std::string>& stage_ids);
+
 private:
     struct Slot {
         torch::Tensor tensor;

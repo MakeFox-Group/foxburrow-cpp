@@ -762,6 +762,46 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                              ps.stage->id(), ps.stage->op_tag(), rj->text, ps.job_id);
                 ready_pool_.withdraw(ps.stage->id());
                 wq.on_stage_failed(ps.stage->id(), "place: " + rj->text);
+                continue;
+            }
+            // HOST LIMBO on a TRANSIENT reject. The stage could not be placed
+            // because every card it can use is committed to another job. If THIS
+            // job is meanwhile holding a card of its own, that is hold-and-wait,
+            // and with a split DAG it deadlocks outright: one job held cuda:0
+            // after ltx_image_encode wanting cuda:1, the other held cuda:1 after
+            // ltx_dit_sample wanting cuda:0. The blocked-set above hands both to
+            // place() as unavailable, so place() fails and the DEADLOCK-BREAK
+            // further down — which only runs after a SUCCESSFUL placement — is
+            // never reached.
+            //
+            // Park the job's intermediates on the host and let the card go. The
+            // job keeps its ReadyPool entry, so it still counts against
+            // max_concurrent_main_lane's drain-before-pull subtraction and the
+            // burrow does NOT advertise the freed card as capacity for new work.
+            // Only ALREADY-ACCEPTED stages can claim it.
+            {
+                bool holds = false;
+                for (std::size_t o = 0; o < active_job_.size(); ++o)
+                    if (active_job_[o] == ps.job_id) { holds = true; break; }
+                // Never evacuate a job that still has a stage on a card: a
+                // parallel branch mid-flight would have its output yanked out
+                // from under it, and the card is legitimately busy.
+                bool in_flight = false;
+                if (holds) {
+                    for (const auto& st : wq.stages_of(ps.job_id))
+                        if (st && (st->state() == StageState::Assigned
+                                   || st->state() == StageState::Running)) { in_flight = true; break; }
+                }
+                if (holds && !in_flight) {
+                    std::vector<std::string> ids;
+                    for (const auto& st : wq.stages_of(ps.job_id))
+                        if (st) ids.push_back(st->id());
+                    const std::size_t moved = bus_.evacuate_to_host(ids);
+                    for (std::size_t o = 0; o < active_job_.size(); ++o)
+                        if (active_job_[o] == ps.job_id) active_job_[o].clear();
+                    spdlog::info("[stage-limbo] job {} released its card(s) waiting for {} ({} slot(s) parked on host)",
+                                 ps.job_id, ps.stage->op_tag(), moved);
+                }
             }
             continue;
         }

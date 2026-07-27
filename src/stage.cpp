@@ -532,4 +532,30 @@ void StageBus::clear_stages(const std::vector<std::string>& stage_ids)
     cv_.notify_all();
 }
 
+std::size_t StageBus::evacuate_to_host(const std::vector<std::string>& stage_ids)
+{
+    if (stage_ids.empty()) return 0;
+    std::unordered_set<std::string> ids(stage_ids.begin(), stage_ids.end());
+    std::size_t moved = 0;
+    std::unique_lock lk(mu_);
+    for (auto& [key, slot] : slots_) {
+        if (!ids.count(key.first)) continue;
+        if (!slot.published || !slot.tensor.defined()) continue;
+        if (!slot.device.is_cuda()) continue;   // already parked, or never was on a card
+        // Blocking D2H under the lock: a consumer that wakes mid-move would
+        // otherwise observe a half-swapped slot. The tensors here are latents,
+        // not weights, so the copy is milliseconds — and the alternative is a
+        // job that never runs at all.
+        const double mib = static_cast<double>(slot.tensor.numel()
+                                               * slot.tensor.element_size()) / (1024.0 * 1024.0);
+        const int src = slot.device.index();
+        slot.tensor = slot.tensor.to(torch::kCPU, /*non_blocking=*/false);
+        slot.device = torch::Device(torch::kCPU);
+        ++moved;
+        spdlog::info("[stage-limbo] parked {} slot={} ({:.2f} MiB) cuda:{} -> host; card released while the job waits",
+                     key.first, key.second, mib, src);
+    }
+    return moved;
+}
+
 }  // namespace foxburrow

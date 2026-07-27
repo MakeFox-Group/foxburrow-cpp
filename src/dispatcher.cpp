@@ -1865,6 +1865,36 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
 }
 
 
+namespace {
+// A card advertising a family capability does NOT necessarily constitute a job
+// slot for that family. It may hold the capability only to run a PERIPHERAL
+// stage: Silver's 4070S advertises `ltx` purely so it can take ltx_image_encode
+// and ltx_vae_decode off the Blackwell card, while deny_stages keeps
+// text-encode/connect/DiT off it entirely. Counting it made the burrow report
+// ltx=2 with one real LTX pipeline, and the bot dispatched three video jobs at
+// it -- one of which OOM'd.
+//
+// So a FAMILY lane counts a card only if it can run that family's DEFINING
+// stage -- the one that occupies the card for the bulk of the job. Non-family
+// capabilities (tag/upscale/bgremove/vlm) have no such stage; for those the
+// capability itself is the honest answer and the count is unchanged.
+//
+// EVERY capability-counting path must apply this. There are three
+// (total_for_capability, max_concurrent_for_capability, lane_overprovision_budget)
+// and fixing only some of them is how /status came to advertise ltx=2 while the
+// WS welcome correctly said ltx=1.
+const char* family_defining_stage(const std::string& cap) {
+    if (cap == "ltx")                              return "ltx_dit_sample";
+    if (cap == "wan")                              return "wan_dit_sample";
+    if (cap == "anima"  || cap == "anima_hires")   return "anima_dit_sample";
+    if (cap == "zimage" || cap == "zimage_hires")  return "zimage_dit_sample";
+    if (cap == "flux2"  || cap == "flux2_hires")   return "flux2_dit_sample";
+    if (cap == "sdxl"   || cap == "sdxl_hires")    return "sdxl_denoise_base";
+    if (cap == "sd15"   || cap == "sd15_hires")    return "sd15_denoise_base";
+    return nullptr;
+}
+}  // namespace
+
 std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) const {
     if (cap.empty()) return 0;
     std::size_t n = 0;
@@ -1888,7 +1918,15 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
             if (g.busy_status() == Gpu::Busy::Busy) continue;
             if (g.pending_work() > 0) continue;
         }
-        if (w->gpu.capabilities_derived.count(cap)) ++n;
+        if (!w->gpu.capabilities_derived.count(cap)) continue;
+        // Same rule as total_for_capability: holding a family capability to run
+        // one PERIPHERAL stage does not make the card a concurrent slot for that
+        // family. Silver's 4070S has `ltx` only for the VAE ends; counting it
+        // advertised ltx=2 here (while the WS welcome correctly said 1) and the
+        // bot dispatched three video jobs at a box with ONE video pipeline.
+        if (const char* defining = family_defining_stage(cap))
+            if (!gpu_allows_op(w->gpu, defining)) continue;
+        ++n;
     }
     return n;
 }
@@ -1898,31 +1936,6 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
 // It walked every healthy card's VRAMRegistry snapshot on each submit and the result
 // was discarded. lane_overprovision_budget below is unaffected — the /capacity JSON
 // passes its `resident` flag as a literal to report ovp_resident/ovp_cold.)
-
-namespace {
-// A card advertising a family capability does NOT necessarily constitute a job
-// slot for that family. It may hold the capability only to run a PERIPHERAL
-// stage: Silver's 4070S advertises `ltx` purely so it can take ltx_image_encode
-// and ltx_vae_decode off the Blackwell card, while deny_stages keeps
-// text-encode/connect/DiT off it entirely. Counting it made the burrow report
-// ltx=2/2 with one real LTX pipeline, and the bot dispatched two jobs against a
-// single card that could actually run them.
-//
-// So a FAMILY lane counts a card only if it can run that family's DEFINING
-// stage -- the one that occupies the card for the bulk of the job. Non-family
-// capabilities (tag/upscale/bgremove/vlm) have no such stage; for those the
-// capability itself is the honest answer and the count is unchanged.
-const char* family_defining_stage(const std::string& cap) {
-    if (cap == "ltx")                              return "ltx_dit_sample";
-    if (cap == "wan")                              return "wan_dit_sample";
-    if (cap == "anima"  || cap == "anima_hires")   return "anima_dit_sample";
-    if (cap == "zimage" || cap == "zimage_hires")  return "zimage_dit_sample";
-    if (cap == "flux2"  || cap == "flux2_hires")   return "flux2_dit_sample";
-    if (cap == "sdxl"   || cap == "sdxl_hires")    return "sdxl_denoise_base";
-    if (cap == "sd15"   || cap == "sd15_hires")    return "sd15_denoise_base";
-    return nullptr;
-}
-}  // namespace
 
 std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
                                                   bool resident) const {
@@ -2099,8 +2112,17 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
     // falls, slots re-open. Under light load (waiting < idle) it is a no-op; it only bites under
     // saturation — exactly when the fleet must finish what it has before taking on more.
     if (auto* drv = foxburrow::scheduler_driver_instance()) {
+        // Imminent demand: stages with prep done, waiting for a card.
         const std::size_t waiting = drv->ready_pool().size();
-        n = (waiting >= n) ? 0 : (n - waiting);
+        // PLUS jobs parked in host limbo. Their card was deliberately released
+        // and now reads IDLE, so it is counted in `n` above — but it is NOT
+        // capacity for new work, it is a job mid-pipeline that happens to hold
+        // no card this instant. Without this a parked job NET-ADDED a slot
+        // (idle card +1, its pooled stage -1) and the bot filled it: three video
+        // jobs landed on a burrow with one video pipeline, and one OOM'd.
+        const std::size_t limbo = drv->limbo_count();
+        const std::size_t demand = waiting + limbo;
+        n = (demand >= n) ? 0 : (n - demand);
     }
     return n;
 }

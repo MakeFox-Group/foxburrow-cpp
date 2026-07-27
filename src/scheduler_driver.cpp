@@ -598,6 +598,17 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 || pj->state() == JobState::Cancelled)
             active_job_[g].clear();
     }
+    // Terminal jobs must also leave host limbo, or a job that died while parked
+    // would suppress a slot for the life of the process.
+    {
+        std::lock_guard<std::mutex> lk(limbo_mu_);
+        for (auto it = limbo_jobs_.begin(); it != limbo_jobs_.end(); ) {
+            auto pj = wq.get_job(*it);
+            if (!pj || pj->state() == JobState::Done || pj->state() == JobState::Failed
+                    || pj->state() == JobState::Cancelled) it = limbo_jobs_.erase(it);
+            else ++it;
+        }
+    }
 
     // Re-float stages returned to Ready by WorkQueue::requeue_stage (unrecoverable OOM
     // on one card). try_claim already moved their pool entry Pooled->Claimed, and
@@ -799,6 +810,10 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     const std::size_t moved = bus_.evacuate_to_host(ids);
                     for (std::size_t o = 0; o < active_job_.size(); ++o)
                         if (active_job_[o] == ps.job_id) active_job_[o].clear();
+                    // The released card now reads IDLE. Record the job so
+                    // capacity accounting still counts it as occupying the
+                    // burrow — otherwise parking a job hands the bot a free slot.
+                    { std::lock_guard<std::mutex> lk(limbo_mu_); limbo_jobs_.insert(ps.job_id); }
                     spdlog::info("[stage-limbo] job {} released its card(s) waiting for {} ({} slot(s) parked on host)",
                                  ps.job_id, ps.stage->op_tag(), moved);
                 }
@@ -828,6 +843,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             && !active_job_[g].empty() && active_job_[g] != ps.job_id)
             continue;
         if (ready_pool_.try_claim(ps.stage->id(), ps.enqueued_epoch, g)) {
+            // Out of limbo: it holds a card again, so normal card accounting
+            // covers it and the limbo subtraction must stop.
+            { std::lock_guard<std::mutex> lk(limbo_mu_); limbo_jobs_.erase(ps.job_id); }
             take_card(g, ps.job_id);   // exclusive: this job's current card; frees any it moved off of
             if (auto cj = wq.get_job(ps.job_id)) {                      // soft -> hard at first CLAIM
                 const int h = cj->home_gpu();

@@ -58,6 +58,16 @@ public:
 
     ReadyPool& ready_pool() { return ready_pool_; }   // §S.6 demand bridge for the credit-grant builder
 
+    // Jobs that gave up their card to host limbo and are waiting for a specific
+    // other card. Their card reads IDLE, so capacity accounting MUST subtract
+    // them or the burrow advertises room it does not have: parking a job used to
+    // net +1 advertised slot (idle card +1, pooled stage -1), and the bot filled
+    // it. See max_concurrent_main_lane.
+    std::size_t limbo_count() const {
+        std::lock_guard<std::mutex> lk(limbo_mu_);
+        return limbo_jobs_.size();
+    }
+
     // Off-GPU CPU bake lane telemetry for the "cpu_bake" slot advertisement (http_server build_slots_json).
     std::size_t bake_in_flight() const { return bake_in_flight_.load(std::memory_order_relaxed); }
     std::size_t bake_limit()     const { return bake_lane_limit_; }
@@ -94,6 +104,10 @@ private:
     // denoise onto a busy card — which on a tight card OOMs both. Empty = free.
     // Driver-loop-only access (same thread as accept_pins_).
     std::vector<JobId>       active_job_;
+    // Host-limbo bookkeeping (see limbo_count()). Guarded by its own mutex
+    // because capacity is read from the status/WS threads, not the driver loop.
+    mutable std::mutex       limbo_mu_;
+    std::set<JobId>          limbo_jobs_;
 
     // --- one-active-job-per-GPU serialization helpers (enforce the invariant
     // documented on active_job_ above at EVERY GPU push site, not just the pooled

@@ -91,6 +91,13 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 if(NOT DEFINED Torch_DIR)
     set(Torch_DIR "$ENV{HOME}/libtorch/share/cmake/Torch")
 endif()
+# NOTE: the -gencode flags our .cu files are built with come from libtorch, not
+# from CMAKE_CUDA_ARCHITECTURES above. With TORCH_CUDA_ARCH_LIST unset, libtorch
+# auto-detects the GPUs present in the BUILD machine — which is what we want, so
+# each burrow builds for its own cards. The consequence to remember: a card added
+# after the last configure is not covered until the burrow is re-configured and
+# rebuilt on that machine. Set TORCH_CUDA_ARCH_LIST in the environment to
+# override (e.g. "8.6;8.9;12.0+PTX") when cross-building for other hosts.
 find_package(Torch REQUIRED)
 
 # libtorch's libkineto.a (profiler) references libcupti. 2.11 bundled cupti

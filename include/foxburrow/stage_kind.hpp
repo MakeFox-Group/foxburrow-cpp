@@ -21,6 +21,11 @@ enum class StageKind {
     // diffusion pipeline stages
     TEXT_ENCODE, CONNECT, INIT_LATENT, DENOISE_BASE, DENOISE_HIRES, DIT_SAMPLE,
     VAE_ENCODE, VAE_DECODE, VAE_DECODE_TILED, ESRGAN, FINALIZE, ENHANCE_SOURCE,
+    // Cross-GPU latent handoff, reported as a PAIR so the cost is attributed to
+    // both cards: XFER_OUT on the source, XFER_IN on the destination. The copy
+    // itself is one operation, so its elapsed time is split evenly between the
+    // two rows rather than double-counted.
+    XFER_OUT, XFER_IN,
     // atomic jobs (whole job is one operation)
     UPSCALE, TAG, CAPTION, BGREMOVE, VLM,
     UNKNOWN

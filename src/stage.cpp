@@ -5,6 +5,7 @@
 #include "foxburrow/stage_kind.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
+#include <spdlog/spdlog.h>
 
 #include <chrono>
 #include <cstdint>
@@ -287,6 +288,8 @@ const char* to_string(StageKind k) {
         case StageKind::ESRGAN:           return "ESRGAN";
         case StageKind::FINALIZE:         return "FINALIZE";
         case StageKind::ENHANCE_SOURCE:   return "ENHANCE_SOURCE";
+        case StageKind::XFER_OUT:         return "XFER_OUT";
+        case StageKind::XFER_IN:          return "XFER_IN";
         case StageKind::UPSCALE:          return "UPSCALE";
         case StageKind::TAG:              return "TAG";
         case StageKind::CAPTION:          return "CAPTION";
@@ -442,10 +445,48 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         // including unrelated concurrent jobs' stages — for zero correctness
         // gain. Removing it is byte-identical (a redundant sync never altered
         // values) and only ever affected the cross-device branch.
+        const auto xfer_t0 = std::chrono::steady_clock::now();
         t = t.to(want_device, /*non_blocking=*/true);
         if (want_device.is_cuda()) {
             c10::cuda::CUDAGuard g(want_device);
             torch::cuda::synchronize(want_device.index());
+        }
+        const double xfer_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - xfer_t0).count();
+
+        // Every card-to-card latent move, one line. This is the ONLY point a
+        // stage input changes device, so the absence of these lines means a job
+        // stayed on one GPU. Rate is the honest figure to watch: the copy is
+        // small, but this branch also carries a FULL-device synchronize on the
+        // destination, so the cost is per-handoff rather than per-byte.
+        const int src_idx = source_device.is_cuda() ? source_device.index() : -1;
+        const int dst_idx = want_device.is_cuda()   ? want_device.index()   : -1;
+
+        spdlog::info("[stage-xfer] {} slot={} cuda:{} -> cuda:{} {:.2f} MiB in {:.1f} ms ({:.2f} GB/s)",
+                     stage_id, slot, src_idx, dst_idx,
+                     bytes / (1024.0 * 1024.0), xfer_ms,
+                     xfer_ms > 0.0 ? (bytes / 1e9) / (xfer_ms / 1e3) : 0.0);
+
+        // Report the handoff as a PAIR of real queue_stages rows so it shows up in
+        // the same per-GPU analysis as every other stage: XFER_OUT billed to the
+        // SOURCE card, XFER_IN to the DESTINATION. It is one copy, so the elapsed
+        // time is SPLIT evenly rather than counted twice on both cards — the two
+        // rows are laid out back-to-back across [start, end] so they never overlap
+        // and the pair sums to the true cost.
+        try {
+            if (EventBus* tb = current_event_bus()) {
+                const std::int64_t end_ms   = now_utc_ms();
+                const std::int64_t span     = static_cast<std::int64_t>(xfer_ms + 0.5);
+                const std::int64_t start_ms = end_ms - span;
+                const std::int64_t mid_ms   = start_ms + span / 2;
+                const std::string  model    = stage_model_or(std::string{});
+                tb->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, src_idx,
+                                              StageKind::XFER_OUT, model, start_ms, mid_ms});
+                tb->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, dst_idx,
+                                              StageKind::XFER_IN,  model, mid_ms,  end_ms});
+            }
+        } catch (...) {
+            // Telemetry only — never let a timing row break a real transfer.
         }
         // Publish TransferDone (events.hpp). Subscribers (http_server WS
         // forwarder + future scheduler observers) see cross-GPU handoff

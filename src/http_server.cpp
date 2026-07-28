@@ -3,6 +3,7 @@
 
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/gpu_class.hpp"   // /vram: per-card capability class
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
@@ -4337,6 +4338,27 @@ void handle_one_request(
                     j["card_total_bytes"]       = reg->card_total_bytes();
                     j["fence_fraction"]         = reg->fence_fraction();
                     j["fence_set_unix_s"]       = reg->fence_set_unix_s();
+
+                    // Capability class. Quantization is a per-card fork of one
+                    // master and the forks are large enough to flip
+                    // feasibility (anima_dit 2441 MiB fp8 vs 4009 bf16;
+                    // ltx_gemma 8900 packed NVFP4 vs 24576 dequantised on
+                    // Ada), so "what can this card execute" belongs next to
+                    // "what will fit on it".
+                    if (static_cast<std::size_t>(i) <
+                        foxburrow::Gpus::instance().count()) {
+                        const auto gc = foxburrow::GpuClass::of(
+                            foxburrow::Gpus::instance()[static_cast<int>(i)]);
+                        j["gpu_class"] = {
+                            {"cc",              gc.cc()},
+                            {"fp8_tensorcores", gc.fp8_tensorcores},
+                            {"fp4_tensorcores", gc.fp4_tensorcores},
+                            {"h2d_gbps",        gc.h2d_gbps()},
+                            {"link_gbps",       gc.link_gbps},
+                            {"contention_group",gc.contention_group},
+                            {"describe",        gc.describe()},
+                        };
+                    }
 
                     // Content identity per entry. Entries sharing a payload are
                     // ONE set of bytes on the card: evicting all but the last

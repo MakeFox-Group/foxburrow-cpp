@@ -174,9 +174,12 @@ add_library(foxburrow_core STATIC
     src/esrgan_common.cpp
     src/event_bus.cpp
     src/eviction_planner.cpp
+    src/content_key.cpp
     src/gpu.cpp
+    src/gpu_class.cpp
     src/gpus.cpp
     src/model.cpp
+    src/model_type.cpp
     src/models.cpp
     src/models/aux_models.cpp
     src/models/upscaler_model.cpp

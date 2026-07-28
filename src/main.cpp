@@ -1008,18 +1008,14 @@ int main(int argc, char** argv) {
                          enabled_cuda_index[i], e.what());
             continue;
         }
-        // Resolve the LANE at this position, not by_uuid — every split sibling of a
-        // card shares a uuid, so by_uuid always returned lane 0 and lanes >=1 never
-        // got set_reserved_overhead (their reserved_vram_bytes stayed 0, over-stating
-        // the activation budget). enabled_cuda_index and Gpus are both per-lane in the
-        // same order, so position i IS this lane; uuid is verified as a sanity check.
-        foxburrow::Gpu* gp = nullptr;
-        if (foxburrow::Gpus::initialised()
-            && i < foxburrow::Gpus::instance().count()) {
-            auto& cand = foxburrow::Gpus::instance()[static_cast<int>(i)];
-            if (cand.uuid() == g_uuid) gp = &cand;
-        }
-        if (!gp) gp = foxburrow::Gpus::instance().by_uuid(g_uuid);   // fallback
+        // by_uuid resolves the CARD, which is what per-card wiring wants. This
+        // used to need a positional workaround because Gpu was per-lane: every
+        // split sibling shared a uuid, so by_uuid always returned lane 0 and
+        // lanes >=1 never got set_reserved_overhead (their reserved_vram_bytes
+        // stayed 0, over-stating the activation budget). With one Gpu per card
+        // there is exactly one object per uuid and the ambiguity is gone.
+        foxburrow::Gpu* gp = foxburrow::Gpus::initialised()
+            ? foxburrow::Gpus::instance().by_uuid(g_uuid) : nullptr;
         if (!gp) {
             spdlog::warn("per-card wiring: enabled device cuda:{} ({}) not found in "
                          "Gpus collection — skipping", enabled_cuda_index[i], g_uuid);
@@ -1162,9 +1158,9 @@ int main(int argc, char** argv) {
         // mis-keyed every later ring lookup. Slots for absent devices stay -1 (skipped);
         // split siblings share their card's single ring.
         std::vector<int> device_nodes;
-        const auto ngpu = foxburrow::Gpus::instance().count();
+        const auto ngpu = foxburrow::Gpus::instance().card_count();
         for (std::size_t i = 0; i < ngpu; ++i) {
-            auto& g = foxburrow::Gpus::instance()[static_cast<int>(i)];
+            auto& g = foxburrow::Gpus::instance().card(static_cast<int>(i));
             const int ci = g.cuda_index();
             if (ci < 0) continue;
             if (static_cast<std::size_t>(ci) >= device_nodes.size())

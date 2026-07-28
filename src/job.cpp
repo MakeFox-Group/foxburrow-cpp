@@ -121,7 +121,7 @@ Job::decompose(const StageDecomposerCtx&) {
         "Job::decompose called on non-composite Job (id=" + id_ + ")");
 }
 
-void Job::run(Gpu&) {
+void Job::run(Lane&) {
     throw std::logic_error(
         "Job::run called on composite Job (id=" + id_ + ") — must decompose first");
 }
@@ -151,7 +151,9 @@ std::size_t TagJob::expected_vram_cost(const Gpu& /*g*/) const {
     return 256ull * 1024 * 1024;
 }
 
-void TagJob::run(Gpu& g) {
+void TagJob::run(Lane& lane)
+{
+    Gpu& g = lane.card();
     // Delegate to the existing legacy entry point — same load path,
     // same tagger cache. The scheduler owns the scheduling decision; legacy
     // owns the execution code. As more atomic kinds get migrated
@@ -191,7 +193,7 @@ public:
           user_prompt_(std::move(user_prompt)), max_new_tokens_(max_new_tokens),
           temperature_(temperature), top_p_(top_p), seed_(seed) {}
     std::size_t expected_vram_cost(const Gpu&) const override { return 9ull * 1024 * 1024 * 1024; }
-    void run(Gpu& g, foxburrow::StageBus&) override {
+    void run(Lane& lane, foxburrow::StageBus&) override { Gpu& g = lane.card();
         foxburrow::CaptionParams params;
         params.input          = image_;
         params.model          = model_ref().label;
@@ -229,7 +231,7 @@ public:
         : Stage(jid, "bgremove", SchedulingClass::Bgremove, std::move(model)),
           image_(std::move(image)), output_format_(std::move(output_format)) {}
     std::size_t expected_vram_cost(const Gpu&) const override { return 2ull * 1024 * 1024 * 1024; }
-    void run(Gpu& g, foxburrow::StageBus&) override {
+    void run(Lane& lane, foxburrow::StageBus&) override { Gpu& g = lane.card();
         foxburrow::BgremoveParams params;
         params.bgremover_name = model_ref().label;
         params.input          = image_;
@@ -254,7 +256,7 @@ public:
           image_(std::move(image)), tile_size_override_(tile_size_override),
           tile_pad_(tile_pad), tile_batch_override_(tile_batch_override) {}
     std::size_t expected_vram_cost(const Gpu&) const override { return 1500ull * 1024 * 1024; }
-    void run(Gpu& g, foxburrow::StageBus&) override {
+    void run(Lane& lane, foxburrow::StageBus&) override { Gpu& g = lane.card();
         foxburrow::UpscaleParams params;
         params.upscaler_name       = model_ref().label;
         params.input               = image_;
@@ -460,7 +462,9 @@ bool GenerateJob::decomposes() const {
     }
 }
 
-void GenerateJob::run(Gpu& g) {
+void GenerateJob::run(Lane& lane)
+{
+    Gpu& g = lane.card();
     auto* disp = dispatcher_for_generate();
     if (!disp) {
         throw std::runtime_error(
@@ -472,7 +476,7 @@ void GenerateJob::run(Gpu& g) {
     // Generate family decomposes into a real Stage DAG). The Dispatcher
     // enriches a copy of params_ in-place (resolve_loras + per-card
     // defaults); the Job's canonical params_ stays untouched.
-    GeneratedImage img = disp->generate_direct(g.index(), params_);
+    GeneratedImage img = disp->generate_direct(lane.index(), params_);
 
     JobResult r;
     r.content_type = "image/png";
@@ -522,7 +526,9 @@ std::size_t FusedGenerateJob::expected_vram_cost(const Gpu& g) const {
     return base + (members_.size() - 1) * per_sample;
 }
 
-void FusedGenerateJob::run(Gpu& g) {
+void FusedGenerateJob::run(Lane& lane)
+{
+    Gpu& g = lane.card();
     auto* disp = dispatcher_for_generate();
     if (!disp) {
         for (auto& m : members_)
@@ -536,7 +542,7 @@ void FusedGenerateJob::run(Gpu& g) {
         for (auto& m : members_) reqs.push_back(m->params());
 
         // ONE batched UNet+VAE pass for the whole same-signature group.
-        auto imgs = disp->generate_batch_direct(g.index(), reqs);
+        auto imgs = disp->generate_batch_direct(lane.index(), reqs);
 
         // Deliver each member's image to its own WS submitter (on_job_complete sets
         // the result + publishes JobDone → result_ready).

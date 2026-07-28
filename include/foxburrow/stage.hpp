@@ -5,7 +5,7 @@
 //
 // Per ARCHITECTURE.md §1.6 + COMPONENTS.md §C. Stages are
 // daemon-internal sub-units of composite Jobs (Generate). Atomic
-// Jobs do NOT have Stages — they run via Job::run(Gpu&).
+// Jobs do NOT have Stages — they run via Job::run(Lane&).
 //
 // Stages publish outputs to a StageBus and pull inputs from it. The
 // existing foxburrow::StageBus (include/foxburrow/stage.hpp) is reused
@@ -17,6 +17,7 @@
 #include "foxburrow/stage_bus.hpp"     // legacy StageBus reused
 
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/lane.hpp"
 #include "foxburrow/model.hpp"
 #include "foxburrow/job.hpp"        // SchedulingClass + JobId
 #include "foxburrow/stage_role.hpp" // StageRole + the classify_stage default
@@ -135,7 +136,7 @@ public:
     // (Done); on failure, set_error + set_state(Failed). The scheduler
     // does NOT catch exceptions thrown from run — subclasses must
     // wrap.
-    virtual void run(Gpu& g, foxburrow::StageBus& bus) = 0;
+    virtual void run(Lane& lane, foxburrow::StageBus& bus) = 0;
 
     // ── Per-stage OOM retry ───────────────────────────────────────────────────
     // A retriable stage takes its inputs via take_or_cached(), which caches each

@@ -73,34 +73,16 @@ int Gpu::read_numa_node(int cuda_index) {
     return node < 0 ? 0 : node;
 }
 
-Gpu::Gpu(int index, int cuda_index, int split_slot, int split_count,
-         std::string uuid, std::string name,
+Gpu::Gpu(int cuda_index, std::string uuid, std::string name,
          cudaDeviceProp props, EventBus* bus)
-    : index_(index),
-      cuda_index_(cuda_index),
-      split_slot_(split_slot),
-      split_count_(split_count > 1 ? split_count : 1),
+    : cuda_index_(cuda_index),
       uuid_(std::move(uuid)),
       name_(std::move(name)),
       props_(props),
       arch_(arch_from_cc(props.major, props.minor)),
       cc_(props.major * 10 + props.minor),
       numa_node_(read_numa_node(cuda_index)),   // NUMA is a PHYSICAL-device property
-      bus_(bus) {
-    // Split lanes each get a distinct pool stream on the physical device so their
-    // kernels overlap; a non-split card keeps the default stream (identical
-    // scheduling to pre-split). getStreamFromPool touches the device, so guard it.
-    if (split_count_ > 1) {
-        c10::cuda::CUDAGuard g(static_cast<int8_t>(cuda_index_));
-        stream_ = c10::cuda::getStreamFromPool(/*isHighPriority=*/false,
-                                               static_cast<c10::DeviceIndex>(cuda_index_));
-    }
-}
-
-c10::cuda::CUDAStream Gpu::stream() const {
-    return stream_ ? *stream_
-                   : c10::cuda::getDefaultCUDAStream(static_cast<c10::DeviceIndex>(cuda_index_));
-}
+      bus_(bus) {}
 
 // audit: move ctor/assignment DELETED (gpu.hpp) — they abandoned the running probe threads
 // (UAF on the moved-from `this`) and mutated fields under a live thread. Gpu is pinned once
@@ -181,8 +163,13 @@ void Gpu::go_offline(std::string reason, bool announce) {
     // non-Online) but we do NOT publish GpuOffline, which the bot would treat as a whole-burrow-down
     // (MarkBurrowDown + re-queue every job on the burrow's healthy cards). The bot instead picks up the
     // reduced capacity on the next status_update. (audit B3 — a sticky context fault bricks ONE card.)
+    // Fan out across EVERY lane on this card. The events are lane-keyed --
+    // ?gpu=N and jobs_on_gpu() match on the scheduler slot -- and the hardware
+    // fault affects all of them. When Gpu was per-lane this published for one
+    // sibling only, leaving the others advertising Online on a dead card.
     if (prev != Power::Offline && bus_ && announce) {
-        bus_->publish(GpuOffline{index_, offline_reason()});
+        const std::string why = offline_reason();
+        for (int lane : lane_indices_) bus_->publish(GpuOffline{lane, why});
     }
 }
 
@@ -193,37 +180,7 @@ void Gpu::go_online() {
         offline_reason_.clear();
     }
     if (prev != Power::Online && bus_) {
-        bus_->publish(GpuOnline{index_});
-    }
-}
-
-void Gpu::bump_pending(std::ptrdiff_t delta) {
-    if (delta >= 0) {
-        pending_work_.fetch_add(static_cast<std::size_t>(delta),
-                                std::memory_order_acq_rel);
-    } else {
-        const auto sub = static_cast<std::size_t>(-delta);
-        std::size_t cur = pending_work_.load(std::memory_order_acquire);
-        while (cur > 0
-               && !pending_work_.compare_exchange_weak(
-                      cur, cur > sub ? cur - sub : 0,
-                      std::memory_order_acq_rel)) {
-            // CAS retry.
-        }
-    }
-}
-
-void Gpu::set_busy() {
-    Busy prev = busy_.exchange(Busy::Busy, std::memory_order_acq_rel);
-    if (prev != Busy::Busy && bus_) {
-        bus_->publish(GpuBusy{index_});
-    }
-}
-
-void Gpu::set_ready() {
-    Busy prev = busy_.exchange(Busy::Ready, std::memory_order_acq_rel);
-    if (prev != Busy::Ready && bus_) {
-        bus_->publish(GpuReady{index_});
+        for (int lane : lane_indices_) bus_->publish(GpuOnline{lane});
     }
 }
 
@@ -233,59 +190,24 @@ void Gpu::record_error() {
     last_error_at_ = std::chrono::steady_clock::now();
 }
 
-void Gpu::set_active_model(std::string label) {
-    std::lock_guard<std::mutex> lk(active_mu_);
-    active_model_ = std::move(label);
-    active_since_ = std::chrono::steady_clock::now();
-}
-
-void Gpu::clear_active_model() {
-    std::lock_guard<std::mutex> lk(active_mu_);
-    active_model_.clear();
-    current_op_.clear();
-    active_since_ = {};
-}
-
-std::string Gpu::active_model() const {
-    std::lock_guard<std::mutex> lk(active_mu_);
-    return active_model_;
-}
-
-double Gpu::active_model_age_s() const {
-    std::lock_guard<std::mutex> lk(active_mu_);
-    if (active_model_.empty()) return 0.0;
-    return std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - active_since_).count();
-}
-
-void Gpu::set_current_op(std::string op) {
-    std::lock_guard<std::mutex> lk(active_mu_);
-    current_op_ = std::move(op);
-}
-
-std::string Gpu::current_op() const {
-    std::lock_guard<std::mutex> lk(active_mu_);
-    return current_op_;
-}
-
-double Gpu::current_op_running_ms() const {   // §S.3.1 wall-ms the running stage has consumed
-    std::lock_guard<std::mutex> lk(active_mu_);
-    if (current_op_.empty() || active_since_.time_since_epoch().count() == 0) return 0.0;
-    return std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - active_since_).count();
-}
+// Active-model / current-op / busy / pending_work moved to Lane (lane.cpp):
+// they describe the scheduler slot, not the silicon.
 
 void Gpu::set_throttling(bool throttling, int temperature_c, std::string reason) {
     temperature_c_.store(temperature_c, std::memory_order_release);
     const bool prev = throttled_.exchange(throttling, std::memory_order_acq_rel);
     if (prev != throttling) {
-        spdlog::info("[cuda:{}] {} @ {}°C{}", index_,
+        spdlog::info("[cuda:{}] {} @ {}°C{}", cuda_index_,
                      throttling ? "THROTTLING" : "throttle cleared",
                      temperature_c,
                      throttling && !reason.empty() ? " [" + reason + "]" : "");
         if (bus_) {
-            bus_->publish(GpuThrottle{index_, temperature_c, throttling,
-                                      std::move(reason)});
+            // Lane-keyed like the other GPU events (the bot's gpu_index is a
+            // scheduler slot), but the condition is the card's, so every lane
+            // on it reports throttling.
+            for (int lane : lane_indices_) {
+                bus_->publish(GpuThrottle{lane, temperature_c, throttling, reason});
+            }
         }
     }
 }
@@ -445,12 +367,12 @@ void Gpu::start_nvml_probe() {
         nvmlDevice_t dev{};
         // Resolve the NVML handle by UUID, NOT by index: NVML enumerates by PCI
         // bus order while CUDA uses its own order (and CUDA_VISIBLE_DEVICES
-        // remaps CUDA indices entirely), so the NVML index ≠ this->index_. Using
+        // remaps CUDA indices entirely), so the NVML index ≠ this->cuda_index_. Using
         // the index read temperature/power/throttle off the WRONG card. The UUID
         // is the same string on both sides (CUDA cudaGetDeviceProperties →
         // canonical "GPU-..."; NVML resolves it directly), so it's unambiguous.
         if (nvmlDeviceGetHandleByUUID(uuid_.c_str(), &dev) != NVML_SUCCESS) {
-            spdlog::warn("nvml: GetHandleByUUID({}) failed for cuda:{}", uuid_, index_);
+            spdlog::warn("nvml: GetHandleByUUID({}) failed for cuda:{}", uuid_, cuda_index_);
             return;
         }
         while (!nvml_stop_.load(std::memory_order_acquire)) {
@@ -555,7 +477,7 @@ void Gpu::start_nvml_probe() {
                                      "shrinking margin under load is the classic degraded "
                                      "thermal-interface signature; consider repaste/repad "
                                      "before this card falls off the bus.",
-                                     index_, worst, static_cast<int>(temp),
+                                     cuda_index_, worst, static_cast<int>(temp),
                                      mem_margin, gpu_margin, power_mw / 1000,
                                      throttling ? " THROTTLING" : "");
                     }

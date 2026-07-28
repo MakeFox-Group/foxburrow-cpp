@@ -44,8 +44,8 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
         if (!foxburrow::gpu_op_allowed(gpu_index, std::string(s.op_tag()))) return false;
         if (!foxburrow::Gpus::initialised()
             || gpu_index < 0
-            || gpu_index >= static_cast<int>(foxburrow::Gpus::instance().count())) return false;
-        auto& g = foxburrow::Gpus::instance()[gpu_index];
+            || gpu_index >= static_cast<int>(foxburrow::Gpus::instance().lane_count())) return false;
+        auto& g = foxburrow::Gpus::instance().lane(gpu_index).card();
         if (g.power_status() != foxburrow::Gpu::Power::Online) return false;
         if (g.defragging()) return false;
         if (auto* reg = foxburrow::vram_registry_for(g.device())) {
@@ -88,9 +88,9 @@ SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
         set_bake_thread_budget(std::max(1u, static_cast<unsigned>(cores / bake_lane_limit_)));
     }
     if (Gpus::initialised()) {
-        for (std::size_t i = 0; i < Gpus::instance().count(); ++i) {
+        for (std::size_t i = 0; i < Gpus::instance().lane_count(); ++i) {
             runners_.push_back(std::make_unique<GpuRunner>(
-                Gpus::instance()[static_cast<int>(i)], bus_));
+                Gpus::instance().lane(static_cast<int>(i)), bus_));
         }
     }
     accept_pins_.assign(runners_.size(), 0);   // §B2 per-GPU accept-counter (driver-loop-only access)
@@ -111,9 +111,9 @@ SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
         },
         [this](int g) -> std::size_t {   // §S.2.1 / §B2-VRAM per-GPU VRAM PRESSURE -> least-pressured home
             if (!(foxburrow::Gpus::initialised()
-                  && g >= 0 && g < static_cast<int>(foxburrow::Gpus::instance().count())))
+                  && g >= 0 && g < static_cast<int>(foxburrow::Gpus::instance().lane_count())))
                 return 0;
-            auto& gpu = foxburrow::Gpus::instance()[g];
+            auto& gpu = foxburrow::Gpus::instance().lane(g).card();
             // LOADED pressure: VRAM already committed (running + resident). available_bytes() is the
             // honest floor (fresh cudaMemGetInfo), so a GPU running ONE heavy 1024^2 denoise reads as
             // heavily loaded even though its stage COUNT is 1 — the count-blind load piled jobs onto a
@@ -490,8 +490,8 @@ void SchedulerDriver::loop() {
         // this is a cheap no-op on a quiet single-tenant box.
         if (Gpus::initialised()) {
             auto& gpus = Gpus::instance();
-            for (int gi = 0; gi < static_cast<int>(gpus.count()); ++gi)
-                if (auto* reg = vram_registry_for(gpus[gi].device()))
+            for (int gi = 0; gi < static_cast<int>(gpus.card_count()); ++gi)
+                if (auto* reg = vram_registry_for(gpus.card(gi).device()))
                     reg->reanchor_budget();
         }
     }
@@ -530,7 +530,7 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
     s->set_state(StageState::Running);
     wq.on_stage_started(s->id(), -1);
     try {
-        Gpu& g = Gpus::instance()[home];   // passed for API symmetry; the prep ignores it (pure CPU)
+        Lane& g = Gpus::instance().lane(home);   // passed for API symmetry; the prep ignores it (pure CPU)
         s->run(g, bus_);
         // No publish_stage_timing for the prep stage itself: its pure-compute time is ~0 (the whole bake
         // is billed to its LOAD_LORA + BAKE_LORA child rows by the LoraBakeScope during s->run), and

@@ -6,7 +6,7 @@
 // the namespace was promoted back to foxburrow.
 //
 // Per ARCHITECTURE.md §1.5 + COMPONENTS.md §C. Atomic kinds (TagJob,
-// CaptionJob, BgremoveJob, UpscaleJob) implement run(Gpu&) directly;
+// CaptionJob, BgremoveJob, UpscaleJob) implement run(Lane&) directly;
 // composite GenerateJob implements decompose(ctx) to build a Stage DAG.
 // The two paths share zero virtual methods between Job and Stage —
 // they are deliberately separate hierarchies.
@@ -16,6 +16,7 @@
 #include "foxburrow/job_params.hpp"   // legacy per-kind Params
 
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/lane.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model.hpp"          // ModelRef + ResidencyToken
 #include "foxburrow/pipeline.hpp"       // GenerateParams (canonical request struct)
@@ -196,7 +197,7 @@ public:
     virtual bool decomposes() const = 0;
     virtual std::vector<std::shared_ptr<Stage>>
         decompose(const StageDecomposerCtx& ctx);   // default: throw
-    virtual void run(Gpu& g);                // default: throw
+    virtual void run(Lane& lane);                // default: throw
 
 private:
     JobId             id_;
@@ -230,7 +231,7 @@ public:
     std::size_t expected_vram_cost(const Gpu& g) const override;
 
     bool decomposes() const override { return false; }
-    void run(Gpu& g) override;
+    void run(Lane& lane) override;
 
 private:
     ModelRef tagger_;
@@ -329,7 +330,7 @@ public:
     // real stages land. The plan's end state is decomposes() == true
     // for every family.
     bool decomposes() const override;
-    void run(Gpu& g) override;
+    void run(Lane& lane) override;
 
     std::vector<std::shared_ptr<Stage>>
         decompose(const StageDecomposerCtx& ctx) override;
@@ -355,7 +356,7 @@ public:
     ModelRef primary_model() const override;
     std::size_t expected_vram_cost(const Gpu& g) const override;
     bool decomposes() const override { return false; }
-    void run(Gpu& g) override;
+    void run(Lane& lane) override;
 
 private:
     ModelFamily family_;

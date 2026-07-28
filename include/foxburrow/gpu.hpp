@@ -56,15 +56,15 @@ public:
     enum class Power : std::uint8_t { Online, Offline };
     enum class Busy  : std::uint8_t { Ready,  Busy };
 
-    // Constructed by Gpus during init. Not for direct use.
-    // `index`      logical scheduler slot (runners_/active_job_/events key on this).
-    // `cuda_index` physical CUDA device ordinal (ALL CUDA calls target this). With
-    //              GPU-split (parallel_stages>1) several logical Gpus share one
-    //              cuda_index — they are N independent lanes on one physical card.
-    // `split_slot`/`split_count` this logical Gpu's position within its physical
-    //              card's split, and the split width (1 = not split).
-    Gpu(int index, int cuda_index, int split_slot, int split_count,
-        std::string uuid, std::string name,
+    // Constructed by Gpus during init, ONE PER PHYSICAL CARD. Not for direct use.
+    // `cuda_index` physical CUDA device ordinal (ALL CUDA calls target this).
+    //
+    // Gpu used to be per-LANE, so with parallel_stages > 1 several objects each
+    // held a private copy of one card's physical truth -- VRAM totals, thermals,
+    // fragmentation, teardown history -- and each started its own NVML poll
+    // thread on the same device. Scheduler-slot state lives on Lane
+    // (lane.hpp); everything here is the card.
+    Gpu(int cuda_index, std::string uuid, std::string name,
         cudaDeviceProp props, EventBus* bus);
 
     // audit: Gpu owns running probe threads that capture `this`; the old move ops copied the data
@@ -78,32 +78,29 @@ public:
     ~Gpu();
 
     // ------- Identity -------
-    int                 index()                  const { return index_; }        // logical scheduler slot
     int                 cuda_index()             const { return cuda_index_; }   // physical CUDA device ordinal
-    int                 split_slot()             const { return split_slot_; }   // 0..split_count-1 within the card
-    int                 split_count()            const { return split_count_; }  // 1 = not split
-    bool                is_split()               const { return split_count_ > 1; }
     const std::string&  uuid()                   const { return uuid_; }
     const std::string&  name()                   const { return name_; }
     torch::Device       device()                 const { return torch::Device(torch::kCUDA, cuda_index_); }
-    // The CUDA stream this logical lane executes on. Distinct per split sibling so
-    // concurrent lanes on one physical card overlap on the GPU; the physical
-    // device's DEFAULT stream when not split (byte-identical to pre-split behaviour).
-    c10::cuda::CUDAStream stream() const;
     GpuArch             arch()                   const { return arch_; }
+
+    // The logical scheduler slots running on this card (>1 only when split).
+    // Populated by Gpus::init. Card-level lifecycle events fan out across them:
+    // when the hardware faults, EVERY lane on it is affected, and the events are
+    // lane-keyed because that is what ?gpu=N and jobs_on_gpu() match against.
+    // Before this, a split card's siblings stayed Online on dead hardware.
+    const std::vector<int>& lane_indices() const { return lane_indices_; }
+    void                add_lane_index(int i)    { lane_indices_.push_back(i); }
+
+    // The card's event bus, so its Lanes can publish their own lane-keyed
+    // occupancy events (GpuBusy/GpuReady) without a second wiring path.
+    // Nullable in tests; not owned.
+    EventBus*           bus() const noexcept     { return bus_; }
     int                 compute_capability()     const { return cc_; }  // 89, 120, ...
     const cudaDeviceProp& properties()           const { return props_; }
 
     // ------- Status -------
     Power               power_status()           const { return power_.load(std::memory_order_acquire); }
-    Busy                busy_status()            const { return busy_.load(std::memory_order_acquire); }
-    // Scheduler queue depth: count of work units (Jobs or Stages)
-    // sitting in this card's GpuRunner inbox WAITING for execution.
-    // Updated by GpuRunner on push/pop. Used by the placement scorer's
-    // load_penalty to actually reflect wait time — busy_status alone
-    // bounces between in-flight stages and undercounts the true queue.
-    std::size_t         pending_work()           const { return pending_work_.load(std::memory_order_acquire); }
-    void                bump_pending(std::ptrdiff_t delta);
     std::string         offline_reason()         const;
     std::int64_t        error_count()            const { return error_count_.load(std::memory_order_acquire); }
     std::chrono::steady_clock::time_point last_error_at() const;
@@ -186,25 +183,8 @@ public:
     // when the recovery cascade exhausts.
     void                start_recovery_probe(int probe_interval_s = 10);
 
-    // ------- Active job model (for cold-load visibility) -------
-    // Label of the checkpoint the current Job/Stage is working on, set by the
-    // GpuRunner while a unit of work runs ("" when idle). Combined with the
-    // resident-model set in the status frame, the bot derives "this GPU is
-    // LOADING model M" = active_model == M AND M is not yet resident — so it can
-    // count in-flight cold loads and avoid redundantly loading the same model
-    // on another GPU. seconds-since-start drives a load ETA / wait estimate.
-    void                set_active_model(std::string label);
-    void                clear_active_model();
-    std::string         active_model() const;
-    double              active_model_age_s() const;  // 0 when idle
-
-    // §S.3.1 look-ahead foundation: the op_tag of the stage currently executing ("" idle), and how
-    // long it has been running. predicted_free_ms(expected) = max(0, expected − running_ms): the
-    // scheduler passes TrafficStats::predicted_op_runtime_ms(current_op()) as `expected`. Default-off
-    // until wired into value() by the [scheduler] use_predicted_free_ms knob.
-    std::string         current_op() const;
-    void                set_current_op(std::string op);
-    double              current_op_running_ms() const;   // 0 when idle
+    // Active-work state (active_model / current_op / busy / pending_work) lives
+    // on Lane — it belongs to the scheduler slot, not the silicon.
 
     // ------- Lifecycle (publishes events) -------
     // announce=true (default): publish GpuOffline → the bot MarkBurrowDowns the whole burrow (correct for
@@ -213,18 +193,13 @@ public:
     // so the bot fails just the one job (via the ParamInvalid result) and the burrow stays up (audit B3).
     void                go_offline(std::string reason, bool announce = true);
     void                go_online();
-    void                set_busy();
-    void                set_ready();
 
     // Bump the per-GPU error counter without changing power state.
     void                record_error();
 
 private:
-    int                 index_;                     // logical scheduler slot
     int                 cuda_index_;                // physical CUDA device ordinal
-    int                 split_slot_  = 0;           // position within the physical card's split
-    int                 split_count_ = 1;           // split width (1 = not split)
-    std::optional<c10::cuda::CUDAStream> stream_;   // per-lane stream; nullopt = physical default stream
+    std::vector<int>    lane_indices_;              // scheduler slots on this card
     std::string         uuid_;
     std::string         name_;
     cudaDeviceProp      props_{};
@@ -234,14 +209,7 @@ private:
 
     EventBus*           bus_ = nullptr;  // nullable for tests; not owned
 
-    mutable std::mutex  active_mu_;
-    std::string         active_model_;                 // current job's checkpoint label ("" idle)
-    std::string         current_op_;                   // §S.3.1 op_tag of the running stage ("" idle)
-    std::chrono::steady_clock::time_point active_since_{};
-
     std::atomic<Power>  power_{Power::Online};
-    std::atomic<Busy>   busy_{Busy::Ready};
-    std::atomic<std::size_t> pending_work_{0};
     std::atomic<std::int64_t> error_count_{0};
     std::atomic<bool>   throttled_{false};
     std::atomic<int>    temperature_c_{0};

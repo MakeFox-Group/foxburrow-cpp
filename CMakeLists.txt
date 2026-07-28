@@ -178,6 +178,7 @@ add_library(foxburrow_core STATIC
     src/family_traits.cpp
     src/gpu.cpp
     src/gpu_class.cpp
+    src/lane.cpp
     src/gpus.cpp
     src/model.cpp
     src/model_type.cpp

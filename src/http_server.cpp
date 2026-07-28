@@ -1255,7 +1255,8 @@ void ws_handle_submit(WSSession& session,
                 const auto tag_t0 = std::chrono::steady_clock::now();
                 try {
                     // Gpus is a process-lifetime singleton — the ref is stable.
-                    tagjob->run(foxburrow::Gpus::instance()[dev_index]);
+                    tagjob->run(foxburrow::Gpus::instance().lane(
+                        foxburrow::Gpus::instance().card(dev_index).lane_indices().front()));
                 } catch (const std::exception& e) { error = e.what(); }
                 catch (...) { error = "tagger forward failed"; }
                 const double tag_ms = std::chrono::duration<double, std::milli>(
@@ -4346,9 +4347,9 @@ void handle_one_request(
                     // Ada), so "what can this card execute" belongs next to
                     // "what will fit on it".
                     if (static_cast<std::size_t>(i) <
-                        foxburrow::Gpus::instance().count()) {
+                        foxburrow::Gpus::instance().lane_count()) {
                         const auto gc = foxburrow::GpuClass::of(
-                            foxburrow::Gpus::instance()[static_cast<int>(i)]);
+                            foxburrow::Gpus::instance().lane(static_cast<int>(i)).card());
                         j["gpu_class"] = {
                             {"cc",              gc.cc()},
                             {"fp8_tensorcores", gc.fp8_tensorcores},
@@ -4861,8 +4862,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             // moves cards. Guarded on Gpus init + bounds (gpu_index is the Gpus subscript index, the
             // same one the dispatcher uses as Gpus::instance()[gpu_index]).
             if (foxburrow::Gpus::initialised()
-                && gpu_index < static_cast<int>(foxburrow::Gpus::instance().count())) {
-                const foxburrow::Gpu& g = foxburrow::Gpus::instance()[gpu_index];
+                && gpu_index < static_cast<int>(foxburrow::Gpus::instance().lane_count())) {
+                const foxburrow::Gpu& g = foxburrow::Gpus::instance().lane(gpu_index).card();
                 f["gpu_uuid"] = g.uuid();
                 // user-facing: the INI override name (matching gpus[].name), NOT the raw Gpu::name().
                 auto it = gpu_display_names.find(gpu_index);
@@ -4958,8 +4959,8 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             f["gpu_uuid"] = "CPU";
             f["gpu_name"] = "CPU";
         } else if (foxburrow::Gpus::initialised()
-            && ev.gpu_index < static_cast<int>(foxburrow::Gpus::instance().count())) {
-            const foxburrow::Gpu& g = foxburrow::Gpus::instance()[ev.gpu_index];
+            && ev.gpu_index < static_cast<int>(foxburrow::Gpus::instance().lane_count())) {
+            const foxburrow::Gpu& g = foxburrow::Gpus::instance().lane(ev.gpu_index).card();
             f["gpu_uuid"] = g.uuid();
             auto it = gpu_display_names.find(ev.gpu_index);
             f["gpu_name"] = (it != gpu_display_names.end() && !it->second.empty())

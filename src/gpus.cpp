@@ -77,24 +77,42 @@ void Gpus::init(EventBus& bus,
         if (auto it = split_by_uuid.find(uuid); it != split_by_uuid.end())
             splits = std::max(1, it->second);
 
+        // ONE Gpu per physical device, however many lanes it is split into.
+        // cards_ is indexed by cuda ordinal, so it must stay dense even if a
+        // device was skipped above.
+        auto card = std::make_unique<Gpu>(i, uuid, name, props, &bus);
+        Gpu* card_ptr = card.get();
+        if (holder->cards_.size() <= static_cast<std::size_t>(i))
+            holder->cards_.resize(static_cast<std::size_t>(i) + 1);
+        holder->cards_[static_cast<std::size_t>(i)] = std::move(card);
+
         for (int slot = 0; slot < splits; ++slot) {
-            auto gpu = std::make_unique<Gpu>(logical, /*cuda_index=*/i,
-                                             /*split_slot=*/slot, /*split_count=*/splits,
-                                             uuid, name, props, &bus);
-            spdlog::info("Gpus: logical #{} -> cuda:{} {} ({}) split {}/{} cc={}.{} arch={} numa={}",
-                         logical, i, gpu->name(), gpu->uuid(),
+            auto lane = std::make_unique<Lane>(logical, *card_ptr, slot, splits);
+            card_ptr->add_lane_index(logical);
+            spdlog::info("Gpus: lane #{} -> cuda:{} {} ({}) split {}/{} cc={}.{} arch={} numa={}",
+                         logical, i, card_ptr->name(), card_ptr->uuid(),
                          slot + 1, splits,
                          props.major, props.minor,
-                         to_string(gpu->arch()),
-                         gpu->cpu_numa_node());
-            holder->gpus_.push_back(std::move(gpu));
+                         to_string(card_ptr->arch()),
+                         card_ptr->cpu_numa_node());
+            holder->lanes_.push_back(std::move(lane));
             ++logical;
         }
     }
-    if (holder->gpus_.empty()) {
+    if (holder->lanes_.empty()) {
         holder.reset();
         throw GpusError("CUDA devices visible but none enumerable");
     }
+    // A gap here means cudaGetDeviceProperties failed for a device in the
+    // middle of the range, leaving a null in a vector indexed by ordinal.
+    for (std::size_t k = 0; k < holder->cards_.size(); ++k) {
+        if (!holder->cards_[k]) {
+            holder.reset();
+            throw GpusError("cuda:" + std::to_string(k) +
+                            " could not be enumerated; ordinals must be dense");
+        }
+    }
+    holder->assert_lane_card_consistency();
 }
 
 void Gpus::reset_for_tests() {
@@ -111,41 +129,82 @@ bool Gpus::initialised() {
     return static_cast<bool>(instance_holder());
 }
 
-Gpu& Gpus::operator[](int index) {
-    if (index < 0 || static_cast<std::size_t>(index) >= gpus_.size()) {
+Lane& Gpus::lane(int logical_index) {
+    if (logical_index < 0 || static_cast<std::size_t>(logical_index) >= lanes_.size()) {
         throw GpusError(
-            "Gpus[]: index " + std::to_string(index) + " out of range (count="
-            + std::to_string(gpus_.size()) + ")");
+            "Gpus::lane: scheduler slot " + std::to_string(logical_index) +
+            " out of range (lane_count=" + std::to_string(lanes_.size()) + ")");
     }
-    return *gpus_[static_cast<std::size_t>(index)];
+    return *lanes_[static_cast<std::size_t>(logical_index)];
 }
 
-const Gpu& Gpus::operator[](int index) const {
-    if (index < 0 || static_cast<std::size_t>(index) >= gpus_.size()) {
+const Lane& Gpus::lane(int logical_index) const {
+    return const_cast<Gpus*>(this)->lane(logical_index);
+}
+
+Gpu& Gpus::card(int cuda_index) {
+    if (cuda_index < 0 || static_cast<std::size_t>(cuda_index) >= cards_.size()) {
         throw GpusError(
-            "Gpus[]: index " + std::to_string(index) + " out of range (count="
-            + std::to_string(gpus_.size()) + ")");
+            "Gpus::card: cuda ordinal " + std::to_string(cuda_index) +
+            " out of range (card_count=" + std::to_string(cards_.size()) + ")");
     }
-    return *gpus_[static_cast<std::size_t>(index)];
+    return *cards_[static_cast<std::size_t>(cuda_index)];
+}
+
+const Gpu& Gpus::card(int cuda_index) const {
+    return const_cast<Gpus*>(this)->card(cuda_index);
 }
 
 Gpu* Gpus::by_uuid(std::string_view uuid) {
-    for (auto& g : gpus_) if (g->uuid() == uuid) return g.get();
+    for (auto& g : cards_) if (g->uuid() == uuid) return g.get();
     return nullptr;
 }
 
 std::vector<Gpu*> Gpus::filter(std::function<bool(const Gpu&)> pred) {
     std::vector<Gpu*> out;
-    out.reserve(gpus_.size());
-    for (auto& g : gpus_) if (pred(*g)) out.push_back(g.get());
+    out.reserve(cards_.size());
+    for (auto& g : cards_) if (pred(*g)) out.push_back(g.get());
     return out;
 }
 
 std::vector<Gpu*> Gpus::all() {
     std::vector<Gpu*> out;
-    out.reserve(gpus_.size());
-    for (auto& g : gpus_) out.push_back(g.get());
+    out.reserve(cards_.size());
+    for (auto& g : cards_) out.push_back(g.get());
     return out;
+}
+
+std::vector<Lane*> Gpus::all_lanes() {
+    std::vector<Lane*> out;
+    out.reserve(lanes_.size());
+    for (auto& l : lanes_) out.push_back(l.get());
+    return out;
+}
+
+void Gpus::assert_lane_card_consistency() const {
+    // Every lane sharing a cuda_index must observe the SAME Gpu object. If two
+    // did not, each would keep a private ledger of one card's memory and the
+    // allocator would end up fenced at a fraction of it -- silently, and only
+    // under a split config, which no soak on a split-free fleet can catch.
+    std::unordered_map<int, const Gpu*> seen;
+    for (const auto& l : lanes_) {
+        const Gpu* c = &l->card();
+        auto [it, fresh] = seen.emplace(c->cuda_index(), c);
+        if (!fresh && it->second != c) {
+            throw GpusError(
+                "Gpus: lane " + std::to_string(l->index()) + " and an earlier lane on cuda:" +
+                std::to_string(c->cuda_index()) +
+                " observe DIFFERENT Gpu objects — split-brain residency");
+        }
+    }
+    // And every card must be reachable from at least one lane, or it is
+    // enumerated, probed and budgeted while no scheduler slot can ever use it.
+    for (const auto& c : cards_) {
+        if (c->lane_indices().empty()) {
+            throw GpusError("Gpus: cuda:" + std::to_string(c->cuda_index()) +
+                            " has no scheduler lane");
+        }
+    }
 }
 
 }  // namespace foxburrow

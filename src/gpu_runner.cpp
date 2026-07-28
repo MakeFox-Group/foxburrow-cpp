@@ -26,7 +26,7 @@
 
 namespace foxburrow {
 
-GpuRunner::GpuRunner(Gpu& gpu, foxburrow::StageBus& bus)
+GpuRunner::GpuRunner(Lane& lane, foxburrow::StageBus& bus)
     // LAST-RESORT NET on the thread entry. loop() guards the work it executes,
     // but it also runs CUDA outside that guard (the fragmentation sample at the
     // job boundary) and calls throwing CUDA from inside its own OOM handler —
@@ -37,18 +37,18 @@ GpuRunner::GpuRunner(Gpu& gpu, foxburrow::StageBus& bus)
     //
     // Log it, take the card offline, and let the rest of the fleet carry on. A
     // dead runner is recoverable; a dead process is not.
-    : gpu_(gpu), bus_(bus), thread_([this] {
+    : lane_(lane), bus_(bus), thread_([this] {
           try {
               loop();
           } catch (const std::exception& e) {
               spdlog::critical("[gpu-{}] runner thread died with an unhandled "
                                "exception (card going offline, daemon survives): {}",
-                               gpu_.index(), e.what());
-              try { gpu_.go_offline("runner thread died"); } catch (...) {}
+                               lane_.index(), e.what());
+              try { lane_.card().go_offline("runner thread died"); } catch (...) {}
           } catch (...) {
               spdlog::critical("[gpu-{}] runner thread died with a non-std exception "
-                               "(card going offline, daemon survives)", gpu_.index());
-              try { gpu_.go_offline("runner thread died"); } catch (...) {}
+                               "(card going offline, daemon survives)", lane_.index());
+              try { lane_.card().go_offline("runner thread died"); } catch (...) {}
           }
       }) {}
 
@@ -67,7 +67,7 @@ void GpuRunner::push(Work w) {
         // so that -1 is SILENTLY DROPPED and the later +1 sticks forever: phantom pending_work_=1
         // with an empty inbox and busy=false, which makes one-task-per-GPU defer ALL placement
         // ("all capable GPUs have queued work") until a restart re-zeroes it. Atomic enqueue+inc.
-        gpu_.bump_pending(+1);
+        lane_.bump_pending(+1);
     }
     cv_.notify_one();
 }
@@ -94,10 +94,10 @@ void GpuRunner::loop() {
     // model's host cache homes on this node and the H2D staging stays
     // node-local — with no per-allocation binding anywhere downstream. We
     // never unbind: the runner serves this one GPU until shutdown.
-    const int node = gpu_.cpu_numa_node();
+    const int node = lane_.card().cpu_numa_node();
     if (node >= 0 && numa::bind_thread_to_node(node)) {
         spdlog::info("[gpu-{}] runner thread bound to NUMA node {}",
-                     gpu_.index(), node);
+                     lane_.index(), node);
     }
     while (true) {
         Work w;
@@ -114,9 +114,9 @@ void GpuRunner::loop() {
             // Symmetric to push(): decrement INSIDE the lock, right after the pop. The matching
             // +1 was applied under this same lock before the item became poppable, so the counter
             // is guaranteed >= 1 here — the clamp-at-0 in bump_pending can never mask this -1.
-            gpu_.bump_pending(-1);
+            lane_.bump_pending(-1);
         }
-        gpu_.set_busy();
+        lane_.set_busy();
         // Record the checkpoint this unit of work is on so the status frame can
         // expose "GPU is loading model M" (active_model + not-yet-resident) to
         // the bot's cold-load scheduler. Cleared in finally below.
@@ -132,11 +132,11 @@ void GpuRunner::loop() {
                 load_stage_id = (*sp)->id();
                 load_job_id   = (*sp)->job_id();
             }
-            gpu_.set_active_model(m);
-            gpu_.set_current_op(std::move(op));
+            lane_.set_active_model(m);
+            lane_.set_current_op(std::move(op));
             // Tag any model loads this stage triggers (checkpoint disk read / component H2D) with the
             // active job, so they surface as "loading <component>" job_events. Cleared in the finally.
-            set_stage_load_context(load_job_id, load_stage_id, gpu_.index());
+            set_stage_load_context(load_job_id, load_stage_id, lane_.index());
             // Default the LOAD_* rows' model field to this stage's gen model (checkpoint / z-image /
             // flux2 model); get_vae overrides it to the forced VAE for the SDXL VAE stages.
             set_stage_model(m);
@@ -160,7 +160,7 @@ void GpuRunner::loop() {
             // already guards Done behind a non-Cancelled check, so the (now-moot) result is not published.
             if ((*jp)->state() != JobState::Cancelled) {
                 (*jp)->set_state(JobState::Running);
-                WorkQueue::instance().on_job_started((*jp)->id(), gpu_.index());
+                WorkQueue::instance().on_job_started((*jp)->id(), lane_.index());
             }
         } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
             // Same hazard as the Job branch above: a cancel or a stall-reap can
@@ -170,17 +170,17 @@ void GpuRunner::loop() {
             // WorkQueue counting a start that never legitimately happened.
             if (!(*sp)->set_state(StageState::Running)) {
                 spdlog::info("[gpu-{}] stage {} went terminal before run-start "
-                             "— skipping", gpu_.index(), (*sp)->id());
+                             "— skipping", lane_.index(), (*sp)->id());
                 // Run the SAME teardown as the loop tail before short-circuiting:
                 // set_busy() and the context fields were already applied above,
                 // and set_ready() is the loop's last line, so a bare `continue`
                 // would leave this card Busy forever and strand it.
-                gpu_.clear_active_model();
+                lane_.clear_active_model();
                 clear_stage_load_context();
-                gpu_.set_ready();
+                lane_.set_ready();
                 continue;
             }
-            WorkQueue::instance().on_stage_started((*sp)->id(), gpu_.index());
+            WorkQueue::instance().on_stage_started((*sp)->id(), lane_.index());
         }
 
         // Black box for the crash handlers. If the daemon dies during this stage,
@@ -188,10 +188,10 @@ void GpuRunner::loop() {
         // op on which model for which job — enough to replay it. Lock-free, fixed
         // buffer, cleared on the way out below.
         if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
-            foxburrow::crash::note(gpu_.index(), "job",
+            foxburrow::crash::note(lane_.index(), "job",
                                    (*jp)->primary_model().label.c_str(), (*jp)->id().c_str());
         } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
-            foxburrow::crash::note(gpu_.index(), (*sp)->op_tag().c_str(),
+            foxburrow::crash::note(lane_.index(), (*sp)->op_tag().c_str(),
                                    (*sp)->model_ref().label.c_str(), (*sp)->job_id().c_str());
         }
 
@@ -221,10 +221,10 @@ void GpuRunner::loop() {
             // this is the physical device's DEFAULT stream — identical scheduling to
             // pre-split. CUDAStreamGuard also sets the current device to the physical
             // card (cuda_index) for the duration of the work.
-            c10::cuda::CUDAStreamGuard fox_stream_guard(gpu_.stream());
+            c10::cuda::CUDAStreamGuard fox_stream_guard(lane_.stream());
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 auto& job = **jp;
-                job.run(gpu_);
+                job.run(lane_);
                 WorkQueue::instance().on_job_complete(
                     job.id(), JobResult{job.result()});
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
@@ -263,10 +263,10 @@ void GpuRunner::loop() {
                     spdlog::warn("[gpu-{}] CONTENTION: stage {} (job {}) started while {} other "
                                  "stage(s) already running on this card — one-task-per-GPU violated; "
                                  "both will serialise on the hardware",
-                                 gpu_.index(), stage.op_tag(), stage.job_id(), concurrent - 1);
+                                 lane_.index(), stage.op_tag(), stage.job_id(), concurrent - 1);
                 }
 
-                stage.run(gpu_, bus_);
+                stage.run(lane_, bus_);
                 // Others still running (self is released by inflight_guard at scope exit).
                 const int still = stages_in_flight_.load(std::memory_order_acquire) - 1;
                 std::int64_t overlap_ms = 0;
@@ -285,7 +285,7 @@ void GpuRunner::loop() {
                 const double dur_ms =
                     std::chrono::duration<double, std::milli>(t1 - t0).count();
                 spdlog::info("[gpu-{}] stage {} done in {:.0f}ms",
-                             gpu_.index(), stage.op_tag(), dur_ms);
+                             lane_.index(), stage.op_tag(), dur_ms);
                 global_traffic_stats().on_stage_complete(stage.op_tag(), dur_ms);
                 // queue_stages timing FIRST — BEFORE on_stage_complete, which may complete the job and
                 // publish JobDone; the bot drops a stage_timing whose job already went terminal, so the
@@ -303,10 +303,10 @@ void GpuRunner::loop() {
                 if (wait_ms > 0) {
                     spdlog::info("[gpu-{}] stage {} billed {:.0f}ms wall = {}ms compute "
                                  "+ {}ms load + {}ms contention/vram-wait",
-                                 gpu_.index(), stage.op_tag(), dur_ms, comp_ms, load_ms, wait_ms);
+                                 lane_.index(), stage.op_tag(), dur_ms, comp_ms, load_ms, wait_ms);
                 }
                 foxburrow::publish_stage_timing(
-                    stage.id(), stage.job_id(), gpu_.index(),
+                    stage.id(), stage.job_id(), lane_.index(),
                     foxburrow::stage_kind_or(foxburrow::stage_kind_from_op_tag(stage.op_tag())),
                     foxburrow::stage_model_or(stage.model_ref().label), t1_wall - comp_ms, t1_wall);
                 // Mark THIS card free BEFORE signalling the next stage ready. on_stage_complete() below
@@ -316,7 +316,7 @@ void GpuRunner::loop() {
                 // the consumer be placed back onto it, where its model + latent already live. The post-
                 // stage frag check + any defrag run below; defrag takes the card out of rotation
                 // separately (set_defragging), and the set_ready() at the loop tail then no-ops.
-                gpu_.set_ready();
+                lane_.set_ready();
                 WorkQueue::instance().on_stage_complete(stage.id());
             }
         };
@@ -350,7 +350,7 @@ void GpuRunner::loop() {
             bool recovered = false;
             if (is_oom(e)) {
                 std::size_t freed = 0;
-                if (auto* reg = vram_registry_for(gpu_.device())) {
+                if (auto* reg = vram_registry_for(lane_.card().device())) {
                     // Active-set fix (all four design verdicts flagged the old
                     // hard_teardown({})): protect THIS work's own model
                     // components so the teardown doesn't evict the very tensors
@@ -383,16 +383,16 @@ void GpuRunner::loop() {
                         reg->log_vram_breakdown("OOM-post-teardown");
                     } catch (const std::exception& te) {
                         spdlog::error("[gpu-{}] OOM teardown itself failed (device may be "
-                                      "in a sticky error state): {}", gpu_.index(), te.what());
+                                      "in a sticky error state): {}", lane_.index(), te.what());
                         freed = 0;
                     }
                 } else {
                     try {
-                        c10::cuda::CUDAGuard g(gpu_.device());
+                        c10::cuda::CUDAGuard g(lane_.card().device());
                         c10::cuda::CUDACachingAllocator::emptyCache();
                     } catch (const std::exception& te) {
                         spdlog::error("[gpu-{}] OOM emptyCache failed: {}",
-                                      gpu_.index(), te.what());
+                                      lane_.index(), te.what());
                     }
                 }
                 // In-place retry after the hard-evict. Safe for atomic Jobs (their
@@ -408,13 +408,13 @@ void GpuRunner::loop() {
                 if (std::get_if<std::shared_ptr<Job>>(&w) != nullptr) {
                     spdlog::warn("[gpu-{}] OOM — hard-evicted everything except the "
                                  "current model ({:.0f} MiB freed) and retrying",
-                                 gpu_.index(), freed / (1024.0 * 1024.0));
+                                 lane_.index(), freed / (1024.0 * 1024.0));
                     try {
                         run_and_finish();
                         recovered = true;
                     } catch (const std::exception& e2) {
                         spdlog::error("[gpu-{}] runner: work failed even after hard "
-                                      "evict + retry: {}", gpu_.index(), e2.what());
+                                      "evict + retry: {}", lane_.index(), e2.what());
                     }
                 } else if (sp && (*sp)->retriable()
                            && (*sp)->oom_attempts() < kStageOomRetryCap) {
@@ -422,7 +422,7 @@ void GpuRunner::loop() {
                     spdlog::warn("[gpu-{}] OOM on retriable stage {} — hard-evicted "
                                  "({:.0f} MiB freed), retrying IN PLACE with cached "
                                  "inputs (attempt {}/{}); the job is NOT re-run",
-                                 gpu_.index(), (*sp)->op_tag(), freed / (1024.0 * 1024.0),
+                                 lane_.index(), (*sp)->op_tag(), freed / (1024.0 * 1024.0),
                                  (*sp)->oom_attempts(), kStageOomRetryCap);
                     try {
                         run_and_finish();
@@ -430,14 +430,14 @@ void GpuRunner::loop() {
                     } catch (const std::exception& e2) {
                         spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
                                      "failing so the job re-runs fresh",
-                                     gpu_.index(), (*sp)->op_tag(),
+                                     lane_.index(), (*sp)->op_tag(),
                                      (*sp)->oom_attempts(), e2.what());
                     }
                 } else {
                     spdlog::warn("[gpu-{}] OOM on stage {} — hard-evicted ({:.0f} MiB "
                                  "freed); NOT retrying in place (retriable={}, attempts={}) "
                                  "— failing so the job re-runs fresh",
-                                 gpu_.index(), sp ? (*sp)->op_tag() : std::string("<job>"),
+                                 lane_.index(), sp ? (*sp)->op_tag() : std::string("<job>"),
                                  freed / (1024.0 * 1024.0),
                                  sp && (*sp)->retriable(), sp ? (*sp)->oom_attempts() : -1);
                 }
@@ -445,7 +445,7 @@ void GpuRunner::loop() {
             if (!recovered) {
                 if (!is_oom(e)) {
                     spdlog::error("[gpu-{}] runner: work failed: {}",
-                                  gpu_.index(), e.what());
+                                  lane_.index(), e.what());
                 }
                 // UNRECOVERABLE OOM on a STAGE: re-pool it rather than cascade-failing the
                 // job. In-place retry (and with_oom_recovery's drain/evict/teardown ladder)
@@ -466,11 +466,11 @@ void GpuRunner::loop() {
                             if (!requeued)
                                 spdlog::error("[gpu-{}] OOM: stage {} exhausted its re-queue budget "
                                               "({} attempts) — failing the job",
-                                              gpu_.index(), (*sp)->id(), Stage::kMaxRequeues);
+                                              lane_.index(), (*sp)->id(), Stage::kMaxRequeues);
                         } else {
                             spdlog::warn("[gpu-{}] OOM: stage {} not retriable (inputs consumed) — "
                                          "failing with the OOM error, not re-queuing",
-                                         gpu_.index(), (*sp)->id());
+                                         lane_.index(), (*sp)->id());
                         }
                     }
                 }
@@ -481,7 +481,7 @@ void GpuRunner::loop() {
                         WorkQueue::instance().on_stage_failed((*sp)->id(), e.what());
                     }
                 }
-                gpu_.record_error();
+                lane_.card().record_error();
                 // OOM that couldn't be recovered in place: the failing work's model is still resident
                 // (the backstop's `keep` protects it) and may BE the footprint — so the next job would
                 // OOM the same way and the card could wedge. Drop ALL pipelines on this card now so it's
@@ -491,11 +491,11 @@ void GpuRunner::loop() {
                     // Pass the LOGICAL lane so the hook drops OUR pipelines inline (we are
                     // on this lane's thread) and only defers peer lanes on a split card.
                     const std::size_t dropped =
-                        foxburrow::detail::drop_all_pipelines(gpu_.device(), gpu_.index());
+                        foxburrow::detail::drop_all_pipelines(lane_.card().device(), lane_.index());
                     if (dropped > 0)
                         spdlog::warn("[gpu-{}] OOM backstop: dropped all pipelines, freed {:.0f} MiB — "
                                      "card cleared for the re-queued run",
-                                     gpu_.index(), dropped / (1024.0 * 1024.0));
+                                     lane_.index(), dropped / (1024.0 * 1024.0));
                 }
                 // #66 + B3: take THIS card offline when the fault means the card itself is bad. Two cases:
                 //   • a genuine HARDWARE fault (device-lost / ECC / Xid / driver / PCIe → classify_error
@@ -525,12 +525,12 @@ void GpuRunner::loop() {
                     const bool hardware =
                         (foxburrow::classify_error(e.what()) == foxburrow::ErrorClass::GpuFault);
                     spdlog::error("[gpu-{}] {} fault — taking GPU offline{}: {}",
-                                  gpu_.index(), hardware ? "HARDWARE" : "sticky-context",
+                                  lane_.index(), hardware ? "HARDWARE" : "sticky-context",
                                   hardware ? " (announced + recovery probe)" : " (local-only, no broadcast)",
                                   e.what());
-                    gpu_.go_offline(std::string("gpu_fault: ") + e.what(), /*announce=*/hardware);
+                    lane_.card().go_offline(std::string("lane_fault: ") + e.what(), /*announce=*/hardware);
                     if (hardware) {
-                        gpu_.start_recovery_probe(/*probe_interval_s=*/30);
+                        lane_.card().start_recovery_probe(/*probe_interval_s=*/30);
                     } else {
                         // E#66 (operator clarity): a sticky context fault poisons the device's primary CUDA
                         // context, which CANNOT be cleared in-process (cudaDeviceReset would corrupt
@@ -538,23 +538,23 @@ void GpuRunner::loop() {
                         // restarted, which fully recovers it; the burrow keeps serving on its other GPUs.
                         spdlog::error("[gpu-{}] OPERATOR ACTION: this GPU is offline until foxburrowd is "
                                       "restarted (a sticky CUDA context fault can't be cleared in-process).",
-                                      gpu_.index());
+                                      lane_.index());
                     }
                 }
             }
         } catch (...) {
             spdlog::error("[gpu-{}] runner: work failed with unknown exception",
-                          gpu_.index());
+                          lane_.index());
             if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w)) {
                 WorkQueue::instance().on_job_failed((*jp)->id(), "unknown");
             } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
                 WorkQueue::instance().on_stage_failed((*sp)->id(), "unknown");
             }
-            gpu_.record_error();
+            lane_.card().record_error();
         }
         // Work is done (or failed) — this GPU is no longer executing it, so stop
         // the crash handlers attributing a later death to a finished stage.
-        foxburrow::crash::clear(gpu_.index());
+        foxburrow::crash::clear(lane_.index());
 
         // Fragmentation control (introspect-detect + teardown-rebuild). At this
         // job boundary the GPU is still Busy (set_ready is the last line below),
@@ -565,9 +565,9 @@ void GpuRunner::loop() {
         // and only RECOMMENDS a full teardown when a real contiguity wall survives
         // that cheap path. We cache the ratio for the scheduler's placement signal
         // and, if a teardown is recommended, escalate under hard safety gates.
-        if (auto* reg = vram_registry_for(gpu_.device())) {
+        if (auto* reg = vram_registry_for(lane_.card().device())) {
             const auto fs = reg->sample_fragmentation();
-            gpu_.set_frag_ratio(fs.ratio_default);
+            lane_.card().set_frag_ratio(fs.ratio_default);
             if (fs.defrag_recommended) {
                 // UAF-safe escalation. Take the quiesce lock EXCLUSIVELY (try) so
                 // no foreign tagger forward (asio pool, http_server) is mid-flight
@@ -599,30 +599,30 @@ void GpuRunner::loop() {
                     // is clean again (rebuild is lazy — the next job cold-loads
                     // normally). Cleared on every path so a throw can't strand the
                     // card out of rotation.
-                    gpu_.set_defragging(true);
+                    lane_.card().set_defragging(true);
                     std::size_t freed = 0;
                     try {
                         freed = reg->hard_teardown(keep);
                     } catch (const std::exception& e) {
                         spdlog::error("[gpu-{}] defrag teardown threw: {}",
-                                      gpu_.index(), e.what());
+                                      lane_.index(), e.what());
                     } catch (...) {
                         spdlog::error("[gpu-{}] defrag teardown threw (unknown)",
-                                      gpu_.index());
+                                      lane_.index());
                     }
                     reg->record_nuke();
-                    gpu_.set_defragging(false);
+                    lane_.card().set_defragging(false);
                     spdlog::warn("[gpu-{}] defrag teardown — card was taken offline, "
                                  "returned {:.0f} MiB to the driver, back online; "
                                  "rebuilds lazily (kept current model '{}')",
-                                 gpu_.index(), freed / (1024.0 * 1024.0),
+                                 lane_.index(), freed / (1024.0 * 1024.0),
                                  cur.empty() ? "<none>" : cur.c_str());
                 }
             }
         }
-        gpu_.clear_active_model();
+        lane_.clear_active_model();
         clear_stage_load_context();
-        gpu_.set_ready();
+        lane_.set_ready();
     }
 }
 

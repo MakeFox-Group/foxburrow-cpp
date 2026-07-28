@@ -1,0 +1,114 @@
+#pragma once
+
+// Lane — one scheduler slot on a physical card.
+//
+// WHY THIS EXISTS. `Gpu` used to be per-LANE: with parallel_stages > 1 several
+// Gpu objects shared one cuda_index and were driven as independent lanes. But
+// almost everything on it was per-CARD -- total/free VRAM, thermals, the
+// fragmentation ratio, the defragging flag, teardown history, the NVML probe
+// thread, the CUDA context overhead. A split card therefore had N objects each
+// holding a private copy of one card's physical truth, and N NVML poll threads
+// on one device.
+//
+// That is not hypothetical. It is the defect class 3c2c103 had to fix one site
+// at a time: N VRAMRegistry objects installed under one device key (split-brain
+// residency, aliased tokens, the shared allocator fenced at 1/N of the card),
+// 23 dispatcher sites subscripting the lane vector with a physical ordinal,
+// by_uuid resolving to lane 0, a pipeline dropped on the wrong lane. And one
+// instance was still live until this change: vram_registry.cpp did
+// Gpus::instance()[device_.index()].record_teardown(), indexing the LOGICAL
+// lane vector with the PHYSICAL cuda ordinal.
+//
+// Putting the residency list and reserve() on the per-lane object -- which the
+// model/cache rewrite needs -- would have re-created all of it. So ownership is
+// fixed instead: Gpu is now the physical card, one per cuda_index, and Lane
+// holds the genuinely per-lane state with a reference to its card.
+//
+// THE ACCESSOR IS THE POINT. Gpus::operator[] is DELETED. It took "an index"
+// and every caller had to know, unwritten, whether that meant a lane or a
+// cuda ordinal -- which is exactly how the bug above got written and stayed
+// written. Callers now say lane() or card() and the compiler checks them.
+
+#include "foxburrow/gpu.hpp"
+
+#include <c10/cuda/CUDAStream.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <mutex>
+#include <optional>
+#include <string>
+
+namespace foxburrow {
+
+class Lane {
+public:
+    // `index` logical scheduler slot -- runners_/active_job_/events key on it.
+    // `split_slot`/`split_count` position within the card's split (1 = not split).
+    Lane(int index, Gpu& card, int split_slot, int split_count);
+
+    // Pinned once created: GpuRunner threads hold references.
+    Lane(Lane&&) = delete;
+    Lane& operator=(Lane&&) = delete;
+    Lane(const Lane&) = delete;
+    Lane& operator=(const Lane&) = delete;
+
+    // ------- Identity -------
+    Gpu&                card()        noexcept       { return card_; }
+    const Gpu&          card()  const noexcept       { return card_; }
+    int                 index() const noexcept       { return index_; }
+    int                 split_slot()  const noexcept { return split_slot_; }
+    int                 split_count() const noexcept { return split_count_; }
+    bool                is_split()    const noexcept { return split_count_ > 1; }
+
+    // The CUDA stream this lane executes on. Distinct per split sibling so
+    // concurrent lanes on one card overlap on the GPU; the card's DEFAULT
+    // stream when not split (byte-identical to pre-split behaviour).
+    c10::cuda::CUDAStream stream() const;
+
+    // ------- Occupancy -------
+    Gpu::Busy           busy_status() const { return busy_.load(std::memory_order_acquire); }
+    void                set_busy();
+    void                set_ready();
+
+    // Scheduler queue depth: work units sitting in this lane's GpuRunner inbox
+    // WAITING to execute. busy_status alone bounces between in-flight stages
+    // and undercounts the true wait.
+    std::size_t         pending_work() const { return pending_work_.load(std::memory_order_acquire); }
+    void                bump_pending(std::ptrdiff_t delta);
+
+    // ------- Active work (cold-load visibility) -------
+    // Label of the checkpoint the running unit is working on ("" idle). With
+    // the card's resident set, the bot derives "this GPU is LOADING model M" =
+    // active_model == M AND M not yet resident, so it can count in-flight cold
+    // loads instead of redundantly loading the same model elsewhere.
+    void                set_active_model(std::string label);
+    void                clear_active_model();
+    std::string         active_model() const;
+    double              active_model_age_s() const;   // 0 when idle
+
+    // op_tag of the stage currently executing ("" idle), and how long it has
+    // been running. predicted_free_ms(expected) = max(0, expected - running_ms).
+    std::string         current_op() const;
+    void                set_current_op(std::string op);
+    double              current_op_running_ms() const;   // 0 when idle
+
+private:
+    int   index_;
+    Gpu&  card_;
+    int   split_slot_  = 0;
+    int   split_count_ = 1;
+    std::optional<c10::cuda::CUDAStream> stream_;   // nullopt = card's default stream
+
+    std::atomic<Gpu::Busy>    busy_{Gpu::Busy::Ready};
+    std::atomic<std::size_t>  pending_work_{0};
+
+    mutable std::mutex active_mu_;
+    std::string        active_model_;
+    std::string        current_op_;
+    std::chrono::steady_clock::time_point active_since_{};
+    std::chrono::steady_clock::time_point op_since_{};
+};
+
+}  // namespace foxburrow

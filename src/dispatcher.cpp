@@ -586,12 +586,11 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         if (!required_capability.empty() &&
             !gpu_has_capability(w->gpu, required_capability)) continue;
 
-        // Guard the Gpus index: a stale/out-of-range worker index must not throw
-        // an unhandled exception on the dispatch path — skip the candidate
-        // (audit LOW). Gpus is vector-backed; bounds-check before operator[]. Index by the
-        // Gpus-ordinal device.index(), NOT the enabled-position w->index — same misindex class as
-        // 1a; a cpu-lane worker (device.index()==-1) is skipped by the <0 guard.
-        if (w->device.index() < 0 || w->device.index() >= static_cast<int>(gpus.count())) continue;
+        // Guard the index: a stale/out-of-range worker must not throw on the
+        // dispatch path — skip the candidate (audit LOW). A cpu-lane worker
+        // (device.index() == -1) is skipped by the <0 guard.
+        if (w->device.index() < 0 || w->device.index() >= static_cast<int>(gpus.card_count())) continue;
+        if (w->index < 0 || w->index >= static_cast<int>(gpus.lane_count())) continue;
 
         const std::size_t free_now = free_on(w->device);
         const bool resident = is_resident && is_resident(w->device);
@@ -601,7 +600,11 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         // Live runner state: fully idle = not running a stage AND nothing
         // queued. A busy worker has live tensors in non-pinned residency
         // that we MUST NOT yank — that would crash the in-flight job.
-        const auto& wg2 = gpus[w->device.index()];
+        // Occupancy is the LANE's, so it is read by w->index. This previously
+        // indexed by the CARD ordinal (device.index()) -- the same lane-vs-card
+        // confusion the guard above was written to avoid, just in the other
+        // direction. The two coincide only while nothing is split.
+        const auto& wg2 = gpus.lane(w->index);
         const bool truly_idle =
             (wg2.busy_status() == Gpu::Busy::Ready) && (wg2.pending_work() == 0);
         // When the target is already resident here, don't count its own
@@ -763,8 +766,8 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
         // CUDA_VISIBLE_DEVICES confines to enabled cards, so this is also correct on a
         // partially-enabled box. A non-CUDA worker has no Gpus[] entry → keep the defaults.
         const int gi = w->device.is_cuda() ? w->index : -1;
-        if (gi >= 0 && gi < static_cast<int>(Gpus::instance().count())) {
-            const auto& g = Gpus::instance()[gi];
+        if (gi >= 0 && gi < static_cast<int>(Gpus::instance().lane_count())) {
+            const auto& g = Gpus::instance().lane(gi);
             s.busy        = (g.busy_status() == Gpu::Busy::Busy);
             s.queue_depth = g.pending_work();
         }
@@ -791,17 +794,17 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
         s.online = (h != Worker::Health::Quarantined)
             && (!Gpus::initialised()
                 || w->device.index() < 0   // non-CUDA (cpu-lane) worker → no Gpus[] entry; treat as online
-                || w->device.index() >= static_cast<int>(Gpus::instance().count())
-                || (Gpus::instance()[w->index].power_status() == Gpu::Power::Online
-                    && !Gpus::instance()[w->index].defragging()));
+                || w->device.index() >= static_cast<int>(Gpus::instance().lane_count())
+                || (Gpus::instance().lane(w->index).card().power_status() == Gpu::Power::Online
+                    && !Gpus::instance().lane(w->index).card().defragging()));
 
         // Active-model signal (cold-load visibility): the checkpoint the GPU's
         // current unit of work is on + how long it's been running. The bot
         // crosses this with loaded_models to detect in-flight cold loads.
         if (Gpus::initialised()
             && w->device.index() >= 0
-            && w->device.index() < static_cast<int>(Gpus::instance().count())) {
-            const auto& g = Gpus::instance()[w->index];
+            && w->device.index() < static_cast<int>(Gpus::instance().lane_count())) {
+            const auto& g = Gpus::instance().lane(w->index);
             s.active_model       = g.active_model();
             s.active_model_age_s = g.active_model_age_s();
         }
@@ -950,7 +953,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
         // DiT is 2441 MiB where there are fp8 tensor cores and 4016 without,
         // and LTX's Gemma is 8900 MiB packed NVFP4 against 24576 dequantised on
         // Ada. One number for both cannot be right on either.
-        const GpuClass gclass = GpuClass::of(Gpus::instance()[w->index]);
+        const GpuClass gclass = GpuClass::of(Gpus::instance().lane(w->index).card());
         const auto* traits = FamilyRegistry::instance().find(family);
         const std::size_t need = traits ? traits->keep_estimate(gclass)
                                         : 6ull * 1024 * 1024 * 1024;   // unknown → assume big
@@ -1770,10 +1773,10 @@ GeneratedImage Dispatcher::generate_direct(int worker_index, GenerateParams req)
 
     // Worker::busy was removed. generate_direct runs synchronously on
     // the caller's thread, so any concurrent reader that wants to know
-    // "is this GPU busy" looks at Gpus::instance()[index].busy_status()
+    // "is this GPU busy" looks at Gpus::instance().lane(index).busy_status()
     // — wrap pipe->generate with set_busy/set_ready so that view is
     // accurate for this dead-code fallback path too.
-    auto& g = Gpus::instance()[w->index];   // Gpus-ordinal; this is a GPU-execution path (CUDA worker by construction)
+    auto& g = Gpus::instance().lane(w->index);   // LOGICAL LANE (w->index); the card is g.card()
     g.set_busy();
     GeneratedImage img;
     try {
@@ -1808,7 +1811,7 @@ Dispatcher::generate_batch_direct(int worker_index,
     // mirrors the single path exactly (resolved_loras ends up identical -> no double at-output apply).
     std::vector<GenerateParams> r = reqs;   // mutable copy: enrich the real head
     Pipeline* pipe = prepare_pipeline_for_generate(worker_index, r[0]);
-    auto& g = Gpus::instance()[w->index];   // Gpus-ordinal; this is a GPU-execution path (CUDA worker by construction)
+    auto& g = Gpus::instance().lane(w->index);   // LOGICAL LANE (w->index); the card is g.card()
     g.set_busy();
     std::vector<GeneratedImage> imgs;
     try {
@@ -1880,7 +1883,7 @@ bool worker_has_tagger(const W* w, const std::string& model) {
 // (audit: dead `main_lane_busyness` template removed — zero call sites, and it referenced the
 // long-removed Worker::async_busy / Worker::busy fields. It compiled only because it was never
 // instantiated; a latent compile landmine + misleading. Live busyness is read via
-// Gpus::instance()[idx].busy_status()/pending_work() at the actual scoring sites.)
+// Gpus::instance().lane(idx).busy_status()/pending_work() at the actual scoring sites.)
 
 }  // namespace
 
@@ -1937,13 +1940,13 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
         // B3: a card taken offline locally (sticky-fault exclusion: power=Offline but Ready/Healthy) is
         // already refused by placement (scheduler_driver:49), so don't count it as capacity either (else
         // the bot over-advertises a slot the daemon can't fill). Applies to ALL kinds incl tag.
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
-            && (Gpus::instance()[w->index].power_status() != Gpu::Power::Online
-                || Gpus::instance()[w->index].defragging())) continue;   // B3 + defrag: not placeable → not capacity
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())
+            && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
+                || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
         if (!is_tag && w->device.index() >= 0
-            && w->device.index() < static_cast<int>(Gpus::instance().count())) {
-            const auto& g = Gpus::instance()[w->index];
+            && w->device.index() < static_cast<int>(Gpus::instance().lane_count())) {
+            const auto& g = Gpus::instance().lane(w->index);
             if (g.busy_status() == Gpu::Busy::Busy) continue;
             if (g.pending_work() > 0) continue;
         }
@@ -2002,14 +2005,14 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
         // status_update read. See [foxburrow Worker::Health].
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
-            && (Gpus::instance()[w->index].power_status() != Gpu::Power::Online
-                || Gpus::instance()[w->index].defragging())) continue;   // B3 + defrag: not placeable → not capacity
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())
+            && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
+                || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
         // Honest-capacity contract: only count workers IMMEDIATELY
         // available, matching max_concurrent(kind).
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())) {
-            const auto& g = Gpus::instance()[w->index];
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())) {
+            const auto& g = Gpus::instance().lane(w->index);
             if (g.busy_status() == Gpu::Busy::Busy) continue;
             if (g.pending_work() > 0) continue;
         }
@@ -2053,9 +2056,9 @@ std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
         if (w->health.load(std::memory_order_relaxed)
             == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
-            && (Gpus::instance()[w->index].power_status() != Gpu::Power::Online
-                || Gpus::instance()[w->index].defragging())) continue;   // B3 + defrag: not placeable → not capacity
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())
+            && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
+                || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
         // main_lane is synthetic (no literal "main_lane" capability) — a card
@@ -2103,9 +2106,9 @@ std::size_t Dispatcher::total_main_lane() const {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
-            && (Gpus::instance()[w->index].power_status() != Gpu::Power::Online
-                || Gpus::instance()[w->index].defragging())) continue;   // B3 + defrag: not placeable → not capacity
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())
+            && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
+                || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
         if (has_main_lane_capability(caps)) {
@@ -2121,9 +2124,9 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
-            && (Gpus::instance()[w->index].power_status() != Gpu::Power::Online
-                || Gpus::instance()[w->index].defragging())) continue;   // B3 + defrag: not placeable → not capacity
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())
+            && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
+                || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
         const auto& caps = w->gpu.capabilities_derived;
         if (kind == "generate" || kind == "img2img") {
@@ -2149,9 +2152,9 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
-            && (Gpus::instance()[w->index].power_status() != Gpu::Power::Online
-                || Gpus::instance()[w->index].defragging())) continue;   // B3 + defrag: not placeable → not capacity
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())
+            && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
+                || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
         if (!w->gpu.capabilities_derived.count(cap)) continue;
         // Capability alone is not a slot — the card must be able to run the
@@ -2181,12 +2184,12 @@ std::size_t Dispatcher::max_concurrent_main_lane() const {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
         // B3: skip a card taken offline locally (power=Offline) — placement already refuses it.
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())
-            && (Gpus::instance()[w->index].power_status() != Gpu::Power::Online
-                || Gpus::instance()[w->index].defragging())) continue;   // B3 + defrag: not placeable → not capacity
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())
+            && (Gpus::instance().lane(w->index).card().power_status() != Gpu::Power::Online
+                || Gpus::instance().lane(w->index).card().defragging())) continue;   // B3 + defrag: not placeable → not capacity
         std::shared_lock lk(w->gpu_mu);
-        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().count())) {
-            const auto& g = Gpus::instance()[w->index];
+        if (w->device.index() >= 0 && w->device.index() < static_cast<int>(Gpus::instance().lane_count())) {
+            const auto& g = Gpus::instance().lane(w->index);
             if (g.busy_status() == Gpu::Busy::Busy) continue;
             if (g.pending_work() > 0) continue;
         }
@@ -2342,8 +2345,8 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     std::size_t overhead = 0;
     if (w.device.is_cuda() && foxburrow::Gpus::initialised()) {
         try {
-            overhead = foxburrow::Gpus::instance()[w.index]
-                .reserved_vram_bytes();
+            overhead = foxburrow::Gpus::instance().lane(w.index)
+                .card().reserved_vram_bytes();
         } catch (...) { /* singleton race during shutdown */ }
     }
     // Reserve one resident SDXL UNet out of the budget. Use the REAL largest

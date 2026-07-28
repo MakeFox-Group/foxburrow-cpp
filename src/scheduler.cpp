@@ -137,7 +137,7 @@ double residency_bonus(const Gpu& g, const ModelRef& m) {
 std::atomic<bool> g_use_pfm{false};   // §S.3.1 predicted_free_ms busy-pricing toggle (default OFF)
 std::atomic<double> g_imminent_free_wait_ms{0.0};   // §S.3.1 look-ahead deferral window (0 = OFF)
 
-double load_penalty(const Gpu& g) {
+double load_penalty(const Lane& g) {
     // Estimated wait time for a new stage submitted to this card now.
     // Two components, both in ms:
     //   * pending_work() — the count of Jobs/Stages already in the
@@ -201,8 +201,8 @@ PlacementDecision Scheduler::place(const Job& job) const {
     // expected_vram_cost is per-GPU; sample on the first online GPU as a
     // baseline AND hand the placer a re-query so mixed-arch boxes are priced
     // against the card actually being considered, not against GPU 0.
-    if (Gpus::initialised() && Gpus::instance().count() > 0) {
-        s.expected_vram_cost = job.expected_vram_cost(Gpus::instance()[0]);
+    if (Gpus::initialised() && Gpus::instance().lane_count() > 0) {
+        s.expected_vram_cost = job.expected_vram_cost(Gpus::instance().card(0));
         s.vram_cost_for = [&job](const Gpu& g) { return job.expected_vram_cost(g); };
     }
     // Atomic Job: one external input (the submit payload). For Step
@@ -238,8 +238,8 @@ PlacementDecision Scheduler::place(const Stage& stage,
             s.wait_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - job->timings().enqueued_at).count();
     }
-    if (Gpus::initialised() && Gpus::instance().count() > 0) {
-        s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance()[0]);
+    if (Gpus::initialised() && Gpus::instance().lane_count() > 0) {
+        s.expected_vram_cost = stage.expected_vram_cost(Gpus::instance().card(0));
         s.vram_cost_for = [&stage](const Gpu& g) { return stage.expected_vram_cost(g); };
     }
     s.output_pixels = stage.footprint_pixels();   // 0 for non-pixel-bounded stages
@@ -273,7 +273,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         return RejectReason{"Gpus not initialised"};
     }
     auto& gpus = Gpus::instance();
-    if (gpus.count() == 0) {
+    if (gpus.lane_count() == 0) {
         return RejectReason{"no GPUs available"};
     }
 
@@ -292,14 +292,14 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // every consumer within one decision reasons about the same instant for a
     // given card instead of three different ones.
     using VramSnapVec = std::vector<VRAMRegistry::EntrySnapshot>;
-    std::vector<VramSnapVec> snap_cache(gpus.count());
-    std::vector<char>        snap_taken(gpus.count(), 0);
+    std::vector<VramSnapVec> snap_cache(gpus.lane_count());
+    std::vector<char>        snap_taken(gpus.lane_count(), 0);
     auto gpu_snapshot = [&](std::size_t idx) -> const VramSnapVec& {
         static const VramSnapVec kEmpty;
-        if (idx >= gpus.count()) return kEmpty;
+        if (idx >= gpus.lane_count()) return kEmpty;
         if (!snap_taken[idx]) {
             snap_taken[idx] = 1;
-            if (auto* r = vram_registry_for(gpus[static_cast<int>(idx)].device()))
+            if (auto* r = vram_registry_for(gpus.lane(static_cast<int>(idx)).card().device()))
                 snap_cache[idx] = r->snapshot();
         }
         return snap_cache[idx];
@@ -310,7 +310,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // (evict-LAST). Warm copy = first resident GPU per logical model.
     {
         std::unordered_map<std::string, std::pair<int, std::uint64_t>> warm;
-        for (std::size_t i = 0; i < gpus.count(); ++i) {
+        for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
             for (const auto& e : gpu_snapshot(i))
                 if (!e.label.empty() && !warm.count(e.label))
                     warm[e.label] = {static_cast<int>(i), e.bytes};
@@ -324,10 +324,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // Honour explicit pin.
     if (sch.pinned_gpu) {
         const int idx = *sch.pinned_gpu;
-        if (idx < 0 || idx >= static_cast<int>(gpus.count())) {
+        if (idx < 0 || idx >= static_cast<int>(gpus.lane_count())) {
             return RejectReason{"pinned_gpu out of range"};
         }
-        auto& g = gpus[idx];
+        auto& lane_g = gpus.lane(idx);
+        auto& g = lane_g.card();
         if (g.power_status() != Gpu::Power::Online) {
             return RejectReason{"pinned_gpu offline"};
         }
@@ -342,7 +343,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // other pinned op (generate/upscale/vlm/...) DEFERS (transient) until the
         // pinned card frees, rather than running a second task on it concurrently.
         if (sch.op_tag != "tag"
-            && (g.busy_status() == Gpu::Busy::Busy || g.pending_work() > 0)) {
+            && (lane_g.busy_status() == Gpu::Busy::Busy || lane_g.pending_work() > 0)) {
             return RejectReason{"pinned cuda:" + std::to_string(idx)
                                 + " busy (one-task-per-GPU; deferring)",
                                 /*transient=*/true};
@@ -438,7 +439,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // (the card's reserved_vram, our own family's keep-reserve, and the pinned
     // WORKSPACE) are counted in both modes.
     auto gpu_pixel_capacity = [&](int idx, bool assume_idle = false) -> std::size_t {
-        auto& gg = gpus[idx];
+        auto& gg = gpus.lane(idx).card();
         auto* reg = vram_registry_for(gg.device());
         if (!reg) return SIZE_MAX;                 // unconfigured → no gate
         const std::size_t total = reg->total_vram();
@@ -502,7 +503,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // payload's hex (no Digest128 std::hash needed); reads the STORED payload only.
     std::unordered_map<std::string, std::size_t> m_payload_bytes;
     if (!sch.model_ref.label.empty()) {
-        for (std::size_t gi = 0; gi < gpus.count(); ++gi) {
+        for (std::size_t gi = 0; gi < gpus.lane_count(); ++gi) {
             for (const auto& e : gpu_snapshot(gi))
                 if (e.label == sch.model_ref.label && e.payload.valid())
                     m_payload_bytes.emplace(e.payload.digest.hex(), e.bytes);
@@ -514,8 +515,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // vs the fleet, so it earns positive speed value. Fleet-max-normalised: the fastest
     // card gets the full kSpeedRefMs bias, slower cards proportionally less.
     double fleet_max_tput = 1.0;
-    for (std::size_t gi = 0; gi < gpus.count(); ++gi) {
-        const auto& gp = gpus[static_cast<int>(gi)];
+    for (std::size_t gi = 0; gi < gpus.lane_count(); ++gi) {
+        const auto& gp = gpus.lane(static_cast<int>(gi)).card();
         if (gp.power_status() != Gpu::Power::Online) continue;
         const double t = static_cast<double>(gp.properties().multiProcessorCount);
         if (t > fleet_max_tput) fleet_max_tput = t;
@@ -559,8 +560,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // transient mis-placement / a little extra eviction. NOT snapshotted on purpose: admission
     // re-checks downstream (admit_activation + with_oom_recovery is the physical fence), so any
     // mis-score self-corrects on the next round. A per-candidate snapshot would only tighten cosmetics.
-    for (std::size_t i = 0; i < gpus.count(); ++i) {
-        auto& g = gpus[static_cast<int>(i)];
+    for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
+        auto& ln = gpus.lane(static_cast<int>(i));
+        auto& g = ln.card();
         if (g.power_status() != Gpu::Power::Online) {
             last_reason = "all candidates offline";
             continue;
@@ -630,12 +632,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // When ALL capable cards are busy, no candidate is found and the job DEFERS
         // (transient) to wait for a free card.
         if (sch.op_tag != "tag") {
-            if (g.busy_status() == Gpu::Busy::Busy) {
+            if (ln.busy_status() == Gpu::Busy::Busy) {
                 last_reason = "all capable GPUs busy (one-task-per-GPU; deferring for a free card)";
                 deferred_busy = true;
                 continue;
             }
-            if (g.pending_work() > 0) {
+            if (ln.pending_work() > 0) {
                 last_reason = "all capable GPUs have queued work (one-task-per-GPU; deferring)";
                 deferred_busy = true;
                 continue;
@@ -899,7 +901,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // and idle-first handles load spread, per the new value()-argmax design.
         const double evict  = evict_ms;
         const double resid  = -residency_bonus(g, sch.model_ref);
-        const double lp     = load_penalty(g);
+        const double lp     = load_penalty(ln);
 
         // §7.10.3 value() warmth bias: amplify the residency preference by the
         // model's retention heat, so a HOT model is kept on its warm GPU more
@@ -1070,10 +1072,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const bool winner_warm = warm_on(best.gpu_index);
         int warm_total = 0, warm_idle = 0, idle_total = 0;
         std::string warm_list;
-        for (std::size_t i = 0; i < gpus.count(); ++i) {
+        for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
             const int gi = static_cast<int>(i);
-            const bool idle = gpus[gi].busy_status() != Gpu::Busy::Busy
-                              && gpus[gi].pending_work() == 0;
+            const bool idle = gpus.lane(gi).busy_status() != Gpu::Busy::Busy
+                              && gpus.lane(gi).pending_work() == 0;
             if (idle) ++idle_total;
             if (warm_on(gi)) {
                 ++warm_total;
@@ -1087,7 +1089,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                      sch.op_tag, sch.model_ref.label, best.gpu_index,
                      winner_warm ? "WARM" : "cold",
                      warm_total, warm_idle, warm_list.empty() ? "-" : warm_list,
-                     idle_total, gpus.count(), fcands.size(),
+                     idle_total, gpus.lane_count(), fcands.size(),
                      (!winner_warm && warm_idle > 0)
                          ? "  <<< COLD WINNER, WARM IDLE CARD PASSED OVER" : "");
     }
@@ -1107,9 +1109,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             return false;
         };
         if (!m_resident_on(best.gpu_index)) {        // winner would have to evict-to-load M
-            for (std::size_t i = 0; i < gpus.count(); ++i) {
+            for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
                 if (static_cast<int>(i) == best.gpu_index) continue;
-                const Gpu& g = gpus[static_cast<int>(i)];
+                const Lane& g = gpus.lane(static_cast<int>(i));
                 if (g.busy_status() != Gpu::Busy::Busy || !m_resident_on(static_cast<int>(i))) continue;
                 const std::string op = g.current_op();
                 const double pf = op.empty() ? 1e9

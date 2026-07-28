@@ -1088,7 +1088,11 @@ std::size_t VRAMRegistry::hard_teardown(const std::unordered_set<Token>& active)
     // initialised (e.g. unit-test path), skip the bookkeeping silently.
     if (device_.is_cuda() && Gpus::initialised()) {
         try {
-            Gpus::instance()[device_.index()].record_teardown();
+            // card(), not a lane subscript. device_.index() is the PHYSICAL
+            // cuda ordinal; this used to index the logical-lane vector with it,
+            // so on any split fleet the teardown was recorded against the wrong
+            // card (or threw). A teardown is a property of the silicon.
+            Gpus::instance().card(device_.index()).record_teardown();
         } catch (...) {
             // Index might be out of bounds in a torn-down test fixture;
             // the bookkeeping is advisory, not load-bearing.

@@ -11,6 +11,7 @@
 #pragma once
 
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/lane.hpp"
 
 #include <functional>
 #include <memory>
@@ -46,25 +47,47 @@ public:
     static Gpus& instance();
     static bool  initialised();
 
-    std::size_t count() const { return gpus_.size(); }
+    // NOTE there is deliberately no operator[]. It took "an index" and every
+    // caller had to know, unwritten, whether that meant a scheduler slot or a
+    // CUDA ordinal -- which is exactly how vram_registry.cpp came to subscript
+    // the logical-lane vector with a physical ordinal, and how 3c2c103's whole
+    // list of lane-vs-ordinal defects got written. Say which one you mean.
 
-    Gpu&       operator[](int index);
-    const Gpu& operator[](int index) const;
+    std::size_t lane_count() const { return lanes_.size(); }
+    std::size_t card_count() const { return cards_.size(); }
 
-    // Find by canonical CUDA UUID (e.g. "GPU-521d36e6-...").
+    // By SCHEDULER SLOT. Runners, active_job_ and the lane-keyed events use this.
+    Lane&       lane(int logical_index);
+    const Lane& lane(int logical_index) const;
+
+    // By PHYSICAL CUDA ORDINAL. All CUDA calls, VRAM, thermals, residency.
+    Gpu&        card(int cuda_index);
+    const Gpu&  card(int cuda_index) const;
+
+    // Find by canonical CUDA UUID (e.g. "GPU-521d36e6-..."). Returns the CARD,
+    // so a split device resolves to the device rather than to its first lane.
     Gpu*       by_uuid(std::string_view uuid);
 
-    // Subset of GPUs matching a predicate. Pointers, no ownership.
+    // Subset of CARDS matching a predicate. Pointers, no ownership.
     std::vector<Gpu*> filter(std::function<bool(const Gpu&)> pred);
 
-    // For tests / status endpoints. Pointers, no ownership.
-    std::vector<Gpu*> all();
+    // Every card / every lane. Pointers, no ownership.
+    std::vector<Gpu*>  all();
+    std::vector<Lane*> all_lanes();
+
+    // Startup invariant: every lane sharing a cuda_index must observe the SAME
+    // Gpu object. The rule previously lived only in a comment, and a comment is
+    // how it got violated. Throws naming the offending lanes.
+    void assert_lane_card_consistency() const;
 
 private:
     Gpus() = default;
     static std::unique_ptr<Gpus>& instance_holder();
 
-    std::vector<std::unique_ptr<Gpu>> gpus_;
+    // Cards are keyed by cuda_index; lanes by scheduler slot. Both are dense
+    // and immutable in size after init.
+    std::vector<std::unique_ptr<Gpu>>  cards_;
+    std::vector<std::unique_ptr<Lane>> lanes_;
 };
 
 class GpusError : public std::runtime_error {

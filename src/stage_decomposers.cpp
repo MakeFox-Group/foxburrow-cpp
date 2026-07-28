@@ -69,7 +69,7 @@ std::shared_ptr<GenerateJob> generate_job_for(const Stage& s)
 }
 
 foxburrow::ZImagePipeline*
-ensure_zimage_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
+ensure_zimage_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 {
     auto* disp = dispatcher_for_generate();
     if (!disp) {
@@ -77,7 +77,7 @@ ensure_zimage_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
             "Z-Image stage: no Dispatcher set "
             "(set_dispatcher_for_generate not called from main)");
     }
-    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(lane.index(), req);
     auto* zi = dynamic_cast<foxburrow::ZImagePipeline*>(p);
     if (!zi) {
         throw std::runtime_error(
@@ -87,7 +87,7 @@ ensure_zimage_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
 }
 
 foxburrow::SDXLPipeline*
-ensure_sdxl_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
+ensure_sdxl_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 {
     auto* disp = dispatcher_for_generate();
     if (!disp) {
@@ -95,7 +95,7 @@ ensure_sdxl_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
             "SDXL stage: no Dispatcher set "
             "(set_dispatcher_for_generate not called from main)");
     }
-    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(lane.index(), req);
     auto* sx = dynamic_cast<foxburrow::SDXLPipeline*>(p);
     if (!sx) {
         throw std::runtime_error(
@@ -105,7 +105,7 @@ ensure_sdxl_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
 }
 
 foxburrow::Flux2Pipeline*
-ensure_flux2_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
+ensure_flux2_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 {
     auto* disp = dispatcher_for_generate();
     if (!disp) {
@@ -113,7 +113,7 @@ ensure_flux2_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
             "Flux2 stage: no Dispatcher set "
             "(set_dispatcher_for_generate not called from main)");
     }
-    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(lane.index(), req);
     auto* f2 = dynamic_cast<foxburrow::Flux2Pipeline*>(p);
     if (!f2) {
         throw std::runtime_error(
@@ -123,7 +123,7 @@ ensure_flux2_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
 }
 
 foxburrow::AnimaPipeline*
-ensure_anima_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
+ensure_anima_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 {
     auto* disp = dispatcher_for_generate();
     if (!disp) {
@@ -131,7 +131,7 @@ ensure_anima_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
             "Anima stage: no Dispatcher set "
             "(set_dispatcher_for_generate not called from main)");
     }
-    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(lane.index(), req);
     auto* an = dynamic_cast<foxburrow::AnimaPipeline*>(p);
     if (!an) {
         throw std::runtime_error(
@@ -141,7 +141,7 @@ ensure_anima_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
 }
 
 foxburrow::WanPipeline*
-ensure_wan_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
+ensure_wan_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 {
     auto* disp = dispatcher_for_generate();
     if (!disp) {
@@ -149,7 +149,7 @@ ensure_wan_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
             "Wan stage: no Dispatcher set "
             "(set_dispatcher_for_generate not called from main)");
     }
-    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(lane.index(), req);
     auto* wp = dynamic_cast<foxburrow::WanPipeline*>(p);
     if (!wp) {
         throw std::runtime_error(
@@ -371,7 +371,7 @@ public:
     StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_bake lane
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::size_t footprint_pixels() const override { return 0; }
-    void run(Gpu&, foxburrow::StageBus&) override {
+    void run(Lane&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         if (auto* disp = dispatcher_for_generate())
@@ -396,7 +396,7 @@ public:
     StageRole role() const override { return StageRole::Prep; }   // off-GPU cpu_load lane
     std::size_t expected_vram_cost(const Gpu&) const override { return 0; }
     std::size_t footprint_pixels() const override { return 0; }
-    void run(Gpu&, foxburrow::StageBus&) override {
+    void run(Lane&, foxburrow::StageBus&) override {
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         if (auto* disp = dispatcher_for_generate())
@@ -423,10 +423,10 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kSdxlClipBothWeightsBytes;
     }
-    void run(Gpu& g, foxburrow::StageBus&) override {
+    void run(Lane& lane, foxburrow::StageBus&) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         // Run JUST CLIP encoding on THIS GPU. Result moves to CPU
         // so SdxlDenoiseStage on a possibly-different GPU can
         // .to(its_device). encode_prompts_only unloads CLIPs +
@@ -478,12 +478,12 @@ public:
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         if (!inputs().empty())   // consume the supplied-latent marker (vae_encode_hires), hires only
             (void)bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, torch::kCPU);
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         // Reuse the prompts SdxlTextEncodeStage produced (CPU tensors; .to(device) inside the pipeline).
         // Empty encoded → regional / CLIP-LoRA path re-encodes locally.
         auto ctx = SdxlBaseContextRegistry::instance()
@@ -544,7 +544,7 @@ public:
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel / 4.0);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         (void)bus.take(inputs()[0].producer_stage_id,
                        inputs()[0].slot, torch::kCPU);
         auto ctx = SdxlBaseContextRegistry::instance().get(job_id());
@@ -560,7 +560,7 @@ public:
         // ample, or (b) evictable headroom makes it the best option.
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         auto img = pipe->vae_decode_x_final(
             ctx->x_final, ctx->width, ctx->height, req);
         bus.publish(id(), out_slot_, tensor_from_image(img), g.device());
@@ -593,7 +593,7 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;                            // CPU decode; negligible
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj  = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         if (req.init_image.empty())
@@ -646,10 +646,10 @@ public:
                    * kEsrganActivationBytesPerPixel
                    * static_cast<double>(px));
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         auto base_t = bus.take(inputs()[0].producer_stage_id,
                                inputs()[0].slot, torch::kCPU);
         auto base   = image_from_tensor(base_t);
@@ -693,12 +693,12 @@ public:
              + activation_bytes_for(width_, height_,
                                     kSdxlActivationBytesPerPixel / 4.0);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         (void)bus.take(inputs()[0].producer_stage_id,
                        inputs()[0].slot, torch::kCPU);
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_sdxl_pipeline_for(g, req);
+        auto* pipe = ensure_sdxl_pipeline_for(lane, req);
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
         // Pull upscaled image from upstream Esrgan stage's ctx slot.
@@ -728,7 +728,7 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto img_t = bus.take(inputs()[0].producer_stage_id,
                               inputs()[0].slot, torch::kCPU);
@@ -952,10 +952,10 @@ public:
         // bounded, not image-area bounded).
         return kZImageQwen3WeightsBytes + 200ull * kMiB;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_zimage_pipeline_for(g, req);
+        auto* pipe = ensure_zimage_pipeline_for(lane, req);
         auto text_hidden = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotTextHidden,
                     std::move(text_hidden), g.device());
@@ -982,10 +982,10 @@ public:
             static_cast<std::size_t>(std::max(1, height_) / 8) * 4;
         return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_zimage_pipeline_for(g, req);
+        auto* pipe = ensure_zimage_pipeline_for(lane, req);
         auto x = pipe->stage_init_latent(req);
         bus.publish(id(), kSlotInitLatent, std::move(x), g.device());
         set_state(StageState::Done);
@@ -1022,10 +1022,10 @@ public:
     }
 private:
     int width_, height_;
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_zimage_pipeline_for(g, req);
+        auto* pipe = ensure_zimage_pipeline_for(lane, req);
         auto text_hidden = bus.take(inputs()[0].producer_stage_id,
                                     inputs()[0].slot, g.device());
         auto x_init      = bus.take(inputs()[1].producer_stage_id,
@@ -1057,10 +1057,10 @@ public:
     }
 private:
     int width_, height_;
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_zimage_pipeline_for(g, req);
+        auto* pipe = ensure_zimage_pipeline_for(lane, req);
         auto x_final = bus.take(inputs()[0].producer_stage_id,
                                 inputs()[0].slot, g.device());
         auto img = pipe->stage_vae_decode(req, x_final);
@@ -1081,13 +1081,13 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         // The finalize stage doesn't touch the GPU but still uses the
         // pipeline to keep req in its "post-prepare" shape (per-card
         // defaults are folded in, matching what stage_pack_image expects).
-        auto* pipe = ensure_zimage_pipeline_for(g, req);
+        auto* pipe = ensure_zimage_pipeline_for(lane, req);
         auto img_t = bus.take(inputs()[0].producer_stage_id,
                               inputs()[0].slot, g.device());
         auto img = pipe->stage_pack_image(req, img_t);
@@ -1176,10 +1176,10 @@ public:
         // in-flight layers), so gate by the streamed peak, not the ~27 GiB file.
         return kFlux2Qwen3StreamPeakBytes + 400ull * kMiB;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto* pipe = ensure_flux2_pipeline_for(lane, req);
         auto ctx = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotF2TextHidden, std::move(ctx), g.device());
         set_state(StageState::Done);
@@ -1205,10 +1205,10 @@ public:
             static_cast<std::size_t>(std::max(1, height_) / 16) * 2;
         return std::max<std::size_t>(lat_bytes * 2, 16ull * kMiB);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto* pipe = ensure_flux2_pipeline_for(lane, req);
         auto noise = pipe->stage_init_latent(req);
         bus.publish(id(), kSlotF2InitNoise, std::move(noise), g.device());
         set_state(StageState::Done);
@@ -1246,10 +1246,10 @@ public:
     }
 private:
     int width_, height_;
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto* pipe = ensure_flux2_pipeline_for(lane, req);
         auto text_ctx = bus.take(inputs()[0].producer_stage_id,
                                  inputs()[0].slot, g.device());
         auto noise    = bus.take(inputs()[1].producer_stage_id,
@@ -1281,10 +1281,10 @@ public:
     }
 private:
     int width_, height_;
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto* pipe = ensure_flux2_pipeline_for(lane, req);
         auto img_lat = bus.take(inputs()[0].producer_stage_id,
                                 inputs()[0].slot, g.device());
         auto img_out = pipe->stage_vae_decode(req, img_lat);
@@ -1306,10 +1306,10 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return 16ull * kMiB;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_flux2_pipeline_for(g, req);
+        auto* pipe = ensure_flux2_pipeline_for(lane, req);
         auto img_t = bus.take(inputs()[0].producer_stage_id,
                               inputs()[0].slot, g.device());
         auto img = pipe->stage_pack_image(req, img_t);
@@ -1405,10 +1405,10 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kAnimaQwenBytes;   // sequence-bounded; no per-pixel scaling
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         auto cond = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotAnimaQhPos, std::move(cond.qh_pos), g.device());
         bus.publish(id(), kSlotAnimaQhNeg, std::move(cond.qh_neg), g.device());
@@ -1440,10 +1440,10 @@ public:
     // noise path can't OOM. Retriable so a fragmentation OOM re-runs deterministically (no bus
     // input — re-reads req) instead of failing the job outright.
     bool retriable() const override { return true; }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         bus.publish(id(), kSlotAnimaInit, pipe->stage_init_latent(req), g.device());
         set_state(StageState::Done);
     }
@@ -1485,10 +1485,10 @@ public:
     }
 private:
     int width_, height_;
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         foxburrow::AnimaPipeline::TextCond cond;
         cond.qh_pos  = take_or_cached(bus, 0, g.device());
         cond.qh_neg  = take_or_cached(bus, 1, g.device());
@@ -1526,10 +1526,10 @@ public:
     }
 private:
     int width_, height_;
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         auto x_final = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaImage, pipe->stage_vae_decode(req, x_final), g.device());
         set_state(StageState::Done);
@@ -1545,10 +1545,10 @@ public:
     }
     StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         auto img_t = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         auto img = pipe->stage_pack_image(req, img_t);
         JobResult r;
@@ -1573,10 +1573,10 @@ public:
     }
     StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override { return 16ull * kMiB; }  // CPU decode
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         bus.publish(id(), kSlotAnimaBasePix, pipe->stage_decode_init_pixels(req), g.device());
         set_state(StageState::Done);
     }
@@ -1604,10 +1604,10 @@ public:
         return 512ull * kMiB   // RRDBNet weights + cuDNN scratch (kept resident by token)
              + static_cast<std::size_t>(64.0 * static_cast<double>(px));  // ~one-tile activation
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         auto base = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaUpPix, pipe->stage_esrgan_upscale(req, base), g.device());
         set_state(StageState::Done);
@@ -1634,10 +1634,10 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kAnimaVaeBytes + activation_bytes_for(hr_w_, hr_h_, 4500.0 / 4.0);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         auto up = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_encode(req, up), g.device());
         set_state(StageState::Done);
@@ -1689,10 +1689,10 @@ public:
     }
 private:
     int hr_w_, hr_h_;
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         foxburrow::AnimaPipeline::TextCond cond;
         cond.qh_pos  = take_or_cached(bus, 0, g.device());
         cond.qh_neg  = take_or_cached(bus, 1, g.device());
@@ -1720,10 +1720,10 @@ public:
     StageRole role() const override { return StageRole::Head; }
     std::size_t expected_vram_cost(const Gpu&) const override { return kAnimaVaeBytes; }
     bool retriable() const override { return true; }   // VAE encode of the init image can OOM
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         bus.publish(id(), kSlotAnimaInit, pipe->stage_encode_init_only(req), g.device());
         set_state(StageState::Done);
     }
@@ -1749,10 +1749,10 @@ public:
             static_cast<std::size_t>(std::max(1, hr_h_) / 8) * 4;
         return std::max<std::size_t>(latent_bytes * 4, 16ull * kMiB);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_anima_pipeline_for(g, req);
+        auto* pipe = ensure_anima_pipeline_for(lane, req);
         auto x_base = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_init(req, x_base), g.device());
         set_state(StageState::Done);
@@ -2005,10 +2005,10 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return vram_coeff::kWanUmT5Bytes + 512ull * kMiB;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_wan_pipeline_for(g, req);
+        auto* pipe = ensure_wan_pipeline_for(lane, req);
         auto cond = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotWanCtxPos, std::move(cond.pos), g.device());
         bus.publish(id(), kSlotWanCtxNeg, std::move(cond.neg), g.device());
@@ -2036,10 +2036,10 @@ public:
         return vram_coeff::kWanVaeBytes
              + static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 300ull;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_wan_pipeline_for(g, req);
+        auto* pipe = ensure_wan_pipeline_for(lane, req);
         bus.publish(id(), kSlotWanCondLat, pipe->stage_image_encode(req), g.device());
         set_state(StageState::Done);
     }
@@ -2067,10 +2067,10 @@ public:
                   * static_cast<std::size_t>(geo_.lw) * 2ull;
         return std::max<std::size_t>(latent_bytes * 2, 16ull * kMiB);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_wan_pipeline_for(g, req);
+        auto* pipe = ensure_wan_pipeline_for(lane, req);
         bus.publish(id(), kSlotWanInit, pipe->stage_init_latent(req), g.device());
         set_state(StageState::Done);
     }
@@ -2108,10 +2108,10 @@ public:
         // is not counted either — it loads in the NEXT stage.
         return wan_dit_weight_bytes(has_loras_) + wan_dit_activation_bytes(geo_);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_wan_pipeline_for(g, req);
+        auto* pipe = ensure_wan_pipeline_for(lane, req);
         foxburrow::WanPipeline::TextCond cond;
         cond.pos    = take_or_cached(bus, 0, g.device());
         cond.neg    = take_or_cached(bus, 1, g.device());
@@ -2163,10 +2163,10 @@ public:
                                                       torch::kBFloat16)
              + wan_clip_bytes(geo_);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_wan_pipeline_for(g, req);
+        auto* pipe = ensure_wan_pipeline_for(lane, req);
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotWanClip, pipe->stage_vae_decode(req, latent), g.device());
         set_state(StageState::Done);
@@ -2193,10 +2193,10 @@ public:
         return wan_clip_bytes(geo_)
              + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height) * 3ull;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_wan_pipeline_for(g, req);
+        auto* pipe = ensure_wan_pipeline_for(lane, req);
         auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         JobResult r;
         r.content_type = "video/mp4";
@@ -2219,7 +2219,7 @@ constexpr int kSlotLtxLatent = 0;   // ltx_dit_sample output
 constexpr int kSlotLtxClip   = 0;   // ltx_vae_decode output ([t,3,H,W] in [0,1])
 
 foxburrow::LtxPipeline*
-ensure_ltx_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
+ensure_ltx_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 {
     auto* disp = dispatcher_for_generate();
     if (!disp) {
@@ -2227,7 +2227,7 @@ ensure_ltx_pipeline_for(Gpu& g, foxburrow::GenerateParams& req)
             "LTX stage: no Dispatcher set "
             "(set_dispatcher_for_generate not called from main)");
     }
-    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(g.index(), req);
+    foxburrow::Pipeline* p = disp->prepare_pipeline_for_generate(lane.index(), req);
     auto* lp = dynamic_cast<foxburrow::LtxPipeline*>(p);
     if (!lp) {
         throw std::runtime_error("LTX stage: prepared pipeline is not an LtxPipeline");
@@ -2252,10 +2252,10 @@ public:
         // cold_infeasible there.
         return foxburrow::ltx_gemma_resident_bytes(g.device()) + vram_coeff::kLtxTextActBytes;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto* pipe = ensure_ltx_pipeline_for(lane, req);
         bus.publish(id(), kSlotLtxCtx, pipe->stage_text_encode(req), g.device());
         set_state(StageState::Done);
     }
@@ -2282,10 +2282,10 @@ public:
         return vram_coeff::kLtxConnBytes + vram_coeff::kLtxAudioConnBytes +
                vram_coeff::kLtxTextActBytes;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto* pipe = ensure_ltx_pipeline_for(lane, req);
         auto ctx = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxCtx, pipe->stage_connect(req, ctx), g.device());
         set_state(StageState::Done);
@@ -2312,10 +2312,10 @@ public:
         return vram_coeff::kLtxTaeBytes
              + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height) * 64ull;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto* pipe = ensure_ltx_pipeline_for(lane, req);
         bus.publish(id(), kSlotLtxCond, pipe->stage_image_encode(req, geo_), g.device());
         set_state(StageState::Done);
     }
@@ -2350,10 +2350,10 @@ public:
         // pass at FULL resolution is the peak.
         return vram_coeff::kLtxDitBytes + ltx_dit_activation_bytes(geo_);
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto* pipe = ensure_ltx_pipeline_for(lane, req);
         auto ctx  = take_or_cached(bus, 0, g.device());
         auto cond = has_cond_ ? take_or_cached(bus, 1, g.device()) : torch::Tensor();
         bus.publish(id(), kSlotLtxLatent,
@@ -2383,10 +2383,10 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return vram_coeff::kLtxTaeBytes + ltx_clip_bytes(geo_) * 3;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto* pipe = ensure_ltx_pipeline_for(lane, req);
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxClip,
                     pipe->stage_vae_decode(req, geo_, latent), g.device());
@@ -2411,10 +2411,10 @@ public:
         return ltx_clip_bytes(geo_)
              + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height) * 3ull;
     }
-    void run(Gpu& g, foxburrow::StageBus& bus) override {
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
-        auto* pipe = ensure_ltx_pipeline_for(g, req);
+        auto* pipe = ensure_ltx_pipeline_for(lane, req);
         auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         JobResult r;
         r.content_type = "video/mp4";

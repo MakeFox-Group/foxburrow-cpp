@@ -12,6 +12,7 @@
 #pragma once
 
 #include "foxburrow/gpu.hpp"
+#include "foxburrow/lane.hpp"
 #include "foxburrow/job.hpp"
 #include "foxburrow/stage.hpp"
 
@@ -31,7 +32,10 @@ namespace foxburrow {
 
 class GpuRunner {
 public:
-    GpuRunner(Gpu& gpu, foxburrow::StageBus& bus);
+    // Drives ONE scheduler lane. Lane state (inbox depth, active model,
+    // current op, the CUDA stream) is the runner's own; work executes against
+    // lane.card(), which is shared with any split siblings.
+    GpuRunner(Lane& lane, foxburrow::StageBus& bus);
     ~GpuRunner();
 
     GpuRunner(const GpuRunner&) = delete;
@@ -50,7 +54,7 @@ public:
 private:
     void loop();
 
-    Gpu&                    gpu_;
+    Lane&                   lane_;
     foxburrow::StageBus&    bus_;
     std::thread             thread_;
     mutable std::mutex      mu_;

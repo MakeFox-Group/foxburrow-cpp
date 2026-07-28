@@ -1208,6 +1208,14 @@ void VRAMRegistry::set_budget(std::size_t free_post_bytes,
             c10::cuda::CUDAGuard guard(device_);
             c10::cuda::CUDACachingAllocator::setMemoryFraction(
                 fraction, static_cast<c10::DeviceIndex>(device_.index()));
+            // Record for /vram. The fence is a hard allocator cap with no read
+            // path from outside the process, so without this the only evidence
+            // it moved is a log line nobody is watching.
+            fence_fraction_.store(fraction, std::memory_order_relaxed);
+            fence_set_unix_s_.store(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count(),
+                std::memory_order_relaxed);
             spdlog::info("[{}] vram-registry: allocator memory fence set at {:.3f} "
                          "({:.0f} MiB) — over-budget allocs throw, not driver-OOM",
                          device_.str(), fraction, budget_bytes_ / (1024.0 * 1024.0));
@@ -1315,6 +1323,29 @@ std::size_t VRAMRegistry::budget_bytes() const {
 std::size_t VRAMRegistry::reserved_bytes() const {
     std::shared_lock lk(mu_);
     return reserved_bytes_;
+}
+
+std::uint64_t VRAMRegistry::next_store_id_() noexcept {
+    static std::atomic<std::uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::size_t VRAMRegistry::offpool_bytes() const {
+    std::shared_lock lk(mu_);
+    return offpool0_;
+}
+
+std::size_t VRAMRegistry::card_total_bytes() const {
+    std::shared_lock lk(mu_);
+    return card_total_;
+}
+
+double VRAMRegistry::fence_fraction() const {
+    return fence_fraction_.load(std::memory_order_relaxed);
+}
+
+std::int64_t VRAMRegistry::fence_set_unix_s() const {
+    return fence_set_unix_s_.load(std::memory_order_relaxed);
 }
 
 std::size_t VRAMRegistry::refresh_drv_free_() const {

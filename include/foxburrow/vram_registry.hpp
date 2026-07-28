@@ -455,6 +455,35 @@ public:
     std::size_t budget_bytes() const;     // usable cap (0 = unset / non-CUDA)
     std::size_t reserved_bytes() const;   // transient in-flight reservations
 
+    // --- Diagnostics for /vram. The daemon has no CLI entrypoints, so this is
+    // the ONLY read path for the numbers residency decisions are made from.
+    // Every one of these is otherwise private state that has to be inferred
+    // from log lines, which is how a fence ratcheting 0.978 -> 0.541 went
+    // unnoticed for as long as it did.
+
+    // Measured CUDA context + warmed handle scratch (set_offpool_constant), as
+    // currently ratcheted. Subtracted from the budget, so a wrong value here
+    // moves every admission decision on the card.
+    std::size_t offpool_bytes() const;
+
+    // The fraction last handed to CUDACachingAllocator::setMemoryFraction, and
+    // the wall-clock of that call. A HARD allocator cap: an over-fraction
+    // allocation throws even with the card physically free. Exposed because
+    // "how much may this process allocate" is not otherwise observable, and
+    // because a second timestamp on a running daemon means something re-set the
+    // fence -- which it must never do after startup.
+    double      fence_fraction() const;
+    std::int64_t fence_set_unix_s() const;
+
+    // Physical card size as cached at startup (the denominator of the fence).
+    std::size_t card_total_bytes() const;
+
+    // Stable per-registry identity, assigned at construction. With GPU-split
+    // (parallel_stages > 1) several logical workers share ONE registry per
+    // physical card; two /vram rows quoting the same store_id is what proves
+    // they are not each keeping a private ledger of the same memory.
+    std::uint64_t store_id() const noexcept { return store_id_; }
+
     // Bytes the eviction planner COULD make available for a new admission.
     // Computed as available_bytes() + sum of non-pinned resident entries —
     // i.e. current free PLUS everything the planner is allowed to evict.
@@ -632,6 +661,15 @@ private:
     std::atomic<std::size_t> trapped_bytes_{0};
     std::size_t     safety_margin_bytes_ = 0;  // remembered so reanchor_budget() can recompute
     std::size_t     fence_floor_bytes_ = std::size_t{192} << 20;  // off-pool cushion (set_fence_floor)
+    // Last value handed to setMemoryFraction, and when. Recorded ONLY so /vram
+    // can show it: the fence is a hard allocator cap that is invisible from
+    // outside the process, and a moving one throws OOM on a card with GiB free.
+    std::atomic<double>       fence_fraction_{0.0};
+    std::atomic<std::int64_t> fence_set_unix_s_{0};
+    // Stable identity for /vram (see store_id()). Assigned once at construction
+    // from a process-wide counter; never reused.
+    const std::uint64_t       store_id_ = next_store_id_();
+    static std::uint64_t      next_store_id_() noexcept;
     // Telemetry/scheduler-scan cache of cudaMemGetInfo.free. NEVER the gate
     // value (the gate always re-reads fresh) — only the high-frequency /vram
     // status read and the scheduler's first-pass ranking consult this.

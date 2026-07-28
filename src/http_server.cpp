@@ -4297,31 +4297,74 @@ void handle_one_request(
 
             // /vram → deeper per-GPU view. For each worker, returns the
             // VRAMRegistry's snapshot (sorted most-recently-used first) plus
-            // total/free VRAM. Use this for residency debugging.
+            // the full budget ledger. THIS IS THE ONLY READ PATH for the
+            // numbers every residency decision is made from — the daemon has no
+            // CLI entrypoints — so it reports the derivation, not just the
+            // result: budget vs available vs cached_available, the off-pool
+            // constant subtracted from both, and the allocator fence.
+            //
+            // Two rows may quote the same `store_id`: with parallel_stages > 1
+            // several logical workers share ONE registry per physical card.
+            // That is correct and load-bearing. Distinct store_ids on the same
+            // `cuda_index` would mean split-brain residency — N lanes each
+            // keeping a private ledger of the same memory, with the allocator
+            // fenced at 1/N of the card.
             if (path_only == "/vram") {
                 nlohmann::json arr = nlohmann::json::array();
                 for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
                     auto* reg = dispatcher.vram_registry(static_cast<int>(i));
                     if (!reg) continue;
                     nlohmann::json j;
-                    j["index"]            = i;
+                    j["index"]            = i;              // logical worker (lane)
+                    j["cuda_index"]       = reg->device().index();   // physical card
+                    j["store_id"]         = reg->store_id();
                     j["device"]           = reg->device().str();
                     j["total_vram_bytes"] = reg->total_vram();
                     j["free_vram_bytes"]  = reg->free_vram();
                     j["resident_bytes"]   = reg->bytes_resident();
+
+                    // The ledger. budget is the static usable cap; available is
+                    // the physical-floor admission denominator (fresh
+                    // cudaMemGetInfo); cached_available is the scheduler's
+                    // first-pass ranking number and must not diverge far from it.
+                    j["budget_bytes"]           = reg->budget_bytes();
+                    j["available_bytes"]        = reg->available_bytes();
+                    j["cached_available_bytes"] = reg->cached_available_bytes();
+                    j["reclaimable_bytes"]      = reg->reclaimable_bytes();
+                    j["reserved_bytes"]         = reg->reserved_bytes();
+                    j["pinned_workspace_bytes"] = reg->pinned_workspace_bytes();
+                    j["offpool0_bytes"]         = reg->offpool_bytes();
+                    j["card_total_bytes"]       = reg->card_total_bytes();
+                    j["fence_fraction"]         = reg->fence_fraction();
+                    j["fence_set_unix_s"]       = reg->fence_set_unix_s();
+
+                    // Content identity per entry. Entries sharing a payload are
+                    // ONE set of bytes on the card: evicting all but the last
+                    // holder frees nothing, which is why a planner that sums
+                    // declared bytes over a shared payload over-promises.
+                    // `payload_shared_by` counts holders within this card.
+                    const auto snap = reg->snapshot();
+                    std::unordered_map<std::string, int> holders;
+                    for (const auto& e : snap)
+                        if (e.payload.valid()) ++holders[e.payload.digest.hex()];
+
                     nlohmann::json ents = nlohmann::json::array();
-                    for (const auto& e : reg->snapshot()) {
+                    for (const auto& e : snap) {
+                        const std::string pay =
+                            e.payload.valid() ? e.payload.digest.hex() : std::string{};
                         ents.push_back({
-                            {"token",        e.token},
-                            {"family",       e.family},
-                            {"subkind",      e.subkind},
-                            {"label",        e.label},
-                            {"bytes",        e.bytes},
-                            {"age_s",        e.age_s},
-                            {"idle_s",       e.idle_s},
-                            {"access_count", e.access_count},
-                            {"score",        e.score},
-                            {"pinned",       e.pinned},
+                            {"token",             e.token},
+                            {"family",            e.family},
+                            {"subkind",           e.subkind},
+                            {"label",             e.label},
+                            {"bytes",             e.bytes},
+                            {"age_s",             e.age_s},
+                            {"idle_s",            e.idle_s},
+                            {"access_count",      e.access_count},
+                            {"score",             e.score},
+                            {"pinned",            e.pinned},
+                            {"payload",           pay},
+                            {"payload_shared_by", pay.empty() ? 1 : holders[pay]},
                         });
                     }
                     j["entries"] = std::move(ents);

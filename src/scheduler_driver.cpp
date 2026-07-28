@@ -476,24 +476,14 @@ void SchedulerDriver::loop() {
         // Drop demand labels whose window has fully expired (bounds q_).
         DemandTracker::instance().prune_all();
 
-        // CO-TENANT RECONCILIATION. The budget is otherwise a startup snapshot,
-        // which is wrong on any box we do not own outright — a Plex transcode, a
-        // game, or another CUDA app takes and releases VRAM whenever it likes,
-        // sometimes most of the card. Anchored once, we would either permanently
-        // under-use the card (co-tenant was busy at our startup) or over-admit
-        // against memory that is no longer ours (co-tenant grew since).
-        //
-        // Re-deriving here makes the ceiling track reality: the co-tenant grows
-        // and admission tightens (deferring work rather than OOMing), it exits
-        // and we expand back into the card — no restart, no configured reserve.
-        // The anchor is invariant to our OWN allocation and hysteresis-gated, so
-        // this is a cheap no-op on a quiet single-tenant box.
-        if (Gpus::initialised()) {
-            auto& gpus = Gpus::instance();
-            for (int gi = 0; gi < static_cast<int>(gpus.card_count()); ++gi)
-                if (auto* reg = vram_registry_for(gpus.card(gi).device()))
-                    reg->reanchor_budget();
-        }
+        // CO-TENANT RECONCILIATION used to happen here, by re-deriving the
+        // budget on a timer. It is gone, and nothing replaces it, because
+        // available_bytes() now tracks a co-tenant on its own: it folds a FRESH
+        // cudaMemGetInfo on every call with no startup offset, so a co-tenant
+        // taking or releasing VRAM moves the number immediately and
+        // symmetrically. The old path additionally re-armed the allocator memory
+        // fence on each re-anchor -- a hard, sticky cap -- which is what made
+        // 1,639 allocations throw in 110 minutes on cards that were mostly free.
     }
     spdlog::info("scheduler driver: stopped");
 }

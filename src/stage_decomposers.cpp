@@ -423,7 +423,7 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         return kSdxlClipBothWeightsBytes;
     }
-    void run(Lane& lane, foxburrow::StageBus&) override { Gpu& g = lane.card();
+    void run(Lane& lane, foxburrow::StageBus&) override {
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);

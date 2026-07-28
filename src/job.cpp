@@ -464,7 +464,6 @@ bool GenerateJob::decomposes() const {
 
 void GenerateJob::run(Lane& lane)
 {
-    Gpu& g = lane.card();
     auto* disp = dispatcher_for_generate();
     if (!disp) {
         throw std::runtime_error(
@@ -528,7 +527,6 @@ std::size_t FusedGenerateJob::expected_vram_cost(const Gpu& g) const {
 
 void FusedGenerateJob::run(Lane& lane)
 {
-    Gpu& g = lane.card();
     auto* disp = dispatcher_for_generate();
     if (!disp) {
         for (auto& m : members_)

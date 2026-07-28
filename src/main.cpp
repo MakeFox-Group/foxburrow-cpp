@@ -794,13 +794,15 @@ int main(int argc, char** argv) {
         // on those boxes it burned its full 20 s cap on every single launch and
         // then anchored conservatively anyway.
         //
-        // And it is now redundant. The scheduler driver re-derives the budget
-        // every tick from live driver-free plus our own reserved pool
-        // (VRAMRegistry::reanchor_budget), so a low or conservative first anchor
-        // is self-correcting within ~5 s rather than permanent for the life of
-        // the process — which was the actual harm the wait existed to prevent.
-        // Restarting into a still-draining predecessor now costs one tick of a
-        // small budget instead of a near-unusable daemon.
+        // And it is now redundant for a better reason than the re-anchor tick
+        // that used to justify it (that tick is deleted -- it re-armed the
+        // allocator fence 90 times a minute and caused far more OOMs than it
+        // prevented). The budget is card_total − safety, a STATIC figure that
+        // does not depend on what was free at startup at all, and
+        // available_bytes() folds a fresh cudaMemGetInfo on every call. A
+        // still-draining predecessor therefore depresses only the live reading,
+        // which recovers by itself the instant it exits -- no anchor to be stuck
+        // at, so nothing for a quiescence wait to protect.
         //
         // The call populates card_total for the telemetry below.
         (void)free_now();
@@ -1090,8 +1092,6 @@ int main(int argc, char** argv) {
             const std::size_t safety_bytes =
                 static_cast<std::size_t>(ini.defaults.vram_safety_margin_mib)
                 * 1024ULL * 1024ULL;
-            const std::size_t free_post = (i < per_device_free_post.size())
-                ? per_device_free_post[i] : 0;
             // GPU-split: the registry is per PHYSICAL card and SHARED by its lanes, so
             // the budget is the whole card's honest free_post — never free_post/N. (An
             // earlier /N partition fenced the shared allocator at 1/N of the card, so a
@@ -1105,8 +1105,7 @@ int main(int argc, char** argv) {
             // physical-floor math has ctx_const.
             const std::size_t offpool = (i < per_device_ctx_bytes.size())
                 ? per_device_ctx_bytes[i] : 0;
-            reg->set_offpool_constant(offpool);
-            reg->set_budget(free_post, safety_bytes);
+            reg->set_ceiling(offpool, safety_bytes);
             reg->set_fence_floor(
                 static_cast<std::size_t>(ini.defaults.vram_fence_floor_mib) << 20);
         }

@@ -218,7 +218,6 @@ struct DefaultsConfig {
     int  vram_prefetch_reserve_mib = 512;
     // >0 = periodically re-anchor each card's budget to live cudaMemGetInfo
     // (reclaims a departed foreign tenant / tightens for an arrived one). 0=off.
-    int  vram_reanchor_period_s = 0;
     // OFF-by-default diagnostic: log off-pool drift; never gates admission.
     bool vram_offpool_shim = false;
     // Proactive defrag: at each job boundary the runner probes the caching

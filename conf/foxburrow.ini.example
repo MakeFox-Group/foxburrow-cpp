@@ -197,7 +197,6 @@ vram_prewarm_fp8 = true
 #   vram_fence_floor_mib   off-pool cushion per concurrent admitter (cuBLAS/cuDNN handle scratch).
 #   vram_emptycache_min_reclaim_mib  skip the self-reclaim emptyCache below this cached-free.
 #   vram_prefetch_reserve_mib        Z-Image DiT prefetcher headroom (was a hardcoded 1536).
-#   vram_reanchor_period_s 0=off; >0 = periodically re-anchor budget to live free VRAM (foreign tenants).
 #   vram_offpool_shim      diagnostic off-pool drift logger; never gates admission.
 vram_admission_mode            = physical
 vram_admission_reject          = true
@@ -206,7 +205,6 @@ vram_max_defers                = 3
 vram_fence_floor_mib           = 192
 vram_emptycache_min_reclaim_mib = 64
 vram_prefetch_reserve_mib      = 512
-vram_reanchor_period_s         = 0
 vram_offpool_shim              = false
 
 # Fragmentation handling (detect-then-rebuild). The per-job-boundary probe walks

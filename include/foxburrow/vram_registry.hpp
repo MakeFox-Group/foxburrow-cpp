@@ -403,18 +403,19 @@ public:
     //
     //     off_ledger    = max(0, (card_total_ − drv_free) − pool)   // off-pool+ctx+foreign
     //     phys_resident = live + off_ledger                          // ≡ truth − our cached_free
-    //     promised      = reserved_bytes_ + pinned_workspace_ + offpool0_
+    //     promised      = reserved_bytes_ + pinned_workspace_
     //     available     = budget_bytes_ − max(phys_resident, promised)
     //
-    //   • budget_bytes_   — usable cap, anchored to free_post measured once at
+    //   • budget_bytes_   — STATIC ceiling: card_total − safety. Set once at
     //                       startup AFTER our context + handle pre-warm, on a
-    //                       quiescent card. Set via set_budget().
+    //                       quiescent card. Set via set_ceiling().
     //   • resident_bytes_ — sum of registered entries (eviction targeting only;
     //                       NOT the admission denominator — it under-counts
     //                       physical, which is exactly the old OOM blind spot).
     //   • reserved_bytes_ — transient in-flight activation reservations
     //                       (VRAMReservation handles), released at stage end.
-    //   • offpool0_       — measured ctx + warmed handle scratch (set_offpool_constant).
+    //   • offpool0_       — measured ctx + warmed handle scratch. DIAGNOSTIC ONLY:
+    //                       it is reported on /vram and no longer enters this math.
     //
     // cudaMemGetInfo is now consulted on EVERY admission (10-30 µs vs multi-
     // second stages) — never cached for the gate. free_vram() and the cached
@@ -427,32 +428,44 @@ public:
     // overhead estimate is layered on top. `safety_margin_bytes` absorbs
     // caching-allocator fragmentation + small untracked allocs (default 0).
     // budget = free_post − safety. Idempotent; call once per device.
-    void set_budget(std::size_t free_post_bytes, std::size_t safety_margin_bytes);
+    // ONE call: records the measured off-pool constant, sets the budget, and
+    // arms the allocator fence. These were three steps with an UNWRITTEN
+    // ordering requirement (set_offpool_constant BEFORE set_budget, stated only
+    // in a comment). Now they cannot be done out of order.
+    //
+    // budget = card_total - safety. NOT card_total - offpool - safety: the
+    // off-pool constant used to be subtracted here AND offset against the live
+    // off-pool reading in available_bytes(), so it cancelled -- except that the
+    // offset was clamped at zero, which broke the cancellation in exactly one
+    // direction. A co-tenant present at startup that later DEPARTED left the
+    // budget under-promising by its bytes permanently. available_bytes() is now
+    // pure physical truth and needs no snapshot at all.
+    //
+    // Call ONCE per device at startup. The fence is armed once and never
+    // re-armed; see fence_fraction().
+    void set_ceiling(std::size_t offpool_bytes, std::size_t safety_bytes);
 
     // Record the measured off-pool constant (CUDA context + warmed cuBLAS/cuDNN
     // handle scratch) = card_total − free_post AFTER the startup pre-warm. Used
-    // as ctx_const in the physical-floor math (available_bytes / capacity). Also
-    // caches card_total_. Call once per device at startup, BEFORE set_budget.
-    void set_offpool_constant(std::size_t offpool_bytes);
 
-    // Re-run the startup quiescence read + set_budget at runtime. The fence is
-    // foreign-blind; only admission's off_ledger catches foreign processes. This
-    // reclaims a departed-foreign card's bytes and tightens an arrived-foreign
-    // card's budget. Callable via the control API and an optional INI period.
-    // Re-derive the budget from CURRENT physical free + our own reserved pool,
-    // so a co-tenant (Plex, a game, another CUDA app) taking or releasing VRAM
-    // moves our ceiling instead of leaving it pinned to a startup snapshot.
-    // Safe to call on a timer: the anchor is invariant to our own allocation
-    // (see the impl), and a hysteresis band suppresses no-op churn. Cheap —
-    // one cudaMemGetInfo plus an allocator stat read.
-    void reanchor_budget();
+    // reanchor_budget() DELETED. It re-derived the budget from
+    // (driver-free + our pool) on a timer, and every re-anchor pushed a new
+    // allocator memory fence -- a HARD, sticky cap. Measured in production: 9,902
+    // re-anchors in 110 minutes (90/min), with one card's budget swinging
+    // 4955-11879 MiB on an 11773 MiB card. Any transient dip in driver-free (a
+    // sibling lane's activation spike) ratcheted the process cap down to that
+    // instant and left it there, so 1,639 allocator OOMs were thrown with the
+    // card mostly free -- 50 of 50 sampled had >=2 GiB free, p50 3317 MiB. The
+    // fix is not a better anchor; it is not re-anchoring. available_bytes()
+    // tracks a co-tenant symmetrically without moving the fence.
 
-    // Minimum budget movement before reanchor_budget() actually re-anchors.
-    // Below this we would be reacting to allocator rounding rather than to a
-    // real co-tenant, and each re-anchor pushes a new allocator memory fence.
-    static constexpr std::size_t kReanchorHysteresisBytes = 256ull * 1024 * 1024;
-
-    std::size_t budget_bytes() const;     // usable cap (0 = unset / non-CUDA)
+    // Tri-state. `0` used to mean BOTH "unset" and "unlimited", and the two want
+    // opposite failure directions: an unset budget fails OPEN (SIZE_MAX, admit
+    // everything) while a release-everything path would want to fail CLOSED.
+    // One sentinel for both polarities is a wedge waiting to happen.
+    enum class BudgetState : std::uint8_t { Unset, Unlimited, Value };
+    BudgetState budget_state() const;
+    std::size_t budget_bytes() const;     // usable cap (0 when not Value)
     std::size_t reserved_bytes() const;   // transient in-flight reservations
 
     // --- Diagnostics for /vram. The daemon has no CLI entrypoints, so this is
@@ -638,12 +651,12 @@ private:
     // scratch, foreign processes) via a fresh cudaMemGetInfo on the gate. See
     // available_bytes() in the .cpp for the off_ledger fold + max() form.
     std::size_t     card_total_ = 0;   // physical card size; cached once at startup
-    std::size_t     offpool0_   = 0;   // ctx + warmed handle scratch, measured at startup
-    // Startup values, kept so reanchor() can recompute FROM the quiescent anchor
-    // instead of from whatever happens to be free at the moment it fires. Both are
-    // written once (set_offpool_constant / first set_budget) and never move.
-    std::size_t     offpool_startup_ = 0;   // offpool0_ as first measured
-    std::size_t     budget_anchor0_  = 0;   // free_post at first set_budget (pre-safety)
+    // Measured CUDA context + warmed handle scratch at startup. DIAGNOSTIC ONLY
+    // now -- it is reported on /vram and nothing else reads it. It used to be
+    // subtracted from the budget and simultaneously offset against the live
+    // off-pool reading, which cancelled algebraically except for a clamp that
+    // broke the cancellation when a startup co-tenant departed.
+    std::size_t     offpool0_   = 0;
     // TRAPPED bytes: caching-allocator memory that is free-but-unusable — the free
     // remainder of PARTIALLY-allocated default-pool segments. A segment only returns
     // to the driver when it is 100% free, so one live tensor strands the rest of its
@@ -659,7 +672,9 @@ private:
     // and zeroed by hard_teardown once the segments are actually returned. Atomic:
     // available_bytes() is on the hot placement path and must not take a lock for it.
     std::atomic<std::size_t> trapped_bytes_{0};
-    std::size_t     safety_margin_bytes_ = 0;  // remembered so reanchor_budget() can recompute
+    std::size_t     safety_margin_bytes_ = 0;   // reported; budget = card_total - this
+    BudgetState     budget_state_ = BudgetState::Unset;
+    bool            fence_armed_ = false;   // the fence is set ONCE, at startup
     std::size_t     fence_floor_bytes_ = std::size_t{192} << 20;  // off-pool cushion (set_fence_floor)
     // Last value handed to setMemoryFraction, and when. Recorded ONLY so /vram
     // can show it: the fence is a hard allocator cap that is invisible from

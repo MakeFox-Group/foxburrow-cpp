@@ -11,7 +11,6 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <cuda_runtime.h>
-#include <nvml.h>          // per-process attribution for reanchor (device_foreign_bytes)
 #include <spdlog/spdlog.h>
 #include <unistd.h>        // getpid — "is this allocation ours?"
 
@@ -143,53 +142,12 @@ std::size_t device_free_phys(torch::Device dev) {
     } catch (...) { return 0; }
 }
 
-// Bytes held on `dev` by processes OTHER than us, via NVML's per-process
-// accounting. Returns kForeignUnknown when NVML can't answer.
-//
-// This exists because cudaMemGetInfo cannot ATTRIBUTE. "card_total − free" folds
-// our CUDA context, our cuBLAS/cuDNN handle scratch, our TensorRT scratch AND any
-// co-tenant into one number, so the old reanchor heuristic (budget = free + pool,
-// where pool is only the caching allocator) charged our own off-pool allocations
-// to a phantom co-tenant. Observed on Maltose: 40,183 re-anchors, budgets swinging
-// 15,210..22,330 MiB on one card, because TRT scratch appears and disappears
-// around every upscale job. NVML tells us which bytes are actually someone else's.
-//
-// Handle is resolved by PCI BUS ID, not index: NVML's enumeration order is not
-// CUDA's, and keying by index silently reads a different card.
-constexpr std::size_t kForeignUnknown = static_cast<std::size_t>(-1);
-std::size_t device_foreign_bytes(torch::Device dev) {
-    if (!dev.is_cuda()) return kForeignUnknown;
-    char bus[64] = {0};
-    if (cudaDeviceGetPCIBusId(bus, sizeof(bus) - 1, dev.index()) != cudaSuccess)
-        return kForeignUnknown;
-    nvmlDevice_t nd{};
-    if (nvmlDeviceGetHandleByPciBusId_v2(bus, &nd) != NVML_SUCCESS)
-        return kForeignUnknown;
-
-    unsigned int count = 0;
-    // First call with count=0 asks for the required size. INSUFFICIENT_SIZE is the
-    // expected answer when processes exist; SUCCESS with 0 means genuinely none.
-    nvmlReturn_t r = nvmlDeviceGetComputeRunningProcesses_v3(nd, &count, nullptr);
-    if (r == NVML_SUCCESS && count == 0) return 0;
-    if (r != NVML_ERROR_INSUFFICIENT_SIZE) return kForeignUnknown;
-
-    std::vector<nvmlProcessInfo_t> procs(count + 8);
-    count = static_cast<unsigned int>(procs.size());
-    if (nvmlDeviceGetComputeRunningProcesses_v3(nd, &count, procs.data()) != NVML_SUCCESS)
-        return kForeignUnknown;
-
-    const unsigned int self = static_cast<unsigned int>(::getpid());
-    std::size_t foreign = 0;
-    for (unsigned int i = 0; i < count; ++i) {
-        if (procs[i].pid == self) continue;
-        // NVML reports NOT_SUPPORTED as a sentinel in usedGpuMemory; treat as 0
-        // rather than letting it wrap into a colossal foreign figure.
-        const auto used = procs[i].usedGpuMemory;
-        if (used == static_cast<unsigned long long>(-1)) continue;
-        foreign += static_cast<std::size_t>(used);
-    }
-    return foreign;
-}
+// device_foreign_bytes() DELETED along with the re-anchor path that was its only
+// caller. It attributed VRAM per-process via NVML, which does not exist on
+// Windows and is unreliable generally, and nothing needs the attribution any
+// more: available_bytes() charges ALL off-pool bytes without caring whose they
+// are, which is both simpler and correct for the case that actually mattered
+// (a co-tenant arriving or departing).
 
 }  // namespace
 
@@ -1144,179 +1102,91 @@ std::size_t VRAMRegistry::total_vram() const {
 
 // ---- Deterministic VRAM ledger --------------------------------------------
 
-void VRAMRegistry::set_budget(std::size_t free_post_bytes,
-                              std::size_t safety_margin_bytes) {
+void VRAMRegistry::set_ceiling(std::size_t offpool_bytes,
+                               std::size_t safety_bytes) {
     if (!device_.is_cuda()) return;
-    // Anchor the budget to ACTUAL free memory after CUDA is up, NOT to
-    // total − estimated-overhead. free_post is what the driver reports free
-    // once our primary context exists on a quiescent card, so it already
-    // excludes the context and anything another process holds. Subtracting a
-    // modeled "overhead" on top of total is exactly what produced the
-    // negative-budget regressions: cudaMemGetInfo is system-wide, so an
-    // absolute total−free read folds in foreign occupants, and a hardcoded
-    // context constant can't track them. Asking "with CUDA started, how much
-    // is left?" sidesteps both.
     const std::size_t total = total_vram();
+    const std::size_t drv_free_now = device_free_phys(device_);
     {
         std::unique_lock lk(mu_);
-        budget_bytes_ = (free_post_bytes > safety_margin_bytes)
-                      ? (free_post_bytes - safety_margin_bytes) : 0;
-        safety_margin_bytes_ = safety_margin_bytes;   // remembered for reanchor_budget()
-        if (total > 0) card_total_ = total;           // physical-floor denominator anchor
-        // FIRST call only: this is the quiescent free_post reanchor() recomputes
-        // from. Later calls come FROM reanchor() itself, so overwriting here would
-        // let the anchor drift with whatever it just computed.
-        if (budget_anchor0_ == 0) budget_anchor0_ = free_post_bytes;
+        card_total_          = total;
+        offpool0_            = offpool_bytes;    // diagnostic only, see the header
+        safety_margin_bytes_ = safety_bytes;
+
+        if (total == 0) {
+            // cudaMemGetInfo unavailable (observed on WSL2). Not "unlimited" by
+            // accident of a zero sentinel -- say so, and say which.
+            budget_bytes_ = 0;
+            budget_state_ = BudgetState::Unlimited;
+            spdlog::warn("[{}] vram-registry: card total unreadable — budget UNLIMITED "
+                         "(admission falls back to the OOM ladder)", device_.str());
+        } else {
+            // budget = card_total - safety. The off-pool constant is NOT
+            // subtracted: available_bytes() already folds the LIVE off-pool
+            // reading, so subtracting the startup measurement here as well was a
+            // double-count that only cancelled while the reading stayed above its
+            // startup value.
+            budget_bytes_ = (total > safety_bytes) ? (total - safety_bytes) : 0;
+            budget_state_ = BudgetState::Value;
+        }
     }
     // Seed the telemetry cache so the scheduler's first-pass ranking has a value
-    // before the first admission refreshes it. The admission gate always re-reads.
-    drv_free_cached_bytes_.store(free_post_bytes, std::memory_order_relaxed);
+    // before the first admission refreshes it. The gate always re-reads fresh.
+    drv_free_cached_bytes_.store(drv_free_now, std::memory_order_relaxed);
     drv_free_stamp_ns_.store(
         std::chrono::steady_clock::now().time_since_epoch().count(),
         std::memory_order_relaxed);
-    spdlog::info("[{}] vram-registry: budget set — free_post={:.0f} MiB "
-                 "− safety={:.0f} MiB = {:.0f} MiB usable (card total={:.0f} MiB)",
+
+    spdlog::info("[{}] vram-registry: ceiling set — card_total={:.0f} MiB "
+                 "− safety={:.0f} MiB = {:.0f} MiB budget "
+                 "(measured off-pool {:.0f} MiB, reported not subtracted)",
                  device_.str(),
-                 free_post_bytes / (1024.0 * 1024.0),
-                 safety_margin_bytes / (1024.0 * 1024.0),
+                 total / (1024.0 * 1024.0),
+                 safety_bytes / (1024.0 * 1024.0),
                  budget_bytes_ / (1024.0 * 1024.0),
-                 total / (1024.0 * 1024.0));
+                 offpool_bytes / (1024.0 * 1024.0));
 
-    // Physical fence: cap the caching allocator's reserved pool at the same
-    // budget. The ledger admission math is our PRIMARY guard (it predicts each
-    // op's footprint before it runs), but if a prediction ever undershoots,
-    // this makes the allocator throw a catchable c10::OutOfMemoryError instead
-    // of the driver hard-OOMing (which can corrupt the context). The fraction
-    // is of TOTAL device memory; the CUDA context lives BELOW the allocator and
-    // is already excluded by anchoring to free_post, so budget/total is exactly
-    // "the allocator may use what was free after CUDA came up." Any residual
-    // non-pool overhead (cuBLAS/cuDNN handle scratch) is absorbed by the safety
-    // margin — raise it from 0 if real driver OOMs ever appear at the fence.
-    if (total > 0 && budget_bytes_ > 0) {
-        // Clamp to [0,1]. setMemoryFraction REQUIRES a fraction ≤ 1.0 (it throws
-        // otherwise). budget_bytes_ can exceed `total` here: reanchor_budget anchors to
-        // driver-free + our pool, and the driver's physical total (the basis for
-        // cudaMemGetInfo free) can read slightly higher than total_vram(), so the anchor
-        // overshoots card_total by a few hundred MiB when the card is mostly free. The
-        // fence is only a backstop (ledger admission is the primary guard), so capping at
-        // 1.0 — "the allocator may use the whole card" — is the correct, safe ceiling.
-        const double fraction = std::min(
-            1.0, static_cast<double>(budget_bytes_) / static_cast<double>(total));
-        // The fence is a BACKSTOP, never load-bearing — the ledger admission
-        // math is the primary guard. So it must NEVER take the daemon down: if
-        // the allocator can't accept the fraction here (e.g. it hasn't been
-        // initialised for this device yet — main.cpp calls
-        // CUDACachingAllocator::init() at startup to prevent that, but guard
-        // anyway), log and carry on with admission-only enforcement.
-        try {
-            c10::cuda::CUDAGuard guard(device_);
-            c10::cuda::CUDACachingAllocator::setMemoryFraction(
-                fraction, static_cast<c10::DeviceIndex>(device_.index()));
-            // Record for /vram. The fence is a hard allocator cap with no read
-            // path from outside the process, so without this the only evidence
-            // it moved is a log line nobody is watching.
-            fence_fraction_.store(fraction, std::memory_order_relaxed);
-            fence_set_unix_s_.store(
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count(),
-                std::memory_order_relaxed);
-            spdlog::info("[{}] vram-registry: allocator memory fence set at {:.3f} "
-                         "({:.0f} MiB) — over-budget allocs throw, not driver-OOM",
-                         device_.str(), fraction, budget_bytes_ / (1024.0 * 1024.0));
-        } catch (const std::exception& e) {
-            spdlog::warn("[{}] vram-registry: could not set allocator memory fence "
-                         "({}); ledger admission still enforces the {:.0f} MiB budget",
-                         device_.str(), e.what(),
-                         budget_bytes_ / (1024.0 * 1024.0));
-        }
-    }
-}
-
-void VRAMRegistry::set_offpool_constant(std::size_t offpool_bytes) {
-    if (!device_.is_cuda()) return;
-    const std::size_t total = total_vram();
-    std::unique_lock lk(mu_);
-    offpool0_ = offpool_bytes;
-    offpool_startup_ = offpool_bytes;   // immutable baseline for reanchor()
-    if (total > 0) card_total_ = total;
-    spdlog::info("[{}] vram-registry: off-pool constant = {:.0f} MiB "
-                 "(CUDA context + warmed cuBLAS/cuDNN handle scratch); "
-                 "card total {:.0f} MiB",
-                 device_.str(), offpool_bytes / (1024.0 * 1024.0),
-                 total / (1024.0 * 1024.0));
-}
-
-void VRAMRegistry::reanchor_budget() {
-    if (!device_.is_cuda()) return;
-    const std::size_t free_now = device_free_phys(device_);
-    if (free_now == 0) {
-        spdlog::warn("[{}] vram-registry: reanchor skipped — cudaMemGetInfo failed",
-                     device_.str());
-        return;
-    }
-    std::size_t safety;
-    { std::shared_lock lk(mu_); safety = safety_margin_bytes_; }
-
-    // Recompute FROM the quiescent startup anchor, subtracting only what NVML
-    // says another process actually holds.
+    // Physical backstop: cap the caching allocator's pool so an over-budget
+    // allocation throws a catchable c10::OutOfMemoryError instead of the driver
+    // hard-OOMing (which can corrupt the context).
     //
-    // The old form was `anchor = free_now + our_pool`, justified by
-    //   card_total − free_now = our_pool + our_ctx + foreign
-    // which is only true if our_pool captures everything WE allocated. It does
-    // not: `pool` is CUDACachingAllocator::reserved_bytes, so our TensorRT
-    // scratch, cuDNN workspace and context growth are invisible to it and got
-    // charged to "foreign". Every upscale job therefore looked like a co-tenant
-    // arriving and departing, and the budget chased it — 40,183 re-anchors, one
-    // card swinging 15,210..22,330 MiB, admission evicting to fit a budget that
-    // had shrunk around memory we ourselves were using.
-    //
-    // budget_anchor0_ is free_post on a quiescent card: our context already
-    // excluded, no co-tenant present. Subtracting attributed foreign bytes from
-    // THAT is stable under our own allocation by construction.
-    const std::size_t foreign = device_foreign_bytes(device_);
-    if (foreign == kForeignUnknown) return;   // no attribution → leave the anchor alone
-    std::size_t base;
-    { std::shared_lock lk(mu_); base = budget_anchor0_; }
-    if (base == 0) return;                    // set_budget hasn't run yet
-    const std::size_t anchor = (base > foreign) ? (base - foreign) : 0;
-    if (anchor == 0) return;                  // co-tenant ate the card; don't zero the budget
-
-    // Hysteresis. This is safe to call on a timer, but set_budget also pushes a
-    // new allocator memory fraction, so re-anchoring on every few-MiB jitter
-    // would churn the allocator and spam the log. Only act on a move big enough
-    // to matter for admission (a co-tenant actually taking or releasing memory),
-    // not on our own allocator rounding.
-    {
-        std::shared_lock lk(mu_);
-        const std::size_t cur = budget_bytes_ + safety_margin_bytes_;
-        const std::size_t delta = (anchor > cur) ? (anchor - cur) : (cur - anchor);
-        if (delta < kReanchorHysteresisBytes) return;
-    }
-
-    // set_budget takes its own unique_lock — call it with NO lock held.
-    set_budget(anchor, safety);   // recomputes budget + fence + card_total_ + drv_free seed
-
-    // Charge the co-tenant exactly ONCE. The budget above already excludes it, but
-    // available_bytes() independently subtracts
-    //     off_ledger = (card_total − drv_free) − pool − offpool0_
-    // and with offpool0_ frozen at its startup value that difference contains the
-    // co-tenant too — so a 4 GiB tenant would remove ~8 GiB of admissible headroom
-    // and push stages onto the eviction ladder for room that was never missing.
-    //
-    // Adding foreign to the STARTUP off-pool baseline (not to whatever is off-pool
-    // right now, which was the old bug — that folded our own TRT scratch in and
-    // made it permanent) leaves off_ledger meaning "OUR off-pool growth since
-    // startup", which is exactly what the Honest-Floor math wants.
+    // ARMED EXACTLY ONCE. setMemoryFraction is a HARD, STICKY cap, and re-arming
+    // it was the single largest source of spurious OOMs in production: the old
+    // reanchor path pushed a new fraction 90 times a minute, so a transient dip
+    // in driver-free left the process capped at that instant's trough. 1,639
+    // allocator OOMs in 110 minutes, 50 of 50 sampled thrown with >=2 GiB
+    // physically free. A static ceiling is what makes a static fence possible.
+    std::size_t fence_budget = 0;
     {
         std::unique_lock lk(mu_);
-        offpool0_ = offpool_startup_ + foreign;
+        if (fence_armed_ || total == 0 || budget_bytes_ == 0) return;
+        fence_armed_ = true;
+        fence_budget = budget_bytes_;
     }
-    spdlog::info("[{}] vram-registry: budget RE-ANCHORED to {:.0f} MiB "
-                 "(startup anchor {:.0f} − foreign {:.0f}, safety {:.0f}) — "
-                 "co-tenant arrive/depart reconciliation",
-                 device_.str(), anchor / (1024.0 * 1024.0),
-                 base / (1024.0 * 1024.0), foreign / (1024.0 * 1024.0),
-                 safety / (1024.0 * 1024.0));
+    const double fraction =
+        std::min(1.0, static_cast<double>(fence_budget) / static_cast<double>(total));
+    try {
+        c10::cuda::CUDAGuard guard(device_);
+        c10::cuda::CUDACachingAllocator::setMemoryFraction(
+            fraction, static_cast<c10::DeviceIndex>(device_.index()));
+        fence_fraction_.store(fraction, std::memory_order_relaxed);
+        fence_set_unix_s_.store(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count(),
+            std::memory_order_relaxed);
+        spdlog::info("[{}] vram-registry: allocator memory fence armed at {:.3f} "
+                     "({:.0f} MiB) — set once, never re-armed",
+                     device_.str(), fraction, fence_budget / (1024.0 * 1024.0));
+    } catch (const std::exception& e) {
+        spdlog::warn("[{}] vram-registry: could not arm allocator memory fence "
+                     "({}); ledger admission still enforces the {:.0f} MiB budget",
+                     device_.str(), e.what(), fence_budget / (1024.0 * 1024.0));
+    }
+}
+
+VRAMRegistry::BudgetState VRAMRegistry::budget_state() const {
+    std::shared_lock lk(mu_);
+    return budget_state_;
 }
 
 std::size_t VRAMRegistry::budget_bytes() const {
@@ -1414,7 +1284,7 @@ std::size_t VRAMRegistry::available_bytes() const {
     const int inflight = inflight_.load(std::memory_order_relaxed);
 
     std::shared_lock lk(mu_);
-    if (budget_bytes_ == 0) return SIZE_MAX;   // unset / non-CUDA → unlimited
+    if (budget_state_ != BudgetState::Value) return SIZE_MAX;   // Unset / Unlimited
 
     std::size_t phys_resident;
     // Free-but-unusable bytes stranded in partially-allocated segments. Counted only
@@ -1426,13 +1296,19 @@ std::size_t VRAMRegistry::available_bytes() const {
         trapped = trapped_bytes_.load(std::memory_order_relaxed);
         const std::size_t phys_used = (card_total_ > drv_free)
                                     ? (card_total_ - drv_free) : 0;
-        // off_ledger = FOREIGN / GROWN off-pool only. Subtract offpool0_ (startup
-        // context + warmed handle scratch) — it is ALREADY excluded from budget
-        // (free_post = card_total − offpool0_), so counting it here too
-        // double-subtracted the context (~259-433 MiB under-promise).
-        const std::size_t off_pool_now = (phys_used > pool) ? (phys_used - pool) : 0;
-        const std::size_t off_ledger = (off_pool_now > offpool0_)
-                                     ? (off_pool_now - offpool0_) : 0;
+        // ALL off-pool bytes count, with no startup offset. budget is now
+        // card_total − safety, so the context is not excluded twice and there is
+        // nothing to offset against. The previous form subtracted the STARTUP
+        // off-pool measurement here and clamped the result at zero -- which made
+        // the arithmetic asymmetric: a co-tenant ARRIVING after startup pushed
+        // off_pool_now up and was charged correctly, but one PRESENT at startup
+        // and later DEPARTING pushed it below offpool0_, hit the clamp, and its
+        // bytes were never credited back. The budget under-promised by that
+        // tenant's footprint for the life of the process.
+        //
+        // Expanded, this is now pure physical truth:
+        //   available = drv_free + our reusable pool − safety − ...
+        const std::size_t off_ledger = (phys_used > pool) ? (phys_used - pool) : 0;
         phys_resident = live + off_ledger;
     } else {
         // cudaMemGetInfo unavailable → safe fallback to the pool view: pool ≥ live
@@ -1470,7 +1346,7 @@ std::size_t VRAMRegistry::available_reuse() const {
     // sizing sites that want the anti-churn optimistic number.
     const std::size_t live = device_live_bytes(device_);
     std::shared_lock lk(mu_);
-    if (budget_bytes_ == 0) return SIZE_MAX;
+    if (budget_state_ != BudgetState::Value) return SIZE_MAX;
     const std::size_t committed =
         live + reserved_bytes_ + pinned_workspace_bytes_;
     return (budget_bytes_ > committed) ? (budget_bytes_ - committed) : 0;
@@ -1485,13 +1361,13 @@ std::size_t VRAMRegistry::cached_available_bytes() const {
     const std::size_t pool = pl.pool;
     const std::size_t live = pl.live;
     std::shared_lock lk(mu_);
-    if (budget_bytes_ == 0) return SIZE_MAX;
+    if (budget_state_ != BudgetState::Value) return SIZE_MAX;
     const int inflight = inflight_.load(std::memory_order_relaxed);
     std::size_t phys_resident;
     if (drv_free > 0 && card_total_ > 0) {
         const std::size_t phys_used = (card_total_ > drv_free) ? (card_total_ - drv_free) : 0;
-        const std::size_t off_pool_now = (phys_used > pool) ? (phys_used - pool) : 0;
-        const std::size_t off_ledger = (off_pool_now > offpool0_) ? (off_pool_now - offpool0_) : 0;
+        // Mirror of available_bytes(): no startup offset, no clamp.
+        const std::size_t off_ledger = (phys_used > pool) ? (phys_used - pool) : 0;
         phys_resident = live + off_ledger;
     } else {
         phys_resident = pool;
@@ -1513,7 +1389,7 @@ std::size_t VRAMRegistry::capacity_if_idle(
     // minus offpool0 — budget (free_post) already excludes the context. No
     // eviction; drives the STRUCTURAL-reject vs TRANSIENT-defer split.
     std::shared_lock lk(mu_);
-    if (budget_bytes_ == 0) return SIZE_MAX;
+    if (budget_state_ != BudgetState::Value) return SIZE_MAX;
     std::size_t hard = 0;
     for (const auto& [tok, ie] : entries_)
         if (hard_active.count(tok)) hard += ie.e.bytes;

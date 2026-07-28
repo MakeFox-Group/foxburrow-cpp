@@ -199,6 +199,17 @@ public:
         return 1;
     }
 
+    // BDF of the bridge this GPU actually contends on, or "" when it has a private
+    // uplink. switch_of() returns an opaque ledger key (kBase+n, so "switch=100000"
+    // in a log tells an operator nothing); this returns the thing they can look up
+    // in lspci and physically move a card off of.
+    [[nodiscard]] std::string shared_uplink_bdf(int gpu_index) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto it = shared_bdf_.find(gpu_index); it != shared_bdf_.end())
+            return it->second;
+        return {};
+    }
+
     [[nodiscard]] bool known(int gpu_index) const {
         std::lock_guard<std::mutex> lk(mu_);
         return chains_.count(gpu_index) > 0 || legacy_.count(gpu_index) > 0;
@@ -280,6 +291,7 @@ private:
     void recompute_groups_locked() {
         switch_id_.clear();
         group_size_.clear();
+        shared_bdf_.clear();
         // bridge BDF → the set of GPUs whose chain passes through it.
         std::unordered_map<std::string, std::unordered_set<int>> bridge_gpus;
         for (const auto& [idx, c] : chains_) {
@@ -314,6 +326,7 @@ private:
             if (!shared.empty()) {
                 switch_id_[idx]  = id_of(shared);
                 group_size_[idx] = shared_n;
+                shared_bdf_[idx] = shared;
             } else {
                 switch_id_[idx]  = idx;   // private — no shared uplink
                 group_size_[idx] = 1;
@@ -326,6 +339,7 @@ private:
     std::unordered_map<int, GpuTopo>   legacy_;      // NVML leaf + NUMA fallback
     std::unordered_map<int, int>       switch_id_;   // gpu → shared-uplink ledger key
     std::unordered_map<int, int>       group_size_;  // gpu → #GPUs on its shared uplink
+    std::unordered_map<int, std::string> shared_bdf_; // gpu → contended bridge BDF ("" = private)
     std::unordered_map<std::string,int> bdf_id_;     // bridge BDF → stable int id
 };
 

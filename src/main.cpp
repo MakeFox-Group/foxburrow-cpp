@@ -1143,6 +1143,11 @@ int main(int argc, char** argv) {
     // positional index into the Gpus collection, which enumerates ALL CUDA
     // devices and so is mis-aligned on a partially-enabled box. On a fully-enabled
     // box enabled_cuda_index[i] == i == the Gpus position, so this is unchanged.
+    // Collected during the loop, logged after it: the PCIe grouping is only
+    // correct once EVERY card has registered its chain (see the deferral note at
+    // the register_chain call below).
+    struct PcieTopoLogEntry { int cuda_idx; std::string bdf; int width; int gen; };
+    std::vector<PcieTopoLogEntry> pcie_topo_log;
     for (std::size_t i = 0; i < enabled_cuda_index.size(); ++i) {
         std::string g_uuid;
         try { g_uuid = foxburrow::cuda_device_uuid(enabled_cuda_index[i]); }
@@ -1203,23 +1208,15 @@ int main(int argc, char** argv) {
             auto& topo = foxburrow::PcieTopology::instance();
             topo.register_gpu(cuda_idx, width, gen, sw);
             if (!bdf.empty()) topo.register_chain(cuda_idx, bdf);
-            const auto chain = topo.chain(cuda_idx);
-            if (chain.detected) {
-                std::string hops;
-                for (const auto& h : chain.hops) {
-                    if (!hops.empty()) hops += " -> ";
-                    hops += (h.is_bridge ? "sw:" : "gpu:") + h.bdf
-                          + " x" + std::to_string(h.width) + "/gen" + std::to_string(h.gen);
-                }
-                spdlog::info("[pcie-topo] cuda:{} [{}] bottleneck x{} gen{} ({:.2f} GB/s) "
-                             "switch={} contention={}",
-                             cuda_idx, hops, chain.bottleneck_width, chain.bottleneck_gen,
-                             chain.bottleneck_width * foxburrow::pcie_lane_gbps(chain.bottleneck_gen),
-                             topo.switch_of(cuda_idx), topo.contention_group_size(cuda_idx));
-            } else {
-                spdlog::info("[pcie-topo] cuda:{} sysfs walk unavailable (bdf='{}') — using "
-                             "NVML leaf x{} gen{} switch={}", cuda_idx, bdf, width, gen, sw);
-            }
+            // Logging is DEFERRED to after every card has registered — see the
+            // pcie_topo_log pass below. switch_of()/contention_group_size() are
+            // derived from the set of chains registered SO FAR, so logging here
+            // reported a partial view: on Maltose cuda:0 and cuda:3 both hang off
+            // switch 88:00.0, but cuda:0 registered first, saw no peer, and logged
+            // "switch=0 contention=1" while cuda:3 logged "contention=2" for the
+            // same uplink. The stored grouping was always right (every register
+            // rebuilds it from all chains) — only the line was stale.
+            pcie_topo_log.push_back({cuda_idx, bdf, width, gen});
         }
         const std::size_t cudnn_ws_bytes = static_cast<std::size_t>(
             ini.defaults.cudnn_workspace_mib) * 1024ULL * 1024ULL;
@@ -1264,6 +1261,37 @@ int main(int argc, char** argv) {
             reg->set_budget(free_post, safety_bytes);
             reg->set_fence_floor(
                 static_cast<std::size_t>(ini.defaults.vram_fence_floor_mib) << 20);
+        }
+    }
+    // PCIe topology, logged only now that EVERY enabled card has registered its
+    // chain. switch_of()/contention_group_size() answer against the full set from
+    // here on, so two GPUs sharing an uplink report the SAME switch id and the
+    // SAME contention count — which is what makes the line usable for diagnosing
+    // a shared-switch bottleneck.
+    {
+        auto& topo = foxburrow::PcieTopology::instance();
+        for (const auto& e : pcie_topo_log) {
+            const auto chain = topo.chain(e.cuda_idx);
+            if (!chain.detected) {
+                spdlog::info("[pcie-topo] cuda:{} sysfs walk unavailable (bdf='{}') — using "
+                             "NVML leaf x{} gen{} switch={}",
+                             e.cuda_idx, e.bdf, e.width, e.gen, topo.switch_of(e.cuda_idx));
+                continue;
+            }
+            std::string hops;
+            for (const auto& h : chain.hops) {
+                if (!hops.empty()) hops += " -> ";
+                hops += (h.is_bridge ? "sw:" : "gpu:") + h.bdf
+                      + " x" + std::to_string(h.width) + "/gen" + std::to_string(h.gen);
+            }
+            const int  grp    = topo.contention_group_size(e.cuda_idx);
+            const auto shared = topo.shared_uplink_bdf(e.cuda_idx);
+            spdlog::info("[pcie-topo] cuda:{} [{}] bottleneck x{} gen{} ({:.2f} GB/s) "
+                         "uplink={} contention={}{}",
+                         e.cuda_idx, hops, chain.bottleneck_width, chain.bottleneck_gen,
+                         chain.bottleneck_width * foxburrow::pcie_lane_gbps(chain.bottleneck_gen),
+                         shared.empty() ? std::string("private") : shared, grp,
+                         grp > 1 ? " — SHARED, this uplink splits under concurrent load" : "");
         }
     }
     // Preallocate the per-GPU pinned staging rings — each on its GPU's NUMA

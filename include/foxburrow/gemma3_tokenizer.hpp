@@ -73,6 +73,4 @@ private:
     std::string match_user_defined(const std::string& s, std::size_t pos) const;
 };
 
-int gemma3_tokenizer_selftest(const std::string& ckpt);
-
 }  // namespace foxburrow

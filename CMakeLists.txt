@@ -264,9 +264,6 @@ add_library(foxburrow_core STATIC
     src/wan_dit.cpp
     src/wan_vae.cpp
     src/wan_pipeline.cpp
-    src/wan_selftest.cpp
-    src/wan_generate.cpp
-    src/wan14b.cpp
     src/gemma3_tokenizer.cpp
     src/gemma3_encoder.cpp
     src/ltx_text.cpp

@@ -136,7 +136,4 @@ private:
 };
 TORCH_MODULE(Gemma3Encoder);
 
-int gemma3_encoder_selftest(const std::string& ckpt, int device_index,
-                            const std::string& dump_path = "");
-
 }  // namespace foxburrow

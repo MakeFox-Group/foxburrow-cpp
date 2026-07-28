@@ -114,7 +114,12 @@ torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden,
     return linear_streamed(video_aggregate_embed, (x * scale).to(dt));
 }
 
-torch::Tensor LtxTextEncoderImpl::encode_audio(const std::string& prompt, torch::Device device,
+// `prompt` and `device` are UNNAMED on purpose: this does not re-tokenise or
+// re-run Gemma. It consumes last_hidden_, which encode() left behind on the
+// device it already chose — hence the "encode() must run first" check below.
+// The parameters stay in the signature to match the video-side encode().
+torch::Tensor LtxTextEncoderImpl::encode_audio(const std::string& /*prompt*/,
+                                               torch::Device /*device*/,
                                                c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     TORCH_CHECK(audio_aggregate_embed, "ltx-text: no audio_aggregate_embed loaded");

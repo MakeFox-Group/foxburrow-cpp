@@ -1064,11 +1064,55 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // are fine (the warm card may be busy or too full); a steady stream means
     // the scorer is paying the affinity cost without collecting the benefit.
     if (spdlog::should_log(spdlog::level::info) && !sch.model_ref.label.empty()) {
-        auto warm_on = [&](int gi) -> bool {
+        // HOW MUCH of this model is resident, not merely whether ANYTHING
+        // carrying its label is. The bare boolean this replaces reported WARM
+        // when a card held only the 161 MiB standalone VAE for a checkpoint
+        // whose 5 GiB UNet the stage was about to load -- which is why a
+        // measured window showed 1976 WARM / 20 cold on sdxl_denoise_base while
+        // that same window performed 1181 UNet loads for 1996 denoise stages.
+        // An operator reading 99% WARM concluded the fleet was warm; it was
+        // reloading a UNet on well over half of them.
+        //
+        // Bytes are the honest proxy available today. The real fix -- scoring
+        // against the components THIS stage needs -- wants residency keyed by
+        // content rather than by label, and lands with that migration. Until
+        // then the number at least cannot claim more than it measured.
+        auto warm_bytes_on = [&](int gi) -> std::size_t {
+            std::size_t b = 0;
             for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi)))
-                if (e.label == sch.model_ref.label) return true;
+                if (e.label == sch.model_ref.label) b += e.bytes;
+            return b;
+        };
+        // WARM must mean "the component THIS stage needs is already here", not
+        // "something carrying this label is here". The stage knows which one it
+        // needs -- every decomposer builds its ModelRef with a real subkind
+        // (SdxlUnet for denoise, SdxlClipL for text-encode) -- and the check
+        // simply threw it away.
+        //
+        // The registry stores identity as two free-form strings and the two
+        // spellings in use do not agree: SDXL registers family="sdxl" with
+        // subkind="unet", while Anima/Z-Image/Flux2/Wan/LTX register
+        // family="anima" with subkind="anima_dit". So an entry matches the
+        // stage's subkind if to_string(subkind) equals EITHER the bare subkind
+        // or family+"_"+subkind. Two comparisons, both spellings covered.
+        //
+        // The standalone override VAE deliberately does NOT match sdxl_vae: it
+        // registers under family="vae" as a fleet-shared file, so it is not this
+        // checkpoint's component and must not make the card look warm for it.
+        //
+        // This whole helper dies with content-keyed residency, which answers
+        // the question directly instead of by string.
+        const std::string want(to_string(sch.model_ref.subkind));
+        auto component_resident_on = [&](int gi) -> bool {
+            if (sch.model_ref.subkind == ModelSubkind::Unknown) return false;
+            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi))) {
+                if (e.label != sch.model_ref.label) continue;
+                if (want == e.subkind || want == e.family + "_" + e.subkind) return true;
+            }
             return false;
         };
+        auto warm_on = [&](int gi) { return component_resident_on(gi); };
+        const std::size_t winner_bytes = warm_bytes_on(best.gpu_index);
         const bool winner_warm = warm_on(best.gpu_index);
         int warm_total = 0, warm_idle = 0, idle_total = 0;
         std::string warm_list;
@@ -1084,10 +1128,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 warm_list += std::to_string(gi) + (idle ? "i" : "b");
             }
         }
-        spdlog::info("[placement] {} model='{}' -> cuda:{} {} | warm cards={} (idle {}) [{}] "
+        spdlog::info("[placement] {} model='{}' -> cuda:{} {} ({:.0f} MiB resident) "
+                     "| warm cards={} (idle {}) [{}] "
                      "| idle cards={}/{} | cands={}{}",
                      sch.op_tag, sch.model_ref.label, best.gpu_index,
                      winner_warm ? "WARM" : "cold",
+                     winner_bytes / (1024.0 * 1024.0),
                      warm_total, warm_idle, warm_list.empty() ? "-" : warm_list,
                      idle_total, gpus.lane_count(), fcands.size(),
                      (!winner_warm && warm_idle > 0)

@@ -22,12 +22,16 @@
 // without a section are NOT enabled. The master [server] enabled flag must be
 // `true` for the daemon to start at all (safety switch).
 
+#include "foxburrow/model_type.hpp"
+
+#include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace foxburrow {
@@ -96,7 +100,39 @@ struct TokenizersConfig {
     std::filesystem::path umt5;    // dir with tokenizer.json (Wan's umT5 unigram)
 };
 
+// One [cache-N] section: a named system-RAM master store with its own budget
+// and LRU. A ModelType masters in exactly one pool and can never be evicted by
+// traffic from another, which is what lets a video burrow keep its weights hot
+// through a flood of image jobs.
+struct PoolConfig {
+    std::string            id;              // section suffix: "1", "2", ...
+    std::size_t            size_bytes = 0;
+    // A `forever` pool never evicts. For a small always-wanted set (upscalers,
+    // bgremove) that is the whole point: paid for once at startup, never re-read.
+    // It also means overflow has no safe behaviour, so it is a hard error that
+    // names the pool rather than a silent eviction or an over-budget pin.
+    bool                   forever = false;
+    std::vector<ModelType> types;
+};
+
+// [type-<name>] overrides. Aging is per-TYPE and independent of which pool a
+// type lives in, so LoRAs can sit beside their checkpoints for locality and
+// still age out on their own curve -- which is what you want, since a 200 MiB
+// LoRA re-requested thousands of times a week should not be evicted on the same
+// schedule as a 6.7 GiB checkpoint.
+struct TypePolicy {
+    double evict_priority = 1.0;    // <1 = evicted first (matches the LoRA convention)
+    int    max_age_min    = 0;      // 0 = no age cap
+};
+
 struct CachesConfig {
+    // Pools declared as [cache-N], with per-type policy from [type-<name>].
+    // These REPLACE checkpoint_gib/lora_gib/vae_gib/ltx_gib below; the old knobs
+    // remain only until the last engine stops reading them, and it is a fatal
+    // config error to declare both.
+    std::vector<PoolConfig>                     pools;
+    std::unordered_map<std::string, TypePolicy> type_policy;
+
     // checkpoint_gib / lora_gib / vae_gib are the MAX pinned-host cache budgets
     // (eviction thresholds): the FileCache holds models in pinned RAM up to
     // these sizes, then evicts coldest-first. They also cap the pinned slot

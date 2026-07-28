@@ -621,6 +621,92 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("umt5");  it != s->end()) c.tokenizers.umt5  = it->second;
     }
 
+    // ---- [cache-N] pools + [type-<name>] policy --------------------------
+    // Discovered with the same prefix mechanism [GPU-<uuid>] uses. Validation
+    // here is FATAL and names the offending section: a pool that silently maps
+    // nowhere is the class of bug that left a card unconfigured and idle for
+    // hours, and a model in no pool at all would have no budget and no LRU.
+    for (auto [name, sptr] : find_sections_with_prefix(ini, "cache-")) {
+        const Section& sec = *sptr;
+        PoolConfig p;
+        p.id      = name.substr(std::string("cache-").size());
+        p.forever = get_or<bool>(sec, "forever", false);
+        const int gib = std::max(0, get_or<int>(sec, "size_gib", 0));
+        p.size_bytes = static_cast<std::size_t>(gib) * 1024ULL * 1024ULL * 1024ULL;
+        if (p.size_bytes == 0) {
+            throw std::runtime_error("config: [" + name + "] has no size_gib");
+        }
+        const std::string types = get_or<std::string>(sec, "types", "");
+        if (types.empty()) {
+            throw std::runtime_error("config: [" + name + "] declares no types — "
+                                     "a pool nothing masters in is dead budget");
+        }
+        for (const auto& t : split_csv(types)) {
+            auto mt = ModelType::parse(t);
+            if (!mt) {
+                throw std::runtime_error("config: [" + name + "] types: unknown type '" +
+                                         t + "'");
+            }
+            p.types.push_back(*mt);
+        }
+        c.caches.pools.push_back(std::move(p));
+    }
+    for (auto [name, sptr] : find_sections_with_prefix(ini, "type-")) {
+        const std::string tname = name.substr(std::string("type-").size());
+        if (!ModelType::parse(tname)) {
+            throw std::runtime_error("config: [" + name + "] names an unknown type '" +
+                                     tname + "'");
+        }
+        TypePolicy tp;
+        tp.evict_priority = get_or<double>(*sptr, "evict_priority", tp.evict_priority);
+        tp.max_age_min    = std::max(0, get_or<int>(*sptr, "max_age_min", tp.max_age_min));
+        c.caches.type_policy[tname] = tp;
+    }
+    if (!c.caches.pools.empty()) {
+        // A type in two pools has two budgets and two LRUs, so which one owns a
+        // model would depend on load order. Reject rather than pick.
+        std::map<std::string, std::string> owner;
+        for (const auto& p : c.caches.pools) {
+            for (const auto& t : p.types) {
+                const std::string tn = t.name();
+                auto [it, fresh] = owner.emplace(tn, p.id);
+                if (!fresh) {
+                    throw std::runtime_error("config: type '" + tn + "' is claimed by both [cache-" +
+                                             it->second + "] and [cache-" + p.id + "]");
+                }
+            }
+        }
+        // Naming a family alone claims its sub-roles too, UNLESS another pool
+        // named one explicitly. That keeps `types = sdxl` meaning the obvious
+        // thing while still letting an operator move just the LoRAs elsewhere.
+        for (auto& p : c.caches.pools) {
+            std::vector<ModelType> implied;
+            for (const auto& t : p.types) {
+                if (t.role != ModelRole::Checkpoint || role_is_standalone(t.role)) continue;
+                for (ModelRole r : {ModelRole::Lora, ModelRole::Bake, ModelRole::Vae}) {
+                    const ModelType sub{t.family, r};
+                    if (!owner.count(sub.name())) {
+                        implied.push_back(sub);
+                        owner[sub.name()] = p.id;
+                    }
+                }
+            }
+            for (auto& t : implied) p.types.push_back(t);
+        }
+        // Every type the build can produce must land somewhere. A missing one
+        // means a model with no budget and no eviction policy at runtime.
+        std::string missing;
+        for (const auto& t : ModelType::all()) {
+            if (!owner.count(t.name())) {
+                if (!missing.empty()) missing += ", ";
+                missing += t.name();
+            }
+        }
+        if (!missing.empty()) {
+            throw std::runtime_error("config: no [cache-N] pool claims these types: " + missing);
+        }
+    }
+
     if (auto* s = find_section(ini, "caches")) {
         c.caches.checkpoint_gib = get_or<int>(*s, "checkpoint_gib", c.caches.checkpoint_gib);
         c.caches.lora_gib       = get_or<int>(*s, "lora_gib",       c.caches.lora_gib);

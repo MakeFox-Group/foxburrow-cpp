@@ -80,6 +80,49 @@ qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
 # of the qwen3 dir when unset.
 # umt5 = /var/lib/foxburrow/assets/umt5_tokenizer
 
+# ---- Cache pools ------------------------------------------------------------
+# Each [cache-N] is ONE system-RAM master store with its own budget and LRU. A
+# type masters in exactly one pool and can never be evicted by traffic from
+# another -- which is the point: heavy image traffic must not cold-evict a video
+# burrow's weights and hand the re-read back to every video job.
+#
+# Naming a family alone claims its sub-roles too, so `types = sdxl` covers
+# sdxl-loras, sdxl-bakes and sdxl-vae. Naming a sub-role explicitly in ANY pool
+# removes it from that implicit claim, so moving just the LoRAs elsewhere is a
+# one-line edit.
+#
+# Validation is FATAL and names the section: a type claimed twice, an unknown
+# type name, a pool with no types, or any type the build can produce that no
+# pool claims, all abort at startup. A model with no pool would have no budget
+# and no eviction policy.
+#
+# These REPLACE checkpoint_gib / lora_gib / vae_gib / ltx_gib below. Declaring
+# no [cache-N] sections at all keeps the legacy knobs in force.
+#
+# [cache-1]
+# size_gib = 300
+# types    = sdxl, anima, sd15, zimage, flux2
+#
+# [cache-2]
+# size_gib = 96
+# types    = ltx, wan
+#
+# A `forever` pool never evicts -- correct for a small, always-wanted set that
+# is cheap to hold and expensive to keep re-reading. Overflow is a hard error
+# naming the pool, because "never evict" leaves nothing safe to do.
+#
+# [cache-3]
+# size_gib = 8
+# forever  = true
+# types    = upscale, bgremove, vlm, tag
+#
+# Aging is per-TYPE and independent of pool membership, so LoRAs can sit beside
+# their checkpoints for locality and still age out on their own curve.
+#
+# [type-sdxl-loras]
+# evict_priority = 0.10     # <1 = evicted before checkpoints
+# max_age_min    = 120
+
 [caches]
 # MAX pinned host RAM for safetensors files (eviction thresholds). The Cache
 # objects hold models in pinned RAM up to these caps, then evict coldest-first;

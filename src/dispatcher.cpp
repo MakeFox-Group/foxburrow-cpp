@@ -8,6 +8,8 @@
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_LORA / BAKE_LORA timing)
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/gpu_class.hpp"
+#include "foxburrow/family_traits.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/png_writer.hpp"
@@ -943,7 +945,15 @@ Pipeline* ensure_pipeline(WorkerT* w,
         // unchanged — a dropped pipeline still releases its retained buffers; we
         // simply stop dropping pipelines nobody is short of memory for.
         w->pipeline_family_last_used[family] = std::chrono::steady_clock::now();
-        const std::size_t need = vram_coeff::family_resident_estimate_bytes(family);
+        // Card-aware keep estimate. The constant this replaces was blind to the
+        // card, and quantization is a per-card fork of the same master: Anima's
+        // DiT is 2441 MiB where there are fp8 tensor cores and 4016 without,
+        // and LTX's Gemma is 8900 MiB packed NVFP4 against 24576 dequantised on
+        // Ada. One number for both cannot be right on either.
+        const GpuClass gclass = GpuClass::of(Gpus::instance()[w->index]);
+        const auto* traits = FamilyRegistry::instance().find(family);
+        const std::size_t need = traits ? traits->keep_estimate(gclass)
+                                        : 6ull * 1024 * 1024 * 1024;   // unknown → assume big
 
         auto room = [&]() -> std::size_t {
             return w->vram ? w->vram->available_bytes() : 0;
@@ -1972,15 +1982,11 @@ namespace {
 // (total_for_capability, max_concurrent_for_capability, lane_overprovision_budget)
 // and fixing only some of them is how /status came to advertise ltx=2 while the
 // WS welcome correctly said ltx=1.
+// The capability -> defining-stage map now lives in FamilyRegistry, beside the
+// rest of that family's facts, so adding a family cannot silently miss it here.
 const char* family_defining_stage(const std::string& cap) {
-    if (cap == "ltx")                              return "ltx_dit_sample";
-    if (cap == "wan")                              return "wan_dit_sample";
-    if (cap == "anima"  || cap == "anima_hires")   return "anima_dit_sample";
-    if (cap == "zimage" || cap == "zimage_hires")  return "zimage_dit_sample";
-    if (cap == "flux2"  || cap == "flux2_hires")   return "flux2_dit_sample";
-    if (cap == "sdxl"   || cap == "sdxl_hires")    return "sdxl_denoise_base";
-    if (cap == "sd15"   || cap == "sd15_hires")    return "sd15_denoise_base";
-    return nullptr;
+    const auto* t = FamilyRegistry::instance().find_by_capability(cap);
+    return t ? t->defining_stage : nullptr;
 }
 }  // namespace
 

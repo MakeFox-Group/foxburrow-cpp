@@ -175,6 +175,7 @@ add_library(foxburrow_core STATIC
     src/event_bus.cpp
     src/eviction_planner.cpp
     src/content_key.cpp
+    src/family_traits.cpp
     src/gpu.cpp
     src/gpu_class.cpp
     src/gpus.cpp

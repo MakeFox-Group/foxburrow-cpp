@@ -234,7 +234,9 @@ constexpr std::size_t kSdxlUnetWeightsBytes   = 5156ull * kMiB;   // 5.04 GiB
 constexpr std::size_t kSdxlClipBothWeightsBytes = 1695ull * kMiB; // CLIP-L 235 + CLIP-G 1460
 constexpr std::size_t kSdxlVaeWeightsBytes    = 356ull  * kMiB;
 constexpr std::size_t kEsrganWeightsBytes     = 67ull   * kMiB;   // x4-UltraSharp
-constexpr std::size_t kZImageQwen3WeightsBytes = 1319ull * kMiB;
+// Shared with FamilyTraits::keep_estimate via cost_model.hpp — see the note
+// there. Keeping a second copy here is what let the two disagree by 3x.
+constexpr std::size_t kZImageQwen3WeightsBytes = vram_coeff::kZImageQwen3WeightsBytes;
 constexpr std::size_t kZImageDitWeightsBytes  = 1057ull * kMiB;
 constexpr std::size_t kZImageVaeWeightsBytes  = 189ull  * kMiB;
 // Flux2 streamed-RESIDENT-PEAK footprints (NOT the full model file size).

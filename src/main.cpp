@@ -52,6 +52,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "foxburrow/models.hpp"
+#include "foxburrow/family_traits.hpp"
 #include "foxburrow/models/aux_models.hpp"
 #include "foxburrow/models/upscaler_model.hpp"
 #include "foxburrow/pinned_staging.hpp"
@@ -1197,6 +1198,12 @@ int main(int argc, char** argv) {
                  foxburrow::tuning_manifest().k_soft_ms.get(),
                  foxburrow::tuning_manifest().k_hard_ms.get(),
                  foxburrow::tuning_manifest().max_fused_width.get());
+
+    // Fail here, loudly, rather than as capacity drift later: a family missing
+    // its defining stage cannot have its lanes counted, and one missing a keep
+    // estimate makes every residency decision about it blind. Both are silent
+    // at runtime — the symptom is jobs that never get placed.
+    foxburrow::FamilyRegistry::instance().validate();
 
     foxburrow::Models::init();
     foxburrow::UpscalerModel::register_factory();

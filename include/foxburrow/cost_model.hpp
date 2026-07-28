@@ -245,6 +245,12 @@ inline constexpr double      kLtxDitGateBpp        = 256.0;
 // stage feasibility math agree on what a Z-Image/Flux2 job actually occupies.
 inline constexpr std::size_t kSdxlUnetReserveBytes  = 5100ull * 1024 * 1024; // == ComponentSizes::unet_bytes
 inline constexpr std::size_t kZImageDitReserveBytes = 1057ull * 1024 * 1024; // resident DiT weights (not streamed)
+// Z-Image's Qwen3 text encoder, MEASURED. Promoted here from a file-local
+// constexpr in stage_decomposers.cpp: while it lived there,
+// family_resident_estimate_bytes could carry a hardcoded 4000 MiB for the same
+// component -- a 3x disagreement between two figures in the same build, with
+// nothing to make them meet. One constant, one number.
+inline constexpr std::size_t kZImageQwen3WeightsBytes = 1319ull * 1024 * 1024;
 inline constexpr std::size_t kFlux2DitReserveBytes  = 3400ull * 1024 * 1024; // klein-9b streamed resident peak
 // Anima (Cosmos-Predict2-2B) is a RESIDENT-load pipeline: DiT (4.4 GiB) + Qwen3-0.6B (1.4 GiB) +
 // Qwen-Image VAE (0.6 GiB). During the pixel-BOUND stage (DiT sampling) the working set kept
@@ -264,20 +270,18 @@ inline constexpr std::size_t kAnimaStackReserveBytes = 5000ull * 1024 * 1024; //
 // Cross-family co-residency is the point. On a 12 GiB card almost nothing shares,
 // and these numbers make that fall out naturally. On 24-32 GiB, SDXL + Anima + LTX
 // genuinely fit together and the card should hold them instead of thrashing.
-inline constexpr std::size_t family_resident_estimate_bytes(ModelFamily fam) {
-    switch (fam) {
-        // UNet + CLIP-G + CLIP-L + fp32 VAE (mirrors ComponentSizes).
-        case ModelFamily::SDXL:   return (5100ull + 1400 + 250 + 340) * 1024 * 1024;
-        case ModelFamily::SD15:   return (1700ull +  250 + 340)       * 1024 * 1024;
-        case ModelFamily::Anima:  return kAnimaStackReserveBytes;
-        case ModelFamily::ZImage: return kZImageDitReserveBytes + 4000ull * 1024 * 1024; // DiT + Qwen3
-        case ModelFamily::Flux2:  return kFlux2DitReserveBytes  + 4000ull * 1024 * 1024; // DiT + text enc
-        // Gemma dominates and does NOT stream; the DiT does.
-        case ModelFamily::LTX:    return kLtxGemmaBytesNvfp4 + kLtxDitBytes;
-        case ModelFamily::Wan:    return kWanDitBytesFp8 + kWanUmT5Bytes;
-        default:                  return 6ull * 1024 * 1024 * 1024;   // unknown → assume big
-    }
-}
+// MOVED to FamilyTraits::keep_estimate (family_traits.hpp).
+//
+// It could not stay here. Every figure in it was card-blind, and the two that
+// matter most are per-card forks of one master: Anima's DiT is 2441 MiB where
+// there are fp8 tensor cores and 4016 MiB where there are not, and LTX's Gemma
+// is 8900 MiB packed NVFP4 against 24576 MiB dequantised on Ada. A constexpr
+// switch on ModelFamily alone has nowhere to put the card, so it was wrong on
+// one side or the other for every mixed fleet. It also carried a hardcoded
+// 4000 MiB for Z-Image's Qwen3 against a measured 1319 in the same build.
+//
+// The replacement takes a GpuClass and lives beside the family's other facts,
+// so a family cannot be added while forgetting this one.
 
 }  // namespace vram_coeff
 

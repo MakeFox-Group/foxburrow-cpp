@@ -486,8 +486,10 @@ void LtxConnectorImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
         // Pre-Blackwell only: no fp4 tensor cores, so unpack to bf16 and use the
         // ordinary GEMM.
         if (e && se && se2 && e->dtype == "U8") {
-            const int64_t out_dim = static_cast<int64_t>(e->shape[0]);
-            const int64_t in_dim  = static_cast<int64_t>(e->shape[1]) * 2;
+            // No out_dim here on purpose: the scale is passed WHOLE (see below),
+            // so the row count is never needed. It used to be read for a narrow()
+            // that turned out to be wrong.
+            const int64_t in_dim = static_cast<int64_t>(e->shape[1]) * 2;
             auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
             // Scale rows are padded up to a multiple of 128 in this checkpoint;
             // the dequant wants exactly out_dim rows.
@@ -882,8 +884,10 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
         // Pre-Blackwell only: no fp4 tensor cores, so unpack to bf16 and use the
         // ordinary GEMM.
         if (e && se && se2 && e->dtype == "U8") {
-            const int64_t out_dim = static_cast<int64_t>(e->shape[0]);
-            const int64_t in_dim  = static_cast<int64_t>(e->shape[1]) * 2;
+            // No out_dim here on purpose: the scale is passed WHOLE (see below),
+            // so the row count is never needed. It used to be read for a narrow()
+            // that turned out to be wrong.
+            const int64_t in_dim = static_cast<int64_t>(e->shape[1]) * 2;
             auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
             // Scale rows are padded up to a multiple of 128 in this checkpoint;
             // the dequant wants exactly out_dim rows.

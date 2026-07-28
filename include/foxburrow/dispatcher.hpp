@@ -19,6 +19,7 @@
 #include <torch/torch.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -362,6 +363,18 @@ private:
         // INVARIANT: mutated ONLY on this worker's runner thread
         // (ensure_pipeline). Other threads must NOT touch this map.
         std::unordered_map<std::string, std::unique_ptr<SDXLPipeline>> sdxl_pipelines;
+
+        // Last time each checkpoint's pipeline was the ACTIVE one, so the
+        // model-switch shed can drop the COLDEST first instead of everything.
+        // Same threading invariant as sdxl_pipelines: runner thread only.
+        std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+            sdxl_pipeline_last_used;
+
+        // Same idea one level up: when each FAMILY was last active, so a
+        // cross-family switch tears down least-recently-used first and only as
+        // far as it must. Runner thread only.
+        std::map<ModelFamily, std::chrono::steady_clock::time_point>
+            pipeline_family_last_used;
 
         // Checkpoints whose FileCache entry was evicted while this worker held
         // their SDXL pipeline. The eviction callback runs on an unrelated

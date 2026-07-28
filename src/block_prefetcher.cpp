@@ -251,8 +251,9 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
         auto entry = file_->get(*mapped);
         if (!entry) continue;
         const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
-        const bool same_dtype =
-            safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type();
+        // No same-dtype special case any more: materialize_ready() handles the
+        // convert and the same-dtype case identically, so the dtype comparison
+        // that used to branch here has no reader.
         // Default path: source from our malloc'd, dest-dtype cache tensor
         // (materialize_ready) for BOTH convert and same-dtype, so the block
         // weights live in our LRU-controlled RAM (raw file never retained) and

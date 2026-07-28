@@ -928,36 +928,82 @@ Pipeline* ensure_pipeline(WorkerT* w,
     // "545 MiB resident" and cudaMemGetInfo says "9 GiB free."
     if (w->current_family != ModelFamily::Unknown
         && w->current_family != family) {
-        for (auto pit = w->pipelines.begin(); pit != w->pipelines.end();) {
-            if (pit->first != family) {
-                spdlog::warn("worker[{}]: family switch {} → {}; "
-                             "destroying prior {} pipeline to release "
-                             "tensor state",
-                             w->index,
-                             family_to_string(w->current_family),
-                             family_to_string(family),
-                             family_to_string(pit->first));
-                pit = w->pipelines.erase(pit);
-            } else {
-                ++pit;
-            }
+        // DEMAND-DRIVEN cross-family teardown.
+        //
+        // This used to destroy EVERY other family's pipeline on every switch, so
+        // one LTX job wiped all the SDXL components off the card and vice versa —
+        // residency was a function of the last job's family, not of card size. On
+        // 12 GiB that is mostly unavoidable (LTX's Gemma alone is 8.9 GiB), but on
+        // 24-32 GiB SDXL + Anima + LTX genuinely co-reside, and tearing them down
+        // means reloading tens of GiB for room that was never needed.
+        //
+        // Now: keep other-family pipelines while the card has room for the
+        // incoming family, and drop LEAST-RECENTLY-USED first only until it fits.
+        // The orphan-tensor-state problem the original teardown solved is
+        // unchanged — a dropped pipeline still releases its retained buffers; we
+        // simply stop dropping pipelines nobody is short of memory for.
+        w->pipeline_family_last_used[family] = std::chrono::steady_clock::now();
+        const std::size_t need = vram_coeff::family_resident_estimate_bytes(family);
+
+        auto room = [&]() -> std::size_t {
+            return w->vram ? w->vram->available_bytes() : 0;
+        };
+        auto have_room = [&]() { return w->vram && room() >= need; };
+
+        // Candidates: every OTHER family's pipeline plus, as one unit, the SDXL
+        // map (only when switching away from SDXL). Coldest first.
+        struct Cand { std::chrono::steady_clock::time_point when; ModelFamily fam; bool sdxl_map; };
+        std::vector<Cand> cold;
+        for (auto& [fam, p] : w->pipelines) {
+            if (fam == family || !p) continue;
+            auto it = w->pipeline_family_last_used.find(fam);
+            cold.push_back({it != w->pipeline_family_last_used.end()
+                                ? it->second : std::chrono::steady_clock::time_point{},
+                            fam, false});
         }
-        // SDXL pipelines live in a separate `sdxl_pipelines` map. When
-        // switching AWAY from SDXL, drop those too — they retain a
-        // ComponentManager + active component handles that pin VRAM
-        // the new family will need.
         if (family != ModelFamily::SDXL && !w->sdxl_pipelines.empty()) {
-            spdlog::warn("worker[{}]: family switch {} → {}; "
-                         "destroying {} SDXL pipeline(s) to release "
-                         "tensor state",
-                         w->index,
-                         family_to_string(w->current_family),
-                         family_to_string(family),
-                         w->sdxl_pipelines.size());
-            w->sdxl_pipelines.clear();
+            auto it = w->pipeline_family_last_used.find(ModelFamily::SDXL);
+            cold.push_back({it != w->pipeline_family_last_used.end()
+                                ? it->second : std::chrono::steady_clock::time_point{},
+                            ModelFamily::SDXL, true});
         }
-        c10::cuda::CUDAGuard g(w->device);
-        c10::cuda::CUDACachingAllocator::emptyCache();
+        std::sort(cold.begin(), cold.end(),
+                  [](const Cand& a, const Cand& b) { return a.when < b.when; });
+
+        bool freed_any = false;
+        for (const auto& c : cold) {
+            if (have_room()) {
+                spdlog::debug("worker[{}]: family switch {} → {}; KEEPING {} "
+                              "({:.0f} MiB free covers the {:.0f} MiB it needs)",
+                              w->index, family_to_string(w->current_family),
+                              family_to_string(family), family_to_string(c.fam),
+                              room() / (1024.0 * 1024.0), need / (1024.0 * 1024.0));
+                break;   // sorted coldest-first: if this one stays, the warmer ones do too
+            }
+            if (c.sdxl_map) {
+                spdlog::info("worker[{}]: family switch {} → {}; releasing {} SDXL "
+                             "pipeline(s) ({:.0f} MiB free < {:.0f} MiB needed)",
+                             w->index, family_to_string(w->current_family),
+                             family_to_string(family), w->sdxl_pipelines.size(),
+                             room() / (1024.0 * 1024.0), need / (1024.0 * 1024.0));
+                w->sdxl_pipelines.clear();
+                w->sdxl_pipeline_last_used.clear();
+            } else {
+                spdlog::info("worker[{}]: family switch {} → {}; releasing prior {} "
+                             "pipeline ({:.0f} MiB free < {:.0f} MiB needed)",
+                             w->index, family_to_string(w->current_family),
+                             family_to_string(family), family_to_string(c.fam),
+                             room() / (1024.0 * 1024.0), need / (1024.0 * 1024.0));
+                w->pipelines.erase(c.fam);
+            }
+            freed_any = true;
+        }
+        // emptyCache only when something was actually released — it is a global
+        // allocator operation and pointless if we kept everything.
+        if (freed_any) {
+            c10::cuda::CUDAGuard g(w->device);
+            c10::cuda::CUDACachingAllocator::emptyCache();
+        }
     }
     // Track the new family BEFORE the SDXL early-return below.
     // Otherwise the *next* family-switch comparison reads a stale
@@ -986,31 +1032,74 @@ Pipeline* ensure_pipeline(WorkerT* w,
                     spdlog::info("worker[{}]: dropping evicted SDXL pipeline '{}' "
                                  "(deferred from FileCache eviction)", w->index, stem);
                     w->sdxl_pipelines.erase(dit);
+                    w->sdxl_pipeline_last_used.erase(stem);   // keep recency in step
                 }
             }
         }
 
-        // Bound the per-worker SDXL pipeline hoard. This map is keyed by
-        // checkpoint and only cleared on a FAMILY switch — so a card that
-        // cycles through SDXL checkpoints accumulates one pipeline PER MODEL,
-        // and each pipeline's ComponentManager strong-holds that model's
-        // CLIP/UNet/VAE (use_count>1). The registry's stale-eviction then
-        // DECLINES to free them ("freed 0.0 MiB") and the card fills until it
-        // OOMs. Shed every OTHER-model pipeline whose components are NOT
-        // currently pinned (no in-flight stage is using them): destroying it
-        // releases the strong refs so the components fall to use_count==1 —
-        // still warm in the content caches, but now actually evictable. A
-        // pinned pipeline (a concurrent stage holds it) is left; it sheds on a
-        // later prepare once unpinned. Safe here: runner thread, between stages.
-        for (auto pit = w->sdxl_pipelines.begin(); pit != w->sdxl_pipelines.end();) {
-            if (pit->first != checkpoint_label
-                && pit->second && !pit->second->manager().any_component_pinned()) {
+        // Bound the per-worker SDXL pipeline hoard — DEMAND-DRIVEN.
+        //
+        // This map is keyed by checkpoint and only cleared on a FAMILY switch, so
+        // a card cycling through SDXL checkpoints accumulates one pipeline PER
+        // MODEL, and each pipeline's ComponentManager strong-holds that model's
+        // CLIP/UNet/VAE (use_count>1). The registry's stale-eviction then DECLINES
+        // to free them ("freed 0.0 MiB") and the card fills until it OOMs.
+        // Destroying a pipeline releases the strong refs so its components fall to
+        // use_count==1 — still warm in the content caches, but now evictable.
+        //
+        // This USED TO shed every other-model pipeline on every prepare, which
+        // fixed the OOM but made residency independent of card size: a 22.5 GiB
+        // 3090 Ti held exactly ONE 6.7 GiB model set and reloaded the whole set on
+        // every switch. Measured on Maltose: 702 unloads against 1 real eviction,
+        // ~4 LOAD_* stages per job, and 16-22% of busy time spent loading weights
+        // that were already on the card a moment earlier.
+        //
+        // Now: keep other-model pipelines while the card has room, and shed only
+        // as much as the incoming model actually needs — COLDEST FIRST. On a 12 GiB
+        // card two sets genuinely do not fit, so this still sheds one per switch
+        // and behaves exactly as before. On 16/24 GiB it keeps 2-3 models warm.
+        // A pinned pipeline (a concurrent stage holds it) is never shed; it sheds
+        // on a later prepare once unpinned. Safe here: runner thread, between stages.
+        w->sdxl_pipeline_last_used[checkpoint_label] = std::chrono::steady_clock::now();
+        {
+            // What the incoming set will make resident. Deliberately the DECLARED
+            // size, not a measured one — this runs before the load, and
+            // over-estimating only costs us an extra shed.
+            constexpr std::size_t kSetBytes =
+                ComponentSizes::unet_bytes + ComponentSizes::clip_g_bytes
+              + ComponentSizes::clip_l_bytes + ComponentSizes::vae_bytes_fp32;
+
+            // Sheddable = every OTHER-model pipeline with nothing pinned, coldest
+            // first. Unknown last-used sorts oldest so a stale entry goes first.
+            std::vector<std::pair<std::chrono::steady_clock::time_point, std::string>> cold;
+            for (auto& [stem, pipe] : w->sdxl_pipelines) {
+                if (stem == checkpoint_label) continue;
+                if (!pipe || pipe->manager().any_component_pinned()) continue;
+                auto it = w->sdxl_pipeline_last_used.find(stem);
+                cold.emplace_back(it != w->sdxl_pipeline_last_used.end()
+                                      ? it->second
+                                      : std::chrono::steady_clock::time_point{},
+                                  stem);
+            }
+            std::sort(cold.begin(), cold.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+
+            for (const auto& [when, stem] : cold) {
+                (void)when;
+                const std::size_t avail = w->vram ? w->vram->available_bytes() : 0;
+                if (w->vram && avail >= kSetBytes) {
+                    spdlog::debug("worker[{}]: keeping idle SDXL pipeline '{}' — "
+                                  "{:.0f} MiB available covers the incoming {:.0f} MiB set",
+                                  w->index, stem, avail / (1024.0 * 1024.0),
+                                  kSetBytes / (1024.0 * 1024.0));
+                    break;   // sorted coldest-first: if this one can stay, so can the rest
+                }
                 spdlog::info("worker[{}]: shedding idle SDXL pipeline '{}' "
-                             "(model-switch; releasing component VRAM)",
-                             w->index, pit->first);
-                pit = w->sdxl_pipelines.erase(pit);
-            } else {
-                ++pit;
+                             "(model-switch; {:.0f} MiB available < {:.0f} MiB needed)",
+                             w->index, stem, avail / (1024.0 * 1024.0),
+                             kSetBytes / (1024.0 * 1024.0));
+                w->sdxl_pipelines.erase(stem);
+                w->sdxl_pipeline_last_used.erase(stem);
             }
         }
 

@@ -11,13 +11,16 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <cuda_runtime.h>
+#include <nvml.h>          // per-process attribution for reanchor (device_foreign_bytes)
 #include <spdlog/spdlog.h>
+#include <unistd.h>        // getpid — "is this allocation ours?"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace foxburrow {
 
@@ -138,6 +141,54 @@ std::size_t device_free_phys(torch::Device dev) {
         if (cudaMemGetInfo(&f, &t) != cudaSuccess) return 0;
         return f;
     } catch (...) { return 0; }
+}
+
+// Bytes held on `dev` by processes OTHER than us, via NVML's per-process
+// accounting. Returns kForeignUnknown when NVML can't answer.
+//
+// This exists because cudaMemGetInfo cannot ATTRIBUTE. "card_total − free" folds
+// our CUDA context, our cuBLAS/cuDNN handle scratch, our TensorRT scratch AND any
+// co-tenant into one number, so the old reanchor heuristic (budget = free + pool,
+// where pool is only the caching allocator) charged our own off-pool allocations
+// to a phantom co-tenant. Observed on Maltose: 40,183 re-anchors, budgets swinging
+// 15,210..22,330 MiB on one card, because TRT scratch appears and disappears
+// around every upscale job. NVML tells us which bytes are actually someone else's.
+//
+// Handle is resolved by PCI BUS ID, not index: NVML's enumeration order is not
+// CUDA's, and keying by index silently reads a different card.
+constexpr std::size_t kForeignUnknown = static_cast<std::size_t>(-1);
+std::size_t device_foreign_bytes(torch::Device dev) {
+    if (!dev.is_cuda()) return kForeignUnknown;
+    char bus[64] = {0};
+    if (cudaDeviceGetPCIBusId(bus, sizeof(bus) - 1, dev.index()) != cudaSuccess)
+        return kForeignUnknown;
+    nvmlDevice_t nd{};
+    if (nvmlDeviceGetHandleByPciBusId_v2(bus, &nd) != NVML_SUCCESS)
+        return kForeignUnknown;
+
+    unsigned int count = 0;
+    // First call with count=0 asks for the required size. INSUFFICIENT_SIZE is the
+    // expected answer when processes exist; SUCCESS with 0 means genuinely none.
+    nvmlReturn_t r = nvmlDeviceGetComputeRunningProcesses_v3(nd, &count, nullptr);
+    if (r == NVML_SUCCESS && count == 0) return 0;
+    if (r != NVML_ERROR_INSUFFICIENT_SIZE) return kForeignUnknown;
+
+    std::vector<nvmlProcessInfo_t> procs(count + 8);
+    count = static_cast<unsigned int>(procs.size());
+    if (nvmlDeviceGetComputeRunningProcesses_v3(nd, &count, procs.data()) != NVML_SUCCESS)
+        return kForeignUnknown;
+
+    const unsigned int self = static_cast<unsigned int>(::getpid());
+    std::size_t foreign = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        if (procs[i].pid == self) continue;
+        // NVML reports NOT_SUPPORTED as a sentinel in usedGpuMemory; treat as 0
+        // rather than letting it wrap into a colossal foreign figure.
+        const auto used = procs[i].usedGpuMemory;
+        if (used == static_cast<unsigned long long>(-1)) continue;
+        foreign += static_cast<std::size_t>(used);
+    }
+    return foreign;
 }
 
 }  // namespace
@@ -1108,6 +1159,10 @@ void VRAMRegistry::set_budget(std::size_t free_post_bytes,
                       ? (free_post_bytes - safety_margin_bytes) : 0;
         safety_margin_bytes_ = safety_margin_bytes;   // remembered for reanchor_budget()
         if (total > 0) card_total_ = total;           // physical-floor denominator anchor
+        // FIRST call only: this is the quiescent free_post reanchor() recomputes
+        // from. Later calls come FROM reanchor() itself, so overwriting here would
+        // let the anchor drift with whatever it just computed.
+        if (budget_anchor0_ == 0) budget_anchor0_ = free_post_bytes;
     }
     // Seed the telemetry cache so the scheduler's first-pass ranking has a value
     // before the first admission refreshes it. The admission gate always re-reads.
@@ -1170,6 +1225,7 @@ void VRAMRegistry::set_offpool_constant(std::size_t offpool_bytes) {
     const std::size_t total = total_vram();
     std::unique_lock lk(mu_);
     offpool0_ = offpool_bytes;
+    offpool_startup_ = offpool_bytes;   // immutable baseline for reanchor()
     if (total > 0) card_total_ = total;
     spdlog::info("[{}] vram-registry: off-pool constant = {:.0f} MiB "
                  "(CUDA context + warmed cuBLAS/cuDNN handle scratch); "
@@ -1189,22 +1245,29 @@ void VRAMRegistry::reanchor_budget() {
     std::size_t safety;
     { std::shared_lock lk(mu_); safety = safety_margin_bytes_; }
 
-    // Add back OUR OWN reserved pool. free_now is what the driver reports free,
-    // which excludes everything WE have already allocated — so anchoring to it
-    // directly would set budget < our current usage and shrink again on every
-    // call (a death spiral that made this function unsafe to wire up).
+    // Recompute FROM the quiescent startup anchor, subtracting only what NVML
+    // says another process actually holds.
     //
+    // The old form was `anchor = free_now + our_pool`, justified by
     //   card_total − free_now = our_pool + our_ctx + foreign
-    //   budget should be     = card_total − our_ctx − foreign − safety
-    //                        = free_now + our_pool − safety
+    // which is only true if our_pool captures everything WE allocated. It does
+    // not: `pool` is CUDACachingAllocator::reserved_bytes, so our TensorRT
+    // scratch, cuDNN workspace and context growth are invisible to it and got
+    // charged to "foreign". Every upscale job therefore looked like a co-tenant
+    // arriving and departing, and the budget chased it — 40,183 re-anchors, one
+    // card swinging 15,210..22,330 MiB, admission evicting to fit a budget that
+    // had shrunk around memory we ourselves were using.
     //
-    // So free_now + pool is invariant to our own allocation and moves ONLY when
-    // a foreign process (Plex, a game, another CUDA app) takes or releases VRAM.
-    // That is what makes this safe to call on a timer, and it is what gives
-    // dynamic co-tenant tolerance: the co-tenant grows and our budget shrinks,
-    // it exits and we expand back — with no restart and no configured reserve.
-    const std::size_t pool = device_pool_live_bytes(device_).pool;
-    const std::size_t anchor = free_now + pool;
+    // budget_anchor0_ is free_post on a quiescent card: our context already
+    // excluded, no co-tenant present. Subtracting attributed foreign bytes from
+    // THAT is stable under our own allocation by construction.
+    const std::size_t foreign = device_foreign_bytes(device_);
+    if (foreign == kForeignUnknown) return;   // no attribution → leave the anchor alone
+    std::size_t base;
+    { std::shared_lock lk(mu_); base = budget_anchor0_; }
+    if (base == 0) return;                    // set_budget hasn't run yet
+    const std::size_t anchor = (base > foreign) ? (base - foreign) : 0;
+    if (anchor == 0) return;                  // co-tenant ate the card; don't zero the budget
 
     // Hysteresis. This is safe to call on a timer, but set_budget also pushes a
     // new allocator memory fraction, so re-anchoring on every few-MiB jitter
@@ -1221,33 +1284,26 @@ void VRAMRegistry::reanchor_budget() {
     // set_budget takes its own unique_lock — call it with NO lock held.
     set_budget(anchor, safety);   // recomputes budget + fence + card_total_ + drv_free seed
 
-    // RE-DERIVE THE OFF-POOL ANCHOR TOO, or the foreign tenant is charged twice.
-    // The new budget already excludes it (anchor = free_now + pool means
-    // budget = card_total − our_offpool − foreign − safety), but available_bytes()
-    // independently subtracts off_ledger = off_pool_now − offpool0_, and offpool0_
-    // was measured ONCE at startup, before the co-tenant existed. With
-    // our_offpool ≈ offpool0_ that leaves off_ledger ≈ foreign, so a 4 GiB
-    // co-tenant removed ~8 GiB of admissible headroom and pushed stages onto the
-    // eviction ladder (or, on the SDXL last-resort path, into evicting warm
-    // same-model components) for room that was never actually missing.
+    // Charge the co-tenant exactly ONCE. The budget above already excludes it, but
+    // available_bytes() independently subtracts
+    //     off_ledger = (card_total − drv_free) − pool − offpool0_
+    // and with offpool0_ frozen at its startup value that difference contains the
+    // co-tenant too — so a 4 GiB tenant would remove ~8 GiB of admissible headroom
+    // and push stages onto the eviction ladder for room that was never missing.
     //
-    // Anchoring offpool0_ to the same instant makes off_ledger mean "off-pool
-    // GROWTH since the re-anchor", which is exactly what the Honest-Floor math
-    // wants, and keeps foreign subtracted exactly once — by the budget.
+    // Adding foreign to the STARTUP off-pool baseline (not to whatever is off-pool
+    // right now, which was the old bug — that folded our own TRT scratch in and
+    // made it permanent) leaves off_ledger meaning "OUR off-pool growth since
+    // startup", which is exactly what the Honest-Floor math wants.
     {
-        std::size_t total_now;
-        { std::shared_lock lk(mu_); total_now = card_total_; }
-        if (total_now > anchor) {
-            const std::size_t offpool_now = total_now - anchor;
-            std::unique_lock lk(mu_);
-            offpool0_ = offpool_now;
-        }
+        std::unique_lock lk(mu_);
+        offpool0_ = offpool_startup_ + foreign;
     }
     spdlog::info("[{}] vram-registry: budget RE-ANCHORED to {:.0f} MiB "
-                 "(driver-free {:.0f} + our pool {:.0f}, safety {:.0f}) — "
-                 "foreign arrive/depart reconciliation",
+                 "(startup anchor {:.0f} − foreign {:.0f}, safety {:.0f}) — "
+                 "co-tenant arrive/depart reconciliation",
                  device_.str(), anchor / (1024.0 * 1024.0),
-                 free_now / (1024.0 * 1024.0), pool / (1024.0 * 1024.0),
+                 base / (1024.0 * 1024.0), foreign / (1024.0 * 1024.0),
                  safety / (1024.0 * 1024.0));
 }
 

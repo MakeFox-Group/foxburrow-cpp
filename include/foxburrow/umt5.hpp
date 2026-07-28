@@ -143,8 +143,12 @@ TORCH_MODULE(T5LayerNorm);
 struct T5RelativeBiasImpl : torch::nn::Cloneable<T5RelativeBiasImpl> {
     T5RelativeBiasImpl(int64_t num_buckets, int64_t num_heads,
                        bool bidirectional = true, int64_t max_distance = 128)
+        // Order MATCHES the declaration order below (num_buckets_, num_heads_,
+        // max_distance_, bidirectional_) — members initialise in declaration
+        // order regardless of what this list says, so a mismatch is a footgun
+        // waiting for the day one initialiser reads another member.
         : num_buckets_(num_buckets), num_heads_(num_heads),
-          bidirectional_(bidirectional), max_distance_(max_distance)
+          max_distance_(max_distance), bidirectional_(bidirectional)
     {
         T5RelativeBiasImpl::reset();
     }

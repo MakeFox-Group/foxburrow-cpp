@@ -63,10 +63,14 @@ double card_pcie_gbps(int gpu_index) {
     return gbps > 0.05 ? gbps : kPcieGbps;
 }
 
+// `target` and `source_label` are UNNAMED: both went dead when the cross-NUMA
+// derate was removed (see the note further down). Kept in the signature so the
+// call sites don't all have to change, and because a future locality model would
+// want exactly these two again.
 double transfer_ms(int source_gpu, int target_gpu,
                    std::size_t bytes,
-                   const Gpu& target,
-                   const std::string& source_label = {})
+                   const Gpu& /*target*/,
+                   const std::string& /*source_label*/ = {})
 {
     if (bytes == 0) return 0.0;
     const double gb = bytes / (1024.0 * 1024.0 * 1024.0);

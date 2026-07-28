@@ -610,6 +610,11 @@ private:
     // available_bytes() in the .cpp for the off_ledger fold + max() form.
     std::size_t     card_total_ = 0;   // physical card size; cached once at startup
     std::size_t     offpool0_   = 0;   // ctx + warmed handle scratch, measured at startup
+    // Startup values, kept so reanchor() can recompute FROM the quiescent anchor
+    // instead of from whatever happens to be free at the moment it fires. Both are
+    // written once (set_offpool_constant / first set_budget) and never move.
+    std::size_t     offpool_startup_ = 0;   // offpool0_ as first measured
+    std::size_t     budget_anchor0_  = 0;   // free_post at first set_budget (pre-safety)
     // TRAPPED bytes: caching-allocator memory that is free-but-unusable — the free
     // remainder of PARTIALLY-allocated default-pool segments. A segment only returns
     // to the driver when it is 100% free, so one live tensor strands the rest of its

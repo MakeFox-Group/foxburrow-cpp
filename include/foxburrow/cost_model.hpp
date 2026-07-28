@@ -255,6 +255,30 @@ inline constexpr std::size_t kFlux2DitReserveBytes  = 3400ull * 1024 * 1024; // 
 // below 2048² even though the denoise fits there once Qwen is evicted.
 inline constexpr std::size_t kAnimaStackReserveBytes = 5000ull * 1024 * 1024; // DiT+VAE kept during DiT-sample
 
+// Roughly what ONE model of `fam` makes resident once loaded — the figure the
+// dispatcher uses to decide whether a card can afford to KEEP another family's
+// pipeline rather than tearing it down on every switch. Deliberately the declared
+// (slightly generous) size: this is consulted BEFORE the load, and over-estimating
+// only costs one extra teardown, whereas under-estimating risks an OOM.
+//
+// Cross-family co-residency is the point. On a 12 GiB card almost nothing shares,
+// and these numbers make that fall out naturally. On 24-32 GiB, SDXL + Anima + LTX
+// genuinely fit together and the card should hold them instead of thrashing.
+inline constexpr std::size_t family_resident_estimate_bytes(ModelFamily fam) {
+    switch (fam) {
+        // UNet + CLIP-G + CLIP-L + fp32 VAE (mirrors ComponentSizes).
+        case ModelFamily::SDXL:   return (5100ull + 1400 + 250 + 340) * 1024 * 1024;
+        case ModelFamily::SD15:   return (1700ull +  250 + 340)       * 1024 * 1024;
+        case ModelFamily::Anima:  return kAnimaStackReserveBytes;
+        case ModelFamily::ZImage: return kZImageDitReserveBytes + 4000ull * 1024 * 1024; // DiT + Qwen3
+        case ModelFamily::Flux2:  return kFlux2DitReserveBytes  + 4000ull * 1024 * 1024; // DiT + text enc
+        // Gemma dominates and does NOT stream; the DiT does.
+        case ModelFamily::LTX:    return kLtxGemmaBytesNvfp4 + kLtxDitBytes;
+        case ModelFamily::Wan:    return kWanDitBytesFp8 + kWanUmT5Bytes;
+        default:                  return 6ull * 1024 * 1024 * 1024;   // unknown → assume big
+    }
+}
+
 }  // namespace vram_coeff
 
 // Canonical key for caching measurements / formula results. Each Stage

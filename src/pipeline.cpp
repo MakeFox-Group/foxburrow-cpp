@@ -2522,6 +2522,18 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     out.neg_sequence = neg.sequence.detach().cpu();
     out.neg_pooled   = neg.pooled.detach().cpu();
     out.neg_chunks   = neg.num_chunks;
+    // Release our HANDLES on the text encoders -- not the modules. They stay
+    // resident in the content-addressed cache, so the next encode is a hit; what
+    // changes is that they become genuinely evictable.
+    //
+    // The policy below is unchanged and correct. What was missing is that it
+    // could not be carried out: holding a strong member made the cache's unload
+    // hook see use_count() > 1 and DECLINE, so "lazily evict if and only if
+    // there's a deficit" silently meant "never evict", and the deficit turned
+    // into a placement DEFER instead. The last use of clip_l/clip_g is
+    // align_chunk_counts above, so this is the correct point to let go.
+    mgr_.release_clip_handles();
+
     // Don't unconditionally unload CLIPs here. EXPECTATIONS §3 / §5(2)
     // says "Maximise model residency. Models stay loaded until something
     // else needs the space." The next stage's `ensure_vram_for_stage`

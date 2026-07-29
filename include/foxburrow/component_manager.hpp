@@ -125,6 +125,25 @@ public:
 
     // Destroy the module (releases VRAM). Idempotent. Unregisters from the
     // VRAMRegistry. Also called by the registry's eviction hook.
+    // Drop THIS manager's handles on the text encoders WITHOUT asking the cache
+    // to drop the modules. The distinction is the whole fix.
+    //
+    // encode_prompts_only() deliberately does not unload CLIP after encoding --
+    // "models stay loaded until something else needs the space", and the next
+    // stage's ensure_vram_for_stage is supposed to evict them lazily if and only
+    // if there is a deficit. That policy is right and it never worked: this
+    // manager kept a strong member, so ComponentModuleCache's unload hook saw
+    // use_count() > 1 and DECLINED every time. Measured in production: 113
+    // declines, 100 % the clip_l+clip_g pair, each producing a placement DEFER
+    // whose deficit was ~exactly the 1567 MiB it had just been refused.
+    //
+    // Releasing the handle leaves the module resident (the cache still holds it,
+    // so the next encode is a hit) but makes it genuinely EVICTABLE, which is
+    // what the lazy-eviction policy assumed all along. In-flight safety is
+    // unaffected: hold_pin on the live VRAMReservation is what protects a
+    // component during a forward, and that is the correct guard.
+    void release_clip_handles();
+
     void unload_clip_l();
     void unload_clip_g();
     void unload_unet();

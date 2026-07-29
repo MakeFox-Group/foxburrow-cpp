@@ -605,6 +605,16 @@ AutoencoderKL ComponentManager::get_vae() {
     return handle.model;
 }
 
+void ComponentManager::release_clip_handles() {
+    // Handles only -- no cache drop. See the header for why.
+    clip_l_        = CLIPLEncoder(nullptr);
+    clip_g_        = CLIPGEncoder(nullptr);
+    clip_l_loaded_ = false;
+    clip_g_loaded_ = false;
+    tok_clip_l_    = VRAMRegistry::kInvalidToken;
+    tok_clip_g_    = VRAMRegistry::kInvalidToken;
+}
+
 void ComponentManager::unload_clip_l() {
     if (!clip_l_loaded_) return;
     // CLIP is content-shared (ComponentModuleCache). Release THIS pipeline's handle,

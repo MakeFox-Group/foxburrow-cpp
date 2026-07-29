@@ -607,12 +607,21 @@ AutoencoderKL ComponentManager::get_vae() {
 
 void ComponentManager::release_clip_handles() {
     // Handles only -- no cache drop. See the header for why.
+    //
+    // The MODULE reference is what has to go: it is the use_count() > 1 the
+    // cache's unload hook trips on. Clearing the loaded flags forces the next
+    // get_clip_*() to re-acquire (a cache hit while still resident).
+    //
+    // The TOKENS are deliberately kept. any_component_pinned() reads them to
+    // decide whether the dispatcher may shed this pipeline, and a live stage's
+    // reservation pins by token -- so zeroing them here would make a pipeline
+    // with pinned components look unpinned for the rest of the stage. A stale
+    // token is harmless: is_pinned() looks the entry up and returns false once
+    // it is gone. The next load overwrites them.
     clip_l_        = CLIPLEncoder(nullptr);
     clip_g_        = CLIPGEncoder(nullptr);
     clip_l_loaded_ = false;
     clip_g_loaded_ = false;
-    tok_clip_l_    = VRAMRegistry::kInvalidToken;
-    tok_clip_g_    = VRAMRegistry::kInvalidToken;
 }
 
 void ComponentManager::unload_clip_l() {

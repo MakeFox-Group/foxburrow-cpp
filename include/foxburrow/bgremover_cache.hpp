@@ -1,7 +1,6 @@
 #pragma once
 
 #include "foxburrow/birefnet.hpp"
-#include "foxburrow/device_module_cache.hpp"
 #include "foxburrow/vram_registry.hpp"
 
 #include <torch/torch.h>

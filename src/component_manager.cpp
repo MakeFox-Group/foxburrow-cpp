@@ -618,6 +618,26 @@ void ComponentManager::release_clip_handles() {
     // with pinned components look unpinned for the rest of the stage. A stale
     // token is harmless: is_pinned() looks the entry up and returns false once
     // it is gone. The next load overwrites them.
+    // Drop the at-output LoRA factors FIRST, while the modules are still
+    // reachable. They were applied for the encode that just finished and are
+    // not wanted again -- the next encode calls clear_loras and re-applies its
+    // own set regardless, so this costs nothing.
+    //
+    // Doing it here is what keeps the two ledgers honest. The LoRA entry's
+    // unload hook is guarded by clip_l_loaded_/clip_g_loaded_, which this
+    // function clears; so once the handles are gone the hook can no longer
+    // reach the factors (correctly -- the holders are null and calling through
+    // them would crash), and it would zero lora_slot_bytes_ while ~125 MiB of
+    // factors were still physically resident on the cached module. Admission
+    // would not be fooled, since it reads physical truth rather than the
+    // registry sum, but eviction targeting would be.
+    if (clip_l_loaded_ && clip_l_) foxburrow::clear_loras(*clip_l_);
+    if (clip_g_loaded_ && clip_g_) foxburrow::clear_loras(*clip_g_);
+    // Zero the CLIP slot only. The UNet slot may still carry factors for a
+    // denoise that has not run yet, and register_lora_residency forgets the
+    // shared entry only when BOTH slots are empty.
+    register_lora_residency(LoraSlot::Clip, 0);
+
     clip_l_        = CLIPLEncoder(nullptr);
     clip_g_        = CLIPGEncoder(nullptr);
     clip_l_loaded_ = false;

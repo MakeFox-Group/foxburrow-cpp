@@ -4,6 +4,7 @@
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/gpu_class.hpp"   // /vram: per-card capability class
+#include "foxburrow/model_cache.hpp"   // /host_cache: [cache-N] pool state
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
@@ -4442,8 +4443,41 @@ void handle_one_request(
                 caches.push_back(emit_cache_t(dispatcher.vae_cache(),
                                               "vae_cache", "file", "vae_standalone"));
 
+                // The [cache-N] pools. Reported ALONGSIDE the legacy caches
+                // rather than instead of them, because during the migration
+                // both are live and the interesting question is which layer a
+                // model's bytes are actually in. Pool isolation -- heavy
+                // traffic in one family leaving another's masters warm -- is
+                // not provable without this, and the plan gates the deploy on
+                // proving it.
+                nlohmann::json pools = nlohmann::json::array();
+                if (foxburrow::ModelCache::initialised()) {
+                    for (auto* p : foxburrow::ModelCache::system().pools()) {
+                        nlohmann::json j;
+                        j["id"]             = p->id();
+                        j["forever"]        = p->forever();
+                        j["resident_bytes"] = p->resident_bytes();
+                        j["max_bytes"]      = p->max_bytes();
+                        j["entry_count"]    = p->entry_count();
+                        nlohmann::json ents = nlohmann::json::array();
+                        for (const auto& e : p->entries()) {
+                            ents.push_back({
+                                {"key",          e.key.short_hex()},
+                                {"type",         e.type},
+                                {"label",        e.key.ref.label},
+                                {"bytes",        e.bytes},
+                                {"idle_s",       e.idle_s},
+                                {"lru_position", e.lru_position},
+                            });
+                        }
+                        j["entries"] = std::move(ents);
+                        pools.push_back(std::move(j));
+                    }
+                }
+
                 nlohmann::json out;
                 out["caches"] = std::move(caches);
+                out["pools"]  = std::move(pools);
                 out["loader_gate"] = {
                     {"permits",  foxburrow::model_loader_gate().permits()},
                     {"inflight", foxburrow::model_loader_gate().inflight()},

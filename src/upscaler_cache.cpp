@@ -1,5 +1,9 @@
 #include "foxburrow/upscaler_cache.hpp"
 
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/model_cache.hpp"
+#include "foxburrow/vram_registry.hpp"
+
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_ESRGAN timing)
@@ -10,6 +14,73 @@
 #include <set>
 
 namespace foxburrow {
+
+// The upscaler master. One per file, held in the [cache-3] forever pool; the
+// per-card RRDBNet is a DeviceCopy underneath it.
+//
+// host_bytes() is 0 on purpose. The .pth is a pickle, not safetensors, and
+// build_rrdbnet_from_pth reads and discards it -- there is no retained host-side
+// materialisation to budget for. What the pool is really holding here is the
+// IDENTITY plus the device copies hanging off it, which is exactly the thing
+// that was missing: before this there was no host cache for upscalers at all
+// and every cold miss re-read the file.
+class UpscalerModel final : public Model<RRDBNet> {
+public:
+    UpscalerModel(ContentKey key, std::filesystem::path path,
+                  std::string label, bool pinned)
+        : Model<RRDBNet>(std::move(key)),
+          path_(std::move(path)), label_(std::move(label)), pinned_(pinned) {}
+
+    std::size_t host_bytes() const noexcept override { return 0; }
+
+protected:
+    DeviceCopy materialise(Gpu& g) override {
+        const torch::Device dev = g.device();
+        // Time the cold load as its own LOAD_ESRGAN row so it is not folded
+        // into the ESRGAN stage. No-op outside a stage run (e.g. prewarm).
+        ComponentLoadScope load_scope(StageKind::LOAD_ESRGAN, label_);
+        auto net = std::make_shared<RRDBNet>(build_rrdbnet_from_pth(path_));
+        (*net)->to(dev);
+        (*net)->eval();
+        if (dev.is_cuda()) {
+            (*net)->to(torch::kHalf);
+            for (auto& kv : (*net)->named_parameters()) {
+                if (kv.value().dim() == 4) {
+                    kv.value().set_data(
+                        kv.value().contiguous(at::MemoryFormat::ChannelsLast));
+                }
+            }
+        }
+        const std::size_t footprint = resident_module_bytes(**net, dev);
+
+        DeviceCopy copy(net, footprint);
+        // Register with the per-card ledger so eviction and /vram see it, and
+        // stamp the token onto the copy -- that is what the callers' keep-sets
+        // read. Residency is per-card, so the token belongs to the copy.
+        if (auto* reg = vram_registry_for(dev)) {
+            VRAMRegistry::Entry re;
+            re.family  = "upscaler";
+            re.subkind = "rrdbnet";
+            re.label   = label_;
+            re.pinned  = pinned_;
+            re.bytes   = footprint;
+            re.payload = key().hash;   // content identity, so two requests for the
+                                       // same file share one entry rather than two
+            std::weak_ptr<RRDBNet> weak = net;
+            re.unload  = [weak]() { return weak.expired() || weak.use_count() <= 1; };
+            copy.set_token(reg->register_entry(std::move(re)));
+        }
+        spdlog::info("upscaler: loaded {} on {} (fp16, channels_last, {:.1f} MiB)",
+                     label_, dev.str(), footprint / (1024.0 * 1024.0));
+        return copy;
+    }
+
+private:
+    std::filesystem::path path_;
+    std::string           label_;
+    bool                  pinned_ = false;
+};
+
 
 namespace {
 
@@ -98,48 +169,25 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
     bool is_pinned = false;
     { std::shared_lock lk(meta_mu_); is_pinned = pinned_.count(k) > 0; }
 
-    auto meta = [&]() -> VRAMRegistry::Entry {
-        VRAMRegistry::Entry re;
-        re.family  = "upscaler";
-        re.subkind = "rrdbnet";
-        re.label   = name;
-        re.pinned  = is_pinned;
-        return re;
-    };
+    // The master lives in the [cache-3] forever pool: two files, ~134 MB on disk,
+    // wanted constantly and cheap to hold. Before this it had NO host cache at
+    // all -- build_rrdbnet_from_pth read the .pth from disk on every cold miss.
+    //
+    // The device copy is what the registry tracks, and its token is what the
+    // callers' keep-sets use, so nothing above this line changes.
+    auto& gpu = Gpus::instance().card(device.index());
+    const ContentKey key = ContentKey::of_file(
+        ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name}, path);
 
-    auto load = [&](torch::Device dev, std::size_t& footprint)
-        -> std::shared_ptr<UpscalerSlot>
-    {
-        // Time the cold ESRGAN load as its own LOAD_ESRGAN row so it's not folded
-        // into the ESRGAN stage. No-op outside a stage run (e.g. prewarm); on the
-        // stage thread when the op_esrgan stage loads it.
-        ComponentLoadScope load_scope(StageKind::LOAD_ESRGAN, name);
-        auto slot = std::make_shared<UpscalerSlot>();
-        slot->net = build_rrdbnet_from_pth(path);
-        slot->net->to(dev);
-        slot->net->eval();
-        if (dev.is_cuda()) {
-            slot->net->to(torch::kHalf);
-            for (auto& kv : slot->net->named_parameters()) {
-                if (kv.value().dim() == 4) {
-                    kv.value().set_data(
-                        kv.value().contiguous(at::MemoryFormat::ChannelsLast));
-                }
-            }
-        }
-        footprint = resident_module_bytes(*slot->net, dev);
-        spdlog::info("UpscalerCache: loaded {} on {} (fp16, channels_last, {:.1f} MiB)",
-                     name, dev.str(), footprint / (1024.0 * 1024.0));
-        return slot;
-    };
+    auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
+        key, [&]() -> std::shared_ptr<ModelBase> {
+            return std::make_shared<UpscalerModel>(key, path, name, is_pinned);
+        });
 
-    auto slot_ptr = cache_.get(k, device, meta, load);
-    // Return a COPY with the registry token stamped on, so callers (upscale_op /
-    // sdxl_helpers / op_esrgan) keep their reserve_aux/keep-set wiring working.
-    // (The shared cached instance is never mutated — the token is read off the
-    // template's published Entry.)
-    UpscalerSlot out = *slot_ptr;
-    out.registry_token = cache_.token_of(k);
+    UpscalerSlot out;
+    auto& copy = master->on(gpu);
+    out.net            = copy.as<RRDBNet>();
+    out.registry_token = copy.token();
     return out;
 }
 
@@ -153,9 +201,13 @@ void UpscalerCache::pin_model(const std::string& name, torch::Device device) {
         std::unique_lock wl(meta_mu_);
         pinned_.insert(k);
     }
-    VRAMRegistry::Token token = cache_.token_of(k);
-    if (token != VRAMRegistry::kInvalidToken) {
-        if (auto* reg = vram_registry_for(device)) reg->pin(token, true);
+    // Pin whatever is already resident. A model not yet loaded picks the flag
+    // up at materialise() from pinned_, so pinning before OR after a load both
+    // work -- previously only "after" did, because the token was the only route.
+    if (auto* reg = vram_registry_for(device)) {
+        for (const auto& e : reg->snapshot()) {
+            if (e.family == "upscaler" && e.label == name) reg->pin(e.token, true);
+        }
     }
 }
 
@@ -165,7 +217,13 @@ bool UpscalerCache::is_pinned(const std::string& name, torch::Device device) con
 }
 
 bool UpscalerCache::has(const std::string& name, torch::Device device) const {
-    return cache_.has(key_of(name, device));
+    // Residency is the registry's answer now, not a parallel map that could
+    // disagree with it.
+    if (auto* reg = vram_registry_for(device)) {
+        for (const auto& e : reg->snapshot())
+            if (e.family == "upscaler" && e.label == name) return true;
+    }
+    return false;
 }
 
 UpscalerCache& global_upscaler_cache() {

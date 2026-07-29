@@ -1,6 +1,5 @@
 #pragma once
 
-#include "foxburrow/device_module_cache.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/vram_registry.hpp"
 
@@ -59,12 +58,11 @@ public:
     UpscalerSlot get_slot(const std::string& name, torch::Device device);
 
 private:
-    // GPU-resident load/register/evict bookkeeping (single-flight + register-
-    // before-publish DECLINE). Value = UpscalerSlot ⇒ get_slot() hands back a
-    // value-copy out of the cache's shared_ptr<UpscalerSlot>. The STEP-0 per-key
-    // cold-load lock now lives inside the template.
-    DeviceModuleCache<std::string, UpscalerSlot> cache_;
-
+    // Residency and single-flight now belong to ModelPool + Model<RRDBNet>
+    // (model_cache.hpp / model_base.hpp), so the DeviceModuleCache member is
+    // gone. What is left here is DISK INVENTORY -- which files exist, under
+    // which names, and which are pinned -- which is a genuinely different
+    // concern and stays.
     mutable std::shared_mutex meta_mu_;
     std::vector<std::filesystem::path> dirs_;
     // Set of pinned "name|device" keys.

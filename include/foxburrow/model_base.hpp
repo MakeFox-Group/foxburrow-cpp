@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -74,6 +75,16 @@ public:
     // A streamed model's resident footprint moves as its prefetch window does.
     void set_working_set(std::size_t bytes) noexcept { bytes_ = bytes; }
 
+    // Per-card residency identity. Today that is the VRAMRegistry token, which
+    // is what every "keep this alive across my forward" call site already
+    // speaks. It lives on the COPY rather than the master because residency is
+    // per-card -- the same master on two cards has two of them.
+    //
+    // The token itself disappears when Gpu owns residency directly; the
+    // accessor is what keeps those call sites from having to change twice.
+    [[nodiscard]] std::uint64_t token() const noexcept { return token_; }
+    void set_token(std::uint64_t t) noexcept { token_ = t; }
+
     // TYPED accessor. Callers get their concrete module back rather than a
     // handle they have to cast; Model<Module>::module_on() wraps this so the
     // cast happens in exactly one place.
@@ -84,9 +95,10 @@ public:
 
 private:
     std::shared_ptr<void> module_;
-    std::size_t bytes_ = 0;
-    std::size_t total_ = 0;
-    Form        form_  = Form::Full;
+    std::size_t   bytes_ = 0;
+    std::size_t   total_ = 0;
+    std::uint64_t token_ = 0;
+    Form          form_  = Form::Full;
 };
 
 class ModelBase {

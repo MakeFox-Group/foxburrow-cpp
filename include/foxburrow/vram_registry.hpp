@@ -430,7 +430,7 @@ public:
     // budget = free_post − safety. Idempotent; call once per device.
     // ONE call: records the measured off-pool constant, sets the budget, and
     // arms the allocator fence. These were three steps with an UNWRITTEN
-    // ordering requirement (set_offpool_constant BEFORE set_budget, stated only
+    // ordering requirement (the off-pool constant BEFORE the budget, stated only
     // in a comment). Now they cannot be done out of order.
     //
     // budget = card_total - safety. NOT card_total - offpool - safety: the
@@ -503,7 +503,7 @@ public:
     // from log lines, which is how a fence ratcheting 0.978 -> 0.541 went
     // unnoticed for as long as it did.
 
-    // Measured CUDA context + warmed handle scratch (set_offpool_constant), as
+    // Measured CUDA context + warmed handle scratch (set_ceiling), as
     // currently ratcheted. Subtracted from the budget, so a wrong value here
     // moves every admission decision on the card.
     std::size_t offpool_bytes() const;
@@ -668,8 +668,9 @@ private:
     std::atomic<Token> next_token_{1};
     std::unordered_map<Token, InternalEntry> entries_;
     std::size_t     resident_bytes_ = 0;
-    // Deterministic ledger (see set_budget / available_bytes). 0 budget means
-    // "unset" → available_bytes() returns SIZE_MAX (unlimited).
+    // Deterministic ledger (see set_ceiling / available_bytes). Whether this is
+    // meaningful is budget_state_, NOT a zero sentinel: zero used to mean both
+    // "unset" and "unlimited", which want opposite failure directions.
     std::size_t     budget_bytes_   = 0;
     std::size_t     reserved_bytes_ = 0;
     // Persistent off-ledger workspace headroom (tagger). See reserve_pinned_workspace.

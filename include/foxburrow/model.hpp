@@ -3,7 +3,8 @@
 // Per ARCHITECTURE.md §1.3 / COMPONENTS.md §B. One concrete subclass per
 // (family, subkind) tuple. Each subclass owns its load/unload logic and
 // reports honest VRAM + host-pinned costs. The catalog (see models.hpp)
-// dispatches `Models::resolve(ref)` to the right subclass factory.
+// Identity vocabulary only: ModelRef + ModelSubkind. The Models registry that
+// once dispatched resolve() to subclass factories is gone -- see the note below.
 //
 // Step 1.B status: scaffold + adapter subclasses. The concrete subclasses
 // that ship in this step (RealESRGAN, …) wrap the existing per-cache
@@ -79,7 +80,7 @@ enum class ModelSubkind : std::uint8_t {
 
 std::string_view to_string(ModelSubkind k);
 
-// The lookup key used by Models::resolve(). For most models the label
+// The identity key. For most models the label
 // is the file stem (e.g. "RealESRGAN_x2plus", "yiffymix_v61XL"). For
 // composite checkpoints (SDXL) the same checkpoint label is used for
 // every component subkind belonging to it.

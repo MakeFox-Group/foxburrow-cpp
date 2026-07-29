@@ -18,7 +18,7 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/lane.hpp"
 #include "foxburrow/model_family.hpp"
-#include "foxburrow/model.hpp"          // ModelRef + ResidencyToken
+#include "foxburrow/model.hpp"          // ModelRef + ModelSubkind
 #include "foxburrow/pipeline.hpp"       // GenerateParams (canonical request struct)
 #include "foxburrow/urgency.hpp"       // ServiceTier (premium/free) for the urgency quad
 

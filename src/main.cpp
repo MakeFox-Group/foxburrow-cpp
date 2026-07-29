@@ -889,13 +889,13 @@ int main(int argc, char** argv) {
     }
 
     // Initialize the PyTorch caching allocator for ALL visible devices now.
-    // The per-device VRAMRegistry's set_budget() calls
+    // The per-device VRAMRegistry's set_ceiling() calls
     // CUDACachingAllocator::setMemoryFraction() to fence the pool at the budget;
     // that throws "Allocator not initialized for device" if nothing has yet
     // allocated a tensor on the device (the allocator is lazy-initialised on
     // first use). On a worker with an eager pinned-tagger load the load happens
     // to initialise it first, but a box with NO taggers (e.g. the 9-GPU Maltose
-    // worker) never touches the allocator before set_budget → hard crash at
+    // worker) never touches the allocator before set_ceiling → hard crash at
     // startup. init() is idempotent and only sizes the per-device structures.
     {
         int dev_count = 0;
@@ -1099,7 +1099,7 @@ int main(int argc, char** argv) {
             // with identical values — idempotent.
             // Off-pool constant = card_total − free_post (post-warm) = CUDA
             // context + warmed cuBLAS/cuDNN handle scratch. This is exactly
-            // per_device_ctx_bytes[i]. Record it BEFORE set_budget so the
+            // per_device_ctx_bytes[i]. Passed to set_ceiling so the
             // physical-floor math has ctx_const.
             const std::size_t offpool = (i < per_device_ctx_bytes.size())
                 ? per_device_ctx_bytes[i] : 0;

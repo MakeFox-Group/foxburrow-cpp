@@ -43,9 +43,8 @@ public:
 
 private:
     // GPU-resident load/register/evict bookkeeping (single-flight + register-
-    // before-publish DECLINE). Value = LoadedBiRefNet ⇒ public get() hands back
-    // a value-copy out of the cache's shared_ptr<LoadedBiRefNet>.
-    DeviceModuleCache<std::string, LoadedBiRefNet> cache_;
+    // Residency + single-flight belong to ModelPool + Model<LoadedBiRefNet>
+    // now; what remains here is disk inventory and pin state.
 
     mutable std::shared_mutex meta_mu_;
     std::vector<std::filesystem::path> dirs_;

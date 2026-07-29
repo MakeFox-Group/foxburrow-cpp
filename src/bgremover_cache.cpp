@@ -1,4 +1,7 @@
 #include "foxburrow/bgremover_cache.hpp"
+
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/model_cache.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (LOAD_BGREMOVE timing)
 
 #include <c10/cuda/CUDAGuard.h>
@@ -8,6 +11,56 @@
 #include <set>
 
 namespace foxburrow {
+
+// The bgremover master. Same shape as the upscaler: one per model directory,
+// held in the [cache-3] forever pool, with the per-card BiRefNet as a
+// DeviceCopy underneath.
+//
+// Note the unit of caching is a DIRECTORY (config.json + model.safetensors +
+// preprocessor_config.json), not a single file -- which is why identity comes
+// from ContentKey::of_file on that path rather than from a file digest.
+class BgremoverModel final : public Model<LoadedBiRefNet> {
+public:
+    BgremoverModel(ContentKey key, std::filesystem::path path, std::string label,
+                   c10::ScalarType dtype, bool pinned)
+        : Model<LoadedBiRefNet>(std::move(key)), path_(std::move(path)),
+          label_(std::move(label)), dtype_(dtype), pinned_(pinned) {}
+
+    // build_birefnet loads straight to the device; nothing is retained on the
+    // host, so the pool holds identity + device copies, not bytes.
+    std::size_t host_bytes() const noexcept override { return 0; }
+
+protected:
+    DeviceCopy materialise(Gpu& g) override {
+        const torch::Device dev = g.device();
+        spdlog::info("bgremover: loading '{}' on {}", label_, dev.str());
+        ComponentLoadScope load_scope(StageKind::LOAD_BGREMOVE, stage_model_or(label_));
+        auto loaded = std::make_shared<LoadedBiRefNet>(build_birefnet(path_, dev, dtype_));
+        const std::size_t footprint = loaded->bytes;
+
+        DeviceCopy copy(loaded, footprint);
+        if (auto* reg = vram_registry_for(dev)) {
+            VRAMRegistry::Entry re;
+            re.family  = "bgremover";
+            re.subkind = "birefnet";
+            re.label   = label_;
+            re.pinned  = pinned_;
+            re.bytes   = footprint;
+            re.payload = key().hash;
+            std::weak_ptr<LoadedBiRefNet> weak = loaded;
+            re.unload  = [weak]() { return weak.expired() || weak.use_count() <= 1; };
+            copy.set_token(reg->register_entry(std::move(re)));
+        }
+        return copy;
+    }
+
+private:
+    std::filesystem::path path_;
+    std::string           label_;
+    c10::ScalarType       dtype_;
+    bool                  pinned_ = false;
+};
+
 
 namespace {
 
@@ -82,44 +135,27 @@ LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device
             "' (checked " + std::to_string(dirs_snapshot.size()) + " dir(s))");
     }
 
-    auto meta = [&]() -> VRAMRegistry::Entry {
-        VRAMRegistry::Entry re;
-        re.family  = "bgremover";
-        re.subkind = "birefnet";
-        re.label   = name;
-        re.pinned  = is_pinned;
-        return re;
-    };
+    auto& gpu = Gpus::instance().card(device.index());
+    const ContentKey key = ContentKey::of_file(
+        ModelRef{ModelFamily::Unknown, ModelSubkind::Bgremover, name}, path);
 
-    auto load = [&](torch::Device dev, std::size_t& footprint)
-        -> std::shared_ptr<LoadedBiRefNet>
-    {
-        spdlog::info("BgremoverCache: loading '{}' on {}", name, dev.str());
-        ComponentLoadScope load_scope(StageKind::LOAD_BGREMOVE, stage_model_or(name));
-        auto loaded = build_birefnet(path, dev, dtype);
-        footprint = loaded.bytes;
-        return std::make_shared<LoadedBiRefNet>(std::move(loaded));
-    };
-
-    return *cache_.get(k, device, meta, load);
+    auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
+        key, [&]() -> std::shared_ptr<ModelBase> {
+            return std::make_shared<BgremoverModel>(key, path, name, dtype, is_pinned);
+        });
+    return master->on(gpu).as<LoadedBiRefNet>();
 }
 
 // ---------- Residency + pinning ----------
 
-namespace {
-std::string device_of_key(const std::string& key) {
-    auto bar = key.find('|');
-    return bar == std::string::npos ? "" : key.substr(bar + 1);
-}
-}  // namespace
-
 std::size_t BgremoverCache::bytes_on_device(torch::Device device) const {
-    const std::string dev_str = device.str();
-    auto on_dev   = [&](const std::string& key, torch::Device) {
-        return device_of_key(key) == dev_str;
-    };
-    auto bytes_of = [](const LoadedBiRefNet& l, torch::Device) { return l.bytes; };
-    return cache_.bytes_on_device(device, bytes_of, on_dev);
+    // The registry is the one residency answer now, rather than a parallel map
+    // that has to be kept in step with it.
+    std::size_t n = 0;
+    if (auto* reg = vram_registry_for(device))
+        for (const auto& e : reg->snapshot())
+            if (e.family == "bgremover") n += e.bytes;
+    return n;
 }
 
 void BgremoverCache::pin_model(const std::string& name, torch::Device device) {
@@ -128,9 +164,11 @@ void BgremoverCache::pin_model(const std::string& name, torch::Device device) {
         std::unique_lock wl(meta_mu_);
         pinned_.insert(k);
     }
-    VRAMRegistry::Token token = cache_.token_of(k);
-    if (token != VRAMRegistry::kInvalidToken) {
-        if (auto* reg = vram_registry_for(device)) reg->pin(token, true);
+    // Pin whatever is resident; a not-yet-loaded model picks the flag up at
+    // materialise() from pinned_. Previously only the after-load case worked.
+    if (auto* reg = vram_registry_for(device)) {
+        for (const auto& e : reg->snapshot())
+            if (e.family == "bgremover" && e.label == name) reg->pin(e.token, true);
     }
 }
 

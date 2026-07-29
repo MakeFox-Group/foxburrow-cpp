@@ -48,25 +48,4 @@ std::size_t ModelRefHash::operator()(const ModelRef& r) const noexcept {
     return h;
 }
 
-Model::Model(ModelRef ref, std::filesystem::path path)
-    : ref_(std::move(ref)), path_(std::move(path)) {}
-
-Model::~Model() = default;
-
-void Model::touch() {
-    last_used_at_ = std::chrono::steady_clock::now();
-    ++access_count_;
-}
-
-void Model::note_load() {
-    loaded_at_    = std::chrono::steady_clock::now();
-    last_used_at_ = loaded_at_;
-    ++access_count_;
-}
-
-void Model::note_unload() {
-    // Keep loaded_at_/last_used_at_ as historical markers; the
-    // resident_on() override is the source of truth for "is it here?".
-}
-
 }  // namespace foxburrow

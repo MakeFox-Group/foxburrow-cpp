@@ -1,0 +1,146 @@
+#pragma once
+
+// ModelPool / ModelCache — named system-RAM master stores, declared in the INI.
+//
+// A pool holds MASTERS (ModelBase), keyed by ContentKey, with its own byte
+// budget and its own LRU. A ModelType masters in exactly one pool, so heavy
+// traffic in one family can never cold-evict another's weights -- measured on a
+// nine-card burrow, image and video weights share one LRU today, so an image
+// flood hands the cold re-read back to every video job.
+//
+// WHAT A POOL COUNTS. Materialised host bytes ONLY. There are two host layers
+// today and the budget is applied to both: dispatcher.cpp builds four
+// Cache<CachedSafetensors> for parsed files AND a Cache<Checkpoint> for
+// materialised bags, with its own comment noting "worst-case host RAM for
+// checkpoints is 2x it" -- which on a burrow configured with checkpoint_gib=350
+// is 700 GiB nominal on a 503 GiB box. The fix is not a second budget: the
+// raw-file layer is not a pool at all, it is transient input to produce(),
+// released when the master publishes. Then size_gib means one thing.
+
+#include "foxburrow/config.hpp"
+#include "foxburrow/content_key.hpp"
+#include "foxburrow/model_base.hpp"
+
+#include <condition_variable>
+#include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace foxburrow {
+
+using PoolId = std::string;
+
+class ModelPool {
+public:
+    using Producer = std::function<std::shared_ptr<ModelBase>()>;
+    using OnEvict  = std::function<void(const ContentKey&)>;
+
+    ModelPool(PoolId id, std::size_t size_bytes, bool forever);
+
+    [[nodiscard]] const PoolId& id() const noexcept { return id_; }
+    [[nodiscard]] bool forever() const noexcept { return forever_; }
+
+    // Lookup WITHOUT an LRU bump — for "is this already here" questions that
+    // should not make a model look hotter than it is.
+    [[nodiscard]] std::shared_ptr<ModelBase> get(const ContentKey&) const;
+
+    // SINGLE-FLIGHT, and mandatory. get() followed by insert is check-then-act:
+    // every GpuRunner thread misses, every one produces, and a 6.5 GiB bake
+    // that takes ~2.1 s gets built N times. Concurrent callers for the SAME key
+    // park on a per-key latch; a cold produce for key A never blocks a hit on B.
+    std::shared_ptr<ModelBase> get_or_produce(const ContentKey&, const Producer&);
+
+    // Would admitting `bytes` exceed the budget with nothing evictable? This is
+    // what "a forever pool that fills is a hard error" actually calls -- a pool
+    // that never evicts has no safe behaviour on overflow, so it must fail the
+    // load loudly and by name rather than silently pin past its budget.
+    [[nodiscard]] bool would_overflow(std::size_t bytes) const;
+
+    void erase(const ContentKey&);
+    void trim_to_budget();
+    void set_on_evict(OnEvict cb);
+
+    [[nodiscard]] std::size_t resident_bytes() const;
+    [[nodiscard]] std::size_t max_bytes() const noexcept { return max_bytes_; }
+    [[nodiscard]] std::size_t entry_count() const;
+
+    struct EntryInfo {
+        ContentKey  key;
+        std::string type;
+        std::size_t bytes = 0;
+        double      idle_s = 0.0;
+        std::size_t lru_position = 0;   // 0 = most recently used
+    };
+    [[nodiscard]] std::vector<EntryInfo> entries() const;
+
+    // Per-type eviction priority, supplied by ModelCache from [type-<name>].
+    // <1 is evicted first. Kept as a callback rather than a copy of the policy
+    // map so there is one source of truth for it.
+    void set_priority_lookup(std::function<double(ModelType)> f);
+
+private:
+    void evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&);
+    void touch_lru_(const ContentKey&);
+
+    PoolId      id_;
+    std::size_t max_bytes_ = 0;
+    bool        forever_   = false;
+
+    mutable std::mutex mu_;
+    struct Entry {
+        std::shared_ptr<ModelBase> model;
+        std::list<ContentKey>::iterator lru;
+    };
+    std::unordered_map<ContentKey, Entry, ContentKeyHash> map_;
+    std::list<ContentKey> lru_;          // front = most recently used
+    std::size_t resident_ = 0;
+    OnEvict     on_evict_;
+    std::function<double(ModelType)> priority_of_;
+
+    // Per-key produce latch. Deliberately NOT the pool mutex: a slow cold
+    // produce must not block hits on unrelated keys.
+    struct Latch {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        std::shared_ptr<ModelBase> value;
+        std::exception_ptr error;
+    };
+    std::unordered_map<ContentKey, std::shared_ptr<Latch>, ContentKeyHash> inflight_;
+};
+
+class ModelCache {
+public:
+    static ModelCache& system();
+
+    // Builds the pools from config. Validation already happened at parse time
+    // (unknown type, type in two pools, a producible type nobody claims -- all
+    // fatal there, naming the section), so this only wires what was accepted.
+    // Passing a config with no pools leaves the cache empty and every
+    // pool_for() lookup throws, which is what keeps the legacy caches in force
+    // until their engines actually move.
+    static void init(const CachesConfig&);
+    [[nodiscard]] static bool initialised() noexcept;
+
+    [[nodiscard]] ModelPool& pool(const PoolId&);
+    // Pool membership by TYPE, not family: ModelFamily has no member for an
+    // upscaler, a bgremover, a VLM or a tagger, and does not separate a
+    // checkpoint from its LoRAs.
+    [[nodiscard]] ModelPool& pool_for(ModelType);
+    [[nodiscard]] TypePolicy policy_for(ModelType) const;
+
+    [[nodiscard]] std::size_t host_bytes_total() const;
+    [[nodiscard]] std::vector<ModelPool*> pools();
+
+private:
+    ModelCache() = default;
+    std::vector<std::unique_ptr<ModelPool>> pools_;
+    std::unordered_map<std::string, ModelPool*> by_type_;   // ModelType::name()
+    std::unordered_map<std::string, TypePolicy> policy_;
+};
+
+}  // namespace foxburrow

@@ -1,0 +1,268 @@
+#include "foxburrow/model_cache.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace foxburrow {
+
+// ---------------------------------------------------------------------------
+// ModelPool
+// ---------------------------------------------------------------------------
+
+ModelPool::ModelPool(PoolId id, std::size_t size_bytes, bool forever)
+    : id_(std::move(id)), max_bytes_(size_bytes), forever_(forever) {}
+
+void ModelPool::set_on_evict(OnEvict cb) {
+    std::lock_guard lk(mu_);
+    on_evict_ = std::move(cb);
+}
+
+void ModelPool::set_priority_lookup(std::function<double(ModelType)> f) {
+    std::lock_guard lk(mu_);
+    priority_of_ = std::move(f);
+}
+
+std::shared_ptr<ModelBase> ModelPool::get(const ContentKey& k) const {
+    std::lock_guard lk(mu_);
+    auto it = map_.find(k);
+    return it == map_.end() ? nullptr : it->second.model;
+}
+
+std::size_t ModelPool::resident_bytes() const {
+    std::lock_guard lk(mu_);
+    return resident_;
+}
+
+std::size_t ModelPool::entry_count() const {
+    std::lock_guard lk(mu_);
+    return map_.size();
+}
+
+bool ModelPool::would_overflow(std::size_t bytes) const {
+    std::lock_guard lk(mu_);
+    if (max_bytes_ == 0) return false;
+    if (resident_ + bytes <= max_bytes_) return false;
+    if (forever_) return true;          // nothing is evictable, by definition
+    // Otherwise it only overflows if it does not fit even with everything gone.
+    return bytes > max_bytes_;
+}
+
+void ModelPool::touch_lru_(const ContentKey& k) {
+    auto it = map_.find(k);
+    if (it == map_.end()) return;
+    lru_.erase(it->second.lru);
+    lru_.push_front(k);
+    it->second.lru = lru_.begin();
+}
+
+void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&) {
+    if (max_bytes_ == 0 || forever_) return;
+    // Coldest first, but a type whose evict_priority is below 1 goes ahead of
+    // its neighbours even when recency would tie -- that is how "baked variants
+    // before clean checkpoints" and "LoRAs before UNets" become data rather
+    // than a special case in the eviction code.
+    while (resident_ + incoming > max_bytes_ && !lru_.empty()) {
+        auto victim = lru_.end();
+        double worst = 1e18;
+        for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+            auto m = map_.find(*it);
+            if (m == map_.end()) continue;
+            const double prio = priority_of_ ? priority_of_(m->second.model->type()) : 1.0;
+            // Position from the back is the recency term; priority scales it, so
+            // a low-priority entry needs far less idleness to be chosen.
+            const double age_rank = static_cast<double>(
+                std::distance(it, lru_.end()));
+            const double score = prio * age_rank;
+            if (score < worst) { worst = score; victim = it; }
+        }
+        if (victim == lru_.end()) break;
+        const ContentKey k = *victim;
+        auto m = map_.find(k);
+        if (m != map_.end()) {
+            resident_ -= std::min(resident_, m->second.model->host_bytes());
+            map_.erase(m);
+        }
+        lru_.erase(victim);
+        if (on_evict_) on_evict_(k);
+    }
+}
+
+std::shared_ptr<ModelBase>
+ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
+    std::shared_ptr<Latch> latch;
+    bool owner = false;
+    {
+        std::unique_lock lk(mu_);
+        if (auto it = map_.find(key); it != map_.end()) {
+            touch_lru_(key);
+            it->second.model->touch();
+            return it->second.model;
+        }
+        auto f = inflight_.find(key);
+        if (f == inflight_.end()) {
+            latch = std::make_shared<Latch>();
+            inflight_.emplace(key, latch);
+            owner = true;
+        } else {
+            latch = f->second;
+        }
+    }
+
+    if (!owner) {
+        // Another thread is already producing this exact key. Wait on ITS latch,
+        // not the pool mutex, so unrelated keys stay servable meanwhile.
+        std::unique_lock llk(latch->mu);
+        latch->cv.wait(llk, [&] { return latch->done; });
+        if (latch->error) std::rethrow_exception(latch->error);
+        return latch->value;
+    }
+
+    std::shared_ptr<ModelBase> made;
+    std::exception_ptr err;
+    try {
+        made = produce();
+        if (!made) throw std::runtime_error("model pool '" + id_ + "': producer returned null");
+    } catch (...) {
+        err = std::current_exception();
+    }
+
+    {
+        std::unique_lock lk(mu_);
+        inflight_.erase(key);
+        if (!err && made) {
+            const std::size_t bytes = made->host_bytes();
+            if (forever_ && max_bytes_ > 0 && resident_ + bytes > max_bytes_) {
+                // A never-evict pool that fills has no safe behaviour: silently
+                // pinning past the budget makes size_gib a lie, and quietly
+                // evicting contradicts the whole point of declaring it forever.
+                err = std::make_exception_ptr(std::runtime_error(
+                    "model pool '" + id_ + "' is forever=true and full (" +
+                    std::to_string(resident_ / (1024 * 1024)) + " of " +
+                    std::to_string(max_bytes_ / (1024 * 1024)) + " MiB) — cannot admit " +
+                    key.describe() + " (" + std::to_string(bytes / (1024 * 1024)) +
+                    " MiB). Raise its size_gib or move a type out of it."));
+                made.reset();
+            } else {
+                evict_to_fit_(bytes, lk);
+                lru_.push_front(key);
+                map_.emplace(key, Entry{made, lru_.begin()});
+                resident_ += bytes;
+                made->touch();
+            }
+        }
+    }
+
+    {
+        std::lock_guard llk(latch->mu);
+        latch->done  = true;
+        latch->value = made;
+        latch->error = err;
+    }
+    latch->cv.notify_all();
+    if (err) std::rethrow_exception(err);
+    return made;
+}
+
+void ModelPool::erase(const ContentKey& k) {
+    std::lock_guard lk(mu_);
+    auto it = map_.find(k);
+    if (it == map_.end()) return;
+    resident_ -= std::min(resident_, it->second.model->host_bytes());
+    lru_.erase(it->second.lru);
+    map_.erase(it);
+}
+
+void ModelPool::trim_to_budget() {
+    std::unique_lock lk(mu_);
+    evict_to_fit_(0, lk);
+}
+
+std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
+    std::lock_guard lk(mu_);
+    std::vector<EntryInfo> out;
+    out.reserve(map_.size());
+    std::size_t pos = 0;
+    for (const auto& k : lru_) {
+        auto it = map_.find(k);
+        if (it == map_.end()) continue;
+        out.push_back(EntryInfo{k, it->second.model->type().name(),
+                                it->second.model->host_bytes(),
+                                it->second.model->idle_s(), pos++});
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// ModelCache
+// ---------------------------------------------------------------------------
+
+namespace {
+std::unique_ptr<ModelCache>& holder() {
+    static std::unique_ptr<ModelCache> h;
+    return h;
+}
+}  // namespace
+
+ModelCache& ModelCache::system() {
+    auto& h = holder();
+    if (!h) throw std::runtime_error("ModelCache::system() before init()");
+    return *h;
+}
+
+bool ModelCache::initialised() noexcept { return static_cast<bool>(holder()); }
+
+void ModelCache::init(const CachesConfig& cfg) {
+    auto mc = std::unique_ptr<ModelCache>(new ModelCache());
+    mc->policy_ = cfg.type_policy;
+    for (const auto& pc : cfg.pools) {
+        auto p = std::make_unique<ModelPool>(pc.id, pc.size_bytes, pc.forever);
+        p->set_priority_lookup([raw = mc.get()](ModelType t) {
+            return raw->policy_for(t).evict_priority;
+        });
+        for (const auto& t : pc.types) mc->by_type_[t.name()] = p.get();
+        spdlog::info("cache pool '{}': {:.0f} GiB{}, {} type(s)",
+                     pc.id, pc.size_bytes / 1073741824.0,
+                     pc.forever ? " FOREVER (never evicts)" : "", pc.types.size());
+        mc->pools_.push_back(std::move(p));
+    }
+    holder() = std::move(mc);
+}
+
+ModelPool& ModelCache::pool(const PoolId& id) {
+    for (auto& p : pools_) if (p->id() == id) return *p;
+    throw std::runtime_error("ModelCache: no pool '" + id + "'");
+}
+
+ModelPool& ModelCache::pool_for(ModelType t) {
+    auto it = by_type_.find(t.name());
+    if (it == by_type_.end()) {
+        // Unreachable via a validated config -- parse rejects any producible
+        // type that no pool claims. Reaching it means a type was added to the
+        // build without being added to ModelType::all().
+        throw std::runtime_error("ModelCache: no pool claims type '" + t.name() +
+                                 "' (add it to a [cache-N] section)");
+    }
+    return *it->second;
+}
+
+TypePolicy ModelCache::policy_for(ModelType t) const {
+    auto it = policy_.find(t.name());
+    return it == policy_.end() ? TypePolicy{} : it->second;
+}
+
+std::size_t ModelCache::host_bytes_total() const {
+    std::size_t n = 0;
+    for (const auto& p : pools_) n += p->resident_bytes();
+    return n;
+}
+
+std::vector<ModelPool*> ModelCache::pools() {
+    std::vector<ModelPool*> out;
+    out.reserve(pools_.size());
+    for (auto& p : pools_) out.push_back(p.get());
+    return out;
+}
+
+}  // namespace foxburrow

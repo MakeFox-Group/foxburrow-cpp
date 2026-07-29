@@ -1,0 +1,198 @@
+#pragma once
+
+// ModelBase / DeviceCopy / Model<Module> — one model, one master, N device copies.
+//
+// The tree has SIX caches that all mean "this thing is loaded": Cache<T> for
+// host files, Cache<Checkpoint> for materialised SDXL bags, ComponentModuleCache
+// and DeviceModuleCache for device modules (near-line-for-line twins of each
+// other), plus VAECache/UpscalerCache/TaggerCache/BgremoverCache layered on top.
+// Each keeps its own budget, its own LRU, its own single-flight latch and its own
+// VRAMRegistry token, and none of them can see the others. That is why the same
+// 161 MiB VAE file can be resident under forty different labels at once.
+//
+// The split here is the one that was missing:
+//
+//   ModelBase   — the MASTER. Host-side, one per ContentKey, owned by a
+//                 ModelPool. Knows what it is and how big it is in RAM.
+//   DeviceCopy  — a disposable per-card materialisation. N per master.
+//
+// Losing a DeviceCopy costs a re-upload; losing the master costs a disk read.
+// Conflating them is what makes eviction guess.
+
+#include "foxburrow/content_key.hpp"
+#include "foxburrow/model_type.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
+namespace foxburrow {
+
+class Gpu;
+
+// The PHYSICAL cuda ordinal of a card. Free function, defined in model_base.cpp,
+// so this header stays independent of gpu.hpp -- the master/copy vocabulary
+// should not drag in the device layer.
+//
+// A device copy is keyed by this and never by a scheduler lane: split lanes
+// share one card and must share its copy, or the card ends up holding the same
+// weights twice with the allocator fenced against itself.
+[[nodiscard]] int model_card_index(const Gpu&) noexcept;
+
+// One card's copy of a model.
+//
+// bytes() is RESIDENT bytes, always -- not the model's size on disk and not what
+// it would occupy if fully materialised. LTX's DiT block-streams 48 blocks and
+// Wan/Flux2 stream too, so for those there is never a full copy and the resident
+// figure is the working set (persistent head/tail params + the prefetch window).
+// A residency decision that treats a streamed DiT's ~1 GiB working set as its
+// full 18-24 GiB is the "LTX declares 25 GiB and nothing fits anywhere" failure
+// arriving by a different route.
+class DeviceCopy {
+public:
+    enum class Form : std::uint8_t { Full, Streamed };
+
+    DeviceCopy() = default;
+    DeviceCopy(std::shared_ptr<void> module, std::size_t resident_bytes,
+               Form form = Form::Full, std::size_t total_weight_bytes = 0)
+        : module_(std::move(module)),
+          bytes_(resident_bytes),
+          total_(total_weight_bytes ? total_weight_bytes : resident_bytes),
+          form_(form) {}
+
+    [[nodiscard]] bool        valid() const noexcept { return static_cast<bool>(module_); }
+    [[nodiscard]] Form        form()  const noexcept { return form_; }
+    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+    // What a Full materialisation would cost. For Form::Full this equals
+    // bytes(); for Form::Streamed it is what streaming is AVOIDING, which is the
+    // number a "could this card ever hold it outright" question wants.
+    [[nodiscard]] std::size_t total_weight_bytes() const noexcept { return total_; }
+
+    // A streamed model's resident footprint moves as its prefetch window does.
+    void set_working_set(std::size_t bytes) noexcept { bytes_ = bytes; }
+
+    // TYPED accessor. Callers get their concrete module back rather than a
+    // handle they have to cast; Model<Module>::module_on() wraps this so the
+    // cast happens in exactly one place.
+    template <class M> [[nodiscard]] M& as() { return *static_cast<M*>(module_.get()); }
+    template <class M> [[nodiscard]] const M& as() const {
+        return *static_cast<const M*>(module_.get());
+    }
+
+private:
+    std::shared_ptr<void> module_;
+    std::size_t bytes_ = 0;
+    std::size_t total_ = 0;
+    Form        form_  = Form::Full;
+};
+
+class ModelBase {
+public:
+    explicit ModelBase(ContentKey key) : key_(std::move(key)) {}
+    virtual ~ModelBase() = default;
+
+    ModelBase(const ModelBase&) = delete;
+    ModelBase& operator=(const ModelBase&) = delete;
+
+    [[nodiscard]] const ContentKey& key()  const noexcept { return key_; }
+    // Pool membership is derived from the identity, never stored: the config
+    // decides which pool a type lives in, and a copy on the model would be a
+    // second answer that can drift.
+    [[nodiscard]] ModelType         type() const noexcept { return key_.type(); }
+
+    // MATERIALISED host bytes. Deliberately not the file size: the source file
+    // is closed before a master publishes, so a pool that counted file bytes
+    // would be budgeting memory nobody holds. (The old name for this,
+    // host_pinned_cost(), was a misnomer twice over -- the master store is
+    // pageable, and there is no per-model pinned allocation at all.)
+    [[nodiscard]] virtual std::size_t host_bytes() const noexcept = 0;
+
+    // ---- Device residency ----
+    virtual DeviceCopy& on(Gpu&)               = 0;   // materialise if absent
+    virtual void        drop_from(Gpu&)        = 0;   // free THIS card's copy only
+    [[nodiscard]] virtual bool resident_on(const Gpu&) const noexcept = 0;
+    [[nodiscard]] virtual std::size_t device_bytes_on(const Gpu&) const noexcept = 0;
+
+    // ---- Warmth. ONE notion, here, rather than one per cache. ----
+    void touch() noexcept {
+        access_count_.fetch_add(1, std::memory_order_relaxed);
+        last_used_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                            std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t access_count() const noexcept {
+        return access_count_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::chrono::steady_clock::time_point last_used() const noexcept {
+        return std::chrono::steady_clock::time_point{
+            std::chrono::steady_clock::duration{
+                last_used_ns_.load(std::memory_order_relaxed)}};
+    }
+    [[nodiscard]] double idle_s() const noexcept {
+        return std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - last_used()).count();
+    }
+
+private:
+    ContentKey key_;
+    std::atomic<std::uint64_t> access_count_{0};
+    std::atomic<std::int64_t>  last_used_ns_{
+        std::chrono::steady_clock::now().time_since_epoch().count()};
+};
+
+// Typed master. `Module` is the concrete thing a card ends up holding --
+// RRDBNet, BiRefNet, SDXLUNet, LtxDiT, ...
+template <class Module>
+class Model : public ModelBase {
+public:
+    using ModelBase::ModelBase;
+
+    // The point of the template: callers get a Module&, not a void handle.
+    [[nodiscard]] Module& module_on(Gpu& g) { return on(g).template as<Module>(); }
+
+    [[nodiscard]] bool resident_on(const Gpu& g) const noexcept override {
+        std::lock_guard<std::mutex> lk(copies_mu_);
+        auto it = copies_.find(model_card_index(g));
+        return it != copies_.end() && it->second.valid();
+    }
+
+    [[nodiscard]] std::size_t device_bytes_on(const Gpu& g) const noexcept override {
+        std::lock_guard<std::mutex> lk(copies_mu_);
+        auto it = copies_.find(model_card_index(g));
+        return it == copies_.end() ? 0 : it->second.bytes();
+    }
+
+    void drop_from(Gpu& g) override {
+        std::lock_guard<std::mutex> lk(copies_mu_);
+        copies_.erase(model_card_index(g));
+    }
+
+protected:
+    // Subclasses implement the actual load. Called ONCE per (model, card) --
+    // Model::on() holds the per-card latch across it, so N runner threads
+    // racing for the same model on the same card produce one copy, not N.
+    virtual DeviceCopy materialise(Gpu&) = 0;
+
+    DeviceCopy& on(Gpu& g) override {
+        const int idx = model_card_index(g);
+        std::unique_lock lk(copies_mu_);
+        auto it = copies_.find(idx);
+        if (it != copies_.end() && it->second.valid()) return it->second;
+        // Produce out of lock: materialise() reads from host memory and copies
+        // over PCIe, which is slow enough that holding the map lock across it
+        // would serialise unrelated cards.
+        lk.unlock();
+        DeviceCopy made = materialise(g);
+        lk.lock();
+        auto [pos, fresh] = copies_.emplace(idx, std::move(made));
+        if (!fresh && !pos->second.valid()) pos->second = std::move(made);
+        return pos->second;
+    }
+
+    mutable std::mutex copies_mu_;
+    std::unordered_map<int, DeviceCopy> copies_;
+};
+
+}  // namespace foxburrow

@@ -51,10 +51,8 @@
 #include <typeinfo>
 #include <cstdio>
 #include <cstdlib>
-#include "foxburrow/models.hpp"
 #include "foxburrow/family_traits.hpp"
-#include "foxburrow/models/aux_models.hpp"
-#include "foxburrow/models/upscaler_model.hpp"
+#include "foxburrow/model_cache.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/stage.hpp"
 #include "foxburrow/traffic_stats.hpp"
@@ -1200,9 +1198,13 @@ int main(int argc, char** argv) {
     // at runtime — the symptom is jobs that never get placed.
     foxburrow::FamilyRegistry::instance().validate();
 
-    foxburrow::Models::init();
-    foxburrow::UpscalerModel::register_factory();
-    foxburrow::register_all_aux_model_factories();
+    // Build the [cache-N] pools. Validation already happened at config parse
+    // (unknown type, a type claimed twice, any producible type nobody claims --
+    // all fatal there, naming the section), so this only wires what was
+    // accepted. A config with no [cache-N] sections leaves the cache empty and
+    // the legacy per-kind caches in force.
+    foxburrow::ModelCache::init(ini.caches);
+
     foxburrow::register_all_stage_decomposers();
     foxburrow::DemandTracker::instance().attach(bus);
 

@@ -97,83 +97,20 @@ struct ModelRefHash {
     std::size_t operator()(const ModelRef& r) const noexcept;
 };
 
-// Returned by Gpu::register_resident() so consumers can later `evict()`
-// or `touch()` their resident entries. Opaque to callers.
-using ResidencyToken = std::uint64_t;
-constexpr ResidencyToken kInvalidResidencyToken = 0;
-
-// Common base for every concrete model. Subclasses MUST implement the
-// pure-virtuals; everything else has a sensible default.
-class Model {
-public:
-    Model(ModelRef ref, std::filesystem::path path);
-    virtual ~Model();
-
-    // Non-copyable, non-movable — Model instances are referenced via
-    // shared_ptr handed out by Models::resolve().
-    Model(const Model&) = delete;
-    Model& operator=(const Model&) = delete;
-
-    // ---- Identity -----------------------------------------------------
-    const ModelRef&             ref()      const { return ref_; }
-    ModelFamily                 family()   const { return ref_.family; }
-    ModelSubkind                subkind()  const { return ref_.subkind; }
-    const std::string&          label()    const { return ref_.label; }
-    const std::filesystem::path& path()    const { return path_; }
-
-    // ---- Costs (true values; see ARCHITECTURE.md §2) ------------------
-    //
-    // VRAM cost of just the weights on `g`, at the given dtype. For
-    // composite checkpoints, this is the per-subkind cost (the catalog
-    // sums across subkinds when an entire checkpoint is needed).
-    //
-    // Implementations must consult the safetensors header (not a hardcoded
-    // constant) once the header has been scanned. Until then the
-    // implementation may return a documented pessimistic estimate.
-    virtual std::size_t vram_cost_weights(const Gpu& g, c10::ScalarType dtype) const = 0;
-
-    // System-RAM cost when held in the pinned host slot pool. Typically
-    // the file's on-disk byte size (mmap + cudaHostRegister or
-    // pinned-slot copy lands one byte per byte).
-    virtual std::size_t host_pinned_cost() const = 0;
-
-    // Spec §1 wording: "Every Model exposes its VRAM cost and system-RAM
-    // cost as properties." `host_pinned_cost()` IS the system-RAM cost;
-    // `sys_ram_cost()` is the spec-aligned name kept as an alias so the
-    // audit suite + any external code keying off the spec wording finds
-    // it. Both return the same value.
-    std::size_t sys_ram_cost() const { return host_pinned_cost(); }
-
-    // ---- Lifecycle ----------------------------------------------------
-    //
-    // Bring this model's weights into VRAM on `g` at the requested dtype.
-    // Caller must have already ensured headroom (typically by querying
-    // expected cost + running the eviction planner). Idempotent.
-    virtual void load_to(Gpu& g, c10::ScalarType dtype) = 0;
-
-    // Drop this model's weights from `g`. Idempotent (no-op if not
-    // resident).
-    virtual void unload_from(Gpu& g) = 0;
-
-    // ---- Residency ----------------------------------------------------
-    virtual bool resident_on(const Gpu& g) const = 0;
-
-    // ---- Telemetry (default implementations are fine) -----------------
-    std::chrono::steady_clock::time_point loaded_at()  const { return loaded_at_; }
-    std::chrono::steady_clock::time_point last_used_at() const { return last_used_at_; }
-    void touch();   // updates last_used_at_ + bumps access_count_
-    std::uint64_t access_count() const { return access_count_; }
-
-protected:
-    void note_load();    // subclass calls this from load_to() on success
-    void note_unload();  // subclass calls this from unload_from() on success
-
-private:
-    ModelRef               ref_;
-    std::filesystem::path  path_;
-    std::chrono::steady_clock::time_point loaded_at_{};
-    std::chrono::steady_clock::time_point last_used_at_{};
-    std::uint64_t          access_count_ = 0;
-};
+// The Model ABC and the Models registry that lived here are DELETED.
+//
+// They were a scaffold: Models::init() ran at startup, UpscalerModel and the
+// aux factories registered themselves into it, and then nothing ever called
+// resolve() -- the real loading went through six other caches. Its own header
+// described it as wrapping those caches as adapters, so it was a facade over
+// things that are themselves being replaced. ResidencyToken went with it: it
+// was the return type of a Gpu::register_resident() that was never implemented.
+//
+// The replacement is ModelBase / Model<Module> (model_base.hpp) plus ModelPool /
+// ModelCache (model_cache.hpp): one master per ContentKey with a real budget and
+// a real LRU, and disposable per-card DeviceCopies underneath it.
+//
+// ModelRef and ModelSubkind above STAY -- they are the identity vocabulary the
+// whole tree already speaks, and ContentKey is built on ModelRef.
 
 }  // namespace foxburrow

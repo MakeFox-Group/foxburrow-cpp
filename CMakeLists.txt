@@ -181,10 +181,9 @@ add_library(foxburrow_core STATIC
     src/lane.cpp
     src/gpus.cpp
     src/model.cpp
+    src/model_base.cpp
+    src/model_cache.cpp
     src/model_type.cpp
-    src/models.cpp
-    src/models/aux_models.cpp
-    src/models/upscaler_model.cpp
     src/numa.cpp
     src/gpu_runner.cpp
     src/job.cpp

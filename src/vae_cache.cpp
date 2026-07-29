@@ -121,11 +121,29 @@ LoadedVAE VAECache::load_or_get_internal(
         re.family  = "vae";
         re.subkind = subkind;
         re.label   = label;
-        // §7.6.2 stamp the EMBEDDED VAE's content payload (from the bound checkpoint)
-        // so a resident embedded VAE is cross-checkpoint content-creditable by the
-        // scheduler. The standalone-override VAE (sft_pin set, ckpt_pin null) is
-        // already shared by file pointer across checkpoints, so it is left unstamped.
-        if (ckpt_pin && ckpt_pin->vae_payload.valid()) re.payload = ckpt_pin->vae_payload;
+        // §7.6.2 content-residency identity, stamped for BOTH forms.
+        //
+        // The embedded VAE takes the bound checkpoint's payload. The standalone
+        // OVERRIDE used to be left deliberately unstamped, on the reasoning that
+        // it is already shared by file pointer inside this cache -- which is true
+        // of the CACHE and false of everything downstream. The registry entry
+        // carries the REQUESTING CHECKPOINT'S label, so with no payload the
+        // eviction planner sees a same-model component of that one checkpoint and
+        // drops it as collateral on every pipeline shed. Measured in production:
+        // 1384 loads / 218 GiB in 110 minutes, for one 161 MiB file that never
+        // changes, appearing under 40+ labels.
+        //
+        // Stamping it from the FILE makes it what it actually is -- one shared
+        // object -- so the planner can content-credit it across checkpoints and
+        // /vram reports it as shared instead of as N separate models. The
+        // size+mtime fingerprint is the same convention component_id.hpp
+        // documents for the Z-Image / Flux2 VAEs, so keys minted here match
+        // those.
+        if (ckpt_pin && ckpt_pin->vae_payload.valid()) {
+            re.payload = ckpt_pin->vae_payload;
+        } else if (sft_pin && !sft_pin->path().empty()) {
+            re.payload = payload_hash_of(content_tag(sft_pin->path()) + ":vae");
+        }
         return re;
     };
 

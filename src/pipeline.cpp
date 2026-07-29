@@ -1160,6 +1160,13 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         x = x.to(dtype);
     }
 
+    // Release the CLIP handles before the denoise reservation, for the same
+    // reason as the stage path: holding them makes the cache's unload hook see
+    // use_count() > 1 and DECLINE, so the reservation below cannot free the
+    // 1567 MiB pair even when that is exactly the deficit. The modules stay
+    // resident and evictable; a later re-encode is a cache hit.
+    mgr.release_clip_handles();
+
     // ---------- Stage 2: denoise with UNet ----------
     vram_hold = mgr.ensure_vram_for_stage(
         sdxl_unet_activation_reservation(mgr, req.width, req.height,
@@ -2208,6 +2215,13 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     auto x = torch::cat(noise_rows, /*dim=*/0);   // [N, 4, H, W]
     x = x * sigmas[0].item<double>();
     x = x.to(dtype);
+
+    // Release the CLIP handles before the denoise reservation, for the same
+    // reason as the stage path: holding them makes the cache's unload hook see
+    // use_count() > 1 and DECLINE, so the reservation below cannot free the
+    // 1567 MiB pair even when that is exactly the deficit. The modules stay
+    // resident and evictable; a later re-encode is a cache hit.
+    mgr.release_clip_handles();
 
     // ---------- Stage 2: batched denoise ----------
     vram_hold = mgr.ensure_vram_for_stage(

@@ -1189,6 +1189,34 @@ VRAMRegistry::BudgetState VRAMRegistry::budget_state() const {
     return budget_state_;
 }
 
+AdmissionResult VRAMRegistry::admit_activation_pinned(
+    std::size_t room_needed, std::size_t hold_bytes,
+    const std::unordered_set<Token>& hard_active,
+    const std::unordered_set<Token>& soft_active,
+    const std::vector<Token>& stage_pins,
+    std::size_t own_weights_bytes, bool last_resort, unsigned defer_count)
+{
+    // The ACQUIRE loop is the first statement INSIDE the try, not above it:
+    // pin() constructs a unique_lock<shared_mutex> whose lock() can itself
+    // throw, and a throw partway through would strand every pin already set.
+    // Idempotency makes the catch's blanket release correct even for the
+    // not-yet-pinned tail.
+    try {
+        for (auto t : stage_pins) pin(t, true);
+        auto result = admit_activation(room_needed, hold_bytes, hard_active,
+                                       soft_active, own_weights_bytes,
+                                       last_resort, defer_count);
+        if (result.status == AdmissionStatus::Admitted)
+            for (auto t : stage_pins) result.reservation.hold_pin(t);
+        else
+            for (auto t : stage_pins) pin(t, false);
+        return result;
+    } catch (...) {
+        for (auto t : stage_pins) pin(t, false);
+        throw;
+    }
+}
+
 std::size_t VRAMRegistry::budget_bytes() const {
     std::shared_lock lk(mu_);
     return budget_bytes_;

@@ -841,19 +841,12 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     // partway through the loop would otherwise strand every pin already set — leaking straight
     // into the same wedge this block exists to prevent. Idempotency makes the catch's blanket
     // release over all stage_pins correct even for the not-yet-pinned tail.
-    try {
-        for (auto t : stage_pins) registry_->pin(t, true);
-        auto result = registry_->admit_activation(room, hold, hard_active, soft_active,
-                                                  unloaded_keep_bytes, last_resort, defer_count);
-        if (result.status == AdmissionStatus::Admitted)
-            for (auto t : stage_pins) result.reservation.hold_pin(t);
-        else
-            for (auto t : stage_pins) registry_->pin(t, false);
-        return result;
-    } catch (...) {
-        for (auto t : stage_pins) registry_->pin(t, false);
-        throw;
-    }
+    // The pin window itself now lives in VRAMRegistry::admit_activation_pinned,
+    // so all three families share one implementation of it. Z-Image and Flux2
+    // previously had none at all.
+    return registry_->admit_activation_pinned(room, hold, hard_active, soft_active,
+                                              stage_pins, unloaded_keep_bytes,
+                                              last_resort, defer_count);
 }
 
 VRAMReservation ComponentManager::ensure_vram_for_stage(

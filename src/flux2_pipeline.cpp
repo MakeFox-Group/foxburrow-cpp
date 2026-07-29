@@ -810,7 +810,15 @@ VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_byte
     }
     constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
     const std::size_t hold = activation_bytes + kCudnnWs;
-    return reg->reserve_activation(hold, hold, hard, /*soft_active=*/{});
+    // Boolean-pin the keep set for the WHOLE forward, not just for the duration
+    // of admission. hard_active only stops the planner picking a victim during
+    // the call; an off-ledger consumer (tagger forward, cross-GPU ESRGAN/VAE via
+    // reserve_aux) allocates on this device without going through admission, and
+    // could previously drop a Flux2 component mid-forward. This path had no pin
+    // window at all -- fda9864 was applied to SDXL's copy only.
+    const std::vector<VRAMRegistry::Token> stage_pins(hard.begin(), hard.end());
+    return reg->admit_activation_pinned(hold, hold, hard, /*soft_active=*/{},
+                                        stage_pins).reservation;
 }
 
 }  // namespace foxburrow

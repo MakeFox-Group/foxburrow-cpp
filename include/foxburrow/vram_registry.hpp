@@ -465,6 +465,35 @@ public:
     // One sentinel for both polarities is a wedge waiting to happen.
     enum class BudgetState : std::uint8_t { Unset, Unlimited, Value };
     BudgetState budget_state() const;
+    // THE admission entry point. Wraps admit_activation in the exception-safe
+    // boolean-pin window, so a component in `stage_pins` stays non-evictable for
+    // the WHOLE forward rather than only for the duration of this call.
+    //
+    // hard_active alone is not that guarantee: it stops the eviction planner
+    // picking a victim DURING admission, and then the protection ends when the
+    // call returns. The boolean pin, transferred onto the returned reservation
+    // via hold_pin, is what carries it across the forward -- which matters
+    // because off-ledger consumers (a tagger forward, a cross-GPU ESRGAN/VAE
+    // through reserve_aux) allocate on this device without going through
+    // admission at all.
+    //
+    // This existed only inside ComponentManager. Z-Image and Flux2 called
+    // reserve_activation directly and therefore had NO pin window, so fda9864 --
+    // the fix for the "runs fine for a while, then degrades" starvation, where a
+    // leaked or missing pin wedges a card holding an un-droppable stale model --
+    // was live in one of three admission paths. Having one implementation is the
+    // point: a family cannot forget to do this if there is nowhere to forget it.
+    //
+    // On any exception the pins are released before rethrowing; boolean pins are
+    // idempotent, so the blanket release is safe over a partially-pinned set.
+    AdmissionResult admit_activation_pinned(
+        std::size_t room_needed, std::size_t hold_bytes,
+        const std::unordered_set<Token>& hard_active,
+        const std::unordered_set<Token>& soft_active,
+        const std::vector<Token>& stage_pins,
+        std::size_t own_weights_bytes = 0,
+        bool last_resort = true, unsigned defer_count = 0);
+
     std::size_t budget_bytes() const;     // usable cap (0 when not Value)
     std::size_t reserved_bytes() const;   // transient in-flight reservations
 

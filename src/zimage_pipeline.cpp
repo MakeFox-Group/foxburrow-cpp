@@ -788,7 +788,13 @@ VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_byt
                  unloaded_keep_bytes / (1024.0 * 1024.0),
                  reg->available_bytes() / (1024.0 * 1024.0));
 
-    return reg->reserve_activation(room, hold, hard_active, soft_active);
+    // Same fix as Flux2: pin the keep set across the forward. hard_active alone
+    // ends its protection when admission returns, and this path had no pin
+    // window at all.
+    const std::vector<VRAMRegistry::Token> stage_pins(hard_active.begin(),
+                                                      hard_active.end());
+    return reg->admit_activation_pinned(room, hold, hard_active, soft_active,
+                                        stage_pins).reservation;
 }
 
 GeneratedImage ZImagePipeline::generate(const GenerateParams& req) {

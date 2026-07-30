@@ -707,6 +707,17 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
             img_lat, t_vec, guidance, pre);
         img_lat = img_lat + (t_prev - t_curr) * pred;
     }
+    // Let go of this pipeline's handle so the component becomes EVICTABLE
+    // (use_count -> 1 in the content-addressed cache). Same fix as
+    // ComponentManager::release_clip_handles (c91222d) and Anima (ab63bf3),
+    // both measured: while a pipeline holds a strong member, the cache's
+    // unload hook declines every eviction and the deficit turns into a
+    // placement DEFER instead. The module stays resident, so the next use is
+    // a cache hit; what changes is that the card can reclaim it when it
+    // genuinely needs to. Handle + loaded flag only -- the token stays, since
+    // that is how a pinned component remains visible for the rest of the
+    // stage (ed09d21).
+    impl_->dit = Flux2DiT(nullptr); impl_->dit_loaded = false;
     return img_lat;
 }
 
@@ -745,6 +756,17 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
         torch::cuda::synchronize(device.index());
     }
     if (probe) probe->sample();
+    // Let go of this pipeline's handle so the component becomes EVICTABLE
+    // (use_count -> 1 in the content-addressed cache). Same fix as
+    // ComponentManager::release_clip_handles (c91222d) and Anima (ab63bf3),
+    // both measured: while a pipeline holds a strong member, the cache's
+    // unload hook declines every eviction and the deficit turns into a
+    // placement DEFER instead. The module stays resident, so the next use is
+    // a cache hit; what changes is that the card can reclaim it when it
+    // genuinely needs to. Handle + loaded flag only -- the token stays, since
+    // that is how a pinned component remains visible for the rest of the
+    // stage (ed09d21).
+    impl_->vae = Flux2VAE(nullptr); impl_->vae_loaded = false;
     return img;
 }
 

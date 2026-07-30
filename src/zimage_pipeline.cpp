@@ -1049,6 +1049,17 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     // budget actually requires it. Keeping the DiT resident lets the
     // scheduler's residency_bonus co-locate subsequent same-checkpoint
     // requests on this GPU.
+    // Let go of this pipeline's handle so the component becomes EVICTABLE
+    // (use_count -> 1 in the content-addressed cache). Same fix as
+    // ComponentManager::release_clip_handles (c91222d) and Anima (ab63bf3),
+    // both measured: while a pipeline holds a strong member, the cache's
+    // unload hook declines every eviction and the deficit turns into a
+    // placement DEFER instead. The module stays resident, so the next use is
+    // a cache hit; what changes is that the card can reclaim it when it
+    // genuinely needs to. Handle + loaded flag only -- the token stays, since
+    // that is how a pinned component remains visible for the rest of the
+    // stage (ed09d21).
+    impl_->dit = S3DiT(nullptr); impl_->dit_loaded = false;
     return x_final;
 }
 
@@ -1178,6 +1189,17 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
         torch::cuda::synchronize(device.index());
     }
     if (probe) probe->sample();
+    // Let go of this pipeline's handle so the component becomes EVICTABLE
+    // (use_count -> 1 in the content-addressed cache). Same fix as
+    // ComponentManager::release_clip_handles (c91222d) and Anima (ab63bf3),
+    // both measured: while a pipeline holds a strong member, the cache's
+    // unload hook declines every eviction and the deficit turns into a
+    // placement DEFER instead. The module stays resident, so the next use is
+    // a cache hit; what changes is that the card can reclaim it when it
+    // genuinely needs to. Handle + loaded flag only -- the token stays, since
+    // that is how a pinned component remains visible for the rest of the
+    // stage (ed09d21).
+    impl_->vae = FluxAutoencoderKL(nullptr); impl_->vae_loaded = false;
     return img;
 }
 

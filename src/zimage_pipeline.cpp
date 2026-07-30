@@ -852,6 +852,16 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
                      h32.mean().item<float>(), h32.std().item<float>(),
                      h32.min().item<float>(), h32.max().item<float>());
     }
+    // Release the shared Qwen3 handle. The hidden states are already computed,
+    // so nothing needs the encoder again this job.
+    //
+    // This one is cross-family: qwen_module_cache() is a SINGLE
+    // ComponentModuleCache shared by Z-Image, Flux2 AND Anima
+    // (zimage_pipeline.cpp:181). A pipeline sitting on its handle makes the
+    // cache's unload hook decline on use_count() > 1 for the OTHER families
+    // too, not just its own. Anima proved it: a hires run logged
+    // "DECLINED ... anima:qwen3" after its DiT and VAE releases had landed.
+    impl_->qwen = Qwen3Model(nullptr); impl_->qwen_loaded = false;
     return text_hidden;
 }
 

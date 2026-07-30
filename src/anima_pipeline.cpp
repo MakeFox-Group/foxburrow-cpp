@@ -664,6 +664,11 @@ AnimaDiT& AnimaPipeline::load_dit(
     impl_->dit_loaded   = true;
     return impl_->dit;
 }
+void AnimaPipeline::release_qwen_handle() {
+    impl_->qwen = Qwen3Model{nullptr};
+    impl_->qwen_loaded = false;
+}
+
 void AnimaPipeline::release_dit_handle() {
     // Module + loaded flag only; token and lora_sig stay. Clearing the sig
     // would be harmless but pointless -- load_dit re-derives it, and keeping it
@@ -802,6 +807,17 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     auto n = encode_one(req.negative_prompt);
     c.qh_pos = p.qh;  c.t5_pos = p.t5;  c.t5w_pos = p.t5w;
     c.qh_neg = n.qh;  c.t5_neg = n.t5;  c.t5w_neg = n.t5w;
+    // Encoding is done; the hidden states are in `c`, so nothing needs the text
+    // encoder any more. Release the handle for the same reason as the DiT and
+    // VAE: while this pipeline holds a strong member, the cache's unload hook
+    // sees use_count() > 1 and DECLINES.
+    //
+    // This one matters most of the three. qwen_module_cache() is a SINGLE cache
+    // shared by Anima, Z-Image and Flux2 (zimage_pipeline.cpp:181), so an Anima
+    // pipeline sitting on its handle blocks eviction for the other two families
+    // as well. Caught by a hires run that still logged a DECLINE on
+    // anima:qwen3 after the DiT and VAE releases had landed.
+    release_qwen_handle();
     return c;
 }
 
@@ -1453,8 +1469,14 @@ torch::Tensor AnimaPipeline::stage_dit_sample_hires(const GenerateParams& req,
     // Activation sized by the hires latent dims (x_hr_init is /8 latent → *8 pixels).
     const int act_w = static_cast<int>(x_hr_init.size(3)) * 8;
     const int act_h = static_cast<int>(x_hr_init.size(2)) * 8;
-    return run_dit_sampler(req, cond, x_hr_init, build_anima_hires_schedule(req),
+    auto out = run_dit_sampler(req, cond, x_hr_init, build_anima_hires_schedule(req),
                            act_w, act_h, /*deterministic_refine=*/true);
+    // Same release as the base pass. This path returns run_dit_sampler's
+    // result directly, so it does NOT reach the release at the end of
+    // stage_dit_sample -- a hires job would otherwise finish still holding
+    // the DiT and block its eviction, which is the whole defect.
+    release_dit_handle();
+    return out;
 }
 
 // Enhance base pixels: decode req.init_image → [1,3,H,W] fp32 in [-1,1] at the input's

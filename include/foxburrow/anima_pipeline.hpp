@@ -85,6 +85,7 @@ public:
     //
     // Tokens are KEPT deliberately -- they are how a pinned component stays
     // visible for the rest of the stage; a stale one resolves to false.
+    void release_qwen_handle();
     void release_dit_handle();
     void release_vae_handle();
     QwenImageVAE&  load_vae();   void unload_vae();   bool vae_loaded()  const;

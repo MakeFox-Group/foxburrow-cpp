@@ -69,6 +69,24 @@ public:
         const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& loras = {},
         const std::vector<LoraRequest>& lora_reqs = {});
     void unload_dit();   bool dit_loaded()  const;
+
+    // Drop THIS pipeline's handles on the DiT / VAE without dropping the
+    // modules. Same fix as ComponentManager::release_clip_handles: the
+    // content-addressed cache's unload hook declines on use_count() > 1, so
+    // while this pipeline holds a strong member its components can never be
+    // evicted. Measured on Glucose by alternating Anima and SDXL on one card:
+    // 3 DECLINEs, all anima_dit + anima_vae -- the same signature production
+    // shows. The modules stay resident and re-acquire as a cache hit; what
+    // changes is that the card can reclaim them when it genuinely needs to.
+    //
+    // Anima already did this on a LoRA-variant switch (see load_dit's "release
+    // our hold on the outgoing DiT so it becomes EVICTABLE"); what was missing
+    // is doing it when the stage simply finishes.
+    //
+    // Tokens are KEPT deliberately -- they are how a pinned component stays
+    // visible for the rest of the stage; a stale one resolves to false.
+    void release_dit_handle();
+    void release_vae_handle();
     QwenImageVAE&  load_vae();   void unload_vae();   bool vae_loaded()  const;
 
     // One side's conditioning: Qwen3 hidden context + T5 ids + per-token A1111 weights.

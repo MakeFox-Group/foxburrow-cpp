@@ -664,6 +664,20 @@ AnimaDiT& AnimaPipeline::load_dit(
     impl_->dit_loaded   = true;
     return impl_->dit;
 }
+void AnimaPipeline::release_dit_handle() {
+    // Module + loaded flag only; token and lora_sig stay. Clearing the sig
+    // would be harmless but pointless -- load_dit re-derives it, and keeping it
+    // lets the warm-reuse check at the top of load_dit still short-circuit when
+    // the same stack comes back and the module is still in the cache.
+    impl_->dit = AnimaDiT{nullptr};
+    impl_->dit_loaded = false;
+}
+
+void AnimaPipeline::release_vae_handle() {
+    impl_->vae = QwenImageVAE{nullptr};
+    impl_->vae_loaded = false;
+}
+
 void AnimaPipeline::unload_dit() {
     impl_->dit = AnimaDiT{nullptr}; impl_->dit_loaded = false;
     impl_->dit_token = VRAMRegistry::kInvalidToken;
@@ -887,8 +901,12 @@ torch::Tensor AnimaPipeline::stage_dit_sample(const GenerateParams& req,
     const int steps = req.steps > 0 ? req.steps : 30;
     // Base pass: full schedule for txt2img, denoising_strength-truncated for img2img.
     // Activation sized by the base request dims.
-    return run_dit_sampler(req, cond, x_init, build_anima_schedule(req, steps),
-                           req.width, req.height);
+    auto out = run_dit_sampler(req, cond, x_init, build_anima_schedule(req, steps),
+                               req.width, req.height);
+    // Sampling is done with the DiT; let go so the card can evict it if the next
+    // stage or job needs the room. hires re-acquires it as a cache hit.
+    release_dit_handle();
+    return out;
 }
 
 // Shared flow-match sampling core (see header). `sig` is the already-built sigma
@@ -1625,6 +1643,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         pasted.slice(2, box.y1, box.y2).slice(3, box.x1, box.x2).copy_(patch);
         decoded = orig * (1.0 - overlay) + pasted * overlay;   // unmasked → exact original
     }
+    release_vae_handle();   // decode complete — stop blocking its eviction
     return decoded;   // [1,3,H,W] ~[-1,1]
 }
 

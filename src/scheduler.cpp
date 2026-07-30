@@ -115,18 +115,37 @@ double weight_load_ms(const Gpu& g, const ModelRef&,
 // model is already resident on this GPU, the placement scorer gets a
 // large negative bonus equal to the would-be reload-over-PCIe cost,
 // scaled to ms. This is what makes the scheduler prefer warm cards.
+// What placing THIS stage on THIS card would save in reload time.
+//
+// Scored on the component the stage actually needs, not on every resident entry
+// sharing its checkpoint label. Stages are placed individually (all-stage
+// mobility), so for sdxl_denoise_base a card holding only the 1.5 GiB CLIP pair
+// saves nothing -- text_encode already ran and its output is on the CPU. The
+// label-only sum credited that card as if the bytes were useful and inflated it
+// over a card that might genuinely hold the UNet.
+//
+// Subkind matching needs both spellings because the registry's two identity
+// strings do not agree: SDXL registers family="sdxl" subkind="unet" while
+// Anima/Z-Image/Flux2/Wan/LTX register family="anima" subkind="anima_dit". The
+// standalone override VAE deliberately does not match a family VAE subkind --
+// it registers under family="vae" as a file shared across every checkpoint, so
+// it is not this checkpoint's component.
+//
+// Falls back to the label-only sum when the stage declares no subkind, which
+// preserves the old behaviour for anything that has not been given one.
 double residency_bonus(const Gpu& g, const ModelRef& m) {
     if (m.label.empty()) return 0.0;
     auto* reg = vram_registry_for(g.device());
     if (!reg) return 0.0;
-    // Walk the resident snapshot looking for (family, subkind, label)
-    // matches. We approximate by label-only for now — the cache key
-    // shape across families is consistent (label = checkpoint or
-    // upscaler / tagger name).
-    auto snap = reg->snapshot();
+    const auto snap = reg->snapshot();
+    const std::string want(to_string(m.subkind));
+    const bool typed = (m.subkind != ModelSubkind::Unknown);
+
     std::size_t resident_bytes = 0;
     for (const auto& e : snap) {
-        if (e.label == m.label) resident_bytes += e.bytes;
+        if (e.label != m.label) continue;
+        if (typed && want != e.subkind && want != e.family + "_" + e.subkind) continue;
+        resident_bytes += e.bytes;
     }
     if (resident_bytes == 0) return 0.0;
     // Reload cost we'd otherwise pay over PCIe at gen3 x8.

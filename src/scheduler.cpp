@@ -885,12 +885,23 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 auto& stamp = s_last[{static_cast<int>(i), sch.op_tag}];
                 if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
                     stamp = tnow;
+                    // Report what the PLANNER SAW, not just the shortfall. Without
+                    // this the message is unactionable: "cannot cover" reads the
+                    // same whether the planner found no candidates at all (a
+                    // snapshot/plumbing fault) or found plenty and they summed
+                    // short (genuine pressure). Those need opposite fixes, and
+                    // telling them apart from the outside required correlating
+                    // this line against a residency dump emitted seconds later
+                    // by an unrelated eviction -- which does not reliably answer
+                    // it, because the two are not the same instant.
                     spdlog::warn("[cuda:{}] placement DEFER {}: needs {:.0f} MiB, free {:.0f} MiB, "
                                  "eviction plan cannot cover the {:.0f} MiB deficit — stage waits. "
+                                 "planner found {:.0f} MiB freeable. "
                                  "If this repeats the card is wedged (ledger under-counts residency).",
                                  i, sch.op_tag, effective_cost / (1024.0 * 1024.0),
                                  free_b / (1024.0 * 1024.0),
-                                 (effective_cost - free_b) / (1024.0 * 1024.0));
+                                 (effective_cost - free_b) / (1024.0 * 1024.0),
+                                 plan.total_freeable_bytes() / (1024.0 * 1024.0));
                 }
             }
             deferred_busy = true;

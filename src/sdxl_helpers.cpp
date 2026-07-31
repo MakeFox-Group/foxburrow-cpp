@@ -113,7 +113,7 @@ torch::Tensor sdxl_vae_decode_to_image(
     // EXACT VAE weight bytes (header-derived, cached) — replaces the 320 MiB guess.
     const std::size_t exact_vae_weights = mgr.real_size_for(ComponentKind::VAE);
     const auto vae_cost = vram_cost::resolve(
-        mgr.registry().peaks(), vae_key, vae_formula_seed, exact_vae_weights);
+        *mgr.card().peaks(), vae_key, vae_formula_seed, exact_vae_weights);
     const std::size_t predicted_vae_activations = vae_cost.transient_bytes;
     // Placement footprint must count the SAME cuDNN workspace the reservation
     // will hold. ensure_vram_for_stage() adds the CM's cudnn_workspace_bytes()
@@ -154,7 +154,7 @@ torch::Tensor sdxl_vae_decode_to_image(
     VRAMReservation vram_hold;
     if (decode_device == mgr.device()) {
         for (auto tok : pre_evict_tokens) {
-            mgr.registry().unload(tok);
+            mgr.card().unload_model(tok);
         }
         // Pass the activation peak ONLY — ensure_vram_for_stage adds the
         // CM's cuDNN workspace itself (don't double-count it here).
@@ -210,7 +210,7 @@ torch::Tensor sdxl_vae_decode_to_image(
         int cur_B = sdxl_tile_batch;
         auto attempt = [&] {
             StagePeakMeter::Probe probe(
-                mgr.registry().peaks(),
+                *mgr.card().peaks(),
                 StagePeakMeter::Key{"sdxl:vae_decode",
                                     hash_shape({cur_T, cur_B})});
             auto result = with_oom_recovery(
@@ -362,7 +362,7 @@ torch::Tensor sdxl_vae_decode_to_image(
             // run the local decode which produces `img` already on mgr.device().
             decode_device = mgr.device();
             for (auto tok : pre_evict_tokens) {
-                mgr.registry().unload(tok);
+                mgr.card().unload_model(tok);
             }
             vram_hold = mgr.ensure_vram_for_stage(predicted_vae_activations,
                                                   {ComponentKind::VAE});
@@ -573,7 +573,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
               sdxl_tile_size, enc_tile_batch, c10::kHalf);
     const std::size_t exact_vae_weights_enc = mgr.real_size_for(ComponentKind::VAE);
     const auto enc_cost = vram_cost::resolve(
-        mgr.registry().peaks(), enc_key, enc_formula_seed, exact_vae_weights_enc);
+        *mgr.card().peaks(), enc_key, enc_formula_seed, exact_vae_weights_enc);
     const std::size_t encode_act_bytes = enc_cost.transient_bytes;
 
     auto img_pm1 = img01.mul(2.0f).sub(1.0f);
@@ -584,7 +584,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
         // Pre-evict before ensure_vram so the selector's plan actually
         // takes effect (ensure_vram only frees up to a threshold).
         for (auto tok : pre_evict_tokens) {
-            mgr.registry().unload(tok);
+            mgr.card().unload_model(tok);
         }
         vram_hold = mgr.ensure_vram_for_stage(encode_act_bytes, keep_components);
     }
@@ -618,7 +618,7 @@ torch::Tensor sdxl_vae_encode_to_latent(
                 // encode reservations to measured reality (key matches the
                 // predict key built above on the no-reduction path).
                 StagePeakMeter::Probe probe(
-                    mgr.registry().peaks(),
+                    *mgr.card().peaks(),
                     StagePeakMeter::Key{"sdxl:vae_encode",
                                         hash_shape({cur_T, cur_B})});
                 z_mean = tiled_vae_encode_mean(vae_ref, img_pm1,

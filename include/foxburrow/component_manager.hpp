@@ -231,11 +231,10 @@ public:
 
     torch::Device device() const { return device_; }
     c10::ScalarType inference_dtype() const { return inference_dtype_; }
-    VRAMRegistry& registry() { return *registry_; }
-    // fwd-declared: gpu.hpp would be a cycle through vram_registry.hpp here.
-    // The physical card this manager runs on. Prefer this over registry():
-    // admission, eviction and the OOM ladder all live on Gpu now, and
-    // registry() goes away when the ledger folds into the card.
+    // The physical card this manager runs on. There is no registry() accessor:
+    // admission, eviction, the OOM ladder and the peak meter all live on Gpu,
+    // so nothing outside needs the ledger object. (Gpu is fwd-declared --
+    // including gpu.hpp here would cycle back through vram_registry.hpp.)
     Gpu& card() const;
 
     bool has_clip_l() const { return clip_l_loaded_; }

@@ -186,7 +186,7 @@ std::size_t sdxl_unet_activation_reservation(ComponentManager& mgr,
         batch, height, width, mgr.inference_dtype(), hires);
     const StagePeakMeter::Key key{
         "sdxl:unet_denoise", hash_shape({height, width, batch, hires ? 1 : 0})};
-    return vram_cost::resolve(mgr.registry().peaks(), key, seed,
+    return vram_cost::resolve(*mgr.card().peaks(), key, seed,
                               mgr.real_size_for(ComponentKind::UNet)).transient_bytes;
 }
 
@@ -201,7 +201,7 @@ std::size_t sdxl_clip_activation_reservation(ComponentManager& mgr, int batch) {
         cost_formulas::clip_text_encode_activation_bytes(batch, kSeedSeq, mgr.inference_dtype(), false)
       + cost_formulas::clip_text_encode_activation_bytes(batch, kSeedSeq, mgr.inference_dtype(), true);
     const StagePeakMeter::Key key{"sdxl:clip_text_encode", hash_shape({batch})};
-    return vram_cost::resolve(mgr.registry().peaks(), key, seed, 0).transient_bytes;
+    return vram_cost::resolve(*mgr.card().peaks(), key, seed, 0).transient_bytes;
 }
 
 // Convert a vector<int32_t> of token ids into a [1, T] int64 tensor on device.
@@ -2351,7 +2351,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
             reqs[0].height / 8, reqs[0].width / 8, sdxl_tile_size,
             N * sdxl_tile_batch, c10::kHalf);
         const auto cost = vram_cost::resolve(
-            mgr.registry().peaks(), batch_vae_key, seed,
+            *mgr.card().peaks(), batch_vae_key, seed,
             mgr.real_size_for(ComponentKind::VAE));
         vram_hold = mgr.ensure_vram_for_stage(cost.transient_bytes, {ComponentKind::VAE});
     }
@@ -2364,7 +2364,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // Probe the real batch-decode peak so the reservation ratchets to
         // measured reality next time (key matches the predict key above —
         // fixes the old "predict a key no probe ever commits" dead path).
-        StagePeakMeter::Probe probe(mgr.registry().peaks(), batch_vae_key);
+        StagePeakMeter::Probe probe(*mgr.card().peaks(), batch_vae_key);
         img = tiled_vae_decode(vae, z_for_vae, sdxl_tile_size, reqs[0].vae_tile_overlap, sdxl_tile_batch);  // [N, 3, H, W]
         sync_unet_dev();
         probe.sample();

@@ -775,11 +775,35 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     if (same_label) ++n_same_label;
                     if (keeper)     ++n_keeper;
                     if (e.pinned)   ++n_pinned;
-                    c.hard_active = same_label || keeper;
+                    // Keeper protection is a PREFERENCE, not an exclusion.
+                    //
+                    // It used to set hard_active, which removes an entry from the
+                    // evictable set entirely. On a small fleet that is fatal:
+                    // KeeperLease elects a custodian per warm model, and with two
+                    // cards every resident IS the sole warm copy, so the evictable
+                    // set is empty by construction. Measured on Glucose: repeated
+                    // "planner found 0 MiB freeable from N resident (excluded:
+                    // 0 same-label, N keeper-protected)" on a card with GiB of
+                    // STALE entries, and any stage needing more than free space
+                    // never places -- 16 jobs completed against 49 such defers.
+                    //
+                    // The tier system ALREADY expresses "evict these last"
+                    // (ti.pinned_or_keeper feeds classify_evict_tier). Setting
+                    // hard_active on top of it promoted evict-last into
+                    // evict-never, which is a different policy than §7.8.2 asks
+                    // for: it wants a large admission not to cannibalise the last
+                    // warm copy of a hot model, not for a card to wedge rather
+                    // than yield one.
+                    //
+                    // Only the caller's OWN model stays hard-excluded -- evicting
+                    // the checkpoint you are about to denoise with is never right.
+                    c.hard_active = same_label;
                     // §S.1.13 eviction tier: spec residents evict first, then cold,
-                    // warm, hot. Drives the tiered loop below.
+                    // warm, hot. Drives the tiered loop below. Keeper still lands
+                    // in the last tier here, so it is reached only when nothing
+                    // cheaper can satisfy the deficit.
                     foxburrow::EvictTierInputs ti;
-                    ti.pinned_or_keeper = c.hard_active || e.pinned;
+                    ti.pinned_or_keeper = c.hard_active || keeper || e.pinned;
                     // Speculation pre-warm was removed — nothing is ever speculative now,
                     // so this tier is simply never populated (no spec residents to evict
                     // first). The tier enum itself stays as general eviction infrastructure.

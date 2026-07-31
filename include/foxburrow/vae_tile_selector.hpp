@@ -24,7 +24,7 @@
 //   for (auto t : choice.components_to_evict) reg.unload(t);
 //   tiled_vae_decode(vae, z, choice.tile_size, overlap, choice.tile_batch);
 
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/gpu.hpp"          // Gpu (pulls VRAMRegistry::Token with it)
 
 #include <cstddef>
 #include <unordered_set>
@@ -62,7 +62,7 @@ struct VAETileChoice {
 // MUST stay loaded (e.g. the VAE itself when it's already on the
 // target device). The selector won't propose evicting them.
 VAETileChoice pick_vae_tile_decode(
-    const VRAMRegistry& reg,
+    const Gpu&          card,
     std::size_t         free_vram,
     int                 output_h,
     int                 output_w,
@@ -76,7 +76,7 @@ VAETileChoice pick_vae_tile_decode(
 // (encoder is ~30% lighter at peak because the deep layers are at the
 // smaller latent resolution, not the image resolution).
 VAETileChoice pick_vae_tile_encode(
-    const VRAMRegistry& reg,
+    const Gpu&          card,
     std::size_t         free_vram,
     int                 input_h,
     int                 input_w,

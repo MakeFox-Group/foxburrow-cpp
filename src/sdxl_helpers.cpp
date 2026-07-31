@@ -83,8 +83,9 @@ torch::Tensor sdxl_vae_decode_to_image(
     std::size_t selector_peak_bytes = 0;
     if (tile_size <= 0 && mgr.device().is_cuda()) {
         auto choice = pick_vae_tile_decode(
-            mgr.registry(),
-            mgr.registry().free_vram(),          // DRIVER truth (cudaMemGetInfo): what a fresh
+            Gpus::instance().card(mgr.device().index()),
+            Gpus::instance().card(mgr.device().index()).ledger_free_vram(),
+                                                 // DRIVER truth (cudaMemGetInfo): what a fresh
                                                  // cudaMalloc can actually get contiguously, so a
                                                  // fragmented reserved-but-free pool can't over-credit
             out_h, out_w,
@@ -535,8 +536,9 @@ torch::Tensor sdxl_vae_encode_to_latent(
         const int in_h = static_cast<int>(img01.size(2));
         const int in_w = static_cast<int>(img01.size(3));
         auto choice = pick_vae_tile_encode(
-            mgr.registry(),
-            mgr.registry().free_vram(),          // DRIVER truth (cudaMemGetInfo): what a fresh
+            Gpus::instance().card(mgr.device().index()),
+            Gpus::instance().card(mgr.device().index()).ledger_free_vram(),
+                                                 // DRIVER truth (cudaMemGetInfo): what a fresh
                                                  // cudaMalloc can actually get contiguously, so a
                                                  // fragmented reserved-but-free pool can't over-credit
             in_h, in_w,

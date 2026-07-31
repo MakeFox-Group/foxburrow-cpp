@@ -248,11 +248,11 @@ bool is_hot_component(const std::string& family, const std::string& subkind) {
 }
 
 std::vector<EvictCandidate> gather_evict_candidates(
-    const VRAMRegistry& reg,
+    const Gpu& card,
     const std::unordered_set<VRAMRegistry::Token>& active_tokens)
 {
     std::vector<EvictCandidate> out;
-    auto snap = reg.snapshot();
+    auto snap = card.residency_snapshot();
     out.reserve(snap.size());
     for (const auto& s : snap) {
         if (s.pinned) continue;
@@ -278,7 +278,7 @@ std::vector<EvictCandidate> gather_evict_candidates(
 // the given output dims; `time_fn` returns the predicted wall-time.
 template <typename PeakFn, typename TimeFn>
 VAETileChoice pick_generic(
-    const VRAMRegistry& reg,
+    const Gpu&          card,
     std::size_t         free_vram,
     int                 out_h,
     int                 out_w,
@@ -293,7 +293,7 @@ VAETileChoice pick_generic(
     const int latent_h = out_h / 8;
     const int latent_w = out_w / 8;
 
-    auto evict = gather_evict_candidates(reg, active_tokens);
+    auto evict = gather_evict_candidates(card, active_tokens);
 
     // Budget for the most aggressive eviction: free_vram + every
     // candidate's bytes.
@@ -432,7 +432,7 @@ VAETileChoice pick_generic(
 }  // namespace
 
 VAETileChoice pick_vae_tile_decode(
-    const VRAMRegistry& reg,
+    const Gpu&          card,
     std::size_t         free_vram,
     int                 output_h,
     int                 output_w,
@@ -441,14 +441,14 @@ VAETileChoice pick_vae_tile_decode(
     int                 max_tile_latent,
     bool                allow_whole_frame)
 {
-    return pick_generic(reg, free_vram, output_h, output_w,
+    return pick_generic(card, free_vram, output_h, output_w,
                         requested_tile_batch, active_tokens,
                         peak_decode_bytes, decode_time_ms, "decode",
                         max_tile_latent, allow_whole_frame);
 }
 
 VAETileChoice pick_vae_tile_encode(
-    const VRAMRegistry& reg,
+    const Gpu&          card,
     std::size_t         free_vram,
     int                 input_h,
     int                 input_w,
@@ -457,7 +457,7 @@ VAETileChoice pick_vae_tile_encode(
     int                 max_tile_latent,
     bool                allow_whole_frame)
 {
-    return pick_generic(reg, free_vram, input_h, input_w,
+    return pick_generic(card, free_vram, input_h, input_w,
                         requested_tile_batch, active_tokens,
                         peak_encode_bytes, encode_time_ms, "encode",
                         max_tile_latent, allow_whole_frame);

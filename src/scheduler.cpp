@@ -1096,10 +1096,23 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // against the components THIS stage needs -- wants residency keyed by
         // content rather than by label, and lands with that migration. Until
         // then the number at least cannot claim more than it measured.
+        // Declared before both users: the WARM verdict and the MiB printed next
+        // to it must be the SAME question. They were not -- the verdict matched
+        // label+subkind while the byte sum matched label alone, so a card could
+        // report "WARM (6559 MiB resident)" for a denoise stage where most of
+        // those bytes were the CLIP pair and the UNet was absent. One honest
+        // verdict with a dishonest number attached is still a lying log line.
+        const std::string want(to_string(sch.model_ref.subkind));
+        const bool typed = (sch.model_ref.subkind != ModelSubkind::Unknown);
+        auto entry_is_our_component = [&](const auto& e) {
+            if (e.label != sch.model_ref.label) return false;
+            if (!typed) return false;
+            return want == e.subkind || want == e.family + "_" + e.subkind;
+        };
         auto warm_bytes_on = [&](int gi) -> std::size_t {
             std::size_t b = 0;
             for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi)))
-                if (e.label == sch.model_ref.label) b += e.bytes;
+                if (entry_is_our_component(e)) b += e.bytes;
             return b;
         };
         // WARM must mean "the component THIS stage needs is already here", not
@@ -1121,16 +1134,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         //
         // This whole helper dies with content-keyed residency, which answers
         // the question directly instead of by string.
-        const std::string want(to_string(sch.model_ref.subkind));
-        auto component_resident_on = [&](int gi) -> bool {
-            if (sch.model_ref.subkind == ModelSubkind::Unknown) return false;
-            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi))) {
-                if (e.label != sch.model_ref.label) continue;
-                if (want == e.subkind || want == e.family + "_" + e.subkind) return true;
-            }
+        auto warm_on = [&](int gi) -> bool {
+            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi)))
+                if (entry_is_our_component(e)) return true;
             return false;
         };
-        auto warm_on = [&](int gi) { return component_resident_on(gi); };
         const std::size_t winner_bytes = warm_bytes_on(best.gpu_index);
         const bool winner_warm = warm_on(best.gpu_index);
         int warm_total = 0, warm_idle = 0, idle_total = 0;

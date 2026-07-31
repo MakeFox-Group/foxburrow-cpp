@@ -39,7 +39,7 @@ protected:
         const std::size_t footprint = loaded->bytes;
 
         DeviceCopy copy(loaded, footprint);
-        if (auto* reg = vram_registry_for(dev)) {
+        if (g.has_ledger()) {
             VRAMRegistry::Entry re;
             re.family  = "bgremover";
             re.subkind = "birefnet";
@@ -49,7 +49,7 @@ protected:
             re.payload = key().hash;
             std::weak_ptr<LoadedBiRefNet> weak = loaded;
             re.unload  = [weak]() { return weak.expired() || weak.use_count() <= 1; };
-            copy.set_token(reg->register_entry(std::move(re)));
+            copy.set_token(g.register_model(std::move(re)));
         }
         return copy;
     }
@@ -152,9 +152,8 @@ std::size_t BgremoverCache::bytes_on_device(torch::Device device) const {
     // The registry is the one residency answer now, rather than a parallel map
     // that has to be kept in step with it.
     std::size_t n = 0;
-    if (auto* reg = vram_registry_for(device))
-        for (const auto& e : reg->snapshot())
-            if (e.family == "bgremover") n += e.bytes;
+    for (const auto& e : Gpus::instance().card(device.index()).residency_snapshot())
+        if (e.family == "bgremover") n += e.bytes;
     return n;
 }
 
@@ -166,10 +165,9 @@ void BgremoverCache::pin_model(const std::string& name, torch::Device device) {
     }
     // Pin whatever is resident; a not-yet-loaded model picks the flag up at
     // materialise() from pinned_. Previously only the after-load case worked.
-    if (auto* reg = vram_registry_for(device)) {
-        for (const auto& e : reg->snapshot())
-            if (e.family == "bgremover" && e.label == name) reg->pin(e.token, true);
-    }
+    Gpu& card = Gpus::instance().card(device.index());
+    for (const auto& e : card.residency_snapshot())
+        if (e.family == "bgremover" && e.label == name) card.pin_model(e.token, true);
 }
 
 bool BgremoverCache::is_pinned(const std::string& name, torch::Device device) const {

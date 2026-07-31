@@ -152,7 +152,7 @@ protected:
                      stats.missing.size(), stats.shape_mismatches.size());
 
         DeviceCopy copy(model, module_bytes);
-        if (auto* reg = vram_registry_for(dev)) {
+        if (g.has_ledger()) {
             VRAMRegistry::Entry re;
             re.family  = "vae";
             re.subkind = subkind_;
@@ -172,7 +172,7 @@ protected:
                 drop_copy(idx);
                 return true;
             };
-            copy.set_token(reg->register_entry(std::move(re)));
+            copy.set_token(g.register_model(std::move(re)));
         }
         return copy;
     }
@@ -281,8 +281,8 @@ void VAECache::drop(const void* identity, const std::string& qualifier,
         auto& gpu = Gpus::instance().card(device.index());
         if (!m->resident_on(gpu)) continue;
         const std::uint64_t tok = m->device_token_on(gpu);
-        if (tok != 0) { if (auto* reg = vram_registry_for(device)) reg->unload(tok); }
-        else          { m->drop_from(gpu); }
+        if (tok != 0) gpu.unload_model(tok);
+        else          m->drop_from(gpu);
         dropped = true;
     }
     if (dropped && device.is_cuda()) {

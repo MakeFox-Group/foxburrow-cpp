@@ -57,7 +57,7 @@ protected:
         // Register with the per-card ledger so eviction and /vram see it, and
         // stamp the token onto the copy -- that is what the callers' keep-sets
         // read. Residency is per-card, so the token belongs to the copy.
-        if (auto* reg = vram_registry_for(dev)) {
+        if (g.has_ledger()) {
             VRAMRegistry::Entry re;
             re.family  = "upscaler";
             re.subkind = "rrdbnet";
@@ -68,7 +68,7 @@ protected:
                                        // same file share one entry rather than two
             std::weak_ptr<RRDBNet> weak = net;
             re.unload  = [weak]() { return weak.expired() || weak.use_count() <= 1; };
-            copy.set_token(reg->register_entry(std::move(re)));
+            copy.set_token(g.register_model(std::move(re)));
         }
         spdlog::info("upscaler: loaded {} on {} (fp16, channels_last, {:.1f} MiB)",
                      label_, dev.str(), footprint / (1024.0 * 1024.0));
@@ -204,10 +204,9 @@ void UpscalerCache::pin_model(const std::string& name, torch::Device device) {
     // Pin whatever is already resident. A model not yet loaded picks the flag
     // up at materialise() from pinned_, so pinning before OR after a load both
     // work -- previously only "after" did, because the token was the only route.
-    if (auto* reg = vram_registry_for(device)) {
-        for (const auto& e : reg->snapshot()) {
-            if (e.family == "upscaler" && e.label == name) reg->pin(e.token, true);
-        }
+    Gpu& card = Gpus::instance().card(device.index());
+    for (const auto& e : card.residency_snapshot()) {
+        if (e.family == "upscaler" && e.label == name) card.pin_model(e.token, true);
     }
 }
 
@@ -219,10 +218,8 @@ bool UpscalerCache::is_pinned(const std::string& name, torch::Device device) con
 bool UpscalerCache::has(const std::string& name, torch::Device device) const {
     // Residency is the registry's answer now, not a parallel map that could
     // disagree with it.
-    if (auto* reg = vram_registry_for(device)) {
-        for (const auto& e : reg->snapshot())
-            if (e.family == "upscaler" && e.label == name) return true;
-    }
+    for (const auto& e : Gpus::instance().card(device.index()).residency_snapshot())
+        if (e.family == "upscaler" && e.label == name) return true;
     return false;
 }
 

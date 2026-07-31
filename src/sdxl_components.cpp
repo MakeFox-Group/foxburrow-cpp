@@ -72,7 +72,7 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
                  dev.str(), kName, label_, ms, module_bytes / (1024.0 * 1024.0));
 
     DeviceCopy copy(model, module_bytes);
-    if (auto* reg = vram_registry_for(dev)) {
+    if (g.has_ledger()) {
         VRAMRegistry::Entry re;
         re.family         = "sdxl";
         re.subkind        = subkind_;
@@ -92,7 +92,7 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
             this->drop_copy(idx);
             return true;
         };
-        copy.set_token(reg->register_entry(std::move(re)));
+        copy.set_token(g.register_model(std::move(re)));
     }
     return copy;
 }
@@ -177,8 +177,8 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         constexpr std::size_t kCap    = 2048ull * 1024 * 1024;
         constexpr std::size_t kFloor  = 128ull * 1024 * 1024;
         std::size_t budget = 0;
-        if (auto* reg = vram_registry_for(dev)) {
-            const std::size_t avail = reg->available_bytes();
+        if (g.has_ledger()) {
+            const std::size_t avail = g.available_bytes();
             const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
             budget = std::clamp<std::size_t>(hdr, kFloor, kCap);
         }
@@ -214,7 +214,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                  dev.str(), label_, ms, measured / (1024.0 * 1024.0));
 
     DeviceCopy copy(model, measured);
-    if (auto* reg = vram_registry_for(dev)) {
+    if (g.has_ledger()) {
         VRAMRegistry::Entry re;
         re.family         = "sdxl";
         re.subkind        = "unet";
@@ -237,7 +237,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             this->drop_copy(idx);
             return true;
         };
-        copy.set_token(reg->register_entry(std::move(re)));
+        copy.set_token(g.register_model(std::move(re)));
     }
     return copy;
 }

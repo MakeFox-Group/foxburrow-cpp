@@ -108,7 +108,7 @@ protected:
                      payload_.digest.hex().substr(0, 12));
 
         DeviceCopy copy(model, measured);
-        if (auto* reg = vram_registry_for(device)) {
+        if (g.has_ledger()) {
             VRAMRegistry::Entry re;
             re.family         = family_;
             re.subkind        = subkind_;
@@ -130,7 +130,7 @@ protected:
                 this->drop_copy(idx);
                 return true;
             };
-            copy.set_token(reg->register_entry(std::move(re)));
+            copy.set_token(g.register_model(std::move(re)));
         }
         return copy;
     }
@@ -189,7 +189,7 @@ public:
         Gpu& card = Gpus::instance().card(device.index());
         HolderT& m = master->module_on(card);
         const auto token = master->device_token_on(card);
-        if (auto* reg = vram_registry_for(device); reg && token) reg->touch(token);
+        if (token) card.touch_model(token);
         return {m, token};
     }
 
@@ -208,9 +208,7 @@ public:
         }
         if (!master) return;
         Gpu& card = Gpus::instance().card(device.index());
-        if (const auto token = master->device_token_on(card)) {
-            if (auto* reg = vram_registry_for(device)) reg->unload(token);
-        }
+        if (const auto token = master->device_token_on(card)) card.unload_model(token);
     }
 
 private:

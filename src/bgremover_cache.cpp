@@ -47,8 +47,16 @@ protected:
             re.pinned  = pinned_;
             re.bytes   = footprint;
             re.payload = key().hash;
+            // Must RELEASE, not merely report. The registry drops its Entry
+            // when the hook returns true, so without drop_copy() the DeviceCopy
+            // stays resident with nothing accounting for its bytes -- the
+            // ledger reports memory freed that is still allocated.
             std::weak_ptr<LoadedBiRefNet> weak = loaded;
-            re.unload  = [weak]() { return weak.expired() || weak.use_count() <= 1; };
+            re.unload  = [weak, this, idx = g.cuda_index()]() -> bool {
+                if (!weak.expired() && weak.use_count() > 1) return false;
+                this->drop_copy(idx);
+                return true;
+            };
             copy.set_token(g.register_model(std::move(re)));
         }
         return copy;

@@ -1,5 +1,7 @@
 #include "foxburrow/model_cache.hpp"
 
+#include "foxburrow/model_loader_gate.hpp"   // cold-load concurrency permit
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -192,6 +194,18 @@ std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
                                 it->second.model->idle_s(), pos++});
     }
     return out;
+}
+
+std::shared_ptr<ModelBase> ModelPool::get_or_produce_gated(
+    const ContentKey& key, const GatedProducer& gp) {
+    if (!gp) return nullptr;
+    // Delegate so there is ONE single-flight implementation. The permit is
+    // acquired inside this lambda, i.e. inside the section that only the
+    // winning producer runs -- parked callers hold nothing.
+    return get_or_produce(key, [&gp]() -> std::shared_ptr<ModelBase> {
+        auto token = model_loader_gate().acquire();
+        return gp([&token] { token.release(); });   // idempotent early release
+    });
 }
 
 void ModelPool::snapshot_values(

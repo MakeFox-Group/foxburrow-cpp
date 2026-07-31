@@ -54,6 +54,26 @@ public:
     // park on a per-key latch; a cold produce for key A never blocks a hit on B.
     std::shared_ptr<ModelBase> get_or_produce(const ContentKey&, const Producer&);
 
+    // Same, but the produce runs under a model_loader_gate permit -- the global
+    // cold-disk-load concurrency limit that Cache<T> has always enforced and
+    // that a bare Producer has no way to express. A host master whose produce
+    // reads and parses a multi-GiB safetensors MUST use this: without it every
+    // runner thread cold-loads at once and thrashes disk and host RAM.
+    //
+    // The permit is taken INSIDE the single-flight section, never around it.
+    // get_or_produce parks a second caller for the same key on a latch, so
+    // acquiring before the call would hold a permit while merely waiting --
+    // strictly worse than not gating at all.
+    //
+    // `gp` receives a release callback for the Cache<T> idiom: a loader that
+    // splits into a serial disk-read phase and a parallel CPU phase calls it
+    // between the two, so the gate does not hold other cold loads through work
+    // that is safe to run concurrently. Idempotent.
+    using GateRelease   = std::function<void()>;
+    using GatedProducer = std::function<std::shared_ptr<ModelBase>(GateRelease)>;
+    std::shared_ptr<ModelBase> get_or_produce_gated(const ContentKey&,
+                                                    const GatedProducer&);
+
     // Would admitting `bytes` exceed the budget with nothing evictable? This is
     // what "a forever pool that fills is a hard error" actually calls -- a pool
     // that never evicts has no safe behaviour on overflow, so it must fail the

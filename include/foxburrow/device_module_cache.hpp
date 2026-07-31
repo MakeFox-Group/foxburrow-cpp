@@ -40,6 +40,7 @@
 // their own caches — they are orthogonal to this bookkeeping.
 
 #include "foxburrow/module_bytes.hpp"
+#include "foxburrow/gpus.hpp"
 #include "foxburrow/vram_registry.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -87,6 +88,17 @@ public:
     // floors the measured allocator delta with it.
     using LoadFn = std::function<ValuePtr(torch::Device device, std::size_t& footprint)>;
 
+    // The ledger for `device`, or null when there is none (CPU device, or a card
+    // with no ledger configured). Exactly the answer vram_registry_for() gave,
+    // reached through the card instead -- taggers are the ONE sanctioned
+    // exception to the port, but their registry ACCESS still has to funnel
+    // through Gpu or vram_registry.hpp can never be deleted.
+    static Gpu* ledger_card(torch::Device device) {
+        if (!device.is_cuda()) return nullptr;
+        Gpu& g = Gpus::instance().card(device.index());
+        return g.has_ledger() ? &g : nullptr;
+    }
+
     // Get-or-load the value for `key` on `device`. On a HIT the cached shared_ptr
     // is returned (registry touched). On a MISS the loader runs once (single-
     // flight per key) and the result is registered + published.
@@ -99,8 +111,8 @@ public:
             std::shared_lock rl(mu_);
             auto it = by_key_.find(key);
             if (it != by_key_.end()) {
-                if (auto* reg = vram_registry_for(device); reg && it->second.token)
-                    reg->touch(it->second.token);
+                if (auto* g = ledger_card(device); g && it->second.token)
+                    g->touch_model(it->second.token);
                 return it->second.value;
             }
         }
@@ -140,8 +152,8 @@ public:
             std::shared_lock rl(mu_);
             auto it = by_key_.find(key);
             if (it != by_key_.end()) {
-                if (auto* reg = vram_registry_for(device); reg && it->second.token)
-                    reg->touch(it->second.token);
+                if (auto* g = ledger_card(device); g && it->second.token)
+                    g->touch_model(it->second.token);
                 return it->second.value;
             }
         }
@@ -162,7 +174,7 @@ public:
         const std::size_t measured    = std::max(delta_bytes, footprint);
 
         VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
-        if (auto* reg = vram_registry_for(device)) {
+        if (auto* g = ledger_card(device)) {
             VRAMRegistry::Entry re = meta();
             re.bytes  = measured;
             re.unload = [this, key, device, in_use]() -> bool {
@@ -197,7 +209,7 @@ public:
                 }
                 return true;
             };
-            token = reg->register_entry(std::move(re));
+            token = g->register_model(std::move(re));
         }
 
         {
@@ -229,7 +241,7 @@ public:
         }
         if (!have) return;
         if (tok != VRAMRegistry::kInvalidToken) {
-            if (auto* reg = vram_registry_for(device)) reg->unload(tok);
+            if (auto* g = ledger_card(device)) g->unload_model(tok);
         } else {
             std::unique_lock wl(mu_);
             by_key_.erase(key);

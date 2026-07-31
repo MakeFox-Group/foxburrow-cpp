@@ -395,7 +395,10 @@ void TaggerCache::pin_model(const std::string& name, torch::Device device) {
     }
     VRAMRegistry::Token token = cache_.token_of(k);
     if (token != VRAMRegistry::kInvalidToken) {
-        if (auto* reg = vram_registry_for(device)) reg->pin(token, true);
+        if (device.is_cuda()) {
+            Gpu& g = Gpus::instance().card(device.index());
+            if (g.has_ledger()) g.pin_model(token, true);
+        }
     }
 }
 

@@ -456,12 +456,16 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // WORKSPACE) are counted in both modes.
     auto gpu_pixel_capacity = [&](int idx, bool assume_idle = false) -> std::size_t {
         auto& gg = gpus.lane(idx).card();
-        auto* reg = vram_registry_for(gg.device());
-        if (!reg) return SIZE_MAX;                 // unconfigured → no gate
-        const std::size_t total = reg->total_vram();
+        // Two ways this gate cannot be evaluated -- the card has no ledger, and
+        // cudaMemGetInfo returned nothing (documented as observed on WSL2). Both
+        // already returned SIZE_MAX ("unknown → do not gate"), so collapsing
+        // them into ledger_total_vram()'s single 0 sentinel loses no distinction
+        // the caller ever acted on, and takes the last non-tagger
+        // vram_registry_for() out of the scheduler.
+        const std::size_t total = gg.ledger_total_vram();
         if (total == 0) return SIZE_MAX;
         std::size_t keep_reserve = 0;
-        std::size_t pinned = reg->pinned_workspace_bytes();
+        std::size_t pinned = gg.pinned_workspace_bytes();
         for (const auto& e : gpu_snapshot(static_cast<std::size_t>(idx))) {
             // For Flux2 the DiT is block-streamed (resident bytes << file), so the
             // streamed-peak constant is the right keep-reserve — don't ratchet it

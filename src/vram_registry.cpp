@@ -234,6 +234,25 @@ void set_vram_admission_flags(bool reject, bool defer, unsigned max_defers, bool
     g_admission_physical.store(physical, std::memory_order_relaxed);
 }
 
+void apply_residency_policy(const ResidencyPolicy& p, bool runtime_safe_only) {
+    // Runtime-safe group: the fragmentation teardown-escalation knobs. These
+    // are read per job boundary, so changing them under load is well-defined.
+    set_defrag_fragmentation_threshold(p.defrag_fragmentation_threshold);
+    set_frag_enabled(p.frag_enabled);
+    set_frag_min_inactive_bytes(p.frag_min_inactive_bytes);
+    set_frag_min_teardown_interval_s(p.frag_min_teardown_interval_s);
+    if (runtime_safe_only) return;
+
+    // Startup-only group. The admission mode in particular decides whether the
+    // Honest-Floor gate is armed at all; flipping it mid-flight would leave
+    // in-flight reservations accounted under one policy and released under
+    // another.
+    set_vram_emptycache_min_reclaim(p.emptycache_min_reclaim_bytes);
+    set_vram_prefetch_reserve_bytes(p.prefetch_reserve_bytes);
+    set_vram_admission_flags(p.admission_reject, p.admission_defer,
+                             p.admission_max_defers, p.admission_physical);
+}
+
 VRAMRegistry::Token VRAMRegistry::register_entry(Entry e) {
     const auto now = std::chrono::steady_clock::now();
     if (e.loaded_at.time_since_epoch().count() == 0) e.loaded_at = now;

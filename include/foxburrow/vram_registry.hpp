@@ -804,4 +804,36 @@ std::size_t vram_prefetch_reserve_bytes();
 // (commit-and-pray, rollback only).
 void set_vram_admission_flags(bool reject, bool defer, unsigned max_defers, bool physical);
 
+// ---------------------------------------------------------------------------
+// One residency policy instead of eight free setters.
+//
+// The setters above are the implementation; this is what callers use. Two
+// reasons it is not merely tidier:
+//
+//  1. The startup path applied all eight while the SIGHUP reload path applied
+//     only the four frag knobs -- so editing vram_admission_mode,
+//     vram_max_defers, vram_emptycache_min_reclaim_mib or
+//     vram_prefetch_reserve_mib and reloading did NOTHING, silently. With one
+//     struct the two paths cannot drift: reload applies the same object.
+//  2. `runtime_safe` is explicit rather than folklore. The frag knobs are
+//     documented runtime-settable; the rest were "set once at startup" only in
+//     comments, which is not a thing the code enforced or the operator could see.
+struct ResidencyPolicy {
+    double      defrag_fragmentation_threshold = 0.0;
+    bool        frag_enabled                   = false;
+    std::size_t frag_min_inactive_bytes        = 0;
+    double      frag_min_teardown_interval_s   = 0.0;
+    std::size_t emptycache_min_reclaim_bytes   = 0;
+    std::size_t prefetch_reserve_bytes         = 0;
+    bool        admission_reject               = false;
+    bool        admission_defer                = false;
+    unsigned    admission_max_defers           = 0;
+    bool        admission_physical             = false;
+};
+
+// Apply every knob. `runtime_safe_only` restricts it to the frag knobs, which
+// is what a SIGHUP reload wants -- changing the admission mode under a running
+// fleet is not a live-reconfigurable operation.
+void apply_residency_policy(const ResidencyPolicy& p, bool runtime_safe_only = false);
+
 }  // namespace foxburrow

@@ -1212,21 +1212,28 @@ int main(int argc, char** argv) {
     // Wire every VRAMRegistry to publish ModelLoaded / ModelEvicted on
     // residency transitions (ARCHITECTURE.md §1.9).
     foxburrow::set_vram_event_bus(&bus);
-    // Proactive per-job-boundary defrag threshold (see DefaultsConfig).
-    foxburrow::set_defrag_fragmentation_threshold(ini.defaults.defrag_fragmentation_threshold);
-    // Fragmentation teardown-escalation knobs (detect-then-rebuild controller).
-    foxburrow::set_frag_enabled(ini.defaults.frag_enabled);
-    foxburrow::set_frag_min_inactive_bytes(
-        static_cast<std::size_t>(ini.defaults.frag_min_inactive_mib) << 20);
-    foxburrow::set_frag_min_teardown_interval_s(ini.defaults.frag_min_teardown_interval_s);
-    foxburrow::set_vram_emptycache_min_reclaim(
-        static_cast<std::size_t>(ini.defaults.vram_emptycache_min_reclaim_mib) << 20);
-    foxburrow::set_vram_prefetch_reserve_bytes(
-        static_cast<std::size_t>(ini.defaults.vram_prefetch_reserve_mib) << 20);
-    foxburrow::set_vram_admission_flags(
-        ini.defaults.vram_admission_reject, ini.defaults.vram_admission_defer,
-        static_cast<unsigned>(ini.defaults.vram_max_defers),
-        ini.defaults.vram_admission_mode == "physical");
+    // One residency policy: proactive defrag threshold, the teardown-escalation
+    // knobs, the emptyCache gate, the prefetch headroom and the admission mode.
+    // Built once here and re-applied verbatim on SIGHUP, so the startup and
+    // reload paths cannot diverge in which knobs they honour.
+    const auto residency_policy_from = [](const foxburrow::Config& c) {
+        foxburrow::ResidencyPolicy p;
+        p.defrag_fragmentation_threshold = c.defaults.defrag_fragmentation_threshold;
+        p.frag_enabled                   = c.defaults.frag_enabled;
+        p.frag_min_inactive_bytes =
+            static_cast<std::size_t>(c.defaults.frag_min_inactive_mib) << 20;
+        p.frag_min_teardown_interval_s   = c.defaults.frag_min_teardown_interval_s;
+        p.emptycache_min_reclaim_bytes =
+            static_cast<std::size_t>(c.defaults.vram_emptycache_min_reclaim_mib) << 20;
+        p.prefetch_reserve_bytes =
+            static_cast<std::size_t>(c.defaults.vram_prefetch_reserve_mib) << 20;
+        p.admission_reject     = c.defaults.vram_admission_reject;
+        p.admission_defer      = c.defaults.vram_admission_defer;
+        p.admission_max_defers = static_cast<unsigned>(c.defaults.vram_max_defers);
+        p.admission_physical   = c.defaults.vram_admission_mode == "physical";
+        return p;
+    };
+    foxburrow::apply_residency_policy(residency_policy_from(ini));
     // Scheduler deny_ops enforcement (auto-route + pin): map atomic-job kinds to
     // their op tag (stage op_tags pass through), then consult per-card gpu_allows_op.
     foxburrow::install_gpu_op_allowed([&dispatcher](int idx, const std::string& op) -> bool {
@@ -1288,18 +1295,18 @@ int main(int argc, char** argv) {
     // can echo them; publishes ConfigReloaded with the same list.
     {
         const std::string ini_path = config_path;
-        foxburrow::register_reload_handler([ini_path, &driver]() {
+        foxburrow::register_reload_handler([ini_path, &driver, residency_policy_from]() {
             std::vector<std::string> applied;
             try {
                 auto new_ini = foxburrow::load_config_from_ini(ini_path);
                 // Fragmentation teardown-escalation knobs (runtime-safe).
-                foxburrow::set_defrag_fragmentation_threshold(
-                    new_ini.defaults.defrag_fragmentation_threshold);
-                foxburrow::set_frag_enabled(new_ini.defaults.frag_enabled);
-                foxburrow::set_frag_min_inactive_bytes(
-                    static_cast<std::size_t>(new_ini.defaults.frag_min_inactive_mib) << 20);
-                foxburrow::set_frag_min_teardown_interval_s(
-                    new_ini.defaults.frag_min_teardown_interval_s);
+                // runtime_safe_only: the frag knobs are read per job boundary and
+                // are safe to change under load. The admission mode and the
+                // emptyCache/prefetch gates are NOT re-applied here -- flipping
+                // admission mid-flight would account in-flight reservations under
+                // one policy and release them under another.
+                foxburrow::apply_residency_policy(residency_policy_from(new_ini),
+                                                  /*runtime_safe_only=*/true);
                 applied.push_back("defaults.defrag_fragmentation_threshold");
                 applied.push_back("defaults.frag_enabled");
                 applied.push_back("defaults.frag_min_inactive_mib");

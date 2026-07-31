@@ -9,7 +9,7 @@
 
 #include "foxburrow/flux2_dit.hpp"
 #include "foxburrow/component_id.hpp"            // content_tag / payload_hash_of
-#include "foxburrow/component_module_cache.hpp"  // content-addressed shared VAE cache
+#include "foxburrow/component_model.hpp"         // content-addressed shared component masters
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
 #include "foxburrow/flux2_vae.hpp"
 #include "foxburrow/module_bytes.hpp"
@@ -106,8 +106,8 @@ std::vector<double> get_schedule(int num_steps, int image_seq_len) {
 // forwards (read-only weights), so a byte-identical VAE across checkpoints resolves
 // to ONE refcounted GPU copy keyed by content payload. (global_vae_cache() is NOT
 // reusable: it hard-codes the AutoencoderKL holder and keys on a source pointer.)
-ComponentModuleCache<Flux2VAE>& flux2_vae_cache() {
-    static ComponentModuleCache<Flux2VAE> inst;
+ComponentStore<Flux2VAE>& flux2_vae_cache() {
+    static ComponentStore<Flux2VAE> inst;
     return inst;
 }
 
@@ -119,8 +119,8 @@ ComponentModuleCache<Flux2VAE>& flux2_vae_cache() {
 // content payload, keeping the scheduler residency credit ("flux2_dit" subkind,
 // "flux2" family) sound. (Flux2 has NO LoRA path, so there is no streamer-LoRA
 // leak to guard against, unlike the S3-DiT.)
-ComponentModuleCache<Flux2DiT>& flux2_dit_cache() {
-    static ComponentModuleCache<Flux2DiT> inst;
+ComponentStore<Flux2DiT>& flux2_dit_cache() {
+    static ComponentStore<Flux2DiT> inst;
     return inst;
 }
 

@@ -1,0 +1,246 @@
+#pragma once
+
+// Content-addressed shared components as Model<Module> masters.
+//
+// Drop-in replacement for ComponentModuleCache<HolderT>: same get()/drop()
+// signatures, same measurement bracket, same registry entry, same
+// inner-refcount DECLINE contract. The difference is that the master is a
+// Model<Module> whose per-card DeviceCopy the residency ledger owns directly,
+// instead of a second store that can disagree with it.
+//
+// LIFETIME CONTRACT, and it is not the same as the cache this replaces.
+// ComponentModuleCache invoked the loader synchronously inside get() and threw
+// it away; a master STORES the loader and re-invokes it on every
+// re-materialise after an eviction. So every capture must be BY VALUE and must
+// own what it names -- a [&] or a raw pointer to caller state dangles on the
+// second load, not the first, which no cold-load test can see. (That is
+// exactly the bug the SDXL VAE port shipped; see 4ef8dd1.) All 17 existing
+// call sites were audited and already capture owning shared_ptrs by value.
+
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include <c10/cuda/CUDAGuard.h>
+#include <spdlog/spdlog.h>
+
+#include "foxburrow/broker.hpp"
+#include "foxburrow/content_key.hpp"
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/model_base.hpp"
+#include "foxburrow/module_bytes.hpp"
+#include "foxburrow/pcie_topology.hpp"
+#include "foxburrow/vram_registry.hpp"
+
+namespace foxburrow {
+
+template <typename HolderT>
+class ComponentModel final : public Model<HolderT> {
+public:
+    using LoadFn = std::function<void(HolderT&, torch::Device, c10::ScalarType)>;
+
+    ComponentModel(ContentKey key, ComponentPayloadHash payload, std::string label,
+                   std::string family, std::string subkind, c10::ScalarType dtype,
+                   double evict_priority, std::shared_ptr<const void> src_pin,
+                   LoadFn loader, std::shared_ptr<std::size_t> min_bytes)
+        : Model<HolderT>(std::move(key)), payload_(payload), label_(std::move(label)),
+          family_(std::move(family)), subkind_(std::move(subkind)), dtype_(dtype),
+          evict_priority_(evict_priority), src_pin_(std::move(src_pin)),
+          loader_(std::move(loader)), min_bytes_(std::move(min_bytes)) {}
+
+    // Materialised straight onto the device; src_pin_ keeps the upstream source
+    // alive but is not a host copy this pool budgets.
+    std::size_t host_bytes() const noexcept override { return 0; }
+
+    const std::string& label() const noexcept { return label_; }
+
+protected:
+    DeviceCopy materialise(Gpu& g) override {
+        const torch::Device device = g.device();
+
+        auto model = std::make_shared<HolderT>();
+        // Bracket the load with the per-process allocated_bytes counter (NOT
+        // cudaMemGetInfo -- system-wide + races other procs). The loader
+        // allocates storage + DMAs the weights and syncs internally; floor the
+        // delta with the exact module footprint so a pool with free blocks
+        // can't undercount.
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto before = allocated_bytes_on(device);
+        loader_(*model, device, dtype_);
+        if (device.is_cuda()) {
+            c10::cuda::CUDAGuard guard(device);
+            torch::cuda::synchronize(device.index());
+        }
+        const auto after = allocated_bytes_on(device);
+        const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
+        const std::size_t module_bytes = resident_module_bytes(**model, device);
+        std::size_t measured           = std::max(delta_bytes, module_bytes);
+        if (min_bytes_ && *min_bytes_ > measured) {
+            // Caller-known footprint wins. Log it: a large gap means an
+            // automatic measure is blind to part of this component, which is
+            // exactly the condition that starves the eviction planner.
+            spdlog::info("component-model: {} measured {:.1f} MiB but caller floor is "
+                         "{:.1f} MiB — recording the floor (automatic measure is blind to "
+                         "{:.1f} MiB of this component)",
+                         subkind_, measured / (1024.0 * 1024.0),
+                         *min_bytes_ / (1024.0 * 1024.0),
+                         (*min_bytes_ - measured) / (1024.0 * 1024.0));
+            measured = *min_bytes_;
+        }
+
+        // §7.6.4 bandwidth-ledger feed — the H2D load is a real upstream-PCIe
+        // sample, identical to the UNet / VAE feeds. Fed under the broker lock.
+        if (device.is_cuda() && measured > 0) {
+            const double load_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (load_ms > 0.5) {   // ignore sub-ms loads (timer noise dominates)
+                const int sw = PcieTopology::instance().switch_of(device.index());
+                broker_instance().add_switch_sample(
+                    sw, static_cast<double>(measured) / load_ms, /*dirty=*/false);
+            }
+        }
+
+        spdlog::info("component-model: loaded {} on {} ({:.1f} MiB) payload={}",
+                     subkind_, device.str(), measured / (1024.0 * 1024.0),
+                     payload_.digest.hex().substr(0, 12));
+
+        DeviceCopy copy(model, measured);
+        if (auto* reg = vram_registry_for(device)) {
+            VRAMRegistry::Entry re;
+            re.family         = family_;
+            re.subkind        = subkind_;
+            re.label          = label_;
+            re.payload        = payload_;   // §7.6.2 CRITICAL — scheduler credit key.
+                                            // Deliberately the RAW payload, not the
+                                            // dtype-qualified ContentKey hash.
+            re.bytes          = measured;
+            re.evict_priority = evict_priority_;
+            // DECLINE on the INNER module's refcount, exactly as
+            // ComponentModuleCache did: callers adopt the holder out of the
+            // copy, so the outer shared_ptr stays unique and a wrapper-level
+            // test would free a module still in use mid-forward.
+            std::weak_ptr<HolderT> weak = model;
+            re.unload = [weak, this, idx = g.cuda_index()]() -> bool {
+                auto sp = weak.lock();
+                if (!sp) return true;
+                if ((*sp).ptr().use_count() > 1) return false;   // still adopted
+                this->drop_copy(idx);
+                return true;
+            };
+            copy.set_token(reg->register_entry(std::move(re)));
+        }
+        return copy;
+    }
+
+private:
+    ComponentPayloadHash         payload_;
+    std::string                  label_;
+    std::string                  family_;
+    std::string                  subkind_;
+    c10::ScalarType              dtype_;
+    double                       evict_priority_;
+    std::shared_ptr<const void>  src_pin_;
+    LoadFn                       loader_;
+    std::shared_ptr<std::size_t> min_bytes_;
+};
+
+// One store per component slot, keyed by content. Mirrors
+// ComponentModuleCache's surface so the call sites are a rename.
+template <typename HolderT>
+class ComponentStore {
+public:
+    using LoadFn = typename ComponentModel<HolderT>::LoadFn;
+
+    struct Loaded {
+        HolderT             model{nullptr};
+        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+    };
+
+    Loaded get(const ComponentPayloadHash& payload,
+               torch::Device device,
+               c10::ScalarType dtype,
+               const char* subkind,
+               std::string label,
+               double evict_priority,
+               std::shared_ptr<const void> src_pin,
+               const LoadFn& loader,
+               const char* family = "sdxl",
+               std::shared_ptr<std::size_t> min_bytes = nullptr)
+    {
+        const ContentKey key = key_for(payload, dtype, subkind, family, label, src_pin.get());
+
+        std::shared_ptr<ComponentModel<HolderT>> master;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = models_.find(key);
+            if (it != models_.end()) {
+                master = it->second;
+            } else {
+                master = std::make_shared<ComponentModel<HolderT>>(
+                    key, payload, std::move(label), family, subkind, dtype,
+                    evict_priority, std::move(src_pin), loader, std::move(min_bytes));
+                models_.emplace(key, master);
+            }
+        }
+
+        Gpu& card = Gpus::instance().card(device.index());
+        HolderT& m = master->module_on(card);
+        const auto token = master->device_token_on(card);
+        if (auto* reg = vram_registry_for(device); reg && token) reg->touch(token);
+        return {m, token};
+    }
+
+    void drop(const ComponentPayloadHash& payload, torch::Device device,
+              c10::ScalarType dtype)
+    {
+        // Route through the registry's unload hook so the inner-refcount
+        // recheck happens under its lock -- a copy another pipeline still
+        // holds stays resident and the drop is DECLINED.
+        std::shared_ptr<ComponentModel<HolderT>> master;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& [k, m] : models_) {
+                if (k.hash == key_hash(payload, dtype)) { master = m; break; }
+            }
+        }
+        if (!master) return;
+        Gpu& card = Gpus::instance().card(device.index());
+        if (const auto token = master->device_token_on(card)) {
+            if (auto* reg = vram_registry_for(device)) reg->unload(token);
+        }
+    }
+
+private:
+    static ComponentPayloadHash key_hash(const ComponentPayloadHash& payload,
+                                         c10::ScalarType dtype)
+    {
+        return payload_hash_of(payload.digest.hex() + ":" +
+                               std::to_string(static_cast<int>(dtype)));
+    }
+
+    static ContentKey key_for(const ComponentPayloadHash& payload, c10::ScalarType dtype,
+                              const char* subkind, const char* family,
+                              const std::string& label, const void* src)
+    {
+        ComponentPayloadHash base = payload;
+        if (!base.valid()) {
+            // No content handle -- fall back to the source pointer so distinct
+            // sources still get distinct masters rather than colliding into one.
+            base = payload_hash_of(std::to_string(reinterpret_cast<std::uintptr_t>(src)) +
+                                   ":" + subkind);
+        }
+        ContentKey k;
+        k.ref  = ModelRef{family_from_string(family), ModelSubkind::Unknown, label};
+        k.hash = key_hash(base, dtype);
+        return k;
+    }
+
+    std::mutex mu_;
+    std::unordered_map<ContentKey, std::shared_ptr<ComponentModel<HolderT>>,
+                       ContentKeyHash> models_;
+};
+
+}  // namespace foxburrow

@@ -10,7 +10,7 @@
 #include "foxburrow/vram_registry.hpp"
 
 #include <unordered_set>
-#include "foxburrow/component_module_cache.hpp"
+#include "foxburrow/component_model.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/image_ops.hpp"
 
@@ -328,27 +328,27 @@ std::size_t ltx_gemma_resident_bytes(torch::Device device) {
 // privately: the registry reported tracked=0 against 14.7 GiB of untracked
 // memory, and admission could neither account for LTX nor free SDXL to make
 // room for it.
-ComponentModuleCache<LtxTextEncoder>& ltx_text_cache() {
-    static ComponentModuleCache<LtxTextEncoder> inst; return inst;
+ComponentStore<LtxTextEncoder>& ltx_text_cache() {
+    static ComponentStore<LtxTextEncoder> inst; return inst;
 }
 // Width of the LTX audio stream: 2048, half the video dim. Used for the audio
 // text head, the audio connector, and the DiT's audio modules.
 constexpr int64_t kLtxAudioDim = 2048;
 
-ComponentModuleCache<LtxConnector>& ltx_audio_conn_cache() {
-    static ComponentModuleCache<LtxConnector> inst; return inst;
+ComponentStore<LtxConnector>& ltx_audio_conn_cache() {
+    static ComponentStore<LtxConnector> inst; return inst;
 }
-ComponentModuleCache<LtxConnector>& ltx_conn_cache() {
-    static ComponentModuleCache<LtxConnector> inst; return inst;
+ComponentStore<LtxConnector>& ltx_conn_cache() {
+    static ComponentStore<LtxConnector> inst; return inst;
 }
-ComponentModuleCache<LtxDiT>& ltx_dit_cache() {
-    static ComponentModuleCache<LtxDiT> inst; return inst;
+ComponentStore<LtxDiT>& ltx_dit_cache() {
+    static ComponentStore<LtxDiT> inst; return inst;
 }
-ComponentModuleCache<LtxVideoVAE>& ltx_vae_cache() {
-    static ComponentModuleCache<LtxVideoVAE> inst; return inst;
+ComponentStore<LtxVideoVAE>& ltx_vae_cache() {
+    static ComponentStore<LtxVideoVAE> inst; return inst;
 }
-ComponentModuleCache<LtxLatentUpsampler>& ltx_ups_cache() {
-    static ComponentModuleCache<LtxLatentUpsampler> inst; return inst;
+ComponentStore<LtxLatentUpsampler>& ltx_ups_cache() {
+    static ComponentStore<LtxLatentUpsampler> inst; return inst;
 }
 
 

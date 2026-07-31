@@ -4,7 +4,7 @@
 #include <mutex>
 
 #include "foxburrow/component_id.hpp"          // content_tag / payload_hash_of
-#include "foxburrow/component_module_cache.hpp"  // content-addressed shared VAE cache
+#include "foxburrow/component_model.hpp"         // content-addressed shared component masters
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
 #include "foxburrow/flow_match_sampler.hpp"
@@ -156,8 +156,8 @@ void load_with_mapper(ModuleT& m, SafetensorsFile& w,
 // payload — re-loading per pipeline is avoided and the scheduler's residency credit
 // reflects a real reuse. (global_vae_cache() is NOT reusable here: it hard-codes the
 // AutoencoderKL holder and keys on a source pointer, not content.)
-ComponentModuleCache<FluxAutoencoderKL>& zimage_vae_cache() {
-    static ComponentModuleCache<FluxAutoencoderKL> inst;
+ComponentStore<FluxAutoencoderKL>& zimage_vae_cache() {
+    static ComponentStore<FluxAutoencoderKL> inst;
     return inst;
 }
 
@@ -167,8 +167,8 @@ ComponentModuleCache<FluxAutoencoderKL>& zimage_vae_cache() {
 // in-place streaming mutation cannot race — the share is safe. A byte-identical DiT
 // across pipeline instances resolves to ONE refcounted GPU copy keyed by content
 // payload, so the scheduler's residency credit reflects a genuine reuse.
-ComponentModuleCache<S3DiT>& zimage_dit_cache() {
-    static ComponentModuleCache<S3DiT> inst;
+ComponentStore<S3DiT>& zimage_dit_cache() {
+    static ComponentStore<S3DiT> inst;
     return inst;
 }
 
@@ -178,8 +178,8 @@ ComponentModuleCache<S3DiT>& zimage_dit_cache() {
 // Z-Image's 4B and Flux2's 8B are distinct files → distinct content keys → distinct
 // entries in this one cache. Same one-task-per-GPU serialization argument as the DiT
 // makes the per-device streaming mutation race-free.
-ComponentModuleCache<Qwen3Model>& qwen_module_cache() {
-    static ComponentModuleCache<Qwen3Model> inst;
+ComponentStore<Qwen3Model>& qwen_module_cache() {
+    static ComponentStore<Qwen3Model> inst;
     return inst;
 }
 

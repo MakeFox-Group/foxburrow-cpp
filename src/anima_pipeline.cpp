@@ -20,7 +20,7 @@
 #include "foxburrow/esrgan_common.hpp"
 
 #include "foxburrow/component_id.hpp"           // payload_hash_of / content_tag
-#include "foxburrow/component_module_cache.hpp" // ComponentModuleCache (SDXL/CLIP tier)
+#include "foxburrow/component_model.hpp"       // ComponentStore / ComponentModel masters
 #include "foxburrow/anima_checkpoint.hpp"       // host-RAM baked DiT (shared checkpoint pool)
 #include "foxburrow/cache.hpp"                  // Cache<Checkpoint> (shared host pool)
 #include <c10/cuda/CUDAGuard.h>
@@ -332,12 +332,12 @@ static void materialize_anima_dit_from_weights(AnimaDiT& m, const Weights& w,
 // Registering here is what makes anima's residency VISIBLE to the scheduler credit
 // + eviction ledger (the old bare load_resident was off-ledger → the placement
 // wedge). family="anima" tags every entry.
-ComponentModuleCache<AnimaDiT>& anima_dit_cache() {
-    static ComponentModuleCache<AnimaDiT> inst;
+ComponentStore<AnimaDiT>& anima_dit_cache() {
+    static ComponentStore<AnimaDiT> inst;
     return inst;
 }
-ComponentModuleCache<QwenImageVAE>& anima_vae_cache() {
-    static ComponentModuleCache<QwenImageVAE> inst;
+ComponentStore<QwenImageVAE>& anima_vae_cache() {
+    static ComponentStore<QwenImageVAE> inst;
     return inst;
 }
 

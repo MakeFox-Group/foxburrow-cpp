@@ -166,7 +166,7 @@ TORCH_MODULE(Qwen3Model);
 // machinery (and would share a physical GPU copy only if byte-identical, which they
 // are not). One refcounted GPU copy per (payload, device, dtype). Defined once in
 // zimage_pipeline.cpp; Flux2 routes through the same instance.
-template <typename HolderT> class ComponentModuleCache;
-ComponentModuleCache<Qwen3Model>& qwen_module_cache();
+template <typename HolderT> class ComponentStore;
+ComponentStore<Qwen3Model>& qwen_module_cache();
 
 }  // namespace foxburrow

@@ -1,7 +1,7 @@
 #include "foxburrow/wan_pipeline.hpp"
 
 #include "foxburrow/component_id.hpp"            // payload_hash_of / content_tag
-#include "foxburrow/component_module_cache.hpp"  // ComponentModuleCache (ledger-visible loads)
+#include "foxburrow/component_model.hpp"         // ComponentStore (ledger-visible loads)
 #include "foxburrow/cost_model.hpp"              // vram_coeff::kWan*
 #include "foxburrow/image_io.hpp"                // decode_image_bytes / lanczos_resize_u8 (I2V)
 #include "foxburrow/runtime_tuning.hpp"          // INI [wan] fp8 toggle
@@ -246,16 +246,16 @@ constexpr std::size_t kWanMiB = 1024ull * 1024ull;
 // what makes Wan's residency VISIBLE to the scheduler credit + eviction ledger
 // — a bare load() would be off-ledger and the placement scorer would credit a
 // card nothing for holding a 9.6 GiB DiT. family="wan" tags every entry.
-ComponentModuleCache<UmT5Encoder>& wan_umt5_cache() {
-    static ComponentModuleCache<UmT5Encoder> inst;
+ComponentStore<UmT5Encoder>& wan_umt5_cache() {
+    static ComponentStore<UmT5Encoder> inst;
     return inst;
 }
-ComponentModuleCache<WanDiT>& wan_dit_cache() {
-    static ComponentModuleCache<WanDiT> inst;
+ComponentStore<WanDiT>& wan_dit_cache() {
+    static ComponentStore<WanDiT> inst;
     return inst;
 }
-ComponentModuleCache<WanVAE>& wan_vae_cache() {
-    static ComponentModuleCache<WanVAE> inst;
+ComponentStore<WanVAE>& wan_vae_cache() {
+    static ComponentStore<WanVAE> inst;
     return inst;
 }
 

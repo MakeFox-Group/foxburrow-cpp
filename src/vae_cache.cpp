@@ -7,6 +7,7 @@
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
 #include "foxburrow/stage_bus.hpp"       // notify_component_load (loading VAE event)
 #include "foxburrow/module_bytes.hpp"
+#include "foxburrow/module_load.hpp"     // allocate_storage_on
 #include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/state_dict_loader.hpp"
@@ -24,27 +25,6 @@ namespace foxburrow {
 
 
 namespace {
-
-void allocate_storage_on(torch::nn::Module& m,
-                         torch::Device dev,
-                         c10::ScalarType float_dtype)
-{
-    torch::NoGradGuard no_grad;
-    for (auto& kv : m.named_parameters(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        auto target = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(dev).dtype(target)));
-    }
-    for (auto& kv : m.named_buffers(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        auto target = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(dev).dtype(target)));
-    }
-}
 
 }  // namespace
 
@@ -68,7 +48,12 @@ LoadedVAE VAECache::get(const std::shared_ptr<SafetensorsFile>& weights,
         vae_dtype,
         /*sft_pin=*/ weights,
         /*ckpt_pin=*/ nullptr,
-        [&](AutoencoderKL& model, torch::Device dev, c10::ScalarType dt) {
+        // BY VALUE, not by reference. The master STORES this closure and
+        // re-invokes it every time the device copy is re-materialised after an
+        // eviction -- long after this frame is gone. A [&] capture here dangles
+        // on the second load, not the first, so it survives any test that only
+        // exercises a cold load.
+        [weights, prefix](AutoencoderKL& model, torch::Device dev, c10::ScalarType dt) {
             return load_state_dict_with_prefix(*model, *weights, prefix, dev, dt);
         });
 }

@@ -21,6 +21,7 @@
 
 #include "foxburrow/component_id.hpp"           // payload_hash_of / content_tag
 #include "foxburrow/component_model.hpp"       // ComponentStore / ComponentModel masters
+#include "foxburrow/sdxl_components.hpp"       // pooled checkpoint host tier (baked DiT bags)
 #include "foxburrow/anima_checkpoint.hpp"       // host-RAM baked DiT (shared checkpoint pool)
 #include "foxburrow/cache.hpp"                  // Cache<Checkpoint> (shared host pool)
 #include <c10/cuda/CUDAGuard.h>
@@ -437,7 +438,6 @@ struct AnimaPipeline::Impl {
     std::string dit_lora_sig;
     // Shared host-RAM baked-checkpoint pool (SDXL's Cache<Checkpoint>); null = no host cache
     // (bake every time, legacy behaviour). Set by the dispatcher right after construction.
-    Cache<Checkpoint>* baked_cache = nullptr;
 
     Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& q, const T5Tokenizer& t)
         : device(d), dtype(dt), qtok(&q), ttok(&t) {}
@@ -522,10 +522,6 @@ void AnimaPipeline::unload_qwen() {
 }
 bool AnimaPipeline::qwen_loaded() const { return impl_->qwen_loaded; }
 
-void AnimaPipeline::set_baked_checkpoint_cache(Cache<Checkpoint>* cache) {
-    impl_->baked_cache = cache;
-}
-
 AnimaDiT& AnimaPipeline::load_dit(
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& loras,
     const std::vector<LoraRequest>& lora_reqs)
@@ -574,21 +570,22 @@ AnimaDiT& AnimaPipeline::load_dit(
                           + (lora_sig.empty() ? std::string() : (":lora:" + lora_sig));
     const auto payload = payload_hash_of(content_tag(impl_->bundle.primary->path()) + ":" + tag);
 
-    // Host-RAM baked-DiT key in the SHARED checkpoint pool. LoRA'd variants ONLY — a clean DiT
-    // reload is a cheap disk+H2D, not a 30 s bake, so it doesn't need the host tier. Synthetic
-    // sibling path of the DiT tagged with the variant payload: stable + unique per (model,
-    // lora-stack), stem() stays the real DiT filename (mirrors SDXL's sdxl_baked_key_path).
-    std::filesystem::path host_key;
-    if (!lora_sig.empty() && impl_->baked_cache) {
-        const auto& pp = impl_->bundle.primary->path();
-        host_key = pp.parent_path() / ("#animabake=" + payload.digest.hex()) / pp.filename();
-    }
+    // Host-RAM baked-DiT master in the SHARED [cache-N] pool. LoRA'd variants ONLY — a clean DiT
+    // reload is a cheap disk+H2D, not a 30 s bake, so it doesn't need the host tier.
+    //
+    // The key is now (DiT path, lora sig) via the pooled helper, not a synthetic
+    // "#animabake=<hex>" sibling path: the pool keys by content, so a fabricated path is
+    // exactly the convention ContentKey replaces. ModelFamily::Anima charges the master to
+    // Anima's pool, and the non-empty sig types it as a bake so it evicts before clean bases.
+    const std::filesystem::path host_base =
+        impl_->bundle.primary ? impl_->bundle.primary->path() : std::filesystem::path{};
+    const bool host_tier = !lora_sig.empty() && !host_base.empty();
     auto loaded = anima_dit_cache().get(
         payload, impl_->device, impl_->dtype, "anima_dit",
         stage_model_or("Anima-DiT"), /*evict_priority=*/1.0,
         impl_->bundle.primary,   // src_pin
         [src = impl_->bundle.primary, loras, lora_named, payload,
-         host_cache = impl_->baked_cache, host_key, sig = lora_sig](
+         host_tier, host_base, sig = lora_sig](
             AnimaDiT& m, torch::Device dev, c10::ScalarType dt) {
             m = AnimaDiT();
 
@@ -596,9 +593,9 @@ AnimaDiT& AnimaPipeline::load_dit(
             // H2D from the host-cached baked weights — NO clean load, NO 30 s re-bake. This is
             // the whole point: VRAM eviction drops only the GPU copy; the baked weights survive
             // in the checkpoint_gib RAM pool (shared with SDXL) and reload cheaply on any GPU.
-            if (!loras.empty() && host_cache) {
+            if (!loras.empty() && host_tier) {
                 auto host = std::static_pointer_cast<const AnimaCheckpoint>(
-                    host_cache->get_if_present(host_key));
+                    get_checkpoint_pooled_if_present(ModelFamily::Anima, host_base, sig));
                 if (host) {
                     ComponentLoadScope load_scope(StageKind::LOAD_DIT, stage_model_or("Anima-DiT"));
                     spdlog::info("[anima] baked DiT host-cache HIT on {} — H2D restore, NO re-bake "
@@ -634,19 +631,21 @@ AnimaDiT& AnimaPipeline::load_dit(
                 // miss (after eviction, on ANY GPU) restores via H2D instead of re-baking. The
                 // bake STAYS in VRAM (this module runs the job); the host copy is a byproduct.
                 // get_or_load single-flights the populate — a racing GPU may have won (cheap hit).
-                if (host_cache) {
+                if (host_tier) {
                     auto bag = std::make_shared<Weights>(capture_anima_dit_to_host(m, dev, dt));
                     spdlog::info("[anima] baked DiT D2H-captured to shared host pool "
                                  "({:.0f} MiB) — survives VRAM eviction", bag->bytes() / (1024.0 * 1024.0));
-                    host_cache->get_or_load(
-                        host_key,
-                        [bag, sig, payload](Cache<Checkpoint>::GateRelease g)
+                    // Single-flights the populate, as get_or_load did -- a racing GPU may
+                    // have won, which is a cheap hit. evict-before-clean now comes from the
+                    // anima-bakes type priority instead of an `ephemeral` flag.
+                    (void)load_checkpoint_pooled(
+                        ModelFamily::Anima, host_base, sig,
+                        [bag, sig, payload](std::function<void()> g)
                                 -> std::shared_ptr<const Checkpoint> {
                             g();
                             return std::make_shared<const AnimaCheckpoint>(
                                 std::move(*bag), sig, payload);
-                        },
-                        /*ephemeral=*/true);
+                        });
                 }
             } else {
                 // No-LoRA HOT PATH: promote the clean DiT's big projections to the native fp8 E4M3

@@ -1204,6 +1204,9 @@ int main(int argc, char** argv) {
     // accepted. A config with no [cache-N] sections leaves the cache empty and
     // the legacy per-kind caches in force.
     foxburrow::ModelCache::init(ini.caches);
+    // Pools exist now: hook the checkpoint-eviction -> pipeline-drop path that
+    // the dispatcher could not wire in its own constructor.
+    dispatcher.wire_pool_eviction();
 
     foxburrow::register_all_stage_decomposers();
     foxburrow::DemandTracker::instance().attach(bus);

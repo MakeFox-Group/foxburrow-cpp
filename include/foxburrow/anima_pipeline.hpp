@@ -50,7 +50,9 @@ public:
     // Shared host-RAM checkpoint pool (the SAME Cache<Checkpoint> SDXL uses). When set, a
     // baked LoRA DiT is D2H-copied here after the GPU bake, so VRAM eviction drops only the
     // GPU copy and the next load restores via H2D instead of a 30 s re-bake.
-    void set_baked_checkpoint_cache(Cache<Checkpoint>* cache);
+    // set_baked_checkpoint_cache is GONE: the baked-DiT host tier is reached
+    // through load_checkpoint_pooled(ModelFamily::Anima, ...) directly, so there
+    // is no cache pointer to inject and no way to forget to inject it.
     void invalidate_loaded() override;
     GeneratedImage generate(const GenerateParams& req) override;
 

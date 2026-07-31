@@ -294,8 +294,17 @@ public:
     Cache<CachedSafetensors>& lora_cache() { return *lora_cache_; }
     Cache<CachedSafetensors>& vae_cache()  { return *vae_cache_; }
     Cache<CachedSafetensors>& ltx_cache()  { return *ltx_cache_; }
-    Cache<Checkpoint>& sdxl_checkpoint_cache() { return *sdxl_ckpt_cache_; }
-    const Cache<Checkpoint>& sdxl_checkpoint_cache() const { return *sdxl_ckpt_cache_; }
+    // Hook the pending-pipeline-drop path onto the checkpoint pools. MUST be
+    // called after ModelCache::init(), which runs later than this dispatcher's
+    // constructor -- touching the pool before init throws
+    // "ModelCache::system() before init()". Without it, a pool eviction leaves
+    // the SDXLPipeline holding weights the pool no longer accounts.
+    void wire_pool_eviction();
+
+    // sdxl_checkpoint_cache() is GONE. Materialised checkpoints (SDXL clean +
+    // baked, and Anima's baked DiT bags) are masters in the [cache-N] pools,
+    // reached through load_checkpoint_pooled(). There is no accessor because
+    // there is no second store to reach.
 
     // JoyCaption VLM cache (one immutable VLMModel per device). The caption op
     // resolves via vlm_cache().get_or_load(vlm_key(dir, device), loader).
@@ -578,7 +587,9 @@ private:
     // old `ckpt_cache_` still holds Z-Image + Flux2 primaries during the
     // transition; SDXL routes through this one. Shares the
     // `checkpoint_cache_bytes` budget — see Dispatcher ctor.
-    std::unique_ptr<Cache<Checkpoint>> sdxl_ckpt_cache_;  // SHARED pool: holds SDXL + Anima baked variants
+
+    // Set in the ctor, consumed by wire_pool_eviction() once the pools exist.
+    std::function<void(const std::filesystem::path&)> pipeline_drop_;
 
     // JoyCaption VLM, migrated off the bespoke VLMCache onto the typed cache.
     // One immutable VLMModel per device; LRU-budgeted across the fleet.

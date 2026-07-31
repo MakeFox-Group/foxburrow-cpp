@@ -5,6 +5,7 @@
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/gpu_class.hpp"   // /vram: per-card capability class
 #include "foxburrow/model_cache.hpp"   // /host_cache: [cache-N] pool state
+#include "foxburrow/sdxl_components.hpp"   // SdxlCheckpointModel (warm_baked reads its value)
 #include "foxburrow/model_loader_gate.hpp"
 #include "foxburrow/birefnet.hpp"
 #include "foxburrow/image_io.hpp"
@@ -1986,15 +1987,25 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // small strings out under the cache lock, then build the JSON outside it.
     std::vector<std::string> sdxl_clean_stems;
     std::vector<std::pair<std::string, std::string>> sdxl_baked;   // (clean stem, RAW canonical sig)
-    dispatcher.sdxl_checkpoint_cache().snapshot_values(
-        [&](const Checkpoint& cbase, const auto& /*key_path*/) {
-            // The pool is shared (SDXL + Anima baked variants); this advertise is SDXL-only.
-            const auto* c = dynamic_cast<const SDXLCheckpoint*>(&cbase);
-            if (!c) return;   // skip non-SDXL entries
-            std::string stem = c->source_path.stem().string();
-            if (c->baked_lora_sig.empty()) sdxl_clean_stems.push_back(std::move(stem));
-            else sdxl_baked.emplace_back(std::move(stem), c->baked_lora_sig);
-        });
+    // Reads the pool now, but the SAME field: warm_baked comes from each
+    // checkpoint's baked_lora_sig, never from the key, so the wire format is
+    // unchanged by the store move. Both roles -- a baked variant is its own type.
+    for (foxburrow::ModelRole role : {foxburrow::ModelRole::Checkpoint,
+                                      foxburrow::ModelRole::Bake}) {
+        foxburrow::ModelCache::system()
+            .pool_for(foxburrow::ModelType{foxburrow::ModelFamily::SDXL, role})
+            .snapshot_values([&](const std::shared_ptr<foxburrow::ModelBase>& m) {
+                auto* cm = dynamic_cast<foxburrow::SdxlCheckpointModel*>(m.get());
+                if (!cm) return;
+                // The pool is shared (SDXL + Anima bakes); this advertise is SDXL-only.
+                const auto* c =
+                    dynamic_cast<const foxburrow::SDXLCheckpoint*>(cm->checkpoint().get());
+                if (!c) return;
+                std::string stem = c->source_path.stem().string();
+                if (c->baked_lora_sig.empty()) sdxl_clean_stems.push_back(std::move(stem));
+                else sdxl_baked.emplace_back(std::move(stem), c->baked_lora_sig);
+            });
+    }
     for (auto& s : sdxl_clean_stems) warm.push_back(std::move(s));
     out["warm_models"] = std::move(warm);
     // warm_baked: the matchable descriptor is the RAW human-readable canonical sig
@@ -4434,8 +4445,8 @@ void handle_one_request(
                 };
 
                 nlohmann::json caches = nlohmann::json::array();
-                caches.push_back(emit_cache_t(dispatcher.sdxl_checkpoint_cache(),
-                                              "sdxl_checkpoint_cache", "typed", "sdxl"));
+                // sdxl_checkpoint_cache is gone: materialised checkpoints are in
+                // the [cache-N] pools and already appear under "pools" below.
                 caches.push_back(emit_cache_t(dispatcher.checkpoint_cache(),
                                               "checkpoint_cache", "file", "zimage_flux2_misc"));
                 caches.push_back(emit_cache_t(dispatcher.lora_cache(),

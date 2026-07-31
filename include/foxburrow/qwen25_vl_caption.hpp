@@ -5,7 +5,7 @@
 // embeddings into the Qwen2.5 decoder (qwen25_vl) at the <|image_pad|> tokens,
 // build 3-D M-RoPE positions (get_rope_index), prefill + autoregressive decode,
 // and detokenize. Mirrors JoyCaption's public surface (open_shards /
-// build_from_shards / caption) so it drops into the same Cache<VLMModel> gate.
+// build_from_shards / caption) so it drops into the same VlmModel gate split.
 
 #include "foxburrow/joycaption.hpp"          // JoyCaptionOptions (shared gen knobs)
 #include "foxburrow/qwen25_vl.hpp"
@@ -27,7 +27,7 @@ public:
     static std::unique_ptr<Qwen25VLCaptioner> load(
         const std::filesystem::path& model_dir, torch::Device device);
 
-    // Split-phase load for the Cache<VLMModel> disk gate (mirrors JoyCaption).
+    // Split-phase load for the VlmModel disk gate (mirrors JoyCaption).
     struct ShardSet {
         std::vector<std::shared_ptr<SafetensorsFile>> shards;
         Qwen3Tokenizer                                tok;

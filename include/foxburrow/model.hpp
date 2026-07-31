@@ -60,6 +60,12 @@ enum class ModelSubkind : std::uint8_t {
     WanDit         = 47,
     WanVae         = 48,
     // VLM (JoyCaption)
+    // The whole captioner as ONE cacheable unit. The three JoyCap* subkinds
+    // below name the sub-modules of the JoyCaption bundle, but what the pool
+    // holds -- and what the ledger charges -- is the entire VLM, either bundle
+    // (JoyCaption) or Qwen2.5-VL. Without its own subkind a VLM master cannot
+    // reach ModelRole::Vlm and would type as a plain checkpoint.
+    Vlm            = 49,
     JoyCapLlama3   = 50,
     JoyCapProjector= 51,
     JoyCapSiglip   = 52,

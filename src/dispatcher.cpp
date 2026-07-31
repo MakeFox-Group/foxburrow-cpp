@@ -103,41 +103,19 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                  config_.checkpoint_cache_bytes / 1073741824.0,
                  2.0 * config_.checkpoint_cache_bytes / 1073741824.0);
 
-    // JoyCaption VLM cache — one immutable VLMModel per device (~6 GiB each).
-    // Budget = (num GPUs) * 6 GiB so every card can hold its own resident copy
-    // without LRU thrash; cross-card pressure still defers to the per-device
-    // VRAMRegistry, which evicts under real VRAM contention.
-    {
-        const std::size_t vlm_per_dev = std::size_t{6} << 30;   // 6 GiB
-        const std::size_t vlm_budget  = vlm_per_dev *
-            std::max<std::size_t>(1, config_.devices.size());
-        vlm_cache_ = std::make_unique<Cache<VLMModel>>(vlm_budget);
-    }
-    // on_evict fires for BOTH cache-driven (LRU/budget) eviction AND the registry
-    // unload hook's erase(). Either way: unregister the matching VRAMRegistry
-    // Entry (keep the ledger consistent with the cache) and trigger a deferred
-    // emptyCache on the device. The PHYSICAL JoyCaption free still waits for the
-    // last shared_ptr<const VLMModel> holder — an in-flight caption holds its
-    // get_or_load result across caption() — so emptyCache only reclaims blocks
-    // already released. forget() is idempotent (no-op if the registry path
-    // already erased the Entry via unload()).
-    vlm_cache_->set_on_evict([this](const std::filesystem::path& path) {
-        const auto key = std::filesystem::weakly_canonical(path).string();
-        std::optional<VlmRegHandle> h;
-        {
-            std::lock_guard lg(vlm_reg_mu_);
-            if (auto it = vlm_reg_.find(key); it != vlm_reg_.end()) {
-                h = it->second;
-                vlm_reg_.erase(it);
-            }
-        }
-        if (!h) return;
-        Gpus::instance().card(h->device.index()).forget_model(h->token);
-        if (h->device.is_cuda()) {
-            c10::cuda::CUDAGuard g(h->device);
-            c10::cuda::CUDACachingAllocator::emptyCache();
-        }
-    });
+    // The VLM has no cache of its own any more: it is a Model<VLMModel> master
+    // in the [cache-3] forever pool with one DeviceCopy per card, exactly like
+    // the upscaler and bgremover. What that deletes is worth naming, because it
+    // was the whole reason this store looked like a host cache:
+    //
+    //   - the key was `<dir>/<name>@<device>`, so the DEVICE was part of the
+    //     identity and one model on two cards was two unrelated entries;
+    //   - the registry Token could not live in the cache value, so a side map
+    //     (vlm_reg_ + its mutex) held (key -> token+device) and an on_evict hook
+    //     kept the two halves in step in both directions.
+    //
+    // A DeviceCopy holds its own token and is keyed by cuda_index, so both the
+    // synthetic key and the side map are structurally gone rather than tidied.
 
     // Eviction → drop the now-stale per-worker SDXLPipeline. Same mechanism
     // as the file-cache callback below — the eviction fires on the loader
@@ -1267,100 +1245,139 @@ Cache<Checkpoint>::Loader Dispatcher::make_clean_sdxl_loader(
     };
 }
 
-// Synthetic per-device cache key for the single VLM model. weakly_canonical
-// (cache.hpp) collapses it to one stable distinct string per device, while the
-// dir prefix keeps the diagnostics (`cache: <stem> ...`) meaningful.
-std::filesystem::path Dispatcher::vlm_key(const std::filesystem::path& vlm_dir,
-                                          const std::string& model_name,
-                                          torch::Device device) const {
-    return vlm_dir / (model_name + "@" + device.str());
-}
+namespace {
 
-// Cache<VLMModel> loader for `device`. Mirrors make_clean_sdxl_loader's gate
-// split: the SERIAL disk-read phase (open_shards) runs under the global disk-
-// loader gate, release_gate() fires, then the parallel-safe GPU phase
-// (build_from_shards → ->to(device,bf16)/load_from/stream-sync) runs out of the
-// gate. This is what finally puts a VLM cold load under the global disk gate (it
-// was NOT before): a cold VLM load now consumes one of the ~3 global permits.
-//
-// Alongside the cache insert it registers a single-owner VRAMRegistry Entry
-// (family="vlm") and records (key -> token+device) so the cache's on_evict can
-// keep the ledger and the cache consistent in BOTH eviction directions.
-Cache<VLMModel>::Loader Dispatcher::make_vlm_loader(torch::Device device,
-                                                   const std::string& model_name) {
-    const std::filesystem::path vlm_dir = config_.vlm_dir;
-    const std::string mname = model_name.empty() ? std::string(kVlmModelName)
-                                                 : model_name;
-    // Route by name: anything containing "qwen" (case-insensitive) → Qwen2.5-VL,
-    // loaded from the `vlm_dir/<model_name>` subdirectory. Otherwise JoyCaption
-    // (legacy), loaded from vlm_dir directly.
-    std::string lc = mname;
-    for (auto& ch : lc) ch = (char)std::tolower((unsigned char)ch);
-    const bool is_qwen = lc.find("qwen") != std::string::npos;
+// The VLM master: one per (directory, model name), with the card it runs on as
+// a DeviceCopy underneath rather than part of the identity. Same shape as the
+// upscaler and bgremover, and it lives in the same [cache-3] forever pool.
+class VlmModel final : public Model<VLMModel> {
+public:
+    VlmModel(ContentKey key, std::filesystem::path root, std::string name,
+             bool is_qwen)
+        : Model<VLMModel>(std::move(key)), root_(std::move(root)),
+          name_(std::move(name)), is_qwen_(is_qwen) {}
 
-    return [this, vlm_dir, device, mname, is_qwen](Cache<VLMModel>::GateRelease release_gate)
-               -> std::shared_ptr<const VLMModel> {
-        if (vlm_dir.empty())
-            throw std::runtime_error("vlm_cache: vlm_dir not configured");
+    // build_from_shards streams to the device and the shards close behind it,
+    // so the master owns identity and device copies, not host bytes.
+    [[nodiscard]] std::size_t host_bytes() const noexcept override { return 0; }
 
-        ComponentLoadScope load_scope(StageKind::LOAD_VLM, stage_model_or(mname));
-        spdlog::info("vlm_cache: loading {} on {}", mname, device.str());
+protected:
+    DeviceCopy materialise(Gpu& g) override {
+        const torch::Device device = g.device();
+        ComponentLoadScope load_scope(StageKind::LOAD_VLM, stage_model_or(name_));
+        spdlog::info("vlm: loading {} on {}", name_, device.str());
 
-        const auto key = std::filesystem::weakly_canonical(
-            vlm_key(vlm_dir, mname, device)).string();
+        // Gate split, as before: the SERIAL disk read (open_shards) holds a
+        // global disk-loader permit, which drops before the parallel-safe GPU
+        // phase. Model::on()'s latch only serialises the SAME model on the SAME
+        // card, so this gate is still what bounds cold reads across cards.
+        auto gate = model_loader_gate().acquire();
 
-        // --- Backend-specific build (serial disk read → release → GPU phase) ---
         std::shared_ptr<JoyCaption>        jc;
         std::shared_ptr<Qwen25VLCaptioner> qc;
         std::size_t total_bytes = 0;
         std::string subkind;
-        if (is_qwen) {
-            auto ss = Qwen25VLCaptioner::open_shards(vlm_dir / mname);
-            release_gate();
-            c10::cuda::OptionalCUDAGuard g(device.is_cuda()
-                ? c10::optional<c10::Device>(device) : c10::nullopt);
+        if (is_qwen_) {
+            auto ss = Qwen25VLCaptioner::open_shards(root_);
+            gate.release();
+            c10::cuda::CUDAGuard cg(device);
             auto uniq = Qwen25VLCaptioner::build_from_shards(std::move(ss), device);
             qc.reset(uniq.release());
             // 7B bf16 (~15.3 GiB) + vision tower (~1.3 GiB) + KV/prefill transient.
             total_bytes = std::size_t{20} << 30;
             subkind = "qwen25vl";
         } else {
-            auto ss = JoyCaption::open_shards(vlm_dir);
-            release_gate();
-            c10::cuda::OptionalCUDAGuard g(device.is_cuda()
-                ? c10::optional<c10::Device>(device) : c10::nullopt);
+            auto ss = JoyCaption::open_shards(root_);
+            gate.release();
+            c10::cuda::CUDAGuard cg(device);
             auto uniq = JoyCaption::build_from_shards(std::move(ss), device);
             jc.reset(uniq.release());
             total_bytes = std::size_t{6} << 30;
             subkind = "joycaption";
         }
 
-        // Single-owner VRAMRegistry entry (family="vlm"), consistent with the
-        // cache in both eviction directions (identical for either backend).
-        if (device.is_cuda()) {
-            if (Gpus::instance().card(device.index()).has_ledger()) {
-                VRAMRegistry::Entry re;
-                re.family  = "vlm";
-                re.subkind = subkind;
-                re.label   = mname;
-                re.bytes   = total_bytes;
-                re.pinned  = false;
-                re.unload  = [this, key]() -> bool {
-                    vlm_cache_->erase(key);
-                    return true;
-                };
-                const auto token = Gpus::instance().card(device.index())
-                                       .register_model(std::move(re));
-                std::lock_guard lg(vlm_reg_mu_);
-                vlm_reg_.insert_or_assign(key, VlmRegHandle{token, device});
-            }
+        auto vlm = std::make_shared<VLMModel>(
+            VLMModel{std::move(jc), std::move(qc), name_, device, total_bytes});
+
+        DeviceCopy copy(vlm, total_bytes);
+        if (g.has_ledger()) {
+            VRAMRegistry::Entry re;
+            re.family  = "vlm";
+            re.subkind = subkind;
+            re.label   = name_;
+            re.bytes   = total_bytes;
+            re.pinned  = false;
+            re.payload = key().hash;
+            // HONEST unload, and it must actually RELEASE. The old hook erased
+            // the cache entry and returned true unconditionally, so the ledger
+            // booked the whole 6-20 GiB as freed while an in-flight caption
+            // still held the weights -- an admission could then pass on memory
+            // that was not there.
+            //
+            // Reporting droppability is not enough either: the registry drops
+            // its Entry when the hook returns true, so a hook that does not
+            // drop_copy() leaves the DeviceCopy (and the weights) resident with
+            // nothing accounting for them. drop_copy() is what turns "yes, this
+            // is free" into free. load_vlm_pooled() holds the master's handle
+            // for the whole caption, so >1 strong ref means it is in use.
+            std::weak_ptr<VLMModel> weak = vlm;
+            re.unload = [weak, this, idx = g.cuda_index()]() -> bool {
+                if (!weak.expired() && weak.use_count() > 1) return false;
+                this->drop_copy(idx);
+                return true;
+            };
+            copy.set_token(g.register_model(std::move(re)));
         }
 
-        spdlog::info("vlm_cache: {} on {} resident ({} MiB)",
-                     mname, device.str(), total_bytes / (1024 * 1024));
-        return std::make_shared<const VLMModel>(
-            VLMModel{std::move(jc), std::move(qc), mname, device, total_bytes});
-    };
+        spdlog::info("vlm: {} on {} resident ({} MiB)",
+                     name_, device.str(), total_bytes / (1024 * 1024));
+        return copy;
+    }
+
+private:
+    std::filesystem::path root_;
+    std::string           name_;
+    bool                  is_qwen_ = false;
+};
+
+}  // namespace
+
+// Resolve the VLM for `device` through the [cache-3] forever pool.
+//
+// The RETURN TYPE is deliberately unchanged from the get_or_load it replaces:
+// callers still receive a shared_ptr<const VLMModel> and still hold it across
+// caption(), which is what keeps the weights alive if an eviction lands
+// mid-caption -- and what the unload hook above reads to answer honestly.
+std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
+    torch::Device device, const std::string& model_name) {
+    const std::filesystem::path root = config_.vlm_dir;
+    if (root.empty()) throw std::runtime_error("vlm: vlm_dir not configured");
+
+    const std::string mname = model_name.empty() ? std::string(kVlmModelName)
+                                                 : model_name;
+    // Route by name: anything containing "qwen" (case-insensitive) → Qwen2.5-VL
+    // from the `vlm_dir/<model_name>` subdirectory; otherwise JoyCaption
+    // (legacy) from vlm_dir directly.
+    std::string lc = mname;
+    for (auto& ch : lc) ch = (char)std::tolower((unsigned char)ch);
+    const bool is_qwen = lc.find("qwen") != std::string::npos;
+    const std::filesystem::path load_root = is_qwen ? (root / mname) : root;
+
+    // Identity is (directory, name) -- NOT the device, which is the whole point
+    // of the migration. content_tag() cannot carry it alone: these models are
+    // DIRECTORIES of shards and file_size() fails on a directory, so the tag
+    // degenerates to the dir mtime. The path string is what keeps two models
+    // under one root distinct.
+    ContentKey key;
+    key.ref  = ModelRef{ModelFamily::Unknown, ModelSubkind::Vlm, mname};
+    key.hash = payload_hash_of(load_root.string() + ":vlm:" + content_tag(load_root));
+
+    auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
+        key, [&]() -> std::shared_ptr<ModelBase> {
+            return std::make_shared<VlmModel>(key, load_root, mname, is_qwen);
+        });
+    return master->on(Gpus::instance().card(device.index()))
+                 .ptr_as<const VLMModel>();
 }
 
 // Build (or hit cache for) the SDXL baked-LoRA variant. `bake_dev` = where the merge matmuls run (the

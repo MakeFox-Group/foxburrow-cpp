@@ -306,25 +306,21 @@ public:
     // reached through load_checkpoint_pooled(). There is no accessor because
     // there is no second store to reach.
 
-    // JoyCaption VLM cache (one immutable VLMModel per device). The caption op
-    // resolves via vlm_cache().get_or_load(vlm_key(dir, device), loader).
-    Cache<VLMModel>& vlm_cache() { return *vlm_cache_; }
-    const Cache<VLMModel>& vlm_cache() const { return *vlm_cache_; }
     const std::filesystem::path& vlm_dir() const { return config_.vlm_dir; }
 
-    // Synthetic, per-device + per-model cache key: keeps the dir in the path
-    // (diagnostics) while weakly_canonical yields one stable distinct key per
-    // (model, device). `model_name` distinguishes JoyCaption from Qwen2.5-VL etc.
-    std::filesystem::path vlm_key(const std::filesystem::path& vlm_dir,
-                                  const std::string& model_name,
-                                  torch::Device device) const;
-
-    // The Cache<VLMModel> loader for (`device`, `model_name`): opens the shards
-    // under the disk gate, releases it, then builds onto the device. Routes to
-    // the JoyCaption or Qwen2.5-VL backend by model_name. Registers a single-owner
-    // VRAMRegistry Entry (family="vlm") consistent with the cache.
-    Cache<VLMModel>::Loader make_vlm_loader(torch::Device device,
-                                            const std::string& model_name);
+    // Resolve the VLM for (`device`, `model_name`), loading it if this card does
+    // not have it yet. Routes to the JoyCaption or Qwen2.5-VL backend by name.
+    //
+    // vlm_cache()/vlm_key()/make_vlm_loader() are GONE. The VLM is a
+    // Model<VLMModel> master in the [cache-3] forever pool with one DeviceCopy
+    // per card, so the device is no longer part of the key and the registry
+    // Token lives on the copy instead of in a side map.
+    //
+    // The caller is expected to HOLD the returned handle for the whole caption:
+    // it is what keeps the weights alive across a concurrent eviction, and what
+    // the unload hook counts to decide whether the bytes are really free.
+    std::shared_ptr<const VLMModel> load_vlm_pooled(torch::Device device,
+                                                    const std::string& model_name);
 
     // Access the per-worker VRAMRegistry (one per CUDA device). Returns
     // nullptr if the index is out of range or the worker is not CUDA-backed.
@@ -593,17 +589,10 @@ private:
     // Set in the ctor, consumed by wire_pool_eviction() once the pools exist.
     std::function<void(const std::filesystem::path&)> pipeline_drop_;
 
-    // JoyCaption VLM, migrated off the bespoke VLMCache onto the typed cache.
-    // One immutable VLMModel per device; LRU-budgeted across the fleet.
-    std::unique_ptr<Cache<VLMModel>> vlm_cache_;
-    // Split-brain guard: the VRAMRegistry Entry and the cache entry must stay
-    // consistent. We record (cache key → registry token + device) at register
-    // time; the cache's on_evict (fired by LRU/budget eviction OR by the
-    // registry unload hook's erase()) unregisters the matching registry Entry
-    // and triggers a deferred emptyCache on the device. Guarded by its own mutex.
-    mutable std::mutex vlm_reg_mu_;
-    struct VlmRegHandle { VRAMRegistry::Token token; torch::Device device; };
-    std::unordered_map<std::string, VlmRegHandle> vlm_reg_;
+    // The VLM has no member here any more. It was a Cache<VLMModel> keyed by
+    // `<dir>/<name>@<device>` plus a (key -> token+device) side map and its own
+    // mutex, because a Cache value has nowhere to keep a registry Token. A
+    // DeviceCopy keeps its own, so both are gone rather than relocated.
 
     std::vector<std::unique_ptr<Worker>> workers_;
     // GPU-split: owning map of PHYSICAL cuda_index -> that card's single VRAMRegistry.

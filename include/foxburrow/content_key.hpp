@@ -14,9 +14,10 @@
 //     collateral on every pipeline shed.
 //
 //   * Baked LoRA variants are addressed by a synthetic "<stem>#bake=<hex>"
-//     PATH, which exists only because the cache key is a path. Three separate
-//     synthetic-path conventions (sdxl_baked_key_path, vlm_key, the bake stem)
-//     all vanish once identity is a value rather than a filename.
+//     PATH, which exists only because the cache key is a path. All three
+//     synthetic-path conventions are now RETIRED: sdxl_baked_key_path and
+//     vlm_key are deleted, and the bake stem survives only as a human-readable
+//     registry label. Identity is a value, not a filename.
 //
 // THE CONTRACT:
 //

@@ -48,7 +48,7 @@ public:
         const std::filesystem::path& model_dir,
         torch::Device device);
 
-    // Split-phase load for the disk-loader gate (Cache<VLMModel> loader).
+    // Split-phase load for the disk-loader gate (VlmModel::materialise).
     // `open_shards` performs the SERIAL disk-read phase: tokenizer + the
     // mmap/parse of every model-*.safetensors shard. The cache loader releases
     // the gate after this and calls `build_from_shards` (the parallel-safe

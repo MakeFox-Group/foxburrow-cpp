@@ -15,6 +15,7 @@ ModelType ModelType::of(ModelFamily family, ModelSubkind subkind) noexcept {
             return {ModelFamily::Unknown, ModelRole::BgRemover};
         case ModelSubkind::Tagger:
             return {ModelFamily::Unknown, ModelRole::Tagger};
+        case ModelSubkind::Vlm:
         case ModelSubkind::JoyCapLlama3:
         case ModelSubkind::JoyCapProjector:
         case ModelSubkind::JoyCapSiglip:

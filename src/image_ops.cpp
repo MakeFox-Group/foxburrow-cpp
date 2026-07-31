@@ -297,15 +297,14 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
         cap_resv = vlm_card.reserve_aux(std::size_t{9} << 30, keep);
     }
 
-    // Resolve through the typed Cache<VLMModel>. The shared_ptr<const VLMModel>
-    // is held for the whole caption() — so a concurrent budget/registry eviction
-    // can drop the cache entry but the physical weights survive until this last
-    // holder releases.
+    // Resolve through the [cache-3] forever pool. The shared_ptr<const VLMModel>
+    // is held for the whole caption() — so a concurrent eviction can drop this
+    // card's DeviceCopy while the physical weights survive until this last
+    // holder releases. It is also the reference the master's unload hook counts,
+    // so eviction correctly DECLINES while the caption is in flight.
     const std::string model_name = params.model.empty() ? std::string(kVlmModelName)
                                                          : params.model;
-    auto vlm = dispatcher.vlm_cache().get_or_load(
-        dispatcher.vlm_key(dispatcher.vlm_dir(), model_name, device),
-        dispatcher.make_vlm_loader(device, model_name));
+    auto vlm = dispatcher.load_vlm_pooled(device, model_name);
 
     JoyCaptionOptions opts;
     opts.max_new_tokens = params.max_new_tokens;

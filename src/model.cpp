@@ -27,6 +27,7 @@ std::string_view to_string(ModelSubkind k) {
         case ModelSubkind::LtxConnector:    return "ltx_connector";
         case ModelSubkind::LtxDit:          return "ltx_dit";
         case ModelSubkind::LtxTae:          return "ltx_tae";
+        case ModelSubkind::Vlm:             return "vlm";
         case ModelSubkind::JoyCapLlama3:    return "joycap_llama3";
         case ModelSubkind::JoyCapProjector: return "joycap_projector";
         case ModelSubkind::JoyCapSiglip:    return "joycap_siglip";

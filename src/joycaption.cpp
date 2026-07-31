@@ -27,9 +27,9 @@ JoyCaption::JoyCaption(SigLIP2Vision vision, LlavaProjector proj,
       device_(dev)
 {}
 
-// SERIAL disk-read phase: tokenizer + mmap/parse of every shard. The
-// Cache<VLMModel> loader runs this under the global disk-loader gate, then
-// releases the gate before build_from_shards (the parallel-safe GPU phase).
+// SERIAL disk-read phase: tokenizer + mmap/parse of every shard. VlmModel's
+// materialise() runs this under the global disk-loader gate, then releases the
+// permit before build_from_shards (the parallel-safe GPU phase).
 JoyCaption::ShardSet JoyCaption::open_shards(
     const std::filesystem::path& model_dir)
 {

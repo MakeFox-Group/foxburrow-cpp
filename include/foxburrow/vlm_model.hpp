@@ -1,10 +1,10 @@
 #pragma once
 
-// VLMModel — immutable typed payload for the JoyCaption captioner, held in a
-// `Cache<VLMModel>` (one entry per device). Mirrors the `Cache<SDXLCheckpoint>`
-// shape: read-only after construction so N caption threads can read the shared
-// JoyCaption instance in parallel with NO locking. The cache reports its size
-// via `bytes()` for byte-budgeted LRU.
+// VLMModel — immutable typed payload for the captioner (JoyCaption or
+// Qwen2.5-VL), carried as the DeviceCopy of a Model<VLMModel> master in the
+// [cache-3] forever pool. Read-only after construction, so N caption threads
+// can read the shared instance in parallel with NO locking, and `bytes()` is
+// what the VRAM ledger charges for the card it is resident on.
 
 #include "foxburrow/joycaption.hpp"
 #include "foxburrow/qwen25_vl_caption.hpp"

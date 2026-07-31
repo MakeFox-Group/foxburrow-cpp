@@ -27,7 +27,7 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
 
 // Run VLM captioning (JoyCaption). Returns a JSON object:
 //   {"model","device","caption","tokens_generated","total_ms"}.
-// `dispatcher` owns the typed Cache<VLMModel> the captioner resolves through.
+// `dispatcher` resolves the captioner through load_vlm_pooled().
 nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
                            Dispatcher& dispatcher);
 

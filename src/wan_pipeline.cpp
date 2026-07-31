@@ -273,12 +273,17 @@ constexpr std::size_t kWanChurnFloorBytes = 1024ull * kWanMiB;
 // set genuinely cannot fit after full eviction, throw an OOM-WORDED error so
 // the gpu_runner's is_oom backstop turns it into a clean stage failure (and a
 // bounded cross-card re-queue) rather than an allocator thrash.
-void wan_ensure_stage_vram(torch::Device dev, std::size_t need,
+// Returns a reservation OWNING boolean pins on `active` for the whole stage.
+// Wan, like Anima (857799c) and LTX, was never converted by 1a3baf6 -- that
+// commit covered SDXL, Z-Image and Flux2 only -- so its components could be
+// dropped mid-forward by an off-ledger consumer. Caller must hold it.
+[[nodiscard]] VRAMReservation wan_ensure_stage_vram(
+                           torch::Device dev, std::size_t need,
                            const std::unordered_set<VRAMRegistry::Token>& active,
                            const char* stage) {
-    if (need == 0) return;
+    if (need == 0) return {};
     auto* reg = vram_registry_for(dev);
-    if (!reg) return;
+    if (!reg) return {};
     // Evict only the SHORTFALL — reserve_for(n) evicts n UNCONDITIONALLY (no free-room
     // check), so passing the full target cleared resident weights every stage even with
     // ample room (component thrash). available_bytes() credits the reusable cached pool.
@@ -297,6 +302,18 @@ void wan_ensure_stage_vram(torch::Device dev, std::size_t need,
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
             + ": eviction freed " + std::to_string(freed >> 20)
             + " MiB, only " + std::to_string(avail >> 20) + " MiB available");
+
+    // Exception-safe pin window; bytes=0 so this holds PINS only and the byte
+    // accounting above stays reserve_for's. Boolean pins are idempotent, so the
+    // blanket release on a throw is correct for the not-yet-pinned tail too.
+    VRAMReservation hold(reg, 0);
+    try {
+        for (auto t : active) { reg->pin(t, true); hold.hold_pin(t); }
+    } catch (...) {
+        for (auto t : active) reg->pin(t, false);
+        throw;
+    }
+    return hold;
 }
 
 // Release THIS pipeline's holder on the components a stage does not use, BEFORE
@@ -640,12 +657,15 @@ WanPipeline::TextCond WanPipeline::stage_text_encode(const GenerateParams& req) 
     wan_release_unused(*this, /*umt5=*/true, /*dit=*/false, /*vae=*/false);
     // umT5 alone: 6.2 GiB of weights plus a small [1,512,4096] activation.
     // Sequence-bounded — there is no geometry term here at all.
-    wan_ensure_stage_vram(impl_->device,
+    // The first reserve runs with an EMPTY active set (nothing loaded yet), so it
+    // carries no pins; the second one pins umT5 and is what must outlive this
+    // scope. Move-assigning over the first is therefore lossless.
+    VRAMReservation stage_hold = wan_ensure_stage_vram(impl_->device,
                           vram_coeff::kWanUmT5Bytes + 512ull * kWanMiB,
                           {}, "text_encode");
     auto& enc = load_umt5();
     const std::unordered_set<VRAMRegistry::Token> active{impl_->umt5_token};
-    wan_ensure_stage_vram(impl_->device, 512ull * kWanMiB, active, "text_encode");
+    stage_hold = wan_ensure_stage_vram(impl_->device, 512ull * kWanMiB, active, "text_encode");
 
     const int64_t text_len = UmT5Config{}.text_len;
     // Wan's contract (ComfyUI wan.py): encode() already appends </s>, then pad
@@ -684,11 +704,12 @@ torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
                             static_cast<std::size_t>(g.height) * 300ull;
     // Only the VAE encodes here; umT5/DiT holders must not block their eviction.
     wan_release_unused(*this, /*umt5=*/false, /*dit=*/false, /*vae=*/true);
-    wan_ensure_stage_vram(impl_->device, vram_coeff::kWanVaeBytes + act,
+    VRAMReservation stage_hold = wan_ensure_stage_vram(
+                          impl_->device, vram_coeff::kWanVaeBytes + act,
                           {}, "image_encode");
     auto& vae = load_vae();
     const std::unordered_set<VRAMRegistry::Token> active{impl_->vae_token};
-    wan_ensure_stage_vram(impl_->device, act, active, "image_encode");
+    stage_hold = wan_ensure_stage_vram(impl_->device, act, active, "image_encode");
 
     auto img = wan_decode_init_image(req.init_image, g.width, g.height);
     auto x = img.unsqueeze(0).unsqueeze(2)                      // [1,3,1,H,W]
@@ -748,10 +769,11 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     const bool dit_reusable =
         impl_->dit_ready && impl_->dit_lora_sig == wan_lora_sig(req);
     wan_release_unused(*this, /*umt5=*/false, /*dit=*/dit_reusable, /*vae=*/false);
-    wan_ensure_stage_vram(impl_->device, weights + act, {}, "dit_sample");
+    VRAMReservation stage_hold =
+        wan_ensure_stage_vram(impl_->device, weights + act, {}, "dit_sample");
     auto& dit = load_dit(req);
     const std::unordered_set<VRAMRegistry::Token> active{impl_->dit_token};
-    wan_ensure_stage_vram(impl_->device, act, active, "dit_sample");
+    stage_hold = wan_ensure_stage_vram(impl_->device, act, active, "dit_sample");
 
     // THE DiT IS THE SOLE AUTHORITY ON DTYPE, and it must cast everything it is
     // handed rather than trust the producer.
@@ -875,7 +897,8 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     const std::size_t floor_act =
         WanVAEImpl::predict_decode_floor_bytes(g.lh, g.lw, g.lt, torch::kBFloat16)
         + clip_bytes;
-    wan_ensure_stage_vram(impl_->device, vram_coeff::kWanVaeBytes + floor_act,
+    VRAMReservation stage_hold = wan_ensure_stage_vram(
+                          impl_->device, vram_coeff::kWanVaeBytes + floor_act,
                           {}, "vae_decode");
     auto& vae = load_vae();
     const std::unordered_set<VRAMRegistry::Token> active{impl_->vae_token};
@@ -887,7 +910,7 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     const std::size_t act = WanVAEImpl::predict_decode_bytes(
         g.lh, g.lw, g.lt, tiling.tile_latent, tiling.overlap_latent, torch::kBFloat16)
         + clip_bytes;
-    wan_ensure_stage_vram(impl_->device, act, active, "vae_decode");
+    stage_hold = wan_ensure_stage_vram(impl_->device, act, active, "vae_decode");
 
     // Chunks are converted to uint8 NHWC and dropped immediately: the decoder's
     // bf16 [1,3,t,H,W] chunk is never retained, so the resident clip is 3 B/px

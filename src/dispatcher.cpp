@@ -129,7 +129,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             }
         }
         if (!h) return;
-        if (auto* reg = vram_registry_for(h->device)) reg->forget(h->token);
+        Gpus::instance().card(h->device.index()).forget_model(h->token);
         if (h->device.is_cuda()) {
             c10::cuda::CUDAGuard g(h->device);
             c10::cuda::CUDACachingAllocator::emptyCache();

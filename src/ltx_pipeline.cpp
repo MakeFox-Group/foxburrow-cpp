@@ -652,7 +652,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 const std::size_t block_bytes = ltx_block_resident_bytes(*df);
                 const std::size_t need = block_bytes + job_act_bytes;
                 bool resident = false;
-                if (auto* reg = vram_registry_for(dev)) {
+                if (Gpu& card = Gpus::instance().card(dev.index()); card.has_ledger()) {
                     // Actually free the space first: text/conn/tae were only
                     // refcount-dropped above and stay cache-resident until
                     // evicted, so available_bytes() must be read AFTER a
@@ -666,11 +666,11 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                     // alongside them on a 32 GB card — forcing their cold reload next
                     // job. The resident decision below is unchanged (still resident iff
                     // `need` fits); we just stop evicting components that already fit.
-                    const std::size_t avail_pre = reg->available_bytes();
+                    const std::size_t avail_pre = card.available_bytes();
                     if (need > avail_pre)
-                        reg->reserve_for(need - avail_pre, {}, {keep_vae});
-                    reg->reclaim_pool_if_tight(need);
-                    resident = reg->available_bytes() >= need;
+                        card.evict_for(need - avail_pre, {}, {keep_vae});
+                    card.reclaim_pool_if_tight(need);
+                    resident = card.available_bytes() >= need;
                 }
                 cfg.stream_blocks = !resident;
                 // Publish the true resident footprint so the registry entry cannot
@@ -764,11 +764,11 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     // by design: the decode path degrades to spatial tiling when the full clip
     // will not fit, so a shortfall here must not throw the way the weights do.
     if (activation_bytes) {
-        if (auto* reg = vram_registry_for(device_)) {
-            const std::size_t avail = reg->available_bytes();   // evict only the shortfall
+        if (Gpu& card = Gpus::instance().card(device_.index()); card.has_ledger()) {
+            const std::size_t avail = card.available_bytes();   // evict only the shortfall
             if (activation_bytes > avail)
-                reg->reserve_for(activation_bytes - avail, {tae_token_});
-            reg->reclaim_pool_if_tight(activation_bytes);
+                card.evict_for(activation_bytes - avail, {tae_token_});
+            card.reclaim_pool_if_tight(activation_bytes);
         }
     }
     return tae_;

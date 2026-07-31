@@ -96,8 +96,8 @@ qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
 # pool claims, all abort at startup. A model with no pool would have no budget
 # and no eviction policy.
 #
-# These REPLACE checkpoint_gib / lora_gib / vae_gib / ltx_gib below. Declaring
-# no [cache-N] sections at all keeps the legacy knobs in force.
+# These are the ONLY host-cache budgets. checkpoint_gib / lora_gib / vae_gib /
+# ltx_gib are retired and declaring one is a fatal config error.
 #
 # [cache-1]
 # size_gib = 300
@@ -124,13 +124,12 @@ qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
 # max_age_min    = 120
 
 [caches]
-# MAX pinned host RAM for safetensors files (eviction thresholds). The Cache
-# objects hold models in pinned RAM up to these caps, then evict coldest-first;
-# they also cap the pinned slot pools' growth. Bytes are real (mlock-style),
-# so set conservatively relative to system RAM.
-checkpoint_gib = 20
-lora_gib       =  4
-vae_gib        =  4
+# checkpoint_gib / lora_gib / vae_gib / ltx_gib are RETIRED, and declaring any of
+# them is a FATAL config error rather than a silently-ignored key. They bounded
+# the safetensors FILE caches, which are deleted: those caches held mmaps, not
+# materialised bytes, so the budget described nothing real while double-counting
+# against the pools'. Host RAM is budgeted by [cache-N] size_gib above, which is
+# now the only host store.
 
 # Maximum number of DIFFERENT model files (checkpoints/LoRAs/VAEs/aux)
 # that may stream from disk concurrently. Caps disk-loader fan-out so
@@ -153,7 +152,7 @@ max_parallel_loads = 2
 materialise_threads = 0
 
 # INITIAL pinned RAM to pre-allocate at startup for the checkpoint pool. The
-# pool warms this much fast, then grows ON DEMAND up to checkpoint_gib as
+# pool warms this much fast, then grows ON DEMAND up to the pool budget as
 # models load (each grow pays one slot-sized cudaHostAlloc). Keeps startup
 # quick and host-RAM use proportional to demand instead of pinning the whole
 # budget upfront. 0 = warm the full budget (legacy). E.g. a 9-GPU box:

@@ -76,20 +76,9 @@ public:
         // backward-compat with the old single-model daemon). May be empty.
         std::filesystem::path default_checkpoint;
 
-        // RAM budgets for the pinned host buffers (cudaHostAlloc'd inside each
-        // SafetensorsFile). Checkpoints are big (~6.5 GB each); LoRAs tiny.
-        std::size_t checkpoint_cache_bytes = 20ULL * 1024 * 1024 * 1024;  // 20 GiB
-        std::size_t lora_cache_bytes       =  4ULL * 1024 * 1024 * 1024;  //  4 GiB
-        // Standalone VAE files (~300-700 MB each). Small budget — typical fleet
-        // uses one or two override files (sdxl-vae-fp16-fix + maybe a sd15 one).
-        std::size_t vae_cache_bytes        =  4ULL * 1024 * 1024 * 1024;  //  4 GiB
-        // LTX gets its OWN pool rather than sharing the checkpoint cache.
-        // The set is ~39 GiB (DiT 23.5 + Gemma 12 + projection 2.3 + video VAE
-        // 1.45) and a burrow doing video wants all of it hot permanently, so
-        // sharing an LRU with SDXL checkpoints means image traffic evicts it and
-        // every video job pays the cold read back. 48 GiB holds the set with
-        // room for a second DiT (dev alongside distilled).
-        std::size_t ltx_cache_bytes        = 48ULL * 1024 * 1024 * 1024;  // 48 GiB
+        // The four file-cache byte budgets are DELETED with their caches. Host
+        // budgets live in [cache-N] size_gib, which is the only host store left.
+        // LTX keeps its dedicated budget the same way, as a [cache-2] pool.
 
         // Directory of standalone VAE .safetensors files, paired with the
         // [vae] family-default map below. Bare-name overrides resolve here.
@@ -290,10 +279,9 @@ public:
     // Snapshot for /status.
     ModelRegistry& registry() { return *registry_; }
     const ModelRegistry& registry() const { return *registry_; }
-    Cache<CachedSafetensors>& checkpoint_cache() { return *ckpt_cache_; }
-    Cache<CachedSafetensors>& lora_cache() { return *lora_cache_; }
-    Cache<CachedSafetensors>& vae_cache()  { return *vae_cache_; }
-    Cache<CachedSafetensors>& ltx_cache()  { return *ltx_cache_; }
+    // checkpoint_cache()/lora_cache()/vae_cache()/ltx_cache() are GONE with the
+    // Cache<CachedSafetensors> stores behind them. Open a file with
+    // SafetensorsFile::open(); pin it if you need it to outlive the call.
     // Hook the pending-pipeline-drop path onto the checkpoint pools. MUST be
     // called after ModelCache::init(), which runs later than this dispatcher's
     // constructor -- touching the pool before init throws
@@ -576,15 +564,6 @@ private:
     // 32100 pieces); sharing one would silently mistokenize every Wan prompt.
     std::unique_ptr<struct T5Tokenizer>    umt5_tok_;
     std::unique_ptr<ModelRegistry> registry_;
-    std::unique_ptr<Cache<CachedSafetensors>> ckpt_cache_;
-    std::unique_ptr<Cache<CachedSafetensors>> lora_cache_;
-    std::unique_ptr<Cache<CachedSafetensors>> vae_cache_;
-    // Dedicated LTX pool — see ltx_cache_bytes.
-    std::unique_ptr<Cache<CachedSafetensors>> ltx_cache_;
-    // SDXL primary checkpoints, refactored to the typed-object shape. The
-    // old `ckpt_cache_` still holds Z-Image + Flux2 primaries during the
-    // transition; SDXL routes through this one. Shares the
-    // `checkpoint_cache_bytes` budget — see Dispatcher ctor.
 
     // Set in the ctor, consumed by wire_pool_eviction() once the pools exist.
     std::function<void(const std::filesystem::path&)> pipeline_drop_;

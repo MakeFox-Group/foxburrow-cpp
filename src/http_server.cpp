@@ -1971,16 +1971,19 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     for (const auto& s : resident) mr.push_back(s);
     out["models_resident"] = std::move(mr);
 
-    // "warm" set — checkpoints resident in the pinned-host FileCache (CPU RAM).
-    // These reload to VRAM without a disk read, so the bot scores them above
-    // cold (disk-only) but below hot (already in VRAM, in loaded_models above).
-    // Warm is per-daemon (the file cache is shared across GPUs), hence a flat
-    // top-level list rather than per-GPU. Labels match loaded_models[].label.
+    // "warm" set — checkpoints materialised in host RAM. These reload to VRAM
+    // without a disk read, so the bot scores them above cold (disk-only) but
+    // below hot (already in VRAM, in loaded_models above). Warm is per-daemon
+    // (host masters are shared across GPUs), hence a flat top-level list rather
+    // than per-GPU. Labels match loaded_models[].label.
+    //
+    // The file-cache half of this list is gone with Cache<CachedSafetensors>.
+    // It was reporting files that were MMAPPED, not materialised -- a "warm"
+    // that still cost a full materialise on use, which is the opposite of what
+    // the bot scores warm for. The pool half below is the honest one.
     nlohmann::json warm = nlohmann::json::array();
-    for (const auto& s : dispatcher.checkpoint_cache().resident_labels())
-        warm.push_back(s);
-    // Fold in the typed SDXL checkpoint cache (separate from the legacy ckpt_cache_
-    // above) so the bot's warm-checkpoint affinity finally sees resident SDXL bases,
+    // The checkpoint pool: resident SDXL bases feed the bot's warm-checkpoint
+    // affinity,
     // and surface resident BAKED variants as warm_baked. MUST key off the value's
     // baked_lora_sig: a baked variant's cache-key stem collapses to the clean stem,
     // so resident_labels() alone can't tell a clean base from a baked one. Copy only
@@ -4422,42 +4425,14 @@ void handle_one_request(
             // (permits cap + in-flight) so operators can see whether
             // cold loads are queueing on the storage pool.
             if (req.method() == http::verb::get && path_only == "/host_cache") {
-                auto emit_cache_t = [](auto& cache, const char* name,
-                                       const char* kind, const char* family) {
-                    nlohmann::json j;
-                    j["name"]            = name;
-                    j["kind"]            = kind;     // "typed" | "file"
-                    j["family"]          = family;   // "sdxl" | "zimage_flux2_misc" | "lora" | "vae_standalone"
-                    j["resident_bytes"]  = cache.resident_bytes();
-                    j["max_bytes"]       = cache.max_bytes();
-                    j["entry_count"]     = cache.entry_count();
-                    nlohmann::json ents = nlohmann::json::array();
-                    for (const auto& e : cache.resident_entries()) {
-                        ents.push_back({
-                            {"path",         e.path.string()},
-                            {"label",        e.path.stem().string()},
-                            {"size_bytes",   e.size_bytes},
-                            {"lru_position", e.lru_position},
-                        });
-                    }
-                    j["entries"] = std::move(ents);
-                    return j;
-                };
-
+                // Every host cache is gone: materialised checkpoints are in the
+                // [cache-N] pools below, and the four file caches held mmaps
+                // rather than bytes. The array stays in the response so the
+                // shape does not change for readers; it is simply empty now,
+                // which is itself the answer to "which layer are the bytes in".
                 nlohmann::json caches = nlohmann::json::array();
-                // sdxl_checkpoint_cache is gone: materialised checkpoints are in
-                // the [cache-N] pools and already appear under "pools" below.
-                caches.push_back(emit_cache_t(dispatcher.checkpoint_cache(),
-                                              "checkpoint_cache", "file", "zimage_flux2_misc"));
-                caches.push_back(emit_cache_t(dispatcher.lora_cache(),
-                                              "lora_cache", "file", "lora"));
-                caches.push_back(emit_cache_t(dispatcher.vae_cache(),
-                                              "vae_cache", "file", "vae_standalone"));
 
-                // The [cache-N] pools. Reported ALONGSIDE the legacy caches
-                // rather than instead of them, because during the migration
-                // both are live and the interesting question is which layer a
-                // model's bytes are actually in. Pool isolation -- heavy
+                // The [cache-N] pools -- now the ONLY host store. Pool isolation -- heavy
                 // traffic in one family leaving another's masters warm -- is
                 // not provable without this, and the plan gates the deploy on
                 // proving it.

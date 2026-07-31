@@ -127,24 +127,13 @@ struct TypePolicy {
 
 struct CachesConfig {
     // Pools declared as [cache-N], with per-type policy from [type-<name>].
-    // These REPLACE checkpoint_gib/lora_gib/vae_gib/ltx_gib below; the old knobs
-    // remain only until the last engine stops reading them, and it is a fatal
-    // config error to declare both.
+    // These are now the ONLY host-cache budgets. checkpoint_gib / lora_gib /
+    // vae_gib / ltx_gib are DELETED along with the Cache<CachedSafetensors>
+    // stores they bounded: those stores held mmaps rather than materialised
+    // bytes, so their budgets described nothing real while double-counting
+    // against the pools'. A [cache-N] size_gib now means one thing.
     std::vector<PoolConfig>                     pools;
     std::unordered_map<std::string, TypePolicy> type_policy;
-
-    // checkpoint_gib / lora_gib / vae_gib are the MAX pinned-host cache budgets
-    // (eviction thresholds): the FileCache holds models in pinned RAM up to
-    // these sizes, then evicts coldest-first. They also cap the pinned slot
-    // pools' growth.
-    int checkpoint_gib = 20;
-    int lora_gib       =  4;
-    int vae_gib        =  4;
-    // LTX's own pool. The set is ~39 GiB (DiT 23.5 + Gemma 12 + projection 2.3
-    // + video VAE 1.45) and a video burrow wants all of it hot for the life of
-    // the process, so it does not share an LRU with SDXL checkpoints — image
-    // traffic would evict it and hand the cold read back to every video job.
-    int ltx_gib        = 48;
 
     // ---- Baked-LoRA (SDXL) — LoRAs are always baked into the checkpoint. ----
     // Evict priority of a resident BAKED checkpoint variant (clean = 1.0). Lower

@@ -80,28 +80,12 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
             T5Tokenizer::load(config_.t5_tokenizer_json));
     }
 
-    // All file-backed caches are now the typed Cache<T>. The non-SDXL families
-    // (Z-Image / Flux2) + LoRA + VAE-override hold parsed safetensors files
-    // (CachedSafetensors wraps the mutable SafetensorsFile); SDXL holds fully
-    // materialised SDXLCheckpoint values. The legacy FileCache is gone.
-    ckpt_cache_ = std::make_unique<Cache<CachedSafetensors>>(config_.checkpoint_cache_bytes);
-    lora_cache_ = std::make_unique<Cache<CachedSafetensors>>(config_.lora_cache_bytes);
-    vae_cache_  = std::make_unique<Cache<CachedSafetensors>>(config_.vae_cache_bytes);
-    ltx_cache_  = std::make_unique<Cache<CachedSafetensors>>(config_.ltx_cache_bytes);
-    // NOTE the budget semantics: checkpoint_cache_bytes is applied to BOTH the parsed
-    // safetensors cache (non-SDXL families) and the materialised SDXL checkpoint cache,
-    // so `[caches] checkpoint_gib` is a PER-CACHE ceiling, not a combined one — host RAM
-    // can reach 2x it in the worst case. They serve disjoint families, so in practice a
-    // box skewed to one family fills only one of them; splitting the budget instead
-    // would trade a rarely-hit RAM ceiling for more cold reloads on the hot family.
-    // Log the real ceiling so the number is never a surprise.
-    // Materialised checkpoints live in the [cache-N] ModelPool now, with the
-    // pool's own size_gib as their budget -- so checkpoint_gib no longer bounds
-    // two independent stores at once.
-    spdlog::info("caches: checkpoint budget {:.0f} GiB applied to EACH of the parsed-file "
-                 "and SDXL caches — worst-case host RAM for checkpoints is {:.0f} GiB",
-                 config_.checkpoint_cache_bytes / 1073741824.0,
-                 2.0 * config_.checkpoint_cache_bytes / 1073741824.0);
+    // There are no file-backed Cache<T> stores left. Every host byte the daemon
+    // accounts for is a materialised master in a [cache-N] ModelPool, which is
+    // what makes `size_gib` mean one thing. The four Cache<CachedSafetensors>
+    // stores that used to sit here (ckpt/lora/vae/ltx) held mmaps, not bytes,
+    // and charged file sizes against a second set of budgets -- the
+    // checkpoint_gib double-apply. Their knobs are gone with them.
 
     // The VLM has no cache of its own any more: it is a Model<VLMModel> master
     // in the [cache-3] forever pool with one DeviceCopy per card, exactly like
@@ -133,15 +117,12 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     // constructor, so the pool cannot be touched here.
     pipeline_drop_ = queue_pipeline_drop;
 
-    // When the checkpoint FileCache evicts a file, the SDXLPipeline that
-    // owns that checkpoint (in worker.sdxl_pipelines) is the long-lived
-    // ref keeping the SafetensorsFile alive — which keeps its pinned host
-    // slot occupied. Drop those pipelines synchronously so the slot
-    // returns to the pool for the next load.
-    ckpt_cache_->set_on_evict([queue_pipeline_drop](const std::filesystem::path& path) {
-        // Same queue-only treatment as above — see queue_pipeline_drop.
-        queue_pipeline_drop(path);
-    });
+    // The second registration that used to live here -- on the checkpoint FILE
+    // cache -- is gone with that cache. It fired for the same reason and ran the
+    // same lambda: a pipeline holding an evicted checkpoint pins host memory.
+    // The pool is now the only store that evicts, and wire_pool_eviction()
+    // attaches pipeline_drop_ to it, so the behaviour is unchanged and there is
+    // one registration instead of two.
 
     ModelRegistry::Config rcfg;
     rcfg.checkpoint_dirs = config_.checkpoint_dirs;
@@ -833,18 +814,21 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
 
 namespace {
 
-// Cache<CachedSafetensors> get-or-load: parse the safetensors file on a miss (the
-// old FileCache behaviour) and hand the caller the MUTABLE file shared_ptr via the
-// const wrapper's `->file`. The disk gate is held for the (fast) mmap+header parse;
-// no early release needed.
-std::shared_ptr<SafetensorsFile> cached_open(Cache<CachedSafetensors>& cache,
-                                             const std::filesystem::path& path) {
-    return cache.get_or_load(path,
-        [path](Cache<CachedSafetensors>::GateRelease) {
-            return std::make_shared<const CachedSafetensors>(
-                CachedSafetensors{SafetensorsFile::open(path)});
-        })->file;
-}
+// cached_open() and the four Cache<CachedSafetensors> stores behind it are GONE;
+// call sites use SafetensorsFile::open() directly.
+//
+// The raw-file layer was never a pool: open() is ::open + fstat + mmap and reads
+// no tensor data, so what the cache "held" was an mmap, not host bytes -- yet it
+// charged the full file size against a budget. That is the checkpoint_gib
+// double-apply (350 GiB nominal twice on a 503 GiB box). The bulk reads happen
+// later, when a master's materialise() touches the tensors, and THAT is already
+// under the model_loader_gate. Gating the mmap as well bounded the wrong thing
+// and put a second permit acquisition underneath producers that already hold
+// one -- the nested-gate deadlock shape.
+//
+// Whoever needs a file to outlive the call pins it (src_pin on ComponentModel),
+// so the file layer is exactly what the plan says it is: transient input to
+// produce(), released when the master publishes.
 
 // §7.6.2 .fpcache-persisted per-component payloads, keyed by component + load dtype
 // + the file's size/mtime. The size/mtime tag (foxburrow::content_tag, shared with
@@ -1454,7 +1438,7 @@ void Dispatcher::bake_loras_for(GenerateParams& req)
             throw std::runtime_error("lora not ready: " + lreq.name);
         if (!le->lora_arch.empty() && le->lora_arch != "sdxl")
             throw std::runtime_error("lora '" + lreq.name + "' arch=" + le->lora_arch + " != sdxl");
-        stack.emplace_back(cached_open(*lora_cache_, le->path), lreq.scale);
+        stack.emplace_back(SafetensorsFile::open(le->path), lreq.scale);
     }
 
     // want_embedded_vae mirrors prepare's decision; the clean checkpoint is cached by base_path, so the
@@ -1646,7 +1630,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             // tensor bytes, so it's a trivial ~constant open regardless of LoRA size, and prepare_pipeline
             // re-runs it per stage (cache hits → bogus 0ms rows). The REAL LoRA delta read is timed inside
             // the host-bake (the materialize there), emitted as the LOAD_LORA row.
-            auto lsft = cached_open(*lora_cache_, le->path);
+            auto lsft = SafetensorsFile::open(le->path);
             loras_resolved.emplace_back(std::move(lsft), lreq.scale);
             loras_kept.push_back(lreq);
         }
@@ -1656,7 +1640,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
 
     Pipeline::Bundle bundle;
     if (family == ModelFamily::ZImage) {
-        bundle.primary = cached_open(*ckpt_cache_, entry->path);
+        bundle.primary = SafetensorsFile::open(entry->path);
         auto vae_e = registry_->first_zimage_vae();
         auto te_pref = ModelRegistry::ZImageTEPref::Smallest;
         {
@@ -1671,32 +1655,32 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         auto te_e = registry_->first_zimage_text_encoder(te_pref);
         if (!vae_e) throw std::runtime_error("Z-Image: no VAE file in registry");
         if (!te_e)  throw std::runtime_error("Z-Image: no text encoder in registry");
-        bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
-        bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
+        bundle.vae          = SafetensorsFile::open(vae_e->path);
+        bundle.text_encoder = SafetensorsFile::open(te_e->path);
     } else if (family == ModelFamily::Flux2) {
-        bundle.primary = cached_open(*ckpt_cache_, entry->path);
+        bundle.primary = SafetensorsFile::open(entry->path);
         auto vae_e = registry_->first_flux2_vae();
         auto te_e  = registry_->first_flux2_text_encoder();
         if (!vae_e) throw std::runtime_error("Flux2: no VAE file in registry");
         if (!te_e)  throw std::runtime_error("Flux2: no text encoder in registry");
-        bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
-        bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
+        bundle.vae          = SafetensorsFile::open(vae_e->path);
+        bundle.text_encoder = SafetensorsFile::open(te_e->path);
     } else if (family == ModelFamily::Anima) {
-        bundle.primary = cached_open(*ckpt_cache_, entry->path);
+        bundle.primary = SafetensorsFile::open(entry->path);
         auto vae_e = registry_->first_anima_vae();
         auto te_e  = registry_->first_anima_text_encoder();
         if (!vae_e) throw std::runtime_error("Anima: no Qwen-Image VAE file in registry");
         if (!te_e)  throw std::runtime_error("Anima: no Qwen3-0.6B text encoder in registry");
-        bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
-        bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
+        bundle.vae          = SafetensorsFile::open(vae_e->path);
+        bundle.text_encoder = SafetensorsFile::open(te_e->path);
     } else if (family == ModelFamily::Wan) {
-        bundle.primary = cached_open(*ckpt_cache_, entry->path);
+        bundle.primary = SafetensorsFile::open(entry->path);
         auto vae_e = registry_->first_wan_vae();
         auto te_e  = registry_->first_wan_text_encoder();
         if (!vae_e) throw std::runtime_error("Wan: no Wan 2.2 VAE file in registry");
         if (!te_e)  throw std::runtime_error("Wan: no umT5-XXL text encoder in registry");
-        bundle.vae          = cached_open(*ckpt_cache_, vae_e->path);
-        bundle.text_encoder = cached_open(*ckpt_cache_, te_e->path);
+        bundle.vae          = SafetensorsFile::open(vae_e->path);
+        bundle.text_encoder = SafetensorsFile::open(te_e->path);
     } else if (family == ModelFamily::LTX) {
         // ALL FOUR LTX weight files, out of LTX's OWN pool.
         //
@@ -1708,10 +1692,10 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         // A separate pool because the set is ~39 GiB and a video burrow wants all
         // of it hot for the life of the process. Sharing the checkpoint cache
         // would let SDXL traffic evict it by LRU and hand the cold read back.
-        bundle.primary         = cached_open(*ltx_cache_, entry->path);
-        bundle.text_encoder    = cached_open(*ltx_cache_, foxburrow::ltx_gemma_path());
-        bundle.text_projection = cached_open(*ltx_cache_, foxburrow::ltx_proj_path());
-        bundle.vae             = cached_open(*ltx_cache_, foxburrow::ltx_vae_path());
+        bundle.primary         = SafetensorsFile::open(entry->path);
+        bundle.text_encoder    = SafetensorsFile::open(foxburrow::ltx_gemma_path());
+        bundle.text_projection = SafetensorsFile::open(foxburrow::ltx_proj_path());
+        bundle.vae             = SafetensorsFile::open(foxburrow::ltx_vae_path());
     } else if (family == ModelFamily::SDXL) {
         // VAE-override decision FIRST — it controls whether the
         // SDXLCheckpoint loader bothers materialising the embedded
@@ -1728,7 +1712,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         if (!chosen.empty()) {
             auto path = resolve_vae_path(chosen, config_.vaes_dir);
             if (!path.empty() && std::filesystem::exists(path)) {
-                bundle.vae = cached_open(*vae_cache_, path);
+                bundle.vae = SafetensorsFile::open(path);
             }
         }
 

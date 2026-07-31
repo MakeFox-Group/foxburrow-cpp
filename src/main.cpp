@@ -315,10 +315,6 @@ int main(int argc, char** argv) {
     int port = 15888;
     int io_threads = 4;
     int hasher_threads = 4;
-    int ckpt_cache_gib = 20;
-    int lora_cache_gib = 4;
-    int vae_cache_gib  = 4;
-    int ltx_cache_gib  = 48;
     std::string vaes_dir;
     std::string vae_sdxl_default;
     std::string vae_sd15_default;
@@ -351,8 +347,6 @@ int main(int argc, char** argv) {
         else if (a == "--devices")         devices_str = need("--devices");
         else if (a == "--io-threads")      io_threads = need_int("--io-threads");
         else if (a == "--hasher-threads")  hasher_threads = need_int("--hasher-threads");
-        else if (a == "--ckpt-cache-gib")  ckpt_cache_gib = need_int("--ckpt-cache-gib");
-        else if (a == "--lora-cache-gib")  lora_cache_gib = need_int("--lora-cache-gib");
         else if (a == "--assets")          assets_dir = need("--assets");
         else if (a == "--zimage-dir")      zimage_dirs.push_back(need("--zimage-dir"));
         else if (a == "--flux2-dir")       flux2_dirs.push_back(need("--flux2-dir"));
@@ -446,10 +440,6 @@ int main(int argc, char** argv) {
         if (!ini.tokenizers.qwen3.empty()) qwen3_tokenizer_dir = ini.tokenizers.qwen3.string();
         if (!ini.tokenizers.t5.empty())    t5_tokenizer_dir    = ini.tokenizers.t5.string();
         if (!ini.tokenizers.umt5.empty())  umt5_tokenizer_dir  = ini.tokenizers.umt5.string();
-        ckpt_cache_gib = ini.caches.checkpoint_gib;
-        lora_cache_gib = ini.caches.lora_gib;
-        vae_cache_gib  = ini.caches.vae_gib;
-        ltx_cache_gib  = ini.caches.ltx_gib;
         vae_sdxl_default   = ini.vae.sdxl;
         vae_sd15_default   = ini.vae.sd15;
         vae_zimage_default = ini.vae.zimage;
@@ -662,13 +652,9 @@ int main(int argc, char** argv) {
         return s;
     }());
 
-    // Finding E: a negative cache GiB (from CLI or INI) would cast to a huge
-    // size_t at the *1024^3 multiply below and effectively request an
-    // unbounded cache. Floor each to >= 0 before any size_t cast. Valid
-    // non-negative values are unchanged.
-    if (ckpt_cache_gib < 0) { spdlog::warn("ckpt-cache-gib {} < 0; flooring to 0", ckpt_cache_gib); ckpt_cache_gib = 0; }
-    if (lora_cache_gib < 0) { spdlog::warn("lora-cache-gib {} < 0; flooring to 0", lora_cache_gib); lora_cache_gib = 0; }
-    if (vae_cache_gib  < 0) { spdlog::warn("vae-cache-gib {} < 0; flooring to 0",  vae_cache_gib);  vae_cache_gib  = 0; }
+    // Finding E's negative-GiB flooring went with the knobs it guarded: the
+    // file-cache budgets no longer exist, and [cache-N] size_gib is floored at
+    // its own parse boundary.
 
     foxburrow::Dispatcher::Config cfg;
     for (const auto& d : models_dirs)    cfg.checkpoint_dirs.emplace_back(d);
@@ -682,10 +668,6 @@ int main(int argc, char** argv) {
     for (const auto& d : taggers_dirs)   cfg.tagger_dirs.emplace_back(d);
     for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);
     if (!vlm_dir.empty()) cfg.vlm_dir = vlm_dir;
-    cfg.checkpoint_cache_bytes = static_cast<std::size_t>(ckpt_cache_gib) * 1024 * 1024 * 1024ULL;
-    cfg.lora_cache_bytes       = static_cast<std::size_t>(lora_cache_gib) * 1024 * 1024 * 1024ULL;
-    cfg.vae_cache_bytes        = static_cast<std::size_t>(vae_cache_gib)  * 1024 * 1024 * 1024ULL;
-    cfg.ltx_cache_bytes        = static_cast<std::size_t>(ltx_cache_gib)  * 1024 * 1024 * 1024ULL;
     cfg.sdxl_baked_evict_priority = ini.caches.sdxl_baked_evict_priority;
     if (!vaes_dir.empty()) cfg.vaes_dir = vaes_dir;
     cfg.vae_sdxl_default   = vae_sdxl_default;

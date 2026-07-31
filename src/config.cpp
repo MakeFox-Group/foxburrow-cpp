@@ -708,10 +708,20 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     }
 
     if (auto* s = find_section(ini, "caches")) {
-        c.caches.checkpoint_gib = get_or<int>(*s, "checkpoint_gib", c.caches.checkpoint_gib);
-        c.caches.lora_gib       = get_or<int>(*s, "lora_gib",       c.caches.lora_gib);
-        c.caches.vae_gib        = get_or<int>(*s, "vae_gib",        c.caches.vae_gib);
-        c.caches.ltx_gib        = get_or<int>(*s, "ltx_gib",        c.caches.ltx_gib);
+        // RETIRED KNOBS. checkpoint_gib / lora_gib / vae_gib / ltx_gib bounded
+        // the Cache<CachedSafetensors> file stores, which are deleted. Ignoring
+        // a knob that is still in an operator's file would be the silent-default
+        // failure this config parser exists to prevent -- on the box where
+        // checkpoint_gib = 350, silently dropping it looks identical to it
+        // working. Fail loudly and name the replacement instead.
+        for (const char* dead : {"checkpoint_gib", "lora_gib", "vae_gib", "ltx_gib"}) {
+            if (s->find(dead) != s->end()) {
+                throw std::runtime_error(
+                    std::string("config: [caches] ") + dead + " is RETIRED — the file "
+                    "caches it bounded are gone. Host budgets are now [cache-N] "
+                    "size_gib. Remove this key.");
+            }
+        }
         c.caches.sdxl_baked_evict_priority =
             get_or<double>(*s, "sdxl_baked_evict_priority", c.caches.sdxl_baked_evict_priority);
         c.caches.staging_ring_count = get_or<int>(*s, "staging_ring_count", c.caches.staging_ring_count);
@@ -722,10 +732,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // cast to size_t. A negative value would wrap to an enormous unsigned
         // size. Floor each to >= 0 at the parse boundary so no downstream cast
         // can underflow. Non-negative values are unchanged.
-        c.caches.checkpoint_gib  = std::max(0, c.caches.checkpoint_gib);
-        c.caches.lora_gib        = std::max(0, c.caches.lora_gib);
-        c.caches.vae_gib         = std::max(0, c.caches.vae_gib);
-        c.caches.ltx_gib         = std::max(0, c.caches.ltx_gib);
         c.caches.staging_buffer_mib = std::max(0, c.caches.staging_buffer_mib);
     }
 

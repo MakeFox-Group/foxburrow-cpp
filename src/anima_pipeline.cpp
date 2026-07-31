@@ -372,12 +372,21 @@ constexpr int kMaxEncodeTileLatent = 64;    // 512 px tile → ~256 MiB peak
 // backstop hard-evicts everything-but-this-model and fails the stage, and the bot
 // re-queues it (bounded by MaxOomRetries) so it can retry on a roomier burrow, then
 // terminalizes — a clean fatal, NEVER a silent allocator thrash.
-void ensure_stage_vram(torch::Device dev, std::size_t need,
+// Returns a reservation that OWNS boolean pins on `active` for the whole
+// forward. Anima was the one family 1a3baf6 did not convert -- SDXL, Z-Image
+// and Flux2 all got a pin window, Anima kept a void check-and-evict. `active`
+// only stops the eviction planner picking a victim DURING this call; an
+// off-ledger consumer (a tagger forward, a cross-GPU ESRGAN/VAE through
+// reserve_aux) allocates on the device without going through admission at all,
+// and could drop an Anima component mid-forward. The caller MUST hold the
+// returned reservation across the stage.
+[[nodiscard]] VRAMReservation ensure_stage_vram(
+                       torch::Device dev, std::size_t need,
                        const std::unordered_set<VRAMRegistry::Token>& active,
                        const char* stage) {
-    if (need == 0) return;
+    if (need == 0) return {};
     auto* reg = vram_registry_for(dev);
-    if (!reg) return;
+    if (!reg) return {};
     // Target need + churn floor so the forward runs with caching headroom (prevents
     // the near-ceiling syscall thrash). reserve_for(n) evicts n UNCONDITIONALLY (it does
     // NOT check free room first — the old comment here was wrong), so evict only the
@@ -400,6 +409,20 @@ void ensure_stage_vram(torch::Device dev, std::size_t need,
             std::string("CUDA out of memory: anima ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
             + " even after full eviction");
+
+    // Exception-safe pin window, same contract as admit_activation_pinned's.
+    // bytes=0: this reservation holds PINS only -- the byte accounting above is
+    // reserve_for's, unchanged. Boolean pins are idempotent, so the blanket
+    // release on a throw is correct even for the not-yet-pinned tail, and can
+    // never double-release one the reservation already owns.
+    VRAMReservation hold(reg, 0);
+    try {
+        for (auto t : active) { reg->pin(t, true); hold.hold_pin(t); }
+    } catch (...) {
+        for (auto t : active) reg->pin(t, false);
+        throw;
+    }
+    return hold;
 }
 
 }  // namespace
@@ -789,10 +812,12 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     }
 
     // Per-stage check-and-evict for the Qwen3 forward (sequence-bounded → modest working set).
+    // Held to the end of the stage: the pins die with it, not with the block.
+    VRAMReservation stage_hold;
     {
         std::unordered_set<VRAMRegistry::Token> active;
         if (impl_->qwen_token != VRAMRegistry::kInvalidToken) active.insert(impl_->qwen_token);
-        ensure_stage_vram(impl_->device, 512ull * 1024 * 1024, active, "text_encode");
+        stage_hold = ensure_stage_vram(impl_->device, 512ull * 1024 * 1024, active, "text_encode");
     }
 
     // Primary (fast-path) conditioning: encode the pos/neg prompts as given. encode_one
@@ -1137,6 +1162,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // Per-stage check-and-evict: reserve the DiT-sample activation working set, keeping THIS job's
     // components (the swapped-in variant is active; the outgoing clean/variant DiT released above is
     // the natural LRU victim). Evicts only if it doesn't already fit; fails cleanly if it truly can't.
+    // Held across the whole sampling loop: the DiT pin must outlive this block.
+    VRAMReservation stage_hold;
     {
         // Keep ONLY the DiT (running) resident. The VAE and the Qwen MODEL are deliberately
         // LEFT OUT of the keep-set: neither is used by THIS forward — the DiT-sample consumes
@@ -1192,7 +1219,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
             act = vram_cost::resolve(reg->peaks(),
                       {"anima:dit_sample", hash_shape({act_w, act_h})}, seed, /*weight_bytes=*/0)
                   .transient_bytes;
-        ensure_stage_vram(impl_->device, act, active, "dit_sample");
+        stage_hold = ensure_stage_vram(impl_->device, act, active, "dit_sample");
     }
 
     const float cfg = req.cfg_scale;
@@ -1579,13 +1606,14 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
         tile = choice.tile_size;
         enc_tile_batch = choice.tile_batch;
     }
+    VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled encode below)
     {   // reserve the per-TILE encode activation + the latent blend accumulator only.
         std::unordered_set<VRAMRegistry::Token> active;
         if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
         const double full_px = static_cast<double>(Himg) * static_cast<double>(Wimg);
         const double tile_px = (tile <= 0) ? full_px
             : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
-        ensure_stage_vram(impl_->device,
+        stage_hold = ensure_stage_vram(impl_->device,
                           static_cast<std::size_t>(1024.0 * tile_px + 4.0 * full_px),
                           active, stage);
     }
@@ -1618,6 +1646,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         tile = choice.tile_size;
         dec_tile_batch = choice.tile_batch;
     }
+    VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled decode below)
     {   // Reserve the per-TILE decode activation + the full-frame fp32 blend accumulator ONLY —
         // not the whole-frame decode, so a 2048² decode admits on a card a full-frame decode wouldn't.
         std::unordered_set<VRAMRegistry::Token> active;
@@ -1625,7 +1654,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
         const double tile_px = (tile <= 0) ? full_px
             : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
-        ensure_stage_vram(impl_->device,
+        stage_hold = ensure_stage_vram(impl_->device,
                           static_cast<std::size_t>(2048.0 * tile_px + 16.0 * full_px),
                           active, "vae_decode");
     }

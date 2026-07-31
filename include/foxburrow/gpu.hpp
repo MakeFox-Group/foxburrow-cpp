@@ -28,8 +28,13 @@
 #include <string>
 #include <thread>
 
+#include <unordered_set>
+#include <vector>
+
 #include <cuda_runtime.h>
 #include <torch/torch.h>
+
+#include "foxburrow/vram_registry.hpp"   // Hold / AdmissionResult / Token
 #include <c10/cuda/CUDAStream.h>
 
 namespace foxburrow {
@@ -147,6 +152,39 @@ public:
     // ComponentManager + reserved_vram_bytes() consume the sum.
     void                set_reserved_overhead(std::size_t cudnn_ws_bytes,
                                               std::size_t cuda_ctx_bytes);
+
+    // ------- admission (step 4) -------
+    //
+    // THE admission entry point. Every family reaches the ledger through here
+    // rather than calling a registry method directly, so there is one place
+    // that decides whether a stage may run on this card. The per-family part
+    // that stays per-family is only the mapping from that family's component
+    // enum to tokens -- the reserve itself is shared.
+    //
+    // Hold is RAII and owns pins: `room_needed` is what must be free INCLUDING
+    // keep-set components not yet resident, `transient_bytes` is what this
+    // stage itself will occupy, and `stage_pins` stay pinned for the Hold's
+    // lifetime. THE CALLER MUST KEEP IT ALIVE ACROSS THE FORWARD -- discarding
+    // it immediately reopens the over-subscription race, and dropping the pins
+    // early reopens the eviction-unload-hook UAF (fda9864).
+    using Hold = VRAMReservation;
+
+    [[nodiscard]] Hold reserve(
+        std::size_t room_needed, std::size_t transient_bytes,
+        const std::unordered_set<VRAMRegistry::Token>& keep_hard,
+        const std::unordered_set<VRAMRegistry::Token>& keep_soft,
+        const std::vector<VRAMRegistry::Token>& stage_pins);
+
+    // Tri-state variant. Rejected is STRUCTURAL (the caller throws
+    // AdmissionRejected and the job reroutes); Deferred is transient
+    // (best-effort). Collapsing these to a byte count loses the reroute
+    // vocabulary that 950412a and 5356a88 both consume.
+    [[nodiscard]] AdmissionResult try_reserve(
+        std::size_t room_needed, std::size_t transient_bytes,
+        const std::unordered_set<VRAMRegistry::Token>& keep_hard,
+        const std::unordered_set<VRAMRegistry::Token>& keep_soft,
+        const std::vector<VRAMRegistry::Token>& stage_pins,
+        std::size_t unloaded_keep_bytes, bool last_resort, unsigned defer_count);
 
     // ------- NUMA -------
     int                 cpu_numa_node()          const { return numa_node_; }

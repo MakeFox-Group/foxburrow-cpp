@@ -733,12 +733,14 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     // partway through the loop would otherwise strand every pin already set — leaking straight
     // into the same wedge this block exists to prevent. Idempotency makes the catch's blanket
     // release over all stage_pins correct even for the not-yet-pinned tail.
-    // The pin window itself now lives in VRAMRegistry::admit_activation_pinned,
-    // so all three families share one implementation of it. Z-Image and Flux2
-    // previously had none at all.
-    return registry_->admit_activation_pinned(room, hold, hard_active, soft_active,
-                                              stage_pins, unloaded_keep_bytes,
-                                              last_resort, defer_count);
+    // Admission goes through Gpu::try_reserve -- the card, not the ledger object.
+    // The pin window lives one level down, so every family shares one
+    // implementation of it, and nothing outside Gpu names the registry's
+    // admission method. That is what lets vram_registry become an
+    // implementation detail of Gpu in step 7.
+    return Gpus::instance().card(device_.index())
+               .try_reserve(room, hold, hard_active, soft_active, stage_pins,
+                            unloaded_keep_bytes, last_resort, defer_count);
 }
 
 VRAMReservation ComponentManager::ensure_vram_for_stage(

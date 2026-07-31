@@ -878,7 +878,8 @@ VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_byte
                  reg->available_bytes() / (1024.0 * 1024.0));
 
     const std::vector<VRAMRegistry::Token> stage_pins(hard.begin(), hard.end());
-    return reg->admit_activation_pinned(room, hold, hard, soft, stage_pins).reservation;
+    return Gpus::instance().card(impl_->device.index())
+               .reserve(room, hold, hard, soft, stage_pins);
 }
 
 }  // namespace foxburrow

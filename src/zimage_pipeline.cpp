@@ -793,8 +793,8 @@ VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_byt
     // window at all.
     const std::vector<VRAMRegistry::Token> stage_pins(hard_active.begin(),
                                                       hard_active.end());
-    return reg->admit_activation_pinned(room, hold, hard_active, soft_active,
-                                        stage_pins).reservation;
+    return Gpus::instance().card(d->device.index())
+               .reserve(room, hold, hard_active, soft_active, stage_pins);
 }
 
 GeneratedImage ZImagePipeline::generate(const GenerateParams& req) {

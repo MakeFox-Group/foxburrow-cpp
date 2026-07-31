@@ -140,6 +140,34 @@ void Gpu::set_reserved_overhead(std::size_t cudnn_ws_bytes,
     cuda_ctx_bytes_.store(cuda_ctx_bytes, std::memory_order_release);
 }
 
+Gpu::Hold Gpu::reserve(
+    std::size_t room_needed, std::size_t transient_bytes,
+    const std::unordered_set<VRAMRegistry::Token>& keep_hard,
+    const std::unordered_set<VRAMRegistry::Token>& keep_soft,
+    const std::vector<VRAMRegistry::Token>& stage_pins)
+{
+    // last_resort=true => never Rejected/Deferred, so the Hold is always the
+    // answer. Callers that need the reroute vocabulary use try_reserve.
+    return try_reserve(room_needed, transient_bytes, keep_hard, keep_soft,
+                       stage_pins, /*unloaded_keep_bytes=*/0,
+                       /*last_resort=*/true, /*defer_count=*/0).reservation;
+}
+
+AdmissionResult Gpu::try_reserve(
+    std::size_t room_needed, std::size_t transient_bytes,
+    const std::unordered_set<VRAMRegistry::Token>& keep_hard,
+    const std::unordered_set<VRAMRegistry::Token>& keep_soft,
+    const std::vector<VRAMRegistry::Token>& stage_pins,
+    std::size_t unloaded_keep_bytes, bool last_resort, unsigned defer_count)
+{
+    auto* reg = vram_registry_for(device());
+    if (!reg) return {};   // no ledger on this device (CPU) — admit trivially
+    return reg->admit_activation_pinned(room_needed, transient_bytes,
+                                        keep_hard, keep_soft, stage_pins,
+                                        unloaded_keep_bytes, last_resort,
+                                        defer_count);
+}
+
 std::size_t Gpu::resident_model_bytes() const {
     auto* reg = vram_registry_for(device());
     return reg ? reg->bytes_resident() : 0;

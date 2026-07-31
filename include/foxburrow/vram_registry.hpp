@@ -486,6 +486,14 @@ public:
     //
     // On any exception the pins are released before rethrowing; boolean pins are
     // idempotent, so the blanket release is safe over a partially-pinned set.
+    //
+    // PRIVATE, with Gpu as the only friend: admission is reached through
+    // Gpu::reserve / Gpu::try_reserve and nowhere else. That is enforcement,
+    // not convention -- a family cannot reintroduce its own admission path
+    // because it cannot name this function. It is also what lets the registry
+    // become an implementation detail of Gpu in step 7.
+private:
+    friend class Gpu;
     AdmissionResult admit_activation_pinned(
         std::size_t room_needed, std::size_t hold_bytes,
         const std::unordered_set<Token>& hard_active,
@@ -494,6 +502,7 @@ public:
         std::size_t own_weights_bytes = 0,
         bool last_resort = true, unsigned defer_count = 0);
 
+public:
     std::size_t budget_bytes() const;     // usable cap (0 when not Value)
     std::size_t reserved_bytes() const;   // transient in-flight reservations
 

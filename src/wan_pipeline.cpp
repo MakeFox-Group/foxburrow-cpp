@@ -282,16 +282,16 @@ constexpr std::size_t kWanChurnFloorBytes = 1024ull * kWanMiB;
                            const std::unordered_set<VRAMRegistry::Token>& active,
                            const char* stage) {
     if (need == 0) return {};
-    auto* reg = vram_registry_for(dev);
-    if (!reg) return {};
-    // Evict only the SHORTFALL — reserve_for(n) evicts n UNCONDITIONALLY (no free-room
+    Gpu& card = Gpus::instance().card(dev.index());
+    if (!card.has_ledger()) return {};
+    // Evict only the SHORTFALL — evict_for(n) evicts n UNCONDITIONALLY (no free-room
     // check), so passing the full target cleared resident weights every stage even with
     // ample room (component thrash). available_bytes() credits the reusable cached pool.
     const std::size_t target = need + kWanChurnFloorBytes;
-    const std::size_t avail0 = reg->available_bytes();
-    const std::size_t freed  = (target > avail0) ? reg->reserve_for(target - avail0, active) : 0;
-    reg->reclaim_pool_if_tight(need);
-    const std::size_t avail = reg->available_bytes();
+    const std::size_t avail0 = card.available_bytes();
+    const std::size_t freed  = (target > avail0) ? card.evict_for(target - avail0, active) : 0;
+    card.reclaim_pool_if_tight(need);
+    const std::size_t avail = card.available_bytes();
     if (avail < need)
         // Report what actually happened, not a claim about what was attempted:
         // how much the eviction ladder really released and what is actually
@@ -303,17 +303,8 @@ constexpr std::size_t kWanChurnFloorBytes = 1024ull * kWanMiB;
             + ": eviction freed " + std::to_string(freed >> 20)
             + " MiB, only " + std::to_string(avail >> 20) + " MiB available");
 
-    // Exception-safe pin window; bytes=0 so this holds PINS only and the byte
-    // accounting above stays reserve_for's. Boolean pins are idempotent, so the
-    // blanket release on a throw is correct for the not-yet-pinned tail too.
-    VRAMReservation hold(reg, 0);
-    try {
-        for (auto t : active) { reg->pin(t, true); hold.hold_pin(t); }
-    } catch (...) {
-        for (auto t : active) reg->pin(t, false);
-        throw;
-    }
-    return hold;
+    // Pins only -- the byte accounting above is evict_for's, unchanged.
+    return card.pin_hold(active);
 }
 
 // Release THIS pipeline's holder on the components a stage does not use, BEFORE

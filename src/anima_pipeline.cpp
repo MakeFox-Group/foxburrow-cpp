@@ -385,44 +385,33 @@ constexpr int kMaxEncodeTileLatent = 64;    // 512 px tile → ~256 MiB peak
                        const std::unordered_set<VRAMRegistry::Token>& active,
                        const char* stage) {
     if (need == 0) return {};
-    auto* reg = vram_registry_for(dev);
-    if (!reg) return {};
+    Gpu& card = Gpus::instance().card(dev.index());
+    if (!card.has_ledger()) return {};
     // Target need + churn floor so the forward runs with caching headroom (prevents
-    // the near-ceiling syscall thrash). reserve_for(n) evicts n UNCONDITIONALLY (it does
+    // the near-ceiling syscall thrash). evict_for(n) evicts n UNCONDITIONALLY (it does
     // NOT check free room first — the old comment here was wrong), so evict only the
     // SHORTFALL or a roomy card thrashes its resident weights every stage.
     const std::size_t target = need + kStageChurnFloorBytes;
-    const std::size_t avail0 = reg->available_bytes();
-    if (target > avail0) reg->reserve_for(target - avail0, active);
+    const std::size_t avail0 = card.available_bytes();
+    if (target > avail0) card.evict_for(target - avail0, active);
     // The reserved-but-free caching pool bloats to nearly the whole card across stages/gens
     // (freed tensors held as reserved, never returned) and FRAGMENTS — so a fresh contiguous
     // alloc faults against a "full" driver (device_free tiny) even though available_bytes()
     // credits that pool. This is the enhance/hires "OOM on a roomy card" (VRAM-DIAG: reserved
     // 11.5 GB / live 5.7 GB / driver-free 157 MiB). Hand the free-in-pool back if the DRIVER's
     // physical free is short of the need — fully-free-segment only, so it's safe + non-evicting.
-    reg->reclaim_pool_if_tight(need);
+    card.reclaim_pool_if_tight(need);
     // Hard requirement is the activation alone: proceed if that fits (the floor is a
     // best-effort margin, not a gate — rejecting a tight-but-fittable job would be
     // worse than a slightly smaller cache). Only a genuine won't-fit throws.
-    if (reg->available_bytes() < need)
+    if (card.available_bytes() < need)
         throw std::runtime_error(
             std::string("CUDA out of memory: anima ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
             + " even after full eviction");
 
-    // Exception-safe pin window, same contract as admit_activation_pinned's.
-    // bytes=0: this reservation holds PINS only -- the byte accounting above is
-    // reserve_for's, unchanged. Boolean pins are idempotent, so the blanket
-    // release on a throw is correct even for the not-yet-pinned tail, and can
-    // never double-release one the reservation already owns.
-    VRAMReservation hold(reg, 0);
-    try {
-        for (auto t : active) { reg->pin(t, true); hold.hold_pin(t); }
-    } catch (...) {
-        for (auto t : active) reg->pin(t, false);
-        throw;
-    }
-    return hold;
+    // Pins only -- the byte accounting above is evict_for's, unchanged.
+    return card.pin_hold(active);
 }
 
 }  // namespace

@@ -174,6 +174,23 @@ public:
     // Per-card measured stage activation peaks. Null only on a ledger-less
     // card, which is why callers still have to check.
     StagePeakMeter* peaks();
+
+    // ------- eviction, through the card -------
+    // Frees at least `bytes_needed` by evicting non-active entries, hard_active
+    // first-protected and soft_active only as a last resort. Returns bytes
+    // actually freed -- MEASURED, never predicted, because a shared payload's
+    // last holder is the only release that yields anything.
+    std::size_t evict_for(std::size_t bytes_needed,
+                          const std::unordered_set<VRAMRegistry::Token>& hard_active,
+                          const std::unordered_set<VRAMRegistry::Token>& soft_active = {},
+                          bool allow_soft = true);
+    VRAMRegistry::Token register_model(VRAMRegistry::Entry e);
+    void        forget_model(VRAMRegistry::Token t);
+    std::size_t pinned_workspace_bytes() const;
+    std::size_t ledger_free_vram() const;    // registry's cudaMemGetInfo free
+    std::size_t ledger_total_vram() const;   // registry's cudaMemGetInfo total,
+                                             // 0 on query failure -- NOT the same
+                                             // as total_vram_bytes()'s device prop
     void        touch_model(VRAMRegistry::Token t);
     void        pin_model(VRAMRegistry::Token t, bool pinned);
     std::size_t unload_model(VRAMRegistry::Token t);
@@ -199,6 +216,14 @@ public:
         const std::unordered_set<VRAMRegistry::Token>& keep_hard,
         const std::unordered_set<VRAMRegistry::Token>& keep_soft,
         const std::vector<VRAMRegistry::Token>& stage_pins);
+
+    // A Hold that owns ONLY pins, no bytes -- for families whose byte
+    // accounting is done by evict_for() rather than by admission. Acquires
+    // exception-safely: if pinning throws partway, every token is released
+    // before rethrowing (boolean pins are idempotent, so the blanket release
+    // is correct for the not-yet-pinned tail). One implementation, because
+    // Anima and Wan had begun to grow their own copies of it.
+    [[nodiscard]] Hold pin_hold(const std::unordered_set<VRAMRegistry::Token>& tokens);
 
     // Off-ledger consumers (cross-GPU ESRGAN / VAE, tagger) that need bytes
     // without going through stage admission.

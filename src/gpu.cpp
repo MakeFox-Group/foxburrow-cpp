@@ -164,6 +164,38 @@ std::vector<VRAMRegistry::EntrySnapshot> Gpu::residency_snapshot() const {
     return reg ? reg->snapshot() : std::vector<VRAMRegistry::EntrySnapshot>{};
 }
 
+std::size_t Gpu::evict_for(std::size_t bytes_needed,
+                           const std::unordered_set<VRAMRegistry::Token>& hard_active,
+                           const std::unordered_set<VRAMRegistry::Token>& soft_active,
+                           bool allow_soft) {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->reserve_for(bytes_needed, hard_active, soft_active, allow_soft) : 0;
+}
+
+VRAMRegistry::Token Gpu::register_model(VRAMRegistry::Entry e) {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->register_entry(std::move(e)) : VRAMRegistry::kInvalidToken;
+}
+
+void Gpu::forget_model(VRAMRegistry::Token t) {
+    if (auto* reg = vram_registry_for(device())) reg->forget(t);
+}
+
+std::size_t Gpu::pinned_workspace_bytes() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->pinned_workspace_bytes() : 0;
+}
+
+std::size_t Gpu::ledger_free_vram() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->free_vram() : 0;
+}
+
+std::size_t Gpu::ledger_total_vram() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->total_vram() : 0;
+}
+
 StagePeakMeter* Gpu::peaks() {
     auto* reg = vram_registry_for(device());
     return reg ? &reg->peaks() : nullptr;
@@ -184,6 +216,19 @@ void Gpu::pin_model(VRAMRegistry::Token t, bool pinned) {
 std::size_t Gpu::unload_model(VRAMRegistry::Token t) {
     auto* reg = vram_registry_for(device());
     return reg ? reg->unload(t) : 0;
+}
+
+Gpu::Hold Gpu::pin_hold(const std::unordered_set<VRAMRegistry::Token>& tokens) {
+    auto* reg = vram_registry_for(device());
+    if (!reg) return Hold{};
+    Hold hold(reg, 0);
+    try {
+        for (auto t : tokens) { reg->pin(t, true); hold.hold_pin(t); }
+    } catch (...) {
+        for (auto t : tokens) reg->pin(t, false);
+        throw;
+    }
+    return hold;
 }
 
 Gpu::Hold Gpu::reserve_aux(std::size_t bytes,

@@ -142,4 +142,42 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
                             c10::ScalarType dtype,
                             const std::string& label);
 
+// ---------------------------------------------------------------------------
+// The materialised SDXL checkpoint as a poolable HOST master.
+//
+// This is what `Cache<Checkpoint>` holds today and what has to move into a
+// ModelPool for `[cache-N] size_gib` to govern anything: every device-copy
+// master (CLIP, UNet, VAE) reports host_bytes() == 0 precisely because the host
+// weights live here.
+//
+// Host-only by construction -- the four Weights bags are read to BUILD device
+// copies, they are never themselves a device copy. See HostOnlyModel for why
+// on() throws rather than returning an empty one.
+class SdxlCheckpointModel final : public HostOnlyModel {
+public:
+    SdxlCheckpointModel(ContentKey key, std::shared_ptr<const SDXLCheckpoint> ckpt)
+        : HostOnlyModel(std::move(key)), ckpt_(std::move(ckpt)) {}
+
+    // Materialised bag: unet + clip_l + clip_g + optional vae. Deliberately not
+    // the on-disk file size -- the safetensors file is closed before the
+    // checkpoint publishes, so file bytes would budget memory nobody holds.
+    [[nodiscard]] std::size_t host_bytes() const noexcept override {
+        return ckpt_ ? ckpt_->bytes() : 0;
+    }
+
+    [[nodiscard]] const std::shared_ptr<const SDXLCheckpoint>& checkpoint() const noexcept {
+        return ckpt_;
+    }
+    // The status endpoint's warm_baked reads THIS, not the key: a baked
+    // variant's key stem collapses to the clean stem, so the sig is the only
+    // thing that distinguishes them on the wire.
+    [[nodiscard]] const std::string& baked_lora_sig() const noexcept {
+        static const std::string kEmpty;
+        return ckpt_ ? ckpt_->baked_lora_sig : kEmpty;
+    }
+
+private:
+    std::shared_ptr<const SDXLCheckpoint> ckpt_;
+};
+
 }  // namespace foxburrow

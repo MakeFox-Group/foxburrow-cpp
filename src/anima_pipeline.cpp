@@ -23,7 +23,6 @@
 #include "foxburrow/component_model.hpp"       // ComponentStore / ComponentModel masters
 #include "foxburrow/sdxl_components.hpp"       // pooled checkpoint host tier (baked DiT bags)
 #include "foxburrow/anima_checkpoint.hpp"       // host-RAM baked DiT (shared checkpoint pool)
-#include "foxburrow/cache.hpp"                  // Cache<Checkpoint> (shared host pool)
 #include <c10/cuda/CUDAGuard.h>
 #include "foxburrow/cost_model.hpp"             // vram_coeff::kAnimaDitGateBpp
 #include "foxburrow/cosmos_dit.hpp"

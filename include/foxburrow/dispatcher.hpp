@@ -1,6 +1,6 @@
 #pragma once
 
-#include "foxburrow/cache.hpp"
+#include "foxburrow/sdxl_components.hpp"   // SdxlCheckpointLoader (cache.hpp is gone)
 #include "foxburrow/component_manager.hpp"
 #include "foxburrow/cached_safetensors.hpp"
 #include "foxburrow/config.hpp"
@@ -322,11 +322,11 @@ private:
     //
     // Clean-load path is still SHARED by prepare_pipeline_for_generate (inline
     // GPU bake) and bake_loras_for (off-GPU prep bake) so they cannot drift.
-    Cache<Checkpoint>::Loader make_clean_sdxl_loader(
+    SdxlCheckpointLoader make_clean_sdxl_loader(
         std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae);
     std::shared_ptr<const SDXLCheckpoint> bake_sdxl_variant(
         const std::filesystem::path& base_path,
-        Cache<Checkpoint>::Loader clean_loader,
+        SdxlCheckpointLoader clean_loader,
         std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
         const std::vector<LoraRequest>& loras,
         torch::Device bake_dev);

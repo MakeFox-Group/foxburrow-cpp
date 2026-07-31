@@ -5,6 +5,7 @@
 #include "foxburrow/component_id.hpp"   // content_tag / payload_hash_of (shared payload-key helpers)
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/model_cache.hpp"       // ModelPool: SDXL checkpoints live here now
+#include "foxburrow/model_loader_gate.hpp" // was reaching us via cache.hpp, now deleted
 #include "foxburrow/oom_recovery.hpp"   // terminal OOM drop-all-pipelines hook
 #include "foxburrow/sdxl_components.hpp"   // load_checkpoint_pooled
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_LORA / BAKE_LORA timing)
@@ -1207,11 +1208,11 @@ Pipeline* ensure_pipeline(WorkerT* w,
 // Clean (unbaked) SDXLCheckpoint loader for `base_path` — used directly and as the bake source. Captures
 // by value (outlives the caller's scope). SHARED so the clean-load path (payload cache, embedded-VAE
 // decision) can't diverge between the inline and prep-stage bake paths.
-Cache<Checkpoint>::Loader Dispatcher::make_clean_sdxl_loader(
+SdxlCheckpointLoader Dispatcher::make_clean_sdxl_loader(
     std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae)
 {
     return [this, base_path, target_dtype, want_embedded_vae](
-               Cache<Checkpoint>::GateRelease release_gate) {
+               std::function<void()> release_gate) {
         // §7.6.2 read persisted per-component payloads from the .fpcache so a cold reload / restart skips
         // recomputation; persist on a miss.
         SDXLCheckpointPayloads cached =
@@ -1369,7 +1370,7 @@ std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
 // text_encode's prepare hits this variant WARM. The nested clean load takes its own single-flight latch.
 std::shared_ptr<const SDXLCheckpoint> Dispatcher::bake_sdxl_variant(
     const std::filesystem::path& base_path,
-    Cache<Checkpoint>::Loader clean_loader,
+    SdxlCheckpointLoader clean_loader,
     std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> stack,
     const std::vector<LoraRequest>& loras,
     torch::Device bake_dev)
@@ -1724,7 +1725,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         const std::filesystem::path base_path = entry->path;
         // Clean (unbaked) checkpoint loader — used directly and as the bake source (shared helper so the
         // inline and prep-stage bake paths can't diverge on payloads / embedded-VAE choice).
-        Cache<Checkpoint>::Loader clean_loader =
+        SdxlCheckpointLoader clean_loader =
             make_clean_sdxl_loader(base_path, target_dtype, want_embedded_vae);
         if (!req.resolved_loras.empty() && foxburrow::bake_on_gpu()) {
             // GPU-RESIDENT bake: bind the CLEAN checkpoint and stage the stack to be merged W+=Δ straight

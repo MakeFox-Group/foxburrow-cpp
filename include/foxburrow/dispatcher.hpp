@@ -344,9 +344,10 @@ private:
         torch::Device device;
         GpuConfig gpu;
 
-        // Per-PHYSICAL-device VRAM registry — single source of truth for what's
-        // resident on this card. SHARED by every split lane of the same card, so
-        // w->vram.get() == vram_registry_for(device) for all of them.
+        // A BORROWED handle to the card's ledger — the single source of truth
+        // for what is resident on it. Owned by the Gpu; every split lane of the
+        // same card borrows the same one, because they resolve through the same
+        // Gpu rather than through a map that had to be keyed correctly.
         std::shared_ptr<VRAMRegistry> vram;
 
         // Z-Image / Flux2 pipelines (single-instance per worker).
@@ -577,7 +578,8 @@ private:
     // GPU-split: owning map of PHYSICAL cuda_index -> that card's single VRAMRegistry.
     // Every logical lane's Worker holds a shared_ptr to its card's entry, so the ledger
     // (residency, tokens, budget, allocator fence) is per CARD, never per lane.
-    std::map<int, std::shared_ptr<VRAMRegistry>> registries_by_cuda_index_;
+    // registries_by_cuda_index_ is GONE. The Dispatcher does not own ledgers any
+    // more; each Gpu owns its own and a Worker borrows a handle to its card's.
 
     // Round-robin cursor for tagger_device() — spreads direct (parallel)
     // tagger forwards across the tagger-loaded GPUs.

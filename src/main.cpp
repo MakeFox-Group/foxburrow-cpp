@@ -953,6 +953,14 @@ int main(int argc, char** argv) {
     spdlog::info("VAE dtypes: standalone={} embedded={}",
                  vae_standalone_dtype, vae_embedded_dtype);
 
+    // MUST precede the Dispatcher: its constructor builds the Workers, and each
+    // Worker borrows its card's ledger from the Gpu that owns it. This used to
+    // run after, which is why the ledger lived in a process-global table instead
+    // of on the card -- the Dispatcher had nowhere to get one from. Gpus::init
+    // depends only on CUDA visibility (already set above) and these two
+    // arguments, never on the Dispatcher, so the order was incidental.
+    foxburrow::Gpus::init(bus, split_by_uuid);
+
     foxburrow::Dispatcher dispatcher(std::move(cfg));
     dispatcher.registry().attach(bus);
     // Expand allow_models / deny_models group aliases now that the registry has scanned
@@ -962,7 +970,6 @@ int main(int argc, char** argv) {
     // deny_models gate silently denied none.
     dispatcher.finalize_model_gates();
 
-    foxburrow::Gpus::init(bus, split_by_uuid);
     // Start NVML thermal/power probe per GPU. Drives the GpuThrottle
     // event (EXPECTATIONS.md §4 line 181). Silently no-ops on hosts
     // where NVML init fails.

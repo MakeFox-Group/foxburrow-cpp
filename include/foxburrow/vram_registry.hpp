@@ -752,17 +752,17 @@ private:
     StagePeakMeter  peaks_;
 };
 
-// Global per-device accessor. The Dispatcher creates one per Worker at
-// construction and registers it here; caches look up via this when they
-// need to register/touch/unload on a device they were called with. Returns
-// nullptr if no Worker for that device exists yet.
-VRAMRegistry* vram_registry_for(torch::Device device);
-
-// Internal: Dispatcher calls this once per Worker at construction.
-void install_vram_registry(VRAMRegistry* reg);
-
-// Internal: Dispatcher calls this on shutdown.
-void uninstall_vram_registry(VRAMRegistry* reg);
+// vram_registry_for() / install_vram_registry() / uninstall_vram_registry() are
+// DELETED, along with the process-global table they maintained. A card's ledger
+// is owned by its Gpu; reach it through Gpus::instance().card(cuda_index).
+//
+// The table only ever existed because the ledger had no owner: Gpu was a
+// per-LANE object, so it could not hold one without giving N lanes on a card N
+// ledgers -- the split-brain 3c2c103 fixed. With Gpu as the physical card,
+// one-ledger-per-card is a property of the object graph rather than an
+// invariant a global map had to enforce, and lookup-by-device-index (the defect
+// class behind 3c2c103 and the vram_registry.cpp:1091 teardown bug) is gone
+// with it.
 
 // Optional: wire the global EventBus so every VRAMRegistry publishes
 // ModelLoaded / ModelEvicted on residency transitions. Called once

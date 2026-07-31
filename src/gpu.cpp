@@ -141,26 +141,26 @@ void Gpu::set_reserved_overhead(std::size_t cudnn_ws_bytes,
 }
 
 bool Gpu::has_ledger() const {
-    return vram_registry_for(device()) != nullptr;
+    return ledger() != nullptr;
 }
 
 std::size_t Gpu::available_bytes() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->available_bytes() : SIZE_MAX;
 }
 
 std::size_t Gpu::cached_available_bytes() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->cached_available_bytes() : SIZE_MAX;
 }
 
 std::size_t Gpu::budget_bytes() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->budget_bytes() : 0;
 }
 
 std::vector<VRAMRegistry::EntrySnapshot> Gpu::residency_snapshot() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->snapshot() : std::vector<VRAMRegistry::EntrySnapshot>{};
 }
 
@@ -168,63 +168,63 @@ std::size_t Gpu::evict_for(std::size_t bytes_needed,
                            const std::unordered_set<VRAMRegistry::Token>& hard_active,
                            const std::unordered_set<VRAMRegistry::Token>& soft_active,
                            bool allow_soft) {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->reserve_for(bytes_needed, hard_active, soft_active, allow_soft) : 0;
 }
 
 std::size_t Gpu::recover_one_oom(const std::unordered_set<VRAMRegistry::Token>& active) {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->recover_one_oom(active) : 0;
 }
 
 bool Gpu::has_evictable(const std::unordered_set<VRAMRegistry::Token>& active) const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg && reg->has_evictable(active);
 }
 
 std::size_t Gpu::hard_teardown(const std::unordered_set<VRAMRegistry::Token>& active) {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->hard_teardown(active) : 0;
 }
 
 VRAMRegistry::FragSample Gpu::sample_fragmentation() {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->sample_fragmentation() : VRAMRegistry::FragSample{};
 }
 
 void Gpu::log_breakdown(std::string_view label) {
-    if (auto* reg = vram_registry_for(device()))
+    if (auto* reg = ledger())
         reg->log_vram_breakdown(std::string(label));
 }
 
 int Gpu::inflight_stages() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->inflight() : 0;
 }
 
 int Gpu::foreign_aux_inflight() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->foreign_aux_inflight() : 0;
 }
 
 bool Gpu::teardown_interval_elapsed() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg && reg->teardown_interval_elapsed();
 }
 
 void Gpu::record_nuke() {
-    if (auto* reg = vram_registry_for(device())) reg->record_nuke();
+    if (auto* reg = ledger()) reg->record_nuke();
 }
 
 Gpu::ForeignScope::ForeignScope(Gpu& g) {
-    if (auto* reg = vram_registry_for(g.device()))
+    if (auto* reg = g.ledger())
         inner_ = std::make_unique<VRAMRegistry::ForeignAuxScope>(reg);
 }
 
 Gpu::ForeignScope::~ForeignScope() = default;
 
 std::shared_mutex& Gpu::quiesce_mu() {
-    if (auto* reg = vram_registry_for(device())) return reg->frag_quiesce_mu();
+    if (auto* reg = ledger()) return reg->frag_quiesce_mu();
     static std::shared_mutex s_dummy;   // ledger-less card: nothing to quiesce
     return s_dummy;
 }
@@ -233,63 +233,80 @@ VRAMRegistry::EvictionEstimate Gpu::estimate_eviction(
     std::size_t bytes_needed,
     const std::unordered_set<VRAMRegistry::Token>& hard_active,
     const std::unordered_set<VRAMRegistry::Token>& soft_active) const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->estimate_eviction(bytes_needed, hard_active, soft_active)
                : VRAMRegistry::EvictionEstimate{};
 }
 
 VRAMRegistry::Token Gpu::register_model(VRAMRegistry::Entry e) {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->register_entry(std::move(e)) : VRAMRegistry::kInvalidToken;
 }
 
 void Gpu::forget_model(VRAMRegistry::Token t) {
-    if (auto* reg = vram_registry_for(device())) reg->forget(t);
+    if (auto* reg = ledger()) reg->forget(t);
 }
 
 void Gpu::reserve_pinned_workspace(std::size_t bytes) {
-    if (auto* reg = vram_registry_for(device())) reg->reserve_pinned_workspace(bytes);
+    if (auto* reg = ledger()) reg->reserve_pinned_workspace(bytes);
 }
 
 std::size_t Gpu::pinned_workspace_bytes() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->pinned_workspace_bytes() : 0;
 }
 
+// The card's ledger, created on first use. One per Gpu, and Gpus builds one Gpu
+// per PHYSICAL cuda_index, so "one ledger per card shared by all of its split
+// lanes" is now a property of the object graph instead of an invariant a global
+// table had to maintain. That is the 3c2c103 split-brain fix made structural.
+VRAMRegistry* Gpu::ledger() const {
+    if (cuda_index_ < 0) return nullptr;
+    std::call_once(ledger_once_, [this] {
+        ledger_ = std::make_shared<VRAMRegistry>(device());
+    });
+    return ledger_.get();
+}
+
+std::shared_ptr<VRAMRegistry> Gpu::ledger_handle() const {
+    (void)ledger();          // force creation, then hand out the owner
+    return ledger_;
+}
+
 std::size_t Gpu::ledger_free_vram() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->free_vram() : 0;
 }
 
 std::size_t Gpu::ledger_total_vram() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->total_vram() : 0;
 }
 
 StagePeakMeter* Gpu::peaks() {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? &reg->peaks() : nullptr;
 }
 
 void Gpu::reclaim_pool_if_tight(std::size_t need) {
-    if (auto* reg = vram_registry_for(device())) reg->reclaim_pool_if_tight(need);
+    if (auto* reg = ledger()) reg->reclaim_pool_if_tight(need);
 }
 
 void Gpu::touch_model(VRAMRegistry::Token t) {
-    if (auto* reg = vram_registry_for(device())) reg->touch(t);
+    if (auto* reg = ledger()) reg->touch(t);
 }
 
 void Gpu::pin_model(VRAMRegistry::Token t, bool pinned) {
-    if (auto* reg = vram_registry_for(device())) reg->pin(t, pinned);
+    if (auto* reg = ledger()) reg->pin(t, pinned);
 }
 
 std::size_t Gpu::unload_model(VRAMRegistry::Token t) {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->unload(t) : 0;
 }
 
 Gpu::Hold Gpu::pin_hold(const std::unordered_set<VRAMRegistry::Token>& tokens) {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     if (!reg) return Hold{};
     Hold hold(reg, 0);
     try {
@@ -303,7 +320,7 @@ Gpu::Hold Gpu::pin_hold(const std::unordered_set<VRAMRegistry::Token>& tokens) {
 
 Gpu::Hold Gpu::reserve_aux(std::size_t bytes,
                            const std::unordered_set<VRAMRegistry::Token>& keep) {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->reserve_aux(bytes, keep) : Hold{};
 }
 
@@ -327,7 +344,7 @@ AdmissionResult Gpu::try_reserve(
     const std::vector<VRAMRegistry::Token>& stage_pins,
     std::size_t unloaded_keep_bytes, bool last_resort, unsigned defer_count)
 {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     if (!reg) return {};   // no ledger on this device (CPU) — admit trivially
     return reg->admit_activation_pinned(room_needed, transient_bytes,
                                         keep_hard, keep_soft, stage_pins,
@@ -336,7 +353,7 @@ AdmissionResult Gpu::try_reserve(
 }
 
 std::size_t Gpu::resident_model_bytes() const {
-    auto* reg = vram_registry_for(device());
+    auto* reg = ledger();
     return reg ? reg->bytes_resident() : 0;
 }
 

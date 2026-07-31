@@ -379,8 +379,31 @@ private:
     std::chrono::steady_clock::time_point last_error_at_{};
     std::chrono::steady_clock::time_point last_teardown_at_{};
 
+    // THE CARD'S LEDGER, owned here.
+    //
+    // It used to live in a process-global table keyed by cuda_index, reached
+    // through vram_registry_for(device). That table existed only because the
+    // ledger had no owner: Gpu was a per-LANE object, so N lanes on one card
+    // could not each hold one without the split-brain 3c2c103 fixed. Gpu is the
+    // physical card now, so "one ledger per card" is structural rather than a
+    // convention the global table had to enforce -- and the table, its mutex,
+    // install_vram_registry() and uninstall_vram_registry() are all deleted.
+    //
+    // Created on first use rather than in the constructor: Gpus::init() runs
+    // before any CUDA context work that the registry's own ctor would trigger,
+    // and a card the daemon never touches should not pay for a ledger.
+    VRAMRegistry* ledger() const;
+    mutable std::once_flag                  ledger_once_;
+    mutable std::shared_ptr<VRAMRegistry>   ledger_;
+
     static GpuArch arch_from_cc(int major, int minor);
     static int     read_numa_node(int cuda_index);
+
+public:
+    // The card's ledger as a shared owner, for the few holders that outlive a
+    // single call (Worker). Prefer the Gpu methods; this exists so the ledger
+    // has exactly ONE owner even where a long-lived holder needs a handle.
+    std::shared_ptr<VRAMRegistry> ledger_handle() const;
 };
 
 }  // namespace foxburrow

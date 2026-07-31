@@ -25,13 +25,6 @@ namespace foxburrow {
 
 namespace {
 
-// Per-device global registry table. Caches look up the registry for a device
-// when they need to register a freshly-loaded item (or evict via the hook).
-// The Dispatcher installs the table at Worker construction; cross-thread
-// callers (HTTP threads doing image_ops::run_*) read it.
-std::shared_mutex                          g_registry_table_mu;
-std::unordered_map<int, VRAMRegistry*>     g_registry_table;  // keyed by device.index()
-
 // Eviction scoring. The score answers "how valuable is it that this entry
 // STAYS resident?" — eviction takes the LOWEST score first.
 //
@@ -1896,27 +1889,5 @@ std::vector<VRAMRegistry::EntrySnapshot> VRAMRegistry::snapshot() const {
 // ---------------------------------------------------------------------------
 // Global per-device registry table — caches look up via this.
 // ---------------------------------------------------------------------------
-
-void install_vram_registry(VRAMRegistry* reg) {
-    if (!reg) return;
-    std::unique_lock lk(g_registry_table_mu);
-    g_registry_table[reg->device().index()] = reg;
-}
-
-void uninstall_vram_registry(VRAMRegistry* reg) {
-    if (!reg) return;
-    std::unique_lock lk(g_registry_table_mu);
-    auto it = g_registry_table.find(reg->device().index());
-    if (it != g_registry_table.end() && it->second == reg) {
-        g_registry_table.erase(it);
-    }
-}
-
-VRAMRegistry* vram_registry_for(torch::Device device) {
-    if (!device.is_cuda()) return nullptr;
-    std::shared_lock lk(g_registry_table_mu);
-    auto it = g_registry_table.find(device.index());
-    return (it == g_registry_table.end()) ? nullptr : it->second;
-}
 
 }  // namespace foxburrow

@@ -215,23 +215,20 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                      gcfg.name.empty() ? "<unnamed>" : gcfg.name,
                      [&]{ std::string s; for (auto& c : gcfg.capabilities_derived)
                           { if (!s.empty()) s += ","; s += c; } return s; }());
-        // ONE registry per PHYSICAL cuda_index, shared by all of its split lanes.
-        // Keyed by device index so lane 1..N-1 of a card reuse lane 0's ledger.
-        auto& reg_slot = registries_by_cuda_index_[dev.index()];
-        if (!reg_slot) reg_slot = std::make_shared<VRAMRegistry>(dev);
-        auto w = std::make_unique<Worker>(idx, dev, std::move(gcfg), this, reg_slot);
+        // ONE registry per PHYSICAL cuda_index, shared by all of its split lanes
+        // -- now because the Gpu that owns it IS the physical card, not because
+        // a map keyed by device index says so. Gpus::init() runs before this
+        // constructor precisely so the ledger has a real owner to come from.
+        auto w = std::make_unique<Worker>(
+            idx, dev, std::move(gcfg), this,
+            Gpus::instance().card(dev.index()).ledger_handle());
         workers_.push_back(std::move(w));
         ++idx;
     }
 
-    // Install each PHYSICAL device's VRAMRegistry in the global table so caches
-    // loading on this device (UpscalerCache, TaggerCache, BgremoverCache,
-    // vae_cache) can find it from any thread. One install per card — not per lane
-    // — so vram_registry_for(device) resolves to the same ledger every lane uses.
-    for (auto& [cuda_idx, reg] : registries_by_cuda_index_) {
-        (void)cuda_idx;
-        install_vram_registry(reg.get());
-    }
+    // Nothing to install any more. The global registry table existed so a cache
+    // loading on some thread could find the device's ledger; every one of those
+    // callers now goes through Gpus::instance().card(idx), which owns it.
 
     // TERMINAL OOM recovery hook. with_oom_recovery's phase-4 calls this when an OOM is otherwise
     // unrecoverable: it frees the ACTIVE model — the worker's cached pipeline, which the registry's
@@ -435,14 +432,11 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
 
 Dispatcher::~Dispatcher() {
     stopping_ = true;
-    // No worker threads to join — the foxburrow GpuRunner owns the
-    // per-card thread. Drop the registries from the global table
-    // BEFORE destroying Workers so anything still holding the global
-    // pointer fails fast instead of racing on dangling memory.
-    for (auto& [cuda_idx, reg] : registries_by_cuda_index_) {
-        (void)cuda_idx;
-        uninstall_vram_registry(reg.get());   // one per PHYSICAL card (lanes share it)
-    }
+    // No worker threads to join — the foxburrow GpuRunner owns the per-card
+    // thread. There is no longer a global table to drop the registries from:
+    // each ledger is owned by its Gpu and outlives the Workers that borrowed a
+    // handle to it, which is strictly safer than the old teardown ordering it
+    // replaces (that loop existed to make dangling global pointers fail fast).
 }
 
 VRAMRegistry* Dispatcher::vram_registry(int worker_index) {

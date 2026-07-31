@@ -127,6 +127,10 @@ public:
     virtual void        drop_from(Gpu&)        = 0;   // free THIS card's copy only
     [[nodiscard]] virtual bool resident_on(const Gpu&) const noexcept = 0;
     [[nodiscard]] virtual std::size_t device_bytes_on(const Gpu&) const noexcept = 0;
+    // Residency token of this card's copy, or 0. Callers that must route an
+    // eviction through the registry (so its unload hook re-checks under the
+    // registry lock) need the token rather than dropping the copy directly.
+    [[nodiscard]] virtual std::uint64_t device_token_on(const Gpu&) const noexcept = 0;
 
     // ---- Warmth. ONE notion, here, rather than one per cache. ----
     void touch() noexcept {
@@ -176,9 +180,20 @@ public:
         return it == copies_.end() ? 0 : it->second.bytes();
     }
 
-    void drop_from(Gpu& g) override {
+    [[nodiscard]] std::uint64_t device_token_on(const Gpu& g) const noexcept override {
         std::lock_guard<std::mutex> lk(copies_mu_);
-        copies_.erase(model_card_index(g));
+        auto it = copies_.find(model_card_index(g));
+        return it == copies_.end() ? 0 : it->second.token();
+    }
+
+    void drop_from(Gpu& g) override { drop_copy(model_card_index(g)); }
+
+    // Drop by PHYSICAL cuda ordinal. The registry's unload hook runs deep inside
+    // eviction and has the ordinal, not a Gpu& -- and reaching back through Gpus
+    // from there would take a second lock on the hot eviction path.
+    void drop_copy(int cuda_index) {
+        std::lock_guard<std::mutex> lk(copies_mu_);
+        copies_.erase(cuda_index);
     }
 
 protected:

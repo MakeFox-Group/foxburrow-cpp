@@ -15,7 +15,7 @@
 // global table) so the registry's LRU eviction can drop the VAE when
 // memory pressure rises. The unload hook clears the cache entry.
 
-#include "foxburrow/device_module_cache.hpp"
+#include "foxburrow/content_key.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vram_registry.hpp"
@@ -136,20 +136,12 @@ private:
         }
     };
 
-    // The cached Value the DeviceModuleCache holds (one shared_ptr<Cached> per
-    // key). Callers take a COPY of `model` (an internally-refcounted torch
-    // module) out of this, so the template's outer-shared_ptr use_count stays 1
-    // and an in_use predicate over model.ptr().use_count() drives the keep
-    // decision — see get()/get_embedded() in the .cpp.
-    struct Cached {
-        AutoencoderKL model{nullptr};
-        std::string   label;
-        // Pin the upstream identity owner so it can't be deallocated while we
-        // hold its raw pointer in the key. Exactly one is set, by overload.
-        std::shared_ptr<SafetensorsFile>      sft_pin;
-        std::shared_ptr<const SDXLCheckpoint> ckpt_pin;
-    };
+    // (The Cached value type went with the DeviceModuleCache. The module now
+    // lives in a DeviceCopy under Model<AutoencoderKL>, and the upstream pins
+    // that kept the source alive -- sft_pin / ckpt_pin -- are members of
+    // VaeModel, which outlives every device copy hanging off it.)
 
+public:
     using VaeLoadFn = std::function<LoadStats(AutoencoderKL&,
                                               torch::Device,
                                               c10::ScalarType)>;
@@ -170,10 +162,14 @@ private:
     c10::ScalarType standalone_dtype_ = c10::kFloat;
     c10::ScalarType embedded_dtype_   = c10::kFloat;
 
-    // GPU-resident load/register/evict bookkeeping (single-flight + register-
-    // before-publish DECLINE + in-flight-keep). Struct Key ⇒ pass KeyHash as the
-    // template's hasher.
-    DeviceModuleCache<Key, Cached, KeyHash> cache_;
+    // Residency and single-flight belong to ModelPool + Model<AutoencoderKL>.
+    // What remains here is an INDEX, not a second store: has_entry() and drop()
+    // are addressed by the caller's pointer identity (the SafetensorsFile it
+    // holds, or the checkpoint's Weights bag) and a ContentKey cannot be derived
+    // from a bare pointer -- only from the pin that owns it, which those callers
+    // do not pass. This maps one to the other. It holds keys, never modules.
+    mutable std::shared_mutex                        meta_mu_;
+    std::unordered_map<Key, ContentKey, KeyHash>     key_index_;
 };
 
 VAECache& global_vae_cache();

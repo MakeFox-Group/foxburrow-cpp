@@ -831,27 +831,54 @@ VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_byte
     // the caller must hold across the forward.
     auto* reg = vram_registry_for(impl_->device);
     if (!reg) return {};
+    // Sort EVERY component: keep-set members are hard-active (never a victim
+    // mid-stage), the rest are soft-active. Flux2 previously built only the
+    // hard set and left its other components fully evictable, unlike Z-Image
+    // and SDXL.
     std::unordered_set<VRAMRegistry::Token> hard;
-    for (auto c : keep) {
-        VRAMRegistry::Token tk = VRAMRegistry::kInvalidToken;
-        switch (c) {
-            case Component::Qwen3: tk = impl_->tok_qwen; break;
-            case Component::DiT:   tk = impl_->tok_dit;  break;
-            case Component::VAE:   tk = impl_->tok_vae;  break;
-        }
-        if (tk != VRAMRegistry::kInvalidToken) hard.insert(tk);
-    }
+    std::unordered_set<VRAMRegistry::Token> soft;
+    auto sort_into = [&](Component c, VRAMRegistry::Token tk) {
+        if (tk == VRAMRegistry::kInvalidToken) return;
+        if (keep.count(c)) hard.insert(tk);
+        else               soft.insert(tk);
+    };
+    sort_into(Component::Qwen3, impl_->tok_qwen);
+    sort_into(Component::DiT,   impl_->tok_dit);
+    sort_into(Component::VAE,   impl_->tok_vae);
+
+    // Room for keep-set components that are NOT resident yet. stage_dit_sample
+    // reserves and only THEN calls load_dit(), so admission has to cover the
+    // streamed-resident DiT peak too -- without this the stage was admitted on
+    // activation bytes alone and then loaded 3.4 GiB the ledger never reserved,
+    // which is how a card passes admission and OOMs on the load right after.
+    // The VAE and Qwen3 paths reserve while already resident, so they
+    // contribute nothing today; if that ordering ever changes they need
+    // measured constants here rather than a silent zero.
+    std::size_t unloaded_keep_bytes = 0;
+    if (keep.count(Component::DiT) && !impl_->dit_loaded)
+        unloaded_keep_bytes += vram_coeff::kFlux2DitReserveBytes;
+
     constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
     const std::size_t hold = activation_bytes + kCudnnWs;
+    const std::size_t room = hold + unloaded_keep_bytes;
     // Boolean-pin the keep set for the WHOLE forward, not just for the duration
     // of admission. hard_active only stops the planner picking a victim during
     // the call; an off-ledger consumer (tagger forward, cross-GPU ESRGAN/VAE via
     // reserve_aux) allocates on this device without going through admission, and
     // could previously drop a Flux2 component mid-forward. This path had no pin
     // window at all -- fda9864 was applied to SDXL's copy only.
+    spdlog::info("[{}] ensure_vram (flux2, ledger): hold={:.0f} MiB "
+                 "[act={:.0f}+cudnn=256] room={:.0f} MiB [+unloaded-keep={:.0f}] "
+                 "available={:.0f} MiB",
+                 impl_->device.str(),
+                 hold / (1024.0 * 1024.0),
+                 activation_bytes / (1024.0 * 1024.0),
+                 room / (1024.0 * 1024.0),
+                 unloaded_keep_bytes / (1024.0 * 1024.0),
+                 reg->available_bytes() / (1024.0 * 1024.0));
+
     const std::vector<VRAMRegistry::Token> stage_pins(hard.begin(), hard.end());
-    return reg->admit_activation_pinned(hold, hold, hard, /*soft_active=*/{},
-                                        stage_pins).reservation;
+    return reg->admit_activation_pinned(room, hold, hard, soft, stage_pins).reservation;
 }
 
 }  // namespace foxburrow

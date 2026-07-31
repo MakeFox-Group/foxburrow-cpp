@@ -331,11 +331,13 @@ public:
     VRAMRegistry* vram_registry(int worker_index);
 
 private:
-    // SDXL baked-LoRA variant helpers, SHARED by prepare_pipeline_for_generate (inline GPU bake) and
-    // bake_loras_for (off-GPU prep-stage bake) so the cache key / clean-load path can never drift.
-    std::filesystem::path sdxl_baked_key_path(
-        const std::filesystem::path& base_path,
-        const std::vector<LoraRequest>& loras) const;
+    // sdxl_baked_key_path is GONE. It synthesised a "<stem>#bake=<hex>" sibling
+    // path to key baked variants, which existed only because Cache<T>'s key was
+    // a path. The pool keys by content -- (base payload, canonical stack sig) --
+    // so there is nothing left to fake.
+    //
+    // Clean-load path is still SHARED by prepare_pipeline_for_generate (inline
+    // GPU bake) and bake_loras_for (off-GPU prep bake) so they cannot drift.
     Cache<Checkpoint>::Loader make_clean_sdxl_loader(
         std::filesystem::path base_path, torch::Dtype target_dtype, bool want_embedded_vae);
     std::shared_ptr<const SDXLCheckpoint> bake_sdxl_variant(

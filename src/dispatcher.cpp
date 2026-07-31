@@ -1242,16 +1242,6 @@ Pipeline* ensure_pipeline(WorkerT* w,
 // stem (on_evict mapping). SHARED by prepare_pipeline_for_generate (inline GPU bake) and bake_loras_for
 // (off-GPU prep-stage bake) so the key can NEVER drift — a mismatch would make the prep bake invisible
 // to text_encode and re-bake it inline.
-std::filesystem::path Dispatcher::sdxl_baked_key_path(
-    const std::filesystem::path& base_path,
-    const std::vector<LoraRequest>& loras) const
-{
-    const std::string stem = base_path.stem().string();
-    const std::string lbl  = baked_label(stem, canonical_stack_sig(loras));
-    const std::string tag  = lbl.substr(stem.size());   // "#bake=xxxxxxxx"
-    return base_path.parent_path() / tag / base_path.filename();
-}
-
 // Clean (unbaked) SDXLCheckpoint loader for `base_path` — used directly and as the bake source. Captures
 // by value (outlives the caller's scope). SHARED so the clean-load path (payload cache, embedded-VAE
 // decision) can't diverge between the inline and prep-stage bake paths.

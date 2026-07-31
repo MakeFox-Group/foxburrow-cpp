@@ -941,9 +941,9 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     const StagePeakMeter::Key dit_key{
         "zimage:dit_denoise", hash_shape({req.height, req.width})};
     VRAMReservation dit_hold;
-    if (auto* reg = vram_registry_for(device)) {
+    if (auto* pk = Gpus::instance().card(device.index()).peaks()) {
         const std::size_t dit_act =
-            vram_cost::resolve(reg->peaks(), dit_key, dit_seed, 0).transient_bytes;
+            vram_cost::resolve(*pk, dit_key, dit_seed, 0).transient_bytes;
         dit_hold = ensure_vram_for_stage(dit_act, {Component::DiT});
     }
 
@@ -1121,8 +1121,9 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
         // exact pollution the emptyCache above was working around for the old
         // poll. Fall back to a live read only if the ledger is unconfigured.
         std::size_t free_b = 0;
-        if (auto* reg = vram_registry_for(device); reg && reg->available_bytes() != SIZE_MAX) {
-            free_b = reg->available_bytes();
+        if (Gpu& card = Gpus::instance().card(device.index());
+            card.has_ledger() && card.available_bytes() != SIZE_MAX) {
+            free_b = card.available_bytes();
         } else {
             std::size_t total_b = 0;
             c10::cuda::CUDAGuard g(device);

@@ -686,11 +686,11 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     const std::size_t f2_dit_seed = static_cast<std::size_t>(
         vram_coeff::kFlux2DitSeedBpp * double(req.width) * double(req.height));
     VRAMReservation dit_hold;
-    if (auto* reg = vram_registry_for(device)) {
+    if (auto* pk = Gpus::instance().card(device.index()).peaks()) {
         const StagePeakMeter::Key dit_key{
             "flux2:dit_denoise", hash_shape({req.height, req.width})};
         const std::size_t dit_act =
-            vram_cost::resolve(reg->peaks(), dit_key, f2_dit_seed, 0).transient_bytes;
+            vram_cost::resolve(*pk, dit_key, f2_dit_seed, 0).transient_bytes;
         dit_hold = ensure_vram_for_stage(dit_act, {Component::DiT});
     }
     impl_->load_dit();

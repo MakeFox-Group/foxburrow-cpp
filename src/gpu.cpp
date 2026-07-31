@@ -164,6 +164,11 @@ std::vector<VRAMRegistry::EntrySnapshot> Gpu::residency_snapshot() const {
     return reg ? reg->snapshot() : std::vector<VRAMRegistry::EntrySnapshot>{};
 }
 
+StagePeakMeter* Gpu::peaks() {
+    auto* reg = vram_registry_for(device());
+    return reg ? &reg->peaks() : nullptr;
+}
+
 void Gpu::reclaim_pool_if_tight(std::size_t need) {
     if (auto* reg = vram_registry_for(device())) reg->reclaim_pool_if_tight(need);
 }
@@ -179,6 +184,12 @@ void Gpu::pin_model(VRAMRegistry::Token t, bool pinned) {
 std::size_t Gpu::unload_model(VRAMRegistry::Token t) {
     auto* reg = vram_registry_for(device());
     return reg ? reg->unload(t) : 0;
+}
+
+Gpu::Hold Gpu::reserve_aux(std::size_t bytes,
+                           const std::unordered_set<VRAMRegistry::Token>& keep) {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->reserve_aux(bytes, keep) : Hold{};
 }
 
 Gpu::Hold Gpu::reserve(

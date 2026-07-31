@@ -171,6 +171,9 @@ public:
     // read it.
     std::vector<VRAMRegistry::EntrySnapshot> residency_snapshot() const;
     void        reclaim_pool_if_tight(std::size_t need);
+    // Per-card measured stage activation peaks. Null only on a ledger-less
+    // card, which is why callers still have to check.
+    StagePeakMeter* peaks();
     void        touch_model(VRAMRegistry::Token t);
     void        pin_model(VRAMRegistry::Token t, bool pinned);
     std::size_t unload_model(VRAMRegistry::Token t);
@@ -196,6 +199,11 @@ public:
         const std::unordered_set<VRAMRegistry::Token>& keep_hard,
         const std::unordered_set<VRAMRegistry::Token>& keep_soft,
         const std::vector<VRAMRegistry::Token>& stage_pins);
+
+    // Off-ledger consumers (cross-GPU ESRGAN / VAE, tagger) that need bytes
+    // without going through stage admission.
+    [[nodiscard]] Hold reserve_aux(std::size_t bytes,
+                                   const std::unordered_set<VRAMRegistry::Token>& keep);
 
     // Tri-state variant. Rejected is STRUCTURAL (the caller throws
     // AdmissionRejected and the job reroutes); Deferred is transient

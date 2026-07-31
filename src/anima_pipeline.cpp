@@ -631,9 +631,10 @@ AnimaDiT& AnimaPipeline::load_dit(
                 {
                     LoraBakeScope bake_scope(lora_named);
                     std::size_t budget = 0;
-                    if (auto* reg = vram_registry_for(dev)) {
+                    if (Gpus::instance().card(dev.index()).has_ledger()) {
                         const std::size_t kMargin = 512ull * 1024 * 1024;
-                        const std::size_t avail = reg->available_bytes();
+                        const std::size_t avail =
+                            Gpus::instance().card(dev.index()).available_bytes();
                         const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
                         budget = std::clamp<std::size_t>(hdr, 128ull * 1024 * 1024,
                                                               2048ull * 1024 * 1024);
@@ -1215,8 +1216,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         const std::size_t seed = static_cast<std::size_t>(
             vram_coeff::kAnimaDitGateBpp * static_cast<double>(act_w) * static_cast<double>(act_h));
         std::size_t act = seed;
-        if (auto* reg = vram_registry_for(impl_->device))
-            act = vram_cost::resolve(reg->peaks(),
+        if (auto* pk = Gpus::instance().card(impl_->device.index()).peaks())
+            act = vram_cost::resolve(*pk,
                       {"anima:dit_sample", hash_shape({act_w, act_h})}, seed, /*weight_bytes=*/0)
                   .transient_bytes;
         stage_hold = ensure_stage_vram(impl_->device, act, active, "dit_sample");
@@ -1376,8 +1377,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // for this (stage, shape) on destruction (any return path) — the ratchet the reserve
     // above reads on the next run of the same shape.
     std::optional<StagePeakMeter::Probe> probe;
-    if (auto* reg = vram_registry_for(impl_->device))
-        probe.emplace(reg->peaks(),
+    if (auto* pk = Gpus::instance().card(impl_->device.index()).peaks())
+        probe.emplace(*pk,
                       StagePeakMeter::Key{"anima:dit_sample", hash_shape({act_w, act_h})});
     // Regional attn active for the whole denoise: the DiT cross-attn reads this thread-local
     // each forward, and the denoise lambda toggles rstate.active per cond/uncond half.
@@ -1432,18 +1433,19 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     // never OOMs. The upscaler slot stays resident via its registry token.
     VRAMReservation aux_resv;
     std::size_t budget = SIZE_MAX;
-    if (auto* reg = dev.is_cuda() ? vram_registry_for(dev) : nullptr) {
+    if (dev.is_cuda() && Gpus::instance().card(dev.index()).has_ledger()) {
+        Gpu& card = Gpus::instance().card(dev.index());
         std::size_t evictable = 0;
-        for (const auto& e : reg->snapshot()) {
+        for (const auto& e : card.residency_snapshot()) {
             if (e.pinned || e.token == slot.registry_token) continue;
             evictable += e.bytes;
         }
-        const std::size_t avail0 = reg->available_bytes();
+        const std::size_t avail0 = card.available_bytes();
         if (avail0 != SIZE_MAX) {
             budget = static_cast<std::size_t>(double(avail0 + evictable) * 0.90);
             std::unordered_set<VRAMRegistry::Token> keep;
             if (slot.registry_token != VRAMRegistry::kInvalidToken) keep.insert(slot.registry_token);
-            aux_resv = reg->reserve_aux(budget, keep);
+            aux_resv = card.reserve_aux(budget, keep);
         }
     }
     // Anima keeps nothing but the upscaler (esrgan_tiled_upscale adds its token), and its

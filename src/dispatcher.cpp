@@ -1344,7 +1344,7 @@ Cache<VLMModel>::Loader Dispatcher::make_vlm_loader(torch::Device device,
         // Single-owner VRAMRegistry entry (family="vlm"), consistent with the
         // cache in both eviction directions (identical for either backend).
         if (device.is_cuda()) {
-            if (auto* reg = vram_registry_for(device)) {
+            if (Gpus::instance().card(device.index()).has_ledger()) {
                 VRAMRegistry::Entry re;
                 re.family  = "vlm";
                 re.subkind = subkind;
@@ -1355,7 +1355,8 @@ Cache<VLMModel>::Loader Dispatcher::make_vlm_loader(torch::Device device,
                     vlm_cache_->erase(key);
                     return true;
                 };
-                const auto token = reg->register_entry(std::move(re));
+                const auto token = Gpus::instance().card(device.index())
+                                       .register_model(std::move(re));
                 std::lock_guard lg(vlm_reg_mu_);
                 vlm_reg_.insert_or_assign(key, VlmRegHandle{token, device});
             }

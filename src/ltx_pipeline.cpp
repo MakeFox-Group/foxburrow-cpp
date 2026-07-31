@@ -361,8 +361,8 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
                      const char* stage,
                      const std::unordered_set<VRAMRegistry::Token>& soft_active = {}) {
     if (need == 0) return;
-    auto* reg = vram_registry_for(dev);
-    if (!reg) return;
+    Gpu& card = Gpus::instance().card(dev.index());
+    if (!card.has_ledger()) return;
     // soft_active entries are evicted only as a LAST resort (phase-2), after all
     // stale entries — so a small model we'll want back next stage (the VAE)
     // survives on a roomy card yet still yields on a tight one rather than OOM.
@@ -386,17 +386,17 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
     // fall back to the old behaviour and reserve the FULL need — which drops the stale
     // components and starts from a clean card. Roomy cards (need well under the budget)
     // keep the shortfall-only fast path and stay warm.
-    const std::size_t avail0 = reg->available_bytes();
-    const std::size_t budget = reg->budget_bytes();
+    const std::size_t avail0 = card.available_bytes();
+    const std::size_t budget = card.budget_bytes();
     const bool tight = budget > 0 && need * 10 >= budget * 6;   // need >= 60% of budget
     std::size_t freed = 0;
     if (tight) {
-        freed = reg->reserve_for(need, active, soft_active);
+        freed = card.evict_for(need, active, soft_active);
     } else if (need > avail0) {
-        freed = reg->reserve_for(need - avail0, active, soft_active);
+        freed = card.evict_for(need - avail0, active, soft_active);
     }
-    reg->reclaim_pool_if_tight(need);
-    const std::size_t avail = reg->available_bytes();
+    card.reclaim_pool_if_tight(need);
+    const std::size_t avail = card.available_bytes();
     if (avail < need)
         throw std::runtime_error(
             std::string("CUDA out of memory: ltx ") + stage + " working set ("
@@ -1058,7 +1058,8 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // One authority for the requirement, same as SDXL's decode: max(measured
     // peak for this exact shape, conservative formula seed). The formula is
     // only the floor -- the probe below ratchets it to reality after one run.
-    auto* vreg = vram_registry_for(device_);
+    Gpu& vcard = Gpus::instance().card(device_.index());
+    auto* vreg = vcard.peaks();
     const auto cost_for = [&](int64_t h_lat, int64_t w_lat) -> std::size_t {
         const StagePeakMeter::Key k{"ltx:vae_decode",
                                     hash_shape({px_frames, h_lat, w_lat})};
@@ -1066,7 +1067,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
             static_cast<int>(px_frames), static_cast<int>(h_lat),
             static_cast<int>(w_lat), dtype_);
         if (!vreg) return seed;
-        return vram_cost::resolve(vreg->peaks(), k, seed, vram_coeff::kLtxTaeBytes)
+        return vram_cost::resolve(*vreg, k, seed, vram_coeff::kLtxTaeBytes)
                    .transient_bytes;
     };
     const std::size_t full_cost = cost_for(lh, lw);
@@ -1085,7 +1086,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // 15+ GiB frees moments later.
     auto vae = load_tae(full_cost);
 
-    const std::size_t avail = vreg ? vreg->available_bytes() : 0;
+    const std::size_t avail = vreg ? vcard.available_bytes() : 0;
 
     torch::Tensor px;
     if (vreg && full_cost > avail) {
@@ -1119,7 +1120,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
                          "(untiled needs {:.1f} GiB, {:.1f} GiB free)",
                          tile, overlap, full_cost / 1073741824.0, avail / 1073741824.0);
             try {
-                StagePeakMeter::Probe probe(vreg->peaks(),
+                StagePeakMeter::Probe probe(*vreg,
                                             StagePeakMeter::Key{"ltx:vae_decode",
                                                                 hash_shape({px_frames, tile, tile})});
                 px = vae->decode_tiled(z, tile, overlap);
@@ -1140,7 +1141,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     } else {
         std::optional<StagePeakMeter::Probe> probe;
         if (vreg)
-            probe.emplace(vreg->peaks(),
+            probe.emplace(*vreg,
                           StagePeakMeter::Key{"ltx:vae_decode", hash_shape({px_frames, lh, lw})});
         px = vae->decode(z);                             // [1, 8T-7, 3, H, W] in [0,1]
     }

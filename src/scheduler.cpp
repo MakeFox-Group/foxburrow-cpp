@@ -135,9 +135,7 @@ double weight_load_ms(const Gpu& g, const ModelRef&,
 // preserves the old behaviour for anything that has not been given one.
 double residency_bonus(const Gpu& g, const ModelRef& m) {
     if (m.label.empty()) return 0.0;
-    auto* reg = vram_registry_for(g.device());
-    if (!reg) return 0.0;
-    const auto snap = reg->snapshot();
+    const auto snap = g.residency_snapshot();
     const std::string want(to_string(m.subkind));
     const bool typed = (m.subkind != ModelSubkind::Unknown);
 
@@ -318,8 +316,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (idx >= gpus.lane_count()) return kEmpty;
         if (!snap_taken[idx]) {
             snap_taken[idx] = 1;
-            if (auto* r = vram_registry_for(gpus.lane(static_cast<int>(idx)).card().device()))
-                snap_cache[idx] = r->snapshot();
+            snap_cache[idx] = gpus.lane(static_cast<int>(idx)).card().residency_snapshot();
         }
         return snap_cache[idx];
     };
@@ -685,9 +682,8 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // disagree and thrash-evict each other. Caching-pool reclaim no longer
         // needs special handling: the ledger never counted the pool as
         // committed, so those bytes are already inside available_bytes().
-        auto* reg = vram_registry_for(g.device());
-        const std::size_t free_b   = reg ? reg->available_bytes()
-                                          : g.free_vram_bytes();
+        const bool        has_ledger = g.has_ledger();
+        const std::size_t free_b     = g.available_bytes();
         // Already-resident bytes of the REQUESTED model on this GPU.
         // `expected_vram_cost` is the total job footprint (weights +
         // activations); when the weights are ALREADY here we don't have
@@ -697,7 +693,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // job to a card without the model — the opposite of UNet+LoRA
         // co-location (EXPECTATIONS §5).
         std::size_t resident_request_bytes = 0;
-        if (!sch.model_ref.label.empty() && reg) {
+        if (!sch.model_ref.label.empty() && has_ledger) {
             const auto& snap = gpu_snapshot(i);
             std::unordered_set<std::string> credited;   // payload hexes credited (dedup)
             // (1) M's OWN components resident here, by label (works even with no
@@ -750,7 +746,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // room on demand via reserve_for + emptyCache.
         if (effective_cost > free_b) {
             const std::size_t deficit = effective_cost - free_b;
-            if (reg) {
+            if (has_ledger) {
                 std::vector<foxburrow::eviction::Candidate> cands;
                 const auto& snap = gpu_snapshot(i);
                 cands.reserve(snap.size());
@@ -840,13 +836,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // emptyCache do the clearing at load time, and OOM recovery is the
         // backstop, exactly as the no-hard-reject directive above intends.
         bool physically_clearable = false;
-        if (reg) {
-            const std::size_t cap = reg->budget_bytes();
+        if (has_ledger) {
+            const std::size_t cap = g.budget_bytes();
             physically_clearable = cap > 0 && cap >= unevictable_b
                                 && (cap - unevictable_b) >= effective_cost;
         }
         if (effective_cost > free_b
-            && (!reg || !plan.sufficient(effective_cost - free_b))
+            && (!has_ledger || !plan.sufficient(effective_cost - free_b))
             && physically_clearable) {
             static std::mutex s_cmu;
             static std::map<std::pair<int, std::string>,
@@ -864,11 +860,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                              free_b / (1024.0 * 1024.0),
                              (effective_cost - free_b - plan.total_freeable_bytes()) / (1024.0 * 1024.0),
                              unevictable_b / (1024.0 * 1024.0),
-                             reg->budget_bytes() / (1024.0 * 1024.0));
+                             g.budget_bytes() / (1024.0 * 1024.0));
             }
         }
         if (effective_cost > free_b
-            && (!reg || !plan.sufficient(effective_cost - free_b))
+            && (!has_ledger || !plan.sufficient(effective_cost - free_b))
             && !physically_clearable) {
             last_reason = "cuda:" + std::to_string(i) + " can't fit "
                         + std::to_string(effective_cost / (1024 * 1024)) + " MiB"

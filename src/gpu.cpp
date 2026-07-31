@@ -140,6 +140,47 @@ void Gpu::set_reserved_overhead(std::size_t cudnn_ws_bytes,
     cuda_ctx_bytes_.store(cuda_ctx_bytes, std::memory_order_release);
 }
 
+bool Gpu::has_ledger() const {
+    return vram_registry_for(device()) != nullptr;
+}
+
+std::size_t Gpu::available_bytes() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->available_bytes() : SIZE_MAX;
+}
+
+std::size_t Gpu::cached_available_bytes() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->cached_available_bytes() : SIZE_MAX;
+}
+
+std::size_t Gpu::budget_bytes() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->budget_bytes() : 0;
+}
+
+std::vector<VRAMRegistry::EntrySnapshot> Gpu::residency_snapshot() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->snapshot() : std::vector<VRAMRegistry::EntrySnapshot>{};
+}
+
+void Gpu::reclaim_pool_if_tight(std::size_t need) {
+    if (auto* reg = vram_registry_for(device())) reg->reclaim_pool_if_tight(need);
+}
+
+void Gpu::touch_model(VRAMRegistry::Token t) {
+    if (auto* reg = vram_registry_for(device())) reg->touch(t);
+}
+
+void Gpu::pin_model(VRAMRegistry::Token t, bool pinned) {
+    if (auto* reg = vram_registry_for(device())) reg->pin(t, pinned);
+}
+
+std::size_t Gpu::unload_model(VRAMRegistry::Token t) {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->unload(t) : 0;
+}
+
 Gpu::Hold Gpu::reserve(
     std::size_t room_needed, std::size_t transient_bytes,
     const std::unordered_set<VRAMRegistry::Token>& keep_hard,

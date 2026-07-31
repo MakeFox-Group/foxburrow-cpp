@@ -153,6 +153,28 @@ public:
     void                set_reserved_overhead(std::size_t cudnn_ws_bytes,
                                               std::size_t cuda_ctx_bytes);
 
+    // ------- ledger, through the card (step 7 pivot) -------
+    //
+    // These forward to the per-card VRAMRegistry. They exist so callers ask the
+    // CARD about its memory instead of reaching for a registry object, which is
+    // what allows the registry to be folded into Gpu and vram_registry.hpp
+    // deleted. Behaviour is identical -- pure forwarding, no policy here.
+    // False on a card with no ledger configured (CPU, or unconfigured device).
+    // Callers used to spell this `vram_registry_for(dev) != nullptr`; it is a
+    // property of the card, so it belongs here.
+    bool        has_ledger()             const;
+    std::size_t available_bytes()        const;   // fresh cudaMemGetInfo truth
+    std::size_t cached_available_bytes() const;   // scheduler first-pass rank
+    std::size_t budget_bytes()           const;   // static ceiling (0 = unset)
+    // Residency list for this card, warmth-ordered. ≡ the old
+    // vram_registry_for(dev)->snapshot(); /vram and the placement scorer both
+    // read it.
+    std::vector<VRAMRegistry::EntrySnapshot> residency_snapshot() const;
+    void        reclaim_pool_if_tight(std::size_t need);
+    void        touch_model(VRAMRegistry::Token t);
+    void        pin_model(VRAMRegistry::Token t, bool pinned);
+    std::size_t unload_model(VRAMRegistry::Token t);
+
     // ------- admission (step 4) -------
     //
     // THE admission entry point. Every family reaches the ledger through here

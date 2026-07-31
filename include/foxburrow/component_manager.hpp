@@ -144,6 +144,15 @@ public:
     // component during a forward, and that is the correct guard.
     void release_clip_handles();
 
+    // Drop THIS manager's strong handle on the UNet without asking the store to
+    // drop the module: it stays resident (next use is a hit) but becomes
+    // genuinely evictable. Mandatory now that the UNet is a content-addressed
+    // master -- its unload hook DECLINES while any holder remains, so a handle
+    // kept between stages is the un-evictable-CLIP bug again at 5 GiB. The
+    // in-forward guard is hold_pin on the live reservation, which is the correct
+    // one; an idle strong member is a pure false positive.
+    void release_unet_handle();
+
     void unload_clip_l();
     void unload_clip_g();
     void unload_unet();

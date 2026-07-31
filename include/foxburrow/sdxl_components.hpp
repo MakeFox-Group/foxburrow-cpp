@@ -15,6 +15,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <c10/core/ScalarType.h>
 
@@ -23,6 +25,8 @@
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/clip_l.hpp"
+#include "foxburrow/safetensors.hpp"
+#include "foxburrow/unet.hpp"
 
 namespace foxburrow {
 
@@ -74,5 +78,68 @@ private:
 
 ClipStore<CLIPLEncoder>& clip_l_store();
 ClipStore<CLIPGEncoder>& clip_g_store();
+
+// ---------------------------------------------------------------------------
+// UNet, clean or LoRA-baked.
+//
+// A bake mutates the weights irreversibly, so a baked variant is a DIFFERENT
+// model with its own key -- base payload + the canonical stack signature -- not
+// a mutation applied on top of the clean master. That is what lets two LoRA
+// stacks stay resident at once: today ComponentManager sees the sig change and
+// logs "reloading clean + rebaking", paying a full ~5 GiB reload plus a ~2.1 s
+// bake EVERY time the stack flips. Keyed variants make the second visit a
+// resident hit.
+//
+// Baked variants carry evict_priority 0.10 (they are first out under pressure)
+// and an unbounded keyspace, so they must never live in a `forever` pool.
+//
+// At-output LoRA is deliberately NOT part of the key: it is derived state on a
+// device copy with replace-per-slot semantics, and keying on it would give two
+// stacks two resident 5 GiB copies where they can share one.
+class UnetModel final : public Model<SDXLUNet> {
+public:
+    using BakeStack = std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>;
+
+    UnetModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
+              std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
+              BakeStack bake_stack, std::string bake_sig);
+
+    std::size_t host_bytes() const noexcept override { return 0; }
+
+    const std::string& label() const noexcept { return label_; }
+    const std::string& bake_sig() const noexcept { return bake_sig_; }
+
+protected:
+    DeviceCopy materialise(Gpu& g) override;
+
+private:
+    std::string                           label_;
+    c10::ScalarType                       dtype_;
+    double                                evict_priority_;
+    std::shared_ptr<const SDXLCheckpoint> ckpt_pin_;
+    BakeStack                             bake_stack_;
+    std::string                           bake_sig_;
+};
+
+class UnetStore {
+public:
+    // `bake_sig` empty => the clean UNet.
+    std::shared_ptr<UnetModel> get_or_produce(
+        const ContentKey& key, const std::string& label, c10::ScalarType dtype,
+        double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
+        const UnetModel::BakeStack& bake_stack, const std::string& bake_sig);
+
+private:
+    std::mutex                                                            mu_;
+    std::unordered_map<ContentKey, std::shared_ptr<UnetModel>, ContentKeyHash> models_;
+};
+
+UnetStore& unet_store();
+
+// Identity of a UNet variant: base weights + what is baked into them.
+ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
+                            const std::string& bake_sig,
+                            c10::ScalarType dtype,
+                            const std::string& label);
 
 }  // namespace foxburrow

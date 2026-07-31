@@ -401,83 +401,37 @@ SDXLUNet& ComponentManager::get_unet() {
     // the resident unet_ (a different LoRA set, or clean vs baked), the resident weights are dirty for this
     // job — drop them so the block below reloads the CLEAN UNet and re-bakes. A matching sig reuses the
     // resident baked UNet with NO reload and NO re-bake (the whole point of keeping it resident + tracked).
+    // A stack change no longer means "reload clean + rebake". Each whole stack is
+    // its own keyed master, so switching back to a stack that is still resident is
+    // a hit: no ~5 GiB H2D, no ~2.1 s bake. Just drop THIS manager's handle so the
+    // lookup below resolves the variant the request actually wants.
     if (unet_loaded_ && pending_bake_sig_ != unet_baked_sig_) {
-        spdlog::info("[{}] UNet bake sig changed ('{}' -> '{}') — reloading clean + rebaking",
+        spdlog::info("[{}] UNet stack changed ('{}' -> '{}') — switching variant",
                      device_.str(), unet_baked_sig_, pending_bake_sig_);
-        unload_unet();
+        release_unet_handle();
     }
     if (!unet_loaded_) {
-        const auto t0 = std::chrono::steady_clock::now();
-        spdlog::info("[{}] loading UNet ({})", device_.str(), label_);
-        ComponentLoadScope load_scope(StageKind::LOAD_UNET, label_);
-        unet_ = SDXLUNet();
-        tok_unet_ = register_load("unet",
-            [&]{
-                if (!sdxl_ckpt_) {
-                    throw std::runtime_error(
-                        "ComponentManager::get_unet: no SDXLCheckpoint bound");
-                }
-                load_module_from_weights(unet_, sdxl_ckpt_->unet,
-                                         device_, inference_dtype_, "UNet");
-                // GPU-RESIDENT LoRA bake: merge the pending stack W+=Δ straight into the freshly-loaded
-                // CLEAN UNet, on THIS card. No host Weights bag, no D2H/H2D round-trip — the baked UNet IS
-                // the resident denoise module. register_load (this same frame) tags the entry with
-                // baked_label(sig) + baked_evict_priority_ via pending_bake_sig_ (shorter lifespan).
-                if (!pending_bake_stack_.empty()) {
-                    // Ledger-honest, adaptive f32 staging budget: derive the bake's cache-flush threshold
-                    // from the registry's HONEST available headroom (respecting bytes concurrent stages have
-                    // reserved — never a raw cudaMemGetInfo poll that could race them), minus a safety
-                    // margin, and cap it so the transient peak stays modest on big cards. It scales DOWN
-                    // automatically on tight/shared cards (more frequent flushes — cheap) so the bake can't
-                    // OOM regardless of card size or LoRA count (the per-module walk already keeps the stack
-                    // itself off-VRAM). 0 → bake_module_inplace self-derives from cudaMemGetInfo.
-                    const std::size_t kMargin = 512ull * 1024 * 1024;
-                    const std::size_t kCap    = 2048ull * 1024 * 1024;
-                    const std::size_t kFloor  = 128ull * 1024 * 1024;
-                    // budget==0 is bake_module_inplace's "no ledger" sentinel (it self-derives a LARGE
-                    // cudaMemGetInfo free/2). Reserve 0 STRICTLY for registry_ == nullptr — do NOT let a
-                    // small honest availability collapse to it, or the TIGHTEST cards would get the LARGEST
-                    // (≥1 GiB) staging (the inversion). With a ledger, always pass the honest headroom
-                    // clamped to [kFloor, kCap], so tight cards flush more often with a small transient.
-                    std::size_t budget = 0;
-                    if (registry_) {
-                        const std::size_t avail = registry_->available_bytes();
-                        const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
-                        budget = std::clamp<std::size_t>(hdr, kFloor, kCap);
-                    }
-                    const auto b0 = std::chrono::steady_clock::now();
-                    const int n = foxburrow::bake_module_inplace(
-                        *unet_, "lora_unet_", pending_bake_stack_, device_, budget);
-                    const auto bms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - b0).count();
-                    spdlog::info("[{}] resident-baked {} UNet module(s) from {} LoRA(s) in {} ms "
-                                 "(staging budget {:.0f} MiB, sig={})",
-                                 device_.str(), n, pending_bake_stack_.size(), bms,
-                                 budget / (1024.0 * 1024.0), pending_bake_sig_);
-                }
-            },
-            [this, life = life_]{
-                std::lock_guard<std::mutex> lk(life->m);
-                if (!life->alive) return;   // destroyed — no-op, not UAF
-                if (unet_loaded_) {
-                    spdlog::info("[{}] unloading UNet ({})", device_.str(), label_);
-                    unet_ = SDXLUNet(nullptr);
-                    unet_loaded_ = false;
-                    unet_baked_sig_.clear();   // resident bake is gone with the module
-                    tok_unet_ = VRAMRegistry::kInvalidToken;
-                }
-            },
-            [this]{ return resident_module_bytes(*unet_, device_); });
-        unet_baked_sig_ = pending_bake_sig_;   // record what is now merged into the resident unet_
-        unet_loaded_ = true;
-        if (spdlog::should_log(spdlog::level::info)) {
-            // Skip the param walk unless info logging is on (see CLIP-L note).
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            spdlog::info("[{}] loaded UNet ({}) in {} ms ({:.1f} MiB)",
-                         device_.str(), label_, ms,
-                         resident_module_bytes(*unet_, device_) / (1024.0 * 1024.0));
+        std::string lbl = label_;
+        double evp = 1.0;
+        if (!pending_bake_sig_.empty()) {
+            lbl = baked_label(label_, pending_bake_sig_);
+            evp = baked_evict_priority_;   // <1.0 → baked variants evict first
         }
+        if (!sdxl_ckpt_)
+            throw std::runtime_error("ComponentManager::get_unet: no SDXLCheckpoint bound");
+        // One master per (base weights, WHOLE stack). The clean UNet and every
+        // distinct stack coexist and evict independently, so returning to a stack
+        // that is still resident costs nothing.
+        const ContentKey key = unet_content_key(sdxl_ckpt_->unet_payload,
+                                                pending_bake_sig_, inference_dtype_, lbl);
+        auto model = unet_store().get_or_produce(key, lbl, inference_dtype_, evp,
+                                                 sdxl_ckpt_, pending_bake_stack_,
+                                                 pending_bake_sig_);
+        Gpu& card       = Gpus::instance().card(device_.index());
+        unet_           = model->module_on(card);
+        tok_unet_       = model->device_token_on(card);
+        unet_baked_sig_ = pending_bake_sig_;
+        unet_loaded_    = true;
     }
     if (tok_unet_) registry_->touch(tok_unet_);
     return unet_;
@@ -509,6 +463,20 @@ AutoencoderKL ComponentManager::get_vae() {
     }
     tok_vae_ = handle.token;   // remember for ensure_vram_for_stage / OOM active
     return handle.model;
+}
+
+void ComponentManager::release_unet_handle() {
+    if (!unet_loaded_) return;
+    // At-output LoRA factors go first, while the module is still reachable --
+    // they belong to the forward that just finished, and leaving them on a
+    // SHARED master would hand the next requester someone else's conditioning.
+    // (Baked LoRAs are not touched: they are part of this variant's identity.)
+    if (unet_) foxburrow::clear_loras(*unet_);
+    unet_        = SDXLUNet(nullptr);
+    unet_loaded_ = false;
+    // tok_unet_ and unet_baked_sig_ are deliberately KEPT, exactly as the CLIP
+    // release keeps its tokens: any_component_pinned() reads the token, and the
+    // sig records which variant this manager last resolved.
 }
 
 void ComponentManager::release_clip_handles() {

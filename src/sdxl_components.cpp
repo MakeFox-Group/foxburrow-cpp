@@ -11,6 +11,9 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
+#include "foxburrow/lora.hpp"
+
+#include <algorithm>
 #include <chrono>
 #include <type_traits>
 
@@ -120,6 +123,143 @@ template class ClipModel<CLIPLEncoder>;
 template class ClipModel<CLIPGEncoder>;
 template class ClipStore<CLIPLEncoder>;
 template class ClipStore<CLIPGEncoder>;
+
+// ---------------------------------------------------------------------------
+// UNet
+
+ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
+                            const std::string& bake_sig,
+                            c10::ScalarType dtype,
+                            const std::string& label)
+{
+    ContentKey k;
+    k.ref  = ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlUnet, label};
+    // The WHOLE stack signature, not per-LoRA: one master per (base, stack).
+    k.hash = payload_hash_of(unet_payload.digest.hex() + ":" + bake_sig + ":" +
+                             std::to_string(static_cast<int>(dtype)));
+    return k;
+}
+
+UnetModel::UnetModel(ContentKey key, std::string label, c10::ScalarType dtype,
+                     double evict_priority,
+                     std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
+                     BakeStack bake_stack, std::string bake_sig)
+    : Model<SDXLUNet>(std::move(key)), label_(std::move(label)), dtype_(dtype),
+      evict_priority_(evict_priority), ckpt_pin_(std::move(ckpt_pin)),
+      bake_stack_(std::move(bake_stack)), bake_sig_(std::move(bake_sig)) {}
+
+DeviceCopy UnetModel::materialise(Gpu& g)
+{
+    const torch::Device dev = g.device();
+    const auto t0 = std::chrono::steady_clock::now();
+    spdlog::info("[{}] loading UNet ({})", dev.str(), label_);
+    ComponentLoadScope load_scope(StageKind::LOAD_UNET, stage_model_or(label_));
+
+    if (!ckpt_pin_) throw std::runtime_error("UnetModel::materialise: no SDXLCheckpoint bound");
+
+    auto model = std::make_shared<SDXLUNet>();
+    const auto before = allocated_bytes_on(dev);
+    load_module_from_weights(*model, ckpt_pin_->unet, dev, dtype_, "UNet");
+
+    if (!bake_stack_.empty()) {
+        // GPU-RESIDENT bake: merge W += delta straight into the freshly-loaded CLEAN
+        // weights on THIS card. No host Weights bag, no D2H/H2D round trip -- the
+        // baked UNet IS the resident denoise module, and it is its own master, so
+        // the clean one is never mutated and stays shareable.
+        //
+        // Ledger-honest adaptive f32 staging budget: derive the bake's cache-flush
+        // threshold from the registry's HONEST available headroom (never a raw
+        // cudaMemGetInfo poll that could race concurrent stages), minus a margin,
+        // capped so the transient peak stays modest on big cards. Scales DOWN on
+        // tight cards (more frequent flushes -- cheap) so the bake cannot OOM
+        // regardless of card size or LoRA count.
+        constexpr std::size_t kMargin = 512ull * 1024 * 1024;
+        constexpr std::size_t kCap    = 2048ull * 1024 * 1024;
+        constexpr std::size_t kFloor  = 128ull * 1024 * 1024;
+        std::size_t budget = 0;
+        if (auto* reg = vram_registry_for(dev)) {
+            const std::size_t avail = reg->available_bytes();
+            const std::size_t hdr = (avail > kMargin) ? (avail - kMargin) : (avail / 2);
+            budget = std::clamp<std::size_t>(hdr, kFloor, kCap);
+        }
+        const auto b0 = std::chrono::steady_clock::now();
+        const int n = foxburrow::bake_module_inplace(
+            **model, "lora_unet_", bake_stack_, dev, budget);
+        const auto bms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - b0).count();
+        spdlog::info("[{}] resident-baked {} UNet module(s) from {} LoRA(s) in {} ms "
+                     "(staging budget {:.0f} MiB, sig={})",
+                     dev.str(), n, bake_stack_.size(), bms,
+                     budget / (1024.0 * 1024.0), bake_sig_);
+    }
+
+    const auto after = allocated_bytes_on(dev);
+    const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
+    const std::size_t module_bytes = resident_module_bytes(**model, dev);
+    const std::size_t measured     = std::max(delta_bytes, module_bytes);
+
+    if (dev.is_cuda() && measured > 0) {
+        const double load_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (load_ms > 0.5) {
+            const int sw = PcieTopology::instance().switch_of(dev.index());
+            broker_instance().add_switch_sample(
+                sw, static_cast<double>(measured) / load_ms, /*dirty=*/false);
+        }
+    }
+
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    spdlog::info("[{}] loaded UNet ({}) in {} ms ({:.1f} MiB)",
+                 dev.str(), label_, ms, measured / (1024.0 * 1024.0));
+
+    DeviceCopy copy(model, measured);
+    if (auto* reg = vram_registry_for(dev)) {
+        VRAMRegistry::Entry re;
+        re.family         = "sdxl";
+        re.subkind        = "unet";
+        re.label          = label_;
+        re.bytes          = measured;
+        // A baked variant is NOT the clean weights, so it must not share the
+        // clean payload -- the eviction planner groups by payload and would
+        // believe dropping one frees both. Clean keeps the raw checkpoint
+        // payload so existing §7.6.2 content matching is unchanged.
+        re.payload        = bake_sig_.empty()
+                          ? ckpt_pin_->unet_payload
+                          : payload_hash_of(ckpt_pin_->unet_payload.digest.hex() +
+                                            ":bake:" + bake_sig_);
+        re.evict_priority = evict_priority_;
+        std::weak_ptr<SDXLUNet> weak = model;
+        re.unload = [weak, this, idx = g.cuda_index()]() -> bool {
+            auto sp = weak.lock();
+            if (!sp) return true;
+            if ((*sp).ptr().use_count() > 1) return false;   // still adopted
+            this->drop_copy(idx);
+            return true;
+        };
+        copy.set_token(reg->register_entry(std::move(re)));
+    }
+    return copy;
+}
+
+std::shared_ptr<UnetModel> UnetStore::get_or_produce(
+    const ContentKey& key, const std::string& label, c10::ScalarType dtype,
+    double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
+    const UnetModel::BakeStack& bake_stack, const std::string& bake_sig)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = models_.find(key);
+    if (it != models_.end()) return it->second;
+    auto m = std::make_shared<UnetModel>(key, label, dtype, evict_priority, ckpt,
+                                         bake_stack, bake_sig);
+    models_.emplace(key, m);
+    return m;
+}
+
+UnetStore& unet_store() {
+    static UnetStore inst;
+    return inst;
+}
 
 ClipStore<CLIPLEncoder>& clip_l_store() {
     static ClipStore<CLIPLEncoder> inst;

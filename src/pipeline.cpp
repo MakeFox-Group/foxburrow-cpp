@@ -1942,6 +1942,14 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                      xf.min().item<float>(), xf.max().item<float>());
     }
 
+    // Denoise is done with the UNet -- drop this manager's handle before the
+    // decode reserves. The module stays resident (the next denoise on this
+    // variant is a hit) but is now genuinely evictable, which the VAE decode
+    // may well need on a 12 GiB card. Same reasoning and same shape as
+    // release_clip_handles() above; hold_pin on the live reservation is what
+    // protects a component mid-forward, not a strong member between stages.
+    mgr.release_unet_handle();
+
     // ---------- Stage 3: VAE decode (tiled) ----------
     // Decoupled into sdxl_vae_decode_to_image (see sdxl_helpers.cpp) so
     // the stage-DAG builder can compose it independently of the rest
@@ -2325,6 +2333,10 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     spdlog::info("[batch] UNet sampling: {} ms ({} samples, {} steps)",
                  std::chrono::duration_cast<std::chrono::milliseconds>(t_unet1 - t_unet0).count(),
                  N, reqs[0].steps);
+
+    // Same release as the single-image path: the batched denoise is finished
+    // with the UNet, so let it become evictable before the decode reserves.
+    mgr.release_unet_handle();
 
     // ---------- Stage 3: batched VAE decode ----------
     const int sdxl_tile_size = reqs[0].vae_tile_size > 0 ? reqs[0].vae_tile_size : 64;

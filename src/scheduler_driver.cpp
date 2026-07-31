@@ -48,7 +48,7 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
         auto& g = foxburrow::Gpus::instance().lane(gpu_index).card();
         if (g.power_status() != foxburrow::Gpu::Power::Online) return false;
         if (g.defragging()) return false;
-        if (auto* reg = foxburrow::vram_registry_for(g.device())) {
+        if (g.has_ledger()) {
             const std::size_t cost = s.expected_vram_cost(g);
             // STRUCTURAL feasibility ONLY: reject cold_infeasible when the stage
             // cannot fit an EMPTY card — its cost exceeds the usable VRAM budget.
@@ -63,7 +63,7 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
             // right question: could this card EVER run it once idle? Everything
             // else — including another job's currently-pinned weights, which free
             // when it finishes — is reclaimable later, so it only defers.
-            const std::size_t cap = reg->budget_bytes();
+            const std::size_t cap = g.budget_bytes();
             if (cap > 0 && cost > 0 && cost > cap) return false;
         }
         return true;
@@ -119,8 +119,8 @@ SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
             // heavily loaded even though its stage COUNT is 1 — the count-blind load piled jobs onto a
             // filling GPU and deadlocked it (B2). used = ceil - available so the most-free GPU wins.
             std::size_t used = 0;
-            if (auto* reg = foxburrow::vram_registry_for(gpu.device())) {
-                const std::size_t avail = reg->available_bytes();
+            if (gpu.has_ledger()) {
+                const std::size_t avail = gpu.available_bytes();
                 constexpr std::size_t CEIL = static_cast<std::size_t>(64) << 30;   // 64 GiB > any card
                 used = (avail != SIZE_MAX && CEIL > avail) ? (CEIL - avail) : 0;
             }

@@ -216,6 +216,13 @@ void Gpu::record_nuke() {
     if (auto* reg = vram_registry_for(device())) reg->record_nuke();
 }
 
+Gpu::ForeignScope::ForeignScope(Gpu& g) {
+    if (auto* reg = vram_registry_for(g.device()))
+        inner_ = std::make_unique<VRAMRegistry::ForeignAuxScope>(reg);
+}
+
+Gpu::ForeignScope::~ForeignScope() = default;
+
 std::shared_mutex& Gpu::quiesce_mu() {
     if (auto* reg = vram_registry_for(device())) return reg->frag_quiesce_mu();
     static std::shared_mutex s_dummy;   // ledger-less card: nothing to quiesce
@@ -229,6 +236,10 @@ VRAMRegistry::Token Gpu::register_model(VRAMRegistry::Entry e) {
 
 void Gpu::forget_model(VRAMRegistry::Token t) {
     if (auto* reg = vram_registry_for(device())) reg->forget(t);
+}
+
+void Gpu::reserve_pinned_workspace(std::size_t bytes) {
+    if (auto* reg = vram_registry_for(device())) reg->reserve_pinned_workspace(bytes);
 }
 
 std::size_t Gpu::pinned_workspace_bytes() const {

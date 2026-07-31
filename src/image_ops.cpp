@@ -66,7 +66,7 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
     // correct here because a co-scheduled generation job can fill the card
     // AFTER placement.
     torch::Tensor probs;
-    if (auto* reg = vram_registry_for(device); reg && device.is_cuda()) {
+    if (Gpus::instance().card(device.index()).has_ledger() && device.is_cuda()) {
         namespace cca = c10::cuda::CUDACachingAllocator;
         const int didx = device.index();
 
@@ -101,7 +101,7 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
         // modules under a live forward (cross-thread UAF). Shared-locks the
         // registry's frag_quiesce_mu + bumps foreign_aux_inflight; the controller
         // takes the exclusive lock and checks the counter before tearing down.
-        VRAMRegistry::ForeignAuxScope aux_scope(reg);
+        Gpu::ForeignScope aux_scope(Gpus::instance().card(device.index()));
 
         const bool want_measure = !ds->ws_set.load(std::memory_order_relaxed);
         std::size_t resv_before = 0, alloc_before = 0;
@@ -164,7 +164,7 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
                                  "concurrent work and NOT freezing the reservation",
                                  device.str(), raw / (1024.0 * 1024.0));
                 } else {
-                    reg->reserve_pinned_workspace(raw);
+                    Gpus::instance().card(device.index()).reserve_pinned_workspace(raw);
                     ds->ws_set.store(true, std::memory_order_relaxed);
                 }
             }
@@ -287,13 +287,14 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
     // On a cold load nothing VLM is resident yet (keep empty); on a warm load the
     // resident VLM is protected. The pre-throw OOM observer means reactive
     // recovery alone can't keep "0 throws"; the with_oom_recovery wrap is residual.
-    auto* reg = vram_registry_for(device);
+    Gpu& vlm_card = Gpus::instance().card(device.index());
+    const bool reg = vlm_card.has_ledger();
     VRAMReservation cap_resv;
     if (reg) {
         std::unordered_set<VRAMRegistry::Token> keep;
-        for (const auto& e : reg->snapshot())
+        for (const auto& e : vlm_card.residency_snapshot())
             if (e.family == "vlm") keep.insert(e.token);
-        cap_resv = reg->reserve_aux(std::size_t{9} << 30, keep);
+        cap_resv = vlm_card.reserve_aux(std::size_t{9} << 30, keep);
     }
 
     // Resolve through the typed Cache<VLMModel>. The shared_ptr<const VLMModel>

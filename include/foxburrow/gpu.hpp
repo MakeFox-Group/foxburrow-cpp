@@ -207,9 +207,25 @@ public:
     bool teardown_interval_elapsed() const;
     void record_nuke();   // stamp a teardown, arming the interval above
 
+    // RAII marker for an OFF-LEDGER forward on this card (tagger, VLM,
+    // cross-GPU ESRGAN). Takes the quiesce lock shared and bumps
+    // foreign_aux_inflight, so a defrag controller cannot tear the card down
+    // underneath it. No-op on a ledger-less card.
+    class ForeignScope {
+    public:
+        explicit ForeignScope(Gpu& g);
+        ~ForeignScope();
+        ForeignScope(const ForeignScope&) = delete;
+        ForeignScope& operator=(const ForeignScope&) = delete;
+    private:
+        std::unique_ptr<VRAMRegistry::ForeignAuxScope> inner_;
+    };
+
     VRAMRegistry::Token register_model(VRAMRegistry::Entry e);
     void        forget_model(VRAMRegistry::Token t);
     std::size_t pinned_workspace_bytes() const;
+    // Tagger/VLM workspace the ledger must treat as permanently spoken for.
+    void        reserve_pinned_workspace(std::size_t bytes);
     std::size_t ledger_free_vram() const;    // registry's cudaMemGetInfo free
     std::size_t ledger_total_vram() const;   // registry's cudaMemGetInfo total,
                                              // 0 on query failure -- NOT the same

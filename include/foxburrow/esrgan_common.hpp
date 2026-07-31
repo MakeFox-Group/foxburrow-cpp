@@ -11,6 +11,8 @@
 
 namespace foxburrow {
 
+class Gpu;   // admission/eviction is reached through the card, not the ledger
+
 struct EsrganTiledResult {
     torch::Tensor img01;        // upscaled, clamped to [0,1], on `dev`
     int           tile_size = 0;  // the tile size actually used (auto-picked unless overridden)
@@ -38,7 +40,7 @@ struct EsrganTiledResult {
 // never be evicted out from under the forward. `reg` may be null / `dev` non-CUDA, in
 // which case the forward runs without OOM recovery (same as every caller did inline).
 EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
-                                       VRAMRegistry* reg,
+                                       Gpu* card,
                                        const UpscalerSlot& slot,
                                        RRDBNet& net,
                                        const torch::Tensor& img01,

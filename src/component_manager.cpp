@@ -465,6 +465,10 @@ AutoencoderKL ComponentManager::get_vae() {
     return handle.model;
 }
 
+Gpu& ComponentManager::card() const {
+    return Gpus::instance().card(device_.index());
+}
+
 void ComponentManager::release_unet_handle() {
     if (!unet_loaded_) return;
     // At-output LoRA factors go first, while the module is still reachable --

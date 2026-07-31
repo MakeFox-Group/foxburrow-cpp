@@ -219,8 +219,9 @@ std::vector<std::uint8_t> run_bgremove(const BgremoveParams& params,
             }
             return outs.back().squeeze(0).squeeze(0);
         };
-        if (auto* reg = vram_registry_for(device); reg && device.is_cuda()) {
-            logit = with_oom_recovery(device, *reg, /*active=*/{}, run);
+        if (Gpu& card = Gpus::instance().card(device.index());
+            card.has_ledger() && device.is_cuda()) {
+            logit = with_oom_recovery(device, card, /*active=*/{}, run);
         } else {
             logit = run();
         }
@@ -315,10 +316,11 @@ nlohmann::json run_caption(const CaptionParams& params, torch::Device device,
                                         params.user_prompt, opts); };
     std::string caption;
     if (reg) {
+        Gpu& card = Gpus::instance().card(device.index());
         std::unordered_set<VRAMRegistry::Token> keep;   // VLM now resident → protect it
-        for (const auto& e : reg->snapshot())
+        for (const auto& e : card.residency_snapshot())
             if (e.family == "vlm") keep.insert(e.token);
-        caption = with_oom_recovery(device, *reg, keep, run);
+        caption = with_oom_recovery(device, card, keep, run);
     } else {
         caption = run();
     }

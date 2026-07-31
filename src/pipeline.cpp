@@ -1330,7 +1330,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                 auto& added_i = latent_added_cond_batches[i];
 
                 auto model_out = with_oom_recovery(
-                    mgr.device(), mgr.registry(),
+                    mgr.device(), mgr.card(),
                     std::unordered_set<VRAMRegistry::Token>{mgr.token_unet(), mgr.token_lora()},
                     [&]{ return unet->forward(x_batched, t_batched,
                                               ctx_i, added_i,
@@ -1385,7 +1385,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             auto x_b  = x_scaled.repeat({B, 1, 1, 1});
             auto t_b  = torch::full({B}, t, torch::TensorOptions().dtype(torch::kFloat32).device(device));  // fractional t (k-diff/Forge)
             auto mo = with_oom_recovery(
-                mgr.device(), mgr.registry(),
+                mgr.device(), mgr.card(),
                 std::unordered_set<VRAMRegistry::Token>{mgr.token_unet(), mgr.token_lora()},
                 [&]{ return unet->forward(x_b, t_b, ctx, addc, /*cache=*/&deepcache); });
             auto ch = mo.chunk(B, /*dim=*/0);
@@ -1399,7 +1399,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // ---- Default / attention-mode path: single batched UNet pass ----
         auto x_batched = torch::cat({x_scaled, x_scaled}, /*dim=*/0);
         auto model_out = with_oom_recovery(
-            mgr.device(), mgr.registry(),
+            mgr.device(), mgr.card(),
             std::unordered_set<VRAMRegistry::Token>{mgr.token_unet(), mgr.token_lora()},
             [&]{ return unet->forward(x_batched, t_batched, context_batch,
                                        added_cond_batch, /*cache=*/&deepcache); });
@@ -2295,7 +2295,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // through to the GpuRunner hard-teardown backstop (FAILS the job) instead of the documented
         // drain→per-entry-evict→teardown in-place recovery. Mirror the single-shot paths.
         auto model_out = with_oom_recovery(
-            mgr.device(), mgr.registry(),
+            mgr.device(), mgr.card(),
             std::unordered_set<VRAMRegistry::Token>{mgr.token_unet(), mgr.token_lora()},
             [&]{ return unet->forward(x_batched, t_batched, context_batch, added_cond_batch); });
         auto chunks = model_out.chunk(2, /*dim=*/0);

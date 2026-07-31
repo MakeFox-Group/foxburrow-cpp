@@ -1441,7 +1441,7 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
     // (avail+evictable)*0.90 budget + reserve_aux hold stay above — deliberately unlike
     // SDXL's no-evict policy. channels_last stays FALSE here, as it always was.
     auto up_res = esrgan_tiled_upscale(
-        dev, (dev.is_cuda() ? vram_registry_for(dev) : nullptr), slot, net,
+        dev, (dev.is_cuda() ? &Gpus::instance().card(dev.index()) : nullptr), slot, net,
         img01, /*keep=*/{}, budget,
         /*tile_batch=*/1, /*tile_pad=*/10, /*channels_last=*/false);
     torch::Tensor up01 = up_res.img01;

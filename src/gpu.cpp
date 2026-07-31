@@ -172,6 +172,21 @@ std::size_t Gpu::evict_for(std::size_t bytes_needed,
     return reg ? reg->reserve_for(bytes_needed, hard_active, soft_active, allow_soft) : 0;
 }
 
+std::size_t Gpu::recover_one_oom(const std::unordered_set<VRAMRegistry::Token>& active) {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->recover_one_oom(active) : 0;
+}
+
+bool Gpu::has_evictable(const std::unordered_set<VRAMRegistry::Token>& active) const {
+    auto* reg = vram_registry_for(device());
+    return reg && reg->has_evictable(active);
+}
+
+std::size_t Gpu::hard_teardown(const std::unordered_set<VRAMRegistry::Token>& active) {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->hard_teardown(active) : 0;
+}
+
 VRAMRegistry::Token Gpu::register_model(VRAMRegistry::Entry e) {
     auto* reg = vram_registry_for(device());
     return reg ? reg->register_entry(std::move(e)) : VRAMRegistry::kInvalidToken;

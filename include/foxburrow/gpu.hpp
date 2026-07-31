@@ -184,6 +184,13 @@ public:
                           const std::unordered_set<VRAMRegistry::Token>& hard_active,
                           const std::unordered_set<VRAMRegistry::Token>& soft_active = {},
                           bool allow_soft = true);
+    // OOM recovery ladder. recover_one_oom returning 0 is CORRECT when
+    // everything resident is pinned by the running stage -- it means "nothing
+    // eligible", not "this tier is dead weight".
+    std::size_t recover_one_oom(const std::unordered_set<VRAMRegistry::Token>& active);
+    bool        has_evictable(const std::unordered_set<VRAMRegistry::Token>& active) const;
+    std::size_t hard_teardown(const std::unordered_set<VRAMRegistry::Token>& active);
+
     VRAMRegistry::Token register_model(VRAMRegistry::Entry e);
     void        forget_model(VRAMRegistry::Token t);
     std::size_t pinned_workspace_bytes() const;

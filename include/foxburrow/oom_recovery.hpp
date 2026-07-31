@@ -111,7 +111,7 @@ inline std::size_t drop_all_pipelines(torch::Device device, int logical_lane = -
 // eviction under the owning thread is safe.
 template <typename F>
 auto with_oom_recovery(torch::Device device,
-                       VRAMRegistry& registry,
+                       Gpu& card,
                        const std::unordered_set<VRAMRegistry::Token>& active,
                        F&& body,
                        bool allow_eviction = true) -> decltype(body())
@@ -144,12 +144,12 @@ auto with_oom_recovery(torch::Device device,
             return;
         }
         if (allow_eviction
-            && registry.has_evictable(active)
+            && card.has_evictable(active)
             && per_entry_attempts < kPerEntryEvictionCap)
         {
             ++per_entry_attempts;
             phase = 2;
-            const auto freed = registry.recover_one_oom(active);
+            const auto freed = card.recover_one_oom(active);
             if (freed == 0) {
                 spdlog::warn("[{}] OOM phase-2: recover_one_oom freed 0 — "
                              "escalating to hard_teardown",
@@ -170,7 +170,7 @@ auto with_oom_recovery(torch::Device device,
                           "non-active non-pinned components and draining "
                           "caching allocator",
                           device.str());
-            registry.hard_teardown(active);
+            card.hard_teardown(active);
             return;
         }
         // Phases exhausted — spec §8 demands "any error on a GPU advertises

@@ -214,7 +214,7 @@ torch::Tensor sdxl_vae_decode_to_image(
                 StagePeakMeter::Key{"sdxl:vae_decode",
                                     hash_shape({cur_T, cur_B})});
             auto result = with_oom_recovery(
-                mgr.device(), mgr.registry(),
+                mgr.device(), mgr.card(),
                 std::unordered_set<VRAMRegistry::Token>{mgr.token_vae()},
                 [&]{
                     return tiled_vae_decode(vae_ref, z_for_vae,
@@ -272,6 +272,12 @@ torch::Tensor sdxl_vae_decode_to_image(
                      (x_latent.numel() * x_latent.element_size()) / 1024.0,
                      mgr.device().str(), decode_device.str(), ms_xfer);
 
+        // The card the DECODE runs on -- may differ from the manager's card
+        // (cross-GPU VAE). Falls back to the manager's own card when the decode
+        // device has no ledger, exactly as before.
+        Gpu& aux_card = Gpus::instance().card(decode_device.index()).has_ledger()
+                            ? Gpus::instance().card(decode_device.index())
+                            : mgr.card();
         auto* aux_registry = vram_registry_for(decode_device);
         if (!aux_registry) aux_registry = &mgr.registry();
 
@@ -305,7 +311,7 @@ torch::Tensor sdxl_vae_decode_to_image(
             // fall back to a LOCAL decode (eviction under the owning thread is
             // safe).
             img = with_oom_recovery(
-                decode_device, *aux_registry,
+                decode_device, aux_card,
                 std::unordered_set<VRAMRegistry::Token>{handle.token},
                 [&]{
                     return tiled_vae_decode(handle.model, z_for_vae,
@@ -451,10 +457,11 @@ EsrganResult sdxl_esrgan_upscale(
     // available_for_activations, and NOT a cudaMemGetInfo poll. Over-promising
     // here is what picked tile=1024 on a card with 11.7 GiB resident and
     // hard-OOM'd on a 534 MiB alloc.
-    auto* esrgan_reg = vram_registry_for(esrgan_dev);
+    Gpu& esrgan_card = Gpus::instance().card(esrgan_dev.index());
+    const bool esrgan_ledger = esrgan_card.has_ledger();
     std::size_t esrgan_budget;
-    if (esrgan_reg && esrgan_reg->available_bytes() != SIZE_MAX) {
-        esrgan_budget = esrgan_reg->available_bytes();
+    if (esrgan_ledger && esrgan_card.available_bytes() != SIZE_MAX) {
+        esrgan_budget = esrgan_card.available_bytes();
     } else {
         c10::cuda::CUDAGuard g(esrgan_dev);
         std::size_t free_b = 0, total_b = 0;
@@ -467,11 +474,11 @@ EsrganResult sdxl_esrgan_upscale(
     // (esrgan_tiled_upscale adds the upscaler's own token.) SDXL reads its budget
     // directly and does NOT evict — that policy stays here, per-caller.
     std::unordered_set<VRAMRegistry::Token> keep;
-    if (esrgan_reg && esrgan_dev.is_cuda())
-        for (const auto& e : esrgan_reg->snapshot())
+    if (esrgan_ledger && esrgan_dev.is_cuda())
+        for (const auto& e : esrgan_card.residency_snapshot())
             if (e.family == "sdxl") keep.insert(e.token);
     auto up_res = esrgan_tiled_upscale(
-        esrgan_dev, (esrgan_dev.is_cuda() ? esrgan_reg : nullptr), slot, net,
+        esrgan_dev, (esrgan_dev.is_cuda() ? &esrgan_card : nullptr), slot, net,
         img01_for_esrgan, keep, esrgan_budget,
         /*tile_batch=*/up_tile_batch, /*tile_pad=*/10, /*channels_last=*/true);
     torch::Tensor up = up_res.img01;

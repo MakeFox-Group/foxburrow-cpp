@@ -7,7 +7,7 @@
 namespace foxburrow {
 
 EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
-                                       VRAMRegistry* reg,
+                                       Gpu* card,
                                        const UpscalerSlot& slot,
                                        RRDBNet& net,
                                        const torch::Tensor& img01,
@@ -44,8 +44,8 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
     if (slot.registry_token != VRAMRegistry::kInvalidToken)
         keep_all.insert(slot.registry_token);
 
-    if (reg && dev.is_cuda()) {
-        out.img01 = with_oom_recovery(dev, *reg, keep_all, [&] {
+    if (card && dev.is_cuda()) {
+        out.img01 = with_oom_recovery(dev, *card, keep_all, [&] {
             return rrdbnet_tiled_forward(net, img01, opts).clamp(0.0f, 1.0f);
         });
     } else {

@@ -133,7 +133,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     // the upscaler (esrgan_tiled_upscale adds its token). tile_size is already resolved
     // above, so pass it as the override rather than re-picking.
     auto up_res = esrgan_tiled_upscale(
-        device, (device.is_cuda() ? vram_registry_for(device) : nullptr), slot, net,
+        device, (device.is_cuda() ? &Gpus::instance().card(device.index()) : nullptr), slot, net,
         img01, /*keep=*/{}, /*budget=*/0,
         eff_tile_batch, params.tile_pad, params.channels_last,
         /*tile_size_override=*/tile_size);

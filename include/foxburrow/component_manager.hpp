@@ -23,6 +23,8 @@
 
 namespace foxburrow {
 
+class Gpu;
+
 enum class ComponentKind { CLIP_L, CLIP_G, UNet, VAE };
 
 inline constexpr int kComponentCount = 4;
@@ -230,6 +232,11 @@ public:
     torch::Device device() const { return device_; }
     c10::ScalarType inference_dtype() const { return inference_dtype_; }
     VRAMRegistry& registry() { return *registry_; }
+    // fwd-declared: gpu.hpp would be a cycle through vram_registry.hpp here.
+    // The physical card this manager runs on. Prefer this over registry():
+    // admission, eviction and the OOM ladder all live on Gpu now, and
+    // registry() goes away when the ledger folds into the card.
+    Gpu& card() const;
 
     bool has_clip_l() const { return clip_l_loaded_; }
     bool has_clip_g() const { return clip_g_loaded_; }

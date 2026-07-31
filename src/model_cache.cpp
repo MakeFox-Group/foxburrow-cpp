@@ -194,6 +194,19 @@ std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
     return out;
 }
 
+void ModelPool::snapshot_values(
+    const std::function<void(const std::shared_ptr<ModelBase>&)>& fn) const {
+    if (!fn) return;
+    std::lock_guard lk(mu_);
+    // LRU order, like entries(), so a caller that cares about recency sees the
+    // same sequence both ways rather than two orderings of one pool.
+    for (const auto& k : lru_) {
+        auto it = map_.find(k);
+        if (it == map_.end() || !it->second.model) continue;
+        fn(it->second.model);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ModelCache
 // ---------------------------------------------------------------------------

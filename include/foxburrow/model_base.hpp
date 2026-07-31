@@ -158,6 +158,34 @@ private:
         std::chrono::steady_clock::now().time_since_epoch().count()};
 };
 
+// Master with NO device copies: it exists only in host RAM and is budgeted by a
+// ModelPool. The materialised SDXL checkpoint bag is the case this was written
+// for -- four Weights bags plus metadata, which components later read to build
+// their own device copies.
+//
+// ModelBase's five device-residency methods have no meaningful answer for such
+// a master, and `on()` in particular returns DeviceCopy& so there is no value to
+// return at all. It THROWS rather than inventing one: asking a host-only master
+// for a device copy is a programming error, not a runtime condition, and a
+// silently-empty DeviceCopy would surface later as a mystery zero-byte
+// residency entry instead of at the call that was wrong.
+//
+// (This is the gap that left step 3's pools holding nothing: the plan's §2
+// ModelBase could not express a host-only master, so nothing host-side could
+// be put in a pool.)
+class HostOnlyModel : public ModelBase {
+public:
+    using ModelBase::ModelBase;
+
+    DeviceCopy& on(Gpu&) override {
+        throw std::logic_error("host-only master has no device copy: " + key().describe());
+    }
+    void drop_from(Gpu&) override {}
+    [[nodiscard]] bool resident_on(const Gpu&) const noexcept override { return false; }
+    [[nodiscard]] std::size_t device_bytes_on(const Gpu&) const noexcept override { return 0; }
+    [[nodiscard]] std::uint64_t device_token_on(const Gpu&) const noexcept override { return 0; }
+};
+
 // Typed master. `Module` is the concrete thing a card ends up holding --
 // RRDBNet, BiRefNet, SDXLUNet, LtxDiT, ...
 template <class Module>

@@ -77,6 +77,19 @@ public:
     };
     [[nodiscard]] std::vector<EntryInfo> entries() const;
 
+    // Visit every resident master. entries() deliberately returns METADATA, so
+    // a caller that must read something off the model itself -- the SDXL status
+    // endpoint reads each checkpoint's baked_lora_sig to build warm_baked, and
+    // the cache-key stem cannot answer that because a baked variant's stem
+    // collapses to the clean one -- has no way to reach the value through it.
+    //
+    // Mirrors Cache<T>::snapshot_values, including the reason it exists: copy
+    // the small fields you need out under the lock and build anything larger
+    // outside it. `fn` runs WITH the pool lock held, so it must not re-enter
+    // the pool.
+    void snapshot_values(
+        const std::function<void(const std::shared_ptr<ModelBase>&)>& fn) const;
+
     // Per-type eviction priority, supplied by ModelCache from [type-<name>].
     // <1 is evicted first. Kept as a callback rather than a copy of the policy
     // map so there is one source of truth for it.

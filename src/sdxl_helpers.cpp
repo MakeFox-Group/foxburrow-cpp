@@ -278,8 +278,11 @@ torch::Tensor sdxl_vae_decode_to_image(
         Gpu& aux_card = Gpus::instance().card(decode_device.index()).has_ledger()
                             ? Gpus::instance().card(decode_device.index())
                             : mgr.card();
-        auto* aux_registry = vram_registry_for(decode_device);
-        if (!aux_registry) aux_registry = &mgr.registry();
+        // Peak meter of the card the DECODE runs on -- may differ from the
+        // manager's (cross-GPU VAE). Falls back to the manager's own card when
+        // the decode device has no ledger, exactly as the registry form did.
+        auto* aux_peaks = aux_card.peaks();
+        if (!aux_peaks) aux_peaks = mgr.card().peaks();
 
         LoadedVAE handle;
         if (mgr.current_vae_override()) {
@@ -298,7 +301,7 @@ torch::Tensor sdxl_vae_decode_to_image(
         const int aux_tile_batch = 1;
 
         StagePeakMeter::Probe probe(
-            aux_registry->peaks(),
+            *aux_peaks,
             StagePeakMeter::Key{"sdxl:vae_decode",
                                 hash_shape({sdxl_tile_size, aux_tile_batch})});
         bool aux_ok = false;

@@ -752,15 +752,15 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
         vram_coeff::kFlux2VaeDecodeSeedBpp * double(req.width) * double(req.height));
     const StagePeakMeter::Key vae_key{
         "flux2:vae_decode", hash_shape({req.height, req.width})};
-    auto* reg = vram_registry_for(device);
+    auto* pk = Gpus::instance().card(device.index()).peaks();
     VRAMReservation vae_hold;
-    if (reg) {
+    if (pk) {
         const std::size_t vae_act =
-            vram_cost::resolve(reg->peaks(), vae_key, f2_vae_seed, 0).transient_bytes;
+            vram_cost::resolve(*pk, vae_key, f2_vae_seed, 0).transient_bytes;
         vae_hold = ensure_vram_for_stage(vae_act, {Component::VAE});
     }
     std::optional<StagePeakMeter::Probe> probe;
-    if (reg) probe.emplace(reg->peaks(), vae_key);
+    if (pk) probe.emplace(*pk, vae_key);
     auto img = impl_->vae->decode(z);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard sg(device);
@@ -829,8 +829,8 @@ VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_byte
     // (same machinery as SDXL/Z-Image). hard_active = the keep set's loaded
     // tokens so they're never evicted mid-stage. Returns an RAII reservation
     // the caller must hold across the forward.
-    auto* reg = vram_registry_for(impl_->device);
-    if (!reg) return {};
+    Gpu& card = Gpus::instance().card(impl_->device.index());
+    if (!card.has_ledger()) return {};
     // Sort EVERY component: keep-set members are hard-active (never a victim
     // mid-stage), the rest are soft-active. Flux2 previously built only the
     // hard set and left its other components fully evictable, unlike Z-Image
@@ -875,7 +875,7 @@ VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_byte
                  activation_bytes / (1024.0 * 1024.0),
                  room / (1024.0 * 1024.0),
                  unloaded_keep_bytes / (1024.0 * 1024.0),
-                 reg->available_bytes() / (1024.0 * 1024.0));
+                 card.available_bytes() / (1024.0 * 1024.0));
 
     const std::vector<VRAMRegistry::Token> stage_pins(hard.begin(), hard.end());
     return Gpus::instance().card(impl_->device.index())

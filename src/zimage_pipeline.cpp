@@ -732,8 +732,8 @@ VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_byt
 {
     auto* d = impl_.get();
     if (!d->device.is_cuda()) return {};
-    auto* reg = vram_registry_for(d->device);
-    if (!reg) return {};
+    Gpu& card = Gpus::instance().card(d->device.index());
+    if (!card.has_ledger()) return {};
 
     // For each Z-Image component in `keep` that's NOT currently loaded,
     // account for its bytes too — we'll need that headroom for the load
@@ -786,7 +786,7 @@ VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_byt
                  activation_bytes / (1024.0 * 1024.0),
                  room / (1024.0 * 1024.0),
                  unloaded_keep_bytes / (1024.0 * 1024.0),
-                 reg->available_bytes() / (1024.0 * 1024.0));
+                 card.available_bytes() / (1024.0 * 1024.0));
 
     // Same fix as Flux2: pin the keep set across the forward. hard_active alone
     // ends its protection when admission returns, and this path had no pin
@@ -1172,18 +1172,18 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
         static_cast<std::size_t>(kFluxVAEBytesPerImagePixel * static_cast<double>(dec_px));
     const StagePeakMeter::Key vae_key{
         "zimage:vae_decode", hash_shape({tile_lat, Hl, Wl})};
-    auto* reg = vram_registry_for(device);
+    auto* pk = Gpus::instance().card(device.index()).peaks();
     VRAMReservation vae_hold;
-    if (reg) {
+    if (pk) {
         const std::size_t vae_act = vram_cost::resolve(
-            reg->peaks(), vae_key, vae_seed, impl_->expected_vae_bytes).transient_bytes;
+            *pk, vae_key, vae_seed, impl_->expected_vae_bytes).transient_bytes;
         vae_hold = ensure_vram_for_stage(vae_act, {Component::VAE});
     }
 
     // Probe the decode peak (optional — only when a registry exists). The Flux
     // VAE accumulator is held to end-of-decode so the probe captures the peak.
     std::optional<StagePeakMeter::Probe> probe;
-    if (reg) probe.emplace(reg->peaks(), vae_key);
+    if (pk) probe.emplace(*pk, vae_key);
 
     torch::Tensor img;
     if (will_tile) {

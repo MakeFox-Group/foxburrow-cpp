@@ -28,73 +28,12 @@
 #include <cstring>
 #include <unordered_set>
 
+#include "foxburrow/module_load.hpp"
+#include "foxburrow/sdxl_components.hpp"
+
 namespace foxburrow {
 
 namespace {
-
-void allocate_storage_on(torch::nn::Module& m,
-                         torch::Device dev,
-                         c10::ScalarType float_dtype)
-{
-    torch::NoGradGuard no_grad;
-    for (auto& kv : m.named_parameters(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        auto target_dtype = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(dev).dtype(target_dtype)));
-    }
-    for (auto& kv : m.named_buffers(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
-        auto target_dtype = at::isFloatingType(t.scalar_type()) ? float_dtype : t.scalar_type();
-        t.set_data(at::empty(t.sizes(),
-                             at::TensorOptions().device(dev).dtype(target_dtype)));
-    }
-}
-
-template <typename Module>
-void load_module_from_weights(Module& m,
-                              const Weights& weights,
-                              torch::Device device,
-                              c10::ScalarType dtype,
-                              const char* name)
-{
-    auto t0 = std::chrono::steady_clock::now();
-    allocate_storage_on(*m, device, dtype);
-    if (device.is_cuda()) {
-        c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
-    }
-    auto t1 = std::chrono::steady_clock::now();
-    auto stats = weights.load_into(*m, device, dtype);
-    if (device.is_cuda()) {
-        c10::cuda::CUDAGuard g(device);
-        torch::cuda::synchronize(device.index());
-    }
-    auto t2 = std::chrono::steady_clock::now();
-    auto ms = [](auto a, auto b) {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
-    };
-    spdlog::info("  [{}] alloc={}ms, load={}ms (params={} buffers={} MB={:.1f} missing={} mismatched={})",
-                 name, ms(t0, t1), ms(t1, t2),
-                 stats.params_loaded, stats.buffers_loaded,
-                 stats.bytes_copied / (1024.0 * 1024.0),
-                 stats.missing.size(), stats.shape_mismatches.size());
-    if (!stats.missing.empty()) {
-        for (std::size_t i = 0; i < std::min<std::size_t>(5, stats.missing.size()); ++i) {
-            spdlog::warn("    MISSING: {}", stats.missing[i]);
-        }
-        if (stats.missing.size() > 5) {
-            spdlog::warn("    ... and {} more", stats.missing.size() - 5);
-        }
-    }
-    if (!stats.shape_mismatches.empty()) {
-        for (std::size_t i = 0; i < std::min<std::size_t>(5, stats.shape_mismatches.size()); ++i) {
-            spdlog::warn("    MISMATCH: {}", stats.shape_mismatches[i]);
-        }
-    }
-}
 
 constexpr ComponentKind kAllComponents[] = {
     ComponentKind::CLIP_L, ComponentKind::CLIP_G,
@@ -408,48 +347,28 @@ namespace {
 // stays per-pipeline (its payload is unique — never shares). NOTE deviation from
 // register_load: no with_oom_recovery wrapper here (mirrors VAECache — the placement
 // reservation covers the load; a true OOM propagates to the caller's recovery).
-ComponentModuleCache<CLIPLEncoder>& clip_l_cache() {
-    static ComponentModuleCache<CLIPLEncoder> inst;
-    return inst;
-}
-ComponentModuleCache<CLIPGEncoder>& clip_g_cache() {
-    static ComponentModuleCache<CLIPGEncoder> inst;
-    return inst;
-}
 }  // namespace
 
 CLIPLEncoder& ComponentManager::get_clip_l() {
     if (!clip_l_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("ComponentManager::get_clip_l: no SDXLCheckpoint bound");
-        const auto t0 = std::chrono::steady_clock::now();
-        spdlog::info("[{}] loading CLIP-L ({})", device_.str(), label_);
-        ComponentLoadScope load_scope(StageKind::LOAD_CLIP_L, label_);
         std::string lbl = label_;
         double evp = 1.0;
         if (!sdxl_ckpt_->baked_lora_sig.empty()) {
             lbl = baked_label(label_, sdxl_ckpt_->baked_lora_sig);
             evp = baked_evict_priority_;
         }
-        auto loaded = clip_l_cache().get(
-            sdxl_ckpt_->clip_l_payload, device_, inference_dtype_, "clip_l",
-            std::move(lbl), evp, sdxl_ckpt_,
-            [this](CLIPLEncoder& m, torch::Device dev, c10::ScalarType dt) {
-                load_module_from_weights(m, sdxl_ckpt_->clip_l, dev, dt, "CLIP-L");
-            });
-        clip_l_        = loaded.model;
-        tok_clip_l_    = loaded.token;
+        // Identity is the checkpoint's CLIP-L payload, so two merges that ship
+        // the same text encoder share one master and one residency entry.
+        const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipL, lbl},
+                             sdxl_ckpt_->clip_l_payload};
+        auto model = clip_l_store().get_or_produce(key, lbl, inference_dtype_, evp,
+                                                   sdxl_ckpt_, "clip_l");
+        Gpu& card      = Gpus::instance().card(device_.index());
+        clip_l_        = model->module_on(card);
+        tok_clip_l_    = model->device_token_on(card);
         clip_l_loaded_ = true;
-        if (spdlog::should_log(spdlog::level::info)) {
-            // resident_module_bytes walks every parameter; it's needed here
-            // ONLY for this log line, so skip the walk when info is off.
-            // Byte-identical: pure logging-side read, no state touched.
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            spdlog::info("[{}] CLIP-L ({}) ready in {} ms ({:.1f} MiB, shared)",
-                         device_.str(), label_, ms,
-                         resident_module_bytes(*clip_l_, device_) / (1024.0 * 1024.0));
-        }
     }
     if (tok_clip_l_) registry_->touch(tok_clip_l_);
     return clip_l_;
@@ -459,32 +378,20 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
     if (!clip_g_loaded_) {
         if (!sdxl_ckpt_)
             throw std::runtime_error("ComponentManager::get_clip_g: no SDXLCheckpoint bound");
-        const auto t0 = std::chrono::steady_clock::now();
-        spdlog::info("[{}] loading CLIP-G ({})", device_.str(), label_);
-        ComponentLoadScope load_scope(StageKind::LOAD_CLIP_G, label_);
         std::string lbl = label_;
         double evp = 1.0;
         if (!sdxl_ckpt_->baked_lora_sig.empty()) {
             lbl = baked_label(label_, sdxl_ckpt_->baked_lora_sig);
             evp = baked_evict_priority_;
         }
-        auto loaded = clip_g_cache().get(
-            sdxl_ckpt_->clip_g_payload, device_, inference_dtype_, "clip_g",
-            std::move(lbl), evp, sdxl_ckpt_,
-            [this](CLIPGEncoder& m, torch::Device dev, c10::ScalarType dt) {
-                load_module_from_weights(m, sdxl_ckpt_->clip_g, dev, dt, "CLIP-G");
-            });
-        clip_g_        = loaded.model;
-        tok_clip_g_    = loaded.token;
+        const ContentKey key{ModelRef{ModelFamily::SDXL, ModelSubkind::SdxlClipG, lbl},
+                             sdxl_ckpt_->clip_g_payload};
+        auto model = clip_g_store().get_or_produce(key, lbl, inference_dtype_, evp,
+                                                   sdxl_ckpt_, "clip_g");
+        Gpu& card      = Gpus::instance().card(device_.index());
+        clip_g_        = model->module_on(card);
+        tok_clip_g_    = model->device_token_on(card);
         clip_g_loaded_ = true;
-        if (spdlog::should_log(spdlog::level::info)) {
-            // Skip the param walk unless info logging is on (see CLIP-L note).
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            spdlog::info("[{}] CLIP-G ({}) ready in {} ms ({:.1f} MiB, shared)",
-                         device_.str(), label_, ms,
-                         resident_module_bytes(*clip_g_, device_) / (1024.0 * 1024.0));
-        }
     }
     if (tok_clip_g_) registry_->touch(tok_clip_g_);
     return clip_g_;
@@ -651,21 +558,19 @@ void ComponentManager::unload_clip_l() {
     // use_count, so a copy another pipeline still holds stays resident; otherwise the
     // shared module frees. Do NOT registry_->unload the token directly (that would
     // evict the single entry other pipelines share).
-    const ComponentPayloadHash p =
-        sdxl_ckpt_ ? sdxl_ckpt_->clip_l_payload : ComponentPayloadHash{};
+    const auto tok = tok_clip_l_;
     clip_l_        = CLIPLEncoder(nullptr);
     clip_l_loaded_ = false;
     tok_clip_l_    = VRAMRegistry::kInvalidToken;
-    if (p.valid()) clip_l_cache().drop(p, device_, inference_dtype_);
+    if (tok) registry_->unload(tok);
 }
 void ComponentManager::unload_clip_g() {
     if (!clip_g_loaded_) return;
-    const ComponentPayloadHash p =
-        sdxl_ckpt_ ? sdxl_ckpt_->clip_g_payload : ComponentPayloadHash{};
+    const auto tok = tok_clip_g_;
     clip_g_        = CLIPGEncoder(nullptr);
     clip_g_loaded_ = false;
     tok_clip_g_    = VRAMRegistry::kInvalidToken;
-    if (p.valid()) clip_g_cache().drop(p, device_, inference_dtype_);
+    if (tok) registry_->unload(tok);
 }
 void ComponentManager::unload_unet() {
     if (unet_loaded_ && tok_unet_) {

@@ -1,0 +1,133 @@
+#include "foxburrow/sdxl_components.hpp"
+
+#include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/module_bytes.hpp"
+#include "foxburrow/module_load.hpp"
+#include "foxburrow/pcie_topology.hpp"
+#include "foxburrow/stage_bus.hpp"
+#include "foxburrow/vram_registry.hpp"
+
+#include <c10/cuda/CUDAGuard.h>
+#include <spdlog/spdlog.h>
+
+#include <chrono>
+#include <type_traits>
+
+namespace foxburrow {
+
+template <class Encoder>
+ClipModel<Encoder>::ClipModel(ContentKey key, std::string label, c10::ScalarType dtype,
+                              double evict_priority,
+                              std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
+                              const char* subkind)
+    : Model<Encoder>(std::move(key)), label_(std::move(label)), dtype_(dtype),
+      evict_priority_(evict_priority), ckpt_pin_(std::move(ckpt_pin)), subkind_(subkind) {}
+
+template <class Encoder>
+DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
+{
+    constexpr bool kIsL = std::is_same_v<Encoder, CLIPLEncoder>;
+    constexpr const char* kName  = kIsL ? "CLIP-L" : "CLIP-G";
+    const StageKind       kStage = kIsL ? StageKind::LOAD_CLIP_L : StageKind::LOAD_CLIP_G;
+
+    const torch::Device dev = g.device();
+    const auto t0 = std::chrono::steady_clock::now();
+    spdlog::info("[{}] loading {} ({})", dev.str(), kName, label_);
+    ComponentLoadScope load_scope(kStage, stage_model_or(label_));
+
+    if (!ckpt_pin_) {
+        throw std::runtime_error(std::string("ClipModel::materialise: no SDXLCheckpoint bound for ")
+                                 + kName);
+    }
+    const Weights& weights = kIsL ? ckpt_pin_->clip_l : ckpt_pin_->clip_g;
+
+    auto model = std::make_shared<Encoder>();
+    const auto before = allocated_bytes_on(dev);
+    load_module_from_weights(*model, weights, dev, dtype_, kName);
+    const auto after = allocated_bytes_on(dev);
+
+    const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
+    const std::size_t module_bytes = resident_module_bytes(**model, dev);
+    const std::size_t measured     = std::max(delta_bytes, module_bytes);
+
+    // 7.6.4 bandwidth-ledger feed -- the text encoders' H2D load is a real
+    // upstream PCIe sample, exactly as it was through ComponentModuleCache.
+    if (dev.is_cuda() && measured > 0) {
+        const double load_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (load_ms > 0.5) {
+            const int sw = PcieTopology::instance().switch_of(dev.index());
+            broker_instance().add_switch_sample(
+                sw, static_cast<double>(measured) / load_ms, /*dirty=*/false);
+        }
+    }
+
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    spdlog::info("[{}] {} ({}) ready in {} ms ({:.1f} MiB, shared)",
+                 dev.str(), kName, label_, ms, module_bytes / (1024.0 * 1024.0));
+
+    DeviceCopy copy(model, module_bytes);
+    if (auto* reg = vram_registry_for(dev)) {
+        VRAMRegistry::Entry re;
+        re.family         = "sdxl";
+        re.subkind        = subkind_;
+        re.label          = label_;
+        re.bytes          = module_bytes;
+        re.payload        = this->key().hash;
+        re.evict_priority = evict_priority_;
+        // DECLINE on the INNER module's refcount, exactly as the
+        // ComponentModuleCache hook did: callers adopt the encoder holder out
+        // of the copy, so the outer shared_ptr stays unique and the generic
+        // wrapper test would free an encoder still in use mid-forward.
+        std::weak_ptr<Encoder> weak = model;
+        re.unload = [weak, this, idx = g.cuda_index()]() -> bool {
+            auto sp = weak.lock();
+            if (!sp) return true;
+            if ((*sp).ptr().use_count() > 1) return false;   // still adopted
+            this->drop_copy(idx);
+            return true;
+        };
+        copy.set_token(reg->register_entry(std::move(re)));
+    }
+    return copy;
+}
+
+template <class Encoder>
+std::shared_ptr<ClipModel<Encoder>> ClipStore<Encoder>::get_or_produce(
+    const ContentKey& key, const std::string& label, c10::ScalarType dtype,
+    double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
+    const char* subkind)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = models_.find(key);
+    if (it != models_.end()) return it->second;
+    auto m = std::make_shared<ClipModel<Encoder>>(key, label, dtype, evict_priority,
+                                                  ckpt, subkind);
+    models_.emplace(key, m);
+    return m;
+}
+
+template <class Encoder>
+void ClipStore<Encoder>::drop(const ContentKey& key)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    models_.erase(key);
+}
+
+template class ClipModel<CLIPLEncoder>;
+template class ClipModel<CLIPGEncoder>;
+template class ClipStore<CLIPLEncoder>;
+template class ClipStore<CLIPGEncoder>;
+
+ClipStore<CLIPLEncoder>& clip_l_store() {
+    static ClipStore<CLIPLEncoder> inst;
+    return inst;
+}
+ClipStore<CLIPGEncoder>& clip_g_store() {
+    static ClipStore<CLIPGEncoder> inst;
+    return inst;
+}
+
+}  // namespace foxburrow

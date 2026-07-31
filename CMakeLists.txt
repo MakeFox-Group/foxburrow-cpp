@@ -232,6 +232,7 @@ add_library(foxburrow_core STATIC
     src/stage_peak_meter.cpp
     src/traffic_stats.cpp
     src/upscale_op.cpp
+    src/sdxl_components.cpp
     src/vae_cache.cpp
     src/vram_registry.cpp
     src/config.cpp

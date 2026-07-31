@@ -257,26 +257,49 @@ std::shared_ptr<UnetModel> UnetStore::get_or_produce(
     return m;
 }
 
-std::shared_ptr<const Checkpoint> load_sdxl_checkpoint_pooled(
+namespace {
+// Bake subkind when a stack is merged in, so the master types as
+// "<family>-bakes" and picks up that type's evict_priority -- the pool's
+// expression of Cache<T>'s `ephemeral=true` (baked variants go before clean).
+ContentKey checkpoint_key(ModelFamily family,
+                          const std::filesystem::path& base_path,
+                          const std::string& bake_sig) {
+    ContentKey k;
+    k.ref  = ModelRef{family,
+                      bake_sig.empty() ? ModelSubkind::Unknown : ModelSubkind::Bake,
+                      base_path.stem().string()};
+    k.hash = payload_hash_of(content_tag(base_path) + ":ckpt:" + bake_sig);
+    return k;
+}
+}  // namespace
+
+std::shared_ptr<const Checkpoint> get_checkpoint_pooled_if_present(
+    ModelFamily                  family,
+    const std::filesystem::path& base_path,
+    const std::string&           bake_sig)
+{
+    const ContentKey key = checkpoint_key(family, base_path, bake_sig);
+    auto master = ModelCache::system().pool_for(key.type()).get(key);
+    if (!master) return nullptr;
+    return static_cast<SdxlCheckpointModel*>(master.get())->checkpoint();
+}
+
+std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
+    ModelFamily                  family,
     const std::filesystem::path& base_path,
     const std::string&           bake_sig,
     const SdxlCheckpointLoader&  loader)
 {
     // Label stays the human-readable stem for both clean and baked variants --
-    // the status endpoint's warm_baked distinguishes them from the VALUE's
-    // baked_lora_sig, never from the key, so there is no reason to synthesise a
-    // "<stem>#bake=<hex>" label here.
-    ContentKey key;
-    key.ref  = ModelRef{ModelFamily::SDXL, ModelSubkind::Unknown,
-                        base_path.stem().string()};
-    key.hash = payload_hash_of(content_tag(base_path) + ":ckpt:" + bake_sig);
+    // warm_baked distinguishes them from the VALUE's baked_lora_sig, never from
+    // the key, so synthesising a "<stem>#bake=<hex>" label would buy nothing and
+    // add a place the wire format could drift.
+    const ContentKey key = checkpoint_key(family, base_path, bake_sig);
 
     auto& pool = ModelCache::system().pool_for(key.type());
     auto master = pool.get_or_produce_gated(
         key, [&](ModelPool::GateRelease release) -> std::shared_ptr<ModelBase> {
-            auto ckpt = loader(std::move(release));
-            return std::make_shared<SdxlCheckpointModel>(
-                key, std::static_pointer_cast<const SDXLCheckpoint>(ckpt));
+            return std::make_shared<SdxlCheckpointModel>(key, loader(std::move(release)));
         });
     if (!master) return nullptr;
     return static_cast<SdxlCheckpointModel*>(master.get())->checkpoint();

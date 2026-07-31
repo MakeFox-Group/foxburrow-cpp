@@ -155,7 +155,11 @@ ContentKey unet_content_key(const ComponentPayloadHash& unet_payload,
 // on() throws rather than returning an empty one.
 class SdxlCheckpointModel final : public HostOnlyModel {
 public:
-    SdxlCheckpointModel(ContentKey key, std::shared_ptr<const SDXLCheckpoint> ckpt)
+    // Holds the BASE type: SDXL checkpoints and Anima's baked-DiT bags both
+    // live here, as they both did in Cache<Checkpoint>. Readers that need a
+    // family-specific field dynamic_cast, which is what the status endpoint
+    // already did.
+    SdxlCheckpointModel(ContentKey key, std::shared_ptr<const Checkpoint> ckpt)
         : HostOnlyModel(std::move(key)), ckpt_(std::move(ckpt)) {}
 
     // Materialised bag: unet + clip_l + clip_g + optional vae. Deliberately not
@@ -165,19 +169,23 @@ public:
         return ckpt_ ? ckpt_->bytes() : 0;
     }
 
-    [[nodiscard]] const std::shared_ptr<const SDXLCheckpoint>& checkpoint() const noexcept {
+    [[nodiscard]] const std::shared_ptr<const Checkpoint>& checkpoint() const noexcept {
         return ckpt_;
     }
     // The status endpoint's warm_baked reads THIS, not the key: a baked
     // variant's key stem collapses to the clean stem, so the sig is the only
     // thing that distinguishes them on the wire.
+    // SDXL only -- the field lives on SDXLCheckpoint, not the base. Empty for a
+    // non-SDXL master, which is what the status endpoint wants: it advertises
+    // SDXL warm_baked and skips everything else.
     [[nodiscard]] const std::string& baked_lora_sig() const noexcept {
         static const std::string kEmpty;
-        return ckpt_ ? ckpt_->baked_lora_sig : kEmpty;
+        auto* s = dynamic_cast<const SDXLCheckpoint*>(ckpt_.get());
+        return s ? s->baked_lora_sig : kEmpty;
     }
 
 private:
-    std::shared_ptr<const SDXLCheckpoint> ckpt_;
+    std::shared_ptr<const Checkpoint> ckpt_;
 };
 
 // Pooled replacement for `Cache<Checkpoint>::get_or_load`.
@@ -198,9 +206,29 @@ private:
 using SdxlCheckpointLoader =
     std::function<std::shared_ptr<const Checkpoint>(std::function<void()>)>;
 
-std::shared_ptr<const Checkpoint> load_sdxl_checkpoint_pooled(
+// Family-parameterised: SDXL checkpoints AND Anima's baked-DiT bags share this
+// store, exactly as they shared Cache<Checkpoint>. `family` decides which pool
+// the master is charged to, so an Anima bake can never be evicted by SDXL
+// traffic accounting.
+std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
+    ModelFamily                  family,
     const std::filesystem::path& base_path,
     const std::string&           bake_sig,
     const SdxlCheckpointLoader&  loader);
+
+// Presence check WITHOUT producing -- Anima's baked-DiT path asks "is the host
+// bag already there?" before deciding to re-capture from VRAM. Returns null on
+// a miss; never runs a loader and never takes a gate permit.
+std::shared_ptr<const Checkpoint> get_checkpoint_pooled_if_present(
+    ModelFamily                  family,
+    const std::filesystem::path& base_path,
+    const std::string&           bake_sig);
+
+inline std::shared_ptr<const Checkpoint> load_sdxl_checkpoint_pooled(
+    const std::filesystem::path& base_path,
+    const std::string&           bake_sig,
+    const SdxlCheckpointLoader&  loader) {
+    return load_checkpoint_pooled(ModelFamily::SDXL, base_path, bake_sig, loader);
+}
 
 }  // namespace foxburrow

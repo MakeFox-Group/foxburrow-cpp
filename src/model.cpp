@@ -34,6 +34,7 @@ std::string_view to_string(ModelSubkind k) {
         case ModelSubkind::Tagger:          return "tagger";
         case ModelSubkind::Bgremover:       return "bgremover";
         case ModelSubkind::Lora:            return "lora";
+        case ModelSubkind::Bake:            return "bake";
         case ModelSubkind::VaeOverride:     return "vae_override";
         default:                            return "unknown";
     }

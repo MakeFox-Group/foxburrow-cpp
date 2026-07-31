@@ -74,6 +74,12 @@ enum class ModelSubkind : std::uint8_t {
     Tagger         = 61,    // PILOT2 / JTP-3
     Bgremover      = 62,    // BiRefNet
     Lora           = 70,
+    // A checkpoint with a LoRA stack merged into its weights. It needs its own
+    // subkind so ModelType::of can reach ModelRole::Bake: without one a baked
+    // variant types as a plain checkpoint and silently loses the
+    // [type-<family>-bakes] evict_priority that expresses what Cache<T>'s
+    // `ephemeral=true` meant -- evict baked variants before clean bases.
+    Bake           = 71,
     // Standalone VAE override (shared across SDXL checkpoints)
     VaeOverride    = 80,
 };

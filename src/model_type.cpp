@@ -24,6 +24,12 @@ ModelType ModelType::of(ModelFamily family, ModelSubkind subkind) noexcept {
         case ModelSubkind::Lora:
             return {family, ModelRole::Lora};
 
+        // Baked variant: the family's base weights with a stack merged in. Its
+        // own role so it carries its own eviction priority (evict before the
+        // clean base) -- what Cache<T>'s `ephemeral` flag used to express.
+        case ModelSubkind::Bake:
+            return {family, ModelRole::Bake};
+
         // The standalone VAE override is shared across every checkpoint of its
         // family -- one file, many requesters. It gets its own type so it can
         // be given an eviction priority that reflects that, instead of being

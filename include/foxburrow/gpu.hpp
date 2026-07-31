@@ -221,6 +221,12 @@ public:
         std::unique_ptr<VRAMRegistry::ForeignAuxScope> inner_;
     };
 
+    // What eviction COULD free, without doing it. Used by feasibility probes.
+    VRAMRegistry::EvictionEstimate estimate_eviction(
+        std::size_t bytes_needed,
+        const std::unordered_set<VRAMRegistry::Token>& hard_active,
+        const std::unordered_set<VRAMRegistry::Token>& soft_active) const;
+
     VRAMRegistry::Token register_model(VRAMRegistry::Entry e);
     void        forget_model(VRAMRegistry::Token t);
     std::size_t pinned_workspace_bytes() const;

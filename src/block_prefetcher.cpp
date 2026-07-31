@@ -5,6 +5,7 @@
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/vram_registry.hpp"
+#include "foxburrow/gpus.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -123,14 +124,15 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& sample_block,
     // aware (Honest-Floor), so the old static 1536 MiB pad is no longer
     // load-bearing — default 512 MiB, tunable via [defaults] vram_prefetch_reserve_mib.
     const std::size_t kReserveBytes = foxburrow::vram_prefetch_reserve_bytes();
-    auto* reg = vram_registry_for(device_);
+    Gpu& card = Gpus::instance().card(device_.index());
+    const bool reg = card.has_ledger();
     // Prefetch into the DETERMINISTIC ledger free, not a cudaMemGetInfo poll:
     // available_bytes() already subtracts the in-flight stage's activation
     // reservation, so prefetched block weights land in room the forward isn't
     // about to claim. Falls back to a live read if the ledger is unconfigured.
     std::size_t free_b = 0;
-    if (reg && reg->available_bytes() != SIZE_MAX) {
-        free_b = reg->available_bytes();
+    if (reg && card.available_bytes() != SIZE_MAX) {
+        free_b = card.available_bytes();
     } else {
         std::size_t total_b = 0;
         c10::cuda::CUDAGuard g(device_);
@@ -160,7 +162,7 @@ void BlockPrefetcher::configure_lookahead(torch::nn::Module& sample_block,
                 // knowing what's actually evictable.
                 eviction_ms = (deficit / (1024.0 * 1024.0));
             } else {
-                auto est = reg->estimate_eviction(deficit, {}, {});
+                auto est = card.estimate_eviction(deficit, {}, {});
                 if (!est.sufficient) {
                     feasible = false;
                 } else {

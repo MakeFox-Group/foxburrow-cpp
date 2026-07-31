@@ -229,6 +229,15 @@ std::shared_mutex& Gpu::quiesce_mu() {
     return s_dummy;
 }
 
+VRAMRegistry::EvictionEstimate Gpu::estimate_eviction(
+    std::size_t bytes_needed,
+    const std::unordered_set<VRAMRegistry::Token>& hard_active,
+    const std::unordered_set<VRAMRegistry::Token>& soft_active) const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->estimate_eviction(bytes_needed, hard_active, soft_active)
+               : VRAMRegistry::EvictionEstimate{};
+}
+
 VRAMRegistry::Token Gpu::register_model(VRAMRegistry::Entry e) {
     auto* reg = vram_registry_for(device());
     return reg ? reg->register_entry(std::move(e)) : VRAMRegistry::kInvalidToken;

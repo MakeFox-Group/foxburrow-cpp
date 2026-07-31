@@ -85,7 +85,8 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     int tile_size = params.tile_size_override;
     if (tile_size == 0) {
         std::size_t budget = SIZE_MAX;
-        auto* reg = device.is_cuda() ? vram_registry_for(device) : nullptr;
+        Gpu& card = Gpus::instance().card(device.index());
+        const bool reg = device.is_cuda() && card.has_ledger();
         // EVICT-BEFORE-SIZE (Blocker 2): the old budget = (avail+evictable)*0.90
         // sized the first tile for a near-empty card, then allocated it on a FULL
         // card → first tile malloc failed → the pre-throw OOM observer fired
@@ -94,12 +95,12 @@ UpscaleResult run_upscale(const UpscaleParams& params,
         // then size the first tile against the room we now own.
         if (reg) {
             std::size_t evictable = 0;
-            for (const auto& e : reg->snapshot()) {
+            for (const auto& e : card.residency_snapshot()) {
                 if (e.pinned) continue;
                 if (e.token == slot.registry_token) continue;
                 evictable += e.bytes;
             }
-            const std::size_t avail0 = reg->available_bytes();
+            const std::size_t avail0 = card.available_bytes();
             if (avail0 == SIZE_MAX) {
                 budget = SIZE_MAX;   // ledger unconfigured → no tiling cap
             } else {
@@ -107,7 +108,7 @@ UpscaleResult run_upscale(const UpscaleParams& params,
                 std::unordered_set<VRAMRegistry::Token> keep;
                 if (slot.registry_token != VRAMRegistry::kInvalidToken)
                     keep.insert(slot.registry_token);
-                aux_resv = reg->reserve_aux(budget, keep);   // evicts now + holds the room
+                aux_resv = card.reserve_aux(budget, keep);   // evicts now + holds the room
             }
         } else if (device.is_cuda()) {
             // No registry (shouldn't happen on a configured worker) — last

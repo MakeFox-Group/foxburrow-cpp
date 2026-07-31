@@ -187,6 +187,41 @@ std::size_t Gpu::hard_teardown(const std::unordered_set<VRAMRegistry::Token>& ac
     return reg ? reg->hard_teardown(active) : 0;
 }
 
+VRAMRegistry::FragSample Gpu::sample_fragmentation() {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->sample_fragmentation() : VRAMRegistry::FragSample{};
+}
+
+void Gpu::log_breakdown(std::string_view label) {
+    if (auto* reg = vram_registry_for(device()))
+        reg->log_vram_breakdown(std::string(label));
+}
+
+int Gpu::inflight_stages() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->inflight() : 0;
+}
+
+int Gpu::foreign_aux_inflight() const {
+    auto* reg = vram_registry_for(device());
+    return reg ? reg->foreign_aux_inflight() : 0;
+}
+
+bool Gpu::teardown_interval_elapsed() const {
+    auto* reg = vram_registry_for(device());
+    return reg && reg->teardown_interval_elapsed();
+}
+
+void Gpu::record_nuke() {
+    if (auto* reg = vram_registry_for(device())) reg->record_nuke();
+}
+
+std::shared_mutex& Gpu::quiesce_mu() {
+    if (auto* reg = vram_registry_for(device())) return reg->frag_quiesce_mu();
+    static std::shared_mutex s_dummy;   // ledger-less card: nothing to quiesce
+    return s_dummy;
+}
+
 VRAMRegistry::Token Gpu::register_model(VRAMRegistry::Entry e) {
     auto* reg = vram_registry_for(device());
     return reg ? reg->register_entry(std::move(e)) : VRAMRegistry::kInvalidToken;

@@ -350,7 +350,7 @@ void GpuRunner::loop() {
             bool recovered = false;
             if (is_oom(e)) {
                 std::size_t freed = 0;
-                if (auto* reg = vram_registry_for(lane_.card().device())) {
+                if (lane_.card().has_ledger()) {
                     // Active-set fix (all four design verdicts flagged the old
                     // hard_teardown({})): protect THIS work's own model
                     // components so the teardown doesn't evict the very tensors
@@ -366,7 +366,7 @@ void GpuRunner::loop() {
                     else if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
                         cur = (*jp)->primary_model().label;
                     if (!cur.empty()) {
-                        for (const auto& s : reg->snapshot())
+                        for (const auto& s : lane_.card().residency_snapshot())
                             if (s.label == cur) keep.insert(s.token);
                     }
                     // WE ARE INSIDE A CATCH HANDLER. A throw from here is NOT
@@ -378,9 +378,9 @@ void GpuRunner::loop() {
                     // a sticky context reports itself. Recovery failing must degrade
                     // to "could not free anything", never to killing the daemon.
                     try {
-                        reg->log_vram_breakdown("OOM-pre-teardown");
-                        freed = reg->hard_teardown(keep);   // evict all-but-current + emptyCache
-                        reg->log_vram_breakdown("OOM-post-teardown");
+                        lane_.card().log_breakdown("OOM-pre-teardown");
+                        freed = lane_.card().hard_teardown(keep);   // evict all-but-current + emptyCache
+                        lane_.card().log_breakdown("OOM-post-teardown");
                     } catch (const std::exception& te) {
                         spdlog::error("[gpu-{}] OOM teardown itself failed (device may be "
                                       "in a sticky error state): {}", lane_.index(), te.what());
@@ -565,8 +565,8 @@ void GpuRunner::loop() {
         // and only RECOMMENDS a full teardown when a real contiguity wall survives
         // that cheap path. We cache the ratio for the scheduler's placement signal
         // and, if a teardown is recommended, escalate under hard safety gates.
-        if (auto* reg = vram_registry_for(lane_.card().device())) {
-            const auto fs = reg->sample_fragmentation();
+        if (lane_.card().has_ledger()) {
+            const auto fs = lane_.card().sample_fragmentation();
             lane_.card().set_frag_ratio(fs.ratio_default);
             if (fs.defrag_recommended) {
                 // UAF-safe escalation. Take the quiesce lock EXCLUSIVELY (try) so
@@ -575,11 +575,11 @@ void GpuRunner::loop() {
                 // cross-GPU aux gate via inflight_) and zero foreign aux (tagger);
                 // honor the per-card anti-thrash interval. A contended boundary
                 // just defers the non-urgent teardown to the next one.
-                std::unique_lock<std::shared_mutex> ql(reg->frag_quiesce_mu(),
+                std::unique_lock<std::shared_mutex> ql(lane_.card().quiesce_mu(),
                                                        std::try_to_lock);
-                if (ql.owns_lock() && reg->inflight() == 0
-                    && reg->foreign_aux_inflight() == 0
-                    && reg->teardown_interval_elapsed()) {
+                if (ql.owns_lock() && lane_.card().inflight_stages() == 0
+                    && lane_.card().foreign_aux_inflight() == 0
+                    && lane_.card().teardown_interval_elapsed()) {
                     // Keep THIS work's own model resident so the teardown never
                     // forces a PCIe reload of the in-flight job's weights (the same
                     // label-derived keep set the never-OOM backstop above uses).
@@ -590,7 +590,7 @@ void GpuRunner::loop() {
                     else if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
                         cur = (*jp)->primary_model().label;
                     if (!cur.empty())
-                        for (const auto& s : reg->snapshot())
+                        for (const auto& s : lane_.card().residency_snapshot())
                             if (s.label == cur) keep.insert(s.token);
                     // Take the card OUT of placement for the teardown (healthy
                     // transient — NOT go_offline, which is a fault). The scheduler
@@ -602,7 +602,7 @@ void GpuRunner::loop() {
                     lane_.card().set_defragging(true);
                     std::size_t freed = 0;
                     try {
-                        freed = reg->hard_teardown(keep);
+                        freed = lane_.card().hard_teardown(keep);
                     } catch (const std::exception& e) {
                         spdlog::error("[gpu-{}] defrag teardown threw: {}",
                                       lane_.index(), e.what());
@@ -610,7 +610,7 @@ void GpuRunner::loop() {
                         spdlog::error("[gpu-{}] defrag teardown threw (unknown)",
                                       lane_.index());
                     }
-                    reg->record_nuke();
+                    lane_.card().record_nuke();
                     lane_.card().set_defragging(false);
                     spdlog::warn("[gpu-{}] defrag teardown — card was taken offline, "
                                  "returned {:.0f} MiB to the driver, back online; "

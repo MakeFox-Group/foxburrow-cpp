@@ -190,6 +190,22 @@ public:
     std::size_t recover_one_oom(const std::unordered_set<VRAMRegistry::Token>& active);
     bool        has_evictable(const std::unordered_set<VRAMRegistry::Token>& active) const;
     std::size_t hard_teardown(const std::unordered_set<VRAMRegistry::Token>& active);
+    VRAMRegistry::FragSample sample_fragmentation();
+    void log_breakdown(std::string_view label);
+    // Held EXCLUSIVELY around a defrag teardown so no foreign forward (tagger on
+    // the asio pool, http_server) is mid-flight. On a ledger-less card this
+    // returns a process-wide dummy: there is nothing to quiesce, and handing
+    // back a null reference would be worse than a mutex nobody contends.
+    std::shared_mutex& quiesce_mu();
+    // Stages currently holding a reservation on this card. A defrag teardown
+    // requires this to be 0.
+    int inflight_stages() const;
+    // Off-ledger consumers (tagger forward, cross-GPU ESRGAN/VAE) currently
+    // allocating on this card. Also must be 0 before a teardown.
+    int foreign_aux_inflight() const;
+    // Rate-limit on defrag teardowns; false means one ran too recently.
+    bool teardown_interval_elapsed() const;
+    void record_nuke();   // stamp a teardown, arming the interval above
 
     VRAMRegistry::Token register_model(VRAMRegistry::Entry e);
     void        forget_model(VRAMRegistry::Token t);

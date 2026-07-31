@@ -33,7 +33,7 @@
 #include "foxburrow/model_base.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 namespace foxburrow {
 

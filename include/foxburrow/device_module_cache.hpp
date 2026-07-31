@@ -41,7 +41,7 @@
 
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/gpus.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>

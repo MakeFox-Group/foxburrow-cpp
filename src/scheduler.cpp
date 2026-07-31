@@ -8,7 +8,7 @@
 #include "foxburrow/broker.hpp"   // spec §7.9 keeper-lease protection
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/pcie_topology.hpp"   // §7.6.3 GPU → switch resolution
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/work_queue.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>

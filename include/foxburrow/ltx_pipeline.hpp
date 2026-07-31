@@ -25,7 +25,7 @@
 #include "foxburrow/ltx_vae.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/model_family.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/pipeline.hpp"
 
 #include <torch/torch.h>

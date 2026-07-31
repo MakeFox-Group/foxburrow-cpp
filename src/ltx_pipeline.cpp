@@ -7,7 +7,7 @@
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/nvfp4_native.hpp"   // has_nvfp4_tensorcores — packed-vs-dequant residency
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / LoraBakeScope — per-component LOAD_* timing rows
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include <unordered_set>
 #include "foxburrow/component_model.hpp"

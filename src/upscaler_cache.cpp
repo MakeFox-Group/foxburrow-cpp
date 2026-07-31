@@ -2,7 +2,7 @@
 
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/realesrgan.hpp"

@@ -7,7 +7,7 @@
 #include "foxburrow/module_load.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/stage_bus.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>

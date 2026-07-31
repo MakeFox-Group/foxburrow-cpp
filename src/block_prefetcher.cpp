@@ -4,7 +4,7 @@
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/pinned_staging.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/gpus.hpp"
 
 #include <ATen/cuda/CUDAContext.h>

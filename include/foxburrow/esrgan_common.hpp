@@ -2,7 +2,7 @@
 
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/upscaler_cache.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include <torch/torch.h>
 

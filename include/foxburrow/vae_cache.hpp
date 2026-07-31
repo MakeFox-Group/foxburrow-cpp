@@ -18,7 +18,7 @@
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/vae.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include "foxburrow/state_dict_loader.hpp"   // LoadStats
 

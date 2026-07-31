@@ -74,7 +74,7 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
 
     DeviceCopy copy(model, module_bytes);
     if (g.has_ledger()) {
-        VRAMRegistry::Entry re;
+        ledger::Entry re;
         re.family         = "sdxl";
         re.subkind        = subkind_;
         re.label          = label_;
@@ -216,7 +216,7 @@ DeviceCopy UnetModel::materialise(Gpu& g)
 
     DeviceCopy copy(model, measured);
     if (g.has_ledger()) {
-        VRAMRegistry::Entry re;
+        ledger::Entry re;
         re.family         = "sdxl";
         re.subkind        = "unet";
         re.label          = label_;

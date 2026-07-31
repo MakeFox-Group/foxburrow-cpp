@@ -153,7 +153,7 @@ protected:
 
         DeviceCopy copy(model, module_bytes);
         if (g.has_ledger()) {
-            VRAMRegistry::Entry re;
+            ledger::Entry re;
             re.family  = "vae";
             re.subkind = subkind_;
             re.label   = label_;

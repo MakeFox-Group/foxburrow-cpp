@@ -212,7 +212,7 @@ const std::vector<int>& candidate_tile_sizes() {
 // evict-able list, sorted cheapest-first (so we pick the lowest-cost
 // evictions when we need to free space).
 struct EvictCandidate {
-    VRAMRegistry::Token token;
+    ledger::Token token;
     std::size_t          bytes;
     double               reload_ms;
     std::string          label;   // for logging
@@ -249,7 +249,7 @@ bool is_hot_component(const std::string& family, const std::string& subkind) {
 
 std::vector<EvictCandidate> gather_evict_candidates(
     const Gpu& card,
-    const std::unordered_set<VRAMRegistry::Token>& active_tokens)
+    const std::unordered_set<ledger::Token>& active_tokens)
 {
     std::vector<EvictCandidate> out;
     auto snap = card.residency_snapshot();
@@ -283,7 +283,7 @@ VAETileChoice pick_generic(
     int                 out_h,
     int                 out_w,
     int                 requested_tile_batch,
-    const std::unordered_set<VRAMRegistry::Token>& active_tokens,
+    const std::unordered_set<ledger::Token>& active_tokens,
     PeakFn&&            peak_fn,
     TimeFn&&            time_fn,
     const char*         op_label,
@@ -311,7 +311,7 @@ VAETileChoice pick_generic(
         double      decode_ms;
         // Cost: decode time PLUS reload-on-next of components we'd evict.
         double      total_cost_ms;
-        std::vector<VRAMRegistry::Token> evict_tokens;
+        std::vector<ledger::Token> evict_tokens;
         double      evict_reload_ms;
     };
     std::vector<Option> options;
@@ -350,7 +350,7 @@ VAETileChoice pick_generic(
             // Find minimum eviction bytes needed to make this fit.
             // Walk the cheapest-first eviction list.
             std::size_t cum_freed = 0;
-            std::vector<VRAMRegistry::Token> cum_evict;
+            std::vector<ledger::Token> cum_evict;
             double      cum_reload_ms = 0.0;
             std::size_t needed = (peak + peak / 10);   // 10% margin
             std::size_t evict_bytes_required = 0;
@@ -437,7 +437,7 @@ VAETileChoice pick_vae_tile_decode(
     int                 output_h,
     int                 output_w,
     int                 requested_tile_batch,
-    const std::unordered_set<VRAMRegistry::Token>& active_tokens,
+    const std::unordered_set<ledger::Token>& active_tokens,
     int                 max_tile_latent,
     bool                allow_whole_frame)
 {
@@ -453,7 +453,7 @@ VAETileChoice pick_vae_tile_encode(
     int                 input_h,
     int                 input_w,
     int                 requested_tile_batch,
-    const std::unordered_set<VRAMRegistry::Token>& active_tokens,
+    const std::unordered_set<ledger::Token>& active_tokens,
     int                 max_tile_latent,
     bool                allow_whole_frame)
 {

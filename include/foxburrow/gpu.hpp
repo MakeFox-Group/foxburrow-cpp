@@ -169,7 +169,7 @@ public:
     // Residency list for this card, warmth-ordered. ≡ the old
     // vram_registry_for(dev)->snapshot(); /vram and the placement scorer both
     // read it.
-    std::vector<VRAMRegistry::EntrySnapshot> residency_snapshot() const;
+    std::vector<ledger::EntrySnapshot> residency_snapshot() const;
     void        reclaim_pool_if_tight(std::size_t need);
     // Per-card measured stage activation peaks. Null only on a ledger-less
     // card, which is why callers still have to check.
@@ -181,16 +181,16 @@ public:
     // actually freed -- MEASURED, never predicted, because a shared payload's
     // last holder is the only release that yields anything.
     std::size_t evict_for(std::size_t bytes_needed,
-                          const std::unordered_set<VRAMRegistry::Token>& hard_active,
-                          const std::unordered_set<VRAMRegistry::Token>& soft_active = {},
+                          const std::unordered_set<ledger::Token>& hard_active,
+                          const std::unordered_set<ledger::Token>& soft_active = {},
                           bool allow_soft = true);
     // OOM recovery ladder. recover_one_oom returning 0 is CORRECT when
     // everything resident is pinned by the running stage -- it means "nothing
     // eligible", not "this tier is dead weight".
-    std::size_t recover_one_oom(const std::unordered_set<VRAMRegistry::Token>& active);
-    bool        has_evictable(const std::unordered_set<VRAMRegistry::Token>& active) const;
-    std::size_t hard_teardown(const std::unordered_set<VRAMRegistry::Token>& active);
-    VRAMRegistry::FragSample sample_fragmentation();
+    std::size_t recover_one_oom(const std::unordered_set<ledger::Token>& active);
+    bool        has_evictable(const std::unordered_set<ledger::Token>& active) const;
+    std::size_t hard_teardown(const std::unordered_set<ledger::Token>& active);
+    ledger::FragSample sample_fragmentation();
     void log_breakdown(std::string_view label);
     // Held EXCLUSIVELY around a defrag teardown so no foreign forward (tagger on
     // the asio pool, http_server) is mid-flight. On a ledger-less card this
@@ -222,13 +222,13 @@ public:
     };
 
     // What eviction COULD free, without doing it. Used by feasibility probes.
-    VRAMRegistry::EvictionEstimate estimate_eviction(
+    ledger::EvictionEstimate estimate_eviction(
         std::size_t bytes_needed,
-        const std::unordered_set<VRAMRegistry::Token>& hard_active,
-        const std::unordered_set<VRAMRegistry::Token>& soft_active) const;
+        const std::unordered_set<ledger::Token>& hard_active,
+        const std::unordered_set<ledger::Token>& soft_active) const;
 
-    VRAMRegistry::Token register_model(VRAMRegistry::Entry e);
-    void        forget_model(VRAMRegistry::Token t);
+    ledger::Token register_model(ledger::Entry e);
+    void        forget_model(ledger::Token t);
     std::size_t pinned_workspace_bytes() const;
     // Tagger/VLM workspace the ledger must treat as permanently spoken for.
     void        reserve_pinned_workspace(std::size_t bytes);
@@ -236,9 +236,9 @@ public:
     std::size_t ledger_total_vram() const;   // registry's cudaMemGetInfo total,
                                              // 0 on query failure -- NOT the same
                                              // as total_vram_bytes()'s device prop
-    void        touch_model(VRAMRegistry::Token t);
-    void        pin_model(VRAMRegistry::Token t, bool pinned);
-    std::size_t unload_model(VRAMRegistry::Token t);
+    void        touch_model(ledger::Token t);
+    void        pin_model(ledger::Token t, bool pinned);
+    std::size_t unload_model(ledger::Token t);
 
     // ------- admission (step 4) -------
     //
@@ -258,9 +258,9 @@ public:
 
     [[nodiscard]] Hold reserve(
         std::size_t room_needed, std::size_t transient_bytes,
-        const std::unordered_set<VRAMRegistry::Token>& keep_hard,
-        const std::unordered_set<VRAMRegistry::Token>& keep_soft,
-        const std::vector<VRAMRegistry::Token>& stage_pins);
+        const std::unordered_set<ledger::Token>& keep_hard,
+        const std::unordered_set<ledger::Token>& keep_soft,
+        const std::vector<ledger::Token>& stage_pins);
 
     // A Hold that owns ONLY pins, no bytes -- for families whose byte
     // accounting is done by evict_for() rather than by admission. Acquires
@@ -268,12 +268,12 @@ public:
     // before rethrowing (boolean pins are idempotent, so the blanket release
     // is correct for the not-yet-pinned tail). One implementation, because
     // Anima and Wan had begun to grow their own copies of it.
-    [[nodiscard]] Hold pin_hold(const std::unordered_set<VRAMRegistry::Token>& tokens);
+    [[nodiscard]] Hold pin_hold(const std::unordered_set<ledger::Token>& tokens);
 
     // Off-ledger consumers (cross-GPU ESRGAN / VAE, tagger) that need bytes
     // without going through stage admission.
     [[nodiscard]] Hold reserve_aux(std::size_t bytes,
-                                   const std::unordered_set<VRAMRegistry::Token>& keep);
+                                   const std::unordered_set<ledger::Token>& keep);
 
     // Tri-state variant. Rejected is STRUCTURAL (the caller throws
     // AdmissionRejected and the job reroutes); Deferred is transient
@@ -281,9 +281,9 @@ public:
     // vocabulary that 950412a and 5356a88 both consume.
     [[nodiscard]] AdmissionResult try_reserve(
         std::size_t room_needed, std::size_t transient_bytes,
-        const std::unordered_set<VRAMRegistry::Token>& keep_hard,
-        const std::unordered_set<VRAMRegistry::Token>& keep_soft,
-        const std::vector<VRAMRegistry::Token>& stage_pins,
+        const std::unordered_set<ledger::Token>& keep_hard,
+        const std::unordered_set<ledger::Token>& keep_soft,
+        const std::vector<ledger::Token>& stage_pins,
         std::size_t unloaded_keep_bytes, bool last_resort, unsigned defer_count);
 
     // ------- NUMA -------

@@ -29,7 +29,7 @@
 //
 // Usage:
 //
-//   const auto active = std::unordered_set<VRAMRegistry::Token>{unet_token};
+//   const auto active = std::unordered_set<ledger::Token>{unet_token};
 //   auto result = with_oom_recovery(device, registry, active, [&]{
 //       return unet->forward(x, t, ctx);
 //   });
@@ -112,7 +112,7 @@ inline std::size_t drop_all_pipelines(torch::Device device, int logical_lane = -
 template <typename F>
 auto with_oom_recovery(torch::Device device,
                        Gpu& card,
-                       const std::unordered_set<VRAMRegistry::Token>& active,
+                       const std::unordered_set<ledger::Token>& active,
                        F&& body,
                        bool allow_eviction = true) -> decltype(body())
 {

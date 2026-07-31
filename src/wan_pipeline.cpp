@@ -279,7 +279,7 @@ constexpr std::size_t kWanChurnFloorBytes = 1024ull * kWanMiB;
 // dropped mid-forward by an off-ledger consumer. Caller must hold it.
 [[nodiscard]] VRAMReservation wan_ensure_stage_vram(
                            torch::Device dev, std::size_t need,
-                           const std::unordered_set<VRAMRegistry::Token>& active,
+                           const std::unordered_set<ledger::Token>& active,
                            const char* stage) {
     if (need == 0) return {};
     Gpu& card = Gpus::instance().card(dev.index());
@@ -373,16 +373,16 @@ struct WanPipeline::Impl {
     Bundle             bundle;
 
     UmT5Encoder         umt5{nullptr};
-    VRAMRegistry::Token umt5_token = VRAMRegistry::kInvalidToken;
+    ledger::Token umt5_token = ledger::kInvalidToken;
     bool                umt5_ready = false;
 
     WanDiT              dit{nullptr};
-    VRAMRegistry::Token dit_token = VRAMRegistry::kInvalidToken;
+    ledger::Token dit_token = ledger::kInvalidToken;
     std::string         dit_lora_sig;
     bool                dit_ready = false;
 
     WanVAE              vae{nullptr};
-    VRAMRegistry::Token vae_token = VRAMRegistry::kInvalidToken;
+    ledger::Token vae_token = ledger::kInvalidToken;
     bool                vae_ready = false;
 
     Impl(torch::Device d, c10::ScalarType dt, const T5Tokenizer& t)
@@ -531,7 +531,7 @@ UmT5Encoder& WanPipeline::load_umt5() {
 }
 void WanPipeline::unload_umt5() {
     impl_->umt5 = UmT5Encoder{nullptr};
-    impl_->umt5_token = VRAMRegistry::kInvalidToken;
+    impl_->umt5_token = ledger::kInvalidToken;
     impl_->umt5_ready = false;
 }
 bool WanPipeline::umt5_loaded() const { return impl_->umt5_ready; }
@@ -599,7 +599,7 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
 }
 void WanPipeline::unload_dit() {
     impl_->dit = WanDiT{nullptr};
-    impl_->dit_token = VRAMRegistry::kInvalidToken;
+    impl_->dit_token = ledger::kInvalidToken;
     impl_->dit_lora_sig.clear();
     impl_->dit_ready = false;
 }
@@ -632,7 +632,7 @@ WanVAE& WanPipeline::load_vae() {
 }
 void WanPipeline::unload_vae() {
     impl_->vae = WanVAE{nullptr};
-    impl_->vae_token = VRAMRegistry::kInvalidToken;
+    impl_->vae_token = ledger::kInvalidToken;
     impl_->vae_ready = false;
 }
 bool WanPipeline::vae_loaded() const { return impl_->vae_ready; }
@@ -655,7 +655,7 @@ WanPipeline::TextCond WanPipeline::stage_text_encode(const GenerateParams& req) 
                           vram_coeff::kWanUmT5Bytes + 512ull * kWanMiB,
                           {}, "text_encode");
     auto& enc = load_umt5();
-    const std::unordered_set<VRAMRegistry::Token> active{impl_->umt5_token};
+    const std::unordered_set<ledger::Token> active{impl_->umt5_token};
     stage_hold = wan_ensure_stage_vram(impl_->device, 512ull * kWanMiB, active, "text_encode");
 
     const int64_t text_len = UmT5Config{}.text_len;
@@ -699,7 +699,7 @@ torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
                           impl_->device, vram_coeff::kWanVaeBytes + act,
                           {}, "image_encode");
     auto& vae = load_vae();
-    const std::unordered_set<VRAMRegistry::Token> active{impl_->vae_token};
+    const std::unordered_set<ledger::Token> active{impl_->vae_token};
     stage_hold = wan_ensure_stage_vram(impl_->device, act, active, "image_encode");
 
     auto img = wan_decode_init_image(req.init_image, g.width, g.height);
@@ -763,7 +763,7 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     VRAMReservation stage_hold =
         wan_ensure_stage_vram(impl_->device, weights + act, {}, "dit_sample");
     auto& dit = load_dit(req);
-    const std::unordered_set<VRAMRegistry::Token> active{impl_->dit_token};
+    const std::unordered_set<ledger::Token> active{impl_->dit_token};
     stage_hold = wan_ensure_stage_vram(impl_->device, act, active, "dit_sample");
 
     // THE DiT IS THE SOLE AUTHORITY ON DTYPE, and it must cast everything it is
@@ -892,7 +892,7 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
                           impl_->device, vram_coeff::kWanVaeBytes + floor_act,
                           {}, "vae_decode");
     auto& vae = load_vae();
-    const std::unordered_set<VRAMRegistry::Token> active{impl_->vae_token};
+    const std::unordered_set<ledger::Token> active{impl_->vae_token};
 
     // Now pick the tiling against the VRAM that is genuinely free with the VAE
     // resident, and reserve exactly that. choose_tiling PREDICTS; it never

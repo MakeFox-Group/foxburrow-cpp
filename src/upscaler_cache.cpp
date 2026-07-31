@@ -58,7 +58,7 @@ protected:
         // stamp the token onto the copy -- that is what the callers' keep-sets
         // read. Residency is per-card, so the token belongs to the copy.
         if (g.has_ledger()) {
-            VRAMRegistry::Entry re;
+            ledger::Entry re;
             re.family  = "upscaler";
             re.subkind = "rrdbnet";
             re.label   = label_;

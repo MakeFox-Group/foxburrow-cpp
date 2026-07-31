@@ -149,7 +149,7 @@ void ComponentManager::set_vae_override(std::shared_ptr<SafetensorsFile> vae) {
     // may still want it (multiple SDXL checkpoints can share an override
     // VAE file). The cache's LRU evictor handles cleanup.
     vae_override_ = std::move(vae);
-    tok_vae_ = VRAMRegistry::kInvalidToken;
+    tok_vae_ = ledger::kInvalidToken;
     real_sizes_[static_cast<std::size_t>(ComponentKind::VAE)] = 0;
 }
 
@@ -158,8 +158,8 @@ void ComponentManager::set_label(std::string label) {
 }
 
 bool ComponentManager::any_component_pinned() {
-    auto p = [this](VRAMRegistry::Token t) {
-        return t != VRAMRegistry::kInvalidToken && registry_->is_pinned(t);
+    auto p = [this](ledger::Token t) {
+        return t != ledger::kInvalidToken && registry_->is_pinned(t);
     };
     return p(tok_clip_l_) || p(tok_clip_g_) || p(tok_unet_)
         || p(tok_vae_)    || p(tok_lora_);
@@ -170,7 +170,7 @@ void ComponentManager::invalidate_loaded() {
     if (clip_l_loaded_) unload_clip_l();
     if (clip_g_loaded_) unload_clip_g();
     if (unet_loaded_)   unload_unet();
-    if (tok_vae_ != VRAMRegistry::kInvalidToken) unload_vae();
+    if (tok_vae_ != ledger::kInvalidToken) unload_vae();
     if (device_.is_cuda()) {
         c10::cuda::CUDAGuard guard(device_);
         c10::cuda::CUDACachingAllocator::emptyCache();
@@ -187,9 +187,9 @@ void ComponentManager::clear_loras_all() {
     if (clip_l_loaded_) foxburrow::clear_loras(*clip_l_);
     if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
     if (unet_loaded_)   foxburrow::clear_loras(*unet_);
-    if (tok_lora_ != VRAMRegistry::kInvalidToken) {
+    if (tok_lora_ != ledger::kInvalidToken) {
         registry_->forget(tok_lora_);
-        tok_lora_ = VRAMRegistry::kInvalidToken;
+        tok_lora_ = ledger::kInvalidToken;
     }
     lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
 }
@@ -198,10 +198,10 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
     lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
     const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
 
-    if (tok_lora_ != VRAMRegistry::kInvalidToken) {
+    if (tok_lora_ != ledger::kInvalidToken) {
         if (total == 0) {                    // nothing attached anywhere
             registry_->forget(tok_lora_);
-            tok_lora_ = VRAMRegistry::kInvalidToken;
+            tok_lora_ = ledger::kInvalidToken;
             return;
         }
         // RESIZE IN PLACE — never forget+re-register a live entry here.
@@ -217,10 +217,10 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
         // remaining sampler step would silently run on a CLEAN UNet and the
         // job would report success with the LoRA missing from the output.
         if (registry_->set_bytes(tok_lora_, total)) return;
-        tok_lora_ = VRAMRegistry::kInvalidToken;   // evicted under us → re-register
+        tok_lora_ = ledger::kInvalidToken;   // evicted under us → re-register
     }
     if (total == 0) return;   // nothing attached anywhere → no entry
-    VRAMRegistry::Entry e;
+    ledger::Entry e;
     e.family         = "lora";
     e.subkind        = "at_output";
     e.label          = label_;     // the checkpoint these LoRAs decorate
@@ -239,7 +239,7 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
         if (clip_l_loaded_) foxburrow::clear_loras(*clip_l_);
         if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
         if (unet_loaded_)   foxburrow::clear_loras(*unet_);
-        tok_lora_ = VRAMRegistry::kInvalidToken;
+        tok_lora_ = ledger::kInvalidToken;
         // Factors are gone from every component; a later apply starts fresh.
         lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
         return true;
@@ -248,15 +248,15 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
 }
 
 template <typename LoadFn, typename UnloadFn, typename ModuleSizeFn>
-VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
+ledger::Token ComponentManager::register_load(const char* subkind,
                                                     LoadFn&& load_fn,
                                                     UnloadFn&& unload_fn,
                                                     ModuleSizeFn&& module_size_fn)
 {
     const auto before = allocated_bytes_on(device_);
-    std::unordered_set<VRAMRegistry::Token> active;
-    auto add = [&](VRAMRegistry::Token t) {
-        if (t != VRAMRegistry::kInvalidToken) active.insert(t);
+    std::unordered_set<ledger::Token> active;
+    auto add = [&](ledger::Token t) {
+        if (t != ledger::kInvalidToken) active.insert(t);
     };
     add(tok_clip_l_); add(tok_clip_g_); add(tok_unet_); add(tok_vae_);
     // tok_lora_ too: evicting the at-output factors while loading a sibling
@@ -306,7 +306,7 @@ VRAMRegistry::Token ComponentManager::register_load(const char* subkind,
         }
     }
 
-    VRAMRegistry::Entry e;
+    ledger::Entry e;
     e.family  = "sdxl";
     e.subkind = subkind;
     e.label   = label_;
@@ -532,7 +532,7 @@ void ComponentManager::unload_clip_l() {
     const auto tok = tok_clip_l_;
     clip_l_        = CLIPLEncoder(nullptr);
     clip_l_loaded_ = false;
-    tok_clip_l_    = VRAMRegistry::kInvalidToken;
+    tok_clip_l_    = ledger::kInvalidToken;
     if (tok) registry_->unload(tok);
 }
 void ComponentManager::unload_clip_g() {
@@ -540,7 +540,7 @@ void ComponentManager::unload_clip_g() {
     const auto tok = tok_clip_g_;
     clip_g_        = CLIPGEncoder(nullptr);
     clip_g_loaded_ = false;
-    tok_clip_g_    = VRAMRegistry::kInvalidToken;
+    tok_clip_g_    = ledger::kInvalidToken;
     if (tok) registry_->unload(tok);
 }
 void ComponentManager::unload_unet() {
@@ -559,7 +559,7 @@ void ComponentManager::unload_vae() {
     } else if (sdxl_ckpt_ && sdxl_ckpt_->vae.has_value()) {
         global_vae_cache().drop(&sdxl_ckpt_->vae.value(), "embedded", device_);
     }
-    tok_vae_ = VRAMRegistry::kInvalidToken;
+    tok_vae_ = ledger::kInvalidToken;
 }
 
 std::size_t ComponentManager::free_vram() const {
@@ -641,9 +641,9 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     // via its eviction hook.) Tokens are monotonic and never recycled, so a missing entry means
     // definitively gone. One re-sync here heals every downstream consumer consistently, and
     // mirrors the lazy validation bytes_of() already does against its snapshot.
-    if (tok_vae_ != VRAMRegistry::kInvalidToken && registry_
+    if (tok_vae_ != ledger::kInvalidToken && registry_
         && !registry_->is_resident(tok_vae_)) {
-        tok_vae_ = VRAMRegistry::kInvalidToken;
+        tok_vae_ = ledger::kInvalidToken;
     }
 
     // Components in `keep` that are NOT YET LOADED need cleared room NOW —
@@ -651,9 +651,9 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     // loaded keep components are tracked by the registry (resident_bytes_), so
     // the ledger's available_bytes() already accounts for them; don't add them.
     std::size_t unloaded_keep_bytes = 0;
-    auto bytes_if_unloaded = [&](ComponentKind k, VRAMRegistry::Token t) {
+    auto bytes_if_unloaded = [&](ComponentKind k, ledger::Token t) {
         if (keep.count(k) == 0) return;
-        if (t != VRAMRegistry::kInvalidToken) return;   // already resident
+        if (t != ledger::kInvalidToken) return;   // already resident
         unloaded_keep_bytes += real_size_for(k);
     };
     bytes_if_unloaded(ComponentKind::CLIP_L, tok_clip_l_);
@@ -666,13 +666,13 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     //   soft_active = OTHER LOADED same-model components — evict only after
     //                 all stale (other-model) entries are exhausted.
     // Other models' components are neither set → evicted first.
-    std::unordered_set<VRAMRegistry::Token> hard_active;
-    std::unordered_set<VRAMRegistry::Token> soft_active;
-    auto add_hard = [&](ComponentKind k, VRAMRegistry::Token t) {
-        if (keep.count(k) && t != VRAMRegistry::kInvalidToken) hard_active.insert(t);
+    std::unordered_set<ledger::Token> hard_active;
+    std::unordered_set<ledger::Token> soft_active;
+    auto add_hard = [&](ComponentKind k, ledger::Token t) {
+        if (keep.count(k) && t != ledger::kInvalidToken) hard_active.insert(t);
     };
-    auto add_soft = [&](ComponentKind k, VRAMRegistry::Token t) {
-        if (!keep.count(k) && t != VRAMRegistry::kInvalidToken) soft_active.insert(t);
+    auto add_soft = [&](ComponentKind k, ledger::Token t) {
+        if (!keep.count(k) && t != ledger::kInvalidToken) soft_active.insert(t);
     };
     add_hard(ComponentKind::CLIP_L, tok_clip_l_);
     add_hard(ComponentKind::CLIP_G, tok_clip_g_);
@@ -718,9 +718,9 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     // The pins are released by the returned reservation's RAII (VRAMReservation::
     // release -> pin(false)) when the stage finishes; on a non-admit, immediately.
     // (UNet/LoRA tokens start unpinned + one task per GPU, so the boolean pin is balanced.)
-    std::vector<VRAMRegistry::Token> stage_pins;
+    std::vector<ledger::Token> stage_pins;
     for (auto t : hard_active) stage_pins.push_back(t);
-    if (tok_lora_ != VRAMRegistry::kInvalidToken) stage_pins.push_back(tok_lora_);
+    if (tok_lora_ != ledger::kInvalidToken) stage_pins.push_back(tok_lora_);
 
     // Exception-safe pin window. admit_activation() runs a wide CUDA path (reserve_for → per-victim
     // unload hooks → CUDACachingAllocator::emptyCache / cudaMemGetInfo) that can raise a NON-OOM
@@ -776,8 +776,8 @@ std::size_t ComponentManager::available_for_activations(
     // `bytes` (constant across these calls within one ensure), so a single
     // snapshot is byte-identical to four.
     const auto reg_snap = registry_->snapshot();
-    auto bytes_of = [&](ComponentKind k, VRAMRegistry::Token t) -> std::size_t {
-        if (t != VRAMRegistry::kInvalidToken) {
+    auto bytes_of = [&](ComponentKind k, ledger::Token t) -> std::size_t {
+        if (t != ledger::kInvalidToken) {
             // Loaded — its measured bytes are in the registry entry.
             for (const auto& e : reg_snap) {
                 if (e.token == t) return e.bytes;

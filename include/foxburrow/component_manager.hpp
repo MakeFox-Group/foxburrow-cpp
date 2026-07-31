@@ -243,7 +243,7 @@ public:
     // VAE residency is tracked by the global VAECache + VRAMRegistry, not
     // by this CM. has_vae() reflects whether we've SEEN a load through
     // this CM (i.e. tok_vae_ was last assigned to a still-valid token).
-    bool has_vae()    const { return tok_vae_ != VRAMRegistry::kInvalidToken; }
+    bool has_vae()    const { return tok_vae_ != ledger::kInvalidToken; }
 
     bool detected_v_prediction() const { return v_pred_detected_; }
     bool detected_ztsnr() const { return ztsnr_detected_; }
@@ -254,17 +254,17 @@ public:
     // Per-component VRAMRegistry tokens — exposed so callers can build the
     // "active" set for OOM-recovery / ensure_vram_for_stage. 0 means
     // "component not loaded / not registered".
-    VRAMRegistry::Token token_clip_l() const { return tok_clip_l_; }
-    VRAMRegistry::Token token_clip_g() const { return tok_clip_g_; }
-    VRAMRegistry::Token token_unet()   const { return tok_unet_; }
-    VRAMRegistry::Token token_vae()    const { return tok_vae_; }
+    ledger::Token token_clip_l() const { return tok_clip_l_; }
+    ledger::Token token_clip_g() const { return tok_clip_g_; }
+    ledger::Token token_unet()   const { return tok_unet_; }
+    ledger::Token token_vae()    const { return tok_vae_; }
     // The at-output LoRA factor entry. Include this in the `active` set of any
     // with_oom_recovery around a forward that depends on the factors: OOM
     // recovery skips only pinned+active entries, and this entry's low
     // evict_priority (0.10) makes it the first victim otherwise. Evicting it
     // strips the factors from the live modules, so the retry would complete
     // successfully with the LoRA silently absent from the output.
-    VRAMRegistry::Token token_lora()   const { return tok_lora_; }
+    ledger::Token token_lora()   const { return tok_lora_; }
 
     // True if any of this manager's loaded components is currently pinned (an
     // in-flight stage holds it). Lets the dispatcher decide whether an idle
@@ -306,7 +306,7 @@ private:
     // load — used as a floor since cudaMemGetInfo deltas can underreport
     // under concurrent allocator activity.
     template <typename LoadFn, typename UnloadFn, typename ModuleSizeFn>
-    VRAMRegistry::Token register_load(const char* subkind,
+    ledger::Token register_load(const char* subkind,
                                       LoadFn&& load_fn,
                                       UnloadFn&& unload_fn,
                                       ModuleSizeFn&& module_size_fn);
@@ -353,11 +353,11 @@ private:
     bool clip_g_loaded_ = false;
     bool unet_loaded_   = false;
 
-    VRAMRegistry::Token tok_clip_l_ = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token tok_clip_g_ = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token tok_unet_   = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token tok_vae_    = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token tok_lora_   = VRAMRegistry::kInvalidToken;
+    ledger::Token tok_clip_l_ = ledger::kInvalidToken;
+    ledger::Token tok_clip_g_ = ledger::kInvalidToken;
+    ledger::Token tok_unet_   = ledger::kInvalidToken;
+    ledger::Token tok_vae_    = ledger::kInvalidToken;
+    ledger::Token tok_lora_   = ledger::kInvalidToken;
     // At-output LoRA factor bytes currently attached, per LoraSlot. The
     // registry entry is sized at the sum (see register_lora_residency).
     std::size_t         lora_slot_bytes_[2] = {0, 0};

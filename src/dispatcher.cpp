@@ -1280,7 +1280,7 @@ protected:
 
         DeviceCopy copy(vlm, total_bytes);
         if (g.has_ledger()) {
-            VRAMRegistry::Entry re;
+            ledger::Entry re;
             re.family  = "vlm";
             re.subkind = subkind;
             re.label   = name_;

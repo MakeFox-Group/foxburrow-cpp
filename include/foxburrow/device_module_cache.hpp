@@ -80,7 +80,7 @@ public:
     // The caller fills the registry Entry's identity/accounting fields (family,
     // subkind, label, pinned, evict_priority). bytes + the unload hook are filled
     // in by get() — the caller must NOT set them.
-    using RegisterMeta = std::function<VRAMRegistry::Entry()>;
+    using RegisterMeta = std::function<ledger::Entry()>;
 
     // Build the Value on `device`. Throwing is safe: the load lock is released
     // and no half-entry is published. `footprint` is the caller's exact resident
@@ -173,9 +173,9 @@ public:
         const std::size_t delta_bytes = (after > before) ? (after - before) : 0;
         const std::size_t measured    = std::max(delta_bytes, footprint);
 
-        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+        ledger::Token token = ledger::kInvalidToken;
         if (auto* g = ledger_card(device)) {
-            VRAMRegistry::Entry re = meta();
+            ledger::Entry re = meta();
             re.bytes  = measured;
             re.unload = [this, key, device, in_use]() -> bool {
                 // Registry-driven unload/eviction. Returns true iff we physically
@@ -232,7 +232,7 @@ public:
     // still keeps stays resident; otherwise the module frees and emptyCache
     // returns blocks to the driver. No-op if absent.
     void drop(const Key& key, torch::Device device) {
-        VRAMRegistry::Token tok = VRAMRegistry::kInvalidToken;
+        ledger::Token tok = ledger::kInvalidToken;
         bool have = false;
         {
             std::shared_lock rl(mu_);
@@ -240,7 +240,7 @@ public:
             if (it != by_key_.end()) { tok = it->second.token; have = true; }
         }
         if (!have) return;
-        if (tok != VRAMRegistry::kInvalidToken) {
+        if (tok != ledger::kInvalidToken) {
             if (auto* g = ledger_card(device)) g->unload_model(tok);
         } else {
             std::unique_lock wl(mu_);
@@ -255,10 +255,10 @@ public:
     }
 
     // The registry token for `key`, or kInvalidToken if absent.
-    VRAMRegistry::Token token_of(const Key& key) const {
+    ledger::Token token_of(const Key& key) const {
         std::shared_lock rl(mu_);
         auto it = by_key_.find(key);
-        return it != by_key_.end() ? it->second.token : VRAMRegistry::kInvalidToken;
+        return it != by_key_.end() ? it->second.token : ledger::kInvalidToken;
     }
 
     // ---- Predicate scans for multi-key match (VAE across-dtype) --------------
@@ -287,12 +287,12 @@ public:
     // pre-template VAECache::drop two-list collect.
     template <class KeyPred>
     void collect_matching(KeyPred&& pred,
-                          std::vector<VRAMRegistry::Token>& tokens,
+                          std::vector<ledger::Token>& tokens,
                           std::vector<Key>& tokenless) const {
         std::shared_lock rl(mu_);
         for (const auto& [k, ent] : by_key_) {
             if (!pred(k)) continue;
-            if (ent.token != VRAMRegistry::kInvalidToken) tokens.push_back(ent.token);
+            if (ent.token != ledger::kInvalidToken) tokens.push_back(ent.token);
             else tokenless.push_back(k);
         }
     }
@@ -327,7 +327,7 @@ public:
 private:
     struct Entry {
         ValuePtr            value;
-        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+        ledger::Token token = ledger::kInvalidToken;
         torch::Device       device{torch::kCPU};
     };
 

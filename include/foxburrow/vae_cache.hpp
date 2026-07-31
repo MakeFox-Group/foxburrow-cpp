@@ -41,7 +41,7 @@ struct SDXLCheckpoint;
 // is cheap).
 struct LoadedVAE {
     AutoencoderKL          model{nullptr};
-    VRAMRegistry::Token    token = VRAMRegistry::kInvalidToken;
+    ledger::Token    token = ledger::kInvalidToken;
     torch::Device          device{torch::kCPU};
     std::string            label;   // operator-friendly id (file stem)
 };

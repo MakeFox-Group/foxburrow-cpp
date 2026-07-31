@@ -308,7 +308,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // fleet-wide lock (see the accepted-by-design race note below), and now
     // every consumer within one decision reasons about the same instant for a
     // given card instead of three different ones.
-    using VramSnapVec = std::vector<VRAMRegistry::EntrySnapshot>;
+    using VramSnapVec = std::vector<ledger::EntrySnapshot>;
     std::vector<VramSnapVec> snap_cache(gpus.lane_count());
     std::vector<char>        snap_taken(gpus.lane_count(), 0);
     auto gpu_snapshot = [&](std::size_t idx) -> const VramSnapVec& {

@@ -357,9 +357,9 @@ ComponentStore<LtxLatentUpsampler>& ltx_ups_cache() {
 // refcount — the component cache keeps the module resident for reuse, so the
 // memory does not come back until the registry actually evicts it.
 void ltx_ensure_vram(torch::Device dev, std::size_t need,
-                     const std::unordered_set<VRAMRegistry::Token>& active,
+                     const std::unordered_set<ledger::Token>& active,
                      const char* stage,
-                     const std::unordered_set<VRAMRegistry::Token>& soft_active = {}) {
+                     const std::unordered_set<ledger::Token>& soft_active = {}) {
     if (need == 0) return;
     Gpu& card = Gpus::instance().card(dev.index());
     if (!card.has_ledger()) return;
@@ -503,7 +503,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
     }
     return text_;
 }
-void LtxPipeline::unload_text() { text_token_ = VRAMRegistry::kInvalidToken; text_ = LtxTextEncoder{nullptr}; }
+void LtxPipeline::unload_text() { text_token_ = ledger::kInvalidToken; text_ = LtxTextEncoder{nullptr}; }
 bool LtxPipeline::text_loaded() const { return static_cast<bool>(text_); }
 
 LtxConnector& LtxPipeline::load_conn() {
@@ -539,8 +539,8 @@ LtxConnector& LtxPipeline::load_conn() {
     return conn_;
 }
 void LtxPipeline::unload_conn() {
-    conn_token_ = VRAMRegistry::kInvalidToken; conn_ = LtxConnector{nullptr};
-    aconn_token_ = VRAMRegistry::kInvalidToken; aconn_ = LtxConnector{nullptr};
+    conn_token_ = ledger::kInvalidToken; conn_ = LtxConnector{nullptr};
+    aconn_token_ = ledger::kInvalidToken; aconn_ = LtxConnector{nullptr};
 }
 
 // The audio connector is the 2048-wide twin of load_conn(). It is a quarter the
@@ -708,7 +708,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     }
     return dit_;
 }
-void LtxPipeline::unload_dit() { dit_token_ = VRAMRegistry::kInvalidToken; dit_ = LtxDiT{nullptr}; dit_lora_key_.clear(); }
+void LtxPipeline::unload_dit() { dit_token_ = ledger::kInvalidToken; dit_ = LtxDiT{nullptr}; dit_lora_key_.clear(); }
 bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
 LtxLatentUpsampler& LtxPipeline::load_ups() {
@@ -730,7 +730,7 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
     }
     return ups_;
 }
-void LtxPipeline::unload_ups() { ups_token_ = VRAMRegistry::kInvalidToken; ups_ = LtxLatentUpsampler{nullptr}; }
+void LtxPipeline::unload_ups() { ups_token_ = ledger::kInvalidToken; ups_ = LtxLatentUpsampler{nullptr}; }
 bool LtxPipeline::ups_loaded() const { return static_cast<bool>(ups_); }
 
 LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
@@ -773,7 +773,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     }
     return tae_;
 }
-void LtxPipeline::unload_tae() { tae_token_ = VRAMRegistry::kInvalidToken; tae_ = LtxVideoVAE{nullptr}; }
+void LtxPipeline::unload_tae() { tae_token_ = ledger::kInvalidToken; tae_ = LtxVideoVAE{nullptr}; }
 bool LtxPipeline::tae_loaded() const { return static_cast<bool>(tae_); }
 
 // ---- stages --------------------------------------------------------------

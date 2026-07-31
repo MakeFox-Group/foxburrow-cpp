@@ -47,7 +47,7 @@
 #include "foxburrow/fbcache.hpp"                 // First-Block-Cache — per-gen DiT block-skip acceleration
 #include "foxburrow/runtime_tuning.hpp"          // INI [anima] toggles (fp8, cfg-interval)
 #include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
-#include "foxburrow/vram_registry.hpp"          // VRAMRegistry::Token
+#include "foxburrow/vram_registry.hpp"          // ledger::Token
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>   // at::cuda::getDeviceProperties (fp8 per-arch key)
@@ -382,7 +382,7 @@ constexpr int kMaxEncodeTileLatent = 64;    // 512 px tile → ~256 MiB peak
 // returned reservation across the stage.
 [[nodiscard]] VRAMReservation ensure_stage_vram(
                        torch::Device dev, std::size_t need,
-                       const std::unordered_set<VRAMRegistry::Token>& active,
+                       const std::unordered_set<ledger::Token>& active,
                        const char* stage) {
     if (need == 0) return {};
     Gpu& card = Gpus::instance().card(dev.index());
@@ -429,9 +429,9 @@ struct AnimaPipeline::Impl {
     AnimaDiT      dit{nullptr};   bool dit_loaded  = false;
     QwenImageVAE  vae{nullptr};   bool vae_loaded  = false;
     // Registry tokens for the three tracked components (kInvalidToken when unloaded).
-    VRAMRegistry::Token qwen_token = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token dit_token  = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token vae_token  = VRAMRegistry::kInvalidToken;
+    ledger::Token qwen_token = ledger::kInvalidToken;
+    ledger::Token dit_token  = ledger::kInvalidToken;
+    ledger::Token vae_token  = ledger::kInvalidToken;
     // LoRA signature of the currently-held DiT ("" = clean, no LoRA baked). load_dit
     // re-resolves from the cache when the requested stack's signature differs.
     std::string dit_lora_sig;
@@ -477,9 +477,9 @@ void AnimaPipeline::invalidate_loaded() {
     // addressed ComponentModuleCaches (refcounted); releasing our holder just drops a
     // use_count — the registry keeps the entry resident + reusable until another model
     // needs the room, then its eviction hook reclaims it (use_count recheck).
-    impl_->qwen = Qwen3Model{nullptr};   impl_->qwen_loaded = false; impl_->qwen_token = VRAMRegistry::kInvalidToken;
-    impl_->dit  = AnimaDiT{nullptr};     impl_->dit_loaded  = false; impl_->dit_token  = VRAMRegistry::kInvalidToken;
-    impl_->vae  = QwenImageVAE{nullptr}; impl_->vae_loaded  = false; impl_->vae_token  = VRAMRegistry::kInvalidToken;
+    impl_->qwen = Qwen3Model{nullptr};   impl_->qwen_loaded = false; impl_->qwen_token = ledger::kInvalidToken;
+    impl_->dit  = AnimaDiT{nullptr};     impl_->dit_loaded  = false; impl_->dit_token  = ledger::kInvalidToken;
+    impl_->vae  = QwenImageVAE{nullptr}; impl_->vae_loaded  = false; impl_->vae_token  = ledger::kInvalidToken;
     impl_->dit_lora_sig.clear();
 }
 
@@ -517,7 +517,7 @@ Qwen3Model& AnimaPipeline::load_qwen() {
 }
 void AnimaPipeline::unload_qwen() {
     impl_->qwen = Qwen3Model{nullptr}; impl_->qwen_loaded = false;
-    impl_->qwen_token = VRAMRegistry::kInvalidToken;
+    impl_->qwen_token = ledger::kInvalidToken;
 }
 bool AnimaPipeline::qwen_loaded() const { return impl_->qwen_loaded; }
 
@@ -544,7 +544,7 @@ AnimaDiT& AnimaPipeline::load_dit(
     if (impl_->dit_loaded) {
         impl_->dit        = AnimaDiT{nullptr};
         impl_->dit_loaded = false;
-        impl_->dit_token  = VRAMRegistry::kInvalidToken;
+        impl_->dit_token  = ledger::kInvalidToken;
     }
 
     // Per-LoRA (name, on-disk bytes) for the LOAD_LORA / BAKE_LORA stage rows.
@@ -696,7 +696,7 @@ void AnimaPipeline::release_vae_handle() {
 
 void AnimaPipeline::unload_dit() {
     impl_->dit = AnimaDiT{nullptr}; impl_->dit_loaded = false;
-    impl_->dit_token = VRAMRegistry::kInvalidToken;
+    impl_->dit_token = ledger::kInvalidToken;
     impl_->dit_lora_sig.clear();
 }
 bool AnimaPipeline::dit_loaded() const { return impl_->dit_loaded; }
@@ -727,7 +727,7 @@ QwenImageVAE& AnimaPipeline::load_vae() {
 }
 void AnimaPipeline::unload_vae() {
     impl_->vae = QwenImageVAE{nullptr}; impl_->vae_loaded = false;
-    impl_->vae_token = VRAMRegistry::kInvalidToken;
+    impl_->vae_token = ledger::kInvalidToken;
 }
 bool AnimaPipeline::vae_loaded() const { return impl_->vae_loaded; }
 
@@ -803,8 +803,8 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     // Held to the end of the stage: the pins die with it, not with the block.
     VRAMReservation stage_hold;
     {
-        std::unordered_set<VRAMRegistry::Token> active;
-        if (impl_->qwen_token != VRAMRegistry::kInvalidToken) active.insert(impl_->qwen_token);
+        std::unordered_set<ledger::Token> active;
+        if (impl_->qwen_token != ledger::kInvalidToken) active.insert(impl_->qwen_token);
         stage_hold = ensure_stage_vram(impl_->device, 512ull * 1024 * 1024, active, "text_encode");
     }
 
@@ -1193,8 +1193,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         unload_qwen();
         unload_vae();
 
-        std::unordered_set<VRAMRegistry::Token> active;
-        if (impl_->dit_token != VRAMRegistry::kInvalidToken) active.insert(impl_->dit_token);
+        std::unordered_set<ledger::Token> active;
+        if (impl_->dit_token != ledger::kInvalidToken) active.insert(impl_->dit_token);
         // CLAIRVOYANT reserve: the StagePeakMeter's measured worst-case activation for THIS exact
         // (w,h) — committed by the Probe below — RATCHETS the reservation; the kAnimaDitGateBpp formula
         // is only the cold-start FLOOR for a never-seen shape (a guaranteed over-estimate: measured
@@ -1430,8 +1430,8 @@ torch::Tensor AnimaPipeline::stage_esrgan_upscale(const GenerateParams& req,
         const std::size_t avail0 = card.available_bytes();
         if (avail0 != SIZE_MAX) {
             budget = static_cast<std::size_t>(double(avail0 + evictable) * 0.90);
-            std::unordered_set<VRAMRegistry::Token> keep;
-            if (slot.registry_token != VRAMRegistry::kInvalidToken) keep.insert(slot.registry_token);
+            std::unordered_set<ledger::Token> keep;
+            if (slot.registry_token != ledger::kInvalidToken) keep.insert(slot.registry_token);
             aux_resv = card.reserve_aux(budget, keep);
         }
     }
@@ -1587,8 +1587,8 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_ledger()) {
         card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
                                          // free_vram() reflects what a fresh alloc can actually get
-        std::unordered_set<VRAMRegistry::Token> active_sel;
-        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active_sel.insert(impl_->vae_token);
+        std::unordered_set<ledger::Token> active_sel;
+        if (impl_->vae_token != ledger::kInvalidToken) active_sel.insert(impl_->vae_token);
         auto choice = pick_vae_tile_encode(card, card.ledger_free_vram(), Himg, Wimg,
                                            /*requested_tile_batch=*/1, active_sel,
                                            kMaxEncodeTileLatent, /*allow_whole_frame=*/false);
@@ -1597,8 +1597,8 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     }
     VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled encode below)
     {   // reserve the per-TILE encode activation + the latent blend accumulator only.
-        std::unordered_set<VRAMRegistry::Token> active;
-        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
+        std::unordered_set<ledger::Token> active;
+        if (impl_->vae_token != ledger::kInvalidToken) active.insert(impl_->vae_token);
         const double full_px = static_cast<double>(Himg) * static_cast<double>(Wimg);
         const double tile_px = (tile <= 0) ? full_px
             : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
@@ -1627,8 +1627,8 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_ledger()) {
         card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
                                          // free_vram() reflects what a fresh alloc can actually get
-        std::unordered_set<VRAMRegistry::Token> active_sel;
-        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active_sel.insert(impl_->vae_token);
+        std::unordered_set<ledger::Token> active_sel;
+        if (impl_->vae_token != ledger::kInvalidToken) active_sel.insert(impl_->vae_token);
         auto choice = pick_vae_tile_decode(card, card.ledger_free_vram(), Hlat * 8, Wlat * 8,
                                            /*requested_tile_batch=*/1, active_sel,
                                            /*max_tile_latent=*/96, /*allow_whole_frame=*/true);
@@ -1638,8 +1638,8 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled decode below)
     {   // Reserve the per-TILE decode activation + the full-frame fp32 blend accumulator ONLY —
         // not the whole-frame decode, so a 2048² decode admits on a card a full-frame decode wouldn't.
-        std::unordered_set<VRAMRegistry::Token> active;
-        if (impl_->vae_token != VRAMRegistry::kInvalidToken) active.insert(impl_->vae_token);
+        std::unordered_set<ledger::Token> active;
+        if (impl_->vae_token != ledger::kInvalidToken) active.insert(impl_->vae_token);
         const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
         const double tile_px = (tile <= 0) ? full_px
             : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;

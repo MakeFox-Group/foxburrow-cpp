@@ -359,7 +359,7 @@ void GpuRunner::loop() {
                     // is the footprint. Derive the current model's tokens from
                     // the registry snapshot by label and keep them; evict
                     // everything else non-pinned + emptyCache.
-                    std::unordered_set<VRAMRegistry::Token> keep;
+                    std::unordered_set<ledger::Token> keep;
                     std::string cur;
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
                         cur = (*sp)->model_ref().label;
@@ -583,7 +583,7 @@ void GpuRunner::loop() {
                     // Keep THIS work's own model resident so the teardown never
                     // forces a PCIe reload of the in-flight job's weights (the same
                     // label-derived keep set the never-OOM backstop above uses).
-                    std::unordered_set<VRAMRegistry::Token> keep;
+                    std::unordered_set<ledger::Token> keep;
                     std::string cur;
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
                         cur = (*sp)->model_ref().label;

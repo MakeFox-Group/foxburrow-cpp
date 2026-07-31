@@ -29,6 +29,7 @@
 // looked up via Dispatcher::vram_registry(device) for cross-thread loaders.
 
 #include "foxburrow/component_id.hpp"   // §7.6.2 ComponentPayloadHash (content residency)
+#include "foxburrow/vram_ledger.hpp"    // Token / Entry / EntrySnapshot / ... (the vocabulary)
 #include "foxburrow/stage_peak_meter.hpp"
 
 #include <torch/torch.h>
@@ -106,55 +107,16 @@ struct AdmissionResult {
 
 class VRAMRegistry {
 public:
-    using Token = std::uint64_t;
-    static constexpr Token kInvalidToken = 0;
-
-    // Identity + lifecycle metadata stored per resident entry.
-    struct Entry {
-        Token       token = kInvalidToken;
-        std::string family;             // "sdxl", "zimage", "upscaler", "tagger", "bgremover", "vae_override"
-        std::string subkind;            // for sdxl: "clip_l"/"clip_g"/"unet"/"vae"
-        std::string label;              // human-readable id (e.g. "xavier_v10", "RealESRGAN_x2plus")
-        // §7.6.2 content-residency identity: a (sampled) content hash of this
-        // component's bytes. Two checkpoints' CLIP-L share a payload iff byte-
-        // identical (the stock CLIP case), so a switch only transfers the
-        // components whose payload isn't already resident. Zero = not computed.
-        ComponentPayloadHash payload{};
-        std::size_t bytes = 0;          // measured at register
-        std::chrono::steady_clock::time_point loaded_at;
-        std::chrono::steady_clock::time_point last_used;
-        std::uint64_t access_count = 0; // real touch() count — drives frequency_factor
-        bool pinned = false;
-        // Eviction-priority / lifetime multiplier on the keep-score
-        // (EXPECTATIONS §3). 1.0 = normal. <1.0 = SHORTER effective
-        // lifetime → ranked ahead in cold-first eviction even when
-        // recency/frequency/bytes would otherwise tie. LoRA entries set
-        // this below 1 because their per-byte reuse probability is low
-        // (most jobs use no LoRA), so a rarely-reused LoRA must not keep
-        // a hot UNet's neighbour resident.
-        double evict_priority = 1.0;
-        // Called by the registry on eviction/unload. RETURNS true iff it physically
-        // released the storage (safe for the registry to erase the entry + debit
-        // resident_bytes_); false iff a still-shared content-addressed module declined
-        // to free (the registry must KEEP the entry tracked). Simple single-owner hooks
-        // always return true.
-        std::function<bool()> unload;
-    };
-
-    // Snapshot used by /vram and /gpus.
-    struct EntrySnapshot {
-        Token         token;
-        std::string   family;
-        std::string   subkind;
-        std::string   label;
-        ComponentPayloadHash payload;   // §7.6.2 content-residency identity
-        std::size_t   bytes;
-        double        age_s;
-        double        idle_s;
-        std::uint64_t access_count;
-        double        score;   // current eviction score; lower = evict first
-        bool          pinned;
-    };
+    // The ledger vocabulary this class operates on. It is DEFINED in
+    // vram_ledger.hpp, not here, so a caller that merely needs to name a token
+    // or build an entry does not have to include the whole residency
+    // implementation. These aliases exist because the class implementation
+    // spells them unqualified throughout; they are not a compatibility path for
+    // callers, and they disappear when VRAMRegistry folds into Gpu.
+    using Token            = ledger::Token;
+    static constexpr Token kInvalidToken = ledger::kInvalidToken;
+    using Entry            = ledger::Entry;
+    using EntrySnapshot    = ledger::EntrySnapshot;
 
     explicit VRAMRegistry(torch::Device device);
 
@@ -267,12 +229,7 @@ public:
     // WITHOUT actually evicting. Allows the scheduler to estimate
     // "what would running this stage on this card cost?" before
     // committing to the worker.
-    struct EvictionEstimate {
-        std::size_t bytes_freeable = 0;   // total bytes that would be freed
-        double      reload_cost_ms = 0.0; // sum of reload-on-next costs
-        bool        sufficient = false;   // freeable >= bytes_needed?
-        int         entries_evicted = 0;
-    };
+    using EvictionEstimate = ledger::EvictionEstimate;
     EvictionEstimate estimate_eviction(
         std::size_t bytes_needed,
         const std::unordered_set<Token>& hard_active,
@@ -305,14 +262,7 @@ public:
     // ONLY (the per-device aggregate getDeviceStats folds in private pools — the
     // retained tagger MemPool — which emptyCache({0,0}) cannot release, so the
     // aggregate ratio reports phantom fragmentation; we scope to {0,0}).
-    struct FragSample {
-        double      ratio_default       = 0.0;  // inactive_default / reserved_default
-        std::size_t inactive_default    = 0;    // trapped free bytes in split default segments
-        std::size_t reserved_default    = 0;
-        std::size_t largest_free_default = 0;   // largest contiguous free run (min'd with cacheInfo)
-        std::size_t expected_next_large = 0;    // largest resident weight = the contiguity demand proxy
-        bool        defrag_recommended  = false;// C1 ∧ C2 ∧ real wall ∧ wall-survives-emptyCache
-    };
+    using FragSample = ledger::FragSample;
 
     // Allocator-fragmentation probe (EXPECTATIONS §4 / events.hpp::
     // AllocatorFragmented). Walks the DEFAULT-pool segments via
@@ -463,7 +413,7 @@ public:
     // opposite failure directions: an unset budget fails OPEN (SIZE_MAX, admit
     // everything) while a release-everything path would want to fail CLOSED.
     // One sentinel for both polarities is a wedge waiting to happen.
-    enum class BudgetState : std::uint8_t { Unset, Unlimited, Value };
+    using BudgetState = ledger::BudgetState;
     BudgetState budget_state() const;
     // THE admission entry point. Wraps admit_activation in the exception-safe
     // boolean-pin window, so a component in `stage_pins` stays non-evictable for

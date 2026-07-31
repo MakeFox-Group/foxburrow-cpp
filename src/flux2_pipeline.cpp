@@ -137,13 +137,13 @@ struct Flux2Pipeline::Impl {
 
     Qwen3Model       qwen{nullptr};
     bool             qwen_loaded = false;
-    VRAMRegistry::Token tok_qwen = VRAMRegistry::kInvalidToken;
+    ledger::Token tok_qwen = ledger::kInvalidToken;
     Flux2DiT         dit{nullptr};
     bool             dit_loaded = false;
-    VRAMRegistry::Token tok_dit = VRAMRegistry::kInvalidToken;
+    ledger::Token tok_dit = ledger::kInvalidToken;
     Flux2VAE         vae{nullptr};
     bool             vae_loaded = false;
-    VRAMRegistry::Token tok_vae = VRAMRegistry::kInvalidToken;
+    ledger::Token tok_vae = ledger::kInvalidToken;
 
     // (dit_file removed in 3c: the DiT's block-streaming source now lives ON the
     // Flux2DiT module — its raw SafetensorsFile* is kept alive by the cache's
@@ -203,7 +203,7 @@ struct Flux2Pipeline::Impl {
             // registry); the cache's eviction hook reclaims the GPU copy once the
             // last holder (use_count) releases. reg->forget here would yank the
             // cache's entry.
-            tok_qwen = VRAMRegistry::kInvalidToken;
+            tok_qwen = ledger::kInvalidToken;
             qwen = Qwen3Model(nullptr); qwen_loaded = false; empty_cache();
         }
     }
@@ -213,7 +213,7 @@ struct Flux2Pipeline::Impl {
             // Flux2 DiT is now content-shared in flux2_dit_cache(): the registry token
             // + entry belong to the CACHE, not this pipeline (3c). Drop our holder ref
             // only; the cache's eviction hook reclaims the GPU copy once use_count falls.
-            tok_dit = VRAMRegistry::kInvalidToken;
+            tok_dit = ledger::kInvalidToken;
             dit = Flux2DiT(nullptr); dit_loaded = false; empty_cache();
         }
     }
@@ -225,7 +225,7 @@ struct Flux2Pipeline::Impl {
             // (and forget our token reference WITHOUT touching the registry) — the
             // cache's eviction hook reclaims the GPU copy once the last holder
             // (use_count) releases. reg->forget here would yank the cache's entry.
-            tok_vae = VRAMRegistry::kInvalidToken;
+            tok_vae = ledger::kInvalidToken;
             vae = Flux2VAE(nullptr); vae_loaded = false; empty_cache();
         }
     }
@@ -810,17 +810,17 @@ const Pipeline::Bundle& Flux2Pipeline::current_bundle() const { return impl_->bu
 Qwen3Model& Flux2Pipeline::load_qwen() { return impl_->load_qwen(); }
 void Flux2Pipeline::unload_qwen()      { impl_->unload_qwen_inner(); }
 bool Flux2Pipeline::qwen_loaded() const { return impl_->qwen_loaded; }
-VRAMRegistry::Token Flux2Pipeline::qwen_token() const { return impl_->tok_qwen; }
+ledger::Token Flux2Pipeline::qwen_token() const { return impl_->tok_qwen; }
 
 Flux2DiT& Flux2Pipeline::load_dit() { return impl_->load_dit(); }
 void Flux2Pipeline::unload_dit()    { impl_->unload_dit_inner(); }
 bool Flux2Pipeline::dit_loaded() const { return impl_->dit_loaded; }
-VRAMRegistry::Token Flux2Pipeline::dit_token() const { return impl_->tok_dit; }
+ledger::Token Flux2Pipeline::dit_token() const { return impl_->tok_dit; }
 
 Flux2VAE& Flux2Pipeline::load_vae() { return impl_->load_vae(); }
 void Flux2Pipeline::unload_vae()    { impl_->unload_vae_inner(); }
 bool Flux2Pipeline::vae_loaded() const { return impl_->vae_loaded; }
-VRAMRegistry::Token Flux2Pipeline::vae_token() const { return impl_->tok_vae; }
+ledger::Token Flux2Pipeline::vae_token() const { return impl_->tok_vae; }
 
 VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_bytes,
                                           const std::set<Component>& keep)
@@ -835,10 +835,10 @@ VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_byte
     // mid-stage), the rest are soft-active. Flux2 previously built only the
     // hard set and left its other components fully evictable, unlike Z-Image
     // and SDXL.
-    std::unordered_set<VRAMRegistry::Token> hard;
-    std::unordered_set<VRAMRegistry::Token> soft;
-    auto sort_into = [&](Component c, VRAMRegistry::Token tk) {
-        if (tk == VRAMRegistry::kInvalidToken) return;
+    std::unordered_set<ledger::Token> hard;
+    std::unordered_set<ledger::Token> soft;
+    auto sort_into = [&](Component c, ledger::Token tk) {
+        if (tk == ledger::kInvalidToken) return;
         if (keep.count(c)) hard.insert(tk);
         else               soft.insert(tk);
     };
@@ -877,7 +877,7 @@ VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_byte
                  unloaded_keep_bytes / (1024.0 * 1024.0),
                  card.available_bytes() / (1024.0 * 1024.0));
 
-    const std::vector<VRAMRegistry::Token> stage_pins(hard.begin(), hard.end());
+    const std::vector<ledger::Token> stage_pins(hard.begin(), hard.end());
     return Gpus::instance().card(impl_->device.index())
                .reserve(room, hold, hard, soft, stage_pins);
 }

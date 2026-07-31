@@ -192,13 +192,13 @@ struct ZImagePipeline::Impl {
     // Components live as long as they're loaded; null when evicted.
     Qwen3Model       qwen{nullptr};
     bool             qwen_loaded = false;
-    VRAMRegistry::Token tok_qwen = VRAMRegistry::kInvalidToken;
+    ledger::Token tok_qwen = ledger::kInvalidToken;
     S3DiT            dit{nullptr};
     bool             dit_loaded = false;
-    VRAMRegistry::Token tok_dit = VRAMRegistry::kInvalidToken;
+    ledger::Token tok_dit = ledger::kInvalidToken;
     FluxAutoencoderKL vae{nullptr};
     bool             vae_loaded = false;
-    VRAMRegistry::Token tok_vae = VRAMRegistry::kInvalidToken;
+    ledger::Token tok_vae = ledger::kInvalidToken;
 
     // Liveness guard for registry eviction hooks. The per-device
     // VRAMRegistry stores our unload lambdas as std::function and invokes
@@ -266,7 +266,7 @@ struct ZImagePipeline::Impl {
             // (clear our token reference WITHOUT touching the registry) — the cache's
             // own eviction hook reclaims the GPU copy once the last holder (use_count)
             // releases. Calling reg->forget here would yank the cache's entry.
-            tok_qwen = VRAMRegistry::kInvalidToken;
+            tok_qwen = ledger::kInvalidToken;
             qwen = Qwen3Model(nullptr); qwen_loaded = false; empty_cache();
         }
     }
@@ -276,7 +276,7 @@ struct ZImagePipeline::Impl {
             // S3-DiT is now content-shared in zimage_dit_cache(): the registry token +
             // entry belong to the CACHE, not this pipeline. Drop our holder ref only;
             // the cache's eviction hook reclaims the GPU copy once use_count falls.
-            tok_dit = VRAMRegistry::kInvalidToken;
+            tok_dit = ledger::kInvalidToken;
             dit = S3DiT(nullptr); dit_loaded = false; empty_cache();
         }
     }
@@ -289,7 +289,7 @@ struct ZImagePipeline::Impl {
             // registry) — the cache's own eviction hook reclaims the GPU copy once
             // the last holder (use_count) releases. Calling reg->forget here would
             // yank the cache's entry out from under it.
-            tok_vae = VRAMRegistry::kInvalidToken;
+            tok_vae = ledger::kInvalidToken;
             vae = FluxAutoencoderKL(nullptr); vae_loaded = false; empty_cache();
         }
     }
@@ -709,17 +709,17 @@ const ZImagePipeline::Bundle& ZImagePipeline::current_bundle() const {
 Qwen3Model& ZImagePipeline::load_qwen()        { return impl_->load_qwen(); }
 void        ZImagePipeline::unload_qwen()      { impl_->unload_qwen(); }
 bool        ZImagePipeline::qwen_loaded() const { return impl_->qwen_loaded; }
-VRAMRegistry::Token ZImagePipeline::qwen_token() const { return impl_->tok_qwen; }
+ledger::Token ZImagePipeline::qwen_token() const { return impl_->tok_qwen; }
 
 S3DiT&      ZImagePipeline::load_dit()         { return impl_->load_dit(); }
 void        ZImagePipeline::unload_dit()       { impl_->unload_dit(); }
 bool        ZImagePipeline::dit_loaded()  const { return impl_->dit_loaded; }
-VRAMRegistry::Token ZImagePipeline::dit_token()  const { return impl_->tok_dit; }
+ledger::Token ZImagePipeline::dit_token()  const { return impl_->tok_dit; }
 
 FluxAutoencoderKL& ZImagePipeline::load_vae()  { return impl_->load_vae(); }
 void               ZImagePipeline::unload_vae(){ impl_->unload_vae(); }
 bool               ZImagePipeline::vae_loaded() const { return impl_->vae_loaded; }
-VRAMRegistry::Token ZImagePipeline::vae_token() const { return impl_->tok_vae; }
+ledger::Token ZImagePipeline::vae_token() const { return impl_->tok_vae; }
 
 // Two-tier eviction front-end for Z-Image. Mirrors
 // ComponentManager::ensure_vram_for_stage — hard_active is the set of
@@ -754,10 +754,10 @@ VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_byt
     bytes_if_unloaded(Component::VAE,   d->vae_loaded,  d->expected_vae_bytes);
 
     // Build hard/soft active sets from the live tokens.
-    std::unordered_set<VRAMRegistry::Token> hard_active;
-    std::unordered_set<VRAMRegistry::Token> soft_active;
-    auto sort_into = [&](Component c, VRAMRegistry::Token t) {
-        if (t == VRAMRegistry::kInvalidToken) return;
+    std::unordered_set<ledger::Token> hard_active;
+    std::unordered_set<ledger::Token> soft_active;
+    auto sort_into = [&](Component c, ledger::Token t) {
+        if (t == ledger::kInvalidToken) return;
         if (keep.count(c)) hard_active.insert(t);
         else               soft_active.insert(t);
     };
@@ -791,7 +791,7 @@ VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_byt
     // Same fix as Flux2: pin the keep set across the forward. hard_active alone
     // ends its protection when admission returns, and this path had no pin
     // window at all.
-    const std::vector<VRAMRegistry::Token> stage_pins(hard_active.begin(),
+    const std::vector<ledger::Token> stage_pins(hard_active.begin(),
                                                       hard_active.end());
     return Gpus::instance().card(d->device.index())
                .reserve(room, hold, hard_active, soft_active, stage_pins);

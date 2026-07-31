@@ -23,7 +23,7 @@ namespace foxburrow {
 // against one shared net are safe — no per-slot mutex needed.
 struct UpscalerSlot {
     RRDBNet net{nullptr};                       // libtorch model
-    VRAMRegistry::Token registry_token = VRAMRegistry::kInvalidToken;
+    ledger::Token registry_token = ledger::kInvalidToken;
 };
 
 // Process-wide cache of loaded RRDBNet upscalers, indexed by stem-name

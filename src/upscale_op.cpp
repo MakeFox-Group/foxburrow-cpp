@@ -105,8 +105,8 @@ UpscaleResult run_upscale(const UpscaleParams& params,
                 budget = SIZE_MAX;   // ledger unconfigured → no tiling cap
             } else {
                 budget = static_cast<std::size_t>(double(avail0 + evictable) * 0.90);
-                std::unordered_set<VRAMRegistry::Token> keep;
-                if (slot.registry_token != VRAMRegistry::kInvalidToken)
+                std::unordered_set<ledger::Token> keep;
+                if (slot.registry_token != ledger::kInvalidToken)
                     keep.insert(slot.registry_token);
                 aux_resv = card.reserve_aux(budget, keep);   // evicts now + holds the room
             }

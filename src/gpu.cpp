@@ -159,37 +159,37 @@ std::size_t Gpu::budget_bytes() const {
     return reg ? reg->budget_bytes() : 0;
 }
 
-std::vector<VRAMRegistry::EntrySnapshot> Gpu::residency_snapshot() const {
+std::vector<ledger::EntrySnapshot> Gpu::residency_snapshot() const {
     auto* reg = ledger();
-    return reg ? reg->snapshot() : std::vector<VRAMRegistry::EntrySnapshot>{};
+    return reg ? reg->snapshot() : std::vector<ledger::EntrySnapshot>{};
 }
 
 std::size_t Gpu::evict_for(std::size_t bytes_needed,
-                           const std::unordered_set<VRAMRegistry::Token>& hard_active,
-                           const std::unordered_set<VRAMRegistry::Token>& soft_active,
+                           const std::unordered_set<ledger::Token>& hard_active,
+                           const std::unordered_set<ledger::Token>& soft_active,
                            bool allow_soft) {
     auto* reg = ledger();
     return reg ? reg->reserve_for(bytes_needed, hard_active, soft_active, allow_soft) : 0;
 }
 
-std::size_t Gpu::recover_one_oom(const std::unordered_set<VRAMRegistry::Token>& active) {
+std::size_t Gpu::recover_one_oom(const std::unordered_set<ledger::Token>& active) {
     auto* reg = ledger();
     return reg ? reg->recover_one_oom(active) : 0;
 }
 
-bool Gpu::has_evictable(const std::unordered_set<VRAMRegistry::Token>& active) const {
+bool Gpu::has_evictable(const std::unordered_set<ledger::Token>& active) const {
     auto* reg = ledger();
     return reg && reg->has_evictable(active);
 }
 
-std::size_t Gpu::hard_teardown(const std::unordered_set<VRAMRegistry::Token>& active) {
+std::size_t Gpu::hard_teardown(const std::unordered_set<ledger::Token>& active) {
     auto* reg = ledger();
     return reg ? reg->hard_teardown(active) : 0;
 }
 
-VRAMRegistry::FragSample Gpu::sample_fragmentation() {
+ledger::FragSample Gpu::sample_fragmentation() {
     auto* reg = ledger();
-    return reg ? reg->sample_fragmentation() : VRAMRegistry::FragSample{};
+    return reg ? reg->sample_fragmentation() : ledger::FragSample{};
 }
 
 void Gpu::log_breakdown(std::string_view label) {
@@ -229,21 +229,21 @@ std::shared_mutex& Gpu::quiesce_mu() {
     return s_dummy;
 }
 
-VRAMRegistry::EvictionEstimate Gpu::estimate_eviction(
+ledger::EvictionEstimate Gpu::estimate_eviction(
     std::size_t bytes_needed,
-    const std::unordered_set<VRAMRegistry::Token>& hard_active,
-    const std::unordered_set<VRAMRegistry::Token>& soft_active) const {
+    const std::unordered_set<ledger::Token>& hard_active,
+    const std::unordered_set<ledger::Token>& soft_active) const {
     auto* reg = ledger();
     return reg ? reg->estimate_eviction(bytes_needed, hard_active, soft_active)
-               : VRAMRegistry::EvictionEstimate{};
+               : ledger::EvictionEstimate{};
 }
 
-VRAMRegistry::Token Gpu::register_model(VRAMRegistry::Entry e) {
+ledger::Token Gpu::register_model(ledger::Entry e) {
     auto* reg = ledger();
-    return reg ? reg->register_entry(std::move(e)) : VRAMRegistry::kInvalidToken;
+    return reg ? reg->register_entry(std::move(e)) : ledger::kInvalidToken;
 }
 
-void Gpu::forget_model(VRAMRegistry::Token t) {
+void Gpu::forget_model(ledger::Token t) {
     if (auto* reg = ledger()) reg->forget(t);
 }
 
@@ -292,20 +292,20 @@ void Gpu::reclaim_pool_if_tight(std::size_t need) {
     if (auto* reg = ledger()) reg->reclaim_pool_if_tight(need);
 }
 
-void Gpu::touch_model(VRAMRegistry::Token t) {
+void Gpu::touch_model(ledger::Token t) {
     if (auto* reg = ledger()) reg->touch(t);
 }
 
-void Gpu::pin_model(VRAMRegistry::Token t, bool pinned) {
+void Gpu::pin_model(ledger::Token t, bool pinned) {
     if (auto* reg = ledger()) reg->pin(t, pinned);
 }
 
-std::size_t Gpu::unload_model(VRAMRegistry::Token t) {
+std::size_t Gpu::unload_model(ledger::Token t) {
     auto* reg = ledger();
     return reg ? reg->unload(t) : 0;
 }
 
-Gpu::Hold Gpu::pin_hold(const std::unordered_set<VRAMRegistry::Token>& tokens) {
+Gpu::Hold Gpu::pin_hold(const std::unordered_set<ledger::Token>& tokens) {
     auto* reg = ledger();
     if (!reg) return Hold{};
     Hold hold(reg, 0);
@@ -319,16 +319,16 @@ Gpu::Hold Gpu::pin_hold(const std::unordered_set<VRAMRegistry::Token>& tokens) {
 }
 
 Gpu::Hold Gpu::reserve_aux(std::size_t bytes,
-                           const std::unordered_set<VRAMRegistry::Token>& keep) {
+                           const std::unordered_set<ledger::Token>& keep) {
     auto* reg = ledger();
     return reg ? reg->reserve_aux(bytes, keep) : Hold{};
 }
 
 Gpu::Hold Gpu::reserve(
     std::size_t room_needed, std::size_t transient_bytes,
-    const std::unordered_set<VRAMRegistry::Token>& keep_hard,
-    const std::unordered_set<VRAMRegistry::Token>& keep_soft,
-    const std::vector<VRAMRegistry::Token>& stage_pins)
+    const std::unordered_set<ledger::Token>& keep_hard,
+    const std::unordered_set<ledger::Token>& keep_soft,
+    const std::vector<ledger::Token>& stage_pins)
 {
     // last_resort=true => never Rejected/Deferred, so the Hold is always the
     // answer. Callers that need the reroute vocabulary use try_reserve.
@@ -339,9 +339,9 @@ Gpu::Hold Gpu::reserve(
 
 AdmissionResult Gpu::try_reserve(
     std::size_t room_needed, std::size_t transient_bytes,
-    const std::unordered_set<VRAMRegistry::Token>& keep_hard,
-    const std::unordered_set<VRAMRegistry::Token>& keep_soft,
-    const std::vector<VRAMRegistry::Token>& stage_pins,
+    const std::unordered_set<ledger::Token>& keep_hard,
+    const std::unordered_set<ledger::Token>& keep_soft,
+    const std::vector<ledger::Token>& stage_pins,
     std::size_t unloaded_keep_bytes, bool last_resort, unsigned defer_count)
 {
     auto* reg = ledger();

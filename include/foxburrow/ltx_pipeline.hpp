@@ -246,13 +246,13 @@ private:
     std::string    dit_lora_key_;
     // Registry tokens: what makes this residency VISIBLE to the ledger, so it
     // can be evicted for another family and counted against admission.
-    VRAMRegistry::Token text_token_ = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token conn_token_ = VRAMRegistry::kInvalidToken;
+    ledger::Token text_token_ = ledger::kInvalidToken;
+    ledger::Token conn_token_ = ledger::kInvalidToken;
     LtxConnector        aconn_{nullptr};
-    VRAMRegistry::Token aconn_token_ = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token dit_token_  = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token tae_token_  = VRAMRegistry::kInvalidToken;
-    VRAMRegistry::Token ups_token_  = VRAMRegistry::kInvalidToken;
+    ledger::Token aconn_token_ = ledger::kInvalidToken;
+    ledger::Token dit_token_  = ledger::kInvalidToken;
+    ledger::Token tae_token_  = ledger::kInvalidToken;
+    ledger::Token ups_token_  = ledger::kInvalidToken;
 };
 
 }  // namespace foxburrow

@@ -109,7 +109,7 @@ protected:
 
         DeviceCopy copy(model, measured);
         if (g.has_ledger()) {
-            VRAMRegistry::Entry re;
+            ledger::Entry re;
             re.family         = family_;
             re.subkind        = subkind_;
             re.label          = label_;
@@ -156,7 +156,7 @@ public:
 
     struct Loaded {
         HolderT             model{nullptr};
-        VRAMRegistry::Token token = VRAMRegistry::kInvalidToken;
+        ledger::Token token = ledger::kInvalidToken;
     };
 
     Loaded get(const ComponentPayloadHash& payload,

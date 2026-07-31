@@ -1,6 +1,7 @@
 #include "foxburrow/sdxl_components.hpp"
 
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
+#include "foxburrow/model_cache.hpp"     // ModelPool / ModelCache
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/module_load.hpp"
@@ -254,6 +255,31 @@ std::shared_ptr<UnetModel> UnetStore::get_or_produce(
                                          bake_stack, bake_sig);
     models_.emplace(key, m);
     return m;
+}
+
+std::shared_ptr<const Checkpoint> load_sdxl_checkpoint_pooled(
+    const std::filesystem::path& base_path,
+    const std::string&           bake_sig,
+    const SdxlCheckpointLoader&  loader)
+{
+    // Label stays the human-readable stem for both clean and baked variants --
+    // the status endpoint's warm_baked distinguishes them from the VALUE's
+    // baked_lora_sig, never from the key, so there is no reason to synthesise a
+    // "<stem>#bake=<hex>" label here.
+    ContentKey key;
+    key.ref  = ModelRef{ModelFamily::SDXL, ModelSubkind::Unknown,
+                        base_path.stem().string()};
+    key.hash = payload_hash_of(content_tag(base_path) + ":ckpt:" + bake_sig);
+
+    auto& pool = ModelCache::system().pool_for(key.type());
+    auto master = pool.get_or_produce_gated(
+        key, [&](ModelPool::GateRelease release) -> std::shared_ptr<ModelBase> {
+            auto ckpt = loader(std::move(release));
+            return std::make_shared<SdxlCheckpointModel>(
+                key, std::static_pointer_cast<const SDXLCheckpoint>(ckpt));
+        });
+    if (!master) return nullptr;
+    return static_cast<SdxlCheckpointModel*>(master.get())->checkpoint();
 }
 
 UnetStore& unet_store() {

@@ -180,4 +180,27 @@ private:
     std::shared_ptr<const SDXLCheckpoint> ckpt_;
 };
 
+// Pooled replacement for `Cache<Checkpoint>::get_or_load`.
+//
+// RETURN TYPE IS PRESERVED ON PURPOSE. Callers keep receiving the same
+// shared_ptr they always did, so the store moves into ModelPool without the
+// handle type rippling through the dispatcher, the bake path,
+// ComponentManager::bind and Anima's baked_cache. That is what turns a
+// handle-type migration into a store swap.
+//
+// `bake_sig` empty = the clean checkpoint; a non-empty canonical stack sig
+// gives the baked variant its own key, its own pool entry and its own
+// eviction priority.
+//
+// Goes through get_or_produce_gated, NOT get_or_produce: this produce parses a
+// multi-GiB safetensors off disk and must hold a model_loader_gate permit while
+// it does, exactly as Cache<T> did.
+using SdxlCheckpointLoader =
+    std::function<std::shared_ptr<const Checkpoint>(std::function<void()>)>;
+
+std::shared_ptr<const Checkpoint> load_sdxl_checkpoint_pooled(
+    const std::filesystem::path& base_path,
+    const std::string&           bake_sig,
+    const SdxlCheckpointLoader&  loader);
+
 }  // namespace foxburrow

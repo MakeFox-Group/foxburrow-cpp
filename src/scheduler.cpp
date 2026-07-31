@@ -739,6 +739,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // the planner's byte-optimal subset happens to select. Used by the
         // physical-clearability fallback in the capacity gate below.
         std::size_t unevictable_b = 0;
+        // Why a candidate was excluded, so the DEFER warning can say which rule
+        // emptied the evictable set instead of only that it is empty.
+        std::size_t n_seen = 0, n_keeper = 0, n_same_label = 0, n_pinned = 0;
 
         // Eviction COST (for SCORING only — prefer cards that need little or
         // no eviction / already hold the model). NOT a reject: the capacity
@@ -764,10 +767,15 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     // copy) is evict-LAST — excluded from the evictable set so a
                     // large model's admission cannot cannibalize the last warm copy
                     // of a different hot model.
-                    c.hard_active = (!sch.model_ref.label.empty()
-                                  && e.label == sch.model_ref.label)
-                                  || foxburrow::broker_instance().keeper_protected(
-                                         e.label, static_cast<int>(i));
+                    const bool same_label = (!sch.model_ref.label.empty()
+                                          && e.label == sch.model_ref.label);
+                    const bool keeper = foxburrow::broker_instance().keeper_protected(
+                                            e.label, static_cast<int>(i));
+                    ++n_seen;
+                    if (same_label) ++n_same_label;
+                    if (keeper)     ++n_keeper;
+                    if (e.pinned)   ++n_pinned;
+                    c.hard_active = same_label || keeper;
                     // §S.1.13 eviction tier: spec residents evict first, then cold,
                     // warm, hot. Drives the tiered loop below.
                     foxburrow::EvictTierInputs ti;
@@ -896,12 +904,14 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     // it, because the two are not the same instant.
                     spdlog::warn("[cuda:{}] placement DEFER {}: needs {:.0f} MiB, free {:.0f} MiB, "
                                  "eviction plan cannot cover the {:.0f} MiB deficit — stage waits. "
-                                 "planner found {:.0f} MiB freeable. "
+                                 "planner found {:.0f} MiB freeable from {} resident "
+                                 "(excluded: {} same-label, {} keeper-protected, {} pinned). "
                                  "If this repeats the card is wedged (ledger under-counts residency).",
                                  i, sch.op_tag, effective_cost / (1024.0 * 1024.0),
                                  free_b / (1024.0 * 1024.0),
                                  (effective_cost - free_b) / (1024.0 * 1024.0),
-                                 plan.total_freeable_bytes() / (1024.0 * 1024.0));
+                                 plan.total_freeable_bytes() / (1024.0 * 1024.0),
+                                 n_seen, n_same_label, n_keeper, n_pinned);
                 }
             }
             deferred_busy = true;

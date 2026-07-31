@@ -1,5 +1,4 @@
 #include "foxburrow/component_manager.hpp"
-#include "foxburrow/component_module_cache.hpp"   // §7.6.2 content-addressed CLIP reuse
 #include "foxburrow/stage_bus.hpp"                // notify_component_load (loading <component> events)
 
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed

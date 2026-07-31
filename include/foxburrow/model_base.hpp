@@ -24,11 +24,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace foxburrow {
 
@@ -91,6 +93,16 @@ public:
     template <class M> [[nodiscard]] M& as() { return *static_cast<M*>(module_.get()); }
     template <class M> [[nodiscard]] const M& as() const {
         return *static_cast<const M*>(module_.get());
+    }
+
+    // OWNING accessor, for callers that must outlive the DeviceCopy itself.
+    // as() hands back a reference that dangles the moment an eviction drops the
+    // copy; a caller running a long operation on the weights (a caption, which
+    // takes seconds) needs a strong reference instead. Holding one is also what
+    // makes a use_count()-based unload hook honest: the ledger DECLINES while
+    // the work is in flight rather than reporting bytes freed that are not.
+    template <class M> [[nodiscard]] std::shared_ptr<M> ptr_as() const {
+        return std::static_pointer_cast<M>(module_);
     }
 
 private:
@@ -233,21 +245,49 @@ protected:
     DeviceCopy& on(Gpu& g) override {
         const int idx = model_card_index(g);
         std::unique_lock lk(copies_mu_);
+
+        // PER-CARD SINGLE-FLIGHT. materialise() runs out of the map lock -- it
+        // reads from host memory and copies over PCIe, and holding the lock
+        // across it would serialise unrelated cards. But "out of the lock" is
+        // not the same as "unguarded": without the latch below, two runner
+        // threads asking for the same model on the same card BOTH materialise.
+        // That is not merely wasteful work. Each materialise() registers its own
+        // ledger Entry, and only one DeviceCopy can win the map slot -- so the
+        // loser's copy is discarded holding a live registry token that nobody
+        // ever forgets. The result is a phantom ledger entry the size of the
+        // whole model (6 GiB for a VLM, ~5 GiB for a UNet) plus a transient 2x
+        // VRAM spike during the overlap.
+        //
+        // So a second caller for the same card WAITS and then takes the winner's
+        // copy. Different cards never touch each other's latch.
+        while (loading_.count(idx) != 0) loading_cv_.wait(lk);
         auto it = copies_.find(idx);
         if (it != copies_.end() && it->second.valid()) return it->second;
-        // Produce out of lock: materialise() reads from host memory and copies
-        // over PCIe, which is slow enough that holding the map lock across it
-        // would serialise unrelated cards.
+
+        loading_.insert(idx);
         lk.unlock();
-        DeviceCopy made = materialise(g);
+        DeviceCopy made;
+        try {
+            made = materialise(g);
+        } catch (...) {
+            // A throwing load must not strand every waiter on this card.
+            lk.lock();
+            loading_.erase(idx);
+            loading_cv_.notify_all();
+            throw;
+        }
         lk.lock();
-        auto [pos, fresh] = copies_.emplace(idx, std::move(made));
-        if (!fresh && !pos->second.valid()) pos->second = std::move(made);
-        return pos->second;
+        loading_.erase(idx);
+        DeviceCopy& slot = copies_[idx];
+        slot = std::move(made);
+        loading_cv_.notify_all();
+        return slot;
     }
 
     mutable std::mutex copies_mu_;
     std::unordered_map<int, DeviceCopy> copies_;
+    std::unordered_set<int>             loading_;     // cards with a materialise in flight
+    std::condition_variable             loading_cv_;
 };
 
 }  // namespace foxburrow

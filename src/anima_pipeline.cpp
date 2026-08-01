@@ -843,6 +843,21 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     // pipeline sitting on its handle blocks eviction for the other two families
     // as well. Caught by a hires run that still logged a DECLINE on
     // anima:qwen3 after the DiT and VAE releases had landed.
+    // REVERT THE TE-LoRA HERE, while the handle is still ours to touch, and then
+    // disarm the guard — exactly as run_dit_sampler does at its own release.
+    //
+    // te_guard tests `impl_->qwen_loaded && impl_->qwen`, and
+    // release_qwen_handle() nulls both. So on the normal path the guard's
+    // destructor found the flags already false and reverted NOTHING: the
+    // at-output factors stayed on the SHARED, content-addressed Qwen3 copy, and
+    // the next Anima job on that card — if it carried no LoRAs, and so skipped
+    // the defensive clear_loras above with it — encoded straight through the
+    // previous job's conditioning. Wrong output, no error, no log line.
+    //
+    // (Only a stack with real `lora_te_` keys contaminates; a DiT-only stack
+    // patches nothing here and leaves nothing behind.)
+    if (impl_->qwen_loaded && impl_->qwen) foxburrow::clear_loras(*impl_->qwen);
+    te_guard.impl = nullptr;   // reverted — the guard now covers only the throw path
     release_qwen_handle();
     return c;
 }

@@ -804,7 +804,14 @@ public:
     SdxlLatentUpscaleHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
                                 OutputRef base_ref, int consumers,
                                 int hires_width, int hires_height)
-        : Stage(jid, "sdxl_latent_upscale_hires", sc, std::move(m)),
+        // Op tag "hires_latent", not a new spelling: stage_kind_from_op_tag
+        // already maps that to StageKind::UPSCALE with a comment describing
+        // exactly this stage, and Anima's equivalent is "anima_hires_latent".
+        // An unmapped tag reports StageKind::UNKNOWN, which loses the stage's
+        // identity in queue_stages and its progress reporting — and the mapping
+        // table deliberately does not mint new kinds, because StageKind must
+        // stay in lockstep with the bot's DB enum.
+        : Stage(jid, "sdxl_hires_latent", sc, std::move(m)),
           width_(hires_width), height_(hires_height)
     {
         declare_input(base_ref);
@@ -825,7 +832,7 @@ public:
         auto ctx = SdxlBaseContextRegistry::instance().get_or_create(job_id());
         if (!ctx->x_final.defined()) {
             throw std::runtime_error(
-                "sdxl_latent_upscale_hires: base denoise produced no latent");
+                "sdxl_hires_latent: base denoise produced no latent");
         }
         const int64_t H_lat_hr = height_ / 8;
         const int64_t W_lat_hr = width_  / 8;

@@ -758,6 +758,17 @@ std::optional<std::string> validate_models_ready(
 GenerateParams parse_generate_query(
     const std::unordered_map<std::string, std::string>& q);
 
+// Reject enhance + latent/empty upscaler at SUBMIT, before any GPU work.
+//
+// Must be called AFTER init_image / init_mask are populated — which is why it is
+// not inside parse_generate_query, whose GenerateParams is default-constructed
+// and never carries them. Mirrors SdxlStageDecomposer's own predicate exactly:
+// enhance is `hires && !init_image.empty() && init_mask.empty()`, and only that
+// branch emits SdxlEsrganStage with no latent alternative. Inpaint + hires DOES
+// have a base latent and is served by SdxlLatentUpscaleHiresStage, so it must
+// not be rejected here.
+void validate_enhance_upscaler(const GenerateParams& p);
+
 // get_or<T> template — primary declared once, specialized below; both
 // the HTTP and WS paths consume the same overload set, so we forward-
 // declare here. Explicit instantiations are at the original definition
@@ -1353,6 +1364,10 @@ void ws_handle_submit(WSSession& session,
                 p.denoising_strength =
                     get_or<float>(q, "denoising_strength", 0.75f);
             }
+            // Enhance + latent/empty upscaler is unrunnable — reject here, now
+            // that init_image/init_mask are populated (they are not inside
+            // parse_generate_query).
+            validate_enhance_upscaler(p);
             // Reject work for unhashed/unknown models before queuing.
             if (auto why = validate_models_ready(dispatcher.registry(), p)) {
                 return err("model_not_ready", *why);
@@ -1556,6 +1571,9 @@ void ws_handle_claim(WSSession& session,
                 p.denoising_strength =
                     get_or<float>(q, "denoising_strength", 0.75f);
             }
+            // See the sibling WS submitter: init_image/init_mask are only
+            // populated here, not inside parse_generate_query.
+            validate_enhance_upscaler(p);
             if (auto why = validate_models_ready(dispatcher.registry(), p))
                 return err("model_not_ready", *why);
             foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
@@ -2425,6 +2443,22 @@ std::pair<std::string, std::vector<LoraRequest>> extract_loras(const std::string
     return {out, loras};
 }
 
+void validate_enhance_upscaler(const GenerateParams& p) {
+    const bool enhance = p.hires_upscale > 1.001f
+                      && !p.init_image.empty() && p.init_mask.empty();
+    if (!enhance) return;
+    if (!p.hires_upscaler.empty() && p.hires_upscaler != "latent") return;
+    // ENHANCE has no base latent to interpolate — the supplied image IS the base,
+    // and its DAG goes source -> ESRGAN -> encode with no base denoise. The latent
+    // upscaler, which txt2img-hires supports and which "" selects by default, is
+    // not a meaningful mode here. Rejected at submit with a named parameter,
+    // rather than letting generate_hires_pre throw mid-DAG once the source decode
+    // has already burned GPU time.
+    throw BadParamError("hires_upscaler",
+        "enhance (hires on a supplied image, no mask) requires a pixel-space "
+        "upscaler; 'latent' and the empty default are only valid for txt2img hires", 0);
+}
+
 // Build a GenerateParams from a parsed query string. Shared by the legacy
 // sync /generate endpoint and the async /jobs/generate submitter.
 GenerateParams parse_generate_query(
@@ -2525,18 +2559,11 @@ GenerateParams parse_generate_query(
     g.hires_steps    = get_or<int>(q, "hires_steps", 0);
     g.hires_denoise  = get_or<float>(q, "hires_denoise", 0.5f);
     g.hires_upscaler = get_or<std::string>(q, "hires_upscaler", "");
-    // ENHANCE has no base latent to interpolate — the supplied image IS the base,
-    // and its DAG goes source -> upscale -> encode with no base denoise. So the
-    // latent upscaler, which txt2img-hires supports and defaults to, is not a
-    // meaningful mode here and a pixel upscaler is mandatory. Rejected at submit
-    // with a name, rather than letting generate_hires_pre throw mid-DAG after the
-    // source decode has already run.
-    if (g.hires_upscale > 1.001f && !g.init_image.empty()
-        && (g.hires_upscaler.empty() || g.hires_upscaler == "latent")) {
-        throw BadParamError("hires_upscaler",
-            "enhance (hires on a supplied image) requires a pixel-space upscaler; "
-            "'latent' and the empty default are only valid for txt2img hires", 0);
-    }
+    // (The enhance/latent-upscaler check does NOT belong here — see
+    // validate_enhance_upscaler. This function default-constructs its
+    // GenerateParams and never assigns init_image/init_mask; every caller fills
+    // them AFTERWARDS, so a check on them here can only ever read empty and was
+    // dead code.)
 
     g.cache_interval       = get_or<int>(q, "cache_interval", 0);
     g.cache_branch_id      = std::clamp(get_or<int>(q, "cache_branch", 1), 0, 2);
@@ -3897,6 +3924,11 @@ void handle_one_request(
                                 p.denoising_strength =
                                     get_or<float>(q, "denoising_strength", 0.75f);
                             }
+                            // Enhance + latent/empty upscaler — checked here, where
+                            // init_image/init_mask are finally populated. Throws
+                            // BadParamError, caught by this handler's own wrapper
+                            // and rendered as a 400 naming the parameter.
+                            validate_enhance_upscaler(p);
                             // Reject work for unhashed/unknown models before queuing.
                             if (auto why = validate_models_ready(
                                     dispatcher.registry(), p)) {

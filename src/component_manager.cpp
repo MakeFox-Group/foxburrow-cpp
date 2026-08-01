@@ -250,20 +250,51 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes,
     e.unload = [this, life = life_]() -> bool {
         std::lock_guard<std::mutex> lk(life->m);
         if (!life->alive) return true;   // ComponentManager destroyed — no-op, not UAF
-        if (clip_l_loaded_) foxburrow::clear_loras(*clip_l_);
-        if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
-        if (unet_loaded_)   foxburrow::clear_loras(*unet_);
+        // Clear a component's factors and its applied-sig TOGETHER, or neither.
+        //
+        // Two things have to hold for a clear to be legitimate here:
+        //
+        //  (1) WE MUST STILL HOLD THE HANDLE. The clears used to be gated on the
+        //      loaded flags while the sig resets were unconditional — so in the
+        //      normal between-stages state (handles released, flags false) this
+        //      hook cleared NO factors and reset EVERY sig, leaving a dirty copy
+        //      advertising "clean". The next request with no LoRA then matched the
+        //      emptied sig, took LoraScope's SHARED path, skipped the clear, and
+        //      encoded through the previous request's factors. That is the exact
+        //      inverse of the lie the release paths were fixed for.
+        //
+        //  (2) WE MUST OWN THE COPY EXCLUSIVELY. These are SHARED content-keyed
+        //      device copies; under parallel_stages > 1 a sibling lane can be
+        //      mid-forward on the very factors we are about to strip. try_lock,
+        //      not lock: eviction is reachable from inside a stage that already
+        //      holds this same guard through its own LoraScope, so blocking here
+        //      would self-deadlock. Failing to acquire means someone is using it,
+        //      which is itself the answer.
+        //
+        // Anything we cannot clear is still physically resident, so its bytes are
+        // still real and the honest answer is to DECLINE rather than let the
+        // ledger debit memory that was never freed. The next stage re-acquires the
+        // handles, so a later attempt succeeds.
+        bool all_cleared = true;
+        auto clear_one = [&](auto& holder, bool loaded,
+                             const std::shared_ptr<std::shared_mutex>& mu,
+                             const std::shared_ptr<std::string>& sig) {
+            if (!loaded || !holder) { all_cleared = false; return; }
+            if (mu) {
+                std::unique_lock<std::shared_mutex> ex(*mu, std::try_to_lock);
+                if (!ex.owns_lock()) { all_cleared = false; return; }
+                foxburrow::clear_loras(*holder);
+                if (sig) sig->clear();
+                return;
+            }
+            foxburrow::clear_loras(*holder);
+            if (sig) sig->clear();
+        };
+        clear_one(clip_l_, clip_l_loaded_, clip_l_mu_, clip_l_sig_);
+        clear_one(clip_g_, clip_g_loaded_, clip_g_mu_, clip_g_sig_);
+        clear_one(unet_,   unet_loaded_,   unet_mu_,   unet_sig_);
+        if (!all_cleared) return false;   // bytes still resident — do not lie
         tok_lora_ = ledger::kInvalidToken;
-        // The factors really are gone now, so each shared copy's applied-sig must
-        // stop advertising them — otherwise the next request wanting this stack
-        // matches the sig, takes LoraScope's SHARED path, skips the re-apply and
-        // runs against clean weights. This is the ONE place a sig is reset
-        // without holding the copy's mutation guard, and it is safe because the
-        // entry is PINNED for the whole of any stage that holds that guard (see
-        // the create path below): eviction can only reach it between forwards.
-        if (unet_sig_)   unet_sig_->clear();
-        if (clip_l_sig_) clip_l_sig_->clear();
-        if (clip_g_sig_) clip_g_sig_->clear();
         // Factors are gone from every component; a later apply starts fresh.
         lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
         return true;
@@ -586,9 +617,13 @@ void ComponentManager::unload_unet() {
     // unet_loaded_ or tok_unet_ — so it could never free the UNet under any
     // circumstances, and left the manager believing it was still loaded.
     //
-    // release_unet_handle() also strips at-output factors before dropping the
-    // handle, which matters on a shared master: leaving them would hand the next
-    // requester the finished forward's conditioning.
+    // release_unet_handle() deliberately LEAVES any at-output factors on the
+    // copy — the copy's applied_lora_sig is what records them, and the next
+    // requester's LoraScope clears and re-applies whenever the stack differs.
+    // (This comment used to claim the opposite; the same commit that added it
+    // rewrote release_unet_handle to stop stripping them, because stripping
+    // without resetting the sig is what made a copy advertise a stack it no
+    // longer carried.)
     release_unet_handle();
     const auto tok = tok_unet_;
     tok_unet_       = ledger::kInvalidToken;

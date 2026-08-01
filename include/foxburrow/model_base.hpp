@@ -319,8 +319,55 @@ public:
     // an apply, or a handle release). Forces the next requester to re-apply.
     void invalidate() { if (applied_) applied_->assign("\xffunknown"); }
 
-    LoraScope(LoraScope&&) noexcept = default;
-    LoraScope& operator=(LoraScope&&) noexcept = default;
+    // SELF-POISON ON AN INCOMPLETE APPLY.
+    //
+    // Every caller is shaped `if (s.needs_apply()) { clear_loras(...); apply...;
+    // s.mark_applied(); }`. If anything between the clear and mark_applied
+    // throws — apply_lora reading a malformed LoRA, a bad_alloc measuring the
+    // delta — the weights have been cleared (or half-patched) while the sig
+    // still names the OLD stack. Unwinding used to just drop the lock, leaving
+    // the copy permanently mislabelled: the next requester for that old stack
+    // matched the sig, took the SHARED path, skipped the re-apply and ran
+    // against weights that no longer carry it. Nothing ever repaired it, and
+    // invalidate() — written for exactly this — had no callers.
+    //
+    // Doing it here rather than in a catch at each site means no apply path can
+    // forget. `needs_apply_` is still true only if mark_applied() never ran, and
+    // the sentinel is a string no request can produce, so the next requester is
+    // forced to re-apply. Worst case that costs one redundant re-apply.
+    ~LoraScope() {
+        if (needs_apply_ && applied_) applied_->assign("\xffunknown");
+    }
+
+    // Move must DISARM the source, or the moved-from husk poisons the sig its
+    // new owner is about to set legitimately (a defaulted move copies the bool
+    // and leaves applied_ non-null).
+    LoraScope(LoraScope&& o) noexcept
+        : mu_(std::move(o.mu_)), applied_(std::move(o.applied_)),
+          want_(std::move(o.want_)), needs_apply_(o.needs_apply_),
+          sh_(std::move(o.sh_)), ex_(std::move(o.ex_)) {
+        o.needs_apply_ = false;
+        o.applied_.reset();
+    }
+    LoraScope& operator=(LoraScope&& o) noexcept {
+        if (this != &o) {
+            // Release what we hold first, poisoning if our own apply never
+            // completed — reassignment is a scope end for the old contents.
+            if (needs_apply_ && applied_) applied_->assign("\xffunknown");
+            // Move-assigning an empty lock releases whichever we currently hold.
+            ex_ = std::unique_lock<std::shared_mutex>{};
+            sh_ = std::shared_lock<std::shared_mutex>{};
+            mu_ = std::move(o.mu_);
+            applied_ = std::move(o.applied_);
+            want_ = std::move(o.want_);
+            needs_apply_ = o.needs_apply_;
+            sh_ = std::move(o.sh_);
+            ex_ = std::move(o.ex_);
+            o.needs_apply_ = false;
+            o.applied_.reset();
+        }
+        return *this;
+    }
     LoraScope(const LoraScope&) = delete;
     LoraScope& operator=(const LoraScope&) = delete;
 

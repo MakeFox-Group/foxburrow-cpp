@@ -233,6 +233,17 @@ public:
     RetentionHeat& heat() { return heat_; }
     const BrokerConfig& config() const { return cfg_; }
 
+    // Enable micro-batch fusion. Set ONCE at startup from `[scheduler] fusion`.
+    //
+    // Without this there was no way to turn fusion on at all: BrokerConfig is
+    // only ever default-constructed (Broker's ctor takes it by value with a
+    // default argument and nothing passes one), fusion_enabled defaults false,
+    // and there was no setter, no INI key and no CLI flag. So `batch_max` and
+    // `batch_window_ms` — both documented, both parsed, both settable per card —
+    // could never take effect, and the example INI's instruction to "set the
+    // global scheduler `fusion` switch on" named a key the parser did not know.
+    void set_fusion_enabled(bool on) { cfg_.fusion_enabled = on; }
+
     // SLA force budgets: the accrued-wait (ms) at which a premium/free job forces placement (overriding
     // the burrow's load-optimisation). INI-tunable (scheduler.urgency_*_budget_ms), applied once at
     // startup. derive() re-solves k_age = (forcing_floor − urgency0)/budget so the ramp stays consistent.

@@ -1321,6 +1321,27 @@ int main(int argc, char** argv) {
     // §U.7 SLA force budgets → urgency broker (no premium > 2 min, no free > 5 min by default).
     foxburrow::broker_instance().set_urgency_budgets(ini.scheduler.urgency_premium_budget_ms,
                                                      ini.scheduler.urgency_free_budget_ms);
+    // §7.10.7 micro-batch fusion. Without this the switch could not be turned on
+    // at all: BrokerConfig is only default-constructed, so fusion_enabled was
+    // stuck false and batch_max / batch_window_ms were unreachable knobs.
+    foxburrow::broker_instance().set_fusion_enabled(ini.scheduler.fusion);
+    // Request-validation ceiling = the LARGEST max_output_edge any enabled card
+    // allows. Anything bigger cannot be produced anywhere on this burrow, so it
+    // is rejected at submit; the per-card value still gates placement. Until
+    // this, nothing read the key at all and every request was checked against a
+    // hardcoded 8192.
+    {
+        int widest = 0;
+        for (const auto& g : ini.gpus) {
+            if (!g.enabled) continue;
+            widest = std::max(widest, foxburrow::eff_max_output_edge(g, ini.defaults));
+        }
+        if (widest == 0) widest = ini.defaults.max_output_edge;   // no enabled cards
+        foxburrow::set_max_output_edge_limit(widest);
+    }
+    if (ini.scheduler.fusion)
+        spdlog::info("[scheduler] micro-batch fusion ENABLED — cards with "
+                     "batch_max >= 2 will coalesce compatible generates");
     driver.start();
     foxburrow::set_scheduler_driver_instance(&driver);   // §S.6.2 expose pool demand to credit builder
     spdlog::info("WorkQueue + SchedulerDriver wired");

@@ -211,8 +211,10 @@ overprovision_cold     = 0
 #
 # OFF BY DEFAULT. Benchmarked on SDXL 640x768/20-step: only ~7% throughput on a
 # 4070S, ~13% on a 5080 — not worth the activation VRAM, which is better spent
-# holding more models resident. To enable, set the global scheduler `fusion`
-# switch on AND give a card batch_max>=2 below.
+# holding more models resident. To enable, set `[scheduler] fusion = true`
+# AND give a card batch_max >= 2 below — both are required, and until this
+# session the `fusion` key did not exist at all, so batch_max could never
+# take effect no matter what it was set to.
 #
 # `batch_max` is the per-GPU CEILING on the fused width; the effective width is
 #   min(batch_max, co-pending compatible jobs, free_VRAM that admits the N-wide cost).

@@ -353,6 +353,19 @@ struct LtxConfig {
 // `[scheduler]` section of foxburrow.ini. (The legacy Σweight scoring knobs are
 // gone — placement is now the value()-argmax signed-ms ranker; §7.10.3.)
 struct SchedulerConfig {
+    // §7.10.7 micro-batch fusion master switch. OFF by default, which is what
+    // the example INI has always documented — benchmarked at only ~7% (4070S) /
+    // ~13% (5080) throughput on 640x768 SDXL, not worth the activation VRAM
+    // against holding more models resident.
+    //
+    // This key did not exist. BrokerConfig::fusion_enabled is only ever
+    // default-constructed and had no setter, so `batch_max` and
+    // `batch_window_ms` — documented, parsed, settable per card — could never
+    // take effect, and the example's instruction to "set the global scheduler
+    // `fusion` switch on" named a key nothing parsed. Enabling ALSO requires a
+    // card with batch_max >= 2.
+    bool fusion = false;
+
     // Terminal jobs (Done/Failed/Cancelled) and their Stages stay resident
     // in the WorkQueue for this long after completion so late /jobs/<id>
     // result polls still resolve; afterwards the SchedulerDriver reaper

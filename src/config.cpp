@@ -855,6 +855,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<int>(*s, "cpu_bake_slots", c.scheduler.cpu_bake_slots);
         c.scheduler.bake_backend =
             get_or<std::string>(*s, "bake_backend", c.scheduler.bake_backend);
+        c.scheduler.fusion = get_or<bool>(*s, "fusion", c.scheduler.fusion);
         c.scheduler.cpu_load_slots =
             get_or<int>(*s, "cpu_load_slots", c.scheduler.cpu_load_slots);
         c.scheduler.overprovision_slots =

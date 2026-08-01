@@ -2189,7 +2189,33 @@ struct BadParamError : std::runtime_error {
 // signed int. Generous enough that no legitimate request is rejected
 // (1024², 1536², 4096² all pass); small enough that edge*edge*4 and a hires
 // multiply stay well inside INT_MAX.
-constexpr int kMaxOutputEdge = 8192;
+// ABSOLUTE ceiling — a sanity bound on the arithmetic, never the operator's
+// policy. The operator's policy is `max_output_edge`, and until this was wired
+// NOTHING in the tree read it: it is documented, parsed from [defaults] AND
+// every [GPU-<uuid>] section, has eff_* resolvers, ships as 4096 in the example
+// — and every request was still validated against this 8192 instead. A card
+// configured `max_output_edge = 2048` got no protection whatsoever.
+constexpr int kMaxOutputEdgeHard = 8192;
+
+// The configured ceiling: the LARGEST eff_max_output_edge across enabled cards,
+// installed at startup. Larger than any card can produce is rejected at submit;
+// the per-card value still gates placement. Defaults to the hard bound so a
+// config-less daemon behaves exactly as before.
+std::atomic<int> g_max_output_edge{kMaxOutputEdgeHard};
+inline int max_output_edge_limit() {
+    return g_max_output_edge.load(std::memory_order_relaxed);
+}
+}  // namespace (reopened below)
+
+void set_max_output_edge_limit(int edge) {
+    if (edge <= 0) return;                       // unset — keep the default
+    if (edge > kMaxOutputEdgeHard) edge = kMaxOutputEdgeHard;
+    g_max_output_edge.store(edge, std::memory_order_relaxed);
+    spdlog::info("http: request output-edge ceiling set to {} px (largest "
+                 "max_output_edge across enabled cards)", edge);
+}
+
+namespace {
 // Wan video frame-count ceiling. 1201 frames = 50 s @ 24 fps; well past anything
 // the VAE decode can hold, but this bound exists so `frames` can never overflow
 // the frames × height × width × 3 clip-byte products the cost formulas compute.
@@ -2503,14 +2529,14 @@ GenerateParams parse_generate_query(
     g.height = get_or<int>(q, "height", kDefaultGenHeight);
     // Finding C: bound width/height BEFORE any round8/round16 or w*h*channels
     // multiply so a hostile huge value can't overflow a signed int. Reject
-    // <=0 or > kMaxOutputEdge. Valid sizes (1024², 1536², 4096², …) pass
+    // <=0 or > max_output_edge_limit(). Valid sizes (1024², 1536², 4096², …) pass
     // untouched — the round8 result for normal sizes is unchanged.
-    if (g.width <= 0 || g.width > kMaxOutputEdge)
+    if (g.width <= 0 || g.width > max_output_edge_limit())
         throw BadParamError("width",
-            "width out of range (1.." + std::to_string(kMaxOutputEdge) + ")", 0);
-    if (g.height <= 0 || g.height > kMaxOutputEdge)
+            "width out of range (1.." + std::to_string(max_output_edge_limit()) + ")", 0);
+    if (g.height <= 0 || g.height > max_output_edge_limit())
         throw BadParamError("height",
-            "height out of range (1.." + std::to_string(kMaxOutputEdge) + ")", 0);
+            "height out of range (1.." + std::to_string(max_output_edge_limit()) + ")", 0);
     g.steps  = get_or<int>(q, "steps", 20);
     g.cfg_scale = get_or<float>(q, "cfg", 3.5f);
     g.seed = get_or<int64_t>(q, "seed", -1);
@@ -2560,10 +2586,10 @@ GenerateParams parse_generate_query(
     if (g.hires_upscale > 1.001f) {
         const double up = static_cast<double>(g.hires_upscale);
         if (up <= 0.0 ||
-            g.width  * up > static_cast<double>(kMaxOutputEdge) ||
-            g.height * up > static_cast<double>(kMaxOutputEdge)) {
+            g.width  * up > static_cast<double>(max_output_edge_limit()) ||
+            g.height * up > static_cast<double>(max_output_edge_limit())) {
             throw BadParamError("hires_upscale",
-                "hires output edge exceeds max (" + std::to_string(kMaxOutputEdge) + ")", 0);
+                "hires output edge exceeds max (" + std::to_string(max_output_edge_limit()) + ")", 0);
         }
     }
     g.hires_steps    = get_or<int>(q, "hires_steps", 0);

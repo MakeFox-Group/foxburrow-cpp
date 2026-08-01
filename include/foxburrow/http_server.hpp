@@ -47,4 +47,15 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Install the request-validation ceiling for width/height/hires output edge:
+// the LARGEST eff_max_output_edge across enabled cards. Call once at startup.
+//
+// `max_output_edge` is documented, parsed from [defaults] and every
+// [GPU-<uuid>] section, has eff_* resolvers and ships as 4096 — and nothing in
+// the tree read it. Every request was validated against a hardcoded 8192
+// instead, so a card configured `max_output_edge = 2048` got no protection.
+// Clamped to the hard arithmetic bound internally; 0 or negative leaves the
+// default in place.
+void set_max_output_edge_limit(int edge);
+
 }  // namespace foxburrow

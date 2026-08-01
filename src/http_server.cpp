@@ -5095,7 +5095,25 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
             frame_for(ev.job_id, kind, "done"));
         if (auto info = WSManager::get().pop_submitter(ev.job_id)) {
             if (auto sp = info->session.lock()) {
-                ws_push_result_ready(*sp, *info, ev.job_id);
+                // The submitter record is POPPED before delivery and there is no
+                // sweeper, no re-push and no HTTP result-fetch endpoint — this WS
+                // frame is the only delivery. EventBus::publish catches subscriber
+                // exceptions with an EMPTY body and no log, so a throw here
+                // (nlohmann type_error on a non-UTF-8 field, or bad_alloc on the
+                // full copy of a large binary result) lost a completed job's
+                // output with zero diagnostics, and skipped notify_dirty below.
+                // The bot's lease eventually re-runs it, so the cost is a
+                // redundant generation — but it should never be a silent one.
+                try {
+                    ws_push_result_ready(*sp, *info, ev.job_id);
+                } catch (const std::exception& e) {
+                    spdlog::error("ws: FAILED to deliver the result for job {} — it "
+                                  "is lost and the submitter will re-run: {}",
+                                  ev.job_id, e.what());
+                } catch (...) {
+                    spdlog::error("ws: FAILED to deliver the result for job {} "
+                                  "(non-std exception) — it is lost", ev.job_id);
+                }
             }
         }
         StatusBroadcaster::get().notify_dirty();

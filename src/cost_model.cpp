@@ -173,6 +173,22 @@ void MeasurementStore::flush_to_disk_locked() {
             return;
         }
         f << doc.dump(2);
+        // CHECK THE STREAM before renaming. "Atomic write: write to .tmp,
+        // rename" is only atomic about the swap — it says nothing about whether
+        // what is being swapped in is valid. On ENOSPC or a quota hit the stream
+        // sets failbit with a truncated JSON array on disk, and renaming that
+        // over the good store destroys every accumulated measurement. This runs
+        // at every stage completion, so a full disk quietly wiped the whole
+        // table (recoverable — load_from_disk warns and callers fall back to the
+        // conservative formula seed — but the history is gone).
+        f.flush();
+        if (!f) {
+            spdlog::error("MeasurementStore: write to {} failed (disk full?) — "
+                          "keeping the previous measurements", tmp.string());
+            std::error_code rm;
+            std::filesystem::remove(tmp, rm);
+            return;
+        }
     }
     std::error_code ec;
     std::filesystem::rename(tmp, path_, ec);

@@ -967,7 +967,15 @@ struct BakeStats {
     std::atomic<unsigned long long> read_ns{0}, compute_ns{0}, stage_ns{0}, thread_ns{0}, touched{0}, modules{0};
     void reset() { read_ns = 0; compute_ns = 0; stage_ns = 0; thread_ns = 0; touched = 0; modules = 0; }
 };
-static BakeStats g_bake_stats;
+// NOT a global. The CPU bake lane deliberately runs up to cpu_bake_slots bakes
+// CONCURRENTLY (and nothing serialises them — the pool runs produce() outside
+// its mutex, distinct stacks are distinct keys, and the bake path releases the
+// loader gate before merging), so a process-wide instance reset at the top of
+// every bake attributed one bake's worker folds to whichever bake happened to
+// read the counters last. Each bake_loras_into_weights now owns its own and
+// threads it down; the adjacent BakeIntraopGuard is ref-counted for exactly this
+// concurrency, which is what makes the omission an oversight rather than a
+// design choice.
 struct TlBake { unsigned long long read_ns = 0, compute_ns = 0; };
 static thread_local TlBake g_tl_bake;
 static inline unsigned long long ns_elapsed(std::chrono::steady_clock::time_point t0) {
@@ -1226,7 +1234,8 @@ int bake_module_inplace(
 // CPU-parallel fallback (used if the GPU bulk bake OOMs).
 static Weights bake_component_cpu(
     const Weights& clean, const std::string& prefix,
-    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack)
+    const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
+    BakeStats& bs)
 {
     Weights baked(clean.label(), clean.prefix(), clean.dtype(), clean.home_node());
     const std::vector<std::string> keys = clean.keys();
@@ -1272,12 +1281,12 @@ static Weights bake_component_cpu(
         }
         // Fold this worker's buckets into the global once (no per-op atomic contention). read/compute come
         // from the thread_local set by bake_module_into's plain/generic paths on THIS worker thread.
-        g_bake_stats.stage_ns   += l_stage;
-        g_bake_stats.modules    += l_mods;
-        g_bake_stats.touched    += l_tch;
-        g_bake_stats.thread_ns  += ns_elapsed(_w0);
-        g_bake_stats.read_ns    += g_tl_bake.read_ns;
-        g_bake_stats.compute_ns += g_tl_bake.compute_ns;
+        bs.stage_ns   += l_stage;
+        bs.modules    += l_mods;
+        bs.touched    += l_tch;
+        bs.thread_ns  += ns_elapsed(_w0);
+        bs.read_ns    += g_tl_bake.read_ns;
+        bs.compute_ns += g_tl_bake.compute_ns;
         g_tl_bake = {};
     };
     // run_pool rethrows the first worker exception ON THIS THREAD. Previously
@@ -1302,7 +1311,7 @@ static Weights bake_component_cpu(
 static Weights bake_component_gpu(
     const Weights& clean, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
-    torch::Device device)
+    torch::Device device, BakeStats& bs)
 {
     c10::cuda::CUDAGuard guard(device);
     torch::NoGradGuard nograd;
@@ -1358,10 +1367,10 @@ static Weights bake_component_gpu(
             staged_since_release = 0;
         }
     }
-    g_bake_stats.read_ns    += g_tl_bake.read_ns;         // fold this bake's buckets (single-threaded path)
-    g_bake_stats.compute_ns += g_tl_bake.compute_ns;
-    g_bake_stats.stage_ns   += l_stage;                   // H2D + D2H device transfers (GPU path)
-    g_bake_stats.thread_ns  += ns_elapsed(_w0);
+    bs.read_ns    += g_tl_bake.read_ns;         // fold this bake's buckets (single-threaded path)
+    bs.compute_ns += g_tl_bake.compute_ns;
+    bs.stage_ns   += l_stage;                   // H2D + D2H device transfers (GPU path)
+    bs.thread_ns  += ns_elapsed(_w0);
     g_tl_bake = {};
     for (std::size_t i = 0; i < keys.size(); ++i) baked.insert(keys[i], out[i]);
     baked.finalize();
@@ -1374,24 +1383,27 @@ static Weights bake_component_gpu(
 static Weights bake_component(
     const Weights& clean, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,
-    torch::Device device)
+    torch::Device device, BakeStats& bs)
 {
     if (device.is_cuda() && bake_on_gpu()) {
         try {
-            return bake_component_gpu(clean, prefix, stack, device);
+            return bake_component_gpu(clean, prefix, stack, device, bs);
         } catch (const c10::Error& e) {
             spdlog::warn("lora-bake: GPU merge of '{}' failed ({}) — falling back to CPU",
                          clean.label(), e.what());
             c10::cuda::CUDACachingAllocator::emptyCache();
-            return bake_component_cpu(clean, prefix, stack);
+            return bake_component_cpu(clean, prefix, stack, bs);
         }
     }
-    return bake_component_cpu(clean, prefix, stack);
+    return bake_component_cpu(clean, prefix, stack, bs);
 }
 
 // Bake `stack` into CLIP-G (OpenCLIP fused-qkv), CPU + parallel across modules:
 // mirrors apply_lora_clip_g but adds the reconstructed delta into the weight
 // (q/k/v onto in_proj row-slices). Untouched tensors shared; touched cloned.
+// No BakeStats parameter: this path records none (it never folded into the old
+// global either), so taking one would be an unused argument rather than a
+// measurement. Its cost is simply absent from the phase breakdown, as before.
 static Weights bake_clip_g_component(
     const Weights& clean,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack)
@@ -1524,10 +1536,10 @@ SDXLCheckpoint bake_loras_into_weights(
     // Force torch's intra-op pool to 1 for the bake so our inter-op worker threads don't each spawn an
     // intra-op pool (N×N thrash). Ref-counted across concurrent bakes on the bounded CPU lane (see guard).
     BakeIntraopGuard intraop_guard;
-    g_bake_stats.reset();   // phase-timer buckets for THIS bake (folded by the component workers)
+    BakeStats bake_stats;   // phase-timer buckets for THIS bake (folded by the component workers)
     SDXLCheckpoint baked = clean;   // copies Weights (shares tensors) + metadata/flags
-    baked.unet   = bake_component(clean.unet,   "lora_unet_",            stack, device);
-    baked.clip_l = bake_component(clean.clip_l, "lora_te1_text_model_",  stack, device);
+    baked.unet   = bake_component(clean.unet,   "lora_unet_",            stack, device, bake_stats);
+    baked.clip_l = bake_component(clean.clip_l, "lora_te1_text_model_",  stack, device, bake_stats);
     baked.clip_g = bake_clip_g_component(clean.clip_g, stack);
     // §7.6.2 the baked components have DIFFERENT bytes than the clean checkpoint, so
     // their content payloads MUST be recomputed here — `baked = clean` copied the
@@ -1551,7 +1563,7 @@ SDXLCheckpoint bake_loras_into_weights(
     // base-weight bf16↔f32 casts (CPU path) OR the H2D+D2H device transfers (GPU path). Σthread = summed
     // worker wall; par = Σthread/wall ≈ effective parallelism (→1 = core-bound, why low-core prod is slow).
     constexpr double kNsToMs = 1e-6;
-    const auto& bs = g_bake_stats;
+    const auto& bs = bake_stats;
     spdlog::info("lora-bake breakdown: fileLoad={:.0f}ms read={:.0f}ms compute={:.0f}ms "
                  "stage({})={:.0f}ms | Sthread={:.0f}ms par={:.1f}x | touched={}/{} modules",
                  prefetch_ms, bs.read_ns.load() * kNsToMs, bs.compute_ns.load() * kNsToMs,

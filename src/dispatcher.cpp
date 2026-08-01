@@ -898,8 +898,28 @@ Pipeline* ensure_pipeline(WorkerT* w,
     if (w->pending_drop_all.exchange(false, std::memory_order_acq_rel)) {
         spdlog::warn("worker[{}]: dropping ALL pipelines (peer lane hit a terminal OOM on {})",
                      w->index, w->device.str());
-        for (auto& [label, p] : w->sdxl_pipelines) if (p) p->invalidate_loaded();
-        for (auto& [fam, p]   : w->pipelines)      if (p) p->invalidate_loaded();
+        // Each entry is dropped independently, and a failure does NOT abandon
+        // the rest. invalidate_loaded() ends in registry unloads and an
+        // emptyCache, both of which throw on a sticky device — and this is the
+        // path that runs BECAUSE a peer just hit a terminal OOM, i.e. exactly
+        // when the device is most likely to be in that state. The marker was
+        // already consumed by the exchange above, so letting the first throw
+        // escape skipped every remaining pipeline and lost the marker with it.
+        auto drop_one = [&](const std::string& what, Pipeline* p) {
+            if (!p) return;
+            try {
+                p->invalidate_loaded();
+            } catch (const std::exception& e) {
+                spdlog::error("worker[{}]: dropping '{}' threw ({}) — continuing "
+                              "with the rest of the lane", w->index, what, e.what());
+            } catch (...) {
+                spdlog::error("worker[{}]: dropping '{}' threw a non-std exception "
+                              "— continuing with the rest of the lane", w->index, what);
+            }
+        };
+        for (auto& [label, p] : w->sdxl_pipelines) drop_one(label, p.get());
+        for (auto& [fam, p]   : w->pipelines)
+            drop_one(std::string(family_to_string(fam)), p.get());
     }
 
     // Cross-family pipeline eviction (regardless of which branch

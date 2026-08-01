@@ -3859,8 +3859,17 @@ void handle_one_request(
                                 const auto pl = dispatcher.pixel_limits();
                                 const double up = std::max(1.0, static_cast<double>(
                                     get_or<float>(q, "hires_upscale", 1.0f)));
-                                const long w = std::lround(get_or<int>(q, "width",  1024) * up);
-                                const long h = std::lround(get_or<int>(q, "height", 1024) * up);
+                                // kDefaultGenWidth/Height, NOT bare 1024 — this
+                                // was the last pixel pre-check still using the
+                                // literals those constants were introduced to
+                                // retire. parse_generate_query defaults to
+                                // 640x768 (491,520 px) while this rejected
+                                // against 1,048,576, so a dimension-less REST
+                                // generate on a burrow whose limit falls between
+                                // the two got a 503 wont_fit while the
+                                // byte-identical WS submit was accepted.
+                                const long w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
+                                const long h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
                                 const std::size_t want_px = (w > 0 && h > 0)
                                     ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
                                 const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels

@@ -704,6 +704,13 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
     // separate so the DECLINED diagnostic keeps meaning exactly one thing.
     std::vector<std::string> raced;
     std::size_t raced_bytes = 0;
+    // Victims skipped because a live stage reservation pinned them BETWEEN the
+    // candidate scan (which filters pinned entries) and the unload. A distinct
+    // condition from both of the above: nothing is leaked and nothing raced with
+    // another evictor — the entry is simply in use right now and will be free
+    // when that stage finishes.
+    std::vector<std::string> pinned_skip;
+    std::size_t pinned_skip_bytes = 0;
     int attempted = 0;
     bool soft_warned = false;
 
@@ -771,11 +778,20 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
         // at parallel_stages=1, reachable under GPU-split) and Gone means it was
         // already erased. Reporting either as a decline sends an operator hunting
         // for a leaked handle that does not exist.
+        //
+        // Pinned gets its OWN bucket. The candidate scan above filters !c.pinned,
+        // so a Pinned outcome here can ONLY be the scan-then-pin race the
+        // respect_pins check was added for — precisely the case an operator most
+        // needs named correctly, and it was landing in `raced` and being reported
+        // as "already claimed by a concurrent evictor or already gone".
         if (hook_freed > 0) {
             (c->soft_active ? evicted_soft : evicted_stale).push_back(c->label);
         } else if (outcome == UnloadOutcome::Declined) {
             declined.push_back(c->label);
             declined_bytes += c->bytes;
+        } else if (outcome == UnloadOutcome::Pinned) {
+            pinned_skip.push_back(c->label);
+            pinned_skip_bytes += c->bytes;
         } else {
             raced.push_back(c->label);
             raced_bytes += c->bytes;
@@ -864,6 +880,14 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
                          "already gone: {}",
                          device_.str(), raced.size(), raced.size() == 1 ? "y" : "ies",
                          raced_bytes / (1024.0 * 1024.0), join(raced));
+        }
+        if (!pinned_skip.empty()) {
+            spdlog::info("[{}] vram-registry: reserve_for — {} entr{} ({:.1f} MiB) "
+                         "skipped, pinned by a live stage reservation between the "
+                         "candidate scan and the unload: {}",
+                         device_.str(), pinned_skip.size(),
+                         pinned_skip.size() == 1 ? "y" : "ies",
+                         pinned_skip_bytes / (1024.0 * 1024.0), join(pinned_skip));
         }
         if (declined.empty() && still_short) {
             spdlog::info("[{}] vram-registry: reserve_for short — needed {:.1f} MiB, "
@@ -1873,7 +1897,10 @@ AdmissionResult GpuLedger::admit_activation(
         std::unique_lock lk(mu_);
         reserved_bytes_ += hold_bytes;
     }
-    if (hold_bytes > 0) inflight_.fetch_add(1, std::memory_order_relaxed);
+    if (hold_bytes > 0) {
+        const int prev = inflight_.fetch_add(1, std::memory_order_relaxed);
+        note_inflight_delta(prev, prev + 1);
+    }
     return {AdmissionStatus::Admitted, VRAMReservation(this, hold_bytes), 0};
 }
 
@@ -1933,13 +1960,49 @@ VRAMReservation GpuLedger::reserve_aux(
         std::unique_lock lk(mu_);
         reserved_bytes_ += bytes;
     }
-    inflight_.fetch_add(1, std::memory_order_relaxed);
+    {
+        const int prev = inflight_.fetch_add(1, std::memory_order_relaxed);
+        note_inflight_delta(prev, prev + 1);
+    }
     return VRAMReservation(this, bytes);
+}
+
+void GpuLedger::note_inflight_delta(int prev, int now) {
+    // The card is CONTENDED while two or more reservations are live. Open the
+    // window on the 1->2 crossing and close it on 2->1; anything else leaves the
+    // state alone, so a third concurrent holder does not restart the clock and a
+    // drop from 3 to 2 does not stop it.
+    const bool was = prev >= 2, is = now >= 2;
+    if (was == is) return;
+    const auto t = std::chrono::steady_clock::now();
+    std::lock_guard lk(contend_mu_);
+    if (is) {
+        if (!contended_open_) { contended_since_ = t; contended_open_ = true; }
+    } else if (contended_open_) {
+        contended_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            t - contended_since_).count();
+        contended_open_ = false;
+    }
+}
+
+std::int64_t GpuLedger::contended_ms() const {
+    std::lock_guard lk(contend_mu_);
+    std::int64_t ns = contended_ns_;
+    // Include the window that is still OPEN, so sampling mid-contention is
+    // honest. Without this a stage that is contended for its whole life would
+    // see zero delta and bill the contention as its own compute.
+    if (contended_open_)
+        ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - contended_since_).count();
+    return ns / 1000000;
 }
 
 void GpuLedger::release_reservation(std::size_t bytes) {
     if (bytes == 0) return;   // no-op reservations never bumped inflight_
-    inflight_.fetch_sub(1, std::memory_order_relaxed);   // pairs the hold_bytes>0 bump
+    {
+        const int prev = inflight_.fetch_sub(1, std::memory_order_relaxed);
+        note_inflight_delta(prev, prev - 1);
+    }   // pairs the hold_bytes>0 bump
     {
         std::unique_lock lk(mu_);
         reserved_bytes_ = (reserved_bytes_ > bytes) ? (reserved_bytes_ - bytes) : 0;

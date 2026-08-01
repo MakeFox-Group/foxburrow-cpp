@@ -265,7 +265,15 @@ void GpuRunner::loop() {
                 // counts other holders rather than itself.
                 Gpu& occupancy_card = lane_.card();
                 const int others_before = occupancy_card.inflight_stages();
-                const auto contended_since = std::chrono::steady_clock::now();
+                // Card-wide contention CLOCK, not a wall-span stamp. The old
+                // code stamped a start time here and, if any other reservation
+                // existed at EITHER sample point, billed the entire stage span
+                // as contention — so a 50 ms pinned tagger arriving at the end
+                // of a 13 s stage subtracted all 13 s, clamped compute to 0 and
+                // emitted a zero-duration queue_stages row. The delta of this
+                // counter is the time two or more reservations were ACTUALLY
+                // live together, which is what "not this stage's work" means.
+                const std::int64_t contended_ms0 = occupancy_card.contended_ms();
                 if (others_before > 0) {
                     spdlog::warn("[gpu-{}] CONTENTION: stage {} (job {}) started while {} other "
                                  "stage(s) already running on this card — one-task-per-GPU violated; "
@@ -276,12 +284,11 @@ void GpuRunner::loop() {
                 stage.run(lane_, bus_);
                 // This stage's own reservation is released by the time run()
                 // returns, so what remains is other holders.
-                const int others_after = occupancy_card.inflight_stages();
-                std::int64_t overlap_ms = 0;
-                if (others_before > 0 || others_after > 0) {
-                    overlap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - contended_since).count();
-                }
+                // Sampled AFTER run() returns, at which point this stage's own
+                // reservation is already released — so the delta covers exactly
+                // the windows in which it shared the card with someone else.
+                const std::int64_t overlap_ms =
+                    std::max<std::int64_t>(0, occupancy_card.contended_ms() - contended_ms0);
                 // Success: the stage published its outputs and no longer needs its
                 // inputs — release the take_or_cached() retry cache now so the retained
                 // input tensors are freed (an OOM BEFORE this point leaves the cache

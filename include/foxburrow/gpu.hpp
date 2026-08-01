@@ -225,6 +225,10 @@ public:
     // Stages currently holding a reservation on this card. A defrag teardown
     // requires this to be 0.
     int inflight_stages() const;
+    // Cumulative ms this CARD had >= 2 reservations in flight, open window
+    // included. Sample before and after a stage; the delta is the time that
+    // stage genuinely spent sharing the hardware. See GpuLedger::contended_ms.
+    std::int64_t contended_ms() const;
     // Off-ledger consumers (tagger forward, cross-GPU ESRGAN/VAE) currently
     // allocating on this card. Also must be 0 before a teardown.
     int foreign_aux_inflight() const;

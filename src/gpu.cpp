@@ -229,6 +229,11 @@ int Gpu::inflight_stages() const {
     return reg ? reg->inflight() : 0;
 }
 
+std::int64_t Gpu::contended_ms() const {
+    auto* reg = ledger();
+    return reg ? reg->contended_ms() : 0;
+}
+
 int Gpu::foreign_aux_inflight() const {
     auto* reg = ledger();
     return reg ? reg->foreign_aux_inflight() : 0;

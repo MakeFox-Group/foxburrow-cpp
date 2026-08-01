@@ -67,9 +67,12 @@ protected:
         // allocates storage + DMAs the weights and syncs internally; floor the
         // delta with the exact module footprint so a pool with free blocks
         // can't undercount.
+        // Snapshot the loader + floor for THIS materialise — a concurrent get()
+        // for the same key may be installing a newer pair (see refresh_loader).
+        auto [loader, min_bytes] = load_params_();
         const auto t0 = std::chrono::steady_clock::now();
         const auto before = allocated_bytes_on(device);
-        loader_(*model, device, dtype_);
+        loader(*model, device, dtype_);
         if (device.is_cuda()) {
             c10::cuda::CUDAGuard guard(device);
             torch::cuda::synchronize(device.index());
@@ -78,7 +81,7 @@ protected:
         const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
         const std::size_t module_bytes = resident_module_bytes(**model, device);
         std::size_t measured           = std::max(delta_bytes, module_bytes);
-        if (min_bytes_ && *min_bytes_ > measured) {
+        if (min_bytes && *min_bytes > measured) {
             // Caller-known footprint wins. Log it: a large gap means an
             // automatic measure is blind to part of this component, which is
             // exactly the condition that starves the eviction planner.
@@ -86,9 +89,9 @@ protected:
                          "{:.1f} MiB — recording the floor (automatic measure is blind to "
                          "{:.1f} MiB of this component)",
                          subkind_, measured / (1024.0 * 1024.0),
-                         *min_bytes_ / (1024.0 * 1024.0),
-                         (*min_bytes_ - measured) / (1024.0 * 1024.0));
-            measured = *min_bytes_;
+                         *min_bytes / (1024.0 * 1024.0),
+                         (*min_bytes - measured) / (1024.0 * 1024.0));
+            measured = *min_bytes;
         }
 
         // §7.6.4 bandwidth-ledger feed — the H2D load is a real upstream-PCIe
@@ -138,7 +141,37 @@ protected:
         return copy;
     }
 
+public:
+    // Adopt a LATER caller's loader + footprint floor.
+    //
+    // A master is never erased, so without this the FIRST get() for a key
+    // governs re-materialisation for the life of the process — and these
+    // closures capture PER-JOB state. LTX is the sharp case: its loader captures
+    // that job's activation reserve and decides resident-vs-streaming from it, so
+    // after one small clip every later cold reload made that decision against the
+    // small clip's number, re-opening the OOM the reserve exists to prevent. Its
+    // `resident_floor` cell is only ever written on the resident branch, so a
+    // streaming reload also kept the earlier resident run's ~9.8 GiB as the
+    // ledger floor — which evictable_bytes_on sums into the can-host view,
+    // advertising headroom the card does not have.
+    //
+    // Refreshing is safe because every loader captures its sources by OWNING
+    // shared_ptr (audited when these masters replaced ComponentModuleCache), so
+    // a newer closure is simply a more current description of the same content.
+    void refresh_loader(const LoadFn& loader, std::shared_ptr<std::size_t> min_bytes) {
+        std::lock_guard<std::mutex> lk(load_mu_);
+        loader_    = loader;
+        min_bytes_ = std::move(min_bytes);
+    }
+
 private:
+    // Snapshot under load_mu_ — materialise() runs outside the store's map lock,
+    // so a concurrent get() may be refreshing these while we read them.
+    std::pair<LoadFn, std::shared_ptr<std::size_t>> load_params_() const {
+        std::lock_guard<std::mutex> lk(load_mu_);
+        return {loader_, min_bytes_};
+    }
+
     ComponentPayloadHash         payload_;
     std::string                  label_;
     std::string                  family_;
@@ -146,6 +179,7 @@ private:
     c10::ScalarType              dtype_;
     double                       evict_priority_;
     std::shared_ptr<const void>  src_pin_;
+    mutable std::mutex           load_mu_;
     LoadFn                       loader_;
     std::shared_ptr<std::size_t> min_bytes_;
 };
@@ -181,6 +215,11 @@ public:
             auto it = models_.find(key);
             if (it != models_.end()) {
                 master = it->second;
+                // ADOPT THIS CALLER'S loader + floor. Masters are never erased,
+                // so without this the first get() for a key governs every later
+                // re-materialise — and these closures carry PER-JOB state (see
+                // refresh_loader).
+                master->refresh_loader(loader, std::move(min_bytes));
             } else {
                 master = std::make_shared<ComponentModel<HolderT>>(
                     key, payload, std::move(label), family, subkind, dtype,

@@ -5364,6 +5364,17 @@ void HttpServer::stop() {
     // been dereferencing freed objects on their 5 s heartbeat.
     StatusBroadcaster::get().shutdown();
     InventoryDeltaBroadcaster::get().shutdown();
+    // The WS handler pool and the tagger pool are function-local STATICS
+    // constructed after every main local, so they are joined only at static
+    // destruction — long after `dispatcher` and `bus` are gone. Their in-flight
+    // tasks hold WSSessions that reference both, and a session's work_strand_ is
+    // over ws_handler_pool, NOT the io_context — so joining the io threads below
+    // does not drain queued frame handlers. Same hazard as the broadcasters
+    // above; this function already fixes that one and simply missed these.
+    ws_handler_pool().stop();
+    ws_handler_pool().join();
+    tagger_pool().stop();
+    tagger_pool().join();
     // Clear the global the broadcaster reads, so nothing can re-acquire a
     // pointer to a driver that is about to unwind.
     set_scheduler_driver_instance(nullptr);

@@ -744,7 +744,15 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 cfg.stream_blocks = !resident;
                 // Publish the true resident footprint so the registry entry cannot
                 // under-state it (streaming keeps 0 — its resident set is just the head).
-                if (resident) *resident_floor = block_bytes;
+                //
+                // ASSIGNED BOTH WAYS. This was `if (resident) *resident_floor = ...`
+                // with no else, and the cell is a shared_ptr that survives across
+                // re-materialisations — so once a resident load had written ~9.8 GiB,
+                // a later STREAMING reload (whose real resident set is ~1 GiB)
+                // registered at the stale resident floor. evictable_bytes_on sums
+                // Entry.bytes into the can-host feasibility view, so the card
+                // advertised ~9 GiB of headroom it did not have.
+                *resident_floor = resident ? block_bytes : 0;
                 spdlog::info("[ltx-dit] {} load: blocks {:.1f} GiB + {:.1f} GiB "
                              "job act reserve vs need {:.1f} GiB",
                              resident ? "RESIDENT" : "STREAMING",

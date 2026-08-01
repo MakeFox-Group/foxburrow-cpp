@@ -685,8 +685,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                     } catch (...) {
                         try { WorkQueue::instance().on_stage_failed(ps->id(), "cpu-prep threw (unknown)"); } catch (...) {}
                     }
-                    (is_load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
+                    // WAKE FIRST, then release the drain.
+                    //
+                    // stop()'s drain gates purely on these counters, so
+                    // decrementing before wake() let it observe zero and proceed
+                    // to runners_.clear() and main's teardown while this thread
+                    // was still entering wake() — which locks the driver's own
+                    // mu_ and notifies its cv_. Those are members of an object
+                    // about to be destroyed. Waking first means the counter is
+                    // still non-zero for the whole time we touch `this`, so the
+                    // drain cannot pass us.
                     wake();
+                    (is_load ? load_in_flight_ : bake_in_flight_).fetch_sub(1, std::memory_order_acq_rel);
                 }).detach();
                 break;
             }

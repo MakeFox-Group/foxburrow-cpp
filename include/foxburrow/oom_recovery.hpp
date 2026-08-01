@@ -185,13 +185,29 @@ auto with_oom_recovery(torch::Device device,
         // (invalidate_loaded frees UNet/CLIP/VAE/LoRA + drops their cache entries + emptyCache) so the
         // card ACTUALLY frees. Without this the recovery probe can never reclaim live tensors and the
         // card wedges forever (the original incident). The hook runs on this runner thread → safe.
+        // No lane id to give: this helper takes a Gpu&, not a Lane&, and several
+        // of its callers (the cross-GPU ESRGAN/VAE and caption paths) genuinely
+        // run off no lane at all. With ONE lane per card the hook infers the
+        // caller and frees inline; under GPU-split it cannot, so it MARKS every
+        // lane and frees nothing here — each lane then honours its marker on its
+        // own runner thread at the next ensure_pipeline, and the runner's own
+        // catch does the lane-correct drop immediately after phase 4 rethrows.
+        //
+        // The log says which of those happened. It used to claim "dropped ALL
+        // pipelines (freed 0.0 MiB)" unconditionally, which under split reported
+        // work it had not done.
         const std::size_t term_freed = detail::drop_all_pipelines(device);
         detail::drain_cache(device);
-        spdlog::error("[{}] OOM unrecoverable (drained={}, evicts={}, teardown=done) — dropped ALL "
-                      "pipelines (freed {:.1f} MiB), marking GPU offline + starting recovery probe "
+        spdlog::error("[{}] OOM unrecoverable (drained={}, evicts={}, teardown=done) — {}, "
+                      "marking GPU offline + starting recovery probe "
                       "(which can now reclaim and bring it back)",
                       device.str(), drained_once, per_entry_attempts,
-                      term_freed / (1024.0 * 1024.0));
+                      term_freed > 0
+                          ? fmt::format("dropped ALL pipelines inline (freed {:.1f} MiB)",
+                                        term_freed / (1024.0 * 1024.0))
+                          : std::string("every lane on this card MARKED to drop its "
+                                        "pipelines on its own runner thread (nothing "
+                                        "freed inline from here)"));
         if (device.is_cuda() && Gpus::initialised()) {
             try {
                 // Resolve by PHYSICAL cuda_index, not by subscripting Gpus with it:

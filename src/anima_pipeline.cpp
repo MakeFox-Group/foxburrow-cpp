@@ -432,6 +432,15 @@ struct AnimaPipeline::Impl {
     ledger::Token qwen_token = ledger::kInvalidToken;
     ledger::Token dit_token  = ledger::kInvalidToken;
     ledger::Token vae_token  = ledger::kInvalidToken;
+    // GPU-SPLIT GUARD for the Qwen3 text encoder. That DeviceCopy is keyed by
+    // physical cuda ordinal, not by lane — and ContentKey compares the payload
+    // hash only, so every Anima checkpoint shipping the same Qwen3-0.6B file
+    // resolves to ONE copy per card. The at-output TE-LoRA apply/clear below
+    // mutates it in place, which under parallel_stages > 1 is a data race on the
+    // module's own factor vector, not just crossed conditioning. Cached from the
+    // copy at load time, exactly as ComponentManager does for SDXL's CLIPs.
+    std::shared_ptr<std::shared_mutex> qwen_mu;
+    std::shared_ptr<std::string>       qwen_sig;
     // LoRA signature of the currently-held DiT ("" = clean, no LoRA baked). load_dit
     // re-resolves from the cache when the requested stack's signature differs.
     std::string dit_lora_sig;
@@ -511,6 +520,8 @@ Qwen3Model& AnimaPipeline::load_qwen() {
             /*family=*/"anima");
         impl_->qwen        = loaded.model;
         impl_->qwen_token  = loaded.token;
+        impl_->qwen_mu     = loaded.mu;    // shared-copy mutation guard (GPU-split)
+        impl_->qwen_sig    = loaded.sig;
         impl_->qwen_loaded = true;
     }
     return impl_->qwen;
@@ -793,7 +804,17 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
                 foxburrow::clear_loras(*impl->qwen);
         }
     } te_guard{ nullptr };
-    if (!req.resolved_loras.empty()) {
+    // GPU-SPLIT GUARD, held for the whole stage — the factors sit in the weights
+    // until replaced, so releasing after the apply would let a sibling lane
+    // rewrite them mid-encode. Taken UNCONDITIONALLY, including for a job with no
+    // LoRAs: an empty want-sig against a copy that still carries factors is a
+    // MISMATCH, so it goes exclusive and the clear below actually runs. Gating it
+    // on `!resolved_loras.empty()` is what would let a clean job encode through
+    // the previous job's conditioning. Same shape as SDXL's CLIP scopes.
+    LoraScope qwen_access(impl_->qwen_mu, impl_->qwen_sig,
+                          req.resolved_loras.empty() ? std::string{}
+                                                     : canonical_stack_sig(req.loras));
+    if (qwen_access.needs_apply()) {
         foxburrow::clear_loras(*q);   // defensive: drop factors an aborted prior TE-LoRA job left
         // APPLY_LORA queue_stages row: the TE LoRA delta read-from-disk + at-output attach on the
         // Qwen3 encoder (a DiT-only LoRA no-ops here → a tiny row; a TE LoRA shows the real cost).
@@ -810,6 +831,15 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
         }
         if (te_patched > 0)
             spdlog::info("[anima] text-encoder LoRA: patched {} Qwen3 module(s) at-output", te_patched);
+        qwen_access.mark_applied();
+        // DISARM on success: the factors now MATCH the sig the scope just
+        // recorded, so the revert guard must not strip them at scope exit —
+        // doing so would leave the copy clean while the sig advertises the
+        // stack, and the next request for that stack would take the SHARED path
+        // and encode against clean weights. te_guard is now purely the throw
+        // path, where LoraScope's destructor poisons the sig instead (it only
+        // marks applied on success), forcing the next requester to re-apply.
+        te_guard.impl = nullptr;
     }
 
     // Per-stage check-and-evict for the Qwen3 forward (sequence-bounded → modest working set).
@@ -856,8 +886,14 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     //
     // (Only a stack with real `lora_te_` keys contaminates; a DiT-only stack
     // patches nothing here and leaves nothing behind.)
-    if (impl_->qwen_loaded && impl_->qwen) foxburrow::clear_loras(*impl_->qwen);
-    te_guard.impl = nullptr;   // reverted — the guard now covers only the throw path
+    //
+    // NO explicit clear here any more. The copy's applied-sig now records what is
+    // on it, and every requester takes a LoraScope and acts on needs_apply() —
+    // including one with NO LoRAs, whose empty want-sig mismatches a dirty copy
+    // and forces the clear. Stripping the factors here while leaving the sig
+    // naming them is the desync that made a matching later request take the
+    // SHARED path against clean weights, which is the same defect the SDXL
+    // release paths were fixed for.
     release_qwen_handle();
     return c;
 }
@@ -1029,17 +1065,32 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     const bool needs_reencode =
         pos_sched.size() > 1 || neg_sched.size() > 1 || regional || composable;
 
-    if (!req.resolved_loras.empty() && needs_reencode) {
+    // Same GPU-SPLIT guard as stage_text_encode — this is the second site that
+    // mutates the SHARED per-card Qwen3 copy. Only taken when a re-encode is
+    // actually needed, because unlike text_encode this path does not run for
+    // every job; when it is skipped no mutation happens, so no guard is owed.
+    LoraScope qwen_reencode_access;
+    if (needs_reencode) {
         auto& q = load_qwen();
-        foxburrow::clear_loras(*q);        // drop anything an aborted prior job left
-        te_reencode_guard.impl = impl_.get();   // arm BEFORE attaching (throw-safe revert)
-        int te_patched = 0;
-        for (const auto& [lfile, lscale] : req.resolved_loras)
-            if (lfile) te_patched += foxburrow::apply_lora(*q, *lfile, "lora_te_", lscale);
-        if (te_patched > 0)
-            spdlog::info("[anima] re-encode: re-applied text-encoder LoRA to {} Qwen3 "
-                         "module(s) so edited/regional segments match the primary cond",
-                         te_patched);
+        qwen_reencode_access = LoraScope(
+            impl_->qwen_mu, impl_->qwen_sig,
+            req.resolved_loras.empty() ? std::string{}
+                                       : canonical_stack_sig(req.loras));
+        if (qwen_reencode_access.needs_apply()) {
+            foxburrow::clear_loras(*q);    // drop anything an aborted prior job left
+            te_reencode_guard.impl = impl_.get();   // arm BEFORE attaching (throw-safe revert)
+            int te_patched = 0;
+            for (const auto& [lfile, lscale] : req.resolved_loras)
+                if (lfile) te_patched += foxburrow::apply_lora(*q, *lfile, "lora_te_", lscale);
+            if (te_patched > 0)
+                spdlog::info("[anima] re-encode: re-applied text-encoder LoRA to {} Qwen3 "
+                             "module(s) so edited/regional segments match the primary cond",
+                             te_patched);
+            qwen_reencode_access.mark_applied();
+            // Disarm: the factors match the recorded sig now, so the revert
+            // guard must not strip them (see stage_text_encode).
+            te_reencode_guard.impl = nullptr;
+        }
     }
 
     std::vector<std::pair<int, SingleCond>> pos_conds, neg_conds;
@@ -1230,10 +1281,14 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // content-addressed cache — but it clears qwen_loaded, which made the RAII
         // guard below a no-op on every normal exit. The factors then leaked onto the
         // SHARED encoder and the next job without LoRAs silently encoded through them
-        // (wrong conditioning, no error, until the cache entry was evicted). Clear here,
-        // while the module is still ours to touch; the guard remains as the throw path.
-        if (impl_->qwen_loaded && impl_->qwen) foxburrow::clear_loras(*impl_->qwen);
-        te_reencode_guard.impl = nullptr;   // reverted — disarm so the guard can't double-clear
+        // (wrong conditioning, no error, until the cache entry was evicted).
+        //
+        // NO explicit clear now: the copy's applied-sig records what is attached,
+        // and every requester takes a LoraScope and acts on needs_apply() —
+        // including a no-LoRA one, whose empty want-sig mismatches a dirty copy.
+        // Clearing while leaving the sig naming the stack is the desync that made
+        // a later matching request take the SHARED path against clean weights.
+        te_reencode_guard.impl = nullptr;   // disarm — the sig now governs
         unload_qwen();
         unload_vae();
 

@@ -239,6 +239,19 @@ public:
     struct Loaded {
         HolderT             model{nullptr};
         ledger::Token token = ledger::kInvalidToken;
+        // The SHARED copy's mutation guard and applied-stack signature.
+        //
+        // These copies are keyed by physical cuda ordinal, never by lane — and
+        // ContentKey compares the payload hash only, so two checkpoints shipping
+        // the same encoder file resolve to ONE copy. Any family applying
+        // at-output LoRA factors to it is mutating state every other lane on
+        // that card is reading, which under parallel_stages > 1 is a data race
+        // on the module's own std::vector of factors, not merely wrong
+        // conditioning. SDXL has had this guard since the copies became shared;
+        // the store never handed it to anyone else, so Anima/Z-Image/Flux2 could
+        // not take one even in principle. Build a LoraScope from these.
+        std::shared_ptr<std::shared_mutex> mu;
+        std::shared_ptr<std::string>       sig;
     };
 
     Loaded get(const ComponentPayloadHash& payload,
@@ -284,7 +297,8 @@ public:
         const DeviceCopy copy = master->copy_on(card);
         const auto token = copy.token();
         if (token) card.touch_model(token);
-        return {copy.template as<HolderT>(), token};
+        return {copy.template as<HolderT>(), token,
+                copy.mutation_mu_ptr(), copy.applied_lora_sig_ptr()};
     }
 
     // The device copy already resident for `payload` on `device`, or an INVALID

@@ -209,7 +209,14 @@ std::string Qwen25VLCaptioner::caption(const std::vector<std::uint8_t>& image_by
     if (img_start < 0)
         throw std::runtime_error("Qwen25VL: image_pad token not found in prompt");
     const int64_t T = (int64_t)ids.size();
-    const int max_new = std::max(1, opts.max_new_tokens);
+    // CLAMPED, not just floored — the same clamp joycaption.cpp applies, under a
+    // comment naming this exact failure: the KV cache AND the generation loop are
+    // sized from this value while admission reserves a FLAT budget, so an
+    // unclamped caller value OOMs the card. The wire value is only floored at all
+    // three parse sites and carried verbatim through JobParams, so a request
+    // asking for 500000 tokens reached alloc_kv_cache on this path.
+    // 4096 covers any real caption.
+    const int max_new = static_cast<int>(std::clamp<int64_t>(opts.max_new_tokens, 1, 4096));
     const int64_t Tfull = T + max_new;
 
     // 3. get_rope_index → [3, Tfull] positions (text=sequential; image=t/h/w grid).

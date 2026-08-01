@@ -296,9 +296,16 @@ public:
     }
     int inflight() const { return inflight_.load(std::memory_order_relaxed); }
 
-    // CARD-WIDE CONTENTION CLOCK — cumulative milliseconds during which TWO OR
-    // MORE reservations were in flight on this card, including any window that
-    // is still open right now.
+    // CARD-WIDE CONTENTION CLOCK — cumulative milliseconds LOST to sharing,
+    // accrued as dt*(N-1)/N while N reservations are in flight, and including
+    // the interval still open right now.
+    //
+    // Fair-share, not a boolean: with N stages interleaving on one card each
+    // gets ~1/N of the throughput, so (N-1)/N of the elapsed time is the share
+    // the others took and 1/N is this stage's own work. A boolean clock would
+    // bill two fully-overlapped 5.8 s denoises 5.8 s of contention EACH, clamp
+    // their compute to 0, and emit zero-duration rows — the same useless
+    // telemetry as the bug below, reached by a different route.
     //
     // GpuRunner bills contention out of a stage's pure compute, and it used to
     // do that by stamping a start time before run() and treating the WHOLE stage
@@ -726,10 +733,12 @@ private:
     // boundary a handful of times per stage, so the lock is free, and a metric
     // that races is worse than useless — it is what the billing subtracts.
     mutable std::mutex        contend_mu_;
-    std::int64_t              contended_ns_ = 0;      // closed windows
-    std::chrono::steady_clock::time_point contended_since_{};
-    bool                      contended_open_ = false;
+    std::int64_t              contended_ns_ = 0;      // accrued fair-share loss
+    std::chrono::steady_clock::time_point contend_stamp_{};   // last transition
+    int                       contend_level_ = 0;     // inflight during that interval
     void note_inflight_delta(int prev, int now);      // called on every bump/drop
+    void accrue_contention_locked(std::chrono::steady_clock::time_point t,
+                                  int level);
     // Fragmentation-teardown quiescence (see frag_quiesce_mu / ForeignAuxScope):
     // foreign device ops (tagger forward) shared-lock this + bump the counter;
     // the defrag controller takes it exclusive before a teardown.

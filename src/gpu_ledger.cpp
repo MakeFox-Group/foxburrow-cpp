@@ -1968,33 +1968,47 @@ VRAMReservation GpuLedger::reserve_aux(
 }
 
 void GpuLedger::note_inflight_delta(int prev, int now) {
-    // The card is CONTENDED while two or more reservations are live. Open the
-    // window on the 1->2 crossing and close it on 2->1; anything else leaves the
-    // state alone, so a third concurrent holder does not restart the clock and a
-    // drop from 3 to 2 does not stop it.
-    const bool was = prev >= 2, is = now >= 2;
-    if (was == is) return;
+    if (prev == now) return;
     const auto t = std::chrono::steady_clock::now();
     std::lock_guard lk(contend_mu_);
-    if (is) {
-        if (!contended_open_) { contended_since_ = t; contended_open_ = true; }
-    } else if (contended_open_) {
-        contended_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            t - contended_since_).count();
-        contended_open_ = false;
+    accrue_contention_locked(t, prev);
+    contend_level_ = now;
+}
+
+// FAIR-SHARE attribution, not a boolean "was anything else running".
+//
+// While N reservations are live on one card their kernels interleave on the
+// hardware, so each stage gets roughly 1/N of the throughput: (N-1)/N of the
+// elapsed time is the share lost to the others, and 1/N is genuinely this
+// stage's own work. Accruing dt*(N-1)/N per interval is what makes a fully
+// overlapped stage bill HALF its wall time as contention rather than all of it.
+//
+// A plain contended/not-contended clock is not enough. Two denoises that
+// overlap for their entire 5.8 s would each bill 5.8 s of contention, clamp
+// comp_ms to 0 and emit a zero-duration queue_stages row — the same useless
+// telemetry as the wall-span bug, reached by a different route. Both stages
+// plainly did work; each did about half of it per unit time.
+void GpuLedger::accrue_contention_locked(
+    std::chrono::steady_clock::time_point t, int level)
+{
+    if (contend_stamp_.time_since_epoch().count() != 0 && level >= 2) {
+        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            t - contend_stamp_).count();
+        if (dt > 0)
+            contended_ns_ += static_cast<std::int64_t>(
+                static_cast<double>(dt) * (level - 1) / level);
     }
+    contend_stamp_ = t;
 }
 
 std::int64_t GpuLedger::contended_ms() const {
     std::lock_guard lk(contend_mu_);
-    std::int64_t ns = contended_ns_;
-    // Include the window that is still OPEN, so sampling mid-contention is
-    // honest. Without this a stage that is contended for its whole life would
-    // see zero delta and bill the contention as its own compute.
-    if (contended_open_)
-        ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - contended_since_).count();
-    return ns / 1000000;
+    // Fold in the interval still OPEN at the current level, so sampling
+    // mid-contention is honest. Without this a stage contended for its whole
+    // life would see a zero delta and bill the contention as its own compute.
+    const_cast<GpuLedger*>(this)->accrue_contention_locked(
+        std::chrono::steady_clock::now(), contend_level_);
+    return contended_ns_ / 1000000;
 }
 
 void GpuLedger::release_reservation(std::size_t bytes) {

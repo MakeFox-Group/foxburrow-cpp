@@ -3,6 +3,8 @@
 #include "foxburrow/dit_common.hpp"
 #include "foxburrow/sage_attention.hpp"
 
+#include <c10/cuda/CUDAStream.h>   // RoPE-table cache is keyed by stream (GPU-split)
+
 #include <spdlog/spdlog.h>
 
 #include <cstdlib>
@@ -75,11 +77,19 @@ torch::Tensor WanDiTImpl::build_rope(int64_t F, int64_t Hp, int64_t Wp, torch::D
     // Memoised: the table depends only on the patch grid and device, and is
     // identical across every denoise step. Rebuilding it per step showed up as
     // pure overhead in the reference implementations.
+    // Keyed by STREAM as well as device — same reasoning as the Z-Image RoPE
+    // cache. The table is built by kernels on the building lane's current
+    // stream; with parallel_stages > 1 two lanes share one device but not one
+    // stream, so a device-only key would hand lane B a tensor whose producing
+    // kernels are ordered only against lane A's stream.
     static std::mutex mu;
-    static std::map<std::tuple<int64_t, int64_t, int64_t, int8_t, int8_t>, torch::Tensor> cache;
-    const std::tuple<int64_t, int64_t, int64_t, int8_t, int8_t> key{
+    static std::map<std::tuple<int64_t, int64_t, int64_t, int8_t, int8_t, long long>,
+                    torch::Tensor> cache;
+    const long long stream_id = dev.is_cuda()
+        ? static_cast<long long>(c10::cuda::getCurrentCUDAStream(dev.index()).id()) : 0LL;
+    const std::tuple<int64_t, int64_t, int64_t, int8_t, int8_t, long long> key{
         F, Hp, Wp, static_cast<int8_t>(dev.type()),
-        static_cast<int8_t>(dev.has_index() ? dev.index() : -1)};
+        static_cast<int8_t>(dev.has_index() ? dev.index() : -1), stream_id};
     {
         std::lock_guard<std::mutex> lk(mu);
         auto it = cache.find(key);

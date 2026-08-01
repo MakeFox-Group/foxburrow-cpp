@@ -918,7 +918,21 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     static std::unordered_map<std::string, RopeTables> s_rope_cache;
     RopeTables rope;
     {
+        // Keyed by STREAM as well as device.
+        //
+        // These tensors are produced by kernels enqueued on the building lane's
+        // current stream. With parallel_stages > 1 two lanes share cuda:0 but
+        // have different streams, so a device-only key let lane B take a cache
+        // hit on tables whose build kernels are ordered only against lane A's
+        // stream — a read-before-write with no fence between them. The tables
+        // are small (cos/sin over the axis dims), so a per-stream copy is far
+        // cheaper than the alternative of recording and waiting on an event.
         std::string key = std::to_string(device.is_cuda() ? device.index() : -1)
+                        + "@" + std::to_string(
+                              device.is_cuda()
+                                  ? static_cast<long long>(
+                                        c10::cuda::getCurrentCUDAStream(device.index()).id())
+                                  : 0LL)
                         + "|" + std::to_string(rope_theta_);
         for (int d : axes_dims_) key += "|" + std::to_string(d);
         for (int l : axes_lens_) key += "#" + std::to_string(l);

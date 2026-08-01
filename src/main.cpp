@@ -1099,6 +1099,20 @@ int main(int argc, char** argv) {
                      i, cudnn_ws_bytes / (1024.0 * 1024.0),
                      ctx_bytes / (1024.0 * 1024.0));
 
+        // Per-card OUTPUT-EDGE policy, resolved from this card's own [GPU-<uuid>]
+        // section (falling back to [defaults]). Nothing read the per-card value
+        // before: the submit ceiling installed only the fleet-wide MAXIMUM, so a
+        // card configured smaller than its widest peer had no protection at all,
+        // while three comments asserted it "gates placement". With no INI there is
+        // no section to resolve and the gate stays off, matching the submit path.
+        for (const auto& gc : ini.gpus) {
+            if (gc.uuid != g_uuid) continue;
+            const int edge = foxburrow::eff_max_output_edge(gc, ini.defaults);
+            g.set_max_output_edge(edge);
+            spdlog::info("gpu[{}] max_output_edge: {} px", i, edge);
+            break;
+        }
+
         // Seed the deterministic VRAM ledger budget for this device's
         // registry. The budget is anchored to free_post — the real free VRAM
         // measured right after our CUDA context came up on a quiescent card —
@@ -1327,10 +1341,19 @@ int main(int argc, char** argv) {
     foxburrow::broker_instance().set_fusion_enabled(ini.scheduler.fusion);
     // Request-validation ceiling = the LARGEST max_output_edge any enabled card
     // allows. Anything bigger cannot be produced anywhere on this burrow, so it
-    // is rejected at submit; the per-card value still gates placement. Until
+    // is rejected at submit; the per-card value gates placement (Scheduler skips
+    // a card whose configured edge is smaller than the stage's product). Until
     // this, nothing read the key at all and every request was checked against a
     // hardcoded 8192.
-    {
+    //
+    // Installed ONLY when an INI was actually read. Without one, `ini` is
+    // default-constructed and ini.gpus is never populated (--devices does not add
+    // entries), so widest==0 fell through to the built-in [defaults] 4096 and
+    // SILENTLY narrowed a config-less daemon from the 8192 hard bound — rejecting
+    // 4097..8192 px requests that previously ran, in a mode main() calls "a real
+    // mode". An operator who supplied no policy gets the hard bound, which is what
+    // the ceiling's own comment promises.
+    if (have_ini) {
         int widest = 0;
         for (const auto& g : ini.gpus) {
             if (!g.enabled) continue;

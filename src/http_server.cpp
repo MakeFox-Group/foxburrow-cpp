@@ -2205,13 +2205,17 @@ constexpr int kMaxOutputEdgeHard = 8192;
 
 // The configured ceiling: the LARGEST eff_max_output_edge across enabled cards,
 // installed at startup. Larger than any card can produce is rejected at submit;
-// the per-card value still gates placement. Defaults to the hard bound so a
-// config-less daemon behaves exactly as before.
+// the per-card value gates PLACEMENT, via Gpu::max_output_edge() in the
+// scheduler's fit gate — this is the fleet-wide bound only. Defaults to the hard
+// bound, and main() installs nothing without an INI, so a config-less daemon
+// really does behave exactly as before.
 std::atomic<int> g_max_output_edge{kMaxOutputEdgeHard};
 inline int max_output_edge_limit() {
     return g_max_output_edge.load(std::memory_order_relaxed);
 }
 }  // namespace (reopened below)
+
+int max_output_edge_limit_value() { return max_output_edge_limit(); }
 
 void set_max_output_edge_limit(int edge) {
     if (edge <= 0) return;                       // unset — keep the default

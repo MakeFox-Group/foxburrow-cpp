@@ -375,8 +375,47 @@ std::size_t estimate_rrdbnet_peak_bytes(int tile_in, int batch, int scale,
         kBytesPerElem * kFudge);
 }
 
+std::size_t estimate_rrdbnet_canvas_bytes(int img_h, int img_w, int scale,
+                                          int tile, int tile_pad,
+                                          int batch, int channels)
+{
+    // rrdbnet_tiled_forward allocates three WHOLE-IMAGE buffers that no per-tile
+    // estimate sees: out_padded ([B,C,tiles_y*th*scale, tiles_x*tw*scale], compute
+    // dtype), the cropped `.contiguous()` copy at [B,C,H*scale,W*scale], and
+    // `out.to(caller_dtype)` of that crop. Two are live at once at each hand-off
+    // (canvas+crop while cropping, then crop+converted while converting), so the
+    // peak is max of those two pairs.
+    //
+    // Compute dtype is the net's — fp16 in every shipped upscaler, the same 2 B
+    // assumption estimate_rrdbnet_peak_bytes is calibrated against. The caller
+    // dtype is fp32 on both live paths (upscale_op and the SDXL/Anima hires
+    // tails hand in a float [0,1] image), so 4 B is the honest figure rather
+    // than the optimistic one.
+    constexpr double kComputeElem = 2.0;   // fp16 net weights/activations
+    constexpr double kCallerElem  = 4.0;   // fp32 image in/out
+    if (batch < 1) batch = 1;
+    if (channels < 1) channels = 3;
+
+    // Mirror rrdbnet_tiled_forward's eff_tile(): an axis smaller than tile+pad is
+    // ONE tile sized exactly to the image, so it contributes no padding waste.
+    auto axis = [&](int dim) -> std::pair<double, double> {   // {tile_extent, tiles}
+        if (tile <= 0 || dim <= tile + tile_pad) return {double(dim), 1.0};
+        return {double(tile), double((dim + tile - 1) / tile)};
+    };
+    const auto [th, ty] = axis(img_h);
+    const auto [tw, tx] = axis(img_w);
+
+    const double bc      = double(batch) * double(channels);
+    const double canvas  = bc * (ty * th * scale) * (tx * tw * scale) * kComputeElem;
+    const double crop    = bc * (double(img_h) * scale) * (double(img_w) * scale);
+    const double peak    = std::max(canvas + crop * kComputeElem,
+                                    crop * (kComputeElem + kCallerElem));
+    return static_cast<std::size_t>(peak);
+}
+
 int pick_rrdbnet_tile_size(int scale, int img_h, int img_w, int batch,
-                           std::size_t budget_bytes, int tile_pad, int num_feat)
+                           std::size_t budget_bytes, int tile_pad, int num_feat,
+                           int img_batch, int img_channels)
 {
     if (batch < 1) batch = 1;
     const int max_img = std::max(img_h, img_w);
@@ -399,11 +438,22 @@ int pick_rrdbnet_tile_size(int scale, int img_h, int img_w, int batch,
 
         const auto peak = estimate_rrdbnet_peak_bytes(tile_in, eff_batch, scale,
                                                       num_feat);
-        if (peak <= budget_bytes) return tile;
+        // The whole-image canvas/crop/convert buffers are live ACROSS the tile
+        // loop, so they are additive with the per-tile activation rather than an
+        // alternative to it. Charging only the tile is what let a large input
+        // pick tile=1024 (~6.6 GiB for the default 64-feat net) and then need a
+        // canvas the budget had never seen.
+        const auto canvas = estimate_rrdbnet_canvas_bytes(img_h, img_w, scale, tile,
+                                                          tile_pad, img_batch,
+                                                          img_channels);
+        if (peak + canvas <= budget_bytes) return tile;
     }
     // Image smaller than 128 OR even tile=128 doesn't fit the budget —
     // return 128 anyway so the caller gets an actual forward attempt
-    // (will pad up to 128) instead of silently doing nothing.
+    // (will pad up to 128) instead of silently doing nothing. When the canvas
+    // alone exceeds the budget no tile can help; the caller's OOM ladder is the
+    // remaining line of defence, which is why the submit paths bound the output
+    // edge before any of this runs.
     return 128;
 }
 

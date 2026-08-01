@@ -527,6 +527,9 @@ public:
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
     }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, width_, height_}));
+    }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // UNet + activations at this pass's resolution. CLIPs are NOT counted: the denoise reservation
         // keeps only {UNet}, so the CLIPs used by a local re-encode are evicted before the activation peak.
@@ -1198,6 +1201,9 @@ public:
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
     }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, width_, height_}));
+    }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // S3-DiT streamed weights + block-streaming activations
         // (per-pixel coefficient calibrated empirically).
@@ -1424,6 +1430,9 @@ public:
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
+    }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, width_, height_}));
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // klein-9b DiT is BLOCK-STREAMED: only the persistent head/tail params
@@ -1672,6 +1681,9 @@ public:
         return static_cast<std::size_t>(std::max(0, width_))
              * static_cast<std::size_t>(std::max(0, height_));
     }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, width_, height_}));
+    }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Whole resident stack is live during sampling (qwen hidden held for CFG,
         // DiT resident, VAE loads next); plus modest per-pixel activations.
@@ -1875,6 +1887,9 @@ public:
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(std::max(0, hr_w_))
              * static_cast<std::size_t>(std::max(0, hr_h_));
+    }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, hr_w_, hr_h_}));
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Resident-during-denoise working set = DiT + VAE (the VAE is kept warm for the very
@@ -2308,6 +2323,9 @@ public:
     // re-running a 6.2 GiB text encode to rebuild the context.
     bool retriable() const override { return true; }
     std::size_t footprint_pixels() const override { return geo_.effective_pixels(); }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
+    }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // Weights + activation. umT5 is NOT counted: it ran in the previous
         // stage and is expected to be evicted here (they do not co-fit, and
@@ -2349,6 +2367,9 @@ public:
     StageRole role() const override { return StageRole::TailDrain; }
     bool retriable() const override { return true; }
     std::size_t footprint_pixels() const override { return geo_.effective_pixels(); }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
+    }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // The decoder's OWN predictor is the authority on the activation pyramid
         // and the persistent per-tile feature caches — it is calibrated against
@@ -2558,6 +2579,9 @@ public:
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(geo_.tokens()) * 1024ull;
     }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
+    }
     std::size_t expected_vram_cost(const Gpu&) const override {
         // The stage now runs base + upsample + refine internally; the refine
         // pass at FULL resolution is the peak.
@@ -2593,6 +2617,9 @@ public:
     bool retriable() const override { return true; }
     std::size_t footprint_pixels() const override {
         return static_cast<std::size_t>(geo_.tokens()) * 1024ull;
+    }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
     }
     std::size_t expected_vram_cost(const Gpu&) const override {
         return vram_coeff::kLtxTaeBytes + ltx_clip_bytes(geo_) * 3;

@@ -131,6 +131,18 @@ public:
     // not pixel-bounded (text encode, finalize, tiny stages) → no fit gate.
     virtual std::size_t footprint_pixels() const { return 0; }
 
+    // Longest OUTPUT EDGE in pixels at this stage's working resolution. Gates
+    // placement against a card's configured `max_output_edge`, which three
+    // comments claimed was enforced while nothing in the tree read the per-card
+    // value — the shipped example's asymmetric fleet (4096 / 2048) could place a
+    // 4096 job on the 2048-capped card whenever it won on load and residency.
+    //
+    // Deliberately NOT derived from footprint_pixels(): an edge ceiling and a
+    // pixel budget are different gates, and `pixels <= E*E` would pass an
+    // 8192x512 stage on a 4096-capped card. Default 0 = not edge-bounded (text
+    // encode, finalize, tiny stages) → no per-card gate, same as footprint_pixels.
+    virtual std::size_t footprint_edge() const { return 0; }
+
     // Lifecycle role (Prep / Head / Denoise / TailDrain / Atomic) — drives the driver's per-stage routing
     // and the CPU-lane gating for Prep. Defaults to the op_tag substring scan (classify_stage); subclasses
     // override to DECLARE their role explicitly rather than have it inferred from the op-tag string.

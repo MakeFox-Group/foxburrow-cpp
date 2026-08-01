@@ -56,6 +56,16 @@ private:
 // instead, so a card configured `max_output_edge = 2048` got no protection.
 // Clamped to the hard arithmetic bound internally; 0 or negative leaves the
 // default in place.
+//
+// This is the FLEET-WIDE bound and it only decides whether a request is
+// admissible anywhere. The PER-CARD value is enforced separately, by
+// Gpu::max_output_edge() in the scheduler's fit gate, so a card configured
+// below its widest peer is skipped for stages it may not produce.
 void set_max_output_edge_limit(int edge);
+
+// Read back the installed fleet-wide ceiling. The upscale op needs it: its
+// output edge is input_edge * model_scale, which no submit-time validator can
+// bound because the scale is a property of the chosen upscaler, not the request.
+int max_output_edge_limit_value();
 
 }  // namespace foxburrow

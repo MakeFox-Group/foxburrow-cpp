@@ -159,6 +159,14 @@ void Gpu::set_reserved_overhead(std::size_t cudnn_ws_bytes,
     cuda_ctx_bytes_.store(cuda_ctx_bytes, std::memory_order_release);
 }
 
+void Gpu::set_max_output_edge(int px) {
+    max_output_edge_.store(px > 0 ? px : 0, std::memory_order_release);
+}
+
+int Gpu::max_output_edge() const noexcept {
+    return max_output_edge_.load(std::memory_order_acquire);
+}
+
 bool Gpu::has_ledger() const {
     return ledger() != nullptr;
 }

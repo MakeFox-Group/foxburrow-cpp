@@ -307,6 +307,7 @@ PlacementDecision Scheduler::place(const Stage& stage,
         s.vram_cost_for = [&stage](const Gpu& g) { return stage.expected_vram_cost(g); };
     }
     s.output_pixels = stage.footprint_pixels();   // 0 for non-pixel-bounded stages
+    s.output_edge   = stage.footprint_edge();     // 0 for non-edge-bounded stages
     // One input per upstream OutputRef. Look up the GPU the producer stage RAN on (WorkQueue records it
     // in on_stage_started) so the placer charges a real peer-PCIe penalty and biases a consumer toward
     // its producer's card — a SOFT tiebreaker (one additive term in value()), not a hard pin: the
@@ -551,16 +552,33 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // A pixel-bounded job is placed ONLY on a GPU big enough to host it; a
     // too-small GPU is hard-skipped (never OOM'd). output_pixels==0 (text
     // encode, tag, finalize) fits everywhere.
+    // The OPERATOR's per-card ceiling, independent of the VRAM-derived capacity
+    // above: `max_output_edge` is documented and parsed per [GPU-<uuid>] and in
+    // [defaults], and until now NOTHING read the per-card value — three comments
+    // claimed it "gates placement" while only the fleet-wide MAXIMUM was applied,
+    // at submit. So the shipped example's asymmetric fleet (one card 4096, one
+    // 2048) would happily place a 4096 stage on the 2048 card whenever that card
+    // won on load and residency. Unset (0) means no INI, which keeps the gate off.
+    auto card_allows_edge = [&](int idx) -> bool {
+        if (sch.output_edge == 0) return true;
+        const int cap = gpus.lane(idx).card().max_output_edge();
+        return cap <= 0 || sch.output_edge <= static_cast<std::size_t>(cap);
+    };
     auto card_fits = [&](int idx) -> bool {
-        return sch.output_pixels == 0
-            || sch.output_pixels <= gpu_pixel_capacity(idx);
+        return card_allows_edge(idx)
+            && (sch.output_pixels == 0
+                || sch.output_pixels <= gpu_pixel_capacity(idx));
     };
     // Would it fit once the card is idle? Distinguishes "wait your turn" from
     // "this card can never do this", which are opposite outcomes: the first must
     // queue, the second must fail.
     auto card_fits_when_idle = [&](int idx) -> bool {
-        return sch.output_pixels == 0
-            || sch.output_pixels <= gpu_pixel_capacity(idx, /*assume_idle=*/true);
+        // The edge ceiling is policy, not pressure — an idle card does not gain
+        // permission, so "can never do this" is the correct verdict for it and
+        // the caller must fail rather than queue.
+        return card_allows_edge(idx)
+            && (sch.output_pixels == 0
+                || sch.output_pixels <= gpu_pixel_capacity(idx, /*assume_idle=*/true));
     };
 
     // IDLE-FIRST HARD FILTER. Per direction "Weighting alone should never

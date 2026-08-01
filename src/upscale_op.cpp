@@ -2,6 +2,7 @@
 
 #include "foxburrow/esrgan_common.hpp"
 
+#include "foxburrow/http_server.hpp"    // max_output_edge_limit_value()
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
@@ -77,6 +78,26 @@ UpscaleResult run_upscale(const UpscaleParams& params,
     auto& net = slot.net;
     out.model_scale = net->scale_;
 
+    // Bound the OUTPUT before anything allocates against it. The upscale path has
+    // no submit-time size validation — max_output_edge is checked only inside
+    // parse_generate_query, and the output edge here is input_edge * model_scale,
+    // a product no request-shaped validator can see because the scale belongs to
+    // the chosen upscaler. Unbounded, a large input drives the whole-image canvas
+    // (input_area * scale^2, now modelled in pick_rrdbnet_tile_size) past any
+    // budget, and no tile size can bring it back. Reject with a clear message
+    // instead of grinding through the OOM ladder to the same refusal.
+    {
+        const int lim = max_output_edge_limit_value();
+        const long long out_edge =
+            static_cast<long long>(std::max(out.input_h, out.input_w)) * out.model_scale;
+        if (lim > 0 && out_edge > lim)
+            throw std::runtime_error(
+                "upscale output edge " + std::to_string(out_edge) + " px (" +
+                std::to_string(std::max(out.input_h, out.input_w)) + " x" +
+                std::to_string(out.model_scale) + ") exceeds max_output_edge " +
+                std::to_string(lim));
+    }
+
     // aux_resv must outlive the tile-sizing block — it holds the evicted room
     // THROUGH the ESRGAN forward below. (Bug fix: it was declared inside the
     // if-block, so its destructor released the room before the forward, reopening
@@ -120,7 +141,8 @@ UpscaleResult run_upscale(const UpscaleParams& params,
         }
         tile_size = pick_rrdbnet_tile_size(
             out.model_scale, out.input_h, out.input_w,
-            eff_tile_batch, budget, params.tile_pad, net->num_feat_);
+            eff_tile_batch, budget, params.tile_pad, net->num_feat_,
+            /*img_batch=*/1, /*img_channels=*/3);
     }
     out.tile_size = tile_size;
 

@@ -168,6 +168,16 @@ public:
     void                set_reserved_overhead(std::size_t cudnn_ws_bytes,
                                               std::size_t cuda_ctx_bytes);
 
+    // Per-card POLICY ceiling on the longest output edge this card may produce
+    // (INI `max_output_edge`, [defaults] or per-[GPU-<uuid>]). Unlike the
+    // VRAM-derived pixel capacity this is what the OPERATOR allows, not what the
+    // card can physically hold, so the two gates are independent and both apply.
+    // 0 = unset → not gated (a config-less daemon, or a card whose section and
+    // [defaults] both omit the key while an INI is present, still resolves to
+    // the [defaults] built-in, so 0 only arises with no INI at all).
+    void                set_max_output_edge(int px);
+    int                 max_output_edge()  const noexcept;
+
     // ------- ledger, through the card (step 7 pivot) -------
     //
     // These forward to the per-card GpuLedger. They exist so callers ask the
@@ -448,6 +458,7 @@ private:
     std::atomic<int>    power_draw_w_{0};
     std::atomic<std::size_t> cudnn_ws_bytes_{0};
     std::atomic<std::size_t> cuda_ctx_bytes_{0};
+    std::atomic<int>    max_output_edge_{0};   // 0 = unset → policy gate off
     std::atomic<double> frag_ratio_{0.0};   // default-pool frag ratio (scheduler signal)
     std::atomic<bool>   defragging_{false}; // healthy transient: out of placement for a teardown
     std::atomic<bool>   nvml_stop_{false};

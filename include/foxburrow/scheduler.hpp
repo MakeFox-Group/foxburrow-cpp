@@ -75,6 +75,10 @@ struct Schedulable {
     // so a generate is never forced onto a GPU too small to hold it. 0 = not a
     // pixel-bounded op (no fit gate — e.g. text encode, tag, tiny stages).
     std::size_t     output_pixels = 0;
+    // Longest output edge of this work (px). Gated against each card's
+    // configured max_output_edge, which is a POLICY ceiling and independent of
+    // the VRAM-derived pixel capacity above. 0 = not edge-bounded.
+    std::size_t     output_edge = 0;
     std::optional<int> pinned_gpu;
     // Inputs: one entry per upstream source. For atomic Jobs, this
     // is the external submit (source_gpu = -1, bytes_pcie = image

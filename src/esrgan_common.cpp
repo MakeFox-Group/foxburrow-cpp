@@ -29,7 +29,9 @@ EsrganTiledResult esrgan_tiled_upscale(torch::Device dev,
     out.tile_size = (tile_size_override > 0)
         ? tile_size_override
         : pick_rrdbnet_tile_size(net->scale_, in_h, in_w, eff_batch,
-                                 budget, tile_pad, net->num_feat_);
+                                 budget, tile_pad, net->num_feat_,
+                                 static_cast<int>(img01.size(0)),
+                                 static_cast<int>(img01.size(1)));
 
     RrdbnetTiledOptions opts;
     opts.tile_size     = out.tile_size;

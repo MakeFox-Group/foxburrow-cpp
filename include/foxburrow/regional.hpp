@@ -52,10 +52,22 @@ struct RegionalPromptResult {
 // caller just wants to gate "is this a regional prompt at all?".
 bool detect_regional_keywords(const std::string& prompt);
 
+// Hard ceiling on region count. Every region costs a FULL CLIP-L + CLIP-G
+// encode and a row in the [N, 77*chunks, 2048] stack, and the region count is
+// linear in the number of ADDCOL/ADDROW keywords — so with the 64 MiB body cap
+// a caller could reach tens of thousands of regions (a ~500 KB prompt gives
+// ~70,000, i.e. a ~21 GiB stack) against an encode reservation sized for ONE.
+// 64 is far beyond any real regional prompt: an 8x8 grid is already unusable.
+inline constexpr std::size_t kMaxRegions = 64;
+
 // Parse positive (+ negative). Always returns at least one region — if no
 // keywords are present, returns a single full-image region with the
 // original prompts verbatim. has_per_region_neg = true iff the negatives
 // differ across regions.
+//
+// Throws std::runtime_error if the prompt asks for more than kMaxRegions.
+// Rejecting rather than truncating is deliberate: silently dropping regions
+// renders a DIFFERENT image with no signal to the caller.
 RegionalPromptResult parse_regional_prompt(const std::string& positive,
                                            const std::string& negative);
 

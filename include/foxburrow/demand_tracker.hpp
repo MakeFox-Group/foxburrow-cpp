@@ -42,7 +42,16 @@ public:
     // Record a request for `label`. The label is opaque to the
     // tracker — typically a model file stem. The tracker keys on
     // string equality.
-    void                  record_request(const std::string& label);
+    //
+    // `weight` records N requests AT THE SAME INSTANT as a single entry, which
+    // is what a bot-side "N more of these are coming" hint actually means. It
+    // must not be a loop trip count: the hint's weight is raw wire data, and N
+    // identical time_points decay identically, so the deque entries were pure
+    // duplication — one peer integer became N mutex acquisitions and N deque
+    // pushes on the single EventBus dispatcher thread, blocking every other
+    // subscriber including the JobDone handlers that release lane slots.
+    void                  record_request(const std::string& label,
+                                         double weight = 1.0);
 
     // Decay-weighted demand. exp(-age_min / half_life_min); half-life
     // is 5 minutes by default; window is 15 minutes (older records
@@ -67,13 +76,25 @@ private:
 
     static constexpr std::chrono::minutes  kDemandWindow{15};
     static constexpr double                kHalfLifeMinutes = 5.0;
+    // Ceiling on a single recorded weight. Demand is a RANKING signal — it
+    // orders eviction candidates and triggers the NUMA mirror — so a hint far
+    // beyond any real queue depth cannot make the ordering more correct, it can
+    // only let one wire value dominate every other label for the whole window.
+    static constexpr double                kMaxRecordWeight = 1024.0;
 
-    void prune_locked(const std::string& label,
-                      std::deque<std::chrono::steady_clock::time_point>& q);
+    // One recording instant and how many requests it stands for. Carrying the
+    // count here is what lets a weighted hint be O(1) instead of O(weight):
+    // entries at the same instant have the same decay factor, so summing
+    // `count * 2^(-age/half_life)` is exactly what N separate entries gave.
+    struct Entry {
+        std::chrono::steady_clock::time_point at;
+        double                                count = 1.0;
+    };
+
+    void prune_locked(const std::string& label, std::deque<Entry>& q);
 
     mutable std::mutex mu_;
-    std::unordered_map<std::string,
-                       std::deque<std::chrono::steady_clock::time_point>> q_;
+    std::unordered_map<std::string, std::deque<Entry>> q_;
 
     EventBus*    bus_ = nullptr;
     SubscriberId sub_ = 0;

@@ -95,9 +95,19 @@ struct ComposableSubprompt {
     float       weight;   // trailing ":w" on the subprompt, else 1.0
 };
 
+// Hard ceiling on composable subprompts. Each one is an independent CLIP-L +
+// CLIP-G encode AND an entry in the advanced-conditioning cache, where every
+// entry is then padded up to the LONGEST entry's chunk count — so the cost is
+// subprompts x chunks, two quantities that were both unbounded while the encode
+// reservation was sized for one batch=1 encode. A1111 tops out well under this.
+inline constexpr std::size_t kMaxComposableSubprompts = 32;
+
 // Split a prompt on the AND keyword (composable diffusion) and extract each
 // subprompt's trailing ":weight". Mirrors A1111 get_multicond_prompt_list.
 // No AND -> one subprompt (with any trailing ":weight" still applied, as A1111).
+//
+// Throws std::runtime_error past kMaxComposableSubprompts. Rejecting rather
+// than truncating: dropping subprompts silently renders a different image.
 std::vector<ComposableSubprompt> parse_composable(std::string_view prompt);
 
 // One 77-token chunk: BOS + up to 75 content tokens + EOS, padded to 77.
@@ -106,6 +116,13 @@ struct PromptChunk {
     std::vector<int32_t> tokens;   // size 77
     std::vector<float>   weights;  // size 77
 };
+
+// Hard ceiling on 77-token chunks per prompt (~9,600 content tokens, tens of KB
+// of text — far past any real prompt). Chunk count is the OTHER unbounded factor
+// behind the advanced-conditioning blow-up: the cache pads every entry up to the
+// longest entry's chunk count with real CLIP forwards, and the device tensor is
+// [1, 77*chunks, 2048]. build_chunks throws past this.
+inline constexpr std::size_t kMaxPromptChunks = 128;
 
 // Different padding rules for the two SDXL encoders.
 enum class PadTokenPolicy {

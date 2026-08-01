@@ -600,9 +600,29 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         && !advanced_cond;
     CLIPLEncoder* clip_l_ptr = nullptr;
     CLIPGEncoder* clip_g_ptr = nullptr;
+    // Parsed HERE, above the reservation, because the reservation has to be
+    // sized from the region count. The regional path runs one full CLIP-L +
+    // CLIP-G encode per region and cats them into one stack, but the hold taken
+    // across that whole loop was sized for a SINGLE batch=1 encode — so every
+    // region past the first allocated against a reservation that never saw it.
+    // parse_regional_prompt is pure string work (no GPU, no allocation of
+    // consequence) and nothing between here and the old parse site touches the
+    // prompts, so hoisting it is free and keeps ONE parse rather than two that
+    // could diverge.
+    RegionalPromptResult rp_parsed;   // populated only when regional path is active
+    if (detect_regional_keywords(req.positive_prompt) && req.regional_mode != "off")
+        rp_parsed = parse_regional_prompt(req.positive_prompt, req.negative_prompt);
+    // Composable-conditioning (AND) subprompts encode independently too, and
+    // the advanced-cond cache holds one device encoding per distinct rendered
+    // text — so the encode batch is whichever of the two paths is active.
+    // kMaxRegions / kMaxComposableSubprompts bound both, which is what makes
+    // this a reservation rather than an unbounded promise.
+    const std::size_t encode_batch =
+        std::max<std::size_t>({1, rp_parsed.regions.size(),
+                               advanced_cond ? pos_subs.size() : 1});
     if (!can_use_pre) {
         vram_hold = mgr.ensure_vram_for_stage(
-            sdxl_clip_activation_reservation(mgr, /*batch=*/1),
+            sdxl_clip_activation_reservation(mgr, static_cast<int>(encode_batch)),
             {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
         clip_l_ptr = &mgr.get_clip_l();
         clip_g_ptr = &mgr.get_clip_g();
@@ -690,11 +710,11 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     //              as a non-regional generate (the ADDCOL etc. keywords
     //              flow through to CLIP verbatim and most likely produce
     //              garbage — only useful as a debugging escape hatch).
-    RegionalPromptResult rp_parsed;   // populated only when regional path is active
+    // rp_parsed was filled ABOVE the encode reservation (it has to be, to size
+    // it); this block only selects the mode from the already-parsed result.
     bool regional_attn   = false;     // attention-mode active
     bool regional_latent = false;     // latent-mode active
-    if (detect_regional_keywords(req.positive_prompt) && req.regional_mode != "off") {
-        rp_parsed = parse_regional_prompt(req.positive_prompt, req.negative_prompt);
+    if (!rp_parsed.regions.empty()) {
         if (rp_parsed.regions.size() > 1) {
             if (req.regional_mode == "latent")  regional_latent = true;
             else /* "attn" */                    regional_attn   = true;

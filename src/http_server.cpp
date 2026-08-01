@@ -3062,8 +3062,15 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         // residency planner + PinnedHostCache.
         const std::string label =
             j.value("model_label", "");
-        const int upcoming =
+        // Clamp at the wire boundary. This is a forecast, so a value beyond
+        // any real queue depth carries no extra information — but it fed a
+        // DemandUpdated weight and a LookaheadUpdated count with no validation
+        // at all, and negatives were passed through as-is.
+        constexpr int kMaxUpcoming = 1024;
+        int upcoming =
             j.value("upcoming_count", 0);
+        if (upcoming < 0)            upcoming = 0;
+        if (upcoming > kMaxUpcoming) upcoming = kMaxUpcoming;
         if (!label.empty()) {
             foxburrow::ModelRef mr;
             mr.label = label;

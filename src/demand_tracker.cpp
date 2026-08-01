@@ -30,9 +30,16 @@ void DemandTracker::attach(EventBus& bus) {
             // Treat a DemandUpdated event as if the request was just
             // made `weight` times. This is how bot-side hints
             // multiply into the daemon's local picture.
-            const int reps = std::max(1, static_cast<int>(e.weight));
-            const auto label = e.model_ref.label;
-            for (int i = 0; i < reps; ++i) record_request(label);
+            //
+            // Recorded as ONE weighted entry, never a loop. e.weight comes
+            // straight off the wire (upcoming_count in the WS demand message),
+            // and this subscriber runs inline on the EventBus's single
+            // dispatcher thread — so a loop here turns a peer-supplied integer
+            // into that many mutex acquisitions and deque pushes while every
+            // other subscriber waits, including the JobDone/JobFailed handlers
+            // that release lane slots. Weighted entries decay identically to
+            // the duplicates they replace, so the demand curve is unchanged.
+            record_request(e.model_ref.label, e.weight);
         });
 }
 
@@ -48,11 +55,16 @@ void DemandTracker::detach() {
     sub_ = 0;
 }
 
-void DemandTracker::record_request(const std::string& label) {
+void DemandTracker::record_request(const std::string& label, double weight) {
     if (label.empty()) return;
+    // A hint that is negative, NaN or absurd must not enter the window. Demand
+    // feeds eviction scoring and the mirror policy, so a poisoned weight skews
+    // placement for the whole 15-minute window rather than just wasting time.
+    if (!(weight > 0.0)) weight = 1.0;              // also rejects NaN
+    weight = std::min(weight, kMaxRecordWeight);
     std::lock_guard lk(mu_);
     auto& q = q_[label];
-    q.push_back(std::chrono::steady_clock::now());
+    q.push_back({std::chrono::steady_clock::now(), weight});
     // Trim expired front entries here so a hot label that is recorded but
     // never queried via demand() can't grow its deque without bound (the
     // only other prune path is demand(), which non-mirrored labels never
@@ -65,17 +77,16 @@ void DemandTracker::prune_all() {
     const auto cutoff = std::chrono::steady_clock::now() - kDemandWindow;
     for (auto it = q_.begin(); it != q_.end(); ) {
         auto& q = it->second;
-        while (!q.empty() && q.front() < cutoff) q.pop_front();
+        while (!q.empty() && q.front().at < cutoff) q.pop_front();
         it = q.empty() ? q_.erase(it) : std::next(it);
     }
 }
 
-void DemandTracker::prune_locked(
-    const std::string& label,
-    std::deque<std::chrono::steady_clock::time_point>& q)
+void DemandTracker::prune_locked(const std::string& label,
+                                 std::deque<Entry>& q)
 {
     const auto cutoff = std::chrono::steady_clock::now() - kDemandWindow;
-    while (!q.empty() && q.front() < cutoff) q.pop_front();
+    while (!q.empty() && q.front().at < cutoff) q.pop_front();
     if (q.empty()) q_.erase(label);
 }
 
@@ -83,16 +94,18 @@ double DemandTracker::demand(const std::string& label) const {
     std::lock_guard lk(const_cast<std::mutex&>(mu_));
     auto it = q_.find(label);
     if (it == q_.end()) return 0.0;
-    auto& q = const_cast<std::deque<std::chrono::steady_clock::time_point>&>(it->second);
+    auto& q = const_cast<std::deque<Entry>&>(it->second);
     const_cast<DemandTracker*>(this)->prune_locked(label, q);
     auto fresh = q_.find(label);
     if (fresh == q_.end()) return 0.0;
     const auto now = std::chrono::steady_clock::now();
     double total = 0.0;
-    for (const auto& ts : fresh->second) {
+    for (const auto& e : fresh->second) {
         const double age_min =
-            std::chrono::duration<double>(now - ts).count() / 60.0;
-        total += std::pow(2.0, -age_min / kHalfLifeMinutes);
+            std::chrono::duration<double>(now - e.at).count() / 60.0;
+        // count * decay — identical to summing `count` separate entries
+        // recorded at this instant, which is what the loop used to build.
+        total += e.count * std::pow(2.0, -age_min / kHalfLifeMinutes);
     }
     return total;
 }

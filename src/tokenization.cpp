@@ -733,6 +733,16 @@ std::vector<ComposableSubprompt> parse_composable(std::string_view prompt) {
         else pos = a + 3;
     }
     subs.push_back(p.substr(start));
+    // Bounded before anything sizes itself from the count: each subprompt is a
+    // separate CLIP-L + CLIP-G encode and an advanced-cond cache entry, and
+    // every entry is padded up to the longest one's chunk count with real
+    // forwards — so subprompts multiply chunks. Both were unbounded against a
+    // single-encode reservation.
+    if (subs.size() > kMaxComposableSubprompts)
+        throw std::runtime_error(
+            "prompt has " + std::to_string(subs.size()) +
+            " AND-separated subprompts, limit is " +
+            std::to_string(kMaxComposableSubprompts));
 
     std::vector<ComposableSubprompt> res;
     for (const auto& sub : subs) {
@@ -795,6 +805,17 @@ std::vector<PromptChunk> build_chunks(
         chunks.push_back(std::move(c));
         cur_tokens.clear();
         cur_weights.clear();
+        // Bound the chunk count AS IT GROWS, not after. Chunks are the second
+        // factor in the advanced-cond blow-up: the cache pads every entry up to
+        // the longest entry's chunk count with real CLIP-L + CLIP-G forwards, so
+        // cost is entries x chunks. Nothing capped either one, and the sequence
+        // tensor is [1, 77*chunks, 2048] on the device. Throwing here stops the
+        // work at the limit instead of building the whole thing first.
+        if (chunks.size() > kMaxPromptChunks)
+            throw std::runtime_error(
+                "prompt exceeds " + std::to_string(kMaxPromptChunks) +
+                " x 75-token chunks (" +
+                std::to_string(kMaxPromptChunks * 75) + " tokens)");
     };
 
     auto add_run = [&](const std::vector<int32_t>& ids, float weight) {

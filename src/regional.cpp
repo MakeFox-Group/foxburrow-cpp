@@ -232,6 +232,16 @@ RegionalPromptResult parse_regional_prompt(const std::string& positive,
         add_region(body, 0.0f, 0.0f, 1.0f, 1.0f);
     }
 
+    // Bound the region count BEFORE anything downstream sizes itself from it.
+    // Each region is a full CLIP-L + CLIP-G encode plus a row in the embedding
+    // stack and a [1, lat_h, lat_w] mask plane, and the encode reservation held
+    // across the whole loop is sized for a single batch=1 encode — so an
+    // unbounded count is an unbounded allocation against a fixed reservation.
+    if (out.regions.size() > kMaxRegions)
+        throw std::runtime_error(
+            "regional prompt asks for " + std::to_string(out.regions.size()) +
+            " regions, limit is " + std::to_string(kMaxRegions));
+
     // Prepend the ADDCOMM common text to every region — matches Forge's
     // sd-webui-regional-prompter (comadder: ppl[i] = ppl[0] + ", " + ppl[i]).
     // Common-first keeps it from truncating past 77 tokens and gives it the

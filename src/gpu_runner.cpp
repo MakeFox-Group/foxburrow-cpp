@@ -158,9 +158,19 @@ void GpuRunner::loop() {
             // would then observe Running, not Cancelled, and publish a spurious JobDone). If it already
             // went Cancelled, leave the terminal state intact and skip the start transition; on_job_complete
             // already guards Done behind a non-Cancelled check, so the (now-moot) result is not published.
-            if ((*jp)->state() != JobState::Cancelled) {
-                (*jp)->set_state(JobState::Running);
+            // Honour set_state's RETURN, exactly as the Stage branch below does.
+            // The old `state() != Cancelled` pre-test only caught one of the
+            // three terminals: an already-FAILED job (GpuOffline, or a peer
+            // stage's failure cascading) passed the test, set_state then refused
+            // the transition anyway — and on_job_started still ran, publishing
+            // JobAssigned AFTER JobFailed and permanently re-adding a g_job_gpus
+            // entry that the terminal had just removed. Testing the return
+            // covers every terminal and cannot drift from set_state's own rule.
+            if ((*jp)->set_state(JobState::Running)) {
                 WorkQueue::instance().on_job_started((*jp)->id(), lane_.index());
+            } else {
+                spdlog::info("[gpu-{}] job {} went terminal before run-start "
+                             "— skipping", lane_.index(), (*jp)->id());
             }
         } else if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
             // Same hazard as the Job branch above: a cancel or a stall-reap can

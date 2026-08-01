@@ -811,6 +811,13 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
         JobId                id;
         std::string          error;
         std::vector<StageId> stages;     // ids to clear_stages + StageCancel
+        // …and the Stage objects, to release their take_or_cached input caches.
+        // This was the ONE terminal door left out when the other three
+        // (on_stage_failed / on_job_failed / cancel) were fixed, so it still
+        // leaked the retained inputs as untracked CUDA bytes until reap_terminal
+        // swept the job — and this door fires precisely when a card is already
+        // in trouble.
+        std::vector<std::shared_ptr<Stage>> stage_ptrs;
     };
     std::vector<Reaped> reaped;
     EventBus*           bus = nullptr;
@@ -905,6 +912,12 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                 for (const auto& sid : sit->second) {
                     auto s = stages_.find(sid);
                     if (s == stages_.end()) continue;
+                    // EVERY stage, not only the ones flipped to Cancelled: a
+                    // sibling that finished Done can still be holding a cache
+                    // (only the runner's success path clears it, and a stage
+                    // that never re-ran after an OOM retry kept its inputs).
+                    // Clearing a terminal stage's cache is unconditionally safe.
+                    r.stage_ptrs.push_back(s->second.stage);
                     const auto sst = s->second.stage->state();
                     if (sst != StageState::Done
                         && sst != StageState::Failed
@@ -931,6 +944,11 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
     if (sb) {
         for (const auto& r : reaped) sb->clear_stages(r.stages);
     }
+    // …and the stages' own retained inputs, which clear_stages does not touch.
+    // Same pairing as the other three terminal doors; outside the lock for the
+    // same reason (dropping tensor refcounts runs destructors).
+    for (const auto& r : reaped)
+        for (const auto& s : r.stage_ptrs) if (s) s->clear_input_cache();
     if (bus) {
         for (auto& r : reaped) {
             const ErrorClass ec = classify_error(r.error);

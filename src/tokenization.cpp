@@ -596,7 +596,18 @@ SNode sched_analyze_bracket(const std::string& content, SchedCtx& ctx) {
             //   has '.': (v - flt_offset) * steps    int: (v - int_offset)
             if (has_dot) v = (v - ctx.flt_offset) * static_cast<double>(ctx.steps);
             else         v = (v - static_cast<double>(ctx.int_offset));
-            int when = std::min(ctx.steps, static_cast<int>(v));
+            // Clamp in DOUBLE space, before the narrowing. `v` comes from
+            // std::stod on user prompt text and is unbounded, and converting an
+            // out-of-range double to int is UB — on x86-64 it yields INT_MIN,
+            // which makes `when` hugely negative and INVERTS the schedule
+            // ([a:b:99999999999] would apply b from step 0 instead of never).
+            // Clamping after the cast, as `std::min(steps, (int)v)` did, is too
+            // late. This also pins NaN to 0, since every comparison with NaN is
+            // false and the first branch catches it.
+            double vc = v;
+            if (!(vc > 0.0))                                  vc = 0.0;
+            if (vc > static_cast<double>(ctx.steps))          vc = static_cast<double>(ctx.steps);
+            const int when = static_cast<int>(vc);
             n.when = when;
             if (when >= 1) ctx.collected.insert(when);
             if (segs.size() == 3) {

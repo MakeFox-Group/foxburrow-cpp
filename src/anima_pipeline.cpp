@@ -1776,9 +1776,15 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
                                          // free_vram() reflects what a fresh alloc can actually get
         std::unordered_set<ledger::Token> active_sel;
         if (impl_->vae_token != ledger::kInvalidToken) active_sel.insert(impl_->vae_token);
+        // Pass Anima's OWN per-tile-pixel cost. The selector defaulted to the
+        // SDXL figure (1100 B/px) while the reservation twelve lines below
+        // charges 2048 for the same tile — so it sized against a budget ~1.9x
+        // looser than admission would enforce and could choose a tile the
+        // reservation then refused. One constant now feeds both.
         auto choice = pick_vae_tile_decode(card, card.ledger_free_vram(), Hlat * 8, Wlat * 8,
                                            /*requested_tile_batch=*/1, active_sel,
-                                           /*max_tile_latent=*/96, /*allow_whole_frame=*/true);
+                                           /*max_tile_latent=*/96, /*allow_whole_frame=*/true,
+                                           vram_coeff::kAnimaVaeDecodeTilePxBpp);
         tile = choice.tile_size;
         dec_tile_batch = choice.tile_batch;
     }
@@ -1790,8 +1796,11 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
         const double tile_px = (tile <= 0) ? full_px
             : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
-        stage_hold = ensure_stage_vram(impl_->device,
-                          static_cast<std::size_t>(2048.0 * tile_px + 16.0 * full_px),
+        stage_hold = ensure_stage_vram(
+                          impl_->device,
+                          static_cast<std::size_t>(
+                              vram_coeff::kAnimaVaeDecodeTilePxBpp * tile_px
+                              + 16.0 * full_px),
                           active, "vae_decode");
     }
     auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);

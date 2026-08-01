@@ -97,10 +97,11 @@ ClampedTile clamp_tile(int tile_size_latent, int latent_h, int latent_w) {
 }
 
 std::size_t peak_decode_bytes(int tile_size_latent, int tile_batch,
-                              int out_h, int out_w) {
+                              int out_h, int out_w, double bytes_per_tile_px) {
     const ClampedTile ct = clamp_tile(tile_size_latent, out_h / 8, out_w / 8);
     const std::size_t per_tile = static_cast<std::size_t>(
-        kDecodeBytesPerPx * ct.h_px * ct.w_px);
+        (bytes_per_tile_px > 0.0 ? bytes_per_tile_px : kDecodeBytesPerPx)
+        * ct.h_px * ct.w_px);
     const std::size_t batched_peak = per_tile *
         static_cast<std::size_t>(std::max(1, tile_batch));
     const std::size_t accum = static_cast<std::size_t>(
@@ -439,11 +440,18 @@ VAETileChoice pick_vae_tile_decode(
     int                 requested_tile_batch,
     const std::unordered_set<ledger::Token>& active_tokens,
     int                 max_tile_latent,
-    bool                allow_whole_frame)
+    bool                allow_whole_frame,
+    double              bytes_per_tile_px)
 {
+    // Bind the caller's per-tile-pixel cost into the peak function so the
+    // selector sizes against the SAME coefficient the caller's own reservation
+    // will charge. Anima passes its Wan-VAE figure; SDXL takes the default.
+    auto peak = [bytes_per_tile_px](int t, int b, int h, int w) {
+        return peak_decode_bytes(t, b, h, w, bytes_per_tile_px);
+    };
     return pick_generic(card, free_vram, output_h, output_w,
                         requested_tile_batch, active_tokens,
-                        peak_decode_bytes, decode_time_ms, "decode",
+                        peak, decode_time_ms, "decode",
                         max_tile_latent, allow_whole_frame);
 }
 

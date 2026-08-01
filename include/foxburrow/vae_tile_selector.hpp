@@ -24,6 +24,7 @@
 //   for (auto t : choice.components_to_evict) reg.unload(t);
 //   tiled_vae_decode(vae, z, choice.tile_size, overlap, choice.tile_batch);
 
+#include "foxburrow/cost_model.hpp"   // vram_coeff::* (the ONE coefficient home)
 #include "foxburrow/gpu.hpp"          // Gpu (pulls ledger::Token with it)
 
 #include <cstddef>
@@ -69,7 +70,14 @@ VAETileChoice pick_vae_tile_decode(
     int                 requested_tile_batch,
     const std::unordered_set<ledger::Token>& active_tokens,
     int                 max_tile_latent = 128,     // latent cap (128 = 1024 px)
-    bool                allow_whole_frame = true); // false ⇒ never untiled (encode safety)
+    bool                allow_whole_frame = true,  // false ⇒ never untiled (encode safety)
+    // Per-tile-pixel decode cost. Defaults to the SDXL-calibrated figure, which
+    // is what every caller used to get implicitly — including Anima, whose own
+    // reservation twelve lines later charges 2048 B/px for the SAME tile. The
+    // selector was therefore sizing against a budget ~1.9x looser than the one
+    // admission would then enforce. A caller whose VAE is not SDXL's must pass
+    // its own coefficient so the two agree.
+    double              bytes_per_tile_px = vram_coeff::kSdxlVaeDecodeTilePxBpp);
 
 // Encode variant — input resolution is the IMAGE size, output is latent.
 // VAE encoder has different per-pixel memory profile than decoder

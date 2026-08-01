@@ -68,6 +68,16 @@ inline constexpr double kSdxlVaeDecodeSeedBpp = 700.0;   // per OUTPUT pixel, fu
 // selector explores tile sizes; ≥ the full-image output-px seed above so the
 // selector-driven reservation is the more conservative of the two).
 inline constexpr double kSdxlVaeDecodeTilePxBpp = 1100.0; // per tile px (decode)
+// Anima/Wan VAE, per TILE pixel (decode). Anima's decode reservation has always
+// charged 2048 B/px while its tile SELECTOR silently used the SDXL 1100 above —
+// so the selector sized against a budget ~1.9x looser than admission would then
+// enforce, and could pick a tile the reservation refused. Both now read this one
+// constant, which is the conservative side of the disagreement (the reservation's
+// figure), so unifying cannot make admission MORE permissive than it was.
+// It is a legacy estimate rather than a measurement: it entered as a whole-frame
+// per-decoded-pixel figure and was later reused per-tile-pixel. Worth measuring
+// on a card that can run a large Anima decode; until then the safe side is right.
+inline constexpr double kAnimaVaeDecodeTilePxBpp = 2048.0;
 inline constexpr double kSdxlVaeEncodeTilePxBpp = 800.0;  // per tile px (encode, ~30% lighter)
 inline constexpr double kVaeAccumBytesPerPx     = 12.0;   // [B,3,H,W] fp32 accumulator = 12 B/px (EXACT)
 inline constexpr double kZImageDitSeedBpp     = 1200.0;  // pessimistic; gate uses 600

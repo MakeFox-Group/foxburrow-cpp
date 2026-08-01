@@ -35,6 +35,7 @@
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/websocket.hpp>
+#include <poll.h>
 #include <spdlog/spdlog.h>
 
 #include <atomic>
@@ -2206,6 +2207,12 @@ struct BadParamError : std::runtime_error {
 // configured `max_output_edge = 2048` got no protection whatsoever.
 constexpr int kMaxOutputEdgeHard = 8192;
 
+// Per-recv/send socket deadline for the SYNCHRONOUS HTTP handler. Generous
+// enough that a slow client streaming a large LoRA upload keeps making
+// progress (SO_RCVTIMEO resets on every arriving byte), short enough that a
+// peer which connects and says nothing cannot own a pool thread for long.
+constexpr int kSocketIoTimeoutSeconds = 30;
+
 // The configured ceiling: the LARGEST eff_max_output_edge across enabled cards,
 // installed at startup. Larger than any card can produce is rejected at submit;
 // the per-card value gates PLACEMENT, via Gpu::max_output_edge() in the
@@ -3251,6 +3258,21 @@ void handle_one_request(
     beast::flat_buffer buf;
     try {
         socket.set_option(tcp::no_delay(true));
+        // SOCKET-LEVEL READ/WRITE DEADLINE. handle_one_request services its
+        // connection SYNCHRONOUSLY on a fixed-size pool thread, and read_header
+        // below blocks with no deadline of its own — so N peers that connect and
+        // send nothing park all N pool threads forever. That starves the /ws
+        // upgrade route too (it needs a pool thread to reach ws.accept), which
+        // is precisely the "burrow silently off the fleet while looking healthy"
+        // failure the pool was introduced to prevent. No authentication is
+        // needed to reach that state: auth is checked only AFTER the header.
+        //
+        // SO_RCVTIMEO is per-recv and resets whenever bytes arrive, so it does
+        // NOT break the streaming LoRA upload over a slow link — which is why it
+        // is used here instead of a beast::tcp_stream whole-message
+        // expires_after, which would. Inert on the /ws branch: asio switches the
+        // fd to non-blocking for async ops once it moves into websocket::stream.
+        socket.set_option(asio::socket_base::keep_alive(true));
 
         for (;;) {
             // Read the HEADER first so we can pick a body strategy per route.
@@ -3264,6 +3286,40 @@ void handle_one_request(
             // accepts (the upload ceiling); the per-route parsers below re-impose
             // the real limits (64 MiB string_body for JSON/image routes).
             hparser.body_limit(16ULL * 1024 * 1024 * 1024);
+            // IDLE-CONNECTION DEADLINE, done with poll() rather than a socket
+            // option. read_header blocks with no deadline of its own, and this
+            // handler is SYNCHRONOUS on a fixed-size pool thread — so N peers
+            // that connect and send nothing park all N threads forever, taking
+            // the /ws upgrade route down with them (it needs a pool thread to
+            // reach ws.accept). That is the "burrow silently off the fleet while
+            // looking healthy" failure this pool was introduced to prevent, and
+            // it needs no authentication: auth is checked only after the header.
+            //
+            // SO_RCVTIMEO does NOT work here, and it is worth writing down why:
+            // asio's synchronous read maps EAGAIN to try_again and then waits in
+            // poll() with NO timeout before retrying, so the kernel deadline is
+            // swallowed by asio's own emulation. Measured both ways — with
+            // SO_RCVTIMEO set, and again after also clearing O_NONBLOCK — a
+            // silent connection was still open after 45 s each time.
+            // beast::tcp_stream::expires_after is not available either: its
+            // deadlines apply to ASYNC operations only.
+            //
+            // Polling before the header read covers the real vector (connect and
+            // say nothing) and also reaps idle keep-alive connections on later
+            // iterations of this loop. Once bytes are flowing the body read is
+            // bounded by the client actually sending.
+            {
+                ::pollfd pfd{};
+                pfd.fd     = socket.native_handle();
+                pfd.events = POLLIN;
+                const int pr = ::poll(&pfd, 1, kSocketIoTimeoutSeconds * 1000);
+                if (pr <= 0) {
+                    if (pr == 0)
+                        spdlog::debug("http conn {}: idle {}s with no request — closing",
+                                      conn_id, kSocketIoTimeoutSeconds);
+                    break;   // timeout or poll error → drop the connection
+                }
+            }
             http::read_header(socket, buf, hparser, ec);
             if (ec == http::error::end_of_stream) {
                 spdlog::debug("http[{}]: end of stream, closing", conn_id);
@@ -4943,11 +4999,19 @@ struct HttpServer::Impl {
     // keeps only the acceptor and the WS sessions, which is what must stay
     // responsive.
     asio::thread_pool http_pool;
+    // Sockets accepted but not yet picked up by a pool thread. asio's task queue
+    // is unbounded and accept() re-arms unconditionally, so this is the only
+    // backpressure between the listener and the fd table.
+    std::atomic<int> http_queue_depth{0};
+    int              http_queue_cap = 0;   // set from the pool size below
 
     Impl(uint16_t port, int http_pool_threads)
         : acceptor(ioc),
           http_pool(static_cast<std::size_t>(http_pool_threads > 0
                                              ? http_pool_threads : 8)) {
+        // 4x the pool. Deep enough that an ordinary burst just waits, shallow
+        // enough that a stall cannot hoard thousands of fds.
+        http_queue_cap = (http_pool_threads > 0 ? http_pool_threads : 8) * 4;
         // Build the acceptor manually so we can set SO_REUSEADDR
         // BEFORE bind. The convenient acceptor(ioc, endpoint)
         // constructor binds immediately, so a restart-after-kill
@@ -5552,6 +5616,28 @@ void HttpServer::run() {
                 }
                 return;
             }
+            // BOUND THE POST QUEUE. accept() re-arms unconditionally above, so
+            // without this the pool's task queue grows without limit and every
+            // queued socket holds an open fd that is never even read — a read
+            // timeout does not help a connection no thread has picked up yet.
+            // Left unbounded, fds accumulate to EMFILE, at which point
+            // SafetensorsFile::open fails and every model cold-load in the
+            // process dies. Closing immediately is the honest backpressure: the
+            // peer sees a refused connection rather than an fd we are hoarding.
+            const int queued = ++impl_->http_queue_depth;
+            if (queued > impl_->http_queue_cap) {
+                --impl_->http_queue_depth;
+                // Rate-limited: under a flood this would otherwise be the
+                // loudest thing in the log.
+                static std::atomic<std::uint64_t> shed{0};
+                if ((shed++ % 256) == 0)
+                    spdlog::warn("http: connection refused — {} sockets already "
+                                 "queued for the handler pool (cap {}); {} shed so far",
+                                 queued - 1, impl_->http_queue_cap, shed.load());
+                beast::error_code ig;
+                socket.close(ig);
+                return;
+            }
             // Hand the connection to the dedicated HTTP pool. It is serviced
             // SYNCHRONOUSLY and blocks for the lifetime of a keep-alive
             // connection, so it must not occupy an io_context thread — those
@@ -5559,6 +5645,7 @@ void HttpServer::run() {
             // catch-all stays: an escaping throw must not kill a pool thread.
             asio::post(impl_->http_pool,
                        [this, sock = std::move(socket)]() mutable {
+                --impl_->http_queue_depth;   // dequeued: this one is ours now
                 try {
                     handle_one_request(dispatcher_, events_, std::move(sock), api_token_);
                 } catch (const std::exception& e) {

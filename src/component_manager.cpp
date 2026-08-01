@@ -620,13 +620,36 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     std::size_t unloaded_keep_bytes = 0;
     auto bytes_if_unloaded = [&](ComponentKind k, ledger::Token t) {
         if (keep.count(k) == 0) return;
-        if (t != ledger::kInvalidToken) return;   // already resident
+        // A NON-NULL TOKEN IS NOT PROOF OF RESIDENCY.
+        //
+        // release_unet_handle() and the CLIP releases deliberately KEEP their
+        // tokens after dropping the module handle (any_component_pinned reads
+        // them, and unet_baked_sig_ records which variant was last resolved),
+        // and the entry may have been evicted since. Treating the token as
+        // "resident" charged 0 for a component that then loaded ~5 GiB.
+        if (t != ledger::kInvalidToken && card().model_resident(t)) return;
         unloaded_keep_bytes += real_size_for(k);
     };
     bytes_if_unloaded(ComponentKind::CLIP_L, tok_clip_l_);
     bytes_if_unloaded(ComponentKind::CLIP_G, tok_clip_g_);
-    bytes_if_unloaded(ComponentKind::UNet,   tok_unet_);
     bytes_if_unloaded(ComponentKind::VAE,    tok_vae_);
+    // UNet, with the extra case that broke this: a PENDING STACK CHANGE means
+    // the resident variant is not the one this stage will run. get_unet() drops
+    // it and resolves a DIFFERENT keyed master (clean and each baked stack are
+    // separate masters), so a full ~5 GiB load lands immediately after this
+    // reservation returns. Charging 0 because "a UNet is resident" reserved the
+    // activation only -- measured as `keep={UNet} hold=1536 MiB room=1536 MiB`
+    // followed by "loading UNet (...#bake=...)" and an OOM at 19 MiB free.
+    //
+    // Same shape as the Flux2 under-reservation the plan documents: reserve,
+    // then load on the next line, having charged nothing for the load.
+    const bool unet_variant_changing = (pending_bake_sig_ != unet_baked_sig_);
+    if (keep.count(ComponentKind::UNet) != 0 &&
+        (unet_variant_changing ||
+         tok_unet_ == ledger::kInvalidToken ||
+         !card().model_resident(tok_unet_))) {
+        unloaded_keep_bytes += real_size_for(ComponentKind::UNet);
+    }
 
     // Two-tier active sets for the registry's eviction:
     //   hard_active = LOADED keep components — never evict.

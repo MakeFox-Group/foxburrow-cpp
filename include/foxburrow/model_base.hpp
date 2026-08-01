@@ -441,9 +441,22 @@ public:
     // Reporting the truth makes that unload DECLINE, and the ledger retries once
     // the copy is really there.
     bool drop_copy(int cuda_index) {
-        std::lock_guard<std::mutex> lk(copies_mu_);
-        return copies_.erase(cuda_index) > 0;
+        bool erased = false;
+        {
+            std::lock_guard<std::mutex> lk(copies_mu_);
+            erased = copies_.erase(cuda_index) > 0;
+        }
+        // Outside copies_mu_: a subclass may take its own lock here, and this
+        // runs inside an eviction hook where lock order matters.
+        if (erased) on_copy_dropped(cuda_index);
+        return erased;
     }
+
+    // Hook for a subclass that holds per-card state alongside the DeviceCopy.
+    // ComponentModel uses it to release the source file a streamed copy was
+    // reading from — that source must outlive the copy, and only the copy's
+    // owner knows when it is gone.
+    virtual void on_copy_dropped(int /*cuda_index*/) {}
 
 protected:
     // Subclasses implement the actual load. Called ONCE per (model, card) --

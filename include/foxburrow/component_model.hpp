@@ -69,7 +69,12 @@ protected:
         // can't undercount.
         // Snapshot the loader + floor for THIS materialise — a concurrent get()
         // for the same key may be installing a newer pair (see refresh_loader).
-        auto [loader, min_bytes] = load_params_();
+        const LoadParams lp = load_params_();
+        const auto& loader    = lp.loader;
+        const auto& min_bytes = lp.min_bytes;
+        // Bind the source to THIS card's copy before the load, so it cannot be
+        // released between here and publication.
+        retain_pin_for_(g.cuda_index(), lp.pin);
         const auto t0 = std::chrono::steady_clock::now();
         const auto before = allocated_bytes_on(device);
         loader(*model, device, dtype_);
@@ -155,21 +160,55 @@ public:
     // ledger floor — which evictable_bytes_on sums into the can-host view,
     // advertising headroom the card does not have.
     //
-    // Refreshing is safe because every loader captures its sources by OWNING
-    // shared_ptr (audited when these masters replaced ComponentModuleCache), so
-    // a newer closure is simply a more current description of the same content.
-    void refresh_loader(const LoadFn& loader, std::shared_ptr<std::size_t> min_bytes) {
+    // THE SOURCE PIN MOVES WITH THE LOADER. Replacing loader_ destroys the
+    // previous std::function and with it every shared_ptr it captured —
+    // including the SafetensorsFile the streaming families keep only as a RAW
+    // pointer minted inside the loader (zimage/flux2/ltx do
+    // `ssrc.file = src.get()`). Refreshing the loader alone therefore freed the
+    // mmap that an already-resident copy was still streaming blocks from: the
+    // dispatcher re-opens every bundle file on every submission, so the previous
+    // file's last non-loader reference is dropped each job, and content_tag
+    // (size+mtime) hashes each fresh object to the same store key.
+    //
+    // The ctor's src_pin_ protects only the FIRST loader's file, which is why
+    // this went unnoticed — the hazard needs a re-materialise after an eviction
+    // followed by another get() for the same key.
+    void refresh_loader(const LoadFn& loader,
+                        std::shared_ptr<std::size_t> min_bytes,
+                        std::shared_ptr<const void>  src_pin) {
         std::lock_guard<std::mutex> lk(load_mu_);
-        loader_    = loader;
-        min_bytes_ = std::move(min_bytes);
+        loader_      = loader;
+        min_bytes_   = std::move(min_bytes);
+        pending_pin_ = std::move(src_pin);
+    }
+
+    // Called by Model<> when a card's copy is actually erased — release the
+    // source that copy was streaming from. Keyed per card because two cards can
+    // hold copies built by DIFFERENT loaders, so a single "live pin" slot would
+    // free one card's file while the other still reads it.
+    void on_copy_dropped(int cuda_index) override {
+        std::lock_guard<std::mutex> lk(load_mu_);
+        live_pins_.erase(cuda_index);
     }
 
 private:
+    struct LoadParams {
+        LoadFn                       loader;
+        std::shared_ptr<std::size_t> min_bytes;
+        std::shared_ptr<const void>  pin;
+    };
     // Snapshot under load_mu_ — materialise() runs outside the store's map lock,
-    // so a concurrent get() may be refreshing these while we read them.
-    std::pair<LoadFn, std::shared_ptr<std::size_t>> load_params_() const {
+    // so a concurrent get() may be refreshing these while we read them. The pin
+    // travels in the snapshot so the loader we are about to run cannot have its
+    // source freed out from under it mid-load.
+    LoadParams load_params_() const {
         std::lock_guard<std::mutex> lk(load_mu_);
-        return {loader_, min_bytes_};
+        return {loader_, min_bytes_, pending_pin_ ? pending_pin_ : src_pin_};
+    }
+    // Bind the pin that produced this card's copy to that copy's lifetime.
+    void retain_pin_for_(int cuda_index, std::shared_ptr<const void> pin) {
+        std::lock_guard<std::mutex> lk(load_mu_);
+        live_pins_[cuda_index] = std::move(pin);
     }
 
     ComponentPayloadHash         payload_;
@@ -178,10 +217,16 @@ private:
     std::string                  subkind_;
     c10::ScalarType              dtype_;
     double                       evict_priority_;
-    std::shared_ptr<const void>  src_pin_;
+    std::shared_ptr<const void>  src_pin_;      // the FIRST loader's source
     mutable std::mutex           load_mu_;
     LoadFn                       loader_;
     std::shared_ptr<std::size_t> min_bytes_;
+    std::shared_ptr<const void>  pending_pin_;  // source for the NEXT materialise
+    // Source held per resident copy, released by on_copy_dropped. Bounded by the
+    // number of cards, not by uptime — which matters because the dispatcher
+    // mints a fresh SafetensorsFile per submission, so retaining every pin ever
+    // seen would be an unbounded pile of mmaps.
+    std::unordered_map<int, std::shared_ptr<const void>> live_pins_;
 };
 
 // One store per component slot, keyed by content. Mirrors
@@ -219,7 +264,7 @@ public:
                 // so without this the first get() for a key governs every later
                 // re-materialise — and these closures carry PER-JOB state (see
                 // refresh_loader).
-                master->refresh_loader(loader, std::move(min_bytes));
+                master->refresh_loader(loader, std::move(min_bytes), src_pin);
             } else {
                 master = std::make_shared<ComponentModel<HolderT>>(
                     key, payload, std::move(label), family, subkind, dtype,

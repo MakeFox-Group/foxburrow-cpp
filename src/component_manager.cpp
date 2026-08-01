@@ -216,6 +216,12 @@ void ComponentManager::clear_loras_all() {
 
 void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes,
                                                VRAMReservation* hold) {
+    // Guarded by life_->m like the other mutators — it writes lora_slot_bytes_
+    // and tok_lora_, the SAME fields the at-output unload hook writes under that
+    // mutex. It was the one mutator the previous pass missed. Calls only
+    // card().forget_model / set_model_bytes / register_model, none of which
+    // invoke this manager's hook, so there is no re-entrancy on this mutex.
+    std::lock_guard<std::mutex> _life_lk(life_->m);
     lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
     const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
 
@@ -282,10 +288,25 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes,
         // still real and the honest answer is to DECLINE rather than let the
         // ledger debit memory that was never freed. The next stage re-acquires the
         // handles, so a later attempt succeeds.
+        // PER SLOT, not per component. A slot carrying ZERO bytes has no factors
+        // of ours attached, so there is nothing to clear and it must not block
+        // the unload — requiring CLIP-L, CLIP-G and UNet to be simultaneously
+        // loaded made this hook unable to EVER return true, because no SDXL path
+        // produces that state: the CLIPs are released before get_unet() runs, on
+        // both the single and batch paths, and encode_prompts_only is CLIP-only.
+        //
+        // A slot that DOES carry bytes but whose handle is gone still declines,
+        // and that remains the honest answer: release_clip_handles and
+        // release_unet_handle deliberately leave the factors on the shared
+        // copies, so those bytes really are resident and reporting them freed
+        // would under-count the card by exactly that much.
+        const bool clip_has_factors = lora_slot_bytes_[static_cast<int>(LoraSlot::Clip)] > 0;
+        const bool unet_has_factors = lora_slot_bytes_[static_cast<int>(LoraSlot::Unet)] > 0;
         bool all_cleared = true;
-        auto clear_one = [&](auto& holder, bool loaded,
+        auto clear_one = [&](auto& holder, bool loaded, bool has_factors,
                              const std::shared_ptr<std::shared_mutex>& mu,
                              const std::shared_ptr<std::string>& sig) {
+            if (!has_factors) return;                    // nothing of ours here
             if (!loaded || !holder) { all_cleared = false; return; }
             if (mu) {
                 std::unique_lock<std::shared_mutex> ex(*mu, std::try_to_lock);
@@ -297,9 +318,9 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes,
             foxburrow::clear_loras(*holder);
             if (sig) sig->clear();
         };
-        clear_one(clip_l_, clip_l_loaded_, clip_l_mu_, clip_l_sig_);
-        clear_one(clip_g_, clip_g_loaded_, clip_g_mu_, clip_g_sig_);
-        clear_one(unet_,   unet_loaded_,   unet_mu_,   unet_sig_);
+        clear_one(clip_l_, clip_l_loaded_, clip_has_factors, clip_l_mu_, clip_l_sig_);
+        clear_one(clip_g_, clip_g_loaded_, clip_has_factors, clip_g_mu_, clip_g_sig_);
+        clear_one(unet_,   unet_loaded_,   unet_has_factors, unet_mu_,   unet_sig_);
         if (!all_cleared) return false;   // bytes still resident — do not lie
         tok_lora_ = ledger::kInvalidToken;
         // Factors are gone from every component; a later apply starts fresh.

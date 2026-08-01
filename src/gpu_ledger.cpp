@@ -370,7 +370,7 @@ void GpuLedger::forget(Token t) {
     entries_.erase(it);
 }
 
-std::size_t GpuLedger::unload(Token t, UnloadOutcome* outcome) {
+std::size_t GpuLedger::unload(Token t, UnloadOutcome* outcome, bool respect_pins) {
     auto note = [&](UnloadOutcome o) { if (outcome) *outcome = o; };
     note(UnloadOutcome::Gone);
     std::function<bool()> hook;
@@ -398,7 +398,13 @@ std::size_t GpuLedger::unload(Token t, UnloadOutcome* outcome) {
         // token that means its hook strips factors out from under a running
         // denoise. Checking here protects every scan-then-unload caller by
         // construction; they all already tolerate a victim that frees nothing.
-        if (it->second.e.pinned) { note(UnloadOutcome::Pinned); return 0; }
+        //
+        // Only for those callers. An OWNER releasing its own component passes
+        // respect_pins=false: the terminal-OOM teardown runs while the failing
+        // stage's own reservation still pins the UNet it is trying to free, so
+        // an unconditional check made drop_all_pipelines a no-op in exactly the
+        // situation it exists for.
+        if (respect_pins && it->second.e.pinned) { note(UnloadOutcome::Pinned); return 0; }
         it->second.unloading = true;   // claim — released on decline, erased on free
         freed = it->second.e.bytes;
         hook  = it->second.e.unload;   // COPY — if the hook DECLINES (a still-shared
@@ -751,7 +757,7 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
         UnloadOutcome outcome = UnloadOutcome::Gone;
         {
             ComponentLoadScope evict_scope(StageKind::EVICT, c->label);
-            hook_freed = unload(c->token, &outcome);       // drops the holder → live falls
+            hook_freed = unload(c->token, &outcome, /*respect_pins=*/true);   // drops the holder → live falls
         }
         // Only TALLY this victim as evicted if the unload hook actually released
         // the storage. A still-shared content-addressed module DECLINES (hook
@@ -893,7 +899,7 @@ std::size_t GpuLedger::recover_one_oom(const std::unordered_set<Token>& active) 
         }
     }
     if (victim == kInvalidToken) return 0;
-    const auto freed = unload(victim);
+    const auto freed = unload(victim, nullptr, /*respect_pins=*/true);
     c10::cuda::CUDAGuard g(device_);
     c10::cuda::CUDACachingAllocator::emptyCache();
     spdlog::warn("[{}] vram-registry: OOM recovery freed {:.1f} MiB",
@@ -1122,7 +1128,7 @@ std::size_t GpuLedger::hard_teardown(const std::unordered_set<Token>& active) {
                  "(everything non-pinned not currently active)",
                  device_.str(), victims.size());
     for (auto tok : victims) {
-        freed += unload(tok);
+        freed += unload(tok, nullptr, /*respect_pins=*/true);
     }
     // Drain PyTorch's caching allocator AFTER all unloads so freed blocks
     // collapse back to the driver in one shot. This is also where any

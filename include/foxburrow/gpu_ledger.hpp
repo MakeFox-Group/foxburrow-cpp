@@ -150,8 +150,18 @@ public:
 
     // Force-unload one entry. Returns the bytes that were freed (the entry's
     // recorded `bytes`), or 0 if nothing was freed — pass `outcome` to learn
-    // which of the four cases above applied.
-    std::size_t unload(Token t, UnloadOutcome* outcome = nullptr);
+    // which of the five cases above applied.
+    //
+    // `respect_pins` is for SCAN-THEN-UNLOAD callers only — reserve_for,
+    // recover_one_oom, hard_teardown — which pick victims under a shared lock
+    // and unload outside it, so a token can be pinned in between. An OWNER
+    // releasing its own component (ComponentManager::unload_unet, a family
+    // pipeline dropping its handle) must NOT respect pins: the terminal-OOM
+    // teardown runs while the failing stage's own reservation still pins the
+    // very UNet it exists to free, so honouring the pin there made
+    // drop_all_pipelines unable to free the working set it was written for.
+    std::size_t unload(Token t, UnloadOutcome* outcome = nullptr,
+                       bool respect_pins = false);
 
     // Free space for an upcoming allocation. Two-tier eviction policy:
     //

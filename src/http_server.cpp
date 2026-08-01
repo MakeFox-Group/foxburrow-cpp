@@ -1905,11 +1905,13 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         }
     }
 
-    // Pinned-slot pool stats — feeds the soak harness's leak gate
-    // (EXPECTATIONS §17 line 169 + PLAN §4 Step 5 acceptance gate).
-    {
-        nlohmann::json pools = nlohmann::json::array();
-    }
+    // (A block here built a local `pools` JSON array and dropped it on the floor
+    // — never assigned into `out` — under a comment naming the soak harness's
+    // pinned-slot leak gate. It emitted nothing, so the gate it advertised had no
+    // data. There is no separate pinned-slot pool to report: the pinned memory in
+    // this process is the staging ring, published as `staging_ring` immediately
+    // above. Removed rather than filled in, so /status does not carry a key that
+    // duplicates the ring.)
 
     // Operator-level capability advertisement (the new system —
     // the bot's PickBurrowFor logic reads job_kinds + models_available
@@ -4707,10 +4709,10 @@ void handle_one_request(
                     }
                 }
 
-                // Pinned-slot pool stats — soak leak gate.
-                {
-                    nlohmann::json pools = nlohmann::json::array();
-                }
+                // (Removed: a local `pools` array built and dropped without ever
+                // being assigned into `out`, mirroring the same vestigial block in
+                // status_snapshot_json. The pinned memory in this process is the
+                // staging ring, already published as `staging_ring` above.)
 
                 if (!write_json(out)) break;
                 if (!req.keep_alive()) break;
@@ -5275,6 +5277,17 @@ HttpServer::~HttpServer() { stop(); }
 
 void HttpServer::stop() {
     stop_ = true;
+    // Stop the broadcasters FIRST. Both hold a raw Dispatcher* installed by this
+    // server's ctor, and StatusBroadcaster's loop additionally reaches the global
+    // scheduler_driver_instance() — both of which point at locals in main whose
+    // destruction order is server, then driver, then dispatcher. Left running,
+    // they were joined only during static destruction, by which point they had
+    // been dereferencing freed objects on their 5 s heartbeat.
+    StatusBroadcaster::get().shutdown();
+    InventoryDeltaBroadcaster::get().shutdown();
+    // Clear the global the broadcaster reads, so nothing can re-acquire a
+    // pointer to a driver that is about to unwind.
+    set_scheduler_driver_instance(nullptr);
     impl_->ioc.stop();
     for (auto& t : threads_) if (t.joinable()) t.join();
     threads_.clear();

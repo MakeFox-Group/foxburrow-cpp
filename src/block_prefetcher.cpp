@@ -79,8 +79,9 @@ void BlockPrefetcher::configure(SafetensorsFile* file, KeyMapper mapper) {
 //   model. If even evicting everything evictable still can't satisfy
 //   the depth, that D is infeasible and skipped.
 //
-// The formula uses a 1.5 GiB activation reserve — enough to cover the
-// 1024² Z-Image working set with margin. Larger image sizes will see a
+// The formula reserves vram_prefetch_reserve_bytes() for activations — 512 MiB
+// by default, settable as `[defaults] vram_prefetch_reserve_mib` (it was a
+// hardcoded 1.5 GiB when this paragraph was written). Larger image sizes see a
 // smaller free pool and (correctly) pick smaller depths.
 // ---------------------------------------------------------------------------
 

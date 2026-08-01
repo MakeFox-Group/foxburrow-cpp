@@ -456,7 +456,12 @@ private:
     std::chrono::steady_clock::time_point prog_start_{};  // batch start
     std::chrono::steady_clock::time_point prog_last_{};   // last progress line
 
-    EventBus* bus_ = nullptr;
+    // ATOMIC: attach() publishes this from the main thread AFTER start() has
+    // already launched the hasher and watcher threads, all of which read it to
+    // publish ModelReady / ModelDiscovered / ModelRemoved. As a plain pointer
+    // that store raced every one of those reads — benign on x86-64, undefined by
+    // the standard and reportable by TSAN.
+    std::atomic<EventBus*> bus_{nullptr};
 
     // inotify-backed filesystem watch for live ModelDiscovered /
     // ModelRemoved events. Started by start() after the initial

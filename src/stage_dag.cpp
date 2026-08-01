@@ -12,25 +12,32 @@ Stage::Stage(JobId job_id, OpTag op_tag,
 Stage::~Stage() = default;
 
 bool Stage::set_state(StageState s) {
-    const bool to_live = (s == StageState::Pending  || s == StageState::Ready
-                       || s == StageState::Assigned || s == StageState::Running);
-    if (to_live) {
-        // CAS rather than load-then-store: the reaper and the runner can race
-        // here, and a plain check would let both pass and one resurrect a
-        // terminal stage.
-        StageState cur = state_.load(std::memory_order_acquire);
-        for (;;) {
-            if (cur == StageState::Done || cur == StageState::Failed
-                || cur == StageState::Cancelled)
-                return false;
-            if (state_.compare_exchange_weak(cur, s,
-                                             std::memory_order_acq_rel,
-                                             std::memory_order_acquire))
-                return true;
-        }
+    // FIRST TERMINAL WINS, for live AND terminal targets alike.
+    //
+    // The live case has always CAS'd: the reaper and the runner race here and a
+    // plain check would let both pass and one resurrect a terminal stage. The
+    // terminal case fell through to an unconditional store, so Done overwrote
+    // Cancelled — and every stage self-stamps Done at the end of its run() body.
+    // A stage the stall reaper had already Cancelled therefore came back Done a
+    // moment later, which made WorkQueue::on_stage_complete's late-done drop
+    // guard unreachable: it tests for a non-Done current state, and the state was
+    // always Done by the time it looked. The result was a StageDone published for
+    // a stage the bot had been told was cancelled, a Done stage record inside a
+    // Failed job, and a wasted all-stages readiness rescan.
+    //
+    // Making the transition first-wins gives the terminal state exactly one
+    // owner and turns that guard live, without having to remove the trailing
+    // set_state(Done) from forty-odd run() bodies.
+    StageState cur = state_.load(std::memory_order_acquire);
+    for (;;) {
+        if (cur == StageState::Done || cur == StageState::Failed
+            || cur == StageState::Cancelled)
+            return false;   // already terminal — the first one stands
+        if (state_.compare_exchange_weak(cur, s,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+            return true;
     }
-    state_.store(s, std::memory_order_release);
-    return true;
 }
 
 void Stage::set_progress(double pct) {

@@ -196,6 +196,28 @@ double load_penalty(const Lane& g) {
     return queued * kStageWallMs + inflight_ms;
 }
 
+// Rate-limit a per-(gpu, op) placement diagnostic to once per 30 s.
+//
+// place() runs once per pooled stage plus twice per tail bucket, and the driver
+// drops to a 20 ms cadence whenever tail or prep work is pending — so an
+// unthrottled warn inside the per-GPU loop emits (too-small cards x stages)
+// lines at up to 50 ticks/s for as long as the condition holds. The two other
+// diagnostics in this function already carried this idiom inline; the fit gate
+// did not, which is what let it flood.
+bool placement_warn_due(int gpu_index, const std::string& op_tag) {
+    static std::mutex s_mu;
+    static std::map<std::pair<int, std::string>,
+                    std::chrono::steady_clock::time_point> s_last;
+    const auto tnow = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(s_mu);
+    auto& stamp = s_last[{gpu_index, op_tag}];
+    if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
+        stamp = tnow;
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 // §S.3.1 toggle the predicted_free_ms busy-pricing (default off; set from [scheduler] use_predicted_free_ms).
@@ -653,12 +675,18 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // onto a card. Reporting that as a permanent "resolution too large"
             // terminalized jobs that would have run fine moments later.
             const bool idle_fits = card_fits_when_idle(static_cast<int>(i));
-            spdlog::warn("[cuda:{}] fit gate {} {}: needs {} px, capacity {} px "
-                         "(idle capacity {} px, gate_bpp={:.0f})",
-                         i, idle_fits ? "DEFERRED (busy)" : "REFUSED (too large)",
-                         sch.op_tag, sch.output_pixels,
-                         gpu_pixel_capacity(static_cast<int>(i)),
-                         gpu_pixel_capacity(static_cast<int>(i), true), gate_bpp);
+            // Throttled per (gpu, op), like the two sibling diagnostics below.
+            // A stage that does not fit stays Pooled and re-enters place() every
+            // tick, so this warned on every too-small card on every tick — tens
+            // of lines per second for as long as the fitting card stayed busy.
+            if (placement_warn_due(static_cast<int>(i), sch.op_tag)) {
+                spdlog::warn("[cuda:{}] fit gate {} {}: needs {} px, capacity {} px "
+                             "(idle capacity {} px, gate_bpp={:.0f})",
+                             i, idle_fits ? "DEFERRED (busy)" : "REFUSED (too large)",
+                             sch.op_tag, sch.output_pixels,
+                             gpu_pixel_capacity(static_cast<int>(i)),
+                             gpu_pixel_capacity(static_cast<int>(i), true), gate_bpp);
+            }
             if (idle_fits) {
                 deferred_busy = true;
                 last_reason = "cuda:" + std::to_string(i) + " busy (transient)";
@@ -1184,8 +1212,48 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             auto& card = gpus.lane(gi).card();
             const auto keys = sch.keep_keys_for ? sch.keep_keys_for(card)
                                                 : std::vector<ContentKey>{};
-            return card.warm_bytes(keys);
+            if (!keys.empty()) return card.warm_bytes(keys);
+            // FALLBACK when the stage declares no keep-set.
+            //
+            // Only the four SDXL stages return content keys today; the other 38
+            // return {} (deliberately, pending the per-family landing). warm_bytes
+            // over an empty set is 0, so for Z-Image / Flux2 / Anima / Wan / LTX
+            // this line printed `cold (0 MiB resident) | warm cards=0` on EVERY
+            // placement, and the "COLD WINNER, WARM IDLE CARD PASSED OVER" alarm —
+            // which this block's own comment calls the line to grep for — could
+            // never fire for five of six families.
+            //
+            // Worse, it contradicted the decision it was reporting: the scorer DID
+            // credit those resident bytes, via the label + cross-payload sum in
+            // resident_request_bytes. Fall back to exactly that sum, so the verdict
+            // and the MiB beside it describe what actually drove the pick. It is
+            // coarser than a keep-set (label-scoped, not component-scoped) and is
+            // labelled as such in the line below.
+            if (sch.model_ref.label.empty() || !card.has_ledger()) return 0;
+            std::size_t sum = 0;
+            std::unordered_set<std::string> credited;
+            for (const auto& e : card.residency_snapshot()) {
+                if (e.label != sch.model_ref.label) continue;
+                sum += e.bytes;
+                if (e.payload.valid()) credited.insert(e.payload.digest.hex());
+            }
+            if (!m_payload_bytes.empty()) {
+                for (const auto& e : card.residency_snapshot()) {
+                    if (e.label == sch.model_ref.label || !e.payload.valid()) continue;
+                    const std::string h = e.payload.digest.hex();
+                    auto it = m_payload_bytes.find(h);
+                    if (it != m_payload_bytes.end() && credited.insert(h).second)
+                        sum += it->second;
+                }
+            }
+            return sum;
         };
+        // Whether the numbers above came from the stage's own declared keep-set
+        // (component-exact) or from the label fallback (coarser). Printed so a
+        // reader is never misled about which question was answered.
+        const bool keep_set_declared =
+            sch.keep_keys_for
+            && !sch.keep_keys_for(gpus.lane(best.gpu_index).card()).empty();
         // WARM means "the content THIS stage declared is already here". The
         // stage says what it needs (Stage::keep_set) and the card answers by
         // payload, so a card holding only the CLIP pair is no longer WARM for a
@@ -1212,12 +1280,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 warm_list += std::to_string(gi) + (idle ? "i" : "b");
             }
         }
-        spdlog::info("[placement] {} model='{}' -> cuda:{} {} ({:.0f} MiB resident) "
+        spdlog::info("[placement] {} model='{}' -> cuda:{} {} ({:.0f} MiB resident{}) "
                      "| warm cards={} (idle {}) [{}] "
                      "| idle cards={}/{} | cands={}{}",
                      sch.op_tag, sch.model_ref.label, best.gpu_index,
                      winner_warm ? "WARM" : "cold",
                      winner_bytes / (1024.0 * 1024.0),
+                     keep_set_declared ? "" : ", by label",
                      warm_total, warm_idle, warm_list.empty() ? "-" : warm_list,
                      idle_total, gpus.lane_count(), fcands.size(),
                      (!winner_warm && warm_idle > 0)

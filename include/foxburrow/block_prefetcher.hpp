@@ -14,10 +14,10 @@
 // Auto-sized lookahead:
 //   At startup the prefetcher measures the largest block's byte
 //   footprint (param sizes × inference dtype), queries free VRAM via
-//   cudaMemGetInfo, and computes a lookahead depth that leaves headroom
-//   for activations, cuDNN workspace, and the rest of the runtime's
-//   working set. Clamped to a sensible [1..6] range. Override at
-//   runtime with `FOXBURROW_PREFETCH_DEPTH=N` if you want to pin it.
+//   cudaMemGetInfo, and picks the depth with the best net benefit,
+//   leaving vram_prefetch_reserve_bytes() of headroom for activations
+//   and the rest of the runtime's working set. Pin it from the INI with
+//   `[defaults] prefetch_depth_override` (clamped to [1..32]).
 //
 // Memory cost: `lookahead × per_block_bytes` of additional resident
 // GPU storage relative to non-prefetched streaming. e.g. DiT with
@@ -54,13 +54,21 @@ public:
     void configure(SafetensorsFile* file, KeyMapper mapper);
 
     // Pre-flight: pick a lookahead depth. Resolution order:
-    //   1. `FOXBURROW_PREFETCH_DEPTH` env var (debug override; clamped to [1..32]).
-    //   2. `requested` if > 0 (the INI value: [defaults] prefetch_depth or
-    //      [GPU-...] prefetch_depth, resolved by the dispatcher). Capped at
-    //      `floor((free_vram - 2 GiB activation reserve) / block_bytes)` so
-    //      a misconfigured INI can't force eviction of pinned components.
-    //   3. `requested == 0` → auto-tune from VRAM headroom (3 GiB reserve,
-    //      clamped to [1..6]).
+    //   1. `[defaults] prefetch_depth_override` (runtime_tuning), clamped to
+    //      [1..32]. Wins outright — no VRAM cap applied.
+    //   2. Otherwise a net-benefit scan over D in [1 .. min(requested, 6)],
+    //      bounded by `floor((free_vram - vram_prefetch_reserve_bytes()) /
+    //      block_bytes)`. `requested` (the INI's [defaults]/[GPU-...]
+    //      prefetch_depth, resolved by the dispatcher) is an UPPER BOUND only,
+    //      never a value: the estimated pipeline gain saturates around D=2, so
+    //      `prefetch_depth = 4` typically still yields 2. `requested == 0`
+    //      means "no ceiling beyond the built-in 6".
+    //
+    // The reserve is vram_prefetch_reserve_bytes() — 512 MiB by default, set by
+    // `[defaults] vram_prefetch_reserve_mib`. (This block previously documented
+    // a FOXBURROW_PREFETCH_DEPTH env var that is not read anywhere, `requested`
+    // as a value rather than a ceiling, and 2 GiB / 3 GiB reserves that no
+    // longer exist.)
     // May be called more than once with different sample blocks; the
     // largest seen block_bytes wins (covers the worst-case slot size).
     // Pure read; no GPU allocation.

@@ -592,7 +592,13 @@ void ModelRegistry::set_file_extra(const std::filesystem::path& file,
 }
 
 ModelRegistry::~ModelRegistry() {
-    stopping_ = true;
+    // The flag write must happen UNDER q_mu_, even though stopping_ is atomic.
+    // Atomicity does not close the evaluate-then-enqueue window in the hasher's
+    // wait: a notify_all from a thread that never held q_mu_ can land after the
+    // waiter tested the predicate and before it registered on the condvar.
+    // Nothing else pushes to queue_ during teardown, so that lost wakeup means
+    // the join below never returns.
+    { std::lock_guard<std::mutex> lk(q_mu_); stopping_ = true; }
     q_cv_.notify_all();
     for (auto& t : hashers_) if (t.joinable()) t.join();
     if (watch_thread_.joinable()) watch_thread_.join();
@@ -600,7 +606,7 @@ ModelRegistry::~ModelRegistry() {
 }
 
 void ModelRegistry::attach(EventBus& bus) {
-    bus_ = &bus;
+    bus_.store(&bus, std::memory_order_release);
     // Replay-on-attach: if start() already discovered files, publish them
     // now so the late-attached subscriber catches up. Hot-reload code
     // paths will publish in real time once added.
@@ -642,10 +648,10 @@ void ModelRegistry::start() {
     // broadcast, wake any job that was waiting on it" — startup-time
     // discovery is the same code path filesystem-watch hot-reload will
     // ultimately use.
-    if (bus_) {
+    if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
         std::shared_lock lock(mu_);
         for (const auto& [path, e] : by_path_) {
-            bus_->publish(ModelDiscovered{
+            bus->publish(ModelDiscovered{
                 /*family=*/std::string{}, /*subkind=*/std::string{},
                 /*label=*/e->path.stem().string(), /*path=*/path});
         }
@@ -761,8 +767,8 @@ void ModelRegistry::watch_loop() {
                 if (by_path_.contains(path)) { it = settling.erase(it); continue; }
                 by_path_[path] = e;
             }
-            if (bus_) {
-                bus_->publish(ModelDiscovered{
+            if (EventBus* bus = bus_.load(std::memory_order_acquire)) {
+                bus->publish(ModelDiscovered{
                     /*family=*/std::string{}, /*subkind=*/std::string{},
                     /*label=*/e->name, /*path=*/path});
             }
@@ -797,8 +803,8 @@ void ModelRegistry::watch_loop() {
             if (!e->sha256.empty())      by_sha256_.erase(e->sha256);
             if (!e->sha256_data.empty()) by_sha256_data_.erase(e->sha256_data);
         }
-        if (bus_)
-            bus_->publish(ModelRemoved{std::string{}, std::string{}, e->name});
+        if (EventBus* bus = bus_.load(std::memory_order_acquire))
+            bus->publish(ModelRemoved{std::string{}, std::string{}, e->name});
         spdlog::info("registry: live removal '{}' ({})", e->name, full.string());
         // A removal never enters the hash queue, so it would not otherwise reach
         // the drain point that refreshes the per-GPU model gates — a deleted
@@ -1319,6 +1325,32 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     }
 
     // Promote into kind-specific maps now that we know the type.
+    bool still_live = true;
+    {
+        std::unique_lock lock(mu_);
+        // LIVENESS RE-CHECK. The watcher can delete or rename this file while its
+        // hash is in flight: do_delete_path erases by_path_ and the name maps but
+        // cannot touch an entry already handed to a hasher, and the hasher's fd
+        // survives the rename so the hash completes normally. Promoting
+        // unconditionally then RESURRECTED the entry — Ready, back in
+        // ckpt_by_lname_, advertised by list_checkpoints_of_kind and resolved by
+        // find_checkpoint to a path that no longer exists, failing at open. And
+        // because do_delete_path early-returns when by_path_ lacks the path, the
+        // ghost could never be cleared afterwards.
+        //
+        // Identity is compared by POINTER: a re-created file at the same path is a
+        // different ModelEntry, and that one's own hash should win.
+        auto live = by_path_.find(e->path.string());
+        if (live == by_path_.end() || live->second != e) {
+            still_live = false;
+        }
+    }
+    if (!still_live) {
+        spdlog::info("registry: '{}' was removed or renamed while hashing — "
+                     "discarding the result rather than re-adding it", e->name);
+        ready_cv_.notify_all();   // unblock find/wait-for-model rather than hang it
+        return;
+    }
     {
         std::unique_lock lock(mu_);
         e->sha256 = sha_full;
@@ -1353,7 +1385,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
     ready_cv_.notify_all();
     // Announce the now-hashed, classified entry so the WS layer can push a
     // coalesced inventory_delta to connected bots (hot-drop without reconnect).
-    if (bus_) bus_->publish(ModelReady{e->name, e->path.string()});
+    if (EventBus* bus = bus_.load(std::memory_order_acquire))
+        bus->publish(ModelReady{e->name, e->path.string()});
     // (Pre-existing dangling-pointer bug fixed: build the kind label as a
     // std::string so the LoRA branch's temporary string outlives the log
     // call — the old `.c_str()` of a temporary was UB.)
@@ -1480,8 +1513,8 @@ RenameResult ModelRegistry::rename_lora_by_stem(std::string_view old_stem,
     // Publish so the WS layer emits a `renamed` inventory_delta (a re-key, not a
     // remove+add). Both the WS command and the inotify cookie path funnel here,
     // so the event is published exactly once per rename.
-    if (bus_)
-        bus_->publish(ModelRenamed{std::string(old_stem), new_name, sha256, true});
+    if (EventBus* bus = bus_.load(std::memory_order_acquire))
+        bus->publish(ModelRenamed{std::string(old_stem), new_name, sha256, true});
 
     return RenameResult::Ok;
 }

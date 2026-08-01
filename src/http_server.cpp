@@ -5017,10 +5017,23 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         if (op.find("init_latent") != std::string::npos) return 10;
         if (op.find("dit_sample")  != std::string::npos) return 20;   // Z-Image/Flux2
         if (op.find("denoise_base") != std::string::npos) return 25;
+        // A decode is scored as the BASE-pass decode, because no tag in the tree
+        // distinguishes the two. Anima emits `anima_vae_decode` for both, and
+        // SDXL's `sdxl_vae_decode_final` is one stage class used twice — the
+        // "final" in that name is a misnomer. Scoring a decode near-done pinned
+        // the high-water mark at 92% from the base decode onward on every hires
+        // DAG: monotonic (see the clamp below) but useless, the bar frozen for
+        // the entire hires half.
+        //
+        // Minting a distinct `*_vae_decode_base` tag WOULD rank them, and was
+        // deliberately not done: op tags are the raw key operators write in
+        // `deny_stages`, so a rename silently stops an existing deny matching the
+        // stage it was written for. A conservative number on a plain job (60 then
+        // finalize's 98, one stage apart) is a far smaller cost than that.
         if (op.find("esrgan") != std::string::npos || op.find("hires_pre") != std::string::npos) return 70;
         if (op.find("vae_encode") != std::string::npos) return 80;
         if (op.find("image_encode") != std::string::npos) return 12;   // Wan I2V conditioning
-        if (op.find("vae_decode") != std::string::npos) return 92;
+        if (op.find("vae_decode") != std::string::npos) return 60;
         if (op.find("encode_video") != std::string::npos) return 96;  // Wan NVENC mux
         if (op.find("finalize")   != std::string::npos) return 98;
         return -1;

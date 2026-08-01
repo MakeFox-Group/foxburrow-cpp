@@ -913,8 +913,11 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     // than the one the reservation was sized for.
     vae->decode_streaming(latent.to(impl_->device), [&](torch::Tensor px, int64_t) {
         px = px.add(1.0f).mul_(0.5f).clamp_(0.0f, 1.0f);          // [-1,1] → [0,1]
+        // .round() before the integer cast: to(kUInt8) TRUNCATES, so without it
+        // every channel is biased down by ~0.5/255 on average. The SDXL and
+        // BiRefNet paths all round; these video/DiT paths were the outliers.
         chunks.push_back(px.squeeze(0).permute({1, 2, 3, 0})       // [t,H,W,3]
-                           .mul(255.0f).clamp_(0, 255)
+                           .mul(255.0f).round().clamp_(0, 255)
                            .to(torch::kUInt8).contiguous());
     }, tiling);
     auto clip = torch::cat(chunks, 0);

@@ -380,6 +380,21 @@ int main(int argc, char** argv) {
         spdlog::error("--config '{}': file not found", config_path);
         return 2;
     }
+    if (!have_ini) {
+        // The [server] enabled master switch — the deliberate "I have reviewed
+        // this file" gate, which defaults to FALSE — is only consulted when a
+        // config actually exists. Started without --config from the wrong
+        // directory, the daemon therefore skips it entirely and comes up on
+        // built-in defaults: default dirs, no api_token. Say so, loudly and with
+        // the path that was tried, rather than letting a mistyped cwd look
+        // identical to a working start. (Running config-less remains supported —
+        // `--devices` with no INI is a real mode — so this warns rather than
+        // refuses; the UNAUTHENTICATED warning below covers the auth half.)
+        spdlog::warn("no config at '{}' — starting on BUILT-IN DEFAULTS. The "
+                     "[server] enabled review gate is not consulted when there is "
+                     "no file to review. Pass --config <path> to load one.",
+                     config_path);
+    }
     if (have_ini) {
         spdlog::info("loading config from {}", config_path);
         try {
@@ -1341,7 +1356,12 @@ int main(int argc, char** argv) {
                 spdlog::info("config reload from '{}': {} key(s) applied",
                              ini_path, applied.size());
             } catch (const std::exception& e) {
+                // RETHROW. Swallowing this to a warning made
+                // POST /admin/reload_config answer {"status":"ok"} for a config
+                // that failed to parse — the operator's only signal that their
+                // edit was rejected was a line in a log they were not reading.
                 spdlog::warn("config reload failed: {}", e.what());
+                throw;
             }
             return applied;
         });

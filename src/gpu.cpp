@@ -746,6 +746,12 @@ void Gpu::start_nvml_probe() {
     ensure_nvml_init();
     if (!g_nvml_ok.load(std::memory_order_acquire)) return;
     nvml_probe_thread_ = std::thread([this]{
+      // Telemetry must never be able to kill the daemon. This body publishes to
+      // the EventBus (arbitrary subscriber callbacks), formats strings and logs
+      // — any of which can throw — and an exception escaping a thread entry is
+      // an unconditional std::terminate for the whole process. A card losing its
+      // temperature readings is a diagnostic loss; the fleet dying with it is not.
+      try {
         nvmlDevice_t dev{};
         // Resolve the NVML handle by UUID, NOT by index: NVML enumerates by PCI
         // bus order while CUDA uses its own order (and CUDA_VISIBLE_DEVICES
@@ -872,6 +878,15 @@ void Gpu::start_nvml_probe() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }
+      } catch (const std::exception& e) {
+          spdlog::error("[cuda:{}] NVML telemetry probe stopped after an unhandled "
+                        "exception (card keeps serving, telemetry is lost): {}",
+                        cuda_index_, e.what());
+      } catch (...) {
+          spdlog::error("[cuda:{}] NVML telemetry probe stopped after a non-std "
+                        "exception (card keeps serving, telemetry is lost)",
+                        cuda_index_);
+      }
     });
 }
 

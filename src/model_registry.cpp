@@ -954,7 +954,14 @@ void ModelRegistry::watch_loop() {
 void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind hint) {
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) {
-        spdlog::warn("registry: not a directory: {}", dir.string());
+        // CONFIGURATION ERROR, not a passing note: every model that directory
+        // was meant to provide is simply absent from the catalog, so jobs
+        // naming one fail later with "model not found" — or, for a family whose
+        // dir key is unset and falls back to a path that does not exist, die
+        // deeper still at open(). Named as such so it is greppable.
+        spdlog::error("registry: configured model directory does not exist, "
+                      "SKIPPING it — every model under it will be missing from "
+                      "the catalog: {}", dir.string());
         return;
     }
 

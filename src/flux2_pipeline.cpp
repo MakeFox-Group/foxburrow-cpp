@@ -544,7 +544,8 @@ struct Flux2Pipeline::Impl {
 
         // ---- Convert to GeneratedImage ----
         img_out = (img_out.clamp(-1.0, 1.0) + 1.0) * 127.5;
-        img_out = img_out.clamp(0.0, 255.0).to(torch::kByte).cpu();
+        // .round() before the cast — to(kByte) truncates (~0.5/255 downward bias).
+    img_out = img_out.round().clamp(0.0, 255.0).to(torch::kByte).cpu();
         img_out = img_out.squeeze(0).permute({1, 2, 0}).contiguous();
         const int H = img_out.size(0);
         const int W = img_out.size(1);
@@ -783,7 +784,8 @@ GeneratedImage Flux2Pipeline::stage_pack_image(const GenerateParams& /*req*/,
                                                const torch::Tensor& img_out_in)
 {
     auto img_out = (img_out_in.clamp(-1.0, 1.0) + 1.0) * 127.5;
-    img_out = img_out.clamp(0.0, 255.0).to(torch::kByte).cpu();
+    // .round() before the cast — to(kByte) truncates (~0.5/255 downward bias).
+    img_out = img_out.round().clamp(0.0, 255.0).to(torch::kByte).cpu();
     img_out = img_out.squeeze(0).permute({1, 2, 0}).contiguous();
     const int H = img_out.size(0);
     const int W = img_out.size(1);

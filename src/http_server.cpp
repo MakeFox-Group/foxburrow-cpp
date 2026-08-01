@@ -758,6 +758,16 @@ std::optional<std::string> validate_models_ready(
 GenerateParams parse_generate_query(
     const std::unordered_map<std::string, std::string>& q);
 
+// The generate default resolution, in ONE place.
+//
+// The submit-time pixel pre-check and parse_generate_query MUST agree: the
+// pre-check assumed 1024x1024 while the parser defaulted to 640x768, so a burrow
+// whose pixel limit fell between the two (491,520 and 1,048,576) rejected
+// "wont_fit" for a request that would have run fine at the size it was actually
+// going to use — and the bot re-routed it away for nothing.
+inline constexpr int kDefaultGenWidth  = 640;
+inline constexpr int kDefaultGenHeight = 768;
+
 // Reject enhance + latent/empty upscaler at SUBMIT, before any GPU work.
 //
 // Must be called AFTER init_image / init_mask are populated — which is why it is
@@ -1406,8 +1416,8 @@ void ws_handle_submit(WSSession& session,
         const auto pl = dispatcher.pixel_limits();
         const double up = std::max(1.0, static_cast<double>(
             get_or<float>(q, "hires_upscale", 1.0f)));
-        const long w = std::lround(get_or<int>(q, "width",  1024) * up);
-        const long h = std::lround(get_or<int>(q, "height", 1024) * up);
+        const long w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
+        const long h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
         const std::size_t want_px = (w > 0 && h > 0)
             ? static_cast<std::size_t>(w) * static_cast<std::size_t>(h) : 0;
         const std::size_t limit = (up > 1.0) ? pl.generate_hires_pixels
@@ -1603,8 +1613,8 @@ void ws_handle_claim(WSSession& session,
         const auto pl = dispatcher.pixel_limits();
         const double up = std::max(1.0, static_cast<double>(
             get_or<float>(q, "hires_upscale", 1.0f)));
-        const long w = std::lround(get_or<int>(q, "width",  1024) * up);
-        const long h = std::lround(get_or<int>(q, "height", 1024) * up);
+        const long w = std::lround(get_or<int>(q, "width",  kDefaultGenWidth)  * up);
+        const long h = std::lround(get_or<int>(q, "height", kDefaultGenHeight) * up);
         const double want_px = (w > 0 && h > 0)
             ? static_cast<double>(w) * static_cast<double>(h) : 0.0;
         const double limit = (up > 1.0) ? static_cast<double>(pl.generate_hires_pixels)
@@ -2489,8 +2499,8 @@ GenerateParams parse_generate_query(
     g.negative_prompt = get_or<std::string>(q, "negative", "");
     g.loras = std::move(prompt_loras);
 
-    g.width  = get_or<int>(q, "width", 640);
-    g.height = get_or<int>(q, "height", 768);
+    g.width  = get_or<int>(q, "width",  kDefaultGenWidth);
+    g.height = get_or<int>(q, "height", kDefaultGenHeight);
     // Finding C: bound width/height BEFORE any round8/round16 or w*h*channels
     // multiply so a hostile huge value can't overflow a signed int. Reject
     // <=0 or > kMaxOutputEdge. Valid sizes (1024², 1536², 4096², …) pass
@@ -4751,14 +4761,33 @@ void handle_one_request(
                 continue;
             }
 
-            // === POST /admin/reload_config — re-read the INI for things
-            // we can safely mutate at runtime. v1: api_token only (refused
-            // changes log a warning).
+            // === POST /admin/reload_config — re-read the INI and re-apply the
+            // knobs that are safe to change under load: the fragmentation
+            // teardown-escalation settings. NOT api_token (which this comment
+            // used to claim), and NOT the admission mode or the
+            // emptyCache/prefetch gates — flipping admission mid-flight would
+            // account in-flight reservations under one policy and release them
+            // under another. The response lists exactly what was applied.
             if (req.method() == http::verb::post && path_only == "/admin/reload_config") {
                 // Re-read INI + apply runtime-safe knobs. main.cpp
                 // registers the actual handler via register_reload_handler;
                 // we invoke it and echo the applied keys.
-                auto applied = foxburrow::trigger_reload();
+                std::vector<std::string> applied;
+                try {
+                    applied = foxburrow::trigger_reload();
+                } catch (const std::exception& e) {
+                    // A config that fails to parse must NOT answer ok. It used
+                    // to: the handler caught the parse error, logged a warning,
+                    // and returned an empty applied-list that this endpoint
+                    // reported as success.
+                    auto r = make_error_response(req.version(), req.keep_alive(),
+                        http::status::bad_request,
+                        std::string("config reload failed: ") + e.what(),
+                        "reload_failed");
+                    http::write(socket, r, ec);
+                    if (ec || !req.keep_alive()) break;
+                    continue;
+                }
                 events.publish(ConfigReloaded{"foxburrow.ini"});
                 nlohmann::json out;
                 out["status"]  = "ok";

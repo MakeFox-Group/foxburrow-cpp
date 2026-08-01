@@ -380,9 +380,15 @@ torch::Tensor sdxl_vae_decode_to_image(
     // Report what the decode ACTUALLY did: VAE_DECODE_TILED iff the final tile (after the selector +
     // any OOM-recovery shrink) was smaller than the latent on either axis (i.e. it ran in >1 tile).
     // Tiling is VRAM-driven, not base-vs-hires, so this is the only honest place to label the row.
-    set_stage_kind((sdxl_tile_size < static_cast<int>(x_latent.size(2)) ||
-                    sdxl_tile_size < static_cast<int>(x_latent.size(3)))
-                       ? StageKind::VAE_DECODE_TILED : StageKind::VAE_DECODE);
+    //
+    // tile_size == 0 is the "whole frame, no tiling" SENTINEL, not a 0-pixel
+    // tile — and comparing it numerically against the latent extents made every
+    // untiled decode satisfy `0 < H`, so a whole-frame decode reported as
+    // VAE_DECODE_TILED. That is the majority of decodes on a roomy card.
+    const bool tiled = sdxl_tile_size > 0
+                    && (sdxl_tile_size < static_cast<int>(x_latent.size(2)) ||
+                        sdxl_tile_size < static_cast<int>(x_latent.size(3)));
+    set_stage_kind(tiled ? StageKind::VAE_DECODE_TILED : StageKind::VAE_DECODE);
 
     return img;
 }

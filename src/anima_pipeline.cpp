@@ -1734,7 +1734,10 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
 
 GeneratedImage AnimaPipeline::stage_pack_image(const GenerateParams& /*req*/,
                                                const torch::Tensor& img) {
-    auto t = ((img.clamp(-1.0, 1.0) + 1.0) * 127.5).clamp(0.0, 255.0).to(torch::kByte).cpu();
+    // .round() before the cast — to(kByte) truncates, costing a systematic
+    // ~0.5/255 downward bias the SDXL paths avoid.
+    auto t = ((img.clamp(-1.0, 1.0) + 1.0) * 127.5).round().clamp(0.0, 255.0)
+                 .to(torch::kByte).cpu();
     t = t.squeeze(0).permute({1, 2, 0}).contiguous();   // [H, W, 3]
     GeneratedImage out;
     out.height = static_cast<int>(t.size(0));

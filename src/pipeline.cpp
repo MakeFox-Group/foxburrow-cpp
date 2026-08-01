@@ -93,7 +93,10 @@ InpaintPrep prepare_inpaint(const GenerateParams& req, torch::Device device) {
     if (img_hwc.size(0) != H || img_hwc.size(1) != W) img_hwc = lanczos_resize_u8(img_hwc, H, W);
 
     auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-    if (mh.size(2) >= 3) mh = mh.slice(2, 0, 1).contiguous();
+    // `> 1`, not `>= 3`: a 2-channel grey+alpha PNG is a legal mask and was NOT
+    // collapsed, so it reached the downstream single-channel math with two
+    // channels and the job failed. Every Anima mask site already uses this test.
+    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
     if (mh.size(0) != H || mh.size(1) != W)
         mh = lanczos_resize_u8(mh.expand({mh.size(0), mh.size(1), 3}).contiguous(), H, W)
                  .slice(2, 0, 1).contiguous();
@@ -1011,7 +1014,10 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         const bool have_mask = !req.init_mask.empty();
         if (have_mask) {
             auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
-            if (mh.size(2) >= 3) mh = mh.slice(2, 0, 1).contiguous();
+            // `> 1`, not `>= 3`: a 2-channel grey+alpha PNG is a legal mask and was NOT
+    // collapsed, so it reached the downstream single-channel math with two
+    // channels and the job failed. Every Anima mask site already uses this test.
+    if (mh.size(2) > 1) mh = mh.slice(2, 0, 1).contiguous();
             if (mh.size(0) != req.height || mh.size(1) != req.width)
                 mh = lanczos_resize_u8(
                          mh.expand({mh.size(0), mh.size(1), 3}).contiguous(),

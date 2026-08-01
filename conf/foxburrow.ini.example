@@ -26,8 +26,13 @@ enabled = false
 # api_token = change-me-to-a-long-random-string
 
 [dirs]
-# Required directories. Each is scanned recursively for .safetensors;
-# the daemon refuses to start if a configured directory doesn't exist.
+# Required directories. Each is scanned recursively for .safetensors.
+#
+# A configured directory that does not exist is logged as an ERROR and SKIPPED —
+# the daemon still starts, but every model under that path is absent from the
+# catalog, so jobs naming one fail with "model not found". (This comment used to
+# promise a refusal to start; it never did. Grep the startup log for
+# "configured model directory does not exist" after changing these.)
 checkpoints = /var/lib/foxburrow/models/sdxl
 loras       = /var/lib/foxburrow/models/loras
 zimage      = /var/lib/foxburrow/models/zimage
@@ -181,6 +186,25 @@ materialise_threads = 0
 # Per-card defaults. Each [GPU-...] section may override any key listed below.
 # -----------------------------------------------------------------------------
 [defaults]
+# Fleet-wide request/scheduling defaults. Each of these is also accepted per
+# card in a [GPU-<uuid>] section, which overrides the value here.
+#
+# These lived (documented AND set) in [scheduler] further down, where the parser
+# never looks — so every one of them was silently ignored, including the
+# recommended non-default hires_cache_interval. The prose describing them is
+# still down there; only the assignments belong here.
+max_input_edge         = 4096
+max_output_edge        = 4096
+# DeepCache: 1 = off. The hires pass tolerates caching far better than the base
+# pass (shorter trajectory), which is why the hires value is the aggressive one.
+cache_interval         = 1
+cache_branch_id        = 1
+hires_cache_interval   = 5
+# Model-aware admission overprovision — extra queued jobs allowed per lane when
+# the job's expensive component is (resident) / is not (cold) already loaded.
+overprovision_resident = 2
+overprovision_cold     = 0
+
 # Micro-batch fusion (§7.10.7): coalesce can_batch-compatible pending generates
 # (same model/dims/steps/sampler/scheduler/prediction/zsnr/vae/lora — only seed,
 # prompt and CFG may differ) and run them through ONE batched UNet+VAE pass.
@@ -348,8 +372,11 @@ fbcache_taylor_order = 1
 # scoring-weight knobs (the legacy Σweight scorer was removed).
 
 # Maximum image edge (in pixels) the daemon will accept / produce.
-max_input_edge  = 4096
-max_output_edge = 4096
+# NOTE: these are [defaults] / [GPU-<uuid>] keys, NOT [scheduler] keys — the
+# parser reads them from those sections only. Set them in [defaults] above (or
+# per-card); leaving them here does nothing. See the block added there.
+# max_input_edge  = 4096
+# max_output_edge = 4096
 
 # Stall watchdog. A stage that hangs without throwing (a stalled CUDA op, or a
 # consumer parked in StageBus::take() after a sibling was reaped) never reaches
@@ -396,9 +423,10 @@ max_output_edge = 4096
 #                         MUCH better than base (shorter trajectory).
 #                         Recommended hires-only setting: 5 + branch=1 → ~1.8×
 #                         with no perceptible loss.
-cache_interval       = 1
-cache_branch_id      = 1
-hires_cache_interval = 5
+# [defaults] keys — see the note above. Set them in [defaults], not here.
+# cache_interval       = 1
+# cache_branch_id      = 1
+# hires_cache_interval = 5
 
 # Model-aware admission overprovision. The daemon admits a job onto a lane
 # only while occupancy < min(total, idle + ovp). `ovp` is chosen per-job by
@@ -417,8 +445,10 @@ hires_cache_interval = 5
 #
 # Both are summed over the capable healthy cards in a lane and hard-capped at
 # gpu_count/2 (2 GPUs → cap 1). Per-GPU overrides of the same names are honored.
-overprovision_resident = 2
-overprovision_cold     = 0
+# [defaults] keys — see the note above. Set them in [defaults], not here.
+# (overprovision_SLOTS below IS a real [scheduler] key.)
+# overprovision_resident = 2
+# overprovision_cold     = 0
 
 # BURROW-LEVEL claim-ahead overprovision — a FLAT per-burrow buffer, NOT per-GPU. This is what the bot's
 # dispatch loop actually gates on: it caps the number of jobs in-flight on this whole burrow at
@@ -427,6 +457,13 @@ overprovision_cold     = 0
 # lanes (which all share the same physical cards and are NEVER summed for the dispatch ceiling); this
 # single number is the real per-burrow cap. Default 2. 0 disables claim-ahead (dispatch idle GPUs only).
 overprovision_slots = 2
+
+# LoRA bake backend — "cpu" (default, parallel host merge) or "gpu" (merge on the
+# job's own worker card, then pull the baked weights back and cache identically).
+# Set "gpu" on hosts whose CPUs are too slow / low-core to bake quickly. The long
+# explanation is further down, where it used to sit under a duplicate [scheduler]
+# header the parser never read.
+# bake_backend = cpu
 
 # -----------------------------------------------------------------------------
 # Per-GPU policy: allow_ops / deny_ops / allow_models / deny_models.
@@ -558,7 +595,11 @@ max_output_edge = 2048
 # # deny_ops     = clip_l_encode, clip_g_encode, unet_sample
 # # deny_models  = sdxl_checkpoints, sd15_checkpoints, loras
 
-[scheduler]
+# NOTE: this block used to open a SECOND [scheduler] section. find_section
+# returns the FIRST match, so everything under it — including bake_backend, whose
+# only documentation this is — was silently ignored if uncommented. The header is
+# removed; set bake_backend in the [scheduler] section above.
+#
 # LoRA bake backend. When a job uses LoRAs, foxburrow bakes them into a checkpoint variant
 # (W += scale·Δ) which is then cached like any checkpoint. The CPU merge is per-module-dispatch-bound
 # (scales with CORE COUNT, not AVX512): fast on many-core boxes, slow (~20s/LoRA) on low-core ones.

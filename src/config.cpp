@@ -718,7 +718,13 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         for (auto& p : c.caches.pools) {
             std::vector<ModelType> implied;
             for (const auto& t : p.types) {
-                if (t.role != ModelRole::Checkpoint || role_is_standalone(t.role)) continue;
+                // Checkpoint role only. The `|| role_is_standalone(t.role)` that
+                // used to be here was tautologically false: short-circuit means
+                // it is evaluated only when the role IS Checkpoint, and
+                // role_is_standalone is true only for Upscaler/BgRemover/Vlm/
+                // Tagger. It read as a second, independent condition and was not
+                // one.
+                if (t.role != ModelRole::Checkpoint) continue;
                 for (ModelRole r : {ModelRole::Lora, ModelRole::Bake, ModelRole::Vae}) {
                     const ModelType sub{t.family, r};
                     if (!owner.count(sub.name())) {

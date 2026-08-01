@@ -776,9 +776,22 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     // DiT — avoids a baked Qwen variant of the CONTENT-SHARED encoder: a RAII guard clears
     // the factors on every exit so the next job's Qwen is byte-identical. apply_lora with
     // prefix "lora_te_" is a no-op on a DiT-only LoRA (te_patched stays 0).
+    // Holds the PIPELINE, not a raw module pointer, and re-checks liveness — the
+    // same shape run_dit_sampler's guard was deliberately given, for the same
+    // reason. release_qwen_handle() below nulls impl_->qwen, which makes the
+    // ComponentModel DeviceCopy the sole owner, so the unload hook's use_count
+    // test passes and a concurrent evictor can free the module synchronously.
+    // Scope exit destroys in reverse declaration order, so `stage_hold` — whose
+    // pin is the only thing protecting the encoder — dies BEFORE this guard: a
+    // raw Qwen3ModelImpl* would be dereferenced in exactly that unpinned window.
+    // The evictors that can be running there are named at the top of this file
+    // (the pinned tagger forward, cross-GPU ESRGAN/VAE via reserve_aux).
     struct TeLoraClearGuard {
-        Qwen3ModelImpl* q;
-        ~TeLoraClearGuard() { if (q) foxburrow::clear_loras(*q); }
+        AnimaPipeline::Impl* impl;
+        ~TeLoraClearGuard() {
+            if (impl && impl->qwen_loaded && impl->qwen)
+                foxburrow::clear_loras(*impl->qwen);
+        }
     } te_guard{ nullptr };
     if (!req.resolved_loras.empty()) {
         foxburrow::clear_loras(*q);   // defensive: drop factors an aborted prior TE-LoRA job left
@@ -791,7 +804,7 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
             // the already-attached deltas must still be reverted, or they leak permanently
             // onto the SHARED Qwen3 module and contaminate every later job. (No-op revert
             // when nothing was patched.)
-            te_guard.q = &*q;
+            te_guard.impl = impl_.get();
             for (const auto& [lfile, lscale] : req.resolved_loras)
                 if (lfile) te_patched += foxburrow::apply_lora(*q, *lfile, "lora_te_", lscale);
         }
@@ -980,7 +993,28 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                 foxburrow::clear_loras(*impl->qwen);
         }
     } te_reencode_guard{ nullptr };
-    if (!req.resolved_loras.empty()) {
+    // WHICH re-encode paths this job actually needs, decided BEFORE loading
+    // anything. All three predicates are pure prompt parsing — no GPU, no I/O —
+    // so hoisting them is free.
+    //
+    // The Qwen load + TE-LoRA attach below used to run for EVERY LoRA'd job,
+    // ahead of the three blocks that are its only consumers. load_dit() has
+    // already run by this point and can have evicted Qwen, and Anima stages are
+    // mobile, so on the common path (no editing, no regional, no composable)
+    // this was a genuine cold load of Qwen3 onto a card that never held it,
+    // followed by a full key scan of every LoRA file — which then no-ops
+    // entirely on a `lora_unet_`-only stack — and the encoder was dropped
+    // unused a few hundred lines later.
+    const int nsteps = std::max(1, static_cast<int>(sig.size()) - 1);
+    auto pos_sched = parse_prompt_schedule(req.positive_prompt, nsteps);
+    auto neg_sched = parse_prompt_schedule(req.negative_prompt, nsteps);
+    const bool regional = foxburrow::detect_regional_keywords(req.positive_prompt);
+    auto pos_subs = foxburrow::parse_composable(req.positive_prompt);
+    const bool composable = pos_subs.size() > 1 && !regional;
+    const bool needs_reencode =
+        pos_sched.size() > 1 || neg_sched.size() > 1 || regional || composable;
+
+    if (!req.resolved_loras.empty() && needs_reencode) {
         auto& q = load_qwen();
         foxburrow::clear_loras(*q);        // drop anything an aborted prior job left
         te_reencode_guard.impl = impl_.get();   // arm BEFORE attaching (throw-safe revert)
@@ -993,9 +1027,6 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
                          te_patched);
     }
 
-    const int nsteps = std::max(1, static_cast<int>(sig.size()) - 1);
-    auto pos_sched = parse_prompt_schedule(req.positive_prompt, nsteps);
-    auto neg_sched = parse_prompt_schedule(req.negative_prompt, nsteps);
     std::vector<std::pair<int, SingleCond>> pos_conds, neg_conds;
     if (pos_sched.size() > 1 || neg_sched.size() > 1) {
         std::unordered_map<std::string, SingleCond> enc_cache;   // one encode per UNIQUE segment
@@ -1017,7 +1048,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // regions by their spatial mask (self-attn untouched). The negative stays single (not
     // regional). No ADDCOL/ADDROW keyword → not regional, hot path unchanged.
     foxburrow::RegionalAttnState rstate;
-    const bool regional = foxburrow::detect_regional_keywords(req.positive_prompt);
+    // `regional` is computed above, with the other re-encode predicates.
     if (regional) {
         auto rp = foxburrow::parse_regional_prompt(req.positive_prompt, req.negative_prompt);
         std::vector<torch::Tensor> ctxs;
@@ -1053,9 +1084,8 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // the inherent opt-in cost of composable diffusion (A1111 does the same). Mutually
     // exclusive with regional (which composites spatially in the cross-attn instead).
     // Encoded up-front while Qwen is resident, like the scheduling/regional paths.
-    auto pos_subs = foxburrow::parse_composable(req.positive_prompt);
+    // `pos_subs` / `composable` are computed above, with the other re-encode predicates.
     std::vector<std::pair<float, SingleCond>> composable_pos;   // {normalized weight, cond}
-    const bool composable = pos_subs.size() > 1 && !regional;
     if (composable) {
         float wsum = 0.0f;
         for (auto& sub : pos_subs) wsum += sub.weight;

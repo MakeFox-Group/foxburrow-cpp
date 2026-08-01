@@ -151,24 +151,18 @@ struct Flux2Pipeline::Impl {
 
     int dit_prefetch_depth = 0;
 
-    // Liveness guard for registry eviction hooks — identical rationale to
-    // ZImagePipeline::Impl. The per-device GpuLedger stores our unload
-    // lambdas and invokes them OUTSIDE its lock; a cross-thread evictor can
-    // extract a hook and call it AFTER this Impl was destroyed on a family
-    // switch (dispatcher erases the pipeline), reading a freed `device` —
-    // a UAF. Each hook captures this shared_ptr by value and checks alive
-    // under the mutex before touching `this`, so a dead Impl is a clean
-    // no-op. ~Impl flips alive=false then forgets the tokens.
-    struct Life { std::mutex m; bool alive = true; };
-    std::shared_ptr<Life> life_ = std::make_shared<Life>();
+    // (The `Life` liveness guard is DELETED, same as Z-Image's. It documented
+    // hooks that capture a shared_ptr<Life> and check `alive` before touching
+    // this Impl — nothing captured it and nothing read it, so ~Impl was flipping
+    // a flag with no reader. The hazard it named is genuinely covered: every
+    // component registers through a content-addressed cache whose hook captures
+    // weak_ptr<HolderT> + ComponentModel*, never this Impl.)
 
     Impl(torch::Device d, c10::ScalarType dt, const Qwen3Tokenizer& tok)
         : device(d), inference_dtype(dt), tokenizer(tok) {}
 
     ~Impl() {
-        // Block any in-flight eviction hook + make future ones no-op, then
-        // drop our holder refs so no dangling hooks point at freed members.
-        { std::lock_guard<std::mutex> lk(life_->m); life_->alive = false; }
+        // No liveness flag to flip: no eviction hook points at this Impl at all.
         // No registry tokens are forgotten here: the Qwen3 / Flux2 DiT / VAE registry
         // entries now ALL belong to the content-addressed caches (qwen_module_cache(),
         // flux2_dit_cache(), flux2_vae_cache()), not this pipeline (3c). Dropping the
@@ -677,8 +671,12 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     c10::cuda::CUDAGuard g(impl_->device);
     torch::NoGradGuard ng;
     const auto device = impl_->device;
-    // Qwen3 weights are large; the original generate() drops them
-    // before loading the DiT. Same here.
+    // Qwen3 weights are large and are finished with by now, so drop them before
+    // the DiT loads. (This used to credit the monolithic Impl::generate() with
+    // doing the same — it does not: generate() calls load_qwen/load_dit/load_vae
+    // with no unload and no ledger reservation anywhere between them. It is also
+    // unreachable, since Flux2 decomposes and generate_direct only runs for
+    // families that do not.)
     impl_->unload_qwen_inner();
     // Reserve transient DiT activation against the ledger (one authority).
     // Held across the sampling loop (function scope). No probe — DiT peak is

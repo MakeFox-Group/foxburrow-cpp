@@ -60,13 +60,13 @@ private:
     std::condition_variable cv_;
     std::queue<Work>        inbox_;
     std::atomic<bool>       stop_{false};
-    // Stages actually EXECUTING on this card. Should never exceed 1 (the tagger
-    // is the documented exception), but placement checks occupancy ~200ms before
-    // it is taken, so two stages can land on the same "idle" card and then
-    // serialise on the hardware. Counted so the violation is visible and its
-    // cost can be billed out of the loser's compute time rather than silently
-    // inflating it.
-    std::atomic<int>        stages_in_flight_{0};
+    // (The per-runner `stages_in_flight_` counter is DELETED. Occupancy is a
+    // property of the CARD, and this runner is single-threaded and synchronous,
+    // so it could only ever read 1 — the contention warn and the overlap
+    // billing it fed were both dead. The two real overlaps on a card, a split
+    // sibling lane and the off-pool tagger, each register against the card's
+    // ledger and are invisible to any per-runner state. run_and_finish now
+    // samples Gpu::inflight_stages().)
 
     // MUST BE THE LAST MEMBER. Members are constructed in declaration order and
     // the constructor STARTS this thread, which immediately enters loop() and

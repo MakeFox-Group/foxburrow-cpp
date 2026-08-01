@@ -118,27 +118,9 @@ public:
         return true;
     }
 
-    // Pooled stages this GPU may pull: honor the home-GPU pin (latent-locality, §S.2.1).
-    // Caller feasibility-filters + value()-ranks; the pool only lists candidates.
-    // OLDEST-FIRST (enqueued_epoch asc): FAIRNESS. Without a deterministic age order the caller
-    // drains in arbitrary hash order, so under GPU contention a large/old stage can be starved
-    // indefinitely while newer smaller stages keep grabbing the freed card first (observed: a
-    // 1280x1536 hires job unplaceable for 300s+ while dozens of others completed). Oldest-first
-    // guarantees the longest-waiting stage gets first pick of any freed feasible GPU.
-    std::vector<PooledStage> claimable_for_gpu(int gpu_index) const {
-        std::lock_guard<std::mutex> lk(mu_);
-        std::vector<PooledStage> out;
-        for (const auto& kv : by_stage_) {
-            const auto& ps = kv.second;
-            if (ps.status != ClaimStatus::Pooled) continue;
-            if (ps.pinned_gpu >= 0 && ps.pinned_gpu != gpu_index) continue;
-            out.push_back(ps);
-        }
-        std::sort(out.begin(), out.end(), [](const PooledStage& a, const PooledStage& b) {
-            return a.enqueued_epoch < b.enqueued_epoch;
-        });
-        return out;
-    }
+    // DELETED: claimable_for_gpu(). The home-GPU-pinned variant of all_claimable(),
+    // with zero callers anywhere in the tree — §S.1.6 all-stage mobility replaced
+    // it, and the driver claims exclusively through all_claimable() below.
 
     // §S.1.6 all-stage mobility: EVERY Pooled stage (head/denoise/tail), GPU-agnostic. The driver
     // residency-ranks each via the scheduler value()/place() over ALL the burrow's GPUs, so a stage
@@ -158,33 +140,15 @@ public:
         return out;
     }
 
-    // Re-float stages that were CLAIMED but have been returned to Ready by
-    // WorkQueue::requeue_stage (unrecoverable OOM on one card). try_claim moved them
-    // Pooled->Claimed, and all_claimable() only lists Pooled, so without this they'd
-    // sit in the pool unreachable forever while their job waits on the stall watchdog.
+    // DELETED: refloat_requeued(). It scanned for ClaimStatus::Claimed entries,
+    // which cannot exist across a tick — try_claim's single caller ends its
+    // branch with an unconditional withdraw(), which erases the entry outright.
+    // The filter therefore skipped everything and it returned 0 on every call.
     //
-    // The pool holds the Stage shared_ptr, so it can detect this itself — no event
-    // plumbing from the runner. Fresh epoch (the old claim epoch must not win a replay
-    // CAS) and pinned_gpu CLEARED so ANY feasible GPU can take it; in particular the
-    // card that just OOMed is now non-Online and the scheduler skips it. Idempotent:
-    // a stage already Pooled, or Claimed-and-legitimately-Running, is untouched.
-    std::size_t refloat_requeued() {
-        std::lock_guard<std::mutex> lk(mu_);
-        std::size_t n = 0;
-        for (auto& kv : by_stage_) {
-            auto& ps = kv.second;
-            if (ps.status != ClaimStatus::Claimed) continue;
-            if (!ps.stage || ps.stage->state() != StageState::Ready) continue;
-            ps.status         = ClaimStatus::Pooled;
-            ps.claimed_gpu    = -1;
-            ps.claim_epoch    = 0;
-            ps.pinned_gpu     = -1;
-            ps.enqueued_epoch = ++epoch_seq_;
-            ps.enqueued_at    = std::chrono::steady_clock::now();
-            ++n;
-        }
-        return n;
-    }
+    // Re-queue after an unrecoverable OOM is handled by requeue_stage setting the
+    // stage back to Ready; the driver's next tick sees it in ready_stages() and
+    // re-admits it (admit is idempotent). Nothing needs to move a pool entry back
+    // from Claimed, because nothing leaves one there.
 
     void withdraw(const StageId& sid) {   // cancel / re-float / fail
         std::lock_guard<std::mutex> lk(mu_);

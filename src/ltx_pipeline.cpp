@@ -372,11 +372,20 @@ ComponentStore<LtxLatentUpsampler>& ltx_ups_cache() {
 // AUDIT of every admission point in this file, so the remaining {} are not
 // "fixed" later by someone assuming they are the same oversight:
 //
-//   dit_sample   — WAS the gap, now ltx_active({dit_token_}). It is the one
-//                  site that can run with its component already resident:
-//                  cached_resident is computed FROM dit_loaded(), so an empty
-//                  active set let the planner evict the very DiT the stage was
-//                  making room for.
+//   dit_sample   — the one site that can run with its component already
+//                  resident. It now asks the STORE for the warm copy
+//                  (ltx_dit_cache().resident_copy) and passes that token.
+//
+//                  An earlier pass "fixed" this as ltx_active({dit_token_}) and
+//                  it did nothing: the whole block is inside `if (!dit_)`, where
+//                  dit_token_ is kInvalidToken by construction, so ltx_active
+//                  dropped it and the set stayed empty. The same mistake made
+//                  `cached_resident` — computed from dit_loaded() — always
+//                  false, so the sticky-residency reserve never counted a warm
+//                  DiT's ~9.2 GiB of blocks either. THE PIPELINE HANDLE IS NOT A
+//                  RESIDENCY ANSWER: load_tae() unconditionally unload_dit()s
+//                  while the store keeps the DeviceCopy alive, so warm-with-null-
+//                  handle is the normal state on every job after the first.
 //   connect      — inside `if (!conn_)`; the connector is not loaded yet.
 //   upsample     — inside `if (!ups_)`;  the upsampler is not loaded yet.
 //   vae (load)   — inside `if (!tae_)`;  the VAE is not loaded yet. When the
@@ -386,7 +395,8 @@ ComponentStore<LtxLatentUpsampler>& ltx_ups_cache() {
 //                  is no warm DiT to protect.
 //
 // So {} is correct at a cold-load site (nothing of ours is resident) and a bug
-// at a warm one. That distinction is the whole content of this fix.
+// at a warm one — and "am I warm" must be asked of the store, never of a local
+// handle that a sibling stage is free to drop.
 std::unordered_set<ledger::Token> ltx_active(std::initializer_list<ledger::Token> ts) {
     std::unordered_set<ledger::Token> s;
     for (auto t : ts) if (t != ledger::kInvalidToken) s.insert(t);
@@ -659,15 +669,33 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // geometry. Reserve THIS job's real need instead — the resident blocks (when the
         // cached DiT is resident, i.e. not streaming) plus this geometry's activation — so
         // a cache hit is gated on the same headroom a cold load would have demanded.
-        const bool cached_resident = dit_loaded() && !dit_->config().stream_blocks;
+        // Ask the STORE, not this pipeline's handle. Both of the reads that used
+        // to be here — dit_loaded() and dit_token_ — sit INSIDE `if (!dit_)`,
+        // where dit_ is null and dit_token_ is kInvalidToken by construction. So
+        // cached_resident was unconditionally false and ltx_active({dit_token_})
+        // unconditionally empty: the sticky-residency reserve never accounted for
+        // a warm DiT's ~9.2 GiB of resident blocks, and the "DiT is hard-active"
+        // protection the comment describes did not exist.
+        //
+        // The warm-with-null-handle state is the NORMAL one here, not an edge
+        // case: load_tae() calls unload_dit() unconditionally while the store
+        // keeps the DeviceCopy resident, and set_bundle does not invalidate — so
+        // every subsequent job re-enters this block with dit_ == nullptr and then
+        // takes a cache hit that never re-runs the resident-vs-stream decision.
+        const DeviceCopy warm_dit =
+            ltx_dit_cache().resident_copy(payload, device_, dtype_);
+        const auto warm_dit_token = warm_dit.token();
+        const bool cached_resident =
+            warm_dit.valid() && !warm_dit.as<LtxDiT>()->config().stream_blocks;
         const std::size_t dit_need =
             cached_resident ? (ltx_block_resident_bytes(*df) + job_act_bytes)
                             : std::max<std::size_t>(vram_coeff::kLtxDitBytes, job_act_bytes);
-        // The DiT is hard-active: cached_resident above is computed FROM
-        // dit_loaded(), so on a warm card this stage was asking the planner to
-        // make room while leaving its own weights evictable.
-        ltx_ensure_vram(device_, dit_need, ltx_active({dit_token_}),
-                        "dit_sample", {keep_vae});
+        // The warm DiT is HARD-active for this reserve. Without it the `tight`
+        // branch could pick the resident DiT as its min-subset victim
+        // milliseconds before the get() below would have reused it — a full
+        // ~10 GiB cold reload to make room for itself.
+        ltx_ensure_vram(device_, dit_need, ltx_active({warm_dit_token}),
+                        "dit_sample", ltx_active({keep_vae}));
 
         // TRUE-FOOTPRINT floor for the ledger. The automatic measures under-count this
         // component (the DiT registered ~7.0 GiB for ~9.8 GiB of resident blocks), and an

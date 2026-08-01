@@ -203,6 +203,29 @@ public:
         return {copy.template as<HolderT>(), token};
     }
 
+    // The device copy already resident for `payload` on `device`, or an INVALID
+    // DeviceCopy if there is none. Never materialises.
+    //
+    // A pipeline's own handle is NOT a reliable answer to "is this warm": the
+    // store keeps the DeviceCopy alive independently, so a pipeline that dropped
+    // its handle (LTX's load_tae unconditionally unload_dit()s) still has a warm
+    // copy on the card. Reading the local handle instead reported cold on every
+    // warm job, which is exactly what made LTX's sticky-residency reserve dead.
+    [[nodiscard]] DeviceCopy resident_copy(const ComponentPayloadHash& payload,
+                                           torch::Device device,
+                                           c10::ScalarType dtype) const
+    {
+        std::shared_ptr<ComponentModel<HolderT>> master;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& [k, m] : models_) {
+                if (k.hash == key_hash(payload, dtype)) { master = m; break; }
+            }
+        }
+        if (!master) return {};
+        return master->try_copy_on(Gpus::instance().card(device.index()));
+    }
+
     void drop(const ComponentPayloadHash& payload, torch::Device device,
               c10::ScalarType dtype)
     {
@@ -246,7 +269,8 @@ private:
         return k;
     }
 
-    std::mutex mu_;
+    // mutable: resident_copy() is a const query that still has to take it.
+    mutable std::mutex mu_;
     std::unordered_map<ContentKey, std::shared_ptr<ComponentModel<HolderT>>,
                        ContentKeyHash> models_;
 };

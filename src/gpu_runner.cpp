@@ -247,30 +247,38 @@ void GpuRunner::loop() {
                 // below: contention is real latency but it is not this stage's
                 // work, and charging it here is what makes two identical jobs
                 // report 12.9s and 27.4s.
-                const int concurrent = ++stages_in_flight_;
-                // Decrement on EVERY exit, including a throwing stage.run(). Without
-                // this, an OOM (or any stage exception) skips the trailing decrement
-                // and leaks +1 — the counter then climbs across failures and the next
-                // stage reports a phantom "N other stage(s) already running". There is
-                // exactly one runner per GPU and run_and_finish is synchronous, so at
-                // most one stage is ever truly executing here.
-                struct InFlightGuard {
-                    std::atomic<int>& n;
-                    ~InFlightGuard() { n.fetch_sub(1, std::memory_order_acq_rel); }
-                } inflight_guard{ stages_in_flight_ };
+                // Occupancy is a property of the CARD, not of this runner.
+                //
+                // This used to count a private GpuRunner member. loop() pops one
+                // Work item at a time and calls run_and_finish synchronously on
+                // the single runner thread, so that counter was always exactly 1
+                // — the CONTENTION warn could never fire and overlap_ms was
+                // always 0, meaning the wait_ms subtraction below never removed
+                // any contention from billed compute. Worse, the two situations
+                // that genuinely overlap on one card are precisely the ones a
+                // per-runner counter cannot see: split lanes each own their own
+                // GpuRunner, and the WS tagger runs off the asio pool entirely
+                // outside GpuRunner. Both register against the card's ledger,
+                // which is what inflight_stages() reads.
+                //
+                // Sampled BEFORE this stage takes its own reservation, so it
+                // counts other holders rather than itself.
+                Gpu& occupancy_card = lane_.card();
+                const int others_before = occupancy_card.inflight_stages();
                 const auto contended_since = std::chrono::steady_clock::now();
-                if (concurrent > 1) {
+                if (others_before > 0) {
                     spdlog::warn("[gpu-{}] CONTENTION: stage {} (job {}) started while {} other "
                                  "stage(s) already running on this card — one-task-per-GPU violated; "
                                  "both will serialise on the hardware",
-                                 lane_.index(), stage.op_tag(), stage.job_id(), concurrent - 1);
+                                 lane_.index(), stage.op_tag(), stage.job_id(), others_before);
                 }
 
                 stage.run(lane_, bus_);
-                // Others still running (self is released by inflight_guard at scope exit).
-                const int still = stages_in_flight_.load(std::memory_order_acquire) - 1;
+                // This stage's own reservation is released by the time run()
+                // returns, so what remains is other holders.
+                const int others_after = occupancy_card.inflight_stages();
                 std::int64_t overlap_ms = 0;
-                if (concurrent > 1 || still > 0) {
+                if (others_before > 0 || others_after > 0) {
                     overlap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - contended_since).count();
                 }

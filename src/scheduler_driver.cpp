@@ -617,15 +617,16 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         }
     }
 
-    // Re-float stages returned to Ready by WorkQueue::requeue_stage (unrecoverable OOM
-    // on one card). try_claim already moved their pool entry Pooled->Claimed, and
-    // all_claimable() lists only Pooled, so without this they are invisible to the
-    // CLAIM-drain below and the job stalls until the 300 s watchdog. Runs before the
-    // admit sweep so a re-floated stage is placeable on the SAME tick it was returned.
-    if (const std::size_t refloated = ready_pool_.refloat_requeued(); refloated > 0) {
-        spdlog::warn("[driver] re-floated {} re-queued stage(s) back into the ready pool",
-                     refloated);
-    }
+    // (The ReadyPool::refloat_requeued() sweep that used to run here is DELETED —
+    // it could never find anything. It looked for entries in ClaimStatus::Claimed,
+    // and try_claim has exactly one caller, whose branch ends in an unconditional
+    // ready_pool_.withdraw() that ERASES the entry. So no PooledStage ever
+    // persists as Claimed across a tick, the filter skipped every entry, and it
+    // returned 0 every time.
+    //
+    // Re-queue after an unrecoverable OOM does work, by a different route:
+    // requeue_stage sets the stage Ready, ready_stages() picks it up on the next
+    // tick, and the admit sweep below re-admits it — admit is idempotent.)
 
     for (auto& s : wq.ready_stages()) {
         // §S.2 Finding-4: ready_stages() is a snapshot taken this tick; an ACCEPT failure below cascade-

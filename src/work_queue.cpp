@@ -450,10 +450,13 @@ bool WorkQueue::requeue_stage(const StageId& id) {
 
         st.note_requeue();
         attempt = st.requeue_count();
-        // Back to Ready: the driver's next tick re-admits it (ReadyPool::refloat_requeued
-        // re-floats the stale Claimed entry) and place() picks a feasible card. exec_gpu is
-        // cleared so a downstream consumer doesn't get charged peer-PCIe locality to the
-        // card we just offlined, and so stage_exec_gpu can't name a dead GPU.
+        // Back to Ready: the driver's next tick picks it up in ready_stages() and
+        // re-admits it (admit is idempotent), then place() picks a feasible card.
+        // There is no stale Claimed pool entry to re-float — try_claim's caller
+        // withdraws (erases) the entry unconditionally, so nothing is left behind.
+        // exec_gpu is cleared so a downstream consumer doesn't get charged
+        // peer-PCIe locality to the card we just offlined, and so stage_exec_gpu
+        // can't name a dead GPU.
         st.set_state(StageState::Ready);
         it->second.exec_gpu = -1;
         bus = bus_;

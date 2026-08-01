@@ -433,6 +433,22 @@ public:
         return ensure_locked_(g, lk);   // copied out before lk is released
     }
 
+    // The copy already on `g`, or an INVALID DeviceCopy if there is none.
+    // Never materialises and never waits on the load latch.
+    //
+    // For callers that must reason about a warm copy BEFORE deciding to load —
+    // notably LTX, whose resident-vs-streaming reserve has to know whether the
+    // cached DiT is holding its blocks resident. Its pipeline handle is null at
+    // that point (load_tae unconditionally unload_dit()s it) even though the
+    // device copy is still there, so asking the local handle answered "cold" on
+    // every warm job.
+    [[nodiscard]] DeviceCopy try_copy_on(const Gpu& g) const {
+        std::lock_guard<std::mutex> lk(copies_mu_);
+        auto it = copies_.find(model_card_index(g));
+        if (it == copies_.end() || !it->second.valid()) return {};
+        return it->second;
+    }
+
 private:
     // Shared body of on()/copy_on(). Enters with `lk` held on copies_mu_ and
     // returns with it held; may release it across materialise().

@@ -1,4 +1,5 @@
 #include "foxburrow/ltx_pipeline.hpp"
+#include "foxburrow/noise_blend.hpp"   // build_init_noise_for (variation seed)
 
 #include "foxburrow/oom_recovery.hpp"   // is_cuda_oom (tiled-VAE shrink-on-OOM)
 #include "foxburrow/video_encoder.hpp"
@@ -1008,8 +1009,15 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     // Single pass at the target resolution.
     {
         auto& dit = load_dit(req);
-        auto x5 = torch::randn({1, geo.lt, C, geo.blh, geo.blw}, gen,
-                               torch::TensorOptions().device(device_).dtype(torch::kFloat32));
+        // Variation seed via the shared helper, as every other family does.
+        // subseed/subseed_strength are parsed with no family gate, so they
+        // reach LTX regardless and a bare randn dropped them silently. At
+        // strength 0 this is the same single randn off `gen`. Only the VIDEO
+        // latent is blended: the audio latents below are denoised alongside and
+        // then discarded, so a variation on them would change nothing visible.
+        auto x5 = foxburrow::build_init_noise_for(
+            gen, req.subseed, req.subseed_strength,
+            {1, geo.lt, C, geo.blh, geo.blw}, device_);
         auto tok = ltx_patchify(x5.to(dtype_));
         auto x = tok.tokens.to(torch::kFloat32);
 

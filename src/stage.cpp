@@ -504,9 +504,13 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         const double xfer_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - xfer_t0).count();
 
-        // Every card-to-card latent move, one line. This is the ONLY point a
-        // stage input changes device, so the absence of these lines means a job
-        // stayed on one GPU. Rate is the honest figure to watch: the copy is
+        // Every card-to-card latent move through the BUS, one line. There is a
+        // second, retry-only device-change point: Stage::take_or_cached
+        // (stage_dag.cpp) re-migrates a cached input when an unrecoverable OOM
+        // re-pools the stage and the scheduler re-places it on another GPU. That
+        // path emits neither this line nor TransferDone, so "no [stage-xfer]
+        // lines" means a job stayed on one GPU only in the absence of an OOM
+        // retry. Rate is the honest figure to watch: the copy is
         // small, but this branch also carries a FULL-device synchronize on the
         // destination, so the cost is per-handoff rather than per-byte.
         const int src_idx = source_device.is_cuda() ? source_device.index() : -1;

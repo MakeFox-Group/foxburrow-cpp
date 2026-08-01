@@ -388,16 +388,20 @@ std::size_t GpuLedger::unload(Token t, UnloadOutcome* outcome, bool respect_pins
         //
         // Every eviction path snapshots candidates (including their pinned flag)
         // under a SHARED lock and then unloads outside it — reserve_for,
-        // recover_one_oom and hard_teardown all have that shape. reserve_for is
-        // safe by accident, because its only callers hold admission_mu_ for
-        // their whole body. recover_one_oom and hard_teardown are NOT: they run
-        // from a peer lane's runner thread with no admission lock at all. So
+        // recover_one_oom and hard_teardown all have that shape, and NONE of
+        // them is safe on its own. reserve_aux takes admission_mu_ before its
+        // reserve_for, but Gpu::evict_for is a public UNLOCKED wrapper that
+        // reaches reserve_for straight from runner-thread stage code in the LTX,
+        // Wan and Anima pipelines and the dispatcher; recover_one_oom and
+        // hard_teardown likewise run from a peer lane with no admission lock. So
         // lane A can scan (seeing lane B's tokens unpinned), lane B can then
         // pass admission, pin, and start its forward, and A's unload loop
         // evicts B's now-pinned entry mid-forward — for the at-output LoRA
         // token that means its hook strips factors out from under a running
-        // denoise. Checking here protects every scan-then-unload caller by
-        // construction; they all already tolerate a victim that frees nothing.
+        // denoise. Checking here protects all three shapes by construction; they
+        // all already tolerate a victim that frees nothing. Do NOT "optimise" by
+        // caching the candidate scan across the unload loop — this re-check is
+        // the only thing standing between that scan and a mid-forward eviction.
         //
         // Only for those callers. An OWNER releasing its own component passes
         // respect_pins=false: the terminal-OOM teardown runs while the failing

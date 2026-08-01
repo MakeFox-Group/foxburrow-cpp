@@ -10,9 +10,13 @@
 // The recipe here is byte-for-byte the one validated in test_anima.cpp against
 // ComfyUI (DiT cos=1.0 every stage; qwen post-final-norm cos>0.9998).
 //
-// TODO(anima): LoRA, variation-seed slerp, img2img, hires — none implemented.
-// TODO(anima): per-call CUDA generator (currently global manual_seed; fine under
-//              foxburrow's one-task-per-GPU model but not concurrency-safe).
+// (The old TODO listing LoRA, variation-seed slerp, img2img and hires as "none
+//  implemented" was stale — all four are implemented. Variation seed was the
+//  last of them and went through a bare torch::randn, so subseed/subseed_strength
+//  reached this family and were silently dropped; it now uses the shared
+//  build_init_noise_for like SDXL, Z-Image and Flux2.)
+// (The per-call CUDA generator TODO is also done: make_job_generator gives each
+//  job its own generator, which is what makes concurrent lanes safe here.)
 
 #include "foxburrow/anima_pipeline.hpp"
 
@@ -154,9 +158,21 @@ std::vector<double> make_beta57_sigmas(int steps) {
 // schedule per `strength`. Both the init-latent mix (which needs sigma_start) and the
 // sampler (which walks the whole vector) call this so they agree by construction.
 // `truncate=false` returns the full [steps+1] schedule; truncate keeps the low-noise
-// SUFFIX: strength=1 → full schedule, strength=0.5 → start at the midpoint. Forge
-// t_enc math: start_idx = round((1-strength)*(N-1)); denoise from sigmas[start_idx]
-// down to the trailing 0.0.
+// SUFFIX: strength=1 → full schedule, strength=0.5 → start at the midpoint. Denoise
+// from sigmas[start_idx] down to the trailing 0.0.
+//
+// FORGE t_enc math — the same expression SDXL uses for BOTH its img2img and its
+// hires pass. This comment used to claim "Forge t_enc math" while the code below
+// spelled `round((1-strength)*(N-1))`, which is the form Forge does NOT use and
+// the one SDXL was explicitly moved off (pipeline.cpp:1936-1947, which records
+// that at denoise=0.5 over 6 steps img2img ran 4 denoise steps and hires ran 3).
+// Anima had inherited the wrong spelling, so the SAME user-facing denoise value
+// ran one fewer step here than on SDXL, and strength=0 degenerated to a
+// 1-element schedule with zero denoise steps where SDXL still runs one.
+//
+// NOTE: this CHANGES Anima img2img/hires output for a given denoise value — it
+// now means what it means everywhere else. Visible change, not a refactor,
+// exactly as the SDXL convergence was.
 std::vector<double> build_anima_schedule_core(const std::string& scheduler, int steps,
                                               float strength, bool truncate) {
     std::string sched_norm;
@@ -167,8 +183,10 @@ std::vector<double> build_anima_schedule_core(const std::string& scheduler, int 
     if (truncate) {
         const float s = std::clamp(strength, 0.0f, 1.0f);
         const int   N = static_cast<int>(sig.size());   // steps + 1
-        const int   start_idx =
-            std::clamp(static_cast<int>(std::lround((1.0 - s) * (N - 1))), 0, N - 1);
+        const int   steps_n = N - 1;
+        const int   t_enc   = static_cast<int>(std::min(s, 0.999f)
+                                               * static_cast<float>(steps_n));
+        const int   start_idx = std::clamp(steps_n - t_enc - 1, 0, N - 1);
         sig.erase(sig.begin(), sig.begin() + start_idx);
     }
     return sig;
@@ -929,8 +947,15 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     // default generator and is raced by every other GPU runner thread (concurrent
     // jobs corrupt each other's seeds). Mirrors the sampler-noise path below.
     auto gen = make_job_generator(impl_->device, static_cast<uint64_t>(seed));
-    auto noise = torch::randn({1, 16, Hlat, Wlat}, gen,
-                              torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device));
+    // VARIATION SEED. Through the shared helper, not a bare torch::randn:
+    // parse_generate_query parses subseed/subseed_strength with NO family gate,
+    // so the bot's variation re-roll reached Anima and was silently dropped —
+    // the same request returned a bit-identical image. SDXL, Z-Image and Flux2
+    // all route their init noise through this helper; Anima was the outlier.
+    // At subseed_strength = 0 it is a single randn off `gen`, identical to what
+    // was here, so a non-variation job is unchanged.
+    auto noise = foxburrow::build_init_noise_for(
+        gen, req.subseed, req.subseed_strength, {1, 16, Hlat, Wlat}, impl_->device);
 
     // txt2img: pure noise (the sampler scales it by sigmas[0] ≈ 1). img2img/hires: VAE-encode the
     // input image into the DiT latent space and mix it with the noise per the rectified-flow

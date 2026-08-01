@@ -1,4 +1,5 @@
 #include "foxburrow/wan_pipeline.hpp"
+#include "foxburrow/noise_blend.hpp"   // build_init_noise_for (variation seed)
 
 #include "foxburrow/component_id.hpp"            // payload_hash_of / content_tag
 #include "foxburrow/component_model.hpp"         // ComponentStore (ledger-visible loads)
@@ -728,6 +729,21 @@ torch::Tensor WanPipeline::stage_init_latent(const GenerateParams& req) {
         seed = static_cast<std::uint64_t>(req.seed);
     }
     gen.set_current_seed(seed);
+    // VARIATION SEED. subseed/subseed_strength are parsed with no family gate,
+    // so they reach Wan regardless and a bare randn dropped them silently — a
+    // variation re-roll returned a bit-identical video.
+    //
+    // The shared helper always draws fp32, while this latent is dit_dtype
+    // (bf16 or fp16), so it is used ONLY when a variation is actually asked
+    // for. An ordinary job keeps the original draw verbatim and is therefore
+    // bit-identical to before — which matters because Wan needs more than
+    // 12 GiB and cannot be run on this box, so a dtype change here could not be
+    // verified. The blend itself is well-defined in fp32 and cast down after.
+    if (req.subseed_strength > 0.0f) {
+        return foxburrow::build_init_noise_for(gen, req.subseed, req.subseed_strength,
+                                               {1, 48, g.lt, g.lh, g.lw}, impl_->device)
+                   .to(dit_dtype);
+    }
     return torch::randn({1, 48, g.lt, g.lh, g.lw}, gen, opts);
 }
 

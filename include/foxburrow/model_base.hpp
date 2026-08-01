@@ -266,16 +266,18 @@ public:
 // popular LoRA is in flight twice) run genuinely in parallel, and the second
 // one also skips the re-apply work entirely.
 //
-// Only a stack CHANGE mutates, and only that takes the exclusive lock. After
-// applying we DOWNGRADE to shared for the forward, which is safe because a
-// shared holder blocks any later exclusive acquire: another lane wanting a
-// different stack cannot start rewriting the weights until this forward ends.
+// Only a stack CHANGE mutates, and that holds the EXCLUSIVE lock for the WHOLE
+// scope -- the apply, the forward and the clear. It is never downgraded: the
+// factors are live on the shared copy for the entire forward, so releasing
+// after the apply would let a peer lane read them mid-forward or start
+// rewriting them.
 //
-// Bounded retry: two lanes alternating between two different stacks could
-// ping-pong (each re-checking and re-applying). After kMaxFlips attempts the
-// scope stops downgrading and simply holds EXCLUSIVE across the forward, which
-// is the old serialising behaviour and always correct -- just slower. That is
-// the floor, not the normal path.
+// So the ONLY parallelism this class provides is the matching-sig fast path
+// above. A stack change serialises every peer on that card for the full
+// apply/forward/clear window. Size lane concurrency off that, not off a
+// downgrade -- an earlier version of this comment described a downgrade-to-
+// shared and a kMaxFlips ping-pong breaker, neither of which was ever
+// implemented (the sole occurrence of kMaxFlips in the tree was that comment).
 class LoraScope {
 public:
     LoraScope() = default;

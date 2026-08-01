@@ -368,6 +368,25 @@ ComponentStore<LtxLatentUpsampler>& ltx_ups_cache() {
 // Invalid tokens are dropped rather than inserted: a component still being
 // loaded has kInvalidToken, and passing 0 into the active set would be a
 // meaningless entry the planner has to skip.
+//
+// AUDIT of every admission point in this file, so the remaining {} are not
+// "fixed" later by someone assuming they are the same oversight:
+//
+//   dit_sample   — WAS the gap, now ltx_active({dit_token_}). It is the one
+//                  site that can run with its component already resident:
+//                  cached_resident is computed FROM dit_loaded(), so an empty
+//                  active set let the planner evict the very DiT the stage was
+//                  making room for.
+//   connect      — inside `if (!conn_)`; the connector is not loaded yet.
+//   upsample     — inside `if (!ups_)`;  the upsampler is not loaded yet.
+//   vae (load)   — inside `if (!tae_)`;  the VAE is not loaded yet. When the
+//                  VAE IS resident this branch is skipped entirely and the
+//                  decode's own evict_for below already passes {tae_token_}.
+//   cold-DiT cb  — documented at the site: runs only on a COLD load, so there
+//                  is no warm DiT to protect.
+//
+// So {} is correct at a cold-load site (nothing of ours is resident) and a bug
+// at a warm one. That distinction is the whole content of this fix.
 std::unordered_set<ledger::Token> ltx_active(std::initializer_list<ledger::Token> ts) {
     std::unordered_set<ledger::Token> s;
     for (auto t : ts) if (t != ledger::kInvalidToken) s.insert(t);

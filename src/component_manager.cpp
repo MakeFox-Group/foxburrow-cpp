@@ -207,7 +207,8 @@ void ComponentManager::clear_loras_all() {
     lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
 }
 
-void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes) {
+void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes,
+                                               VRAMReservation* hold) {
     lora_slot_bytes_[static_cast<int>(slot)] = bytes;   // REPLACE this slot
     const std::size_t total = lora_slot_bytes_[0] + lora_slot_bytes_[1];
 
@@ -253,11 +254,37 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
         if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
         if (unet_loaded_)   foxburrow::clear_loras(*unet_);
         tok_lora_ = ledger::kInvalidToken;
+        // The factors really are gone now, so each shared copy's applied-sig must
+        // stop advertising them — otherwise the next request wanting this stack
+        // matches the sig, takes LoraScope's SHARED path, skips the re-apply and
+        // runs against clean weights. This is the ONE place a sig is reset
+        // without holding the copy's mutation guard, and it is safe because the
+        // entry is PINNED for the whole of any stage that holds that guard (see
+        // the create path below): eviction can only reach it between forwards.
+        if (unet_sig_)   unet_sig_->clear();
+        if (clip_l_sig_) clip_l_sig_->clear();
+        if (clip_g_sig_) clip_g_sig_->clear();
         // Factors are gone from every component; a later apply starts fresh.
         lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
         return true;
     };
+    // PIN AT CREATE when the caller has a live stage reservation.
+    //
+    // ensure_vram_for_stage_adm builds its stage_pins from the tok_lora_ it can
+    // SEE at admission, and on a stage's first at-output apply that token does
+    // not exist yet — the factors are applied, and only then does this function
+    // mint the entry. Registering it unpinned left it evictable for the whole
+    // encode/denoise it decorates, and with evict_priority 0.10 it is the
+    // lowest-scored thing on the card, i.e. the first victim. Its unload hook
+    // strips the factors from the live modules, so the rest of the sampler would
+    // run on a CLEAN UNet and the job would report success with the LoRA missing.
+    //
+    // Handing the pin to the reservation keeps it balanced: register_entry seeds
+    // pin_count=1 from e.pinned, and the reservation unpins exactly this token on
+    // release.
+    e.pinned = (hold != nullptr);
     tok_lora_ = card().register_model(std::move(e));
+    if (hold) hold->hold_pin(tok_lora_);
 }
 
 // ComponentManager::register_load is DELETED — it was dead, and it did not

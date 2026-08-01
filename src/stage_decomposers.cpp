@@ -783,6 +783,75 @@ private:
     int width_, height_;
 };
 
+// LATENT hires: bilinear-upscale the base latent straight to the hires grid,
+// replacing the ESRGAN + VAE-encode pair. This is the A1111 "Latent" upscaler
+// and the mode the HTTP layer selects by DEFAULT, since hires_upscaler defaults
+// to "" with no fallback.
+//
+// Without this stage the SDXL decomposer emitted SdxlEsrganStage for EVERY hires
+// job, and its run() calls generate_hires_pre, which throws
+// "requires a pixel-space upscaler" on an empty or "latent" upscaler — so a
+// default-parameter hires request failed mid-DAG. The monolithic path has
+// supported latent hires all along (sdxl_generate_impl branches on use_esrgan),
+// and the Anima decomposer branches the same way; SDXL's decomposer was the only
+// place that did not.
+//
+// Touches no model weights: the latent is [1,4,H/8,W/8] on the CPU and the
+// interpolate is microseconds, so keep_set is empty and the cost is the tensor.
+class SdxlLatentUpscaleHiresStage : public Stage {
+public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    SdxlLatentUpscaleHiresStage(JobId jid, SchedulingClass sc, ModelRef m,
+                                OutputRef base_ref, int consumers,
+                                int hires_width, int hires_height)
+        : Stage(jid, "sdxl_latent_upscale_hires", sc, std::move(m)),
+          width_(hires_width), height_(hires_height)
+    {
+        declare_input(base_ref);
+        // Same slot the VAE-encode variant publishes, so SdxlDenoiseStage's
+        // hires `latent` input is wired identically either way.
+        declare_output({kSlotImageBytes, consumers});
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // Two latents (source + resized) at hires: 4 channels, 2 bytes, /8 grid.
+        const std::size_t lat = static_cast<std::size_t>(std::max(0, width_) / 8)
+                              * static_cast<std::size_t>(std::max(0, height_) / 8)
+                              * 4 * 2;
+        return 2 * lat;
+    }
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+        (void)bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, torch::kCPU);
+        auto ctx = SdxlBaseContextRegistry::instance().get_or_create(job_id());
+        if (!ctx->x_final.defined()) {
+            throw std::runtime_error(
+                "sdxl_latent_upscale_hires: base denoise produced no latent");
+        }
+        const int64_t H_lat_hr = height_ / 8;
+        const int64_t W_lat_hr = width_  / 8;
+        // Identical to sdxl_generate_impl's latent branch: bilinear, no corner
+        // alignment. Kept on the CPU — ctx->x_final already is, the tensor is a
+        // few hundred KiB, and a device round-trip would buy nothing.
+        ctx->hires_x_pre_noise = torch::nn::functional::interpolate(
+            ctx->x_final,
+            torch::nn::functional::InterpolateFuncOptions()
+                .size(std::vector<int64_t>{H_lat_hr, W_lat_hr})
+                .mode(torch::kBilinear)
+                .align_corners(false));
+        ctx->hires_width  = width_;
+        ctx->hires_height = height_;
+        spdlog::info("hires-fix (latent): base latent [{},{}] -> [{},{}] ({}x{} px)",
+                     ctx->x_final.size(2), ctx->x_final.size(3),
+                     H_lat_hr, W_lat_hr, width_, height_);
+        bus.publish(id(), kSlotImageBytes,
+                    torch::zeros({1}, torch::TensorOptions().device(g.device())),
+                    g.device());
+        set_state(StageState::Done);
+    }
+private:
+    int width_, height_;
+};
+
 class SdxlFinalizeStage : public Stage {
 public:
     // Touches no GPU weights (expected_vram_cost is ~16 MiB of image buffer).
@@ -969,19 +1038,39 @@ SdxlStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
     const int dn = push(std::make_shared<SdxlDenoiseStage>(
         jid, g.sched_class(), mk(ModelSubkind::SdxlUnet),
         OutputRef{te, kSlotSdxlPrompts}, /*latent=*/std::nullopt, /*consumers=*/1, w, h));
-    const int vd = push(std::make_shared<SdxlVaeDecodeFinalStage>(
-        jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
-        OutputRef{dn, kSlotSdxlXFinal}, /*consumers=*/1, w, h));
-    const int esrgan = push(std::make_shared<SdxlEsrganStage>(
-        jid, SchedulingClass::GenerateHires,
-        ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
-                 g.params().hires_upscaler},
-        OutputRef{vd, kSlotSdxlImage},
-        /*consumers=*/1, w, h));
-    const int veh = push(std::make_shared<SdxlVaeEncodeHiresStage>(
-        jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
-        OutputRef{esrgan, kSlotImageBytes},
-        /*consumers=*/1, hw, hh));
+    // PIXEL vs LATENT upscale, branched exactly as the Anima decomposer does.
+    // The bot always sends RealESRGAN_x2plus, so the pixel path is primary; the
+    // latent path is the cheaper/softer fallback AND what an empty hires_upscaler
+    // means, which is the HTTP default. Emitting SdxlEsrganStage unconditionally
+    // made every such request throw "requires a pixel-space upscaler" from inside
+    // generate_hires_pre, mid-DAG, after the base image had already been produced.
+    const bool use_esrgan = !g.params().hires_upscaler.empty()
+                         &&  g.params().hires_upscaler != "latent";
+    int veh;
+    if (use_esrgan) {
+        // Base PIXELS: decode the base latent, ESRGAN it, re-encode at hires.
+        const int vd = push(std::make_shared<SdxlVaeDecodeFinalStage>(
+            jid, g.sched_class(), mk(ModelSubkind::SdxlVae),
+            OutputRef{dn, kSlotSdxlXFinal}, /*consumers=*/1, w, h));
+        const int esrgan = push(std::make_shared<SdxlEsrganStage>(
+            jid, SchedulingClass::GenerateHires,
+            ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler,
+                     g.params().hires_upscaler},
+            OutputRef{vd, kSlotSdxlImage},
+            /*consumers=*/1, w, h));
+        veh = push(std::make_shared<SdxlVaeEncodeHiresStage>(
+            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+            OutputRef{esrgan, kSlotImageBytes},
+            /*consumers=*/1, hw, hh));
+    } else {
+        // LATENT: interpolate the base latent straight to the hires grid. No
+        // base decode, no ESRGAN, no re-encode — three stages and two model
+        // loads that the pixel path needs and this one does not.
+        veh = push(std::make_shared<SdxlLatentUpscaleHiresStage>(
+            jid, SchedulingClass::GenerateHires, mk(ModelSubkind::SdxlUnet),
+            OutputRef{dn, kSlotSdxlXFinal},
+            /*consumers=*/1, hw, hh));
+    }
     // denoise_hires carries the control `after` edge to text_encode (it reuses ctx->encoded); redundant
     // with the transitive base-chain ordering here, but it makes the prompt dependency explicit + matches
     // the enhance DAG where text_encode is a parallel root.

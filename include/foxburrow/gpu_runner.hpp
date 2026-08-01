@@ -56,7 +56,6 @@ private:
 
     Lane&                   lane_;
     foxburrow::StageBus&    bus_;
-    std::thread             thread_;
     mutable std::mutex      mu_;
     std::condition_variable cv_;
     std::queue<Work>        inbox_;
@@ -68,6 +67,13 @@ private:
     // cost can be billed out of the loser's compute time rather than silently
     // inflating it.
     std::atomic<int>        stages_in_flight_{0};
+
+    // MUST BE THE LAST MEMBER. Members are constructed in declaration order and
+    // the constructor STARTS this thread, which immediately enters loop() and
+    // reads mu_, cv_, inbox_ and stop_. Declared above them (as it was), the
+    // thread raced their construction — it could lock a mutex and pop a queue
+    // that had not been constructed yet.
+    std::thread             thread_;
 };
 
 }  // namespace foxburrow

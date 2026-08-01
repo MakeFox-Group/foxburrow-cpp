@@ -2523,6 +2523,18 @@ GenerateParams parse_generate_query(
     g.hires_steps    = get_or<int>(q, "hires_steps", 0);
     g.hires_denoise  = get_or<float>(q, "hires_denoise", 0.5f);
     g.hires_upscaler = get_or<std::string>(q, "hires_upscaler", "");
+    // ENHANCE has no base latent to interpolate — the supplied image IS the base,
+    // and its DAG goes source -> upscale -> encode with no base denoise. So the
+    // latent upscaler, which txt2img-hires supports and defaults to, is not a
+    // meaningful mode here and a pixel upscaler is mandatory. Rejected at submit
+    // with a name, rather than letting generate_hires_pre throw mid-DAG after the
+    // source decode has already run.
+    if (g.hires_upscale > 1.001f && !g.init_image.empty()
+        && (g.hires_upscaler.empty() || g.hires_upscaler == "latent")) {
+        throw BadParamError("hires_upscaler",
+            "enhance (hires on a supplied image) requires a pixel-space upscaler; "
+            "'latent' and the empty default are only valid for txt2img hires", 0);
+    }
 
     g.cache_interval       = get_or<int>(q, "cache_interval", 0);
     g.cache_branch_id      = std::clamp(get_or<int>(q, "cache_branch", 1), 0, 2);

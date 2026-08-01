@@ -142,7 +142,24 @@ void SchedulerDriver::start() {
     sub_stage_ready_   = events_.subscribe<StageReady>(wake_now);
     sub_gpu_ready_     = events_.subscribe<GpuReady>(wake_now);
     sub_gpu_online_    = events_.subscribe<GpuOnline>(wake_now);
-    thread_ = std::thread([this] { loop(); });
+    // LAST-RESORT NET on the thread entry, matching GpuRunner's. loop() drives
+    // placement, admission and requeue across every card, and an exception
+    // escaping the thread entry is an unconditional std::terminate for the whole
+    // daemon — the entire fleet's in-flight work destroyed by one bad tick, with
+    // nothing logged. There is no useful recovery here (without this loop nothing
+    // is ever scheduled again), but there is a very useful difference between
+    // dying loudly with a reason and dying silently.
+    thread_ = std::thread([this] {
+        try {
+            loop();
+        } catch (const std::exception& e) {
+            spdlog::critical("scheduler driver: loop died with an unhandled "
+                             "exception — NO further work will be scheduled: {}", e.what());
+        } catch (...) {
+            spdlog::critical("scheduler driver: loop died with a non-std exception "
+                             "— NO further work will be scheduled");
+        }
+    });
     spdlog::info("scheduler driver: started ({} runners)", runners_.size());
 }
 

@@ -125,6 +125,19 @@ public:
     CLIPGEncoder&  get_clip_g();
     SDXLUNet&      get_unet();
 
+    // The UNet SLOT, without loading anything. The holder is null until a
+    // get_unet() fills it, and get_unet() fills it IN PLACE — which is what lets
+    // a caller bind `auto& unet = mgr.unet_slot();` once and have every later
+    // (re)load be visible through that same reference.
+    //
+    // For callers that must bind the reference before knowing whether they will
+    // need the weights. The hires VAE-encode-only phase is the case: it runs in
+    // resume mode, never enters the base sampler, and never dereferences the
+    // UNet — but it used to call get_unet() anyway, loading ~5 GiB it did not use
+    // and then holding a handle that made every later eviction on that card
+    // DECLINE, on a stage the scheduler had placed as a ~0.5 GiB VAE job.
+    SDXLUNet&      unet_slot() noexcept { return unet_; }
+
     // ── GPU-split safety for at-output LoRA ──────────────────────────────
     //
     // The resident UNet is a SHARED content-keyed master: every lane on this
@@ -229,7 +242,18 @@ public:
     // must not clobber the other. Pass bytes==0 to empty a slot; when every
     // slot is empty the entry is released. Slots also reset in
     // clear_loras_all() and when the registry evicts the entry.
-    void register_lora_residency(LoraSlot slot, std::size_t bytes);
+    // Record what this slot's at-output factors cost on-device, and keep the
+    // ledger entry sized at the sum across slots.
+    //
+    // `hold` is the CALLER'S LIVE STAGE RESERVATION, and passing it is what makes
+    // a first-time registration safe: admission pins the tok_lora_ it can see,
+    // but on a stage's first apply the token does not exist yet, so the entry was
+    // minted unpinned and — at evict_priority 0.10, the lowest score on the card
+    // — was the first thing evicted, mid-forward, silently stripping the factors.
+    // With a reservation the entry is born pinned and that pin is released with
+    // the reservation. Pass nullptr only where no stage reservation is in scope.
+    void register_lora_residency(LoraSlot slot, std::size_t bytes,
+                                 VRAMReservation* hold = nullptr);
 
     // Return free VRAM in bytes (or SIZE_MAX for CPU).
     std::size_t free_vram() const;

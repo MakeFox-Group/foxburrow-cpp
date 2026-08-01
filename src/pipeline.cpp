@@ -655,7 +655,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             }
             const std::size_t after = allocated_bytes_on(device);
             mgr.register_lora_residency(ComponentManager::LoraSlot::Clip,
-                                        after > before ? after - before : 0);
+                                        after > before ? after - before : 0,
+                                        &vram_hold);
             if (!req.resolved_loras.empty()) {
                 spdlog::info("sdxl: applied CLIP LoRAs at-output for local encode (te1={} + te2={} modules, "
                              "{} lora(s)) — gpu-resident bake / regional / advanced-cond path", nl, ng,
@@ -1253,15 +1254,32 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     mgr.release_clip_handles();
 
     // ---------- Stage 2: denoise with UNet ----------
-    vram_hold = mgr.ensure_vram_for_stage(
-        sdxl_unet_activation_reservation(mgr, req.width, req.height,
-                                         /*batch=*/1, /*hires=*/false),
-        {ComponentKind::UNet});
-    auto& unet = mgr.get_unet();
-    // NOW the copy exists, so the guard has something to guard. Held for the rest
-    // of the function: at-output factors sit in the weights until replaced, so
-    // releasing after the apply would let another lane rewrite them mid-sample.
-    unet_access = mgr.access_unet(unet_at_output_sig);
+    //
+    // The hires VAE-ENCODE-ONLY phase never gets here in any meaningful sense: it
+    // runs in resume mode, so the base sampler below is skipped, and it returns
+    // at the phase-split exit before the hires denoise. It has no use for the
+    // UNet at all. Loading one anyway cost a ~5 GiB H2D on a stage the scheduler
+    // had priced and placed as a ~0.5 GiB VAE job, and — because the manager then
+    // held the handle — made the UNet entry's unload hook DECLINE every later
+    // eviction on that card until some other generate through the same pipeline
+    // reached release_unet_handle().
+    //
+    // The reference is bound to the manager's SLOT rather than to get_unet()'s
+    // return, so it stays valid whether or not the load happens; get_unet() fills
+    // that slot in place, which is the same property the hires reload relies on.
+    const bool need_base_unet = !(split_out && split_out->skip_after_hires_encode);
+    auto& unet = mgr.unet_slot();
+    if (need_base_unet) {
+        vram_hold = mgr.ensure_vram_for_stage(
+            sdxl_unet_activation_reservation(mgr, req.width, req.height,
+                                             /*batch=*/1, /*hires=*/false),
+            {ComponentKind::UNet});
+        (void)mgr.get_unet();
+        // NOW the copy exists, so the guard has something to guard. Held for the rest
+        // of the function: at-output factors sit in the weights until replaced, so
+        // releasing after the apply would let another lane rewrite them mid-sample.
+        unet_access = mgr.access_unet(unet_at_output_sig);
+    }
 
     // ENFORCE the UNet's at-output stack — the scope answers "does this copy
     // already carry the stack I want", and nothing used to act on the answer.
@@ -1287,9 +1305,11 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             }
             const std::size_t after = allocated_bytes_on(device);
             mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
-                                        after > before ? after - before : 0);
+                                        after > before ? after - before : 0,
+                                        &vram_hold);
         } else {
-            mgr.register_lora_residency(ComponentManager::LoraSlot::Unet, 0);
+            mgr.register_lora_residency(ComponentManager::LoraSlot::Unet, 0,
+                                        &vram_hold);
         }
         unet_access.mark_applied();
     }
@@ -1860,6 +1880,14 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             split_out->x_hr_pre_noise = x_hr.detach().cpu();
             split_out->width  = hr_width;
             split_out->height = hr_height;
+            // Release before returning. `need_base_unet` above means this phase
+            // normally never loaded one — but the ESRGAN branch's own
+            // keep-the-UNet budgeting can still have caused a load, and an early
+            // return that leaves the manager holding the handle makes every later
+            // eviction on this card DECLINE. Cheap and idempotent when nothing
+            // is held.
+            unet_access = LoraScope{};
+            mgr.release_unet_handle();
             GeneratedImage stub;
             stub.width  = hr_width;
             stub.height = hr_height;
@@ -2011,7 +2039,8 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                 }
                 const std::size_t after = allocated_bytes_on(device);
                 mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
-                                            after > before ? after - before : 0);
+                                            after > before ? after - before : 0,
+                                            &vram_hold);
                 unet_access.mark_applied();
             }
         }
@@ -2022,7 +2051,22 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // the request specified one; otherwise inherit the base interval.
         deepcache.cached_feature = torch::Tensor();
         deepcache.step_idx = 0;
-        if (req.hires_cache_interval > 0) {
+        // The same two conditions that force DeepCache off for the base pass hold
+        // for the hires pass: regional-latent mode calls the UNet with a
+        // different conditioning per region within a step, and advanced
+        // conditioning swaps cross-attn context across steps — cached deep
+        // features are stale by construction either way. This used to apply
+        // req.hires_cache_interval unconditionally, silently re-enabling on the
+        // hires pass a cache the base pass had force-disabled for correctness,
+        // and corrupting exactly the outputs that guard exists to protect.
+        if (regional_latent || advanced_cond) {
+            if (req.hires_cache_interval > 1) {
+                spdlog::info("DeepCache (hires): forced off ({})",
+                             advanced_cond ? "advanced prompt conditioning"
+                                           : "regional latent mode");
+            }
+            deepcache.interval = 1;
+        } else if (req.hires_cache_interval > 0) {
             deepcache.interval = req.hires_cache_interval;
         }
         if (deepcache.interval > 1) {
@@ -2270,7 +2314,8 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         const std::size_t after = allocated_bytes_on(device);
         mgr.register_lora_residency(
             ComponentManager::LoraSlot::Clip,
-            after > lora_alloc_before ? after - lora_alloc_before : 0);
+            after > lora_alloc_before ? after - lora_alloc_before : 0,
+            &vram_hold);
     }
 
     std::vector<EncodedSide> negs, poses;
@@ -2415,7 +2460,8 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         }
         const std::size_t after = allocated_bytes_on(device);
         mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
-                                    after > before ? after - before : 0);
+                                    after > before ? after - before : 0,
+                                    &vram_hold);
         batch_unet_access.mark_applied();
     }
 
@@ -2731,7 +2777,8 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
         const std::size_t after = allocated_bytes_on(mgr_.device());
         mgr_.register_lora_residency(
             ComponentManager::LoraSlot::Clip,
-            after > lora_before ? after - lora_before : 0);
+            after > lora_before ? after - lora_before : 0,
+            &vram_hold);
     }
     torch::NoGradGuard no_grad;
     auto pos = encode_prompt(clip_l, clip_g, bpe_, req.positive_prompt,

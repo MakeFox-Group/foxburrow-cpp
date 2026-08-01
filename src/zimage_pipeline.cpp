@@ -161,12 +161,19 @@ ComponentStore<FluxAutoencoderKL>& zimage_vae_cache() {
     return inst;
 }
 
-// §7.6.2 process-wide content-addressed Z-Image S3-DiT cache. The DiT mutates only
-// the streaming window (block-prefetch) per forward; one-task-per-GPU means each
-// per-device cached module is touched by exactly one forward at a time, so the
-// in-place streaming mutation cannot race — the share is safe. A byte-identical DiT
+// §7.6.2 process-wide content-addressed Z-Image S3-DiT cache. A byte-identical DiT
 // across pipeline instances resolves to ONE refcounted GPU copy keyed by content
 // payload, so the scheduler's residency credit reflects a genuine reuse.
+//
+// SHARING IS SAFE ONLY BECAUSE THE STREAMED FORWARD TAKES THE COPY'S MUTATION
+// GUARD EXCLUSIVELY (see stage_dit_sample). This comment used to argue that
+// "one-task-per-GPU means each per-device cached module is touched by exactly one
+// forward at a time" — that is FALSE: one-task-per-GPU is enforced per LANE
+// (Lane::busy_, per-lane active_job_) while this copy is keyed by physical cuda
+// ordinal, so with parallel_stages > 1 both lanes of a card get the SAME module.
+// The forward does not merely read it: stream_unload_block re-seats block
+// parameters onto CPU tensors mid-forward and one member BlockPrefetcher is
+// driven from the forwarding thread.
 ComponentStore<S3DiT>& zimage_dit_cache() {
     static ComponentStore<S3DiT> inst;
     return inst;
@@ -176,8 +183,11 @@ ComponentStore<S3DiT>& zimage_dit_cache() {
 
 // §7.6.2 Shared Qwen3 text-encoder cache — DEFINED here (3b), reused by Flux2 (3c).
 // Z-Image's 4B and Flux2's 8B are distinct files → distinct content keys → distinct
-// entries in this one cache. Same one-task-per-GPU serialization argument as the DiT
-// makes the per-device streaming mutation race-free.
+// entries in this one cache. Like the DiT, the per-device copy is shared across
+// LANES, so any in-place mutation of it must hold the copy's mutation guard — the
+// old "same one-task-per-GPU argument" rested on the same false premise (that gate
+// is per lane, the copy is per card). Anima takes that guard for its at-output
+// TE-LoRA; Z-Image and Flux2 do not mutate this encoder.
 ComponentStore<Qwen3Model>& qwen_module_cache() {
     static ComponentStore<Qwen3Model> inst;
     return inst;
@@ -196,6 +206,23 @@ struct ZImagePipeline::Impl {
     S3DiT            dit{nullptr};
     bool             dit_loaded = false;
     ledger::Token tok_dit = ledger::kInvalidToken;
+    // STREAMED-FORWARD GUARD for the shared DiT copy.
+    //
+    // forward_streamed does not merely read these weights — stream_unload_block
+    // re-seats every parameter of a block onto a CPU tensor via set_data() while
+    // the next block prefetches, and it drives ONE S3DiTImpl-member
+    // BlockPrefetcher from whatever thread is forwarding. The copy is keyed by
+    // physical cuda ordinal, so under parallel_stages > 1 both lanes of a card
+    // get the SAME module: lane B would turn block i's weights into CPU tensors
+    // while lane A is inside block_forward_fn on them, with two threads mutating
+    // one prefetcher deque.
+    //
+    // The comment above zimage_dit_cache() justified sharing with
+    // "one-task-per-GPU means exactly one forward at a time". That is enforced
+    // per LANE (Lane::busy_, per-lane active_job_) while the copy is per CARD, so
+    // the premise is false — as this file already knows: the RoPE table cache was
+    // fixed for exactly this configuration.
+    std::shared_ptr<std::shared_mutex> dit_mu;
     FluxAutoencoderKL vae{nullptr};
     bool             vae_loaded = false;
     ledger::Token tok_vae = ledger::kInvalidToken;
@@ -603,6 +630,7 @@ struct ZImagePipeline::Impl {
             /*family=*/"zimage");
         dit        = loaded.model;
         tok_dit    = loaded.token;
+        dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
         dit_loaded = true;
         return dit;
     }
@@ -910,6 +938,18 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
 
     // ---- 3) Flow-match Euler sampling ----
     auto& dit = impl_->load_dit();
+    // EXCLUSIVE for the whole sampling loop. The streamed forward MUTATES this
+    // shared per-card copy — stream_unload_block re-seats block parameters onto
+    // CPU tensors mid-forward, set_streamer_loras writes the module's own LoRA
+    // vector, and one member BlockPrefetcher is driven from the forwarding
+    // thread. Two lanes on one card hold the SAME module, so this must be
+    // serialised rather than merely ordered.
+    //
+    // A shared_lock would be wrong here: this is not the LoRA case where an
+    // identical stack lets two readers proceed. Every streamed forward writes.
+    // Uncontended at parallel_stages = 1, which is every card in prod today.
+    std::unique_lock<std::shared_mutex> dit_stream_lk;
+    if (impl_->dit_mu) dit_stream_lk = std::unique_lock<std::shared_mutex>(*impl_->dit_mu);
     // SHARED-DiT LoRA leak guard: the DiT is now content-shared in zimage_dit_cache()
     // across pipeline instances on this device, and set_streamer_loras mutates the
     // shared module's streamer_.loras in place. Explicitly clear any LoRA set left by a

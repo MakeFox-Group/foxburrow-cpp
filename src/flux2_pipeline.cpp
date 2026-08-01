@@ -112,10 +112,11 @@ ComponentStore<Flux2VAE>& flux2_vae_cache() {
 }
 
 // §7.6.2 process-wide content-addressed Flux2 DiT cache (mirrors zimage_dit_cache()).
-// The DiT mutates only the per-block streaming window during forward_streamed();
-// one-task-per-GPU means each per-device cached module is touched by exactly one
-// forward at a time, so the in-place streaming mutation cannot race — the share is
-// safe. A byte-identical Flux2 DiT resolves to ONE refcounted GPU copy keyed by
+// The DiT mutates its per-block streaming window in place during
+// forward_streamed(), so sharing is safe ONLY because stage_dit_sample holds the
+// copy's mutation guard exclusively. (This used to claim one-task-per-GPU made it
+// race-free; that gate is per LANE while the copy is per CARD.)
+// A byte-identical Flux2 DiT resolves to ONE refcounted GPU copy keyed by
 // content payload, keeping the scheduler residency credit ("flux2_dit" subkind,
 // "flux2" family) sound. (Flux2 has NO LoRA path, so there is no streamer-LoRA
 // leak to guard against, unlike the S3-DiT.)
@@ -141,6 +142,12 @@ struct Flux2Pipeline::Impl {
     Flux2DiT         dit{nullptr};
     bool             dit_loaded = false;
     ledger::Token tok_dit = ledger::kInvalidToken;
+    // STREAMED-FORWARD GUARD — identical reasoning to Z-Image's. The Flux2 DiT
+    // block-streams in place on a copy keyed by physical cuda ordinal, so two
+    // lanes of one card share the module and its single BlockPrefetcher. The
+    // "one-task-per-GPU" justification above the cache is enforced per LANE,
+    // not per card.
+    std::shared_ptr<std::shared_mutex> dit_mu;
     Flux2VAE         vae{nullptr};
     bool             vae_loaded = false;
     ledger::Token tok_vae = ledger::kInvalidToken;
@@ -390,6 +397,7 @@ struct Flux2Pipeline::Impl {
             /*family=*/"flux2");
         dit        = loaded.model;
         tok_dit    = loaded.token;
+        dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
         dit_loaded = true;
         return dit;
     }
@@ -693,6 +701,13 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
         dit_hold = ensure_vram_for_stage(dit_act, {Component::DiT});
     }
     impl_->load_dit();
+    // EXCLUSIVE for the whole sampling loop — see the Z-Image equivalent. The
+    // streamed forward MUTATES this shared per-card copy (blocks are re-seated
+    // onto CPU tensors mid-forward) and drives one member BlockPrefetcher from
+    // the forwarding thread, so two lanes on a card must serialise rather than
+    // merely be ordered. Uncontended at parallel_stages = 1.
+    std::unique_lock<std::shared_mutex> dit_stream_lk;
+    if (impl_->dit_mu) dit_stream_lk = std::unique_lock<std::shared_mutex>(*impl_->dit_mu);
     const int Hlat = req.height / kVaeStride;
     const int Wlat = req.width  / kVaeStride;
     const int L_img = Hlat * Wlat;

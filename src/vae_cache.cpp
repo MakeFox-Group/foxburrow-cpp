@@ -159,6 +159,24 @@ protected:
             re.label   = label_;
             re.bytes   = module_bytes;
             re.payload = key().hash;
+            // KEEP-BIAS for the standalone override VAE, from [type-sdxl-vae].
+            //
+            // It is a FLEET CONSTANT: one ~161 MiB sdxl-vae-fp16-fix that [vae]
+            // sdxl forces for every checkpoint. It is also the smallest and
+            // cheapest-to-reload resident (~41 ms), so a planner ranking by
+            // bytes-freed-per-reload-cost picks it FIRST — measured on Glucose
+            // at 108 reloads across 125 jobs, and in prod at 1384 loads / 218
+            // GiB of the same file in 110 minutes. Evicting the single most
+            // shared object on the card is exactly backwards; >1.0 lengthens
+            // its effective lifetime so it is reached LAST.
+            //
+            // Only the standalone form gets this. The embedded VAE is one
+            // checkpoint's own component and should age normally, but both
+            // share the "sdxl-vae" ModelType, so the subkind is what selects.
+            re.evict_priority =
+                (std::string_view(subkind_) == "standalone")
+                    ? ModelCache::system().policy_for(key().type()).evict_priority
+                    : 1.0;
             // DECLINE on the INNER module's refcount, not the outer handle.
             // VAE callers retain only the AutoencoderKL holder out of the copy,
             // so the outer shared_ptr is always unique and the generic
@@ -236,6 +254,22 @@ LoadedVAE VAECache::load_or_get_internal(
     }
 
     auto& copy = master->on(gpu);
+
+    // TOUCH ON USE. Without this the VAE was the ONE component used by every
+    // job that never updated last_used, so recency_factor decayed forever and
+    // the scorer ranked the most-shared object on the card as its coldest
+    // resident. Measured: vae:standalone idle=79.6s while the UNet and CLIP
+    // beside it read ~6s -- not because they are hotter, but because they had
+    // just been RELOADED. A component that survives checkpoint switches (as the
+    // shared VAE does) only ever ages, while components that churn look
+    // permanently fresh. That is backwards, and it is what produced the plan's
+    // "1384 loads / 218 GiB of the same 161 MiB file in 110 minutes".
+    //
+    // Every other path already does this -- ComponentManager touches clip_l /
+    // clip_g / unet on get, ComponentStore touches in get(). The VAE was simply
+    // missed when it moved off the old cache.
+    if (copy.token()) gpu.touch_model(copy.token());
+
     return LoadedVAE{copy.as<AutoencoderKL>(), copy.token(), device,
                      static_cast<VaeModel*>(master.get())->label()};
 }

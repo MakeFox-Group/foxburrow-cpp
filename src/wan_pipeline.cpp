@@ -353,7 +353,7 @@ std::string wan_lora_sig(const GenerateParams& req) {
 torch::Tensor wan_decode_init_image(const std::vector<std::uint8_t>& bytes,
                                     int width, int height) {
     auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);   // [H,W,C] u8
-    if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
+    hwc = foxburrow::to_rgb_hwc(hwc);   // 1/2/3/4 channels -> RGB (see image_io)
     if (hwc.size(0) != height || hwc.size(1) != width)
         // (new_h, new_w) — HEIGHT FIRST. Passing (width, height) here produced a
         // transposed init image, so a 1280x704 request encoded to a latent of

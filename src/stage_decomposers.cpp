@@ -661,7 +661,12 @@ public:
         auto hwc = foxburrow::decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
         if (hwc.dim() != 3)
             throw std::runtime_error("sdxl_enhance_source: bad init_image decode");
-        if (hwc.size(2) > 3) hwc = hwc.slice(2, 0, 3).contiguous();
+        // `> 3` ONLY was a heap out-of-bounds read: a greyscale (C=1) or
+        // grey+alpha (C=2) upload passed straight through, and the assign below
+        // reads H*W*3 bytes from an H*W*C buffer — 2 MiB past a 1 MiB allocation
+        // for a 1024² greyscale. Nothing upstream validates channel count; the
+        // HTTP/WS layers store the uploaded bytes verbatim.
+        hwc = foxburrow::to_rgb_hwc(hwc);
         foxburrow::GeneratedImage img;
         img.height = static_cast<int>(hwc.size(0));
         img.width  = static_cast<int>(hwc.size(1));

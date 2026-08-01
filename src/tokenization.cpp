@@ -1,6 +1,7 @@
 #include "foxburrow/tokenization.hpp"
 
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cctype>
@@ -537,12 +538,44 @@ struct SchedCtx {
     int int_offset;
     double flt_offset;
     std::set<int> collected;
+    // RECURSION DEPTH — the prompt parser descends once per '(' / '[' nesting
+    // level and nothing bounded it. Measured: ~11k levels (a ~24 KB prompt)
+    // returns, ~12k SIGSEGVs an 8 MiB thread stack. Prompt text is END-USER
+    // content forwarded by the bot, there is no prompt-length limit anywhere in
+    // the tree, and the WS/HTTP body cap is 64 MiB — so any user could kill the
+    // daemon with one message. A stack overflow is not catchable, so
+    // parse_prompt_schedule's catch(...) does nothing: the SIGSEGV lands on a
+    // GpuRunner thread and takes every in-flight job on every card with it.
+    //
+    // 64 is far past anything a human writes (A1111 prompts nest 2-3 deep) and
+    // far below the limit. Past it the text is passed through as PLAIN, which
+    // degrades an absurd prompt to literal text rather than failing the job.
+    int depth = 0;
+    bool depth_exceeded = false;
+};
+
+inline constexpr int kMaxPromptNestDepth = 64;
+
+// RAII depth guard: increments on entry, decrements on exit, and reports
+// whether this level is still within the cap.
+struct SchedDepth {
+    SchedCtx& c;
+    explicit SchedDepth(SchedCtx& ctx) : c(ctx) { ++c.depth; }
+    ~SchedDepth() { --c.depth; }
+    bool ok() const {
+        if (c.depth <= kMaxPromptNestDepth) return true;
+        c.depth_exceeded = true;
+        return false;
+    }
 };
 
 SSeq sched_parse_seq(const std::string& s, SchedCtx& ctx);
 
 SNode sched_analyze_bracket(const std::string& content, SchedCtx& ctx) {
     SNode n;
+    // Past the nesting cap, stop descending and keep the text verbatim.
+    SchedDepth _d(ctx);
+    if (!_d.ok()) { n.kind = SNode::Plain; n.text = content; return n; }
     // alternate: [a|b|c] (at least one top-level '|')
     if (sched_split_toplevel(content, '|').size() > 1) {
         n.kind = SNode::Alt;
@@ -583,6 +616,14 @@ SNode sched_analyze_bracket(const std::string& content, SchedCtx& ctx) {
 
 SSeq sched_parse_seq(const std::string& s, SchedCtx& ctx) {
     SSeq out;
+    // Past the nesting cap, hand the remaining text back as PLAIN rather than
+    // descending further — see kMaxPromptNestDepth.
+    SchedDepth _d(ctx);
+    if (!_d.ok()) {
+        SNode p; p.kind = SNode::Plain; p.text = s;
+        out.push_back(std::move(p));
+        return out;
+    }
     std::string buf;
     auto flush = [&]() {
         if (!buf.empty()) { SNode p; p.kind = SNode::Plain; p.text = buf; out.push_back(std::move(p)); buf.clear(); }
@@ -655,6 +696,14 @@ std::vector<ScheduledPrompt> parse_prompt_schedule(std::string_view prompt, int 
     try {
         SchedCtx ctx{steps, int_offset, flt_offset, {}};
         SSeq root = sched_parse_seq(p, ctx);
+        if (ctx.depth_exceeded) {
+            // Say so: the request still runs, but part of the prompt was taken
+            // literally rather than as scheduling/alternation syntax.
+            spdlog::warn("prompt-schedule: nesting deeper than {} — the remainder was "
+                         "treated as literal text. (Before this cap, a prompt nested "
+                         "~12k deep overflowed the stack and killed the daemon.)",
+                         kMaxPromptNestDepth);
+        }
         ctx.collected.insert(steps);
         std::vector<ScheduledPrompt> res;
         for (int t : ctx.collected) {

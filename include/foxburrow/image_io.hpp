@@ -29,6 +29,33 @@ inline torch::Tensor decode_image_bytes(const std::vector<std::uint8_t>& bytes,
     return decode_image_bytes(bytes.data(), bytes.size(), prefer_rgba);
 }
 
+// Normalise a decoded [H, W, C] uint8 image to exactly 3 channels (RGB).
+//
+// decode_image_bytes(prefer_rgba=false) passes desired=0 to stb, so C is
+// whatever the FILE has: 1 for greyscale, 2 for grey+alpha, 3 RGB, 4 RGBA. Every
+// consumer that then reads H*W*3 bytes must normalise first — one that only
+// handled `C > 3` read two MiB past a one MiB allocation for a 1024² greyscale
+// upload, and several that handled 1 and 4 still missed 2. Non-RGB uploads
+// demonstrably reach this daemon: anima_pipeline documents a production incident
+// caused by a 2-channel LA PNG.
+//
+//   1 (grey)      -> broadcast to RGB
+//   2 (grey+alpha)-> drop alpha, broadcast to RGB
+//   3 (RGB)       -> unchanged
+//   4 (RGBA)      -> drop alpha
+//
+// Always returns a CONTIGUOUS tensor, so data_ptr + H*W*3 is in bounds.
+inline torch::Tensor to_rgb_hwc(torch::Tensor hwc) {
+    if (hwc.dim() != 3) return hwc;                 // caller validates the rank
+    const auto c = hwc.size(2);
+    if (c == 3) return hwc.contiguous();
+    if (c > 3)  return hwc.slice(2, 0, 3).contiguous();
+    // 1 or 2 channels: keep the luminance plane and broadcast it.
+    return hwc.slice(2, 0, 1)
+              .expand({hwc.size(0), hwc.size(1), 3})
+              .contiguous();
+}
+
 // Resize a uint8 [H, W, C] image (C ∈ {1, 3, 4}) using Lanczos-3 sampling that
 // closely matches PIL's `Image.resize(..., Image.Resampling.LANCZOS)`. Filters
 // in straight-alpha sRGB space (NO gamma decode, NO premultiplication) — the

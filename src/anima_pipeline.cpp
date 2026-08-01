@@ -1151,8 +1151,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         // z0: same decode→resize→[-1,1]→tiled-encode→normalize as stage_init_latent (re-encoded here
         // because the CLEAN latent isn't threaded through the noised x_init — inpaint is the cold path).
         auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-        if (img_hwc.size(2) == 4)      img_hwc = img_hwc.slice(2, 0, 3).contiguous();
-        else if (img_hwc.size(2) == 1) img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
+        img_hwc = foxburrow::to_rgb_hwc(img_hwc);   // also covers C==2 (grey+alpha)
         if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
             img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
         // Inpaint "only masked" (inpaint_full_res): crop the image AND mask to the SAME box, upscaled
@@ -1707,8 +1706,7 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         namespace F = torch::nn::functional;
         auto dev = impl_->device;
         auto oh = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-        if (oh.size(2) == 4)      oh = oh.slice(2, 0, 3).contiguous();
-        else if (oh.size(2) == 1) oh = oh.expand({oh.size(0), oh.size(1), 3}).contiguous();
+        oh = foxburrow::to_rgb_hwc(oh);   // also covers C==2 (grey+alpha)
         if (oh.size(0) != Himg || oh.size(1) != Wimg) oh = lanczos_resize_u8(oh, Himg, Wimg);
         auto orig = oh.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
                       .permute({2, 0, 1}).contiguous().unsqueeze(0).to(dev);   // [1,3,Himg,Wimg] [-1,1]

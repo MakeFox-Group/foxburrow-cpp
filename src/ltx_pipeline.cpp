@@ -944,7 +944,7 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
         throw std::logic_error("ltx_image_encode: no init image (T2V DAGs must not emit this stage)");
 
     auto hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);   // [H,W,C] u8
-    if (hwc.size(2) == 4) hwc = hwc.narrow(2, 0, 3).contiguous();
+    hwc = foxburrow::to_rgb_hwc(hwc);   // 1/2/3/4 channels -> RGB (see image_io)
     // Geometry is derived FROM this image (see ltx_native_geometry), so the
     // aspect already matches and this is a plain scale. The center-crop path
     // stays for the odd case where a caller pins a size that does not match.

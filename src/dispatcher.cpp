@@ -440,6 +440,11 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
 
 Dispatcher::~Dispatcher() {
     stopping_ = true;
+    // Drop the registry's settle callback FIRST. It captures `this` and runs on
+    // a hasher / inotify thread; leaving it installed while our members unwind
+    // is a use-after-free window. Clearing it here closes that window, and
+    // ~ModelRegistry then joins those threads.
+    if (registry_) registry_->set_on_inventory_settled(nullptr);
     // No worker threads to join — the foxburrow GpuRunner owns the per-card
     // thread. There is no longer a global table to drop the registries from:
     // each ledger is owned by its Gpu and outlives the Workers that borrowed a
@@ -1845,12 +1850,51 @@ Dispatcher::generate_batch_direct(int worker_index,
 }
 
 
-void Dispatcher::finalize_model_gates() {
+// The five model groups the ModelRegistry does not index. Each is discovered
+// from its own cache or directory, which is why model_groups_for() cannot
+// build them and why they expanded to nothing until this existed.
+std::map<std::string, std::set<std::string>> Dispatcher::non_registry_model_groups() const {
+    std::map<std::string, std::set<std::string>> out;
+    auto fill = [&](const char* group, const std::vector<std::string>& names) {
+        for (const auto& n : names) out[group].insert(n);
+    };
+    fill("upscalers",  global_upscaler_cache().available_names());
+    fill("taggers",    global_tagger_cache().available_names());
+    fill("bgremovers", global_bgremover_cache().available_names());
+
+    // VLMs: one subdirectory per model under [dirs] vlm (the same
+    // vlm_dir/<name> routing load_vlm_pooled uses).
+    std::error_code ec;
+    if (!config_.vlm_dir.empty()
+        && std::filesystem::is_directory(config_.vlm_dir, ec)) {
+        for (const auto& de : std::filesystem::directory_iterator(config_.vlm_dir, ec)) {
+            if (de.is_directory(ec)) out["vlms"].insert(de.path().filename().string());
+        }
+    }
+    // Standalone override VAEs: .safetensors stems under [dirs] vaes, which is
+    // exactly the namespace `?vae=<stem>` and the [vae] family defaults resolve in.
+    if (!config_.vaes_dir.empty()
+        && std::filesystem::is_directory(config_.vaes_dir, ec)) {
+        for (const auto& de : std::filesystem::directory_iterator(config_.vaes_dir, ec)) {
+            if (!de.is_regular_file(ec) && !de.is_symlink(ec)) continue;
+            if (de.path().extension() != ".safetensors") continue;
+            out["standalone_vaes"].insert(de.path().stem().string());
+        }
+    }
+    return out;
+}
+
+void Dispatcher::finalize_model_gates(bool warn) {
     if (!registry_) return;
+    const auto extra = non_registry_model_groups();
     for (auto& w : workers_) {
         if (!w) continue;
+        // EXCLUSIVE: this no longer runs only at startup. It is re-run whenever
+        // the registry settles, which is concurrent with every reader that takes
+        // gpu_mu shared (gpu_config, the capability advertisement, placement).
+        std::unique_lock lk(w->gpu_mu);
         // Split lanes each hold their own GpuConfig copy, so expand per lane.
-        finalize_gpu_model_gates(w->gpu, *registry_);
+        finalize_gpu_model_gates(w->gpu, *registry_, extra, warn);
     }
 }
 

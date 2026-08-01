@@ -135,14 +135,25 @@ model_groups_for(const ModelRegistry& registry) {
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTAE)) {
         out["ltx_components"].insert(e.name);
     }
-    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LoRA)) {
+    // LoRAs come from list_loras_of_arch, NOT list_checkpoints_of_kind: the
+    // latter walks ckpt_by_lname_, and a LoRA is never in that map (scan_directory
+    // routes kind==LoRA to lora_by_lname_, and process_entry erases the checkpoint
+    // entry when it reclassifies). Asking for ModelKind::LoRA there always returned
+    // nothing, so `out["loras"]` was never created — expand_into then kept the
+    // literal token and warned "not a known model or group", which made
+    // `deny_models = loras` deny nothing and `allow_models = loras` deny EVERYTHING.
+    // conf/foxburrow.ini.example ships both spellings.
+    for (const auto& e : registry.list_loras_of_arch("")) {
         out["loras"].insert(e.name);
     }
-    // Cache-discovered models (upscalers/taggers/bgremovers/vlms) live
-    // in their own caches, not the ModelRegistry. We expand those groups
-    // by walking the global cache rosters at finalize time — but to
-    // keep this function side-effect-free we leave them empty here and
-    // let finalize_gpu_model_gates() top them up.
+    // Cache-discovered models (upscalers/taggers/bgremovers/vlms/
+    // standalone_vaes) live in their own caches and directories, not in the
+    // ModelRegistry, so this function cannot see them. They arrive through
+    // finalize_gpu_model_gates()'s `extra_groups` argument, which
+    // Dispatcher::finalize_model_gates() fills from the global caches and the
+    // configured vlm/vaes dirs. Do NOT reach for the global caches here: this
+    // function takes only a registry precisely so it stays testable and
+    // side-effect-free.
     return out;
 }
 
@@ -371,11 +382,31 @@ bool has_main_lane_capability(const std::set<std::string>& caps) {
     return false;
 }
 
-void finalize_gpu_model_gates(GpuConfig& g, const ModelRegistry& registry) {
+void finalize_gpu_model_gates(
+    GpuConfig& g, const ModelRegistry& registry,
+    const std::map<std::string, std::set<std::string>>& extra_groups,
+    bool warn)
+{
     auto groups = model_groups_for(registry);
-    auto expand_into = [&](std::set<std::string>& s, const char* which) {
+    // Fold in the non-registry rosters (upscalers/taggers/bgremovers/vlms/
+    // standalone_vaes). Merge rather than assign: a name discovered by both
+    // sources should not drop half its members.
+    for (const auto& [name, members] : extra_groups) {
+        groups[name].insert(members.begin(), members.end());
+    }
+    // Expansion is destructive, so it must always run against the ORIGINAL
+    // tokens. Capture them once; every later refresh re-expands from the
+    // capture rather than from the previous expansion's output.
+    if (!g.models_raw_captured) {
+        g.allow_models_raw    = g.allow_models;
+        g.deny_models_raw     = g.deny_models;
+        g.models_raw_captured = true;
+    }
+    auto expand_into = [&](std::set<std::string>& s,
+                           const std::set<std::string>& raw,
+                           const char* which) {
         std::set<std::string> expanded;
-        for (const auto& tok : s) {
+        for (const auto& tok : raw) {
             auto git = groups.find(tok);
             if (git != groups.end()) {
                 for (const auto& m : git->second) expanded.insert(m);
@@ -393,6 +424,12 @@ void finalize_gpu_model_gates(GpuConfig& g, const ModelRegistry& registry) {
         // Sanity warning: any literal entry that doesn't match a
         // known group AND doesn't appear in the registry's flat name
         // lists is probably a typo.
+        //
+        // Only warned when `warn` is set, i.e. once the registry has settled.
+        // The first expansion runs before any file has been hashed, so on a box
+        // with no .fpcache EVERY entry is still Pending and every real token
+        // would be reported as unknown.
+        if (!warn) return;
         for (const auto& m : s) {
             if (groups.count(m) > 0) continue;
             const auto dot = m.find('.');
@@ -406,10 +443,9 @@ void finalize_gpu_model_gates(GpuConfig& g, const ModelRegistry& registry) {
                              g.uuid, which, m);
             }
         }
-        (void)which;
     };
-    expand_into(g.allow_models, "allow_models");
-    expand_into(g.deny_models,  "deny_models");
+    expand_into(g.allow_models, g.allow_models_raw, "allow_models");
+    expand_into(g.deny_models,  g.deny_models_raw,  "deny_models");
 }
 
 // ---------------------------------------------------------------------------

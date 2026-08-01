@@ -800,6 +800,10 @@ void ModelRegistry::watch_loop() {
         if (bus_)
             bus_->publish(ModelRemoved{std::string{}, std::string{}, e->name});
         spdlog::info("registry: live removal '{}' ({})", e->name, full.string());
+        // A removal never enters the hash queue, so it would not otherwise reach
+        // the drain point that refreshes the per-GPU model gates — a deleted
+        // model would stay in an expanded allow_models set until restart.
+        fire_inventory_settled();
     };
 
     // Start (or refresh) settle-tracking for a newly-appeared .safetensors.
@@ -1120,6 +1124,13 @@ void ModelRegistry::note_hash_enqueued() {
 
 void ModelRegistry::report_hash_progress() {
     using namespace std::chrono;
+    // Set when this call closes the batch, i.e. the hash queue just drained and
+    // the catalog is settled. The callback runs AFTER progress_mu_ is dropped —
+    // it re-expands the per-GPU model gates, which takes other locks, and doing
+    // that under the progress mutex would invert the lock order against any
+    // hasher that ticks progress from inside them.
+    bool settled = false;
+    {
     std::lock_guard lk(progress_mu_);
     if (!prog_running_) return;  // no batch open (shouldn't happen on completion)
 
@@ -1162,6 +1173,33 @@ void ModelRegistry::report_hash_progress() {
         }
         prog_running_ = false;
         hash_bulk_mode_.store(false, std::memory_order_relaxed);
+        settled = true;
+    }
+    }   // progress_mu_ released
+
+    if (settled) fire_inventory_settled();
+}
+
+void ModelRegistry::set_on_inventory_settled(std::function<void()> cb) {
+    std::lock_guard lk(settled_mu_);
+    on_inventory_settled_ = std::move(cb);
+}
+
+void ModelRegistry::fire_inventory_settled() {
+    std::function<void()> cb;
+    { std::lock_guard lk(settled_mu_); cb = on_inventory_settled_; }
+    if (!cb) return;
+    // Runs on a hasher or the inotify watcher thread. A throw here would escape
+    // into that loop and kill the worker for the rest of the process, taking
+    // hashing or live model discovery with it.
+    try {
+        cb();
+    } catch (const std::exception& ex) {
+        spdlog::error("registry: inventory-settled callback threw ({}) — "
+                      "model gates may be stale until the next change", ex.what());
+    } catch (...) {
+        spdlog::error("registry: inventory-settled callback threw a non-standard "
+                      "exception — model gates may be stale until the next change");
     }
 }
 

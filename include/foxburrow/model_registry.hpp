@@ -382,6 +382,27 @@ private:
     void note_hash_enqueued();
     void report_hash_progress();
 
+public:
+    // Called once each time the hash queue DRAINS — i.e. every entry enqueued
+    // for hashing has finished and the catalog is settled. Fires on the initial
+    // cold-start scan and again after every hot-drop batch, so a consumer whose
+    // view of the corpus must stay current can refresh on it.
+    //
+    // The one consumer today is the per-GPU allow_models/deny_models expansion:
+    // group aliases are resolved against Ready entries only, and the startup
+    // expansion necessarily runs before ANY file has been hashed, so on a box
+    // with no .fpcache every group expanded to nothing and the gates were wrong
+    // until restart.
+    //
+    // Runs on a hasher thread with no registry lock held. Exceptions are caught
+    // and logged rather than allowed to kill the hasher.
+    void set_on_inventory_settled(std::function<void()> cb);
+
+private:
+    void fire_inventory_settled();
+    std::mutex            settled_mu_;
+    std::function<void()> on_inventory_settled_;
+
     // Returns the FpCache for a directory, creating + loading it on first
     // use. Caches live in the same directory as the file (e.g.
     // /loras/style/.fpcache for files under /loras/style/) — this keeps each

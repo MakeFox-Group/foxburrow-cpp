@@ -315,6 +315,13 @@ int main(int argc, char** argv) {
     int port = 15888;
     int io_threads = 4;
     int hasher_threads = 4;
+    // Which of the three the operator actually typed. Needed because the INI is
+    // loaded AFTER argv is parsed and used to fill in what the CLI did not set —
+    // without these flags the INI silently overwrote an explicit --port, making
+    // the documented "CLI flags override the INI" contract false for exactly the
+    // three settings that appear in both places.
+    bool port_from_cli = false, io_threads_from_cli = false,
+         hasher_threads_from_cli = false;
     std::string vaes_dir;
     std::string vae_sdxl_default;
     std::string vae_sd15_default;
@@ -343,10 +350,10 @@ int main(int argc, char** argv) {
         if      (a == "--config")          { config_path = need("--config"); config_required = true; }
         else if (a == "--models-dir")      models_dirs.push_back(need("--models-dir"));
         else if (a == "--loras-dir")       loras_dirs.push_back(need("--loras-dir"));
-        else if (a == "--port")            port = need_int("--port");
+        else if (a == "--port")            { port = need_int("--port"); port_from_cli = true; }
         else if (a == "--devices")         devices_str = need("--devices");
-        else if (a == "--io-threads")      io_threads = need_int("--io-threads");
-        else if (a == "--hasher-threads")  hasher_threads = need_int("--hasher-threads");
+        else if (a == "--io-threads")      { io_threads = need_int("--io-threads"); io_threads_from_cli = true; }
+        else if (a == "--hasher-threads")  { hasher_threads = need_int("--hasher-threads"); hasher_threads_from_cli = true; }
         else if (a == "--assets")          assets_dir = need("--assets");
         else if (a == "--zimage-dir")      zimage_dirs.push_back(need("--zimage-dir"));
         else if (a == "--flux2-dir")       flux2_dirs.push_back(need("--flux2-dir"));
@@ -386,10 +393,13 @@ int main(int argc, char** argv) {
                           "`enabled = true` once you've reviewed the file.", config_path);
             return 2;
         }
-        // Apply INI server settings (CLI didn't override → use INI value).
-        port           = ini.server.port;
-        io_threads     = ini.server.io_threads;
-        hasher_threads = ini.server.hasher_threads;
+        // Apply INI server settings — but ONLY where the CLI did not already
+        // set them. These three assignments used to be unconditional, directly
+        // contradicting the comment above and the usage text: `--port 9999`
+        // alongside any INI listened on the INI's port instead.
+        if (!port_from_cli)           port           = ini.server.port;
+        if (!io_threads_from_cli)     io_threads     = ini.server.io_threads;
+        if (!hasher_threads_from_cli) hasher_threads = ini.server.hasher_threads;
         // Populate the process-global runtime tuning from the INI (the single home for what used
         // to be env vars: Anima Sage/fp8/CFG-interval/FBCache knobs + the prefetch/test overrides).
         {
@@ -963,12 +973,22 @@ int main(int argc, char** argv) {
 
     foxburrow::Dispatcher dispatcher(std::move(cfg));
     dispatcher.registry().attach(bus);
-    // Expand allow_models / deny_models group aliases now that the registry has scanned
-    // (finalize_gpu_model_gates needs it, so INI parse stores the raw tokens). This was
-    // never called, so a group alias like `sdxl_checkpoints` stayed an opaque literal
-    // that matched nothing — an allow_models gate silently allowed no model, a
-    // deny_models gate silently denied none.
-    dispatcher.finalize_model_gates();
+    // Expand allow_models / deny_models group aliases. This first pass is
+    // deliberately PREMATURE: the Dispatcher ctor's registry start() does the
+    // synchronous stat-scan and then spawns hashers without a barrier, and a
+    // group only expands over entries whose status is Ready. On a box with no
+    // .fpcache every entry is still Pending here, so every group expands to
+    // nothing. Run it anyway so gates are never wider than configured in the
+    // startup window, with warnings off (every real token would look unknown),
+    // then refresh on each registry settle below.
+    dispatcher.finalize_model_gates(/*warn=*/false);
+    // The refresh. Fires when the hash queue drains — the cold-start scan and
+    // every hot-drop batch — and on live removal. Without it a group alias
+    // resolved once, against an empty catalog, and stayed wrong until restart:
+    // `allow_models = sdxl_checkpoints` denied every model on the card, and a
+    // hot-dropped model was never added to an existing allow set.
+    dispatcher.registry().set_on_inventory_settled(
+        [&dispatcher]() { dispatcher.finalize_model_gates(); });
 
     // Start NVML thermal/power probe per GPU. Drives the GpuThrottle
     // event (EXPECTATIONS.md §4 line 181). Silently no-ops on hosts
@@ -1072,11 +1092,21 @@ int main(int argc, char** argv) {
         // VRAM that physically isn't there. Anything WE load after this
         // (taggers, checkpoints, activations) is counted against the budget as
         // resident/reserved, so it is not double-subtracted here. The safety
-        // margin absorbs caching-allocator fragmentation. NOTE: `cfg` was
-        // std::move'd into `dispatcher` above, so reach the registry through
-        // the dispatcher (worker index == device index == per_device index).
+        // margin absorbs caching-allocator fragmentation.
+        //
+        // The card is `g` — the UUID-resolved Gpu for enabled_cuda_index[i],
+        // which is the card per_device_ctx_bytes[i] was MEASURED on. This used
+        // to re-resolve positionally as `Gpus::instance().lane(i).card()`, two
+        // lines after the comment above explaining why by_uuid is the correct
+        // resolution. `lane(i)` is only the same object when the lane vector and
+        // cfg.devices happen to be index-aligned; they diverge whenever a
+        // visible device is not INI-enabled (CUDA_VISIBLE_DEVICES pre-set in the
+        // environment — handled and logged above — or `--devices` with no INI).
+        // The card that then never gets set_ceiling keeps BudgetState::Unset, so
+        // available_bytes() answers SIZE_MAX, admission admits everything with a
+        // zero reservation, and its allocator fence is never armed.
         {
-            auto& card = foxburrow::Gpus::instance().lane(static_cast<int>(i)).card();
+            auto& card = g;
             const std::size_t safety_bytes =
                 static_cast<std::size_t>(ini.defaults.vram_safety_margin_mib)
                 * 1024ULL * 1024ULL;

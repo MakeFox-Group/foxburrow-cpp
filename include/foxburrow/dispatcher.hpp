@@ -222,7 +222,22 @@ public:
     // ctor). Without it finalize_gpu_model_gates() was never called at all and a group
     // alias stayed an opaque literal that matched no model, silently inverting the
     // documented meaning of both gates.
-    void finalize_model_gates();
+    //
+    // Re-run on EVERY registry settle (see ModelRegistry::set_on_inventory_settled),
+    // because the startup call necessarily precedes hashing: group expansion only
+    // sees Ready entries, so on a box with no .fpcache the first call expands every
+    // group to nothing and `allow_models = sdxl_checkpoints` would deny every model
+    // until restart. `warn` suppresses the "not a known model or group" diagnostic
+    // for that first, deliberately-premature pass.
+    void finalize_model_gates(bool warn = true);
+
+    // The model groups the ModelRegistry does not index — upscalers, taggers,
+    // bgremovers, vlms, standalone_vaes. Each is discovered from its own global
+    // cache or from a configured directory, so model_groups_for() (which takes
+    // only a registry) cannot build them. Public because /status's capability
+    // advertisement wants the same roster the gates were expanded against.
+    std::map<std::string, std::set<std::string>> non_registry_model_groups() const;
+
     torch::Device worker_device(int worker_index) const;
     // Read-only view of the [defaults] section. Used by per-call routes
     // (e.g. /upscale) to resolve per-card defaults the same way the

@@ -472,6 +472,19 @@ struct GpuConfig {
     // on-disk corpus.
     std::set<std::string> allow_models;
     std::set<std::string> deny_models;
+    // The UN-EXPANDED tokens exactly as the INI spelled them, captured by the
+    // first finalize_gpu_model_gates() call. Expansion is destructive — it
+    // replaces a group token with its members — so re-expanding from the
+    // already-expanded set can only ever lose the alias. Every finalize
+    // re-expands from these instead, which is what lets the gates be refreshed
+    // when the registry finishes hashing (on a cold box EVERY entry is Pending
+    // when the first finalize runs, so every group expanded to nothing) and
+    // again whenever a model is hot-dropped in or removed.
+    // `models_raw_captured` distinguishes "not captured yet" from "the operator
+    // configured no gates at all", which an empty set alone cannot.
+    std::set<std::string> allow_models_raw;
+    std::set<std::string> deny_models_raw;
+    bool                  models_raw_captured = false;
     // Hard-deny list at the capability level (e.g. "flux2", "flux2_hires").
     // Subtracted from capabilities_derived in compute_derived_caps. Use
     // this when allow_ops/deny_ops can't cleanly isolate a family — Flux2
@@ -629,7 +642,27 @@ bool has_main_lane_capability(const std::set<std::string>& caps);
 // the registry has populated. Throws on unknown model group name; an
 // unknown bare label is allowed (operator might be a name we haven't
 // discovered yet — diagnostic warning, not an error).
-void finalize_gpu_model_gates(GpuConfig& g, const ModelRegistry& registry);
+//
+// `extra_groups` carries the groups the ModelRegistry does not know about —
+// upscalers / taggers / bgremovers / vlms / standalone_vaes live in their own
+// caches and directories, not in the registry. model_groups_for()'s comment
+// promised this function would "top them up" and it never did, so those five
+// documented group names always expanded to the literal token: the shipped
+// small-card example `allow_models = upscalers, taggers, bgremovers, vlms`
+// matched no real model and therefore denied EVERY model on that card.
+// Dispatcher::finalize_model_gates() is what supplies them.
+//
+// SAFE TO CALL REPEATEDLY, and it must be: the first call happens before the
+// hashers have finished, when every registry entry is still Pending and so every
+// group expands EMPTY. Each call re-expands from the tokens captured on the
+// first, so a later refresh (hash-queue drained, model hot-dropped in, model
+// removed) reflects the live corpus. `warn` gates the "not a known model or
+// group" diagnostic — pass false while the registry is still settling, or every
+// legitimate token is reported as a typo.
+void finalize_gpu_model_gates(
+    GpuConfig& g, const ModelRegistry& registry,
+    const std::map<std::string, std::set<std::string>>& extra_groups = {},
+    bool warn = true);
 
 // Helper: resolve effective per-card value (override > defaults).
 inline int eff_batch_window_ms(const GpuConfig& g, const DefaultsConfig& d) {

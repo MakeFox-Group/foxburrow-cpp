@@ -178,6 +178,11 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     bool zi_lora_keys      = false;     // diffusion_model.layers.N.<x>.lora_A/B.weight
     bool anima_lora_keys   = false;     // lora_unet_blocks_N_{adaln_modulation,{self,cross}_attn_*_proj}
     bool anima_peft_lora   = false;     // PEFT: diffusion_model.blocks.N.<cosmos_mod>.lora_A/B.weight
+    // LTX-2.3 DiT LoRA. NO branch produced lora_arch="ltx", so an LTX LoRA was
+    // stamped "sdxl" by the generic fallback and then rejected by the
+    // dispatcher's arch gate — every LTX LoRA job failed at prepare time, even
+    // though LtxDiTImpl::apply_lora supports both key conventions in full.
+    bool ltx_lora_keys     = false;     // lora_unet_transformer_blocks_… / transformer.transformer_blocks.…
 
     // Flux2 (klein 9b/4b) signatures.
     bool flux2_dit_doubleblocks = false;   // double_blocks.0.img_attn.qkv.weight
@@ -410,6 +415,35 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
             anima_peft_lora = true;
         }
 
+        // ---- LTX-2.3 DiT LoRA ----
+        // Two spellings in the wild, both of which LtxDiTImpl::apply_lora's
+        // canon() already strips:
+        //   kohya     lora_unet_transformer_blocks_0_attn1_to_q.lora_down.weight
+        //   diffusers transformer.transformer_blocks.0.attn1.to_q.lora_A.weight
+        // Matched on the `transformer_blocks` segment PLUS one of the module
+        // names apply_lora targets, so a bare "some transformer" LoRA for an
+        // unsupported family is not swept in. Anima is `blocks.` (no
+        // `transformer_`) and Z-Image is `layers.`, so neither collides.
+        {
+            const bool ltx_prefix =
+                k.rfind("lora_unet_transformer_blocks_", 0) == 0 ||
+                k.find("transformer.transformer_blocks.") != std::string::npos ||
+                k.find("diffusion_model.transformer_blocks.") != std::string::npos;
+            const bool ltx_factor =
+                k.find(".lora_A.weight")    != std::string::npos ||
+                k.find(".lora_B.weight")    != std::string::npos ||
+                k.find(".lora_down.weight") != std::string::npos ||
+                k.find(".lora_up.weight")   != std::string::npos;
+            const bool ltx_module =
+                k.find("attn1")       != std::string::npos ||
+                k.find("attn2")       != std::string::npos ||
+                k.find("ff.net")      != std::string::npos ||
+                k.find("ff_net")      != std::string::npos ||
+                k.find("patchify_proj") != std::string::npos ||
+                k.find("proj_out")    != std::string::npos;
+            if (ltx_prefix && ltx_factor && ltx_module) ltx_lora_keys = true;
+        }
+
         // Anima (Cosmos-Predict2) LoRA. It shares the `lora_unet_` prefix with SDXL LoRAs, but the
         // block naming alone tells them apart: Cosmos DiT is a FLAT stack, so its keys are
         // `lora_unet_blocks_<digit>_...`, whereas every SDXL UNet LoRA nests under
@@ -529,6 +563,16 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     if (anima_peft_lora && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
         out.lora_arch = "anima";
+        return;
+    }
+
+    // ---- LTX-2.3 DiT LoRA ----
+    // MUST precede the generic has_lora_keys → SDXL fallback: the kohya spelling
+    // carries a `lora_unet_` prefix, so it sets has_lora_keys and would otherwise
+    // be stamped "sdxl" and then rejected by the dispatcher's arch gate.
+    if (ltx_lora_keys && !has_unet_keys) {
+        out.kind = ModelKind::LoRA;
+        out.lora_arch = "ltx";
         return;
     }
 

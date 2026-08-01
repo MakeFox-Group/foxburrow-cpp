@@ -768,6 +768,12 @@ GenerateParams parse_generate_query(
 inline constexpr int kDefaultGenWidth  = 640;
 inline constexpr int kDefaultGenHeight = 768;
 
+// Upper bound on `steps` / `hires_steps`. 150 is the practical A1111 ceiling and
+// far beyond any useful setting; the point is that the value drives an
+// uninterruptible denoise loop on a dedicated per-lane thread, so an unbounded
+// one is a permanent card wedge rather than just a slow job.
+inline constexpr int kMaxSteps = 150;
+
 // Reject enhance + latent/empty upscaler at SUBMIT, before any GPU work.
 //
 // Must be called AFTER init_image / init_mask are populated — which is why it is
@@ -2537,7 +2543,19 @@ GenerateParams parse_generate_query(
     if (g.height <= 0 || g.height > max_output_edge_limit())
         throw BadParamError("height",
             "height out of range (1.." + std::to_string(max_output_edge_limit()) + ")", 0);
+    // BOUNDED, like width/height above and frames/fps below. `steps` becomes the
+    // denoise loop trip count, and NOTHING interrupts a running stage — the stall
+    // watchdog releases the lane slot while the thread keeps spinning (see
+    // work_queue.cpp's own note), and GpuRunner is one synchronous thread per
+    // lane over a queue inbox. So a single request with an absurd step count
+    // wedges that card for the life of the process and everything placed
+    // afterwards queues behind it forever. This was the one unbounded numeric in
+    // the block, sitting between two checks that carry explicit "bound it BEFORE
+    // any multiply" comments.
     g.steps  = get_or<int>(q, "steps", 20);
+    if (g.steps <= 0 || g.steps > kMaxSteps)
+        throw BadParamError("steps",
+            "steps out of range (1.." + std::to_string(kMaxSteps) + ")", 0);
     g.cfg_scale = get_or<float>(q, "cfg", 3.5f);
     g.seed = get_or<int64_t>(q, "seed", -1);
 
@@ -2593,6 +2611,10 @@ GenerateParams parse_generate_query(
         }
     }
     g.hires_steps    = get_or<int>(q, "hires_steps", 0);
+    // 0 = "inherit req.steps", so only a positive value is bounded here.
+    if (g.hires_steps < 0 || g.hires_steps > kMaxSteps)
+        throw BadParamError("hires_steps",
+            "hires_steps out of range (0.." + std::to_string(kMaxSteps) + ")", 0);
     g.hires_denoise  = get_or<float>(q, "hires_denoise", 0.5f);
     g.hires_upscaler = get_or<std::string>(q, "hires_upscaler", "");
     // (The enhance/latent-upscaler check does NOT belong here — see

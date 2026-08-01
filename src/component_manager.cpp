@@ -247,96 +247,21 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
     tok_lora_ = registry_->register_entry(std::move(e));
 }
 
-template <typename LoadFn, typename UnloadFn, typename ModuleSizeFn>
-ledger::Token ComponentManager::register_load(const char* subkind,
-                                                    LoadFn&& load_fn,
-                                                    UnloadFn&& unload_fn,
-                                                    ModuleSizeFn&& module_size_fn)
-{
-    const auto before = allocated_bytes_on(device_);
-    std::unordered_set<ledger::Token> active;
-    auto add = [&](ledger::Token t) {
-        if (t != ledger::kInvalidToken) active.insert(t);
-    };
-    add(tok_clip_l_); add(tok_clip_g_); add(tok_unet_); add(tok_vae_);
-    // tok_lora_ too: evicting the at-output factors while loading a sibling
-    // component does not fail loudly — it strips the LoRA from modules the
-    // caller still intends to run, yielding a successful job with the LoRA
-    // silently missing. A tighter load budget is the better trade.
-    add(tok_lora_);
-
-    const auto t0_load = std::chrono::steady_clock::now();
-    with_oom_recovery(device_, *registry_, active, [&]{
-        load_fn();
-        return 0;
-    });
-    if (device_.is_cuda()) {
-        c10::cuda::CUDAGuard g(device_);
-        torch::cuda::synchronize(device_.index());
-    }
-
-    const auto after = allocated_bytes_on(device_);
-    // Two independent measurements:
-    //   delta_bytes  — change in the caching allocator's per-process
-    //                  allocated_bytes. EXACT for our process (no system-wide
-    //                  cudaMemGetInfo race), and rises by exactly the tensor
-    //                  footprint the load handed the module. Can under-report
-    //                  only if the loader freed scratch back into the pool
-    //                  before we read (caught by the floor below).
-    //   module_bytes — distinct storage bytes of every param + buffer on this
-    //                  device (resident_module_bytes). Exact weight floor.
-    // Take the MAX so the entry's `bytes` is never below either.
-    const std::size_t delta_bytes =
-        (after > before) ? (after - before) : 0;
-    const std::size_t module_bytes = module_size_fn();
-    const std::size_t measured = std::max(delta_bytes, module_bytes);
-
-    // §7.6.4 BANDWIDTH LEDGER FEED — the realized H2D load throughput is a real,
-    // conservative sample of this GPU's upstream PCIe link (the load time folds in
-    // disk/convert, so bytes/ms UNDER-states pure transfer → safe for the
-    // worst-case lease_high quantile). Calibrate the per-switch ledger the broker's
-    // reservation math reads from (replaces the seed once enough samples land).
-    if (device_.is_cuda() && measured > 0) {
-        const double load_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t0_load).count();
-        if (load_ms > 0.5) {   // ignore sub-ms loads (timer noise dominates)
-            const double bpms = static_cast<double>(measured) / load_ms;
-            const int sw = PcieTopology::instance().switch_of(device_.index());
-            broker_instance().add_switch_sample(sw, bpms, /*dirty=*/false);
-        }
-    }
-
-    ledger::Entry e;
-    e.family  = "sdxl";
-    e.subkind = subkind;
-    e.label   = label_;
-    e.bytes   = measured;
-    // register_load now serves only the single-owner UNet — wrap the void unload_fn
-    // to always report freed (Entry::unload returns bool since #1/#2).
-    e.unload  = [h = std::move(unload_fn)]() -> bool { h(); return true; };
-    // §7.6.2 stamp the UNet's content payload (computed once at checkpoint load,
-    // stored on the cache-resident SDXLCheckpoint) so the scheduler's switch_cost can
-    // detect it resident-by-content. A COPY — never re-hashed. register_load now serves
-    // ONLY the UNet — CLIP-L/CLIP-G route through the content-addressed
-    // ComponentModuleCache and the VAE through the VAECache, which stamp their own
-    // payloads; so only the "unet" case is live here.
-    if (sdxl_ckpt_ && std::string(subkind) == "unet")
-        e.payload = sdxl_ckpt_->unet_payload;
-    // BAKED variant: tag the residency with the stack-encoded label (so the
-    // scheduler's residency bonus only rewards same-stack jobs) and a lower
-    // evict priority (evicted before clean checkpoints — low reuse value).
-    // Two sources: a host-bag baked SDXLCheckpoint (baked_lora_sig set, cpu path)
-    // OR a GPU-RESIDENT in-place bake merged straight into unet_ (pending_bake_sig_,
-    // gpu path — the CM binds the CLEAN checkpoint so baked_lora_sig is empty).
-    if (std::string(subkind) == "unet" && !pending_bake_sig_.empty()) {
-        e.label          = baked_label(label_, pending_bake_sig_);
-        e.evict_priority = baked_evict_priority_;
-    } else if (sdxl_ckpt_ && !sdxl_ckpt_->baked_lora_sig.empty()) {
-        e.label          = baked_label(label_, sdxl_ckpt_->baked_lora_sig);
-        e.evict_priority = baked_evict_priority_;
-    }
-    return registry_->register_entry(std::move(e));
-}
+// ComponentManager::register_load is DELETED — it was dead, and it did not
+// compile.
+//
+// It was the UNet's single-owner registration path. The UNet moved to a
+// Model<Module> master (sdxl_components.cpp registers subkind="unet" now), and
+// this was left behind with ZERO call sites. Because it is a template member,
+// its body was never instantiated and therefore never type-checked — which hid
+// the fact that its `with_oom_recovery(device_, *registry_, ...)` call passes a
+// VRAMRegistry& to a parameter that became `Gpu&` during the ledger funnel. Any
+// future edit that called it would have hit a confusing type error in code it
+// did not write.
+//
+// That is exactly the "no dead function a future edit might extend" case, with
+// the added twist that an uninstantiated template can rot silently. Worth
+// remembering: a green build does NOT prove an unused template still compiles.
 
 namespace {
 // §7.6.2 process-wide content-addressed CLIP caches: a byte-identical CLIP-L/CLIP-G

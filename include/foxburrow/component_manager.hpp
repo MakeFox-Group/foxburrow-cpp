@@ -300,16 +300,10 @@ public:
     bool has_pending_bake() const { return !pending_bake_sig_.empty(); }
 
 private:
-    // Measure cudaMemGetInfo deltas around `load_fn`, register the freshly-
-    // loaded component with the registry, return the assigned token.
-    // The `module_size_fn` reports module-parameter byte count AFTER the
-    // load — used as a floor since cudaMemGetInfo deltas can underreport
-    // under concurrent allocator activity.
-    template <typename LoadFn, typename UnloadFn, typename ModuleSizeFn>
-    ledger::Token register_load(const char* subkind,
-                                      LoadFn&& load_fn,
-                                      UnloadFn&& unload_fn,
-                                      ModuleSizeFn&& module_size_fn);
+    // register_load is DELETED — see the note in component_manager.cpp. It was
+    // the UNet's single-owner registration path, orphaned when the UNet became
+    // a Model<Module> master, and as an uninstantiated template its body had
+    // silently stopped compiling.
 
     torch::Device device_;
     c10::ScalarType inference_dtype_;

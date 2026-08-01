@@ -588,6 +588,17 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         advanced_cond = (pos_subs.size() > 1) || any_pos_multi || any_weight
                       || (neg_sched0.size() > 1);
     }
+    // Cross-check the shared predicate against what this function just derived.
+    // generate_needs_advanced_cond() is what the BATCH gate consults, and the two
+    // must agree or a prompt the batched executor cannot serve slips into a fused
+    // pass. A mismatch is a programming error, not a runtime condition, so it is
+    // worth saying loudly rather than silently rendering the wrong image.
+    if (const bool shared = generate_needs_advanced_cond(req);
+        shared != (prompt_is_regional || advanced_cond)) {
+        spdlog::warn("sdxl: advanced-cond predicate disagreement (shared={}, local "
+                     "regional={} advanced={}) — the batch gate and the single-shot "
+                     "path have drifted", shared, prompt_is_regional, advanced_cond);
+    }
 
     // resolved_loras being non-empty no longer blocks the pre fast-path: the SdxlTextEncodeStage's
     // encode_prompts_only already applied the CLIP LoRAs at-output into `pre` (GPU-resident bake keeps
@@ -3139,8 +3150,35 @@ SDXLPipeline::generate_batch(const std::vector<GenerateParams>& reqs) {
 // and get silently coerced onto reqs[0]'s settings). Only SDXL batches in v1; other
 // families never fuse. Per-sample seed / prompt / negative_prompt / cfg_scale are
 // intentionally NOT compared (the batched mix handles them per-row).
+bool generate_needs_advanced_cond(const GenerateParams& p) {
+    // Mirrors what sdxl_generate_impl derives at its top. Factored out because
+    // TWO places need the same answer and they had silently diverged: the
+    // single-shot path serves regional and advanced-conditioning prompts with
+    // dedicated branches, while sdxl_generate_batch_impl has neither — it calls
+    // plain encode_prompt on the raw string and runs one 2N-wide CFG pass. The
+    // batch PREDICATE never inspected the prompts at all, so its stated contract
+    // ("nothing incompatible can fuse") had a hole exactly the shape of every
+    // prompt feature this pipeline supports.
+    if (detect_regional_keywords(p.positive_prompt)) return true;
+    const int sched_steps = p.steps > 0 ? p.steps : 1;
+    auto subs = parse_composable(p.positive_prompt);
+    if (subs.size() > 1) return true;
+    for (const auto& s : subs) {
+        if (std::abs(s.weight - 1.0f) > 1e-6f) return true;
+        if (parse_prompt_schedule(s.text, sched_steps).size() > 1) return true;
+    }
+    return parse_prompt_schedule(p.negative_prompt, sched_steps).size() > 1;
+}
+
 bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const GenerateParams& b) {
     if (fam != ModelFamily::SDXL)     return false;
+    // Regional / composable-AND / scheduled / weighted prompts: refuse. The
+    // batched executor has no branch for any of them, so fusing one would drop
+    // the feature silently — `[a|b]` alternation degrades to the literal token
+    // stream at 0.909 weight (parse_attention reads '[' as de-emphasis), and an
+    // AND-composed prompt loses every subprompt but the concatenation. Checked
+    // on BOTH sides: a compatible peer must not drag an incompatible one in.
+    if (generate_needs_advanced_cond(a) || generate_needs_advanced_cond(b)) return false;
     if (a.model      != b.model)      return false;
     if (a.width      != b.width)      return false;
     if (a.height     != b.height)     return false;

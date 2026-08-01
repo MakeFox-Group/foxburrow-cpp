@@ -262,6 +262,15 @@ struct GeneratedImage {
 // the scheduler coalescer fuses by the SAME rules the executor enforces (every
 // batch-relevant field must match; per-sample seed/prompt/cfg may differ). Only
 // SDXL fuses in v1. SDXLPipeline::can_batch delegates to this.
+// True when this request needs the regional or advanced-conditioning encode
+// path — a regional prompt, composable ANDs, per-subprompt weights, or prompt
+// scheduling on either side. The SINGLE-SHOT pipeline serves all of these with
+// dedicated branches; the BATCHED executor has none of them, so this is what
+// keeps such a request out of a fused pass. Both callers use this one function
+// deliberately: they had already drifted once, and the single-shot path now
+// cross-checks its own derivation against it.
+bool generate_needs_advanced_cond(const GenerateParams& p);
+
 bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const GenerateParams& b);
 
 // ---------- Pipeline abstract base ----------

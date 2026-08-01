@@ -4049,7 +4049,19 @@ void handle_one_request(
                                     .time_since_epoch().count()),
                                 foxburrow::ModelRef{foxburrow::ModelFamily::Unknown,
                                     foxburrow::ModelSubkind::Tagger,
-                                    get_or<std::string>(q, "model", "JTP-3")},
+                                    // Resolve the burrow's actual pinned tagger
+                                    // rather than hardcoding "JTP-3" — the WS
+                                    // path already does, so the same request
+                                    // got two different models depending on the
+                                    // transport it arrived over. Deliberately
+                                    // NOT also mirroring WS's availability
+                                    // gates: tagger_models_loaded only ever
+                                    // holds pinned/preload names, so gating on
+                                    // it here would start rejecting the lazy
+                                    // load-from-disk that REST tagging relies
+                                    // on today (this box pins no tagger).
+                                    get_or<std::string>(
+                                        q, "model", dispatcher.resolve_pinned_tagger(""))},
                                 std::move(body_bytes),
                                 get_or<float>(q, "threshold", 0.2f),
                                 std::max(1, get_or<int>(q, "top_k", 250)));
@@ -4440,14 +4452,26 @@ void handle_one_request(
                 nlohmann::json out;
                 out["endpoints"] = nlohmann::json::object();
                 for (std::size_t i = 0; i < ekeys.size(); ++i) {
-                    std::size_t maxc = 0;
-                    for (std::size_t w = 0; w < dispatcher.worker_count(); ++w) {
-                        const auto& cfg = dispatcher.gpu_config(static_cast<int>(w));
-                        const bool warm = (w < wstats.size() && wstats[w].warming_up);
-                        if (gpu_has_capability(cfg, caps[i]) && !warm) ++maxc;
-                    }
+                    // total_for_capability, NOT the open-coded loop this used to
+                    // run and NOT max_concurrent(kind).
+                    //
+                    // The open-coded loop skipped only `warming_up`, so it
+                    // counted QUARANTINED and locally-offlined cards as
+                    // capacity — /status's number excludes them, and the two
+                    // fields have the same name.
+                    //
+                    // max_concurrent(kind) is not the right source either,
+                    // despite being what /status uses: it counts workers that
+                    // can IMMEDIATELY accept, i.e. it already excludes busy
+                    // runners. The LB reads this endpoint as
+                    // `max_concurrent - in_flight`, so feeding it a
+                    // busy-excluding count would subtract in-flight work twice
+                    // and under-report free capacity — trading one lie for
+                    // another. total_for_capability is the STATIC ceiling
+                    // (warming and quarantined excluded, busy state ignored),
+                    // which is what a ceiling minus in_flight should mean.
                     nlohmann::json e;
-                    e["max_concurrent"]      = maxc;
+                    e["max_concurrent"]      = dispatcher.total_for_capability(caps[i]);
                     e["in_flight"]           = snap[i].in_flight;
                     e["queue_depth"]         = snap[i].queued;
                     e["p50_ms"]              = snap[i].p50_ms;

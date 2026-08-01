@@ -925,11 +925,19 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // typos hard-error instead of silently allowing the cap through.
         for (const auto& cap : split_csv(get_or<std::string>(s, "deny_capabilities", ""))) {
             if (!known_capabilities().count(cap)) {
+                // Built FROM known_capabilities() rather than restated. The
+                // hardcoded list had drifted: it omitted five capabilities the
+                // code accepts, so an operator using a valid one was told it was
+                // unknown. A message that enumerates a set it does not own will
+                // always drift eventually.
+                std::string known;
+                for (const auto& k : known_capabilities()) {
+                    if (!known.empty()) known += ", ";
+                    known += k;
+                }
                 throw std::runtime_error(
                     "[" + name + "]: deny_capabilities contains unknown capability '"
-                    + cap + "'. Known: sdxl, sdxl_hires, sd15, sd15_hires, "
-                    "zimage, zimage_hires, flux2, flux2_hires, upscale, tag, "
-                    "bgremove, vlm");
+                    + cap + "'. Known: " + known);
             }
             g.deny_capabilities.insert(cap);
         }

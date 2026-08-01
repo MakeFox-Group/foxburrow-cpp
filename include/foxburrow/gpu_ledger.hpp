@@ -459,8 +459,14 @@ public:
     // was live in one of three admission paths. Having one implementation is the
     // point: a family cannot forget to do this if there is nowhere to forget it.
     //
-    // On any exception the pins are released before rethrowing; boolean pins are
-    // idempotent, so the blanket release is safe over a partially-pinned set.
+    // On any exception the pins acquired by THIS call are released before
+    // rethrowing, COUNTED — not blanket-released. pin() keeps a pin_count and
+    // e.pinned is a derived view of it, so a blanket release would decrement
+    // tokens that were never pinned and double-decrement ones the unwinding
+    // reservation is about to release, dropping a pin another holder still owns.
+    // (This comment used to say "boolean pins are idempotent, so the blanket
+    //  release is safe" — that was true of the old boolean flag and became wrong
+    //  when pinning became a refcount.)
     //
     // PRIVATE, with Gpu as the only friend: admission is reached through
     // Gpu::reserve / Gpu::try_reserve and nowhere else. That is enforcement,
@@ -736,7 +742,11 @@ private:
     std::int64_t              contended_ns_ = 0;      // accrued fair-share loss
     std::chrono::steady_clock::time_point contend_stamp_{};   // last transition
     int                       contend_level_ = 0;     // inflight during that interval
-    void note_inflight_delta(int prev, int now);      // called on every bump/drop
+    // The ONE way inflight_ changes. Mutates the counter and the contention
+    // clock together under contend_mu_ — they used to be separate steps, which
+    // let two concurrent transitions apply out of order and leave contend_level_
+    // permanently disagreeing with inflight_.
+    void bump_inflight(int delta);
     void accrue_contention_locked(std::chrono::steady_clock::time_point t,
                                   int level);
     // Fragmentation-teardown quiescence (see frag_quiesce_mu / ForeignAuxScope):

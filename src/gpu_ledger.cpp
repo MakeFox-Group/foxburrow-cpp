@@ -1916,8 +1916,7 @@ AdmissionResult GpuLedger::admit_activation(
         reserved_bytes_ += hold_bytes;
     }
     if (hold_bytes > 0) {
-        const int prev = inflight_.fetch_add(1, std::memory_order_relaxed);
-        note_inflight_delta(prev, prev + 1);
+        bump_inflight(+1);
     }
     return {AdmissionStatus::Admitted, VRAMReservation(this, hold_bytes), 0};
 }
@@ -1979,17 +1978,26 @@ VRAMReservation GpuLedger::reserve_aux(
         reserved_bytes_ += bytes;
     }
     {
-        const int prev = inflight_.fetch_add(1, std::memory_order_relaxed);
-        note_inflight_delta(prev, prev + 1);
+        bump_inflight(+1);
     }
     return VRAMReservation(this, bytes);
 }
 
-void GpuLedger::note_inflight_delta(int prev, int now) {
-    if (prev == now) return;
-    const auto t = std::chrono::steady_clock::now();
+void GpuLedger::bump_inflight(int delta) {
+    if (delta == 0) return;
+    // The counter mutation and the clock update happen TOGETHER under
+    // contend_mu_. They used to be separate — fetch_add outside the lock, then
+    // note_inflight_delta(prev, prev+1) taking it — so two concurrent
+    // transitions could apply their (prev -> now) pairs in the wrong order and
+    // leave contend_level_ permanently disagreeing with inflight_, or stamp
+    // contend_stamp_ backwards. This header already commits to the invariant
+    // that "a metric that races is worse than useless"; it is what the billing
+    // subtracts, and the boundary is crossed only a handful of times per stage
+    // so the lock costs nothing.
     std::lock_guard lk(contend_mu_);
-    accrue_contention_locked(t, prev);
+    const auto t = std::chrono::steady_clock::now();
+    accrue_contention_locked(t, contend_level_);   // close the interval at the OLD level
+    const int now = inflight_.fetch_add(delta, std::memory_order_relaxed) + delta;
     contend_level_ = now;
 }
 
@@ -2032,8 +2040,7 @@ std::int64_t GpuLedger::contended_ms() const {
 void GpuLedger::release_reservation(std::size_t bytes) {
     if (bytes == 0) return;   // no-op reservations never bumped inflight_
     {
-        const int prev = inflight_.fetch_sub(1, std::memory_order_relaxed);
-        note_inflight_delta(prev, prev - 1);
+        bump_inflight(-1);
     }   // pairs the hold_bytes>0 bump
     {
         std::unique_lock lk(mu_);

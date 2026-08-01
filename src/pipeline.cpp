@@ -979,6 +979,22 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     (void)sigma_max; (void)sigma_min;   // txt2img scales by sigmas[0]; img2img/
                                         // hires now build from schedule_natural.
 
+    // REJECT an unparseable sampler/scheduler instead of silently substituting.
+    // `.value_or()` below meant a typo — or a sampler this family does not have
+    // — quietly ran euler_a/karras and reported SUCCESS, so a caller comparing
+    // two samplers could get identical images and no indication why. Anima
+    // already rejects; SDXL did not.
+    //
+    // Gated on the PARSERS, not on the advertised menu: the parsers accept every
+    // alias the menu does plus historical spellings, so this rejects only what
+    // genuinely cannot run. "invalid" makes classify_error mark it ParamInvalid
+    // — terminal, never re-queued, so a permanent mismatch cannot drive a retry
+    // loop. An EMPTY string still takes the default, which is what a request
+    // that simply omits the field means.
+    if (!req.sampler.empty() && !parse_sampler(req.sampler))
+        throw std::runtime_error("invalid sampler '" + req.sampler + "' for SDXL models");
+    if (!req.scheduler.empty() && !parse_scheduler(req.scheduler))
+        throw std::runtime_error("invalid scheduler '" + req.scheduler + "' for SDXL models");
     // Resolve sampler + scheduler from request (default = Euler A + Karras).
     const auto sampler_choice   = parse_sampler(req.sampler).value_or(Sampler::EulerA);
     const auto scheduler_choice = parse_scheduler(req.scheduler).value_or(SigmaScheduler::Karras);
@@ -2437,6 +2453,15 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     (void)sigma_max; (void)sigma_min;   // shared bounds; sigmas come from build_sigmas
     // can_batch() already gated on identical sampler+scheduler across the
     // batch, so reqs[0] is authoritative.
+    // Same rejection as the single-shot path. generate_params_can_batch already
+    // requires every member to parse to the SAME sampler and scheduler, so
+    // checking reqs[0] covers the whole batch — but only because unparseable
+    // values would all collapse to the same default and compare equal, which is
+    // precisely the silent substitution being removed here.
+    if (!reqs[0].sampler.empty() && !parse_sampler(reqs[0].sampler))
+        throw std::runtime_error("invalid sampler '" + reqs[0].sampler + "' for SDXL models");
+    if (!reqs[0].scheduler.empty() && !parse_scheduler(reqs[0].scheduler))
+        throw std::runtime_error("invalid scheduler '" + reqs[0].scheduler + "' for SDXL models");
     const auto sampler_choice   = parse_sampler(reqs[0].sampler).value_or(Sampler::EulerA);
     const auto scheduler_choice = parse_scheduler(reqs[0].scheduler).value_or(SigmaScheduler::Karras);
     auto sigmas = build_sigmas_for_sampler(sampler_choice, scheduler_choice,

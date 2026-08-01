@@ -34,7 +34,13 @@
 #include <cuda_runtime.h>
 #include <torch/torch.h>
 
-#include "foxburrow/vram_registry.hpp"   // Hold / AdmissionResult / Token
+#include "foxburrow/vram_ledger.hpp"    // Token / Entry / VRAMReservation /
+                                        // AdmissionResult — the vocabulary.
+                                        // The IMPLEMENTATION (VRAMRegistry) is
+                                        // forward-declared below and included
+                                        // only by gpu.cpp: it is the card's
+                                        // private ledger, not part of its API.
+#include "foxburrow/stage_peak_meter.hpp"  // StagePeakMeter* peaks()
 #include <c10/cuda/CUDAStream.h>
 
 namespace foxburrow {
@@ -45,6 +51,10 @@ class EventBus;
 // declaration taking `const std::vector<ContentKey>&` does not need it
 // complete — gpu.cpp includes the real definition.
 struct ContentKey;
+// The card's private ledger implementation. Declared, never defined here —
+// Gpu holds it by shared_ptr and exposes residency through its own methods, so
+// no caller of gpu.hpp ever needs the type complete.
+class VRAMRegistry;
 
 // Coarse architecture family for kernel-registry dispatch.
 // (Specific compute capability is still available via Gpu::compute_capability.)
@@ -223,7 +233,13 @@ public:
         ForeignScope(const ForeignScope&) = delete;
         ForeignScope& operator=(const ForeignScope&) = delete;
     private:
-        std::unique_ptr<VRAMRegistry::ForeignAuxScope> inner_;
+        // Type-ERASED, deliberately. The concrete scope is a type nested inside
+        // the ledger implementation, and a nested type cannot be
+        // forward-declared -- naming it here is what forced this public header
+        // to include the whole residency implementation. shared_ptr<void>
+        // captures the deleter where the type IS complete (gpu.cpp), so the
+        // header needs nothing but `class VRAMRegistry;`.
+        std::shared_ptr<void> inner_;
     };
 
     // What eviction COULD free, without doing it. Used by feasibility probes.
@@ -237,6 +253,11 @@ public:
     // The last three the ledger exposed that Gpu did not. With these,
     // ComponentManager needs no VRAMRegistry* of its own — the card is the
     // whole residency surface.
+    // Every currently-pinned entry. The cross-GPU placement caller passes this
+    // as a REAL active keep-set: it runs on a foreign thread concurrent with
+    // the winner's own runner, and an empty set would let eviction take that
+    // runner's in-flight components (audit HIGH).
+    std::unordered_set<ledger::Token> pinned_model_tokens() const;
     bool        model_resident(ledger::Token t) const;
     bool        model_pinned(ledger::Token t) const;
     // Correct a registered entry's byte count after the fact (a loader that

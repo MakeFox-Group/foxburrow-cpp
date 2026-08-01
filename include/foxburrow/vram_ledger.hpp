@@ -175,4 +175,58 @@ struct AdmissionResult {
     std::size_t     shortfall = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Residency POLICY knobs.
+//
+// Configuration, not implementation, so they live with the vocabulary. They
+// were declared alongside the ledger class, which meant any translation unit
+// wanting one -- block_prefetcher just needs the prefetch headroom -- had to
+// include the whole residency engine to reach it. The definitions stay in the
+// ledger's own TU; only the declarations move here.
+class EventBus;
+void set_vram_event_bus(EventBus* bus);
+
+void set_defrag_fragmentation_threshold(double threshold);
+
+// Fragmentation teardown-escalation knobs: master enable (false → cheap
+// proactive-emptyCache only, no teardown), the absolute "worthwhile inactive"
+// floor (C2), and the per-card minimum interval between full teardowns
+// (anti-thrash). Runtime-settable.
+void set_frag_enabled(bool on);
+void set_frag_min_inactive_bytes(std::size_t bytes);
+void set_frag_min_teardown_interval_s(double seconds);
+
+// Admission-ladder STEP-1 self-reclaim gate: bytes of cached-free below which
+// emptyCache is skipped.
+void set_vram_emptycache_min_reclaim(std::size_t bytes);
+
+// Z-Image DiT prefetcher headroom. Setter (startup) + getter (block_prefetcher
+// is a separate TU and cannot see the anon-ns atom, so the getter is mandatory).
+void set_vram_prefetch_reserve_bytes(std::size_t bytes);
+std::size_t vram_prefetch_reserve_bytes();
+
+// Admission policy (process-global; set once at startup from [defaults]).
+// physical=true → Honest-Floor gate with reject/defer; false → legacy reuse.
+void set_vram_admission_flags(bool reject, bool defer, unsigned max_defers, bool physical);
+
+// One residency policy instead of nine free setters — what callers actually
+// use; the setters above are the implementation it drives.
+struct ResidencyPolicy {
+    double      defrag_fragmentation_threshold = 0.0;
+    bool        frag_enabled                   = false;
+    std::size_t frag_min_inactive_bytes        = 0;
+    double      frag_min_teardown_interval_s   = 0.0;
+    std::size_t emptycache_min_reclaim_bytes   = 0;
+    std::size_t prefetch_reserve_bytes         = 0;
+    bool        admission_reject               = false;
+    bool        admission_defer                = false;
+    unsigned    admission_max_defers           = 0;
+    bool        admission_physical             = false;
+};
+
+// Apply every knob. `runtime_safe_only` restricts it to the frag knobs, which
+// is what a config reload wants -- changing the admission mode under a running
+// fleet is not a live-reconfigurable operation.
+void apply_residency_policy(const ResidencyPolicy& p, bool runtime_safe_only = false);
+
 }  // namespace foxburrow

@@ -52,6 +52,14 @@
 
 namespace foxburrow {
 
+// The physical card behind a worker's device. Workers no longer carry a ledger
+// handle: residency belongs to the card, and anyone who wants it asks Gpus.
+// This is a vector index, so resolving per call is cheaper than keeping a
+// second pointer in step with the ledger's lifetime.
+static Gpu& card_for_device(torch::Device d) {
+    return Gpus::instance().card(d.index());
+}
+
 Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     if (config_.devices.empty()) {
         throw std::invalid_argument("Dispatcher: no devices");
@@ -364,8 +372,8 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
                         const std::size_t phys_held = (free_before > free_after) ? (free_before - free_after) : 0;
                         const std::size_t resv_delta = (resv_after > resv_before) ? (resv_after - resv_before) : 0;
                         const std::size_t pool_bytes = std::max(phys_held, resv_delta);
-                        if (w->vram && pool_bytes > 0)
-                            w->vram->reserve_pinned_workspace(pool_bytes);
+                        if (card_for_device(w->device).has_ledger() && pool_bytes > 0)
+                            card_for_device(w->device).reserve_pinned_workspace(pool_bytes);
                         spdlog::info("dispatcher: tagger '{}' on {} — pinned workspace pool "
                                      "{:.1f} MiB held resident (reused per tag, excluded "
                                      "from generation admission)",
@@ -466,13 +474,13 @@ namespace {
 // bytes are not headroom we can reclaim to fit itself, so counting them
 // over-credits the card's evict-to-fit capacity (audit MED). The snapshot only
 // ever contains genuinely-resident entries, so every counted entry is real.
-std::size_t evictable_bytes_on(const VRAMRegistry* reg,
+std::size_t evictable_bytes_on(const Gpu& card,
                                bool target_resident,
                                std::size_t target_resident_bytes)
 {
-    if (!reg) return 0;
+    if (!card.has_ledger()) return 0;
     std::size_t evictable = 0;
-    for (const auto& e : reg->snapshot()) {
+    for (const auto& e : card.residency_snapshot()) {
         if (e.pinned) continue;
         evictable += e.bytes;
     }
@@ -563,8 +571,8 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
         // When the target is already resident here, don't count its own
         // footprint as evict-to-fit headroom (we won't drop the weights we're
         // placing). predicted_bytes is the conservative footprint cap.
-        const std::size_t evictable = (w->vram && truly_idle)
-            ? evictable_bytes_on(w->vram.get(), resident, predicted_bytes)
+        const std::size_t evictable = (card_for_device(w->device).has_ledger() && truly_idle)
+            ? evictable_bytes_on(card_for_device(w->device), resident, predicted_bytes)
             : 0;
         const std::size_t queue = 0;   // no per-worker queue anymore
         const bool is_local = preferred_local && *preferred_local == w->device;
@@ -648,7 +656,7 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
     if (winner.eviction_needed > 0) {
         for (std::size_t i = 0; i < workers_.size(); ++i) {
             if (workers_[i]->device != winner.device) continue;
-            if (auto* reg = workers_[i]->vram.get()) {
+            if (Gpu& wcard = card_for_device(workers_[i]->device); wcard.has_ledger()) {
                 // CRITICAL (audit HIGH): pass a REAL active keep-set, never an
                 // empty one. This runs on a FOREIGN thread (the cross-GPU
                 // placement caller), concurrent with the winner's own runner.
@@ -663,9 +671,9 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
                 // skips pinned entries, so this is belt-and-suspenders; the
                 // explicit hard_active also keeps soft-active same-model
                 // components (the target being placed) from being yanked.
-                std::size_t freed = reg->reserve_for(
+                std::size_t freed = wcard.evict_for(
                     winner.eviction_needed,
-                    /*hard_active=*/reg->pinned_tokens(), /*soft_active=*/{});
+                    /*hard_active=*/wcard.pinned_model_tokens(), /*soft_active=*/{});
                 spdlog::info("placement: evicted {:.0f} MiB on {} to make room",
                              freed / (1024.0 * 1024.0), winner.device.str());
             }
@@ -778,8 +786,8 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
         }
 
         // VRAMRegistry snapshot — sorted most-recently-used first.
-        if (w->vram) {
-            auto snap = w->vram->snapshot();
+        if (card_for_device(w->device).has_ledger()) {
+            auto snap = card_for_device(w->device).residency_snapshot();
             s.loaded_models.reserve(snap.size());
             for (const auto& e : snap) {
                 WorkerStatus::Resident r;
@@ -793,8 +801,8 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
             }
             // Also populate live free/total VRAM (registry takes care of the
             // CUDAGuard so cross-thread reads land on the right device).
-            s.free_vram_bytes  = w->vram->free_vram();
-            s.total_vram_bytes = w->vram->total_vram();
+            s.free_vram_bytes  = card_for_device(w->device).ledger_free_vram();
+            s.total_vram_bytes = card_for_device(w->device).ledger_total_vram();
         }
         out.push_back(std::move(s));
     }
@@ -923,9 +931,9 @@ Pipeline* ensure_pipeline(WorkerT* w,
                                         : 6ull * 1024 * 1024 * 1024;   // unknown → assume big
 
         auto room = [&]() -> std::size_t {
-            return w->vram ? w->vram->available_bytes() : 0;
+            return card_for_device(w->device).available_bytes();
         };
-        auto have_room = [&]() { return w->vram && room() >= need; };
+        auto have_room = [&]() { return card_for_device(w->device).has_ledger() && room() >= need; };
 
         // Candidates: every OTHER family's pipeline plus, as one unit, the SDXL
         // map (only when switching away from SDXL). Coldest first.
@@ -1063,8 +1071,8 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
             for (const auto& [when, stem] : cold) {
                 (void)when;
-                const std::size_t avail = w->vram ? w->vram->available_bytes() : 0;
-                if (w->vram && avail >= kSetBytes) {
+                const std::size_t avail = card_for_device(w->device).available_bytes();
+                if (card_for_device(w->device).has_ledger() && avail >= kSetBytes) {
                     spdlog::debug("worker[{}]: keeping idle SDXL pipeline '{}' — "
                                   "{:.0f} MiB available covers the incoming {:.0f} MiB set",
                                   w->index, stem, avail / (1024.0 * 1024.0),
@@ -1082,7 +1090,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
         auto sdit = w->sdxl_pipelines.find(checkpoint_label);
         if (sdit == w->sdxl_pipelines.end()) {
-            auto p = std::make_unique<SDXLPipeline>(w->device, dtype, *bpe, w->vram.get());
+            auto p = std::make_unique<SDXLPipeline>(w->device, dtype, *bpe, nullptr);
             p->manager().set_cudnn_workspace_bytes(cudnn_workspace_bytes);
             p->manager().set_label(checkpoint_label);
             p->manager().set_baked_evict_priority(baked_evict_priority);
@@ -2299,12 +2307,12 @@ Dispatcher::residency_of(const std::string& model_id) const
     out.reserve(workers_.size());
     for (std::size_t i = 0; i < workers_.size(); ++i) {
         const auto& w = workers_[i];
-        if (!w->vram) continue;
+        if (!card_for_device(w->device).has_ledger()) continue;
         std::size_t total_bytes = 0;
         double      best_idle   = std::numeric_limits<double>::infinity();
         bool        any_pinned  = false;
         bool        any_match   = false;
-        for (const auto& e : w->vram->snapshot()) {
+        for (const auto& e : card_for_device(w->device).residency_snapshot()) {
             if (e.label != label) continue;
             if (!subkind_filter.empty() && e.subkind != subkind_filter) continue;
             any_match = true;
@@ -2345,14 +2353,14 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     // safety is enforced at run time by the ledger reservation + eviction).
     constexpr double bytes_per_pixel = vram_coeff::kSdxlUnetGateBpp;   // 1280
 
-    if (!w.vram) return 0;
+    if (!card_for_device(w.device).has_ledger()) return 0;
     if (!gpu_allows_op(w.gpu, op_tag)) return 0;
 
     // STATIC capability ceiling derived from TOTAL VRAM (not live free VRAM):
     // a generate is allowed to CAUSE eviction, so the budget assumes maximal
     // eviction — everything gone except the FIXED reserved overhead (cuDNN ws
     // + CUDA ctx) and ONE resident SDXL UNet (kept during denoise).
-    const std::size_t total = w.vram->total_vram();
+    const std::size_t total = card_for_device(w.device).ledger_total_vram();
     std::size_t overhead = 0;
     if (w.device.is_cuda() && foxburrow::Gpus::initialised()) {
         try {
@@ -2363,8 +2371,8 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     // Reserve one resident SDXL UNet out of the budget. Use the REAL largest
     // resident SDXL UNet bytes when present; else the header-fallback constant.
     std::size_t unet_reserve = 0;
-    std::size_t pinned_reserve = w.vram->pinned_workspace_bytes();
-    for (const auto& e : w.vram->snapshot()) {
+    std::size_t pinned_reserve = card_for_device(w.device).pinned_workspace_bytes();
+    for (const auto& e : card_for_device(w.device).residency_snapshot()) {
         if (e.family == "sdxl" && e.subkind == "unet")
             unet_reserve = std::max(unet_reserve, e.bytes);
         // Pinned models (e.g. the JTP-3 tagger) are never evictable, so their

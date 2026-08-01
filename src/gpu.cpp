@@ -219,7 +219,7 @@ void Gpu::record_nuke() {
 
 Gpu::ForeignScope::ForeignScope(Gpu& g) {
     if (auto* reg = g.ledger())
-        inner_ = std::make_unique<VRAMRegistry::ForeignAuxScope>(reg);
+        inner_ = std::make_shared<VRAMRegistry::ForeignAuxScope>(reg);
 }
 
 Gpu::ForeignScope::~ForeignScope() = default;
@@ -350,6 +350,11 @@ std::size_t Gpu::warm_bytes(const std::vector<ContentKey>& keys) const {
         }
     }
     return n;
+}
+
+std::unordered_set<ledger::Token> Gpu::pinned_model_tokens() const {
+    auto* reg = ledger();
+    return reg ? reg->pinned_tokens() : std::unordered_set<ledger::Token>{};
 }
 
 bool Gpu::model_resident(ledger::Token t) const {

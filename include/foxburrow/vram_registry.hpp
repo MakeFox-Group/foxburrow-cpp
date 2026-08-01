@@ -676,76 +676,10 @@ private:
 // class behind 3c2c103 and the vram_registry.cpp:1091 teardown bug) is gone
 // with it.
 
-// Optional: wire the global EventBus so every VRAMRegistry publishes
-// ModelLoaded / ModelEvicted on residency transitions. Called once
-// from main.cpp after the bus is constructed. nullptr = events
-// dropped silently (default).
-class EventBus;
-void set_vram_event_bus(EventBus* bus);
+// The residency POLICY knobs and ResidencyPolicy/apply_residency_policy moved
+// to vram_ledger.hpp: they are configuration, and declaring them here forced
+// every TU that wanted one to include the whole engine. Definitions are still
+// in vram_registry.cpp.
 
-// Inactive-split ratio at which the per-job-boundary fragmentation probe
-// proactively empties the caching allocator (returns "reserved but unallocated"
-// memory to the driver) so the next job starts unfragmented. 0 disables. Set
-// once at startup from [defaults] defrag_fragmentation_threshold.
-void set_defrag_fragmentation_threshold(double threshold);
-
-// Fragmentation teardown-escalation knobs (sample_fragmentation / the GpuRunner
-// defrag controller). Master enable (false → cheap proactive-emptyCache only, no
-// teardown); the absolute "worthwhile inactive" floor (C2); and the per-card
-// minimum interval between full teardowns (anti-thrash). Runtime-settable.
-void set_frag_enabled(bool on);
-void set_frag_min_inactive_bytes(std::size_t bytes);
-void set_frag_min_teardown_interval_s(double seconds);
-
-// Current default-pool fragmentation ratio threshold (the value last set via
-// set_defrag_fragmentation_threshold). The scheduler reads it for the
-// fragmentation_penalty so its engage-point matches the teardown controller's.
-// (frag_ratio_threshold REMOVED — declared and defined, zero call sites.)
-
-// Admission-ladder STEP-1 self-reclaim gate (bytes of cached-free below which
-// emptyCache is skipped). Set once at startup from [defaults].
-void set_vram_emptycache_min_reclaim(std::size_t bytes);
-
-// Z-Image DiT prefetcher headroom. Setter (startup) + getter (block_prefetcher,
-// a separate TU, cannot see the anon-ns atom — the getter is mandatory).
-void set_vram_prefetch_reserve_bytes(std::size_t bytes);
-std::size_t vram_prefetch_reserve_bytes();
-
-// Admission policy (process-global; set once at startup from [defaults]).
-// physical=true → Honest-Floor gate with reject/defer; false → legacy reuse
-// (commit-and-pray, rollback only).
-void set_vram_admission_flags(bool reject, bool defer, unsigned max_defers, bool physical);
-
-// ---------------------------------------------------------------------------
-// One residency policy instead of eight free setters.
-//
-// The setters above are the implementation; this is what callers use. Two
-// reasons it is not merely tidier:
-//
-//  1. The startup path applied all eight while the SIGHUP reload path applied
-//     only the four frag knobs -- so editing vram_admission_mode,
-//     vram_max_defers, vram_emptycache_min_reclaim_mib or
-//     vram_prefetch_reserve_mib and reloading did NOTHING, silently. With one
-//     struct the two paths cannot drift: reload applies the same object.
-//  2. `runtime_safe` is explicit rather than folklore. The frag knobs are
-//     documented runtime-settable; the rest were "set once at startup" only in
-//     comments, which is not a thing the code enforced or the operator could see.
-struct ResidencyPolicy {
-    double      defrag_fragmentation_threshold = 0.0;
-    bool        frag_enabled                   = false;
-    std::size_t frag_min_inactive_bytes        = 0;
-    double      frag_min_teardown_interval_s   = 0.0;
-    std::size_t emptycache_min_reclaim_bytes   = 0;
-    std::size_t prefetch_reserve_bytes         = 0;
-    bool        admission_reject               = false;
-    bool        admission_defer                = false;
-    unsigned    admission_max_defers           = 0;
-    bool        admission_physical             = false;
-};
-
-// Apply every knob. `runtime_safe_only` restricts it to the frag knobs, which
-// is what a SIGHUP reload wants -- changing the admission mode under a running
-// fleet is not a live-reconfigurable operation.
-void apply_residency_policy(const ResidencyPolicy& p, bool runtime_safe_only = false);
 
 }  // namespace foxburrow

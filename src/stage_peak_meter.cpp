@@ -129,11 +129,26 @@ std::size_t StagePeakMeter::Probe::consumed_since_start() const {
 
 StagePeakMeter::Probe::~Probe() {
     if (!active_) return;
-    const std::size_t consumed = consumed_since_start();
-    if (consumed > 0) {
-        meter_.commit(key_, consumed);
-    }
+    // NOTHING may escape this destructor.
+    //
+    // consumed_since_start() calls into the CUDA caching allocator, which throws
+    // c10::Error once the device is in a sticky error state (an async Xid / ECC /
+    // IMA from an earlier kernel surfaces at the next checked call), and
+    // commit() does an allocating map insert. This destructor's whole reason to
+    // exist is running at scope exit — including while an exception is already
+    // propagating out of a failed stage, which is exactly when the device is
+    // most likely to be in that state. A throw during unwinding is an
+    // unconditional std::terminate for the entire daemon, with a peak
+    // MEASUREMENT as the cause.
     active_ = false;
+    try {
+        const std::size_t consumed = consumed_since_start();
+        if (consumed > 0) meter_.commit(key_, consumed);
+    } catch (const std::exception& e) {
+        spdlog::debug("stage-peak: probe commit skipped ({})", e.what());
+    } catch (...) {
+        spdlog::debug("stage-peak: probe commit skipped (non-std exception)");
+    }
 }
 
 // ---------------------------------------------------------------------------

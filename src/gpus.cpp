@@ -181,6 +181,10 @@ std::vector<Lane*> Gpus::all_lanes() {
     return out;
 }
 
+void Gpus::stop_probes() {
+    for (auto& c : cards_) if (c) c->stop_probes();
+}
+
 void Gpus::assert_lane_card_consistency() const {
     // Every lane sharing a cuda_index must observe the SAME Gpu object. If two
     // did not, each would keep a private ledger of one card's memory and the

@@ -144,6 +144,7 @@ public:
         InFlight,   // another thread had already claimed this entry for unload.
                     // Dormant at parallel_stages=1 and REACHABLE under GPU-split,
                     // where two lanes evict against one shared ledger.
+        Pinned,     // pinned between the caller's candidate scan and this call
         Gone,       // no such entry: never registered, or erased by a racing unload
     };
 

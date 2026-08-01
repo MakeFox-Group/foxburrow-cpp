@@ -1192,8 +1192,25 @@ void ModelRegistry::set_on_inventory_settled(std::function<void()> cb) {
 }
 
 void ModelRegistry::fire_inventory_settled() {
-    std::function<void()> cb;
-    { std::lock_guard lk(settled_mu_); cb = on_inventory_settled_; }
+    // settled_mu_ is HELD ACROSS cb(), deliberately.
+    //
+    // Copying the callback and dropping the lock let set_on_inventory_settled(nullptr)
+    // return while a hasher was already running the copy. ~Dispatcher clears the
+    // callback for exactly that reason — but members destroy in reverse
+    // declaration order, and workers_ is declared after registry_, so workers_
+    // is gone before ~ModelRegistry joins the hasher and watcher threads. The
+    // callback iterates workers_ and locks each w->gpu_mu, and it first walks
+    // the vlm/vaes directories (real IO), so the overlap is wide rather than
+    // razor-thin.
+    //
+    // Holding the lock makes the clear synchronous with any in-flight
+    // invocation: set_on_inventory_settled(nullptr) blocks until the callback
+    // returns, and afterwards no new one can start. The only cost is that two
+    // settle events serialise, which is correct anyway — they re-expand the same
+    // gates. progress_mu_ is already released before we get here, so the
+    // documented lock ordering is unchanged.
+    std::lock_guard lk(settled_mu_);
+    const auto& cb = on_inventory_settled_;
     if (!cb) return;
     // Runs on a hasher or the inotify watcher thread. A throw here would escape
     // into that loop and kill the worker for the rest of the process, taking

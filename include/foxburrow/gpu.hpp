@@ -399,6 +399,13 @@ public:
     // missing dev node, etc.) so non-Linux/non-NVIDIA builds work.
     void                start_nvml_probe();
 
+    // Stop + JOIN the NVML and recovery probes and drop the EventBus pointer.
+    // Idempotent; ~Gpu calls it. Call it explicitly on every path that leaves
+    // main() after start_nvml_probe(): the bus is an automatic in main and this
+    // object is owned by a function-local static, so without it the probes keep
+    // publishing into a destroyed bus for the whole of static destruction.
+    void                stop_probes();
+
     // EXPECTATIONS §8: "self-corrects … advertises online when probe
     // passes." Spawns a recovery probe thread (1 thread per Gpu max,
     // idempotent) that periodically attempts a small cudaMalloc on the

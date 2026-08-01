@@ -155,7 +155,17 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
         err = std::current_exception();
     }
 
-    {
+    // EVERYTHING from here to the latch publish must be exception-safe.
+    //
+    // produce() is already wrapped, but the insert block below is not
+    // throw-free: evict_to_fit_ now drives device unloads through the ledger,
+    // and push_front / emplace / host_bytes can each throw bad_alloc. A throw
+    // there skipped the publish entirely, so latch->done stayed false and every
+    // same-key waiter parked in an UNTIMED wait forever — one bad_alloc during a
+    // cold load wedging every runner thread that wanted that model. Capturing
+    // into `err` keeps a single exit path: the latch is always published, the
+    // waiters all learn what happened, and the exception still propagates here.
+    try {
         std::unique_lock lk(mu_);
         inflight_.erase(key);
         if (!err && made) {
@@ -179,6 +189,12 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
                 made->touch();
             }
         }
+    } catch (...) {
+        // The key is out of inflight_ (erased first), so a later retry is not
+        // blocked. Surface whichever error came first.
+        if (!err) err = std::current_exception();
+        made.reset();
+        { std::lock_guard flk(mu_); inflight_.erase(key); }
     }
 
     {

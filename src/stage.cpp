@@ -447,10 +447,31 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         // gain. Removing it is byte-identical (a redundant sync never altered
         // values) and only ever affected the cross-device branch.
         const auto xfer_t0 = std::chrono::steady_clock::now();
-        t = t.to(want_device, /*non_blocking=*/true);
-        if (want_device.is_cuda()) {
-            c10::cuda::CUDAGuard g(want_device);
-            torch::cuda::synchronize(want_device.index());
+        // RESTORE THE SLOT IF THE COPY THROWS.
+        //
+        // The slot was already consumed above — refcount decremented, and on the
+        // last take the tensor MOVED out — before this cross-device copy. A
+        // throw here (an OOM on the destination card is the realistic one) then
+        // destroyed the only remaining reference: the stage fails, the runner's
+        // OOM path retries via take_or_cached, and the re-take returns an
+        // UNDEFINED tensor for a slot the bus still believes was delivered.
+        //
+        // `t` still holds the SOURCE tensor if `to()` throws (the assignment
+        // never happens), so putting it back is exact.
+        try {
+            t = t.to(want_device, /*non_blocking=*/true);
+            if (want_device.is_cuda()) {
+                c10::cuda::CUDAGuard g(want_device);
+                torch::cuda::synchronize(want_device.index());
+            }
+        } catch (...) {
+            lk.lock();
+            auto it_r = slots_.find({stage_id, slot});
+            if (it_r != slots_.end()) {
+                if (!it_r->second.tensor.defined()) it_r->second.tensor = t;
+                ++it_r->second.refcount;
+            }
+            throw;
         }
         const double xfer_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - xfer_t0).count();

@@ -89,12 +89,30 @@ Gpu::Gpu(int cuda_index, std::string uuid, std::string name,
 // (UAF on the moved-from `this`) and mutated fields under a live thread. Gpu is pinned once
 // probes start (stored as unique_ptr<Gpu>), so the definitions are removed.
 
-Gpu::~Gpu() {
+void Gpu::stop_probes() {
+    // Stop and JOIN both background probes, then drop the event-bus pointer.
+    //
+    // bus_ is a non-owning pointer to an EventBus that lives as an automatic in
+    // main(), while the Gpus collection is a function-local static — so the
+    // collection, and these threads with it, outlive the bus and are only torn
+    // down during static destruction. Every function-local static created after
+    // Gpus (the ModelCache pools, the asio pools, the model caches) is destroyed
+    // FIRST, which can be seconds of cudaFree and thread joins, all of it with
+    // the probes still ticking every 5 s against a dead bus. EventBus::publish is
+    // unsafe even with no subscribers: it locks subs_mu_ before it can observe
+    // that the list is empty.
+    //
+    // Order matters: flags, then JOIN, then null the pointer — so no thread can
+    // still be inside publish() when bus_ changes. Idempotent, so ~Gpu can call
+    // it unconditionally.
     nvml_stop_.store(true, std::memory_order_release);
     if (nvml_probe_thread_.joinable()) nvml_probe_thread_.join();
     recovery_probe_stop_.store(true, std::memory_order_release);
     if (recovery_probe_thread_.joinable()) recovery_probe_thread_.join();
+    bus_ = nullptr;
 }
+
+Gpu::~Gpu() { stop_probes(); }
 
 std::string Gpu::offline_reason() const {
     std::lock_guard<std::mutex> lk(state_mu_);

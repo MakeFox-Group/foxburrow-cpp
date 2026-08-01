@@ -80,6 +80,11 @@ public:
     // how it got violated. Throws naming the offending lanes.
     void assert_lane_card_consistency() const;
 
+    // Stop + join every card's background probes and detach them from the event
+    // bus. Call before main's EventBus goes out of scope — this collection is a
+    // function-local static and outlives it otherwise. Idempotent.
+    void stop_probes();
+
 private:
     Gpus() = default;
     static std::unique_ptr<Gpus>& instance_holder();

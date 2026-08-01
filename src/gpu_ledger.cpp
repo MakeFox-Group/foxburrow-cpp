@@ -384,6 +384,21 @@ std::size_t GpuLedger::unload(Token t, UnloadOutcome* outcome) {
         // unload and is running its hook outside the lock, do NOT invoke the
         // hook again (double-free of a single-owner module) or re-debit. Bail.
         if (it->second.unloading) { note(UnloadOutcome::InFlight); return 0; }
+        // PIN RE-CHECK, under the lock, immediately before claiming.
+        //
+        // Every eviction path snapshots candidates (including their pinned flag)
+        // under a SHARED lock and then unloads outside it — reserve_for,
+        // recover_one_oom and hard_teardown all have that shape. reserve_for is
+        // safe by accident, because its only callers hold admission_mu_ for
+        // their whole body. recover_one_oom and hard_teardown are NOT: they run
+        // from a peer lane's runner thread with no admission lock at all. So
+        // lane A can scan (seeing lane B's tokens unpinned), lane B can then
+        // pass admission, pin, and start its forward, and A's unload loop
+        // evicts B's now-pinned entry mid-forward — for the at-output LoRA
+        // token that means its hook strips factors out from under a running
+        // denoise. Checking here protects every scan-then-unload caller by
+        // construction; they all already tolerate a victim that frees nothing.
+        if (it->second.e.pinned) { note(UnloadOutcome::Pinned); return 0; }
         it->second.unloading = true;   // claim — released on decline, erased on free
         freed = it->second.e.bytes;
         hook  = it->second.e.unload;   // COPY — if the hook DECLINES (a still-shared

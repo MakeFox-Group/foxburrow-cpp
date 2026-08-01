@@ -1202,6 +1202,10 @@ int main(int argc, char** argv) {
     // prewarm_top_n) is caught here, not as a silent perf cliff at runtime.
     if (auto bad = foxburrow::tuning_manifest().lint()) {
         spdlog::error("[tuning] manifest lint FAILED: {} — refusing to start", *bad);
+        // Same reason as the teardown at the end of main: the probes are already
+        // running by here (start_nvml_probe ran during per-card wiring) and they
+        // publish into `bus`, an automatic in this scope.
+        if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
         return EXIT_FAILURE;
     }
     spdlog::info("[tuning] manifest lints OK (keeper_top_n={} prewarm_top_n={} "
@@ -1373,6 +1377,13 @@ int main(int argc, char** argv) {
 
     server.run();
     driver.stop();
+    // The Gpus collection is a function-local STATIC holding raw pointers to the
+    // EventBus below, and its per-card NVML/recovery probe threads publish into
+    // it on a 5 s tick. Static destruction runs long after this scope, and every
+    // static created after Gpus is torn down first — so without this the probes
+    // would keep publishing into a destroyed bus for the whole of that. Joined
+    // here, with the other bus detaches.
+    if (foxburrow::Gpus::initialised()) foxburrow::Gpus::instance().stop_probes();
     foxburrow::DemandTracker::instance().detach();
     foxburrow::set_vram_event_bus(nullptr);
     foxburrow::set_stage_bus_event_bus(nullptr);

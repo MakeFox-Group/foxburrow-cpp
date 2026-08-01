@@ -2517,11 +2517,37 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         }
     }
 
+    // SNAPSHOT the model gates under gpu_mu, once per worker, before the scan.
+    //
+    // add_if_allowed used to read w->gpu with NO lock, once per catalog entry
+    // across every registry kind. finalize_model_gates move-assigns
+    // allow_models/deny_models under unique_lock(gpu_mu) — and since the gates
+    // are now re-expanded on every registry settle, that writer runs on a hasher
+    // or the inotify watcher thread, concurrently with this reader on the
+    // StatusBroadcaster (every 5 s) and on HTTP handler threads. A std::set
+    // move-assign destroys the existing tree even when the expansion is
+    // identical, so the reader was walking a red-black tree being torn down.
+    // Every other w->gpu reader in this file takes the shared lock; this one was
+    // simply missed.
+    //
+    // Snapshotted rather than locked per call: the alternative is taking the
+    // lock hundreds of times per advertisement (once per LoRA, per checkpoint,
+    // per component) for state that cannot change usefully mid-scan anyway.
+    // gpu_allows_model consults only allow_models/deny_models, so each probe
+    // carries just those — built ONCE per worker, not once per model.
+    std::vector<GpuConfig> gate_probes(workers_.size());
+    for (std::size_t i = 0; i < workers_.size(); ++i) {
+        const auto& w = workers_[i];
+        if (!w) continue;
+        std::shared_lock lk(w->gpu_mu);
+        gate_probes[i].allow_models = w->gpu.allow_models;
+        gate_probes[i].deny_models  = w->gpu.deny_models;
+    }
     auto add_if_allowed = [&](const std::string& group_name,
                                const std::string& model_id) {
-        for (const auto& w : workers_) {
-            if (!is_alive(w)) continue;
-            if (gpu_allows_model(w->gpu, model_id)) {
+        for (std::size_t i = 0; i < workers_.size(); ++i) {
+            if (!is_alive(workers_[i])) continue;
+            if (gpu_allows_model(gate_probes[i], model_id)) {
                 ad.models_available[group_name].insert(model_id);
                 return;
             }

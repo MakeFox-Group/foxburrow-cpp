@@ -356,6 +356,24 @@ ComponentStore<LtxLatentUpsampler>& ltx_ups_cache() {
 // what lets LTX evict OTHER families: dropping our own handle only releases a
 // refcount — the component cache keeps the module resident for reuse, so the
 // memory does not come back until the registry actually evicts it.
+// The components a stage is ABOUT TO USE, as a hard-active set.
+//
+// Every ltx_ensure_vram call site passed {} — so LTX declared nothing active
+// during its own stages and had no eviction protection at all. On a warm card
+// that is not theoretical: dit_sample computes `cached_resident` from
+// dit_loaded(), i.e. the DiT is already resident when it asks for room, and an
+// empty active set let the planner pick that very DiT as the victim it was
+// making room FOR.
+//
+// Invalid tokens are dropped rather than inserted: a component still being
+// loaded has kInvalidToken, and passing 0 into the active set would be a
+// meaningless entry the planner has to skip.
+std::unordered_set<ledger::Token> ltx_active(std::initializer_list<ledger::Token> ts) {
+    std::unordered_set<ledger::Token> s;
+    for (auto t : ts) if (t != ledger::kInvalidToken) s.insert(t);
+    return s;
+}
+
 void ltx_ensure_vram(torch::Device dev, std::size_t need,
                      const std::unordered_set<ledger::Token>& active,
                      const char* stage,
@@ -626,7 +644,11 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         const std::size_t dit_need =
             cached_resident ? (ltx_block_resident_bytes(*df) + job_act_bytes)
                             : std::max<std::size_t>(vram_coeff::kLtxDitBytes, job_act_bytes);
-        ltx_ensure_vram(device_, dit_need, {}, "dit_sample", {keep_vae});
+        // The DiT is hard-active: cached_resident above is computed FROM
+        // dit_loaded(), so on a warm card this stage was asking the planner to
+        // make room while leaving its own weights evictable.
+        ltx_ensure_vram(device_, dit_need, ltx_active({dit_token_}),
+                        "dit_sample", {keep_vae});
 
         // TRUE-FOOTPRINT floor for the ledger. The automatic measures under-count this
         // component (the DiT registered ~7.0 GiB for ~9.8 GiB of resident blocks), and an

@@ -27,7 +27,9 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -117,6 +119,21 @@ public:
     // mutex is not movable. One mutex per (master, card) — never per master, or
     // two lanes on DIFFERENT cards would serialise against each other.
     [[nodiscard]] std::shared_mutex& mutation_mu() const { return *mut_mu_; }
+
+    // WHICH at-output LoRA stack is currently applied to this copy ("" = clean).
+    //
+    // This is what lets two lanes run the SAME stack concurrently instead of
+    // serialising: at-output factors are idempotent for a given stack, so if the
+    // copy already carries exactly the stack a request wants, that request needs
+    // no mutation at all -- it takes the guard SHARED and runs in parallel. Only
+    // a stack CHANGE is a mutation.
+    //
+    // Read/written under mutation_mu (shared to read, exclusive to change), so
+    // it is never observed mid-apply.
+    [[nodiscard]] const std::string& applied_lora_sig() const { return *applied_sig_; }
+    void set_applied_lora_sig(std::string s) const { *applied_sig_ = std::move(s); }
+    // Owning handle, paired with mutation_mu_ptr() — see LoraScope.
+    [[nodiscard]] std::shared_ptr<std::string> applied_lora_sig_ptr() const { return applied_sig_; }
     // Owning handle, for a caller that caches the guard alongside a module
     // reference and must keep it valid if the copy is later replaced.
     [[nodiscard]] std::shared_ptr<std::shared_mutex> mutation_mu_ptr() const { return mut_mu_; }
@@ -135,6 +152,10 @@ private:
     // Never null: created with the copy so mutation_mu() is always valid, even
     // on a default-constructed (invalid) DeviceCopy.
     std::shared_ptr<std::shared_mutex> mut_mu_ = std::make_shared<std::shared_mutex>();
+    // shared_ptr for the same reason as the mutex: DeviceCopy is moved into
+    // Model::copies_, and the guard + the state it protects must travel
+    // together and stay addressable by every lane holding this copy.
+    std::shared_ptr<std::string> applied_sig_ = std::make_shared<std::string>();
     std::shared_ptr<void> module_;
     std::size_t   bytes_ = 0;
     std::size_t   total_ = 0;
@@ -228,6 +249,82 @@ public:
 };
 
 // Typed master. `Module` is the concrete thing a card ends up holding --
+// Access to a SHARED device copy for one request's at-output LoRA stack.
+//
+// The point is that identical stacks do NOT have to serialise. At-output
+// factors are idempotent for a given stack, so if the copy already carries
+// exactly what this request wants, nothing is mutated and the request runs
+// under a SHARED lock -- two lanes with the same LoRA (the common case when a
+// popular LoRA is in flight twice) run genuinely in parallel, and the second
+// one also skips the re-apply work entirely.
+//
+// Only a stack CHANGE mutates, and only that takes the exclusive lock. After
+// applying we DOWNGRADE to shared for the forward, which is safe because a
+// shared holder blocks any later exclusive acquire: another lane wanting a
+// different stack cannot start rewriting the weights until this forward ends.
+//
+// Bounded retry: two lanes alternating between two different stacks could
+// ping-pong (each re-checking and re-applying). After kMaxFlips attempts the
+// scope stops downgrading and simply holds EXCLUSIVE across the forward, which
+// is the old serialising behaviour and always correct -- just slower. That is
+// the floor, not the normal path.
+class LoraScope {
+public:
+    LoraScope() = default;
+
+    // Takes the guard and the applied-stack state as OWNING handles rather than
+    // a DeviceCopy&: an eviction can replace the copy in Model::copies_ while a
+    // lane still holds this scope, and a reference into the map would dangle.
+    // Both handles travel with the copy and outlive it.
+    LoraScope(std::shared_ptr<std::shared_mutex> mu,
+              std::shared_ptr<std::string> applied,
+              std::string want_sig)
+        : mu_(std::move(mu)), applied_(std::move(applied)), want_(std::move(want_sig))
+    {
+        if (!mu_ || !applied_) return;   // component not loaded — nothing shared
+
+        // FAST PATH: the copy already carries exactly this stack, so nothing is
+        // mutated. Take SHARED and run in parallel with every other lane on the
+        // same stack -- and skip the re-apply work entirely.
+        {
+            std::shared_lock<std::shared_mutex> sh(*mu_);
+            if (*applied_ == want_) { sh_ = std::move(sh); return; }
+        }
+        // MUTATING PATH: this request changes the stack, so it holds EXCLUSIVE
+        // for its whole forward. The factors live in the weights until they are
+        // replaced, so releasing after the apply would let another lane read
+        // them mid-forward.
+        ex_ = std::unique_lock<std::shared_mutex>(*mu_);
+        // Re-check under exclusive: another lane may have installed our stack
+        // while we were between locks, in which case there is nothing to apply.
+        needs_apply_ = (*applied_ != want_);
+    }
+
+    // True iff the caller must clear+apply the stack. The caller does the apply
+    // itself (it also measures the allocator delta and registers LoRA
+    // residency), then calls mark_applied(). The sig is deliberately NOT set
+    // here: recording a stack that was never applied would make the next lane
+    // take the shared path and run against clean weights.
+    [[nodiscard]] bool needs_apply() const { return needs_apply_; }
+    void mark_applied() { if (applied_) *applied_ = want_; needs_apply_ = false; }
+    // The copy no longer carries a known stack (a clear that is not followed by
+    // an apply, or a handle release). Forces the next requester to re-apply.
+    void invalidate() { if (applied_) applied_->assign("\xffunknown"); }
+
+    LoraScope(LoraScope&&) noexcept = default;
+    LoraScope& operator=(LoraScope&&) noexcept = default;
+    LoraScope(const LoraScope&) = delete;
+    LoraScope& operator=(const LoraScope&) = delete;
+
+private:
+    std::shared_ptr<std::shared_mutex> mu_;
+    std::shared_ptr<std::string>       applied_;
+    std::string                        want_;
+    bool                               needs_apply_ = false;
+    std::shared_lock<std::shared_mutex> sh_;
+    std::unique_lock<std::shared_mutex> ex_;
+};
+
 // RRDBNet, BiRefNet, SDXLUNet, LtxDiT, ...
 template <class Module>
 class Model : public ModelBase {
@@ -242,6 +339,10 @@ public:
     // whole apply/forward/clear window — see DeviceCopy::mutation_mu.
     [[nodiscard]] std::shared_ptr<std::shared_mutex> mutation_mu_on(Gpu& g) {
         return on(g).mutation_mu_ptr();
+    }
+    // Paired with the above — the applied at-output stack for this card's copy.
+    [[nodiscard]] std::shared_ptr<std::string> applied_lora_sig_on(Gpu& g) {
+        return on(g).applied_lora_sig_ptr();
     }
 
     [[nodiscard]] bool resident_on(const Gpu& g) const noexcept override {

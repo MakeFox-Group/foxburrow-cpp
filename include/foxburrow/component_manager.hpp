@@ -3,6 +3,7 @@
 #include <memory>
 #include <mutex>
 
+#include "foxburrow/model_base.hpp"   // LoraScope — shared-copy access guard
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/clip_l.hpp"
 #include "foxburrow/safetensors.hpp"
@@ -143,25 +144,23 @@ public:
     // Held for the WHOLE denoise, not just the apply: the factors stay in the
     // weights until clear_loras, so a lock released after apply() would let the
     // other lane read mutated weights mid-forward.
-    class UnetAccess {
-    public:
-        UnetAccess() = default;
-        UnetAccess(std::shared_mutex& m, bool mutates) {
-            if (mutates) ex_ = std::unique_lock<std::shared_mutex>(m);
-            else         sh_ = std::shared_lock<std::shared_mutex>(m);
-        }
-        UnetAccess(UnetAccess&&) noexcept = default;
-        UnetAccess& operator=(UnetAccess&&) noexcept = default;
-        UnetAccess(const UnetAccess&) = delete;
-        UnetAccess& operator=(const UnetAccess&) = delete;
-    private:
-        std::unique_lock<std::shared_mutex> ex_;
-        std::shared_lock<std::shared_mutex> sh_;
-    };
-    // `mutates` = this request applies at-output factors to the shared UNet.
-    // A GPU-resident bake does NOT mutate at-output (the stack is already
-    // merged into its own keyed master), so it takes the shared mode.
-    [[nodiscard]] UnetAccess access_unet(bool mutates);
+    // Scoped access to the shared UNet copy for a request wanting `want_sig`
+    // (canonical_stack_sig of its at-output stack; "" = clean). Identical
+    // stacks share and run in PARALLEL; only a stack change serialises.
+    //
+    // `apply_fn` is called under the exclusive lock when the copy carries a
+    // different stack: it must clear and re-apply, exactly as the inline code
+    // did. Passing an empty want_sig with a no-op apply_fn is the clean case.
+    [[nodiscard]] LoraScope access_unet(const std::string& want_sig);
+
+    // Same for the text encoders. These matter MORE than the UNet, not less:
+    // CLIP LoRA is always at-output (there is no CLIP equivalent of the UNet's
+    // GPU-resident bake keyed master), so it mutates a shared copy on the
+    // GPU-bake path AND the pure at-output path -- i.e. on most LoRA jobs.
+    // The CPU-bake path clears resolved_loras, so it mutates nothing and needs
+    // no exclusion at all.
+    [[nodiscard]] LoraScope access_clip_l(const std::string& want_sig);
+    [[nodiscard]] LoraScope access_clip_g(const std::string& want_sig);
     AutoencoderKL  get_vae();
 
     // Destroy the module (releases VRAM). Idempotent. Unregisters from the
@@ -387,11 +386,11 @@ private:
     // so the LoRA window can lock without re-resolving through the store.
     // Null until the component is loaded.
     std::shared_ptr<std::shared_mutex> unet_mu_;
+    std::shared_ptr<std::string>       unet_sig_;
     std::shared_ptr<std::shared_mutex> clip_l_mu_;
+    std::shared_ptr<std::string>       clip_l_sig_;
     std::shared_ptr<std::shared_mutex> clip_g_mu_;
-    // Stand-in when a component is not loaded yet, so the lock_* helpers can
-    // always return an ENGAGED lock and callers need no null check.
-    mutable std::shared_mutex fallback_mu_;
+    std::shared_ptr<std::string>       clip_g_sig_;
 
     bool clip_l_loaded_ = false;
     bool clip_g_loaded_ = false;

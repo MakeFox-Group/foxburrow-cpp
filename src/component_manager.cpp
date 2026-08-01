@@ -292,6 +292,11 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
         Gpu& card      = Gpus::instance().card(device_.index());
         clip_l_        = model->module_on(card);
         tok_clip_l_    = model->device_token_on(card);
+        // CLIP LoRA is ALWAYS at-output — there is no CLIP equivalent of the
+        // UNet's per-stack baked master — so this shared copy is mutated on
+        // every at-output and GPU-bake job. See access_clip_l.
+        clip_l_mu_     = model->mutation_mu_on(card);
+        clip_l_sig_    = model->applied_lora_sig_on(card);
         clip_l_loaded_ = true;
     }
     if (tok_clip_l_) registry_->touch(tok_clip_l_);
@@ -315,6 +320,8 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
         Gpu& card      = Gpus::instance().card(device_.index());
         clip_g_        = model->module_on(card);
         tok_clip_g_    = model->device_token_on(card);
+        clip_g_mu_     = model->mutation_mu_on(card);
+        clip_g_sig_    = model->applied_lora_sig_on(card);
         clip_g_loaded_ = true;
     }
     if (tok_clip_g_) registry_->touch(tok_clip_g_);
@@ -359,6 +366,7 @@ SDXLUNet& ComponentManager::get_unet() {
         // lanes on this card hold this same UNet, and at-output LoRA writes into
         // it. See ComponentManager::lock_unet_for_lora.
         unet_mu_        = model->mutation_mu_on(card);
+        unet_sig_       = model->applied_lora_sig_on(card);
         unet_baked_sig_ = pending_bake_sig_;
         unet_loaded_    = true;
     }
@@ -370,11 +378,19 @@ SDXLUNet& ComponentManager::get_unet() {
 // still be a VALID lock object -- returning a disengaged unique_lock would make
 // every caller write `if (lk)`. Fall back to a per-manager mutex instead: it is
 // uncontended (one CM per lane) and keeps the call sites unconditional.
-ComponentManager::UnetAccess ComponentManager::access_unet(bool mutates) {
-    // Not loaded yet → nothing shared to protect, but the guard must still be a
-    // real lock so call sites stay unconditional. fallback_mu_ is per-manager
-    // (one per lane) and therefore uncontended.
-    return UnetAccess(unet_mu_ ? *unet_mu_ : fallback_mu_, mutates);
+// Null handles (component not loaded) yield a scope that locks nothing: there
+// is no shared copy to protect yet, and the load itself is already single-
+// flighted by Model::on()'s per-card latch.
+LoraScope ComponentManager::access_unet(const std::string& want_sig) {
+    return LoraScope(unet_mu_, unet_sig_, want_sig);
+}
+
+LoraScope ComponentManager::access_clip_l(const std::string& want_sig) {
+    return LoraScope(clip_l_mu_, clip_l_sig_, want_sig);
+}
+
+LoraScope ComponentManager::access_clip_g(const std::string& want_sig) {
+    return LoraScope(clip_g_mu_, clip_g_sig_, want_sig);
 }
 
 AutoencoderKL ComponentManager::get_vae() {

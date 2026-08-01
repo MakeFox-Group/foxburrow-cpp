@@ -446,9 +446,26 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // is its own keyed master (unet_content_key folds the bake sig in), so it
     // takes the shared mode and two baked lanes still run concurrently.
     // Uncontended at parallel_stages = 1, which is every card in prod today.
-    const bool unet_mutated_at_output =
-        !req.resolved_loras.empty() && !mgr.has_pending_bake();
-    auto unet_access = mgr.access_unet(unet_mutated_at_output);
+    // The stack this request wants at-output on the UNet. Empty when the LoRAs
+    // are baked (CPU bake clears resolved_loras; a GPU-resident bake merges
+    // them into their own keyed master), so a baked job needs no mutation and
+    // runs fully parallel with any other baked job.
+    //
+    // The scope decides SHARING only; the inline apply code below stays where
+    // it is because it also measures the allocator delta and registers LoRA
+    // residency. It reports whether an apply is still needed, and is told when
+    // one has happened — the sig is never recorded for an apply that did not
+    // occur, or the next lane would take the shared path against clean weights.
+    const std::string unet_at_output_sig =
+        (!req.resolved_loras.empty() && !mgr.has_pending_bake())
+            ? canonical_stack_sig(req.loras) : std::string{};
+    auto unet_access = mgr.access_unet(unet_at_output_sig);
+    // Declared here, engaged where the CLIP factors are applied below. They
+    // must outlive the ENCODE, not just the apply: the factors sit in the
+    // weights until replaced, so releasing after apply() would let another lane
+    // rewrite them mid-encode.
+    LoraScope clip_l_access;
+    LoraScope clip_g_access;
 
     // Transient VRAM reservation held against the deterministic ledger for the
     // duration of whichever stage is currently running on this card. Each
@@ -579,14 +596,29 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // cached CLIP module never carries a prior request's factors. (cpu-bake clears resolved_loras, so
         // this is a no-op there; the UNet at-output apply stays skipped via has_pending_bake().)
         if (!req.resolved_loras.empty()) {
-            foxburrow::clear_loras(**clip_l_ptr);   // ptr -> holder -> Impl& (torch::nn::Module&)
-            foxburrow::clear_loras(**clip_g_ptr);
+            // GPU-SPLIT GUARD. These CLIP copies are shared content-keyed
+            // masters, and CLIP LoRA is ALWAYS at-output -- there is no CLIP
+            // equivalent of the UNet's per-stack baked master -- so this block
+            // mutates weights every other lane on this card is also using.
+            // Same stack => shared, parallel, and the re-apply is skipped
+            // entirely; a different stack => exclusive for the encode.
+            const std::string clip_sig = canonical_stack_sig(req.loras);
+            clip_l_access = mgr.access_clip_l(clip_sig);
+            clip_g_access = mgr.access_clip_g(clip_sig);
+            const bool need_apply =
+                clip_l_access.needs_apply() || clip_g_access.needs_apply();
             int nl = 0, ng = 0;
             const std::size_t before = allocated_bytes_on(device);
+            if (need_apply) {
+            foxburrow::clear_loras(**clip_l_ptr);   // ptr -> holder -> Impl& (torch::nn::Module&)
+            foxburrow::clear_loras(**clip_g_ptr);
             for (const auto& [lfile, lscale] : req.resolved_loras) {
                 if (!lfile) continue;
                 nl += apply_lora(**clip_l_ptr, *lfile, "lora_te1_text_model_", lscale);
                 ng += apply_lora_clip_g(**clip_g_ptr, *lfile, lscale);
+            }
+            clip_l_access.mark_applied();
+            clip_g_access.mark_applied();
             }
             const std::size_t after = allocated_bytes_on(device);
             mgr.register_lora_residency(ComponentManager::LoraSlot::Clip,

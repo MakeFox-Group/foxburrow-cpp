@@ -57,6 +57,14 @@ struct Schedulable {
     // forever. When set, the placer calls this per candidate GPU; when empty it
     // falls back to the sampled scalar, so device-independent costs are unchanged.
     std::function<std::size_t(const Gpu&)> vram_cost_for{};
+    // Per-candidate CONTENT keep-set (Stage::keep_set). Mirrors vram_cost_for:
+    // re-queried per candidate GPU rather than sampled once, because a keep-set
+    // may legitimately be card-dependent. Empty function = no keys (a Job
+    // rather than a Stage, or a stage that keeps nothing).
+    //
+    // This is what replaced residency_bonus()/warm_on(): warmth is now answered
+    // by PAYLOAD against the card's residency, not by comparing label strings.
+    std::function<std::vector<ContentKey>(const Gpu&)> keep_keys_for{};
     // How long this work has waited since submit (ms). Drives two-phase urgency:
     // once it crosses the forcing threshold the placement MUST NOT reject if any
     // GPU is feasible (§ forcing constraint), and picks the argmin-externality

@@ -133,20 +133,22 @@ double weight_load_ms(const Gpu& g, const ModelRef&,
 //
 // Falls back to the label-only sum when the stage declares no subkind, which
 // preserves the old behaviour for anything that has not been given one.
-double residency_bonus(const Gpu& g, const ModelRef& m) {
-    if (m.label.empty()) return 0.0;
-    const auto snap = g.residency_snapshot();
-    const std::string want(to_string(m.subkind));
-    const bool typed = (m.subkind != ModelSubkind::Unknown);
-
-    std::size_t resident_bytes = 0;
-    for (const auto& e : snap) {
-        if (e.label != m.label) continue;
-        if (typed && want != e.subkind && want != e.family + "_" + e.subkind) continue;
-        resident_bytes += e.bytes;
-    }
+// Reload-saved ms for the components a stage DECLARED it needs, answered by
+// CONTENT against this card's residency.
+//
+// This replaces residency_bonus(), which summed every entry whose LABEL matched
+// the stage's ModelRef and then filtered by subkind string. Two problems the
+// string comparison could not solve: two checkpoints whose CLIP-L is
+// byte-identical are the same resident bytes but different labels, and the
+// registry's identity strings disagree across families ("sdxl"+"unet" vs
+// "anima"+"anima_dit") so matching needed both spellings. A payload comparison
+// answers the question directly.
+//
+// The formula is unchanged -- the reload we would otherwise pay over PCIe --
+// so only the INPUT to it changes, not the scale of the term.
+double warm_bonus(const Gpu& g, const std::vector<ContentKey>& keys) {
+    const std::size_t resident_bytes = g.warm_bytes(keys);
     if (resident_bytes == 0) return 0.0;
-    // Reload cost we'd otherwise pay over PCIe at gen3 x8.
     const double gb = resident_bytes / (1024.0 * 1024.0 * 1024.0);
     return 25.0 + gb * 1000.0 / kPcieGbps;
 }
@@ -239,6 +241,10 @@ PlacementDecision Scheduler::place(const Stage& stage,
     s.blocked_gpus = blocked_gpus;
     s.op_tag      = stage.op_tag();
     s.model_ref   = stage.model_ref();
+    // The stage's declared content keep-set, re-queried per candidate card.
+    // Capturing &stage is safe: place() is synchronous and the caller owns the
+    // stage for the whole call.
+    s.keep_keys_for = [&stage](const Gpu& g) { return stage.keep_set(g); };
     s.sched_class = stage.sched_class();
     s.tier        = stage.service_tier();
     s.urgency_budget_ms = stage.urgency_budget_ms();
@@ -271,9 +277,28 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // stage's footprint (16ch × px/64 × 4B fp32; small flat floor for sequence-bounded text-hidden
     // inputs). A -1 producer (not yet started / unknown) falls into transfer_ms's host-pinned branch —
     // harmless, never a false peer-penalty or same-GPU bonus.
+    // SDXL/SD1.5 are priced here TOO, which they were not before, and the
+    // reason is the warmth fold.
+    //
+    // Their bus slots really are 1-element placeholders -- the tensors flow via
+    // SdxlBaseContextRegistry -- so pricing the BUS payload was correctly zero.
+    // But the handoff itself is real: a consumer on another card still has to
+    // pull the producer's latent/image across PCIe, and charging 0 told the
+    // placer that SDXL stages are free to scatter.
+    //
+    // That did not show up before because sdxl_finalize inherited the job's
+    // UNet ModelRef and earned a phantom ~5 GiB affinity bonus, which happened
+    // to pull it onto the card holding its image. Content-keyed warmth removes
+    // that phantom (finalize declares an EMPTY keep-set, because it touches no
+    // weights), so the locality it was accidentally getting has to become a
+    // term that is actually about locality. This is the plan's "add explicit
+    // input-locality scoring and only THEN drop the phantom model term".
+    //
+    // Still a SOFT tiebreaker -- one additive ms term in value(), not a pin.
     const bool real_bus_payload =
         s.op_tag.rfind("zimage_", 0) == 0 || s.op_tag.rfind("flux2_", 0) == 0 ||
-        s.op_tag.rfind("anima_", 0) == 0;
+        s.op_tag.rfind("anima_", 0) == 0  || s.op_tag.rfind("sdxl_", 0) == 0 ||
+        s.op_tag.rfind("sd15_", 0) == 0;
     const std::size_t latent_bytes =
         s.output_pixels > 0 ? (16ull * (s.output_pixels / 64) * 4)
                             : (8ull * 1024 * 1024);
@@ -964,7 +989,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // penalties are gone — feasibility (the gates above) is the hard fit filter,
         // and idle-first handles load spread, per the new value()-argmax design.
         const double evict  = evict_ms;
-        const double resid  = -residency_bonus(g, sch.model_ref);
+        const std::vector<ContentKey> keep_keys =
+            sch.keep_keys_for ? sch.keep_keys_for(g) : std::vector<ContentKey>{};
+        const double resid  = -warm_bonus(g, keep_keys);
         const double lp     = load_penalty(ln);
 
         // §7.10.3 value() warmth bias: amplify the residency preference by the
@@ -1147,45 +1174,30 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // report "WARM (6559 MiB resident)" for a denoise stage where most of
         // those bytes were the CLIP pair and the UNet was absent. One honest
         // verdict with a dishonest number attached is still a lying log line.
-        const std::string want(to_string(sch.model_ref.subkind));
-        const bool typed = (sch.model_ref.subkind != ModelSubkind::Unknown);
-        auto entry_is_our_component = [&](const auto& e) {
-            if (e.label != sch.model_ref.label) return false;
-            if (!typed) return false;
-            return want == e.subkind || want == e.family + "_" + e.subkind;
-        };
+        // Both the verdict and the MiB beside it now come from the SAME
+        // content-keyed question the scorer used -- Gpu::warm_bytes over the
+        // stage's declared keep-set. The label+subkind string match that lived
+        // here is gone with residency_bonus(); it could not see that two
+        // checkpoints share a byte-identical CLIP-L, and it needed two
+        // spellings because the registry's family/subkind strings disagree.
         auto warm_bytes_on = [&](int gi) -> std::size_t {
-            std::size_t b = 0;
-            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi)))
-                if (entry_is_our_component(e)) b += e.bytes;
-            return b;
+            auto& card = gpus.lane(gi).card();
+            const auto keys = sch.keep_keys_for ? sch.keep_keys_for(card)
+                                                : std::vector<ContentKey>{};
+            return card.warm_bytes(keys);
         };
-        // WARM must mean "the component THIS stage needs is already here", not
-        // "something carrying this label is here". The stage knows which one it
-        // needs -- every decomposer builds its ModelRef with a real subkind
-        // (SdxlUnet for denoise, SdxlClipL for text-encode) -- and the check
-        // simply threw it away.
+        // WARM means "the content THIS stage declared is already here". The
+        // stage says what it needs (Stage::keep_set) and the card answers by
+        // payload, so a card holding only the CLIP pair is no longer WARM for a
+        // denoise stage, and two checkpoints sharing a byte-identical CLIP-L
+        // correctly count as the same resident bytes.
         //
-        // The registry stores identity as two free-form strings and the two
-        // spellings in use do not agree: SDXL registers family="sdxl" with
-        // subkind="unet", while Anima/Z-Image/Flux2/Wan/LTX register
-        // family="anima" with subkind="anima_dit". So an entry matches the
-        // stage's subkind if to_string(subkind) equals EITHER the bare subkind
-        // or family+"_"+subkind. Two comparisons, both spellings covered.
-        //
-        // The standalone override VAE deliberately does NOT match sdxl_vae: it
-        // registers under family="vae" as a fleet-shared file, so it is not this
-        // checkpoint's component and must not make the card look warm for it.
-        //
-        // This whole helper dies with content-keyed residency, which answers
-        // the question directly instead of by string.
-        auto warm_on = [&](int gi) -> bool {
-            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(gi)))
-                if (entry_is_our_component(e)) return true;
-            return false;
-        };
+        // A stage that declares nothing (finalize, init_latent) is never warm,
+        // which is the honest answer: it needs no weights. It is still pulled
+        // to the card holding its inputs by the transfer_ms locality term, so
+        // dropping the phantom model bonus does not scatter it.
         const std::size_t winner_bytes = warm_bytes_on(best.gpu_index);
-        const bool winner_warm = warm_on(best.gpu_index);
+        const bool winner_warm = winner_bytes > 0;
         int warm_total = 0, warm_idle = 0, idle_total = 0;
         std::string warm_list;
         for (std::size_t i = 0; i < gpus.lane_count(); ++i) {
@@ -1193,7 +1205,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             const bool idle = gpus.lane(gi).busy_status() != Gpu::Busy::Busy
                               && gpus.lane(gi).pending_work() == 0;
             if (idle) ++idle_total;
-            if (warm_on(gi)) {
+            if (warm_bytes_on(gi) > 0) {
                 ++warm_total;
                 if (idle) ++warm_idle;
                 if (!warm_list.empty()) warm_list += ",";

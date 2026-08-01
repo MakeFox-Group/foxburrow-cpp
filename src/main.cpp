@@ -998,6 +998,50 @@ int main(int argc, char** argv) {
     // arguments, never on the Dispatcher, so the order was incidental.
     foxburrow::Gpus::init(bus, split_by_uuid);
 
+    // LANE/CONFIG ALIGNMENT — asserted, not assumed.
+    //
+    // Gpus::init enumerates every VISIBLE CUDA device and builds a Gpu + Lane
+    // for each; cfg.devices is the ENABLED subset. Everything downstream indexes
+    // by LANE — SchedulerDriver builds one runner per lane, Scheduler::place
+    // ranges over lane_count(), and a stage resolves its pipeline with
+    // prepare_pipeline_for_generate(lane.index(), ...) where the argument is a
+    // WORKER index. Their agreement holds only because the startup path above
+    // rewrites CUDA_VISIBLE_DEVICES to exactly the enabled UUIDs.
+    //
+    // Two paths skip that rewrite: `--devices` with no INI, and a pre-set
+    // CUDA_VISIBLE_DEVICES in the environment. On those, lane i and
+    // cfg.devices[i] can name DIFFERENT cards — which means work placed on an
+    // excluded card, admission against the wrong ledger, and deny_ops evaluated
+    // for the wrong GPU, all silently.
+    //
+    // Refusing to start is the honest response: a burrow that mis-wires its
+    // cards produces wrong results indefinitely, and every symptom points
+    // somewhere else. (Removing the divergence structurally — not constructing
+    // lanes for disabled ordinals — also requires relaxing Gpus' dense-cards_
+    // invariant and assert_lane_card_consistency; that is the follow-up, this is
+    // the guard that makes the current state safe.)
+    {
+        auto& gp = foxburrow::Gpus::instance();
+        bool aligned = (gp.lane_count() == cfg.devices.size());
+        for (std::size_t i = 0; aligned && i < cfg.devices.size(); ++i)
+            aligned = (gp.lane(static_cast<int>(i)).card().cuda_index()
+                       == cfg.devices[i].index());
+        if (!aligned) {
+            std::string lanes, want;
+            for (std::size_t i = 0; i < gp.lane_count(); ++i)
+                lanes += (i ? ", " : "") + std::to_string(
+                    gp.lane(static_cast<int>(i)).card().cuda_index());
+            for (std::size_t i = 0; i < cfg.devices.size(); ++i)
+                want += (i ? ", " : "") + std::to_string(cfg.devices[i].index());
+            spdlog::error("FATAL: lane/config device mismatch — Gpus lanes map to "
+                          "cuda [{}] but the configured devices are cuda [{}]. Every "
+                          "downstream index is a LANE index, so this would place work "
+                          "on the wrong card. Set CUDA_VISIBLE_DEVICES to the enabled "
+                          "cards, or use an INI instead of --devices.", lanes, want);
+            return 1;
+        }
+    }
+
     foxburrow::Dispatcher dispatcher(std::move(cfg));
     dispatcher.registry().attach(bus);
     // Expand allow_models / deny_models group aliases. This first pass is
@@ -1310,8 +1354,20 @@ int main(int argc, char** argv) {
             {"bgremove", "bgremove"}, {"generate", "unet_sample"}, {"img2img", "unet_sample"}};
         auto it = kindop.find(op);
         const std::string tag = (it != kindop.end()) ? it->second : op;
+        // FAIL CLOSED. gpu_config throws out_of_range for an index outside the
+        // worker set, and returning true there means "allow every op on a card
+        // we cannot identify" — the opposite of what a deny gate is for, and
+        // silent. A gate that cannot evaluate must refuse, and say so once.
         try { return foxburrow::gpu_allows_op(dispatcher.gpu_config(idx), tag); }
-        catch (...) { return true; }
+        catch (const std::exception& e) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                spdlog::error("op gate: cannot resolve GPU config for lane {} ({}) — "
+                              "denying '{}' and every later unresolvable op. This means "
+                              "a lane index escaped the worker set; placement is not "
+                              "trustworthy until it is fixed.", idx, e.what(), tag);
+            return false;
+        }
     });
     foxburrow::set_dispatcher_for_generate(&dispatcher);
     // Shared StageBus for stage handoffs (uses the existing

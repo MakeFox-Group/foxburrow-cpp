@@ -362,14 +362,31 @@ GenerateJob::GenerateJob(JobId id, ModelFamily family, GenerateParams params)
           (params.hires_upscale > 1.0 ? SchedulingClass::GenerateHires
                                       : SchedulingClass::Generate)),
       family_(family), params_(std::move(params)) {
-    // Z-Image "hires" = a single generate pass at the upscaled target
+    // Z-Image / Flux2 "hires" = a single generate pass at the upscaled target
     // resolution (capability + direct large-gen; no separate ESRGAN +
     // re-denoise pass). Bake the upscale into width/height ONCE here so the
     // decomposer, the per-stage cost, and the run() path (which reads params)
-    // all agree. Round to a multiple of 16 — the exact divisibility Z-Image
-    // requires (zimage_pipeline.cpp:861). Other families keep their own hires
-    // pass and are untouched. SchedulingClass above already saw hires_upscale.
-    if (family_ == ModelFamily::ZImage && params_.hires_upscale > 1.001) {
+    // all agree. Round to a multiple of 16 — the exact divisibility BOTH
+    // require (zimage_pipeline.cpp:861, flux2's kVaeStride). SDXL and Anima keep
+    // their own real hires pass and are untouched. SchedulingClass above already
+    // saw hires_upscale.
+    // FLUX2 TOO. compute_derived_caps advertises `flux2_hires` alongside
+    // `sdxl_hires`, so the bot routes hires jobs here — but Flux2StageDecomposer
+    // builds a fixed 5-stage DAG with no hires branch and nothing in
+    // flux2_pipeline reads hires_upscale, so the request silently returned a
+    // base-resolution image and reported success. Every other family either runs
+    // a real hires pass (SDXL, Anima) or bakes the upscale into the dims
+    // (Z-Image); Flux2 did neither while claiming the capability.
+    //
+    // The Z-Image single-pass bake is the right shape for it rather than an
+    // ESRGAN tail: Flux2's spatial constraint is kVaeStride == 16, the SAME
+    // divisibility the round16 lambda below already enforces, so
+    // check_stride_aligned accepts the baked dims. Baking at construction also
+    // makes every downstream consumer agree at once — the decomposer reads the
+    // already-scaled params, per-stage expected_vram_cost is computed at the
+    // real output resolution, and the submit-time wont_fit check sees the truth.
+    if ((family_ == ModelFamily::ZImage || family_ == ModelFamily::Flux2)
+        && params_.hires_upscale > 1.001) {
         // Finding C (defense in depth): clamp the upscaled dimension so the
         // `d*up` product and the int cast can't overflow. The HTTP boundary
         // already rejects an out-of-range width*hires with a 400; this guards

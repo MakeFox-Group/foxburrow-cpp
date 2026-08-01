@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -179,6 +180,21 @@ private:
         torch::Device device = torch::Device(torch::kCPU);
         int           refcount = 0;
         bool          published = false;
+        // CROSS-STREAM FENCE. Recorded on the PRODUCER's stream at publish()
+        // and waited on by the consumer in take().
+        //
+        // The old comment justifying no fence rested on "no stage compute is
+        // wrapped in a CUDAStreamGuard". That stopped being true when GPU-split
+        // landed: GpuRunner wraps every stage.run() in a CUDAStreamGuard on the
+        // LANE's stream, and each split lane draws a distinct non-blocking
+        // stream from the pool — so it has no implicit ordering with any other
+        // lane's stream or with the legacy default stream. Two lanes on one card
+        // therefore let a consumer enqueue against a latent whose producing
+        // kernels are still in flight, and the placer actively PREFERS the idle
+        // sibling lane because busy_status() is per-lane. Held as an opaque
+        // shared_ptr so this widely-included header stays free of CUDA headers;
+        // stage.cpp owns the type.
+        std::shared_ptr<void> ready_event;
     };
     using Key = std::pair<std::string, int>;
     struct KeyHash {

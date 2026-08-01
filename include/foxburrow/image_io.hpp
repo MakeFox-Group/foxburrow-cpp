@@ -16,9 +16,23 @@
 
 namespace foxburrow {
 
+// Install the fleet-wide input-edge ceiling (`max_input_edge`): the LARGEST
+// eff_max_input_edge across enabled cards. Call once at startup, and only when
+// an INI was actually read — 0 or negative leaves the gate OFF, which is the
+// config-less behaviour.
+//
+// Enforced inside decode_image_bytes, because that is the ONE boundary every
+// uploaded image crosses (~20 call sites across upscale, image ops, inpaint,
+// the video families and both captioners). A submit-side validator would have
+// to be repeated at each of them and would miss any new one.
+void set_max_input_edge_limit(int edge);
+int  max_input_edge_limit();
+
 // Decode an image from in-memory bytes. Returns [H, W, C] uint8 tensor.
 // `prefer_rgba`: if true, force C=4 even when the source has no alpha.
-// Throws std::runtime_error on decode failure.
+// Throws std::runtime_error on decode failure, or if either source edge
+// exceeds max_input_edge_limit() (checked from the header, before any pixel
+// buffer is allocated).
 torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
                                  bool prefer_rgba = false);
 

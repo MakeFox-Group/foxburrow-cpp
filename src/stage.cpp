@@ -4,7 +4,9 @@
 #include "foxburrow/events.hpp"
 #include "foxburrow/stage_kind.hpp"
 
+#include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <spdlog/spdlog.h>
 
 #include <chrono>
@@ -381,6 +383,23 @@ void StageBus::publish(const std::string& stage_id, int slot,
         s.tensor = std::move(tensor);
         s.device = device;
         s.published = true;
+        // Fence the producing stream. Recorded HERE, on the publishing thread,
+        // which is inside GpuRunner's CUDAStreamGuard — so this captures exactly
+        // the stream the producer's kernels were enqueued on. A consumer running
+        // on a different lane's stream (or on the default stream, which is what
+        // ATen's cross-device copy uses for the source) blocks on this in take()
+        // rather than racing kernels that are still in flight.
+        //
+        // Recording an event is an async enqueue, so holding the slot lock
+        // across it costs nothing. Skipped for CPU slots (host-parked latents
+        // from the limbo path) — there is no stream to fence.
+        if (s.tensor.defined() && s.tensor.device().is_cuda()) {
+            auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
+            ev->record(c10::cuda::getCurrentCUDAStream(s.tensor.device().index()));
+            s.ready_event = std::move(ev);
+        } else {
+            s.ready_event.reset();
+        }
         if (s.refcount == 0) s.tensor.reset();
     }
     cv_.notify_all();
@@ -424,28 +443,37 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
         t = s.tensor;
     }
     if (s.refcount > 0) --s.refcount;
-    if (s.refcount == 0) s.tensor.reset();
+    // Snapshot the producer fence BEFORE the slot is dropped: on the last take
+    // the tensor moved out above, and clearing the slot would take the event
+    // with it. The event outlives the slot through this shared_ptr.
+    auto ready = s.ready_event;
+    if (s.refcount == 0) { s.tensor.reset(); s.ready_event.reset(); }
     if (t.defined() && t.device() != want_device) {
         const torch::Device source_device = t.device();
         const std::size_t bytes = static_cast<std::size_t>(t.nbytes());
         lk.unlock();
-        // Cross-GPU source ordering: NO explicit source-stream fence is needed
-        // here, and a full-device sync would be actively harmful. ATen's
-        // cross-device copy (copy_device_to_device, aten/src/ATen/native/cuda/
-        // Copy.cu) issues the D2D memcpy on `getCurrentCUDAStream(src_device)`
-        // — the SAME current stream the producer's kernels ran on (no stage
-        // compute is wrapped in a CUDAStreamGuard; the only side stream in the
-        // tree is BlockPrefetcher's H2D load stream, which is re-joined into the
-        // current compute stream via wait_for_next() before compute). CUDA
-        // stream FIFO ordering therefore guarantees the producer completes
-        // before the copy reads its output — the source is fenced for free.
-        // (ATen additionally records src/dst events around the copy for the
-        // two-way barrier, so the dst stream is correctly ordered too.) An
-        // explicit torch::cuda::synchronize(source_device) here would be a
-        // FULL-device host stall draining every stream on the source GPU —
-        // including unrelated concurrent jobs' stages — for zero correctness
-        // gain. Removing it is byte-identical (a redundant sync never altered
-        // values) and only ever affected the cross-device branch.
+        // Cross-GPU source ordering. ATen's cross-device copy
+        // (copy_device_to_device, aten/src/ATen/native/cuda/Copy.cu) issues the
+        // D2D memcpy on `getCurrentCUDAStream(src_device)` — evaluated in THIS
+        // (consumer) thread, so it is src's DEFAULT stream. The old comment here
+        // argued that was "the SAME current stream the producer's kernels ran
+        // on" because "no stage compute is wrapped in a CUDAStreamGuard". That
+        // premise died with GPU-split: GpuRunner wraps every stage.run() in a
+        // CUDAStreamGuard on the LANE's stream, and split lanes draw distinct
+        // NON-BLOCKING pool streams, which have no implicit ordering with the
+        // default stream or with each other. So FIFO ordering does not fence
+        // anything here, and the copy could read a latent whose producing
+        // kernels are still in flight.
+        //
+        // Fence explicitly instead: make the stream ATen will use wait on the
+        // producer's recorded event. Still no full-device synchronize — that
+        // would drain every stream on the source GPU, including unrelated jobs'
+        // stages, and it is not what makes this correct.
+        if (ready && source_device.is_cuda()) {
+            c10::cuda::CUDAGuard sg(source_device);
+            static_cast<c10::cuda::CUDAEvent*>(ready.get())
+                ->block(c10::cuda::getCurrentCUDAStream(source_device.index()));
+        }
         const auto xfer_t0 = std::chrono::steady_clock::now();
         // RESTORE THE SLOT IF THE COPY THROWS.
         //
@@ -512,6 +540,23 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
                 /*bytes=*/     bytes});
         }
         return t;
+    }
+    // SAME-DEVICE path. Also needs the fence, and this is the common case: with
+    // parallel_stages > 1 the producer and consumer are different lanes of ONE
+    // card with different streams, and the placer PREFERS the idle sibling lane
+    // (busy_status()/pending_work() are per-lane, and the producing lane stays
+    // Busy to the end of its runner iteration). Nothing here moved data, so
+    // there was no ATen copy to piggyback ordering on at all.
+    //
+    // record_stream is the other half: the storage was allocated on the
+    // producer's stream, so without telling the caching allocator the consumer
+    // stream is also using it, the block can be handed to a new allocation while
+    // the consumer's kernels are still reading it.
+    if (t.defined() && t.device().is_cuda() && want_device.is_cuda()) {
+        c10::cuda::CUDAGuard g(want_device);
+        const auto cur = c10::cuda::getCurrentCUDAStream(want_device.index());
+        if (ready) static_cast<c10::cuda::CUDAEvent*>(ready.get())->block(cur);
+        t.record_stream(cur);
     }
     return t;
 }

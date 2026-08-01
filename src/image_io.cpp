@@ -7,6 +7,7 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -16,11 +17,44 @@ namespace foxburrow {
 
 // ---------- decode ----------
 
+namespace {
+// Fleet-wide input-edge ceiling, installed at startup from the widest enabled
+// card's `max_input_edge`. 0 = unset (no INI) → no gate, matching how the
+// output-edge ceiling behaves in that mode.
+std::atomic<int> g_max_input_edge{0};
+}  // namespace
+
+void set_max_input_edge_limit(int edge) {
+    g_max_input_edge.store(edge > 0 ? edge : 0, std::memory_order_relaxed);
+}
+int max_input_edge_limit() {
+    return g_max_input_edge.load(std::memory_order_relaxed);
+}
+
 torch::Tensor decode_image_bytes(const std::uint8_t* data, std::size_t len,
                                  bool prefer_rgba)
 {
     int W = 0, H = 0, C_in = 0;
     const int desired = prefer_rgba ? 4 : 0;   // 0 = use source channels
+
+    // PROBE BEFORE DECODING. `max_input_edge` is documented, parsed from
+    // [defaults] and every [GPU-<uuid>] section, has an eff_* resolver, and the
+    // shipped example promises it is "the maximum image edge the daemon will
+    // accept" — and nothing read it, exactly as nothing read max_output_edge
+    // before it was wired. stb's own ceiling is 1<<24, and the request body cap
+    // is 64 MiB, so a ~2 MB flat-colour 21000x21000 PNG decodes to a 1.32 GB
+    // host tensor. stbi_info parses only the header, so the rejection costs
+    // nothing and happens before any pixel buffer is allocated.
+    if (const int lim = max_input_edge_limit(); lim > 0) {
+        int pw = 0, ph = 0, pc = 0;
+        if (stbi_info_from_memory(data, static_cast<int>(len), &pw, &ph, &pc)
+            && (pw > lim || ph > lim)) {
+            throw std::runtime_error(
+                "image_io: input " + std::to_string(pw) + "x" + std::to_string(ph) +
+                " exceeds max_input_edge " + std::to_string(lim));
+        }
+    }
+
     unsigned char* raw = stbi_load_from_memory(
         data, static_cast<int>(len), &W, &H, &C_in, desired);
     if (!raw) {

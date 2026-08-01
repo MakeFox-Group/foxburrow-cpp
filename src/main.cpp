@@ -33,6 +33,7 @@
 #include "foxburrow/dtype.hpp"
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/http_server.hpp"
+#include "foxburrow/image_io.hpp"      // set_max_input_edge_limit()
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/demand_tracker.hpp"
 #include "foxburrow/event_bus.hpp"
@@ -1354,13 +1355,23 @@ int main(int argc, char** argv) {
     // mode". An operator who supplied no policy gets the hard bound, which is what
     // the ceiling's own comment promises.
     if (have_ini) {
-        int widest = 0;
+        int widest = 0, widest_in = 0;
         for (const auto& g : ini.gpus) {
             if (!g.enabled) continue;
             widest = std::max(widest, foxburrow::eff_max_output_edge(g, ini.defaults));
+            widest_in = std::max(widest_in, foxburrow::eff_max_input_edge(g, ini.defaults));
         }
-        if (widest == 0) widest = ini.defaults.max_output_edge;   // no enabled cards
+        if (widest == 0)    widest    = ini.defaults.max_output_edge;   // no enabled cards
+        if (widest_in == 0) widest_in = ini.defaults.max_input_edge;
         foxburrow::set_max_output_edge_limit(widest);
+        // `max_input_edge` had the same shape of bug as max_output_edge did:
+        // documented, parsed from [defaults] and every per-GPU section, with an
+        // eff_* resolver — and NO reader anywhere, so decoded uploads had no
+        // dimension ceiling at all. Enforced in decode_image_bytes, the single
+        // boundary every uploaded image crosses.
+        foxburrow::set_max_input_edge_limit(widest_in);
+        spdlog::info("http: request input-edge ceiling set to {} px (largest "
+                     "max_input_edge across enabled cards)", widest_in);
     }
     if (ini.scheduler.fusion)
         spdlog::info("[scheduler] micro-batch fusion ENABLED — cards with "

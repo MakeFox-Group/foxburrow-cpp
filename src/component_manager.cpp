@@ -187,6 +187,13 @@ void ComponentManager::invalidate_loaded() {
 static constexpr double kLoraEvictPriority = 0.10;
 
 void ComponentManager::clear_loras_all() {
+    // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
+    // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
+    // lane's hard_teardown) and reads these exact fields — the holders, their
+    // loaded flags, tok_lora_ and the slot bytes. The mutex used to guard only
+    // destruction, so the hook could read clip_l_loaded_ as true and then
+    // dereference *clip_l_ while this thread nulled it.
+    std::lock_guard<std::mutex> _life_lk(life_->m);
     // Deliberately does NOT clear_loras() the modules any more.
     //
     // clip_l_/clip_g_/unet_ are SHARED content-keyed device copies. Stripping
@@ -364,6 +371,10 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
         // ONE owning snapshot — see get_unet for why four separate lookups was a
         // race rather than four reads of the same thing.
         const DeviceCopy copy = model->copy_on(card);
+        // Publish under life_->m — the LoRA unload hook reads these exact
+        // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
+        // across the load above, so an evictor is not blocked for seconds.
+        std::lock_guard<std::mutex> _life_lk(life_->m);
         clip_l_        = copy.as<CLIPLEncoder>();
         tok_clip_l_    = copy.token();
         // CLIP LoRA is ALWAYS at-output — there is no CLIP equivalent of the
@@ -394,6 +405,10 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
         Gpu& card      = Gpus::instance().card(device_.index());
         // ONE owning snapshot — see get_unet.
         const DeviceCopy copy = model->copy_on(card);
+        // Publish under life_->m — the LoRA unload hook reads these exact
+        // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
+        // across the load above, so an evictor is not blocked for seconds.
+        std::lock_guard<std::mutex> _life_lk(life_->m);
         clip_g_        = copy.as<CLIPGEncoder>();
         tok_clip_g_    = copy.token();
         clip_g_mu_     = copy.mutation_mu_ptr();
@@ -443,6 +458,10 @@ SDXLUNet& ComponentManager::get_unet() {
         // copy and a token or guard from another -- or from none. copy_on() takes
         // the handle once, under that lock, and keeps the weights alive.
         const DeviceCopy copy = model->copy_on(card);
+        // Publish under life_->m — the LoRA unload hook reads these exact
+        // fields from a foreign evictor thread. Scoped to the ASSIGNMENTS, never
+        // across the load above, so an evictor is not blocked for seconds.
+        std::lock_guard<std::mutex> _life_lk(life_->m);
         unet_           = copy.as<SDXLUNet>();
         tok_unet_       = copy.token();
         // Cache the SHARED copy's mutation guard: with parallel_stages > 1 both
@@ -518,6 +537,13 @@ AutoencoderKL ComponentManager::get_vae() {
 // enabled. Closing it needs the OOM path to escalate the guard, which cannot be
 // done while the impl holds it.
 void ComponentManager::release_unet_handle() {
+    // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
+    // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
+    // lane's hard_teardown) and reads these exact fields — the holders, their
+    // loaded flags, tok_lora_ and the slot bytes. The mutex used to guard only
+    // destruction, so the hook could read clip_l_loaded_ as true and then
+    // dereference *clip_l_ while this thread nulled it.
+    std::lock_guard<std::mutex> _life_lk(life_->m);
     if (!unet_loaded_) return;
     // The at-output factors are deliberately LEFT ON THE COPY.
     //
@@ -548,6 +574,13 @@ void ComponentManager::release_unet_handle() {
 }
 
 void ComponentManager::release_clip_handles() {
+    // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
+    // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
+    // lane's hard_teardown) and reads these exact fields — the holders, their
+    // loaded flags, tok_lora_ and the slot bytes. The mutex used to guard only
+    // destruction, so the hook could read clip_l_loaded_ as true and then
+    // dereference *clip_l_ while this thread nulled it.
+    std::lock_guard<std::mutex> _life_lk(life_->m);
     // Handles only -- no cache drop. See the header for why.
     //
     // The MODULE reference is what has to go: it is the use_count() > 1 the

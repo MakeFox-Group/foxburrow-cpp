@@ -60,10 +60,17 @@ upscalers   = /var/lib/foxburrow/models/upscalers
 # Per-family default VAE override. Each value is either a bare stem (looked
 # up under [dirs].vaes) or an absolute path. Override at call time with
 # ?vae=<name>; pass ?vae=embedded to force the checkpoint's bundled VAE.
+#
+# SDXL ONLY, today. `sd15` and `zimage` are parsed and carried into the
+# dispatcher config but NOTHING reads them, and the per-request ?vae= override
+# is likewise honoured only on the SDXL bundle branch — so setting either here
+# has no effect rather than the effect this comment implies. Left in place
+# (rather than deleted) because the plumbing is present and only the consuming
+# branch is missing; do not assume they work until that lands.
 [vae]
 sdxl   = sdxl-vae-fp16-fix
-# sd15   =
-# zimage =
+# sd15   =    (parsed, NOT honoured — see above)
+# zimage =    (parsed, NOT honoured — see above)
 # VAE compute dtype. The standalone fp16-fix VAE is fp16-safe (~2.4×
 # faster decode than fp32, no quality loss); the embedded checkpoint VAE
 # overflows fp16, so it defaults to bf16 (fp32 range, still tensor cores).

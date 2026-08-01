@@ -1913,9 +1913,22 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                      hr_steps, schedule_natural, device)
                 .to(torch::kFloat32);
         const int total = static_cast<int>(sigmas_hr_full.size(0));
-        int start_idx = std::clamp(
-            static_cast<int>(std::round((1.0f - hr_denoise) * (total - 1))),
-            0, total - 1);
+        // FORGE t_enc math, the same expression img2img uses ~800 lines up.
+        //
+        // This used to be `round((1 - denoise) * (total - 1))`, so the SAME
+        // user-facing denoise value produced a different step count on the two
+        // paths: at denoise=0.5 over 6 steps, img2img runs 4 denoise steps and
+        // hires ran 3. A1111/Forge treat hires-fix AS an img2img on the upscaled
+        // image and use one formula for both; the img2img site here even cites
+        // it. Two spellings of one concept in one function is how they drifted.
+        //
+        // NOTE: this CHANGES hires output for a given hires_denoise — it now
+        // means what denoising_strength means. That is the point, but it is a
+        // visible change, not a refactor.
+        const int hr_steps_n = total - 1;
+        const int hr_t_enc   = static_cast<int>(std::min(hr_denoise, 0.999f)
+                                                * static_cast<float>(hr_steps_n));
+        int start_idx = std::clamp(hr_steps_n - hr_t_enc - 1, 0, total - 1);
         auto sigmas_hr = sigmas_hr_full.slice(0, start_idx, total);  // keep [start_idx, total)
         const double sigma_start = sigmas_hr[0].item<double>();
         spdlog::info("hires-fix: sigma_start={:.3f} (idx {}/{}), {} sigmas → {} denoise steps",

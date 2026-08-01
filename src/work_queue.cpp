@@ -363,6 +363,9 @@ void WorkQueue::on_stage_started(const StageId& id, int gpu_index) {
         it->second.exec_gpu = gpu_index;   // record the GPU this stage runs on (consumer-locality)
         job_id = it->second.stage->job_id();
         op_tag = it->second.stage->op_tag();
+        // Liveness stamp for the stall watchdog — see StageBookkeeping.
+        it->second.started_at = std::chrono::steady_clock::now();
+        it->second.op_tag     = op_tag;
     }
     if (bus_) bus_->publish(StageStarted{id, job_id, gpu_index, op_tag});
 }
@@ -828,21 +831,74 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
             // backstop. Reap any non-terminal job that is runner-owned OR home-pinned. A still-Queued job
             // with NO home pin (home_gpu<0) is legitimately awaiting admission, not wedged — leave it.
             if (st != JobState::Running && st != JobState::Assigned && job->home_gpu() < 0) continue;
+            // STALL, NOT DURATION. This used to compare `now - started_at`
+            // against the deadline, where started_at is stamped ONCE at DAG
+            // admission and never re-stamped — so it was a cap on TOTAL job
+            // wall-clock, including all pool-wait time, while the error it
+            // stamps claims "no stage emitted a terminal". That force-failed
+            // healthy work: a Wan/LTX video whose stages each complete normally
+            // but whose total exceeds the deadline, and on a contended burrow
+            // ordinary SDXL that merely queued behind other jobs. The failure is
+            // classified Retryable, so the bot re-claims the id and the burrow
+            // ends up running two copies while the first keeps burning a card
+            // (nothing interrupts a GpuRunner mid-stage).
+            //
+            // Liveness now comes from the STAGES. A job is progressing if any of
+            // its stages started recently; a job whose current stage has been
+            // running far longer than that op's observed runtime is genuinely
+            // hung. Both are needed: stage transitions alone still fail a
+            // legitimately long single DiT stage.
             const auto& t = job->timings();
-            // Effective start: prefer the moment work actually began; fall
-            // back to assignment, then submission, so a job wedged before its
-            // first stage ran (started_at still epoch) is still caught.
-            auto start = t.started_at;
-            if (start == std::chrono::steady_clock::time_point{}) start = t.assigned_at;
-            if (start == std::chrono::steady_clock::time_point{}) start = t.submitted_at;
-            if (start == std::chrono::steady_clock::time_point{}) continue;  // unstamped
-            if ((now - start) < deadline) continue;
+            std::chrono::steady_clock::time_point newest_stage_start{};
+            std::string  running_op;
+            if (auto sit = stages_by_job_.find(id); sit != stages_by_job_.end()) {
+                for (const auto& sid : sit->second) {
+                    auto s = stages_.find(sid);
+                    if (s == stages_.end()) continue;
+                    if (s->second.started_at > newest_stage_start) {
+                        newest_stage_start = s->second.started_at;
+                        const auto st_s = s->second.stage->state();
+                        running_op = (st_s == StageState::Running)
+                                         ? s->second.op_tag : std::string{};
+                    }
+                }
+            }
+
+            std::chrono::seconds effective = deadline;
+            std::chrono::steady_clock::time_point start;
+            if (newest_stage_start != std::chrono::steady_clock::time_point{}) {
+                // At least one stage has run: measure from the most recent start.
+                start = newest_stage_start;
+                if (!running_op.empty()) {
+                    // Scale by what this op is OBSERVED to take, so a slow-but-
+                    // healthy stage is not confused with a hung one. K=5 is
+                    // deliberately loose — this is a last-resort watchdog, and a
+                    // false positive costs a duplicated multi-minute render.
+                    const double pred_ms =
+                        global_traffic_stats().predicted_op_runtime_ms(running_op);
+                    if (pred_ms > 0.0) {
+                        const auto scaled = std::chrono::seconds(
+                            static_cast<long long>(pred_ms * 5.0 / 1000.0));
+                        if (scaled > effective) effective = scaled;
+                    }
+                }
+            } else {
+                // No stage ever started — the accepted-but-wedged case this
+                // watchdog was originally added for. Fall back to the job clock.
+                start = t.started_at;
+                if (start == std::chrono::steady_clock::time_point{}) start = t.assigned_at;
+                if (start == std::chrono::steady_clock::time_point{}) start = t.submitted_at;
+                if (start == std::chrono::steady_clock::time_point{}) continue;  // unstamped
+            }
+            if ((now - start) < effective) continue;
 
             Reaped r;
             r.id    = id;
-            r.error = "stall watchdog: job non-terminal for > "
-                    + std::to_string(deadline.count())
-                    + "s (no stage emitted a terminal)";
+            r.error = "stall watchdog: no stage progress for > "
+                    + std::to_string(effective.count()) + "s"
+                    + (running_op.empty()
+                           ? std::string(" (no stage ever started)")
+                           : (" (stage '" + running_op + "' still running)"));
             // Cascade-cancel its not-yet-terminal Stages (mirrors cancel()).
             auto sit = stages_by_job_.find(id);
             if (sit != stages_by_job_.end()) {

@@ -37,6 +37,14 @@ struct StageBookkeeping {
     // The GPU this stage RAN on (set by on_stage_started); -1 until started. Lets the placer charge a
     // real peer-PCIe penalty for a consumer whose producer ran on another card (consumer-locality).
     int exec_gpu = -1;
+    // When this stage began executing (set by on_stage_started; epoch until then).
+    // The stall watchdog needs a LIVENESS signal, and this is it: a job whose
+    // stages keep starting and finishing is progressing, however long it takes
+    // in total. Without it the watchdog was a cap on total job wall-clock from
+    // DAG admission — which force-fails healthy video renders and, on a busy
+    // burrow, ordinary work that merely waited in the pool.
+    std::chrono::steady_clock::time_point started_at{};
+    std::string op_tag;   // cached for the watchdog's per-op expectation
 };
 
 class WorkQueue {

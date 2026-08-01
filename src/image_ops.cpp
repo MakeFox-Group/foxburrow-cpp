@@ -54,6 +54,16 @@ nlohmann::json run_tag(const TagParams& params, torch::Device device) {
         throw std::runtime_error("empty body (expected image bytes)");
     }
     const std::string mname = resolve_tagger(params.tagger_name);
+    // Say WHICH model an unspecified request resolved to. The two shipped
+    // taggers use different score conventions — JTP-3 is a raw sigmoid where
+    // 0.5 means absent, while PILOT2's are rescaled — so the SAME `threshold`
+    // means different things depending on which one answered. A silent default
+    // is therefore a silent change in the returned tag set, which is exactly
+    // what happened when the REST default stopped being a hardcoded name.
+    if (params.tagger_name.empty())
+        spdlog::info("tag: no model requested — resolved to '{}' (threshold {} is "
+                     "interpreted in THAT model's score convention)",
+                     mname, params.threshold);
 
     auto img_hwc = decode_image_bytes(params.input, /*prefer_rgba=*/true);
     auto tagger  = global_tagger_cache().get(mname, device);

@@ -2207,10 +2207,12 @@ struct BadParamError : std::runtime_error {
 // configured `max_output_edge = 2048` got no protection whatsoever.
 constexpr int kMaxOutputEdgeHard = 8192;
 
-// Per-recv/send socket deadline for the SYNCHRONOUS HTTP handler. Generous
-// enough that a slow client streaming a large LoRA upload keeps making
-// progress (SO_RCVTIMEO resets on every arriving byte), short enough that a
-// peer which connects and says nothing cannot own a pool thread for long.
+// How long the SYNCHRONOUS HTTP handler waits for a request to START arriving.
+// Applied as a poll() timeout BEFORE each header read (see handle_one_request),
+// not as a socket option and not to the body: once bytes are flowing the read is
+// bounded by the client actually sending, so a slow LoRA upload is unaffected.
+// Short enough that a peer which connects and says nothing cannot own a pool
+// thread for long.
 constexpr int kSocketIoTimeoutSeconds = 30;
 
 // The configured ceiling: the LARGEST eff_max_output_edge across enabled cards,
@@ -3258,20 +3260,10 @@ void handle_one_request(
     beast::flat_buffer buf;
     try {
         socket.set_option(tcp::no_delay(true));
-        // SOCKET-LEVEL READ/WRITE DEADLINE. handle_one_request services its
-        // connection SYNCHRONOUSLY on a fixed-size pool thread, and read_header
-        // below blocks with no deadline of its own — so N peers that connect and
-        // send nothing park all N pool threads forever. That starves the /ws
-        // upgrade route too (it needs a pool thread to reach ws.accept), which
-        // is precisely the "burrow silently off the fleet while looking healthy"
-        // failure the pool was introduced to prevent. No authentication is
-        // needed to reach that state: auth is checked only AFTER the header.
-        //
-        // SO_RCVTIMEO is per-recv and resets whenever bytes arrive, so it does
-        // NOT break the streaming LoRA upload over a slow link — which is why it
-        // is used here instead of a beast::tcp_stream whole-message
-        // expires_after, which would. Inert on the /ws branch: asio switches the
-        // fd to non-blocking for async ops once it moves into websocket::stream.
+        // SO_KEEPALIVE: reap peers that vanished without a FIN (power cut, NAT
+        // rebind). NOT a request deadline — the idle deadline is the poll()
+        // below, and this comment used to claim an SO_RCVTIMEO that the code
+        // never sets and that was measured NOT to work here.
         socket.set_option(asio::socket_base::keep_alive(true));
 
         for (;;) {
@@ -4051,15 +4043,25 @@ void handle_one_request(
                                     foxburrow::ModelSubkind::Tagger,
                                     // Resolve the burrow's actual pinned tagger
                                     // rather than hardcoding "JTP-3" — the WS
-                                    // path already does, so the same request
-                                    // got two different models depending on the
-                                    // transport it arrived over. Deliberately
-                                    // NOT also mirroring WS's availability
-                                    // gates: tagger_models_loaded only ever
-                                    // holds pinned/preload names, so gating on
-                                    // it here would start rejecting the lazy
-                                    // load-from-disk that REST tagging relies
-                                    // on today (this box pins no tagger).
+                                    // path already does, so the same request got
+                                    // two different models depending on the
+                                    // transport it arrived over.
+                                    //
+                                    // On a burrow that pins NONE (this box) this
+                                    // yields "", which is the honest answer to
+                                    // "what is pinned" and falls through to
+                                    // run_tag's on-disk resolver — the single
+                                    // resolution both transports ultimately
+                                    // want. That resolver now LOGS its choice,
+                                    // because the shipped taggers use different
+                                    // score conventions and a silent default is
+                                    // a silent change in the returned tag set.
+                                    //
+                                    // Deliberately NOT mirroring WS's
+                                    // availability gates: tagger_models_loaded
+                                    // holds only pinned/preload names, so gating
+                                    // here would reject the lazy load-from-disk
+                                    // that REST tagging relies on today.
                                     get_or<std::string>(
                                         q, "model", dispatcher.resolve_pinned_tagger(""))},
                                 std::move(body_bytes),

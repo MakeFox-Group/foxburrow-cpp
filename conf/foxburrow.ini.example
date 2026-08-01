@@ -389,10 +389,18 @@ fbcache_taylor_order = 1
 # consumer parked in StageBus::take() after a sibling was reaped) never reaches
 # the finalize stage that emits the job terminal — so the job's admitted
 # main_lane slot would leak for the life of the process and the bot waits
-# forever ("stuck 0%"). When a job has been non-terminal (Assigned/Running)
-# for longer than this, the scheduler force-fails it: releases the lane, wakes
-# any parked runner, and tells the bot to re-queue. Must comfortably exceed the
-# slowest legitimate single job (hires+Enhance on the smallest card). 0 = off.
+# forever ("stuck 0%"). Measured as time since the job's most recent STAGE
+# START — not total job wall-clock — so a long multi-stage render (video) never
+# trips it while it is making progress. For a job sitting in one long stage the
+# deadline is widened to 5x that op's observed runtime, so "slow" is not
+# mistaken for "hung"; a job that never started a stage at all falls back to the
+# job clock, which is the accepted-but-wedged case this exists for. On trip the
+# scheduler force-fails it: releases the lane, wakes any parked runner, and tells
+# the bot to re-queue. 0 = off.
+#
+# Size it to the longest plausible GAP BETWEEN STAGES, not to the slowest job —
+# the old advice ("must exceed the slowest legitimate single job") was
+# unfollowable, because the timer then included pool-wait behind other jobs.
 # job_stall_deadline_seconds = 300
 
 # §S.3.1 use predicted_free_ms for busy-card pricing: price a busy GPU by its real remaining time

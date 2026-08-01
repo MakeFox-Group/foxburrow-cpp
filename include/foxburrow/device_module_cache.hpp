@@ -9,7 +9,7 @@
 //      requests serialize on the build without serialising unrelated keys);
 //   3. re-check under the load lock;
 //   4. still-miss → run the loader OUT OF LOCK, measure bytes, register ONE
-//      VRAMRegistry entry with an unload hook, then publish into by_key_ +
+//      GpuLedger entry with an unload hook, then publish into by_key_ +
 //      erase the load lock atomically.
 //
 // The subtle part is the unload hook's two DECLINE rules, lifted VERBATIM from
@@ -34,7 +34,7 @@
 //     don't retain the shared_ptr) use_count stays 1 and eviction proceeds —
 //     byte-identical to the pre-template aux behaviour.
 //
-// VRAMRegistry remains the SOLE evictor: this template never decides what to
+// GpuLedger remains the SOLE evictor: this template never decides what to
 // drop, it only owns the register/publish/decline bookkeeping. The retained
 // per-device tagger MemPool and the upscaler graceful-fallback resolve() stay in
 // their own caches — they are orthogonal to this bookkeeping.

@@ -66,7 +66,7 @@ int clear_loras(torch::nn::Module& module);
 // denoise card). `device` is the card the module already lives on.
 // `staging_budget` is the f32 bake-staging flush threshold in bytes: per-module f32 copies accumulate up
 // to this before the caching allocator is released, capping the bake's transient VRAM at ~budget + one
-// module. Pass the VRAMRegistry's honest available headroom (minus a safety margin) so the bake never
+// module. Pass the GpuLedger's honest available headroom (minus a safety margin) so the bake never
 // stages into VRAM a concurrent stage has reserved, and the peak scales with real free VRAM. 0 → the
 // function self-derives it from cudaMemGetInfo free/2 (clamped 1..4 GiB) for callers without a ledger.
 int bake_module_inplace(

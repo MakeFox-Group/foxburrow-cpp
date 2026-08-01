@@ -36,7 +36,7 @@
 
 #include "foxburrow/vram_ledger.hpp"    // Token / Entry / VRAMReservation /
                                         // AdmissionResult — the vocabulary.
-                                        // The IMPLEMENTATION (VRAMRegistry) is
+                                        // The IMPLEMENTATION (GpuLedger) is
                                         // forward-declared below and included
                                         // only by gpu.cpp: it is the card's
                                         // private ledger, not part of its API.
@@ -54,7 +54,7 @@ struct ContentKey;
 // The card's private ledger implementation. Declared, never defined here —
 // Gpu holds it by shared_ptr and exposes residency through its own methods, so
 // no caller of gpu.hpp ever needs the type complete.
-class VRAMRegistry;
+class GpuLedger;
 
 // Coarse architecture family for kernel-registry dispatch.
 // (Specific compute capability is still available via Gpu::compute_capability.)
@@ -155,7 +155,7 @@ public:
     std::size_t         free_vram_bytes()        const;
     std::size_t         reserved_vram_bytes()    const;  // cuDNN ws + ctx
     // Sum of bytes for every model currently resident on this device,
-    // sourced from the per-device VRAMRegistry. EXPECTATIONS §1.14
+    // sourced from the per-device GpuLedger. EXPECTATIONS §1.14
     // "trivially observable which models AND which Jobs/Stages are
     // loaded on a given GPU and how much memory each consumes."
     std::size_t         resident_model_bytes()   const;
@@ -170,7 +170,7 @@ public:
 
     // ------- ledger, through the card (step 7 pivot) -------
     //
-    // These forward to the per-card VRAMRegistry. They exist so callers ask the
+    // These forward to the per-card GpuLedger. They exist so callers ask the
     // CARD about its memory instead of reaching for a registry object, which is
     // what allows the registry to be folded into Gpu and vram_registry.hpp
     // deleted. Behaviour is identical -- pure forwarding, no policy here.
@@ -238,7 +238,7 @@ public:
         // forward-declared -- naming it here is what forced this public header
         // to include the whole residency implementation. shared_ptr<void>
         // captures the deleter where the type IS complete (gpu.cpp), so the
-        // header needs nothing but `class VRAMRegistry;`.
+        // header needs nothing but `class GpuLedger;`.
         std::shared_ptr<void> inner_;
     };
 
@@ -251,7 +251,7 @@ public:
     ledger::Token register_model(ledger::Entry e);
     void        forget_model(ledger::Token t);
     // The last three the ledger exposed that Gpu did not. With these,
-    // ComponentManager needs no VRAMRegistry* of its own — the card is the
+    // ComponentManager needs no GpuLedger* of its own — the card is the
     // whole residency surface.
     // Every currently-pinned entry. The cross-GPU placement caller passes this
     // as a REAL active keep-set: it runs on a foreign thread concurrent with
@@ -473,9 +473,9 @@ private:
     // Created on first use rather than in the constructor: Gpus::init() runs
     // before any CUDA context work that the registry's own ctor would trigger,
     // and a card the daemon never touches should not pay for a ledger.
-    VRAMRegistry* ledger() const;
+    GpuLedger* ledger() const;
     mutable std::once_flag                  ledger_once_;
-    mutable std::shared_ptr<VRAMRegistry>   ledger_;
+    mutable std::shared_ptr<GpuLedger>   ledger_;
 
     static GpuArch arch_from_cc(int major, int minor);
     static int     read_numa_node(int cuda_index);
@@ -484,7 +484,7 @@ public:
     // The card's ledger as a shared owner, for the few holders that outlive a
     // single call (Worker). Prefer the Gpu methods; this exists so the ledger
     // has exactly ONE owner even where a long-lived holder needs a handle.
-    std::shared_ptr<VRAMRegistry> ledger_handle() const;
+    std::shared_ptr<GpuLedger> ledger_handle() const;
 };
 
 // ---------------------------------------------------------------------------

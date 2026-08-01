@@ -1,4 +1,4 @@
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/gpu_ledger.hpp"
 
 #include "foxburrow/honest_floor.hpp"   // §R-AG poll-generation settle-window
 
@@ -64,7 +64,7 @@ double reload_cost_factor(std::size_t bytes) {
     return std::max(1.0, ratio);
 }
 
-double score_entry(const VRAMRegistry::Entry& e,
+double score_entry(const GpuLedger::Entry& e,
                    std::uint64_t access_count,
                    std::chrono::steady_clock::time_point now)
 {
@@ -145,10 +145,10 @@ std::size_t device_free_phys(torch::Device dev) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// VRAMRegistry
+// GpuLedger
 // ---------------------------------------------------------------------------
 
-VRAMRegistry::VRAMRegistry(torch::Device device)
+GpuLedger::GpuLedger(torch::Device device)
     : device_(device), peaks_(device) {}
 
 namespace {
@@ -246,7 +246,7 @@ void apply_residency_policy(const ResidencyPolicy& p, bool runtime_safe_only) {
                              p.admission_max_defers, p.admission_physical);
 }
 
-VRAMRegistry::Token VRAMRegistry::register_entry(Entry e) {
+GpuLedger::Token GpuLedger::register_entry(Entry e) {
     const auto now = std::chrono::steady_clock::now();
     if (e.loaded_at.time_since_epoch().count() == 0) e.loaded_at = now;
     if (e.last_used.time_since_epoch().count() == 0) e.last_used = now;
@@ -291,7 +291,7 @@ VRAMRegistry::Token VRAMRegistry::register_entry(Entry e) {
     return tok;
 }
 
-bool VRAMRegistry::set_bytes(Token t, std::size_t bytes) {
+bool GpuLedger::set_bytes(Token t, std::size_t bytes) {
     std::unique_lock lk(mu_);
     auto it = entries_.find(t);
     if (it == entries_.end()) return false;
@@ -310,7 +310,7 @@ bool VRAMRegistry::set_bytes(Token t, std::size_t bytes) {
     return true;
 }
 
-void VRAMRegistry::touch(Token t) {
+void GpuLedger::touch(Token t) {
     std::unique_lock lk(mu_);
     auto it = entries_.find(t);
     if (it == entries_.end()) return;
@@ -318,7 +318,7 @@ void VRAMRegistry::touch(Token t) {
     ++it->second.e.access_count;
 }
 
-void VRAMRegistry::pin(Token t, bool pinned) {
+void GpuLedger::pin(Token t, bool pinned) {
     std::unique_lock lk(mu_);
     auto it = entries_.find(t);
     if (it == entries_.end()) return;
@@ -331,19 +331,19 @@ void VRAMRegistry::pin(Token t, bool pinned) {
     it->second.e.pinned = (it->second.pin_count > 0);
 }
 
-bool VRAMRegistry::is_pinned(Token t) {
+bool GpuLedger::is_pinned(Token t) {
     std::unique_lock lk(mu_);
     auto it = entries_.find(t);
     return it != entries_.end() && it->second.e.pinned;
 }
 
-bool VRAMRegistry::is_resident(Token t) const {
+bool GpuLedger::is_resident(Token t) const {
     if (t == kInvalidToken) return false;
     std::shared_lock lk(mu_);
     return entries_.find(t) != entries_.end();
 }
 
-std::unordered_set<VRAMRegistry::Token> VRAMRegistry::pinned_tokens() const {
+std::unordered_set<GpuLedger::Token> GpuLedger::pinned_tokens() const {
     std::unordered_set<Token> out;
     std::shared_lock lk(mu_);
     for (const auto& [tok, ie] : entries_)
@@ -351,7 +351,7 @@ std::unordered_set<VRAMRegistry::Token> VRAMRegistry::pinned_tokens() const {
     return out;
 }
 
-void VRAMRegistry::forget(Token t) {
+void GpuLedger::forget(Token t) {
     std::unique_lock lk(mu_);
     auto it = entries_.find(t);
     if (it == entries_.end()) return;
@@ -359,7 +359,7 @@ void VRAMRegistry::forget(Token t) {
     entries_.erase(it);
 }
 
-std::size_t VRAMRegistry::unload(Token t) {
+std::size_t GpuLedger::unload(Token t) {
     std::function<bool()> hook;
     std::size_t freed = 0;
     std::string fam, sub, lab;
@@ -441,7 +441,7 @@ namespace {
 // Per-entry view used by reserve_for + estimate_eviction. Carries the
 // data needed for subset-sum selection + verbose logging.
 struct EvictCand {
-    VRAMRegistry::Token token;
+    GpuLedger::Token token;
     double      score;        // lower = preferred-to-evict (cheaper reload)
     std::size_t bytes;
     std::string label;
@@ -529,7 +529,7 @@ std::vector<const EvictCand*> pick_min_subset(
 
 }  // anonymous namespace
 
-VRAMRegistry::EvictionEstimate VRAMRegistry::estimate_eviction(
+GpuLedger::EvictionEstimate GpuLedger::estimate_eviction(
     std::size_t bytes_needed,
     const std::unordered_set<Token>& hard_active,
     const std::unordered_set<Token>& soft_active) const
@@ -578,7 +578,7 @@ VRAMRegistry::EvictionEstimate VRAMRegistry::estimate_eviction(
     return est;
 }
 
-std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
+std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
                                       const std::unordered_set<Token>& hard_active,
                                       const std::unordered_set<Token>& soft_active,
                                       bool allow_soft)
@@ -814,7 +814,7 @@ std::size_t VRAMRegistry::reserve_for(std::size_t bytes_needed,
     return freed;
 }
 
-std::size_t VRAMRegistry::recover_one_oom(const std::unordered_set<Token>& active) {
+std::size_t GpuLedger::recover_one_oom(const std::unordered_set<Token>& active) {
     const auto now = std::chrono::steady_clock::now();
     Token victim = kInvalidToken;
     double victim_score = std::numeric_limits<double>::infinity();
@@ -839,7 +839,7 @@ std::size_t VRAMRegistry::recover_one_oom(const std::unordered_set<Token>& activ
     return freed;
 }
 
-VRAMRegistry::FragSample VRAMRegistry::sample_fragmentation() {
+GpuLedger::FragSample GpuLedger::sample_fragmentation() {
     FragSample fs;
     if (!device_.is_cuda()) return fs;
     namespace cca = c10::cuda::CUDACachingAllocator;
@@ -992,13 +992,13 @@ VRAMRegistry::FragSample VRAMRegistry::sample_fragmentation() {
     return fs;
 }
 
-void VRAMRegistry::record_nuke() {
+void GpuLedger::record_nuke() {
     last_nuke_ns_.store(
         std::chrono::steady_clock::now().time_since_epoch().count(),
         std::memory_order_relaxed);
 }
 
-bool VRAMRegistry::teardown_interval_elapsed() const {
+bool GpuLedger::teardown_interval_elapsed() const {
     const std::int64_t last = last_nuke_ns_.load(std::memory_order_relaxed);
     if (last == 0) return true;   // never torn down by the defrag controller
     const double min_s =
@@ -1008,7 +1008,7 @@ bool VRAMRegistry::teardown_interval_elapsed() const {
     return (now - last) >= static_cast<std::int64_t>(min_s * 1e9);
 }
 
-std::size_t VRAMRegistry::hard_teardown(const std::unordered_set<Token>& active) {
+std::size_t GpuLedger::hard_teardown(const std::unordered_set<Token>& active) {
     // Collect all evictable tokens first; unload outside the shared_lock so
     // the per-token unload hook (which may take the registry write lock
     // during forget) doesn't deadlock.
@@ -1071,7 +1071,7 @@ std::size_t VRAMRegistry::hard_teardown(const std::unordered_set<Token>& active)
     return freed;
 }
 
-bool VRAMRegistry::has_evictable(const std::unordered_set<Token>& active) const {
+bool GpuLedger::has_evictable(const std::unordered_set<Token>& active) const {
     std::shared_lock lk(mu_);
     for (const auto& [tok, ie] : entries_) {
         if (ie.e.pinned) continue;
@@ -1081,12 +1081,12 @@ bool VRAMRegistry::has_evictable(const std::unordered_set<Token>& active) const 
     return false;
 }
 
-std::size_t VRAMRegistry::bytes_resident() const {
+std::size_t GpuLedger::bytes_resident() const {
     std::shared_lock lk(mu_);
     return resident_bytes_;
 }
 
-std::size_t VRAMRegistry::resident_bytes_for(
+std::size_t GpuLedger::resident_bytes_for(
     const std::string& family, const std::string& label) const
 {
     std::shared_lock lk(mu_);
@@ -1096,7 +1096,7 @@ std::size_t VRAMRegistry::resident_bytes_for(
     return 0;
 }
 
-std::size_t VRAMRegistry::free_vram() const {
+std::size_t GpuLedger::free_vram() const {
     if (!device_.is_cuda()) return SIZE_MAX;
     c10::cuda::CUDAGuard guard(device_);
     std::size_t free_b = 0, total_b = 0;
@@ -1104,7 +1104,7 @@ std::size_t VRAMRegistry::free_vram() const {
     return free_b;
 }
 
-std::size_t VRAMRegistry::total_vram() const {
+std::size_t GpuLedger::total_vram() const {
     if (!device_.is_cuda()) return SIZE_MAX;
     c10::cuda::CUDAGuard guard(device_);
     std::size_t free_b = 0, total_b = 0;
@@ -1114,7 +1114,7 @@ std::size_t VRAMRegistry::total_vram() const {
 
 // ---- Deterministic VRAM ledger --------------------------------------------
 
-void VRAMRegistry::set_ceiling(std::size_t offpool_bytes,
+void GpuLedger::set_ceiling(std::size_t offpool_bytes,
                                std::size_t safety_bytes) {
     if (!device_.is_cuda()) return;
     const std::size_t total = total_vram();
@@ -1196,12 +1196,12 @@ void VRAMRegistry::set_ceiling(std::size_t offpool_bytes,
     }
 }
 
-VRAMRegistry::BudgetState VRAMRegistry::budget_state() const {
+GpuLedger::BudgetState GpuLedger::budget_state() const {
     std::shared_lock lk(mu_);
     return budget_state_;
 }
 
-AdmissionResult VRAMRegistry::admit_activation_pinned(
+AdmissionResult GpuLedger::admit_activation_pinned(
     std::size_t room_needed, std::size_t hold_bytes,
     const std::unordered_set<Token>& hard_active,
     const std::unordered_set<Token>& soft_active,
@@ -1229,40 +1229,40 @@ AdmissionResult VRAMRegistry::admit_activation_pinned(
     }
 }
 
-std::size_t VRAMRegistry::budget_bytes() const {
+std::size_t GpuLedger::budget_bytes() const {
     std::shared_lock lk(mu_);
     return budget_bytes_;
 }
 
-std::size_t VRAMRegistry::reserved_bytes() const {
+std::size_t GpuLedger::reserved_bytes() const {
     std::shared_lock lk(mu_);
     return reserved_bytes_;
 }
 
-std::uint64_t VRAMRegistry::next_store_id_() noexcept {
+std::uint64_t GpuLedger::next_store_id_() noexcept {
     static std::atomic<std::uint64_t> counter{1};
     return counter.fetch_add(1, std::memory_order_relaxed);
 }
 
-std::size_t VRAMRegistry::offpool_bytes() const {
+std::size_t GpuLedger::offpool_bytes() const {
     std::shared_lock lk(mu_);
     return offpool0_;
 }
 
-std::size_t VRAMRegistry::card_total_bytes() const {
+std::size_t GpuLedger::card_total_bytes() const {
     std::shared_lock lk(mu_);
     return card_total_;
 }
 
-double VRAMRegistry::fence_fraction() const {
+double GpuLedger::fence_fraction() const {
     return fence_fraction_.load(std::memory_order_relaxed);
 }
 
-std::int64_t VRAMRegistry::fence_set_unix_s() const {
+std::int64_t GpuLedger::fence_set_unix_s() const {
     return fence_set_unix_s_.load(std::memory_order_relaxed);
 }
 
-std::size_t VRAMRegistry::refresh_drv_free_() const {
+std::size_t GpuLedger::refresh_drv_free_() const {
     // Fresh driver-visible free; also refreshes the telemetry cache. Takes NO
     // registry lock (CUDAGuard only) — the deadlock-safety cornerstone.
     const std::size_t f = device_free_phys(device_);
@@ -1285,7 +1285,7 @@ std::size_t VRAMRegistry::refresh_drv_free_() const {
     return f;
 }
 
-std::size_t VRAMRegistry::available_bytes() const {
+std::size_t GpuLedger::available_bytes() const {
     // PHYSICAL FLOOR (Honest-Floor ledger) — THE admission denominator and the
     // scheduler placement number. A FRESH cudaMemGetInfo.free folds the
     // off-ledger gap (CUDA context + cuBLAS/cuDNN handle scratch + foreign
@@ -1379,7 +1379,7 @@ std::size_t VRAMRegistry::available_bytes() const {
     return (budget_bytes_ > total) ? (budget_bytes_ - total) : 0;
 }
 
-std::size_t VRAMRegistry::available_reuse() const {
+std::size_t GpuLedger::available_reuse() const {
     // OPTIMISTIC LIVE value — byte-identical to the LEGACY available_bytes()
     // (budget − live − reserved − pinned_ws). FOREIGN-BLIND (no off_ledger), so
     // forbidden as an admission/placement gate; retained only for OOM-backstopped
@@ -1392,7 +1392,7 @@ std::size_t VRAMRegistry::available_reuse() const {
     return (budget_bytes_ > committed) ? (budget_bytes_ - committed) : 0;
 }
 
-std::size_t VRAMRegistry::cached_available_bytes() const {
+std::size_t GpuLedger::cached_available_bytes() const {
     // Mirror of available_bytes() but reads the CACHED drv_free (no cudaMemGetInfo
     // syscall) — for the scheduler's per-candidate first-pass ranking + the
     // placement-time DEFER pre-check. The winning card is re-checked fresh.
@@ -1421,7 +1421,7 @@ std::size_t VRAMRegistry::cached_available_bytes() const {
     return (budget_bytes_ > total) ? (budget_bytes_ - total) : 0;
 }
 
-std::size_t VRAMRegistry::capacity_if_idle(
+std::size_t GpuLedger::capacity_if_idle(
     std::size_t own_weights_bytes,
     const std::unordered_set<Token>& hard_active) const {
     // What a stage could get if this card were IDLE except for its own keep set:
@@ -1438,12 +1438,12 @@ std::size_t VRAMRegistry::capacity_if_idle(
     return (budget_bytes_ > floor) ? (budget_bytes_ - floor) : 0;
 }
 
-void VRAMRegistry::set_fence_floor(std::size_t bytes) {
+void GpuLedger::set_fence_floor(std::size_t bytes) {
     std::unique_lock lk(mu_);
     fence_floor_bytes_ = bytes;
 }
 
-std::size_t VRAMRegistry::reclaimable_bytes() const {
+std::size_t GpuLedger::reclaimable_bytes() const {
     // §B1: the stage-pool ACCEPT gate admits on this number, so it MUST start from the same HONEST
     // physical floor as the run-time gate — available_bytes() (a FRESH cudaMemGetInfo that folds
     // off_ledger = foreign/context-grown memory the allocator can't see, plus the inflight cushion) —
@@ -1462,7 +1462,7 @@ std::size_t VRAMRegistry::reclaimable_bytes() const {
     return honest_free + evictable_resident;
 }
 
-void VRAMRegistry::log_vram_breakdown(const std::string& label) const {
+void GpuLedger::log_vram_breakdown(const std::string& label) const {
     if (!device_.is_cuda()) return;
     const PoolLive    pl        = device_pool_live_bytes(device_);        // pool=reserved, live=allocated
     const std::size_t tracked   = bytes_resident();
@@ -1495,7 +1495,7 @@ void VRAMRegistry::log_vram_breakdown(const std::string& label) const {
     }
 }
 
-void VRAMRegistry::reclaim_pool_if_tight(std::size_t need) {
+void GpuLedger::reclaim_pool_if_tight(std::size_t need) {
     if (!device_.is_cuda()) return;
     const std::size_t drv_free = refresh_drv_free_();          // DRIVER physical free (fresh)
     const PoolLive    pl        = device_pool_live_bytes(device_);
@@ -1531,7 +1531,7 @@ void VRAMRegistry::reclaim_pool_if_tight(std::size_t need) {
                  reclaimable / M, pl.pool / M, pl.live / M, need / M);
 }
 
-void VRAMRegistry::reserve_pinned_workspace(std::size_t bytes) {
+void GpuLedger::reserve_pinned_workspace(std::size_t bytes) {
     std::unique_lock lk(mu_);
     if (bytes <= pinned_workspace_bytes_) return;   // keep the max
     pinned_workspace_bytes_ = bytes;
@@ -1543,12 +1543,12 @@ void VRAMRegistry::reserve_pinned_workspace(std::size_t bytes) {
                  budget_bytes_ / (1024.0 * 1024.0));
 }
 
-std::size_t VRAMRegistry::pinned_workspace_bytes() const {
+std::size_t GpuLedger::pinned_workspace_bytes() const {
     std::shared_lock lk(mu_);
     return pinned_workspace_bytes_;
 }
 
-AdmissionResult VRAMRegistry::admit_activation(
+AdmissionResult GpuLedger::admit_activation(
     std::size_t room_needed, std::size_t hold_bytes,
     const std::unordered_set<Token>& hard_active,
     const std::unordered_set<Token>& soft_active,
@@ -1745,7 +1745,7 @@ AdmissionResult VRAMRegistry::admit_activation(
     return {AdmissionStatus::Admitted, VRAMReservation(this, hold_bytes), 0};
 }
 
-VRAMReservation VRAMRegistry::reserve_activation(
+VRAMReservation GpuLedger::reserve_activation(
     std::size_t room_needed, std::size_t hold_bytes,
     const std::unordered_set<Token>& hard_active,
     const std::unordered_set<Token>& soft_active)
@@ -1759,7 +1759,7 @@ VRAMReservation VRAMRegistry::reserve_activation(
     return std::move(r.reservation);
 }
 
-VRAMReservation VRAMRegistry::reserve_aux(
+VRAMReservation GpuLedger::reserve_aux(
     std::size_t bytes, const std::unordered_set<Token>& keep)
 {
     // Admission for aux ops that bypass admit_activation (cross-GPU ESRGAN/VAE
@@ -1805,7 +1805,7 @@ VRAMReservation VRAMRegistry::reserve_aux(
     return VRAMReservation(this, bytes);
 }
 
-void VRAMRegistry::release_reservation(std::size_t bytes) {
+void GpuLedger::release_reservation(std::size_t bytes) {
     if (bytes == 0) return;   // no-op reservations never bumped inflight_
     inflight_.fetch_sub(1, std::memory_order_relaxed);   // pairs the hold_bytes>0 bump
     {
@@ -1836,7 +1836,7 @@ void VRAMReservation::release() {
     // below fail we can't leave a half-released reservation that a later release()
     // would double-count (the reservation is move-only, but the dtor also runs
     // after a move-assignment released it).
-    VRAMRegistry* reg = reg_;
+    GpuLedger* reg = reg_;
     auto pins = std::move(pins_);
     const std::size_t bytes = bytes_;
     pins_.clear();
@@ -1847,7 +1847,7 @@ void VRAMReservation::release() {
         if (reg) {
             // audit HIGH #2: release the running stage's in-use pins so the components
             // (UNet + at-output LoRA) become evictable again now the forward is done.
-            for (auto t : pins) reg->pin(static_cast<VRAMRegistry::Token>(t), false);
+            for (auto t : pins) reg->pin(static_cast<GpuLedger::Token>(t), false);
             if (bytes > 0) reg->release_reservation(bytes);
         }
     } catch (...) {
@@ -1857,7 +1857,7 @@ void VRAMReservation::release() {
     }
 }
 
-std::vector<VRAMRegistry::EntrySnapshot> VRAMRegistry::snapshot() const {
+std::vector<GpuLedger::EntrySnapshot> GpuLedger::snapshot() const {
     const auto now = std::chrono::steady_clock::now();
     std::vector<EntrySnapshot> out;
     {

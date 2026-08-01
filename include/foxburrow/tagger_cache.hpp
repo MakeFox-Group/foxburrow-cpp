@@ -92,7 +92,7 @@ public:
                                 c10::ScalarType dtype = c10::kHalf);
 
     // Per-device pinning — pinned (name, device) pairs are marked
-    // non-evictable in the VRAMRegistry. Wired from each
+    // non-evictable in the GpuLedger. Wired from each
     // GpuConfig::pinned_models at startup.
     void pin_model(const std::string& name, torch::Device device);
     bool is_pinned(const std::string& name, torch::Device device) const;

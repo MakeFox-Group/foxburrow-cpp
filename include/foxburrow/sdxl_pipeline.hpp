@@ -51,7 +51,7 @@ using UpscalerAuxFinder = std::function<std::optional<torch::Device>(
 class SDXLPipeline : public Pipeline {
 public:
     SDXLPipeline(torch::Device device, c10::ScalarType inference_dtype,
-                 const ClipBPE& bpe, VRAMRegistry* registry);
+                 const ClipBPE& bpe, GpuLedger* registry);
 
     ModelFamily family() const override { return ModelFamily::SDXL; }
     void set_bundle(Bundle bundle) override;

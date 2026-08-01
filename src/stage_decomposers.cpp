@@ -246,7 +246,7 @@ constexpr int kSlotImageBytes = 0;  // shared slot id for image tensors
 //
 // bytes/pixel calibrations come from prior empirical measurements (see
 // memory: project_foxburrow_session_2026_05_19). Once the model is
-// resident the VRAMRegistry's measured `bytes` supersedes our estimate
+// resident the GpuLedger's measured `bytes` supersedes our estimate
 // (per §2 "real residency must be measured via cudaMemGetInfo delta").
 
 // Placement-GATE coefficients sourced from the ONE coefficient home

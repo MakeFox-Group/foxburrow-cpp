@@ -131,7 +131,7 @@ struct AcceptDecision {
 // §S.2.1 latent-locality provisional pin: the whole DAG -> one home GPU; soft (revocable)
 // at ACCEPT, firmed to HARD at CLAIM (§7.2.2/§7.6.3 soft tenants are evict-eligible, firmed
 // CLAIMed denoise is hard-excluded). VRAMReservation handles are filled by the sibling
-// VRAMRegistry soft-mode integration; held here so firm/release are honored.
+// GpuLedger soft-mode integration; held here so firm/release are honored.
 struct ProvisionalPin {
     std::string job;
     int   home_gpu = -1;
@@ -165,7 +165,7 @@ public:
 
     ProvisionalPin install_pin(const std::string& job, int home_gpu) {
         ProvisionalPin pin; pin.job = job; pin.home_gpu = home_gpu; pin.firmed = false;
-        return pin;   // soft VRAM reservation wired via the VRAMRegistry soft-mode sibling
+        return pin;   // soft VRAM reservation wired via the GpuLedger soft-mode sibling
     }
 
 private:

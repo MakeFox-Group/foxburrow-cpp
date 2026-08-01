@@ -1760,7 +1760,7 @@ nlohmann::json build_gpus_json(Dispatcher& dispatcher,
         // component (unet/clip_l/clip_g/vae/…). foxburrow loads + evicts at the
         // COMPONENT level and VAE/CLIPs are shared across checkpoints, so the
         // bot scheduler keys UNet affinity on this rather than a single
-        // "checkpoint loaded" name. Straight from the VRAMRegistry entries
+        // "checkpoint loaded" name. Straight from the GpuLedger entries
         // (same source as loaded_models, at component granularity).
         nlohmann::json resident_components = nlohmann::json::array();
         for (const auto& r : wst.loaded_models) {
@@ -4277,7 +4277,7 @@ void handle_one_request(
 
             // /gpus → list of workers with status (JSON). loaded_models is an
             // array of {family, subkind, label, bytes, idle_s, pinned} drawn
-            // from the per-device VRAMRegistry — SDXL components, upscalers,
+            // from the per-device GpuLedger — SDXL components, upscalers,
             // taggers, bgremovers, override VAEs all show up here together.
             if (path_only == "/gpus") {
                 nlohmann::json arr = nlohmann::json::array();
@@ -4313,7 +4313,7 @@ void handle_one_request(
             }
 
             // /vram → deeper per-GPU view. For each worker, returns the
-            // VRAMRegistry's snapshot (sorted most-recently-used first) plus
+            // GpuLedger's snapshot (sorted most-recently-used first) plus
             // the full budget ledger. THIS IS THE ONLY READ PATH for the
             // numbers every residency decision is made from — the daemon has no
             // CLI entrypoints — so it reports the derivation, not just the

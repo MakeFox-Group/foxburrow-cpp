@@ -34,7 +34,7 @@ public:
     std::vector<std::filesystem::path> dirs() const;
 
     // Per-device pinning — pinned slots are marked non-evictable in the
-    // VRAMRegistry so the registry's LRU eviction never drops them.
+    // GpuLedger so the registry's LRU eviction never drops them.
     void pin_model(const std::string& name, torch::Device device);
     bool is_pinned(const std::string& name, torch::Device device) const;
 

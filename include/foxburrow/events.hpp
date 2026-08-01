@@ -331,7 +331,7 @@ struct StageCancelled {
     std::string job_id;
 };
 
-// VRAMRegistry residency lifecycle. Emitted when a model arrives in
+// GpuLedger residency lifecycle. Emitted when a model arrives in
 // or leaves a GPU's resident set. Drives the placement scorer's
 // residency-bonus calculation and the bot's models_available view.
 struct ModelLoaded {

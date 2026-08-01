@@ -163,7 +163,7 @@ LinearNF4Impl::LinearNF4Impl(NF4QuantState state, int64_t bias_dim, bool cache_d
     : cache_dequant_(cache_dequant), state_(std::move(state))
 {
     // Register buffers so torch::nn parameter/buffer walks discover them
-    // (VRAMRegistry sums bytes via the buffer iterator). In cached mode we
+    // (GpuLedger sums bytes via the buffer iterator). In cached mode we
     // register only `weight`; in fly mode we register the packed buffers.
     if (cache_dequant_) {
         weight_ = register_buffer("weight", torch::Tensor());
@@ -227,7 +227,7 @@ void LinearNF4Impl::load_from(SafetensorsFile& f,
     //   the member and then reassign the member to the loaded tensor. The
     //   buffer-dict slot still points at the (empty) ORIGINAL handle, so
     //   torch::nn::Module::buffers() walks won't surface the real bytes.
-    //   That's fine: VRAMRegistry for JoyCaption is fed by direct numel()
+    //   That's fine: GpuLedger for JoyCaption is fed by direct numel()
     //   accounting in joycaption.cpp, not the Module walk. Switching the
     //   API to set_data() would propagate via the shared TensorImpl, but
     //   only after we initialize the slot to a non-empty placeholder — not

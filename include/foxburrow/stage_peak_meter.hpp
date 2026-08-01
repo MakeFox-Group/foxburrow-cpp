@@ -22,7 +22,7 @@
 //   ...
 //
 // The meter is per-device because the allocator's stats are per-device; each
-// VRAMRegistry owns one. Probe objects pin to the meter's device for the
+// GpuLedger owns one. Probe objects pin to the meter's device for the
 // duration so the allocator queries land on the right card from any thread.
 
 #include <torch/torch.h>

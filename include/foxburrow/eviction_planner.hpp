@@ -1,12 +1,12 @@
 // eviction_planner — the two-tier eviction algorithm, extracted from
-// VRAMRegistry so it can be reused by the new `Gpu` / `Models` wiring
+// GpuLedger so it can be reused by the new `Gpu` / `Models` wiring
 // (per ARCHITECTURE.md §3, COMPONENTS.md §F).
 //
 // Pure policy, no I/O, no CUDA. Takes a flat list of `Candidate`s and
 // returns the IDs to evict. The caller is responsible for actually
 // running the per-entry unload hook + calling emptyCache.
 //
-// The algorithm is unchanged from VRAMRegistry's pre-Step-1.F
+// The algorithm is unchanged from GpuLedger's pre-Step-1.F
 // implementation: two-tier (stale → soft-active fallback) min-byte
 // subset selection with reload-cost tie-break. For ≤16 candidates per
 // tier the subset selection is exhaustively optimal; larger sets fall
@@ -23,7 +23,7 @@
 namespace foxburrow::eviction {
 
 // One entry in the eviction pool. The `id` is opaque to the planner —
-// the caller passes whatever lookup key it uses (VRAMRegistry passes
+// the caller passes whatever lookup key it uses (GpuLedger passes
 // its Token; the future Gpu/Models wiring will pass its own
 // residency-token).
 struct Candidate {
@@ -99,7 +99,7 @@ std::vector<std::uint64_t> pick_min_byte_subset(
     std::size_t need);
 
 // PCIe-Gen3-calibrated reload-time estimator. The same constants used
-// by VRAMRegistry's pre-Step-1.F estimate. ~10 GB/s effective +
+// by GpuLedger's pre-Step-1.F estimate. ~10 GB/s effective +
 // 25 ms fixed overhead.
 double estimate_reload_ms(std::size_t bytes);
 

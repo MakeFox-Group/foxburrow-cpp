@@ -11,7 +11,7 @@
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/tokenization.hpp"
 #include "foxburrow/vlm_model.hpp"
-#include "foxburrow/vram_ledger.hpp"   // forward-declares VRAMRegistry; Worker only
+#include "foxburrow/vram_ledger.hpp"   // forward-declares GpuLedger; Worker only
                                        // HOLDS a shared_ptr to it, which does not
                                        // need the complete type (the deleter is
                                        // type-erased at construction in the .cpp)
@@ -165,7 +165,7 @@ public:
 
     // Per-GPU status snapshot for the /gpus endpoint.
     struct WorkerStatus {
-        // One resident model entry — synthesised from the VRAMRegistry.
+        // One resident model entry — synthesised from the GpuLedger.
         struct Resident {
             std::string family;
             std::string subkind;
@@ -198,7 +198,7 @@ public:
         std::uint64_t jobs_completed = 0;
         // All resident models on this card — SDXL components, upscalers,
         // taggers, bgremovers, override VAEs. The Dispatcher fills this from
-        // the per-worker VRAMRegistry. Sorted most-recently-used first.
+        // the per-worker GpuLedger. Sorted most-recently-used first.
         std::vector<Resident> loaded_models;
         // Label of the checkpoint the GPU's current unit of work is on, "" when
         // idle (Gpu::active_model). The bot derives "this GPU is LOADING M" =
@@ -327,7 +327,7 @@ public:
     std::shared_ptr<const VLMModel> load_vlm_pooled(torch::Device device,
                                                     const std::string& model_name);
 
-    // vram_registry(int) is GONE. It handed callers a raw VRAMRegistry* out of
+    // vram_registry(int) is GONE. It handed callers a raw GpuLedger* out of
     // the Dispatcher, which is how /vram, /gpus, /taggers, /upscalers,
     // /bgremovers and main.cpp's ceiling arming all reached past Gpu into the
     // implementation. They go through Gpus::instance().lane(i).card() now, so
@@ -356,7 +356,7 @@ private:
         // per card, never one per lane (a per-lane ledger split-brains residency,
         // aliases tokens across lanes, and fences the shared allocator at 1/N).
         Worker(int idx, torch::Device d, GpuConfig g, Dispatcher* p,
-               std::shared_ptr<VRAMRegistry> reg)
+               std::shared_ptr<GpuLedger> reg)
             : index(idx), device(d), gpu(std::move(g)),
               vram(std::move(reg)), parent(p) {}
         int index;
@@ -367,13 +367,13 @@ private:
         // for what is resident on it. Owned by the Gpu; every split lane of the
         // same card borrows the same one, because they resolve through the same
         // Gpu rather than through a map that had to be keyed correctly.
-        std::shared_ptr<VRAMRegistry> vram;
+        std::shared_ptr<GpuLedger> vram;
 
         // Z-Image / Flux2 pipelines (single-instance per worker).
         std::unordered_map<ModelFamily, std::unique_ptr<Pipeline>> pipelines;
         ModelFamily current_family = ModelFamily::Unknown;
 
-        // SDXL pipelines, one per resident checkpoint. VRAMRegistry's
+        // SDXL pipelines, one per resident checkpoint. GpuLedger's
         // LRU eviction reclaims VRAM from old checkpoints.
         // INVARIANT: mutated ONLY on this worker's runner thread
         // (ensure_pipeline). Other threads must NOT touch this map.

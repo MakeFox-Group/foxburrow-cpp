@@ -1153,7 +1153,7 @@ int bake_module_inplace(
     std::size_t scratch = 0;
     std::size_t staged_since_release = 0;
     // The caller passes the flush threshold (how many f32 bytes of per-module bake staging may accumulate
-    // before the caching allocator is released), derived from the VRAMRegistry's honest available headroom
+    // before the caching allocator is released), derived from the GpuLedger's honest available headroom
     // so the bake never stages into VRAM a concurrent stage has reserved. 0 = fall back to a self-contained
     // cudaMemGetInfo free/2 (clamped 1..4 GiB) for callers without a ledger.
     std::size_t budget = staging_budget;

@@ -70,7 +70,7 @@ void BlockPrefetcher::configure(SafetensorsFile* file, KeyMapper mapper) {
 //     • D=3+: 0 incremental (CUDA caching allocator overhead beats variance
 //       smoothing; bench showed D=3 .. D=4 a slight LOSS vs D=2)
 //
-// eviction_cost(D) — uses VRAMRegistry::estimate_eviction to predict the
+// eviction_cost(D) — uses GpuLedger::estimate_eviction to predict the
 //   reload-ms cost of any models we'd have to displace from this GPU to
 //   make room for `(D-1) × block_bytes` of extra resident scratch beyond
 //   what's currently free. Honors pinned components (registry excludes

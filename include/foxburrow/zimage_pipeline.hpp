@@ -71,13 +71,13 @@ public:
     ledger::Token vae_token()    const;
 
     // Which Z-Image component a stage WANTS to keep resident for the
-    // duration of its run. Maps 1:1 onto the registered VRAMRegistry
+    // duration of its run. Maps 1:1 onto the registered GpuLedger
     // entries on the pipeline's device (subkinds qwen3 / s3_dit /
     // flux_vae).
     enum class Component { Qwen3, DiT, VAE };
 
     // Mirror of ComponentManager::ensure_vram_for_stage for Z-Image:
-    // tells the per-device VRAMRegistry to free `activation_bytes +
+    // tells the per-device GpuLedger to free `activation_bytes +
     // any unloaded component in `keep`` worth of room, using the
     // two-tier policy (hard_active = components in `keep` that are
     // loaded; soft_active = OTHER loaded Z-Image components, allowed

@@ -3,7 +3,7 @@
 #include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/gpu_ledger.hpp"
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -219,7 +219,7 @@ void Gpu::record_nuke() {
 
 Gpu::ForeignScope::ForeignScope(Gpu& g) {
     if (auto* reg = g.ledger())
-        inner_ = std::make_shared<VRAMRegistry::ForeignAuxScope>(reg);
+        inner_ = std::make_shared<GpuLedger::ForeignAuxScope>(reg);
 }
 
 Gpu::ForeignScope::~ForeignScope() = default;
@@ -261,15 +261,15 @@ std::size_t Gpu::pinned_workspace_bytes() const {
 // per PHYSICAL cuda_index, so "one ledger per card shared by all of its split
 // lanes" is now a property of the object graph instead of an invariant a global
 // table had to maintain. That is the 3c2c103 split-brain fix made structural.
-VRAMRegistry* Gpu::ledger() const {
+GpuLedger* Gpu::ledger() const {
     if (cuda_index_ < 0) return nullptr;
     std::call_once(ledger_once_, [this] {
-        ledger_ = std::make_shared<VRAMRegistry>(device());
+        ledger_ = std::make_shared<GpuLedger>(device());
     });
     return ledger_.get();
 }
 
-std::shared_ptr<VRAMRegistry> Gpu::ledger_handle() const {
+std::shared_ptr<GpuLedger> Gpu::ledger_handle() const {
     (void)ledger();          // force creation, then hand out the owner
     return ledger_;
 }

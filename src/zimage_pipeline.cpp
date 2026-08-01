@@ -201,7 +201,7 @@ struct ZImagePipeline::Impl {
     ledger::Token tok_vae = ledger::kInvalidToken;
 
     // Liveness guard for registry eviction hooks. The per-device
-    // VRAMRegistry stores our unload lambdas as std::function and invokes
+    // GpuLedger stores our unload lambdas as std::function and invokes
     // them OUTSIDE its lock (the hook re-takes that lock via forget()). A
     // cross-thread evictor (the pinned tagger on this device) can extract
     // a hook, release the registry lock, and call it AFTER this Impl was

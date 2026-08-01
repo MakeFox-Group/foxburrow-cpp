@@ -3,11 +3,11 @@
 // The VRAM ledger's VOCABULARY — the plain data types that describe what is
 // resident on a card, split out from the class that manipulates them.
 //
-// These lived inside VRAMRegistry, so every file that merely needed to NAME a
+// These lived inside GpuLedger, so every file that merely needed to NAME a
 // token or build an entry had to include vram_registry.hpp and take the whole
 // residency implementation with it. That is backwards: `Gpu` is the residency
-// abstraction now, and VRAMRegistry is the implementation behind it. A type
-// spelled `VRAMRegistry::Token` at 159 call sites keeps the implementation in
+// abstraction now, and GpuLedger is the implementation behind it. A type
+// spelled `GpuLedger::Token` at 159 call sites keeps the implementation in
 // the public vocabulary and makes the header impossible to stop including.
 //
 // Nothing here has behaviour. The class that acts on these types stays in
@@ -111,7 +111,7 @@ enum class BudgetState : std::uint8_t { Unset, Unlimited, Value };
 
 namespace foxburrow {
 
-class VRAMRegistry;   // the implementation; only release() below needs it complete
+class GpuLedger;   // the implementation; only release() below needs it complete
 
 // RAII admission reservation — `Gpu::Hold`, and that is the spelling to prefer
 // at call sites.
@@ -130,7 +130,7 @@ class VRAMRegistry;   // the implementation; only release() below needs it compl
 class VRAMReservation {
 public:
     VRAMReservation() = default;
-    VRAMReservation(VRAMRegistry* reg, std::size_t bytes)
+    VRAMReservation(GpuLedger* reg, std::size_t bytes)
         : reg_(reg), bytes_(bytes) {}
     VRAMReservation(VRAMReservation&& o) noexcept
         : reg_(o.reg_), bytes_(o.bytes_), pins_(std::move(o.pins_)) { o.reg_ = nullptr; o.bytes_ = 0; }
@@ -152,8 +152,8 @@ public:
     void hold_pin(std::uint64_t token) { if (token != 0) pins_.push_back(token); }
 
 private:
-    void release();   // defined in vram_registry.cpp (needs full VRAMRegistry)
-    VRAMRegistry* reg_ = nullptr;
+    void release();   // defined in vram_registry.cpp (needs full GpuLedger)
+    GpuLedger* reg_ = nullptr;
     std::size_t   bytes_ = 0;
     std::vector<std::uint64_t> pins_;
 };

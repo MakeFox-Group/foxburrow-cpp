@@ -33,7 +33,7 @@ class  QwenImageVAEImpl;  struct QwenImageVAE;
 //   text_encoder → Qwen3-0.6B safetensors           (prefix model.)
 //
 // NOTE (vs ZImagePipeline): this is a RESIDENT-LOAD pipeline — it does NOT use
-// the VRAMRegistry / BlockPrefetcher streaming / ComponentManager machinery.
+// the GpuLedger / BlockPrefetcher streaming / ComponentManager machinery.
 // The full stack is only ~5.5 GB, so all three components load resident. LoRA,
 // variation-seed slerp, img2img and hires are NOT implemented (TODO). See .cpp.
 class AnimaPipeline : public Pipeline {

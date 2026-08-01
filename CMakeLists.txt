@@ -234,7 +234,7 @@ add_library(foxburrow_core STATIC
     src/upscale_op.cpp
     src/sdxl_components.cpp
     src/vae_cache.cpp
-    src/vram_registry.cpp
+    src/gpu_ledger.cpp
     src/config.cpp
     src/png_writer.cpp
     src/pth_loader.cpp

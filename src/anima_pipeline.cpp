@@ -1,7 +1,7 @@
 // anima_pipeline.cpp — production pipeline for the Anima (Cosmos-Predict2-2B) family.
 //
 // Mirrors ZImagePipeline's stage structure, but:
-//   * RESIDENT load (no VRAMRegistry / BlockPrefetcher / ComponentManager) — the
+//   * RESIDENT load (no GpuLedger / BlockPrefetcher / ComponentManager) — the
 //     whole stack is ~5.5 GB (DiT 3.9 + Qwen 1.1 + VAE 0.25), so all three
 //     components stay resident on the pipeline's device.
 //   * Classifier-free guidance: the text-encode stage carries BOTH pos and neg
@@ -325,7 +325,7 @@ static void materialize_anima_dit_from_weights(AnimaDiT& m, const Weights& w,
     if (dev.is_cuda()) { c10::cuda::CUDAGuard g(dev); torch::cuda::synchronize(dev.index()); }
 }
 
-// Content-addressed, VRAMRegistry-registered GPU caches — the SAME tier SDXL uses
+// Content-addressed, GpuLedger-registered GPU caches — the SAME tier SDXL uses
 // for CLIP (ComponentModuleCache). Each anima checkpoint's DiT is unique content →
 // its own entry; the Qwen3-0.6B text encoder reuses the shared qwen_module_cache()
 // (a byte-identical Qwen file across models resolves to ONE refcounted GPU copy).

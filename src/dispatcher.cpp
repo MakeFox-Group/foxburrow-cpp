@@ -785,7 +785,7 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
             // operational signal the API actually needs.
         }
 
-        // VRAMRegistry snapshot — sorted most-recently-used first.
+        // GpuLedger snapshot — sorted most-recently-used first.
         if (card_for_device(w->device).has_ledger()) {
             auto snap = card_for_device(w->device).residency_snapshot();
             s.loaded_models.reserve(snap.size());
@@ -868,7 +868,7 @@ void persist_payloads(ModelRegistry& reg, const std::filesystem::path& path,
 
 // Lazily get-or-create the pipeline for `family` on this worker. For SDXL,
 // pipelines are per-checkpoint (multi-residency); ZImage stays single-
-// instance per worker for now. The VRAMRegistry coordinates eviction across
+// instance per worker for now. The GpuLedger coordinates eviction across
 // all per-checkpoint SDXL pipelines plus the aux caches.
 template <typename WorkerT>
 Pipeline* ensure_pipeline(WorkerT* w,
@@ -900,7 +900,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
     // Cross-family pipeline eviction (regardless of which branch
     // below handles the new family). ZImage + Flux2 Pipeline objects
     // retain internal tensor state (block prefetcher buffers, Qwen3
-    // weights, S3-DiT cache, …) that VRAMRegistry doesn't see — those
+    // weights, S3-DiT cache, …) that GpuLedger doesn't see — those
     // orphans starve the new family even when the registry says
     // "545 MiB resident" and cudaMemGetInfo says "9 GiB free."
     if (w->current_family != ModelFamily::Unknown
@@ -1188,7 +1188,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
 
     // Cross-family pipeline eviction. ZImage + Flux2 Pipeline objects
     // hold internal tensor state (block prefetcher buffers, Qwen3
-    // weights, S3-DiT cache, …) that VRAMRegistry doesn't see — they
+    // weights, S3-DiT cache, …) that GpuLedger doesn't see — they
     // live as raw torch::nn::Module members of the Pipeline. When the
     // FAMILY CHANGES (e.g. Z-Image → SDXL on the same card) and the
     // current free VRAM is below a comfortable margin, those orphan
@@ -1946,7 +1946,7 @@ std::size_t Dispatcher::max_concurrent(std::string_view kind) const {
     // endpoint that calls the tagger directly, in parallel with whatever
     // the runner is doing on that GPU. The carved-out `pinned_workspace_
     // bytes` reservation (set at eager-load via
-    // VRAMRegistry::reserve_pinned_workspace) guarantees space for the
+    // GpuLedger::reserve_pinned_workspace) guarantees space for the
     // forward without competing with the generate path. So tag's max is
     // just "how many workers have a tagger model loaded" — runner busy
     // state is irrelevant.
@@ -2050,7 +2050,7 @@ std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) co
 
 // (Dispatcher::unet_resident_anywhere was removed here: its only caller was the
 // HTTP submit path's resident/cold lane gate, which the pull/claim redesign deleted.
-// It walked every healthy card's VRAMRegistry snapshot on each submit and the result
+// It walked every healthy card's GpuLedger snapshot on each submit and the result
 // was discarded. lane_overprovision_budget below is unaffected — the /capacity JSON
 // passes its `resident` flag as a literal to report ovp_resident/ovp_cold.)
 

@@ -871,7 +871,7 @@ int main(int argc, char** argv) {
     }
 
     // Initialize the PyTorch caching allocator for ALL visible devices now.
-    // The per-device VRAMRegistry's set_ceiling() calls
+    // The per-device GpuLedger's set_ceiling() calls
     // CUDACachingAllocator::setMemoryFraction() to fence the pool at the budget;
     // that throws "Allocator not initialized for device" if nothing has yet
     // allocated a tensor on the device (the allocator is lazy-initialised on
@@ -1202,7 +1202,7 @@ int main(int argc, char** argv) {
     foxburrow::DemandTracker::instance().attach(bus);
 
     foxburrow::WorkQueue::instance().attach(bus);
-    // Wire every VRAMRegistry to publish ModelLoaded / ModelEvicted on
+    // Wire every GpuLedger to publish ModelLoaded / ModelEvicted on
     // residency transitions (ARCHITECTURE.md §1.9).
     foxburrow::set_vram_event_bus(&bus);
     // One residency policy: proactive defrag threshold, the teardown-escalation

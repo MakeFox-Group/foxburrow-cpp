@@ -11,7 +11,7 @@
 // on one device.
 //
 // That is not hypothetical. It is the defect class 3c2c103 had to fix one site
-// at a time: N VRAMRegistry objects installed under one device key (split-brain
+// at a time: N GpuLedger objects installed under one device key (split-brain
 // residency, aliased tokens, the shared allocator fenced at 1/N of the card),
 // 23 dispatcher sites subscripting the lane vector with a physical ordinal,
 // by_uuid resolving to lane 0, a pipeline dropped on the wrong lane. And one

@@ -2,7 +2,7 @@
 
 // foxburrow::Flux2Pipeline — production wrapper around the standalone
 // test_flux2 logic. Mirrors ZImagePipeline's shape (multi-file Bundle,
-// per-component lazy load + VRAMRegistry residency, ensure_vram_for_stage)
+// per-component lazy load + GpuLedger residency, ensure_vram_for_stage)
 // so the stage scheduler can drive it through the same DAG patterns SDXL
 // and Z-Image use.
 
@@ -73,7 +73,7 @@ public:
     ledger::Token vae_token()    const;
 
     // Which Flux2 component a stage wants resident for the duration of
-    // its run. Maps 1:1 to VRAMRegistry entries on the pipeline's device
+    // its run. Maps 1:1 to GpuLedger entries on the pipeline's device
     // (content-addressed-cache subkinds qwen3 / flux2_dit / vae).
     enum class Component { Qwen3, DiT, VAE };
 

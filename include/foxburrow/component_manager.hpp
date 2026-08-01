@@ -65,11 +65,11 @@ std::size_t sdxl_component_bytes_on_device(
 // UNet, VAE). Multiple ComponentManagers can co-exist on the same device —
 // the Worker holds a map keyed by checkpoint name so different checkpoints'
 // components can co-reside in VRAM when memory allows. All eviction is
-// delegated to the per-device VRAMRegistry.
+// delegated to the per-device GpuLedger.
 //
 // Threading: one ComponentManager is touched only by its owning worker
 // thread for the lifecycle methods (set_checkpoint, get_*, unload_*). The
-// VRAMRegistry coordinates cross-checkpoint and cross-cache eviction; its
+// GpuLedger coordinates cross-checkpoint and cross-cache eviction; its
 // unload hooks may invoke unload_* on this manager from the registry's
 // thread of choice. Those hooks acquire no locks of their own — they
 // simply drop the torch::nn module to release VRAM.
@@ -164,7 +164,7 @@ public:
     AutoencoderKL  get_vae();
 
     // Destroy the module (releases VRAM). Idempotent. Unregisters from the
-    // VRAMRegistry. Also called by the registry's eviction hook.
+    // GpuLedger. Also called by the registry's eviction hook.
     // Drop THIS manager's handles on the text encoders WITHOUT asking the cache
     // to drop the modules. The distinction is the whole fix.
     //
@@ -201,7 +201,7 @@ public:
     // ---- At-output LoRA residency (EXPECTATIONS §3) -----------------------
     // LoRAs are applied at-output (foxburrow::apply_lora pushes low-rank
     // factors onto each LinearImpl) so the base weights stay pristine. The
-    // factors are tracked as ONE separate VRAMRegistry entry (family="lora")
+    // factors are tracked as ONE separate GpuLedger entry (family="lora")
     // with a shorter-TTL evict_priority, so under pressure they are evicted
     // before the checkpoint/UNet they decorate, and switching LoRA sets needs
     // no checkpoint reload.
@@ -278,7 +278,7 @@ public:
     bool has_clip_l() const { return clip_l_loaded_; }
     bool has_clip_g() const { return clip_g_loaded_; }
     bool has_unet()   const { return unet_loaded_; }
-    // VAE residency is tracked by the global VAECache + VRAMRegistry, not
+    // VAE residency is tracked by the global VAECache + GpuLedger, not
     // by this CM. has_vae() reflects whether we've SEEN a load through
     // this CM (i.e. tok_vae_ was last assigned to a still-valid token).
     bool has_vae()    const { return tok_vae_ != ledger::kInvalidToken; }
@@ -289,7 +289,7 @@ public:
     void set_cudnn_workspace_bytes(std::size_t bytes) { cudnn_workspace_bytes_ = bytes; }
     std::size_t cudnn_workspace_bytes() const { return cudnn_workspace_bytes_; }
 
-    // Per-component VRAMRegistry tokens — exposed so callers can build the
+    // Per-component GpuLedger tokens — exposed so callers can build the
     // "active" set for OOM-recovery / ensure_vram_for_stage. 0 means
     // "component not loaded / not registered".
     ledger::Token token_clip_l() const { return tok_clip_l_; }
@@ -350,7 +350,7 @@ private:
     // through Gpus (the owner). One fewer pointer to keep in step with the
     // ledger's lifetime.
     // Liveness guard for registry eviction hooks (same fix as
-    // ZImagePipeline::Impl). The per-device VRAMRegistry stores our unload
+    // ZImagePipeline::Impl). The per-device GpuLedger stores our unload
     // hooks as std::function and invokes them OUTSIDE its lock; a
     // cross-thread evictor (the pinned tagger on this device) can extract a
     // hook, release the lock, then call it AFTER this ComponentManager is

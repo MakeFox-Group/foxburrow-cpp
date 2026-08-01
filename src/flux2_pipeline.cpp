@@ -1,7 +1,7 @@
 // Flux2Pipeline — production wrapper for FLUX.2-klein text-to-image.
 //
 // Mirrors ZImagePipeline's shape: a bundle of 3 SafetensorsFile shared_ptrs
-// (DiT + VAE + text encoder), lazy per-component load with VRAMRegistry
+// (DiT + VAE + text encoder), lazy per-component load with GpuLedger
 // residency, and a generate() that runs the same DAG-ready stages used
 // from flux2_stages.cpp.
 
@@ -152,7 +152,7 @@ struct Flux2Pipeline::Impl {
     int dit_prefetch_depth = 0;
 
     // Liveness guard for registry eviction hooks — identical rationale to
-    // ZImagePipeline::Impl. The per-device VRAMRegistry stores our unload
+    // ZImagePipeline::Impl. The per-device GpuLedger stores our unload
     // lambdas and invokes them OUTSIDE its lock; a cross-thread evictor can
     // extract a hook and call it AFTER this Impl was destroyed on a family
     // switch (dispatcher erases the pipeline), reading a freed `device` —

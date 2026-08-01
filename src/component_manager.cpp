@@ -258,7 +258,7 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
 // this was left behind with ZERO call sites. Because it is a template member,
 // its body was never instantiated and therefore never type-checked — which hid
 // the fact that its `with_oom_recovery(device_, *registry_, ...)` call passes a
-// VRAMRegistry& to a parameter that became `Gpu&` during the ledger funnel. Any
+// GpuLedger& to a parameter that became `Gpu&` during the ledger funnel. Any
 // future edit that called it would have hit a confusing type error in code it
 // did not write.
 //
@@ -400,7 +400,7 @@ AutoencoderKL ComponentManager::get_vae() {
     // Delegated to the global VAECache. Two flavors share the same cache:
     //   override → keyed by SafetensorsFile*, qualifier=""
     //   embedded → keyed by &SDXLCheckpoint::vae (Weights*), qualifier="embedded"
-    // The cache handles VRAMRegistry registration + measurement; pinning
+    // The cache handles GpuLedger registration + measurement; pinning
     // the source (SafetensorsFile or SDXLCheckpoint shared_ptr) is held in
     // the entry so the VAE stays valid even if the upstream cache evicts
     // the checkpoint while this VAE is still resident.

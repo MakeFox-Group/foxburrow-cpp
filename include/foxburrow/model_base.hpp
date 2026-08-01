@@ -7,7 +7,7 @@
 // and DeviceModuleCache for device modules (near-line-for-line twins of each
 // other), plus VAECache/UpscalerCache/TaggerCache/BgremoverCache layered on top.
 // Each keeps its own budget, its own LRU, its own single-flight latch and its own
-// VRAMRegistry token, and none of them can see the others. That is why the same
+// GpuLedger token, and none of them can see the others. That is why the same
 // 161 MiB VAE file can be resident under forty different labels at once.
 //
 // The split here is the one that was missing:
@@ -80,7 +80,7 @@ public:
     // A streamed model's resident footprint moves as its prefetch window does.
     void set_working_set(std::size_t bytes) noexcept { bytes_ = bytes; }
 
-    // Per-card residency identity. Today that is the VRAMRegistry token, which
+    // Per-card residency identity. Today that is the GpuLedger token, which
     // is what every "keep this alive across my forward" call site already
     // speaks. It lives on the COPY rather than the master because residency is
     // per-card -- the same master on two cards has two of them.

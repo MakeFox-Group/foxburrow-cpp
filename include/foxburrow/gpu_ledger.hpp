@@ -1,6 +1,6 @@
 #pragma once
 
-// VRAMRegistry — per-device source of truth for GPU-resident state.
+// GpuLedger — per-device source of truth for GPU-resident state.
 //
 // Every cache that can hold weights on a CUDA device (SDXL ComponentManager,
 // UpscalerCache, TaggerCache, BgremoverCache, override VAE files held in
@@ -49,7 +49,7 @@
 
 namespace foxburrow {
 
-class VRAMRegistry;
+class GpuLedger;
 
 // RAII handle for a transient VRAM reservation — the activation / cuDNN
 // workspace bytes an in-flight stage is about to allocate. While alive it
@@ -67,23 +67,23 @@ class VRAMRegistry;
 // implementation for one RAII type. `release()` is still defined in
 // vram_registry.cpp, where the full class is available.
 
-class VRAMRegistry {
+class GpuLedger {
 public:
     // The ledger vocabulary this class operates on. It is DEFINED in
     // vram_ledger.hpp, not here, so a caller that merely needs to name a token
     // or build an entry does not have to include the whole residency
     // implementation. These aliases exist because the class implementation
     // spells them unqualified throughout; they are not a compatibility path for
-    // callers, and they disappear when VRAMRegistry folds into Gpu.
+    // callers, and they disappear when GpuLedger folds into Gpu.
     using Token            = ledger::Token;
     static constexpr Token kInvalidToken = ledger::kInvalidToken;
     using Entry            = ledger::Entry;
     using EntrySnapshot    = ledger::EntrySnapshot;
 
-    explicit VRAMRegistry(torch::Device device);
+    explicit GpuLedger(torch::Device device);
 
-    VRAMRegistry(const VRAMRegistry&) = delete;
-    VRAMRegistry& operator=(const VRAMRegistry&) = delete;
+    GpuLedger(const GpuLedger&) = delete;
+    GpuLedger& operator=(const GpuLedger&) = delete;
 
     torch::Device device() const { return device_; }
 
@@ -261,7 +261,7 @@ public:
     // concurrent teardown can neither start under it nor miss it.
     class ForeignAuxScope {
     public:
-        explicit ForeignAuxScope(VRAMRegistry* reg)
+        explicit ForeignAuxScope(GpuLedger* reg)
             : reg_(reg),
               lk_(reg ? std::shared_lock<std::shared_mutex>(reg->frag_quiesce_mu_)
                       : std::shared_lock<std::shared_mutex>()) {
@@ -273,7 +273,7 @@ public:
         ForeignAuxScope(const ForeignAuxScope&) = delete;
         ForeignAuxScope& operator=(const ForeignAuxScope&) = delete;
     private:
-        VRAMRegistry* reg_ = nullptr;
+        GpuLedger* reg_ = nullptr;
         std::shared_lock<std::shared_mutex> lk_;
     };
 

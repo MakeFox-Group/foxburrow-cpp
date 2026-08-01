@@ -8,10 +8,10 @@
 //     checkpoint.
 //   • Cross-GPU VAE handoff is trivial — request the VAE on any target
 //     device and the cache loads it there if not already resident.
-//   • VRAMRegistry sees every loaded VAE as a first-class entry with
+//   • GpuLedger sees every loaded VAE as a first-class entry with
 //     measured bytes, last_used, access_count, score.
 //
-// Every load registers with the per-device VRAMRegistry (looked up via the
+// Every load registers with the per-device GpuLedger (looked up via the
 // global table) so the registry's LRU eviction can drop the VAE when
 // memory pressure rises. The unload hook clears the cache entry.
 

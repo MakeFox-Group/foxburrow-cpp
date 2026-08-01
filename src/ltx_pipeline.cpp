@@ -782,11 +782,22 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             /*family=*/"ltx", resident_floor);
         dit_ = loaded.model;
         dit_token_ = loaded.token;
+        // Shared-copy guard for the streamed forward, exactly as Z-Image and
+        // Flux2 keep. The LTX DiT is a per-CARD ComponentStore copy whose
+        // forward re-seats block parameters in place, so two lanes forwarding it
+        // concurrently corrupt each other's weights — this family simply never
+        // captured the guard the store hands out.
+        dit_mu_ = loaded.mu;
         dit_lora_key_ = key;
     }
     return dit_;
 }
-void LtxPipeline::unload_dit() { dit_token_ = ledger::kInvalidToken; dit_ = LtxDiT{nullptr}; dit_lora_key_.clear(); }
+void LtxPipeline::unload_dit() {
+    dit_token_ = ledger::kInvalidToken; dit_ = LtxDiT{nullptr}; dit_lora_key_.clear();
+    // Drop the guard WITH the handle. Keeping a stale mutex would mean the next
+    // load_dit on a different payload locks an object this pipeline no longer holds.
+    dit_mu_.reset();
+}
 bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
 LtxLatentUpsampler& LtxPipeline::load_ups() {
@@ -1009,6 +1020,11 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     // Single pass at the target resolution.
     {
         auto& dit = load_dit(req);
+        // EXCLUSIVE for the whole sampling block, covering both forward() and
+        // forward_av_graphed(). Taken AFTER load_dit so its eviction and
+        // ltx_ensure_vram work is not serialised under the lock.
+        std::unique_lock<std::shared_mutex> dit_stream_lk;
+        if (dit_mu_) dit_stream_lk = std::unique_lock<std::shared_mutex>(*dit_mu_);
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they
         // reach LTX regardless and a bare randn dropped them silently. At

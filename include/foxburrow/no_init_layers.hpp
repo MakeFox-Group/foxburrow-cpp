@@ -25,6 +25,7 @@
 #include "foxburrow/fp8_native.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
+#include <atomic>
 #include <torch/torch.h>
 
 #include <cstdint>
@@ -166,7 +167,8 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     //  • STEADY state: quantize with the FROZEN RAM scale in a single bf16→fp8 pass (no amax,
     //    no fp32 intermediate) — this is what makes fp8 a win instead of a loss. The scale's
     //    source of truth is act_scale_host_ (RAM, survives GPU eviction of this layer);
-    //    act_scale_dev_ is a per-device scalar CACHE rebuilt from it on demand.
+    //    the device-side scalar is rebuilt on the CURRENT stream each call (it used
+    //    to be cached on the module, which two lanes raced — see act_scale_host_).
     torch::Tensor fp8_forward(const torch::Tensor& input) {
         const int64_t K = input.size(-1);
         auto sizes = input.sizes().vec();
@@ -189,21 +191,34 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             x_fp8 = (x / x_scale)
                         .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
                         .to(torch::kFloat8_e4m3fn);
-        } else if (fp8_calibrating_) {
+        } else if (load_calibrating_()) {
             auto amax = x.abs().amax().to(torch::kFloat32);          // scalar reduction (calib only)
             float s = amax.item<float>() / static_cast<float>(foxburrow::fp8::kE4M3Max);
             if (!(s > 0.0f)) s = 1.0f;
-            if (s > act_scale_host_) act_scale_host_ = s;            // record RAM max
+            record_act_scale_max_(s);   // CAS-max: two lanes both RMW this
             x_scale = torch::full({1}, s, torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
             x_fp8 = (x.to(torch::kFloat32) / x_scale)
                         .clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
                         .to(torch::kFloat8_e4m3fn);
         } else {
-            if (!act_scale_dev_.defined() || act_scale_dev_.device() != x.device())
-                act_scale_dev_ = torch::full({1}, act_scale_host_,
-                    torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
-            x_scale = act_scale_dev_;
-            const float inv = act_scale_host_ > 0.0f ? 1.0f / act_scale_host_ : 1.0f;
+            // Built on the CURRENT stream every call, NOT cached on the module.
+            //
+            // This module is a SHARED per-card copy: with parallel_stages > 1
+            // two lanes forward it concurrently on different streams. A cached
+            // device tensor is written by whichever lane found it undefined and
+            // read by the other with no ordering between their streams — the
+            // peer can consume it before the fill kernel has run, and the
+            // `defined() || device()` test is itself a data race on a plain
+            // Tensor member. The same hazard s3_dit's RoPE tables and umT5's
+            // bucket cache were re-keyed by stream to avoid.
+            //
+            // The cache bought nothing worth that: it is a 4-byte
+            // caching-allocator allocation plus one fill launch, against a
+            // millisecond-scale GEMM on the very next line.
+            const float host_scale = load_act_scale_();
+            x_scale = torch::full({1}, host_scale,
+                torch::TensorOptions().dtype(torch::kFloat32).device(x.device()));
+            const float inv = host_scale > 0.0f ? 1.0f / host_scale : 1.0f;
             x_fp8 = x.mul(inv).clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
                         .to(torch::kFloat8_e4m3fn);                  // single bf16 pass → fp8
         }
@@ -232,16 +247,38 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         weight_scale = torch::full({1}, scale, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
         weight_scale_host = static_cast<float>(scale);
         fp8_gemm_ = true;
-        fp8_calibrating_ = (act_scale_host_ <= 0.0f);   // skip calibration if a scale was preloaded
+        set_calibrating_(load_act_scale_() <= 0.0f);
         weight.set_data(torch::empty({0}, torch::TensorOptions().dtype(weight.scalar_type()).device(dev)));
     }
     // Apply a persisted (RAM) activation scale — skips calibration on an evicted+reloaded DiT.
-    void set_fp8_act_scale(float s) { act_scale_host_ = s; fp8_calibrating_ = false; act_scale_dev_ = torch::Tensor(); }
+    void set_fp8_act_scale(float s) {
+        std::atomic_ref<float>(act_scale_host_).store(s, std::memory_order_relaxed);
+        set_calibrating_(false);
+    }
     // Freeze the recorded calibration scale (end of the first gen). Returns the RAM scale.
-    float finalize_fp8_calibration() { fp8_calibrating_ = false; act_scale_dev_ = torch::Tensor(); return act_scale_host_; }
+    float finalize_fp8_calibration() { set_calibrating_(false); return load_act_scale_(); }
     bool  is_fp8()        const { return fp8_gemm_; }
-    bool  fp8_calibrating() const { return fp8_calibrating_; }
-    float fp8_act_scale() const { return act_scale_host_; }
+    bool  fp8_calibrating() const { return load_calibrating_(); }
+    float fp8_act_scale() const { return load_act_scale_(); }
+
+    // Atomic access to the two calibration members. std::atomic_ref rather than
+    // std::atomic members because this is a torch::nn::Cloneable, which needs
+    // the impl copy-constructible and copy-assignable; atomic_ref gives the same
+    // guarantee on a plain member that stays trivially copyable.
+    float load_act_scale_() const {
+        return std::atomic_ref<const float>(act_scale_host_).load(std::memory_order_relaxed);
+    }
+    bool load_calibrating_() const {
+        return std::atomic_ref<const bool>(fp8_calibrating_).load(std::memory_order_relaxed);
+    }
+    void set_calibrating_(bool v) {
+        std::atomic_ref<bool>(fp8_calibrating_).store(v, std::memory_order_relaxed);
+    }
+    void record_act_scale_max_(float s) {
+        std::atomic_ref<float> ref(act_scale_host_);
+        float cur = ref.load(std::memory_order_relaxed);
+        while (s > cur && !ref.compare_exchange_weak(cur, s, std::memory_order_relaxed)) {}
+    }
 
     // Enable the native fp8 GEMM for a weight that arrived ALREADY quantised
     // (E4M3 + per-tensor scale straight out of the checkpoint). Selects the
@@ -263,10 +300,25 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
 
     bool  nvfp4_gemm_      = false;   // native NVFP4 GEMM path (set by use_nvfp4)
     bool  fp8_gemm_        = false;   // native fp8 GEMM path (set by quantize_to_fp8)
+    // Accessed through std::atomic_ref (see the helpers above), NOT declared
+    // std::atomic: this module is a torch::nn::Cloneable, which requires the
+    // impl to stay copy-constructible and copy-assignable, and std::atomic is
+    // neither. atomic_ref gives the same guarantees on a plain, trivially
+    // copyable member.
+    //
+    // They need to be atomic because this module is a SHARED per-card copy that
+    // two lanes can forward concurrently under parallel_stages > 1: the
+    // calibration path read-compare-writes the scale and finalize flips the flag
+    // while a peer may be reading it. Relaxed ordering is enough — these guard
+    // no other memory, they ARE the value, and a lost calibration sample only
+    // means a slightly smaller recorded max.
     bool  fp8_calibrating_ = false;   // first-gen dynamic-scale calibration in progress
     bool  fp8_dynamic_     = false;   // per-call device-side activation scale
-    float act_scale_host_  = 0.0f;    // RAM source of truth for the activation scale (eviction-safe)
-    torch::Tensor act_scale_dev_;     // per-device scalar CACHE of act_scale_host_ (rebuilt on demand)
+    float act_scale_host_  = 0.0f;    // RAM source of truth (eviction-safe)
+    // (act_scale_dev_ DELETED — a device-side cache of the above, written by
+    //  whichever lane found it undefined and read by the other with no ordering
+    //  between their streams. It is now built on the current stream per call:
+    //  a 4-byte alloc plus one fill, against a millisecond-scale GEMM.)
     torch::Tensor weight;
     torch::Tensor bias;
     // Unregistered fp8 storage. Loader sets these via direct module

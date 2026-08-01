@@ -33,6 +33,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <vector>
 
 namespace foxburrow {
@@ -244,6 +245,12 @@ private:
     // The DiT is mutated by the at-output LoRA stack, so a LoRA'd DiT is a
     // DISTINCT residency identity — see the Wan decomposer's dit_label note.
     std::string    dit_lora_key_;
+    // Mutation guard for the SHARED per-card DiT copy. Its forward streams
+    // blocks in place, so it is exclusive-only — there is no read-only path to
+    // share, unlike the at-output LoRA case. Held from load_dit() to the end of
+    // sampling; reset in unload_dit() so a later load of a different payload
+    // cannot lock the copy this pipeline no longer holds.
+    std::shared_ptr<std::shared_mutex> dit_mu_;
     // Registry tokens: what makes this residency VISIBLE to the ledger, so it
     // can be evicted for another family and counted against admission.
     ledger::Token text_token_ = ledger::kInvalidToken;

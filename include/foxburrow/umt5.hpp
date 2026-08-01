@@ -71,7 +71,10 @@
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace foxburrow {
@@ -171,8 +174,25 @@ struct T5RelativeBiasImpl : torch::nn::Cloneable<T5RelativeBiasImpl> {
     bool    bidirectional_;
 
 private:
-    torch::Tensor bucket_cache_;       // [q_len, k_len] int64
-    int64_t cached_q_ = -1, cached_k_ = -1;
+    // (device, stream, q_len, k_len) -> [q_len, k_len] int64 buckets.
+    //
+    // Keyed by STREAM, and mutex-guarded, because this module is a SHARED
+    // per-card copy: under parallel_stages > 1 two lanes forward it at once on
+    // different streams. The previous plain `bucket_cache_` tensor plus
+    // `cached_q_/cached_k_` ints were a data race on the handle and a
+    // cross-stream hazard on the contents — a peer lane could consume buckets
+    // whose building kernels had not run on its stream. Same shape as the RoPE
+    // caches in dit_common.cpp and s3_dit.cpp.
+    // Held behind a shared_ptr because this is a torch::nn::Cloneable, which
+    // needs the impl copy-constructible and copy-assignable — std::mutex is
+    // neither. A clone therefore SHARES the cache, which is correct: the key
+    // carries the device and stream, so entries can never be misapplied.
+    using BucketKey = std::tuple<std::int8_t, std::int64_t, int64_t, int64_t>;
+    struct BucketCache {
+        std::mutex mu;
+        std::map<BucketKey, torch::Tensor> map;
+    };
+    std::shared_ptr<BucketCache> buckets_ = std::make_shared<BucketCache>();
 };
 TORCH_MODULE(T5RelativeBias);
 

@@ -148,6 +148,10 @@ struct Flux2Pipeline::Impl {
     // "one-task-per-GPU" justification above the cache is enforced per LANE,
     // not per card.
     std::shared_ptr<std::shared_mutex> dit_mu;
+    // The Qwen3-8B encoder needs the same guard as the DiT: shared per-card
+    // copy, in-place block streaming, module-resident RoPE cache. Missed when
+    // the DiT got its lock.
+    std::shared_ptr<std::shared_mutex> qwen_mu;
     Flux2VAE         vae{nullptr};
     bool             vae_loaded = false;
     ledger::Token tok_vae = ledger::kInvalidToken;
@@ -315,6 +319,7 @@ struct Flux2Pipeline::Impl {
             /*family=*/"flux2");
         qwen        = loaded.model;
         tok_qwen    = loaded.token;
+        qwen_mu     = loaded.mu;   // shared-copy guard for the streamed encode
         qwen_loaded = true;
         return qwen;
     }
@@ -502,6 +507,11 @@ struct Flux2Pipeline::Impl {
             .reshape({1, kMaxLength}).to(device);
 
         load_qwen();
+        // Exclusive for the streamed encode — this is the MONOLITHIC generate()
+        // path, which is just as exposed as the stage path below it and is easy
+        // to miss because the two encode the same thing in different places.
+        std::unique_lock<std::shared_mutex> qwen_lk;
+        if (qwen_mu) qwen_lk = std::unique_lock<std::shared_mutex>(*qwen_mu);
         auto ctx = qwen->encode_concat_layers(input_ids,
             {kQwenLayer1, kQwenLayer2, kQwenLayer3});
 
@@ -628,6 +638,8 @@ torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateParams& req)
         torch::TensorOptions().dtype(torch::kInt64))
         .reshape({1, kMaxLength}).to(device);
     impl_->load_qwen();
+    std::unique_lock<std::shared_mutex> qwen_lk;
+    if (impl_->qwen_mu) qwen_lk = std::unique_lock<std::shared_mutex>(*impl_->qwen_mu);
     auto out = impl_->qwen->encode_concat_layers(input_ids,
         {kQwenLayer1, kQwenLayer2, kQwenLayer3});
     // Release the shared Qwen3 handle. The hidden states are already computed,

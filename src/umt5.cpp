@@ -2,6 +2,7 @@
 
 #include "foxburrow/fp8_native.hpp"
 
+#include <c10/cuda/CUDAStream.h>   // bucket cache is keyed by stream (GPU-split)
 #include <spdlog/spdlog.h>
 
 #include <cmath>
@@ -100,21 +101,46 @@ torch::Tensor T5RelativeBiasImpl::relative_position_bucket(
 torch::Tensor T5RelativeBiasImpl::forward(int64_t q_len, int64_t k_len) {
     const auto device = weight.device();
 
-    if (!bucket_cache_.defined() || cached_q_ != q_len || cached_k_ != k_len ||
-        bucket_cache_.device() != device)
+    // Keyed by (device, STREAM, q_len, k_len) under a mutex — the same pattern
+    // dit_common and s3_dit already use for their RoPE tables, and for the same
+    // reason. This module is a SHARED per-card copy: with parallel_stages > 1
+    // two lanes forward it concurrently on different streams. The old plain
+    // members were both a data race on the tensor handle AND a cross-stream
+    // hazard — a peer could consume the cached buckets before the arange /
+    // bucket kernels that built them had run on the other lane's stream.
+    torch::Tensor buckets;
     {
-        auto opts = torch::TensorOptions().dtype(torch::kLong).device(device);
-        auto context_position = torch::arange(q_len, opts).unsqueeze(1);   // [Lq, 1]
-        auto memory_position  = torch::arange(k_len, opts).unsqueeze(0);   // [1, Lk]
-        auto relative_position = memory_position - context_position;       // [Lq, Lk]
-        bucket_cache_ = relative_position_bucket(relative_position, bidirectional_,
-                                                 num_buckets_, max_distance_);
-        cached_q_ = q_len;
-        cached_k_ = k_len;
+        const std::int64_t stream_key = device.is_cuda()
+            ? static_cast<std::int64_t>(c10::cuda::getCurrentCUDAStream(
+                  static_cast<c10::DeviceIndex>(device.index())).id())
+            : 0;
+        const BucketKey key{static_cast<std::int8_t>(device.index()),
+                            stream_key, q_len, k_len};
+        std::lock_guard<std::mutex> lk(buckets_->mu);
+        auto& cache = buckets_->map;
+        auto it = cache.find(key);
+        if (it == cache.end()) {
+            auto opts = torch::TensorOptions().dtype(torch::kLong).device(device);
+            auto context_position = torch::arange(q_len, opts).unsqueeze(1);   // [Lq, 1]
+            auto memory_position  = torch::arange(k_len, opts).unsqueeze(0);   // [1, Lk]
+            auto relative_position = memory_position - context_position;       // [Lq, Lk]
+            it = cache.emplace(key,
+                     relative_position_bucket(relative_position, bidirectional_,
+                                              num_buckets_, max_distance_)).first;
+            // Bounded: geometry-derived keys, so an unbounded map would grow
+            // with request diversity. A forward only ever needs the current
+            // (q_len, k_len) per stream.
+            if (cache.size() > 16) {
+                for (auto i = cache.begin(); i != cache.end(); ) {
+                    if (i != it) i = cache.erase(i); else ++i;
+                }
+            }
+        }
+        buckets = it->second;   // by-value handle; safe once the lock drops
     }
 
     // [Lq, Lk] → [Lq, Lk, H] → [1, H, Lq, Lk]
-    auto values = at::embedding(weight, bucket_cache_, /*padding_idx=*/-1,
+    auto values = at::embedding(weight, buckets, /*padding_idx=*/-1,
                                 /*scale_grad_by_freq=*/false, /*sparse=*/false);
     return values.permute({2, 0, 1}).unsqueeze(0).contiguous();
 }

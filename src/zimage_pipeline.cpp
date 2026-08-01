@@ -223,6 +223,11 @@ struct ZImagePipeline::Impl {
     // the premise is false — as this file already knows: the RoPE table cache was
     // fixed for exactly this configuration.
     std::shared_ptr<std::shared_mutex> dit_mu;
+    // The Qwen3 text encoder needs the SAME guard and for the same reasons: it
+    // is a shared per-card copy, it streams its blocks in place, and its RoPE
+    // cos/sin cache is written on the module during forward. It was overlooked
+    // when the DiT got its lock because the DiT is the obvious streamer.
+    std::shared_ptr<std::shared_mutex> qwen_mu;
     FluxAutoencoderKL vae{nullptr};
     bool             vae_loaded = false;
     ledger::Token tok_vae = ledger::kInvalidToken;
@@ -528,6 +533,11 @@ struct ZImagePipeline::Impl {
             /*family=*/"zimage");
         qwen        = loaded.model;
         tok_qwen    = loaded.token;
+        // Same reason the DiT keeps its guard: this Qwen3 copy is shared per
+        // CARD and STREAMS its blocks, re-seating parameters onto CPU tensors
+        // mid-forward, and build_freqs_ writes cached_cos_/cached_sin_ on the
+        // module itself. Two lanes forwarding it concurrently is the same race.
+        qwen_mu     = loaded.mu;
         qwen_loaded = true;
         return qwen;
     }
@@ -827,6 +837,12 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
 
     auto& qwen = impl_->load_qwen();
     auto t_enc0 = std::chrono::steady_clock::now();
+    // EXCLUSIVE across the whole encode — never shared. The streamed forward
+    // writes the module (block re-seating, RoPE cos/sin cache), so unlike the
+    // LoRA case there is no read-only path to share. Taken AFTER load_qwen() so
+    // the admission/eviction work inside it is not done under the lock.
+    std::unique_lock<std::shared_mutex> qwen_lk;
+    if (impl_->qwen_mu) qwen_lk = std::unique_lock<std::shared_mutex>(*impl_->qwen_mu);
     auto text_hidden = qwen->encode_penultimate(input_ids);  // [1, T, 2560]
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);

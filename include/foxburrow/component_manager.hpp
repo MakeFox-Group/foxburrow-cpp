@@ -123,6 +123,45 @@ public:
     CLIPLEncoder&  get_clip_l();
     CLIPGEncoder&  get_clip_g();
     SDXLUNet&      get_unet();
+
+    // ── GPU-split safety for at-output LoRA ──────────────────────────────
+    //
+    // The resident UNet is a SHARED content-keyed master: every lane on this
+    // card gets the same module. apply_lora() writes factors INTO it, so with
+    // parallel_stages > 1 two lanes running different stacks would overwrite
+    // each other -- silently, producing an image rendered with the wrong LoRA.
+    //
+    // A mutating caller holds the exclusive guard across the ENTIRE
+    // apply -> forward -> clear window (not just the apply, or the other lane
+    // reads half-applied weights mid-forward). A caller with no factors takes
+    // the shared guard, so the common no-LoRA path still runs lanes in
+    // parallel; LoRA is the rare case.
+    //
+    // Both modes are uncontended at parallel_stages = 1, so this costs nothing
+    // on the configuration prod actually runs today.
+    //
+    // Held for the WHOLE denoise, not just the apply: the factors stay in the
+    // weights until clear_loras, so a lock released after apply() would let the
+    // other lane read mutated weights mid-forward.
+    class UnetAccess {
+    public:
+        UnetAccess() = default;
+        UnetAccess(std::shared_mutex& m, bool mutates) {
+            if (mutates) ex_ = std::unique_lock<std::shared_mutex>(m);
+            else         sh_ = std::shared_lock<std::shared_mutex>(m);
+        }
+        UnetAccess(UnetAccess&&) noexcept = default;
+        UnetAccess& operator=(UnetAccess&&) noexcept = default;
+        UnetAccess(const UnetAccess&) = delete;
+        UnetAccess& operator=(const UnetAccess&) = delete;
+    private:
+        std::unique_lock<std::shared_mutex> ex_;
+        std::shared_lock<std::shared_mutex> sh_;
+    };
+    // `mutates` = this request applies at-output factors to the shared UNet.
+    // A GPU-resident bake does NOT mutate at-output (the stack is already
+    // merged into its own keyed master), so it takes the shared mode.
+    [[nodiscard]] UnetAccess access_unet(bool mutates);
     AutoencoderKL  get_vae();
 
     // Destroy the module (releases VRAM). Idempotent. Unregisters from the
@@ -342,6 +381,17 @@ private:
     CLIPLEncoder  clip_l_{nullptr};
     CLIPGEncoder  clip_g_{nullptr};
     SDXLUNet      unet_{nullptr};
+
+    // Mutation guards for the SHARED device copies these handles point into.
+    // Cached alongside the handle at resolve time (see get_unet / get_clip_*)
+    // so the LoRA window can lock without re-resolving through the store.
+    // Null until the component is loaded.
+    std::shared_ptr<std::shared_mutex> unet_mu_;
+    std::shared_ptr<std::shared_mutex> clip_l_mu_;
+    std::shared_ptr<std::shared_mutex> clip_g_mu_;
+    // Stand-in when a component is not loaded yet, so the lock_* helpers can
+    // always return an ENGAGED lock and callers need no null check.
+    mutable std::shared_mutex fallback_mu_;
 
     bool clip_l_loaded_ = false;
     bool clip_g_loaded_ = false;

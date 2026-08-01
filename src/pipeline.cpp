@@ -436,6 +436,20 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     GenerateParams req = req_in;  // local copy we may patch with auto-detected defaults
     const bool resume_mode = (resume_base_image != nullptr);
 
+    // GPU-SPLIT GUARD over the shared UNet device copy, held for this whole
+    // generate. The UNet is a content-keyed master, so every lane on this card
+    // gets the SAME module; at-output LoRA writes factors into it and they stay
+    // there until clear_loras. A guard released after apply() would let the
+    // other lane read mutated weights mid-forward, so it spans the call.
+    //
+    // A GPU-resident bake is NOT a mutation of a shared copy: the merged stack
+    // is its own keyed master (unet_content_key folds the bake sig in), so it
+    // takes the shared mode and two baked lanes still run concurrently.
+    // Uncontended at parallel_stages = 1, which is every card in prod today.
+    const bool unet_mutated_at_output =
+        !req.resolved_loras.empty() && !mgr.has_pending_bake();
+    auto unet_access = mgr.access_unet(unet_mutated_at_output);
+
     // Transient VRAM reservation held against the deterministic ledger for the
     // duration of whichever stage is currently running on this card. Each
     // stage boundary REASSIGNS it (move-assign releases the prior stage's hold,

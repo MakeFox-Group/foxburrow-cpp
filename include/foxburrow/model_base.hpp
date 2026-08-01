@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -95,6 +96,31 @@ public:
         return *static_cast<const M*>(module_.get());
     }
 
+    // MUTATION GUARD — what makes a shared device copy safe under GPU-split.
+    //
+    // At-output LoRA writes factors INTO the resident module (apply_lora ->
+    // forward -> clear_loras). With content-keyed masters the same DeviceCopy is
+    // handed to every lane on the card, so with parallel_stages > 1 two lanes
+    // running different stacks would write each other's weights: no crash, no
+    // log line, just an image rendered with the wrong LoRA. That is precisely
+    // why the plan calls at-output LoRA under GPU-split "real design work" and
+    // why it must not be keyed into the ContentKey (that would double the
+    // resident 5 GiB UNet per distinct stack, on 12 GiB cards).
+    //
+    // Serialize instead. A mutating caller takes this EXCLUSIVELY across the
+    // whole apply/forward/clear window; a caller running a plain forward with
+    // no factors takes it SHARED, so the common no-LoRA path still runs two
+    // lanes concurrently. LoRA is rare (see the plan's LoRA-rarity note), so the
+    // exclusive case is the uncommon one.
+    //
+    // Held by shared_ptr because DeviceCopy is moved into Model::copies_ and a
+    // mutex is not movable. One mutex per (master, card) — never per master, or
+    // two lanes on DIFFERENT cards would serialise against each other.
+    [[nodiscard]] std::shared_mutex& mutation_mu() const { return *mut_mu_; }
+    // Owning handle, for a caller that caches the guard alongside a module
+    // reference and must keep it valid if the copy is later replaced.
+    [[nodiscard]] std::shared_ptr<std::shared_mutex> mutation_mu_ptr() const { return mut_mu_; }
+
     // OWNING accessor, for callers that must outlive the DeviceCopy itself.
     // as() hands back a reference that dangles the moment an eviction drops the
     // copy; a caller running a long operation on the weights (a caption, which
@@ -106,6 +132,9 @@ public:
     }
 
 private:
+    // Never null: created with the copy so mutation_mu() is always valid, even
+    // on a default-constructed (invalid) DeviceCopy.
+    std::shared_ptr<std::shared_mutex> mut_mu_ = std::make_shared<std::shared_mutex>();
     std::shared_ptr<void> module_;
     std::size_t   bytes_ = 0;
     std::size_t   total_ = 0;
@@ -207,6 +236,13 @@ public:
 
     // The point of the template: callers get a Module&, not a void handle.
     [[nodiscard]] Module& module_on(Gpu& g) { return on(g).template as<Module>(); }
+
+    // The mutation guard for THIS card's copy. A caller that mutates the
+    // resident weights (at-output LoRA) must hold it exclusively across the
+    // whole apply/forward/clear window — see DeviceCopy::mutation_mu.
+    [[nodiscard]] std::shared_ptr<std::shared_mutex> mutation_mu_on(Gpu& g) {
+        return on(g).mutation_mu_ptr();
+    }
 
     [[nodiscard]] bool resident_on(const Gpu& g) const noexcept override {
         std::lock_guard<std::mutex> lk(copies_mu_);

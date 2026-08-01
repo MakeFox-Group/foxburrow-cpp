@@ -355,11 +355,26 @@ SDXLUNet& ComponentManager::get_unet() {
         Gpu& card       = Gpus::instance().card(device_.index());
         unet_           = model->module_on(card);
         tok_unet_       = model->device_token_on(card);
+        // Cache the SHARED copy's mutation guard: with parallel_stages > 1 both
+        // lanes on this card hold this same UNet, and at-output LoRA writes into
+        // it. See ComponentManager::lock_unet_for_lora.
+        unet_mu_        = model->mutation_mu_on(card);
         unet_baked_sig_ = pending_bake_sig_;
         unet_loaded_    = true;
     }
     if (tok_unet_) registry_->touch(tok_unet_);
     return unet_;
+}
+
+// A guard over a component that is not loaded has nothing to protect, but must
+// still be a VALID lock object -- returning a disengaged unique_lock would make
+// every caller write `if (lk)`. Fall back to a per-manager mutex instead: it is
+// uncontended (one CM per lane) and keeps the call sites unconditional.
+ComponentManager::UnetAccess ComponentManager::access_unet(bool mutates) {
+    // Not loaded yet → nothing shared to protect, but the guard must still be a
+    // real lock so call sites stay unconditional. fallback_mu_ is per-manager
+    // (one per lane) and therefore uncontended.
+    return UnetAccess(unet_mu_ ? *unet_mu_ : fallback_mu_, mutates);
 }
 
 AutoencoderKL ComponentManager::get_vae() {
@@ -394,6 +409,19 @@ Gpu& ComponentManager::card() const {
     return Gpus::instance().card(device_.index());
 }
 
+// LOCKING CONTRACT: this MUTATES the shared device copy (clear_loras below), so
+// the caller must already hold the UNet guard. Both live call sites are inside
+// sdxl_generate_impl, which takes ComponentManager::access_unet() for the whole
+// generate — so taking the guard here would self-deadlock (std::shared_mutex is
+// not recursive), not add safety.
+//
+// Residual, stated rather than papered over: a request with NO at-output LoRAs
+// holds the guard in SHARED mode, and the terminal-OOM path can reach
+// invalidate_loaded() -> clear_loras_all() from there, writing under a shared
+// lock. It writes only the "no factors" state, and OOM recovery is already a
+// stop-the-world event on that card, but it is a real gap if GPU-split is
+// enabled. Closing it needs the OOM path to escalate the guard, which cannot be
+// done while the impl holds it.
 void ComponentManager::release_unet_handle() {
     if (!unet_loaded_) return;
     // At-output LoRA factors go first, while the module is still reachable --

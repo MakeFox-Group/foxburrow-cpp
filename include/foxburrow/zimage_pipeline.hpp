@@ -1,7 +1,7 @@
 #pragma once
 
 #include "foxburrow/pipeline.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include <torch/torch.h>
 

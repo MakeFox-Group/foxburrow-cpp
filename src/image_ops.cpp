@@ -8,7 +8,7 @@
 #include "foxburrow/tagger_cache.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/vlm_model.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/oom_recovery.hpp"
 
 #include <chrono>

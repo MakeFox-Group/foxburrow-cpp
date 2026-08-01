@@ -6,7 +6,7 @@
 #include "foxburrow/png_writer.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/upscaler_cache.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/oom_recovery.hpp"
 
 #include <unordered_set>

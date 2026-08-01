@@ -19,7 +19,7 @@
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/cost_model.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>

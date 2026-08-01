@@ -13,7 +13,7 @@
 #include "foxburrow/flux_vae.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/qwen3_encoder.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/s3_dit.hpp"
 #include "foxburrow/state_dict_loader.hpp"

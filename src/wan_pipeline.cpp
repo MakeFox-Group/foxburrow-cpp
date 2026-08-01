@@ -10,7 +10,7 @@
 #include "foxburrow/t5_tokenizer.hpp"
 #include "foxburrow/umt5.hpp"
 #include "foxburrow/video_encoder.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/wan_vae.hpp"
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>

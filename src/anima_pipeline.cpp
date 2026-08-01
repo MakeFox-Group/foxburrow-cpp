@@ -47,7 +47,7 @@
 #include "foxburrow/fbcache.hpp"                 // First-Block-Cache — per-gen DiT block-skip acceleration
 #include "foxburrow/runtime_tuning.hpp"          // INI [anima] toggles (fp8, cfg-interval)
 #include "foxburrow/upscaler_cache.hpp"         // global_upscaler_cache (RealESRGAN hires)
-#include "foxburrow/vram_registry.hpp"          // ledger::Token
+#include "foxburrow/vram_ledger.hpp"          // ledger::Token
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>   // at::cuda::getDeviceProperties (fp8 per-arch key)

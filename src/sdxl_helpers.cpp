@@ -14,7 +14,7 @@
 #include "foxburrow/vae.hpp"
 #include "foxburrow/vae_cache.hpp"
 #include "foxburrow/vae_tile_selector.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>

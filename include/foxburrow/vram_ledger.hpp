@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace foxburrow::ledger {
 
@@ -107,3 +108,71 @@ struct FragSample {
 enum class BudgetState : std::uint8_t { Unset, Unlimited, Value };
 
 }  // namespace foxburrow::ledger
+
+namespace foxburrow {
+
+class VRAMRegistry;   // the implementation; only release() below needs it complete
+
+// RAII admission reservation — `Gpu::Hold`, and that is the spelling to prefer
+// at call sites.
+//
+// It lives here rather than in vram_registry.hpp because it needs only a
+// FORWARD declaration of the registry: every member is a pointer, a size and a
+// token list, and release() is defined out-of-line in vram_registry.cpp. Three
+// files (image_ops, upscale_op, sdxl_helpers) were pulling in the whole
+// residency implementation for exactly this one type.
+//
+// THE CALLER MUST KEEP IT ALIVE ACROSS THE FORWARD. Discarding it immediately
+// reopens the over-subscription race this design closes, which is why every
+// admission entry point is [[nodiscard]] — "held in a dead scope" is a compile
+// error rather than a silent no-op. A size_t has no destructor; returning one
+// is what reintroduced the pin-leak class of bug (fda9864).
+class VRAMReservation {
+public:
+    VRAMReservation() = default;
+    VRAMReservation(VRAMRegistry* reg, std::size_t bytes)
+        : reg_(reg), bytes_(bytes) {}
+    VRAMReservation(VRAMReservation&& o) noexcept
+        : reg_(o.reg_), bytes_(o.bytes_), pins_(std::move(o.pins_)) { o.reg_ = nullptr; o.bytes_ = 0; }
+    VRAMReservation& operator=(VRAMReservation&& o) noexcept {
+        if (this != &o) { release(); reg_ = o.reg_; bytes_ = o.bytes_; pins_ = std::move(o.pins_);
+                          o.reg_ = nullptr; o.bytes_ = 0; }
+        return *this;
+    }
+    VRAMReservation(const VRAMReservation&) = delete;
+    VRAMReservation& operator=(const VRAMReservation&) = delete;
+    ~VRAMReservation() { release(); }
+
+    std::size_t bytes() const { return bytes_; }
+
+    // Pin a resident token to this reservation's lifetime: it is UNPINNED when the
+    // reservation is released/destroyed. Keeps a running stage's in-use components
+    // (UNet + at-output LoRA) non-evictable for the whole forward, closing the
+    // eviction-unload-hook UAF (audit HIGH #2). Caller must have pin(token,true)'d it.
+    void hold_pin(std::uint64_t token) { if (token != 0) pins_.push_back(token); }
+
+private:
+    void release();   // defined in vram_registry.cpp (needs full VRAMRegistry)
+    VRAMRegistry* reg_ = nullptr;
+    std::size_t   bytes_ = 0;
+    std::vector<std::uint64_t> pins_;
+};
+
+// Result of an admission attempt (Honest-Floor ladder). Move-only (holds the
+// move-only VRAMReservation). Admitted → reservation is live; Deferred →
+// transient contention, the scheduler re-queues the stage (inputs untouched) and
+// retries when VRAM frees; Rejected → structural (won't fit even on an idle
+// card), the scheduler reroutes the job to another worker. `shortfall` = bytes
+// still missing on a Rejected.
+//
+// The tri-state is load-bearing: 950412a (physical-clearability placement) and
+// 5356a88 (accept-gate DAG split) both consume the Deferred/Rejected
+// distinction, and a byte count has no vocabulary for "reroute".
+enum class AdmissionStatus { Admitted, Deferred, Rejected };
+struct AdmissionResult {
+    AdmissionStatus status = AdmissionStatus::Admitted;
+    VRAMReservation reservation;
+    std::size_t     shortfall = 0;
+};
+
+}  // namespace foxburrow

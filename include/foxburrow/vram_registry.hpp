@@ -61,49 +61,11 @@ class VRAMRegistry;
 // This is the mechanism that replaces the old racy "read cudaMemGetInfo free,
 // hope nobody else allocates" admission: reservations make the in-flight peak
 // VISIBLE to the ledger between the headroom check and the actual alloc.
-class VRAMReservation {
-public:
-    VRAMReservation() = default;
-    VRAMReservation(VRAMRegistry* reg, std::size_t bytes)
-        : reg_(reg), bytes_(bytes) {}
-    VRAMReservation(VRAMReservation&& o) noexcept
-        : reg_(o.reg_), bytes_(o.bytes_), pins_(std::move(o.pins_)) { o.reg_ = nullptr; o.bytes_ = 0; }
-    VRAMReservation& operator=(VRAMReservation&& o) noexcept {
-        if (this != &o) { release(); reg_ = o.reg_; bytes_ = o.bytes_; pins_ = std::move(o.pins_);
-                          o.reg_ = nullptr; o.bytes_ = 0; }
-        return *this;
-    }
-    VRAMReservation(const VRAMReservation&) = delete;
-    VRAMReservation& operator=(const VRAMReservation&) = delete;
-    ~VRAMReservation() { release(); }
-
-    std::size_t bytes() const { return bytes_; }
-
-    // Pin a resident token to this reservation's lifetime: it is UNPINNED when the
-    // reservation is released/destroyed. Keeps a running stage's in-use components
-    // (UNet + at-output LoRA) non-evictable for the whole forward, closing the
-    // eviction-unload-hook UAF (audit HIGH #2). Caller must have pin(token,true)'d it.
-    void hold_pin(std::uint64_t token) { if (token != 0) pins_.push_back(token); }
-
-private:
-    void release();   // defined in vram_registry.cpp (needs full VRAMRegistry)
-    VRAMRegistry* reg_ = nullptr;
-    std::size_t   bytes_ = 0;
-    std::vector<std::uint64_t> pins_;
-};
-
-// Result of an admission attempt (Honest-Floor ladder). Move-only (holds the
-// move-only VRAMReservation). Admitted → reservation is live; Deferred →
-// transient contention, the scheduler re-queues the stage (inputs untouched) and
-// retries when VRAM frees; Rejected → structural (won't fit even on an idle
-// card), the scheduler reroutes the job to another worker. `shortfall` = bytes
-// still missing on a Rejected.
-enum class AdmissionStatus { Admitted, Deferred, Rejected };
-struct AdmissionResult {
-    AdmissionStatus status = AdmissionStatus::Admitted;
-    VRAMReservation reservation;
-    std::size_t     shortfall = 0;
-};
+// VRAMReservation, AdmissionStatus and AdmissionResult now live in
+// vram_ledger.hpp. They need only a forward declaration of this class, so
+// keeping them here forced three files to include the whole residency
+// implementation for one RAII type. `release()` is still defined in
+// vram_registry.cpp, where the full class is available.
 
 class VRAMRegistry {
 public:

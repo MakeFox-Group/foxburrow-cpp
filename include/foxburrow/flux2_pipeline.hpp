@@ -7,7 +7,7 @@
 // and Z-Image use.
 
 #include "foxburrow/pipeline.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"
 
 #include <torch/torch.h>
 

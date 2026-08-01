@@ -1787,6 +1787,15 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
     auto std  = torch::tensor(kLatStd, opt).reshape({1, 16, 1, 1});
     auto z_vae = x_final.to(torch::kFloat32) * std + mean;   // Wan21 process_out
+    // Record whether this decode ACTUALLY tiled. stage.cpp states the contract
+    // ("the decode reports VAE_DECODE_TILED at runtime via set_stage_kind() when
+    // it actually tiled"), and SDXL and LTX honour it — Anima and Z-Image never
+    // called it, so every tiled decode was logged as a plain VAE_DECODE and one
+    // analytics dimension in queue_stages was silently wrong for two families.
+    // A tile wider than the latent means one tile, i.e. not tiled.
+    foxburrow::set_stage_kind((tile > 0 && (tile < Hlat || tile < Wlat))
+                                  ? foxburrow::StageKind::VAE_DECODE_TILED
+                                  : foxburrow::StageKind::VAE_DECODE);
     auto decoded = tiled_vae_decode(vae, z_vae, tile, /*overlap=*/8, dec_tile_batch);  // [1,3,H,W] ~[-1,1]
 
     // Inpaint "only masked" paste-back (SDXL apply_overlay parity): whole-frame inpaint already

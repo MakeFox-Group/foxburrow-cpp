@@ -447,7 +447,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // pinned card frees, rather than running a second task on it concurrently.
         if (sch.op_tag != "tag"
             && (lane_g.busy_status() == Gpu::Busy::Busy || lane_g.pending_work() > 0)) {
-            return RejectReason{"pinned cuda:" + std::to_string(idx)
+            return RejectReason{"pinned " + lane_tag(gpus, idx)
                                 + " busy (one-task-per-GPU; deferring)",
                                 /*transient=*/true};
         }
@@ -699,7 +699,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (!sch.blocked_gpus.empty()
             && sch.blocked_gpus.count(static_cast<int>(i)) > 0) {
             deferred_busy = true;
-            last_reason = "cuda:" + std::to_string(i) + " committed to another job (transient)";
+            last_reason = lane_tag(gpus, static_cast<int>(i)) + " committed to another job (transient)";
             continue;
         }
         if (g.defragging()) {
@@ -708,7 +708,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // instead of a STRUCTURAL reject that hard-fails the whole DAG over a 1-3s
             // quarantine. (Genuine offline stays structural → the bot reroutes.)
             deferred_busy = true;
-            last_reason = "cuda:" + std::to_string(i) + " defragging (transient)";
+            last_reason = lane_tag(gpus, static_cast<int>(i)) + " defragging (transient)";
             continue;
         }
         // deny gate FIRST. A denied card is not a candidate at all, so fit-testing
@@ -718,7 +718,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // deny_ops: never auto-route a denied op here (e.g. tag → a deny_ops=tag
         // card). This is the auto-route counterpart to the pinned-branch + HTTP gate.
         if (!gpu_op_allowed(static_cast<int>(i), sch.op_tag)) {
-            last_reason = "cuda:" + std::to_string(i) + " denies op " + sch.op_tag;
+            last_reason = lane_tag(gpus, static_cast<int>(i)) + " denies op " + sch.op_tag;
             continue;
         }
 
@@ -747,9 +747,9 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             }
             if (idle_fits) {
                 deferred_busy = true;
-                last_reason = "cuda:" + std::to_string(i) + " busy (transient)";
+                last_reason = lane_tag(gpus, static_cast<int>(i)) + " busy (transient)";
             } else {
-                last_reason = "won't fit on cuda:" + std::to_string(i)
+                last_reason = "won't fit on " + lane_tag(gpus, static_cast<int>(i))
                             + " (resolution too large for this GPU)";
             }
             continue;
@@ -1014,7 +1014,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         if (effective_cost > free_b
             && (!has_ledger || !plan.sufficient(effective_cost - free_b))
             && !physically_clearable) {
-            last_reason = "cuda:" + std::to_string(i) + " can't fit "
+            last_reason = lane_tag(gpus, static_cast<int>(i)) + " can't fit "
                         + std::to_string(effective_cost / (1024 * 1024)) + " MiB"
                         + " (free " + std::to_string(free_b / (1024 * 1024))
                         + " MiB + evictable insufficient) — deferring";

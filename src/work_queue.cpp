@@ -919,4 +919,22 @@ std::size_t WorkQueue::main_lane_in_flight() const {
     return n;
 }
 
+std::unordered_map<JobKind, WorkQueue::KindOccupancy>
+WorkQueue::live_kind_counts() const {
+    std::lock_guard lk(mu_);
+    std::unordered_map<JobKind, KindOccupancy> out;
+    for (const auto& [id, job] : jobs_) {
+        if (!job) continue;
+        const JobState st = job->state();
+        if (st == JobState::Done || st == JobState::Failed
+            || st == JobState::Cancelled) continue;
+        auto& o = out[job->kind()];
+        // Queued means "accepted, not yet placed". Assigned and Running are both
+        // occupancy of a card, which is what an operator reads in_flight to mean.
+        if (st == JobState::Queued) ++o.queued;
+        else                        ++o.in_flight;
+    }
+    return out;
+}
+
 }  // namespace foxburrow

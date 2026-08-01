@@ -140,16 +140,40 @@ double TrafficStats::predicted_runtime_ms(TrafficKind k, const std::string& mode
     return kDefaultMs[kind_index(k)];
 }
 
+namespace {
+// Live occupancy provider, installed at startup (see
+// install_live_occupancy_provider). Empty until then, which keeps the counters
+// at their previous behaviour rather than reporting garbage during boot.
+std::function<std::array<std::pair<std::size_t, std::size_t>, 5>()> g_live_occupancy;
+}  // namespace
+
+void install_live_occupancy_provider(
+    std::function<std::array<std::pair<std::size_t, std::size_t>, 5>()> fn) {
+    g_live_occupancy = std::move(fn);
+}
+
 std::array<TrafficStats::EndpointStats, 5> TrafficStats::snapshot() const {
     std::array<EndpointStats, 5> out{};
     const auto now = std::chrono::steady_clock::now();
     const auto cutoff = now - std::chrono::hours(1);
 
+    // in_flight/queued come from the WorkQueue's own job map, not from the
+    // incremental counters below — on_submit/on_assigned/on_cancelled have no
+    // callers anywhere in the tree, so those counters were a permanent 0 on
+    // /capacity, /status and every status_update. Counting authoritative state
+    // cannot drift; wiring the hooks across three separate Running transitions
+    // could leak a counter upward forever, which reads as a wedged burrow.
+    std::array<std::pair<std::size_t, std::size_t>, 5> live{};
+    const bool have_live = static_cast<bool>(g_live_occupancy);
+    if (have_live) live = g_live_occupancy();
+
     std::shared_lock lk(mu_);
     for (std::size_t i = 0; i < kKindCount; ++i) {
         auto& e = out[i];
-        e.in_flight          = in_flight_[i].load(std::memory_order_relaxed);
-        e.queued             = queued_[i].load(std::memory_order_relaxed);
+        e.in_flight          = have_live ? live[i].second
+                                         : in_flight_[i].load(std::memory_order_relaxed);
+        e.queued             = have_live ? live[i].first
+                                         : queued_[i].load(std::memory_order_relaxed);
         e.completed_lifetime = completed_lifetime_[i].load(std::memory_order_relaxed);
 
         const auto& ks = kind_series_[i];

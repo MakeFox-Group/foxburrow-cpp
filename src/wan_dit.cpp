@@ -8,6 +8,7 @@
 #include <spdlog/spdlog.h>
 
 #include <cstdlib>
+#include <list>
 #include <map>
 #include <optional>
 #include <mutex>
@@ -82,9 +83,22 @@ torch::Tensor WanDiTImpl::build_rope(int64_t F, int64_t Hp, int64_t Wp, torch::D
     // stream; with parallel_stages > 1 two lanes share one device but not one
     // stream, so a device-only key would hand lane B a tensor whose producing
     // kernels are ordered only against lane A's stream.
+    // BOUNDED, unlike its two siblings. dit_common's and s3_dit's RoPE caches key
+    // on MODEL constants, so their keyspace is fixed; this one keys on (F, Hp, Wp)
+    // derived from the REQUEST's width/height/frames, so sustained geometry
+    // diversity grows it without limit — ~27 MiB per entry at the 27,280-token
+    // geometry, in GPU tensors that are never evicted, never capped and never
+    // registered with the ledger, and that survive an unload of the DiT itself
+    // because this is a function-static. A denoise loop only ever needs the
+    // CURRENT geometry, so a small LRU per (device, stream) is ample; the ledger
+    // does see the shrinkage (available_bytes is fresh cudaMemGetInfo truth), so
+    // the old behaviour degraded placement rather than faulting.
+    using RopeKey = std::tuple<int64_t, int64_t, int64_t, int8_t, int8_t, long long>;
+    constexpr std::size_t kMaxRopeEntries = 8;
     static std::mutex mu;
-    static std::map<std::tuple<int64_t, int64_t, int64_t, int8_t, int8_t, long long>,
-                    torch::Tensor> cache;
+    static std::map<RopeKey, torch::Tensor> cache;
+    static std::list<RopeKey> lru;                       // front = most recent
+    static std::map<RopeKey, std::list<RopeKey>::iterator> lru_pos;
     const long long stream_id = dev.is_cuda()
         ? static_cast<long long>(c10::cuda::getCurrentCUDAStream(dev.index()).id()) : 0LL;
     const std::tuple<int64_t, int64_t, int64_t, int8_t, int8_t, long long> key{
@@ -93,7 +107,11 @@ torch::Tensor WanDiTImpl::build_rope(int64_t F, int64_t Hp, int64_t Wp, torch::D
     {
         std::lock_guard<std::mutex> lk(mu);
         auto it = cache.find(key);
-        if (it != cache.end()) return it->second;
+        if (it != cache.end()) {
+            if (auto p = lru_pos.find(key); p != lru_pos.end())
+                lru.splice(lru.begin(), lru, p->second);   // touch
+            return it->second;
+        }
     }
 
     const int64_t head_dim = cfg_.dim / cfg_.num_heads;      // 128
@@ -114,7 +132,24 @@ torch::Tensor WanDiTImpl::build_rope(int64_t F, int64_t Hp, int64_t Wp, torch::D
     f = f.unsqueeze(0).unsqueeze(2);                          // [1, L, 1, 64, 2, 2]
 
     std::lock_guard<std::mutex> lk(mu);
-    return cache.emplace(key, f).first->second;
+    // A peer lane may have built the same key while this one was computing —
+    // keep the existing tensor rather than replacing a table other kernels may
+    // already be reading.
+    if (auto it = cache.find(key); it != cache.end()) {
+        if (auto p = lru_pos.find(key); p != lru_pos.end())
+            lru.splice(lru.begin(), lru, p->second);
+        return it->second;
+    }
+    auto& slot = cache.emplace(key, f).first->second;
+    lru.push_front(key);
+    lru_pos[key] = lru.begin();
+    while (lru.size() > kMaxRopeEntries) {
+        const RopeKey& victim = lru.back();
+        cache.erase(victim);
+        lru_pos.erase(victim);
+        lru.pop_back();
+    }
+    return slot;
 }
 
 // ---------------------------------------------------------------------------

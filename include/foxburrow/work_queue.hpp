@@ -166,6 +166,19 @@ public:
     // any transient skew in the bot's distributed claim-ahead accounting.
     std::size_t main_lane_in_flight() const;
 
+    // Live per-kind occupancy, counted from jobs_ rather than from incremental
+    // counters. TrafficStats has on_submit/on_assigned/on_cancelled hooks that
+    // NOTHING ever called, so its in_flight/queued — exported on /capacity,
+    // /status and every status_update — read a permanent 0.
+    //
+    // Deriving them here instead of wiring those hooks is deliberate: a job
+    // reaches Running from three separate sites, and a single missed increment
+    // or a terminal door that forgets to decrement leaks a counter UPWARD
+    // forever, which reads as a wedged burrow — strictly worse than an honest
+    // zero. Counting the authoritative map cannot drift.
+    struct KindOccupancy { std::size_t queued = 0, in_flight = 0; };
+    std::unordered_map<JobKind, KindOccupancy> live_kind_counts() const;
+
 private:
     WorkQueue() = default;
 

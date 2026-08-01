@@ -1351,6 +1351,25 @@ int main(int argc, char** argv) {
     // at all: BrokerConfig is only default-constructed, so fusion_enabled was
     // stuck false and batch_max / batch_window_ms were unreachable knobs.
     foxburrow::broker_instance().set_fusion_enabled(ini.scheduler.fusion);
+    // Point TrafficStats' in_flight/queue_depth columns at the WorkQueue's live
+    // job map. Its incremental counters were never wired (on_submit/on_assigned/
+    // on_cancelled have no callers), so those fields read a permanent 0 on
+    // /capacity, /status and every status_update.
+    foxburrow::install_live_occupancy_provider([] {
+        std::array<std::pair<std::size_t, std::size_t>, 5> out{};
+        const auto live = foxburrow::WorkQueue::instance().live_kind_counts();
+        auto put = [&](foxburrow::JobKind k, std::size_t idx) {
+            if (auto it = live.find(k); it != live.end())
+                out[idx] = {it->second.queued, it->second.in_flight};
+        };
+        // Index order must match TrafficKind (traffic_stats.hpp).
+        put(foxburrow::JobKind::Generate, 0);
+        put(foxburrow::JobKind::Upscale,  1);
+        put(foxburrow::JobKind::Tag,      2);
+        put(foxburrow::JobKind::Bgremove, 3);
+        put(foxburrow::JobKind::Caption,  4);
+        return out;
+    });
     // Request-validation ceiling = the LARGEST max_output_edge any enabled card
     // allows. Anything bigger cannot be produced anywhere on this burrow, so it
     // is rejected at submit; the per-card value gates placement (Scheduler skips

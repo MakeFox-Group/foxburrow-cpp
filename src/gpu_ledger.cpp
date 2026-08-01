@@ -1155,8 +1155,20 @@ std::size_t GpuLedger::hard_teardown(const std::unordered_set<Token>& active) {
     spdlog::warn("[{}] vram-registry: HARD TEARDOWN — unloading {} entries "
                  "(everything non-pinned not currently active)",
                  device_.str(), victims.size());
+    // Count OUTCOMES, not attempts. The byte total below was always honest
+    // (unload returns 0 for Declined/Pinned/InFlight/Gone), but pairing it with
+    // victims.size() reported the attempt count as the number of entries freed —
+    // so a teardown that freed nothing still read "across N entries". reserve_for
+    // already threads &outcome and separates the causes; this did not.
+    std::size_t n_freed = 0, n_declined = 0, n_pinned = 0, n_other = 0;
     for (auto tok : victims) {
-        freed += unload(tok, nullptr, /*respect_pins=*/true);
+        UnloadOutcome outcome = UnloadOutcome::Gone;
+        const std::size_t got = unload(tok, &outcome, /*respect_pins=*/true);
+        freed += got;
+        if (got > 0)                                     ++n_freed;
+        else if (outcome == UnloadOutcome::Declined)     ++n_declined;
+        else if (outcome == UnloadOutcome::Pinned)       ++n_pinned;
+        else                                             ++n_other;
     }
     // Drain PyTorch's caching allocator AFTER all unloads so freed blocks
     // collapse back to the driver in one shot. This is also where any
@@ -1173,8 +1185,10 @@ std::size_t GpuLedger::hard_teardown(const std::unordered_set<Token>& active) {
     // small for exactly as long as it is actually empty.
     trapped_bytes_.store(0, std::memory_order_relaxed);
     spdlog::warn("[{}] vram-registry: hard_teardown freed {:.1f} MiB across "
-                 "{} entries; caching allocator emptied",
-                 device_.str(), freed / (1024.0 * 1024.0), victims.size());
+                 "{}/{} entries (declined {}, pinned {}, raced/gone {}); "
+                 "caching allocator emptied",
+                 device_.str(), freed / (1024.0 * 1024.0), n_freed,
+                 victims.size(), n_declined, n_pinned, n_other);
 
     // Quarantine learning (EXPECTATIONS implicit §17): mark the GPU so
     // the scheduler's teardown_penalty deprioritises this card briefly

@@ -41,6 +41,7 @@
 
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/gpus.hpp"
+#include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
 #include "foxburrow/vram_ledger.hpp"
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -184,7 +185,16 @@ public:
         // with free blocks can't undercount.
         std::size_t footprint = 0;
         const auto before = allocated_bytes_on(device);
-        ValuePtr value = load(device, footprint);
+        // Under the disk-loader gate, like every other cold-load path. This is
+        // the tagger's route; it was reading unbounded because the gate's
+        // original acquire site (FileCache::get) was deleted along with
+        // FileCache. Held across the loader only — the GPU phase below is not
+        // disk work.
+        ValuePtr value;
+        {
+            auto gate_token = model_loader_gate().acquire();
+            value = load(device, footprint);
+        }
         if (device.is_cuda()) {
             c10::cuda::CUDAGuard g(device);
             torch::cuda::synchronize(device.index());

@@ -1187,6 +1187,12 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
     if (pk) probe.emplace(*pk, vae_key);
 
     torch::Tensor img;
+    // Honour the VAE_DECODE_TILED contract stage.cpp documents. `will_tile` is
+    // already computed here, so this family only ever needed the one call — it
+    // was simply never made, and every tiled Z-Image/Flux2 decode was recorded
+    // as a plain VAE_DECODE.
+    foxburrow::set_stage_kind(will_tile ? foxburrow::StageKind::VAE_DECODE_TILED
+                                        : foxburrow::StageKind::VAE_DECODE);
     if (will_tile) {
         spdlog::info("[{}] Flux VAE: tiled decode tile={} (overlap={}) latent={}x{}",
                      device.str(), tile_lat, tile_overlap, Hl, Wl);

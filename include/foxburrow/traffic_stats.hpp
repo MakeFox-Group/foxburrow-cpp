@@ -30,6 +30,8 @@
 //   request rate, contention is irrelevant.
 
 #include <array>
+#include <functional>
+#include <utility>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -53,6 +55,20 @@ enum class TrafficKind : int {
     Bgremove = 3,
     Caption  = 4,
 };
+
+// Install the LIVE occupancy source for snapshot()'s in_flight/queued columns:
+// returns {queued, in_flight} per TrafficKind index. main() wires this to
+// WorkQueue::live_kind_counts().
+//
+// snapshot() used to report the incremental queued_/in_flight_ counters below,
+// whose on_submit/on_assigned/on_cancelled hooks have no callers anywhere in
+// the tree — so /capacity, /status and every status_update advertised a
+// permanent in_flight 0 / queue_depth 0. Counting the WorkQueue's authoritative
+// job map cannot drift, whereas wiring those hooks across the three separate
+// Running transitions risks leaking a counter upward forever, which reads as a
+// wedged burrow — strictly worse than an honest zero.
+void install_live_occupancy_provider(
+    std::function<std::array<std::pair<std::size_t, std::size_t>, 5>()> fn);
 
 class TrafficStats {
 public:

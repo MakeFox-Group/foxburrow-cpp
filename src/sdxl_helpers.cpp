@@ -327,6 +327,12 @@ torch::Tensor sdxl_vae_decode_to_image(
                 torch::cuda::synchronize(decode_device.index());
             }
             probe.sample();
+            // The cross-GPU aux path hard-codes batch 1, but only do_local_decode
+            // wrote sdxl_tile_batch back — so the summary below named the
+            // SELECTOR's batch for a decode that ran at 1, misleading anyone
+            // tuning vae_tile_batch from wall-time correlations. (sdxl_tile_size
+            // needs no fixup: the aux path does honour it.)
+            sdxl_tile_batch = aux_tile_batch;
             aux_ok = true;
         } catch (const std::exception& e) {
             if (!is_cuda_oom(e)) throw;

@@ -31,6 +31,7 @@
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_base.hpp"
+#include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"
 #include "foxburrow/vram_ledger.hpp"
@@ -77,7 +78,23 @@ protected:
         retain_pin_for_(g.cuda_index(), lp.pin);
         const auto t0 = std::chrono::steady_clock::now();
         const auto before = allocated_bytes_on(device);
-        loader(*model, device, dtype_);
+        // DISK-LOADER GATE. `loader` is the multi-GiB read off the mmap, and this
+        // is the path EVERY non-SDXL family materialises through — Z-Image,
+        // Flux2, Anima, Wan, LTX, the VAEs. The gate originally wrapped
+        // FileCache::get, which served exactly those; FileCache was deleted and
+        // the permit went with it, leaving `max_parallel_loads` governing only
+        // the SDXL checkpoint pool and the VLM while the header still advertised
+        // whole-daemon coverage. Model::on()'s latch does not substitute: it
+        // serialises the same model on the same CARD, so four cards cold-loading
+        // one DiT issued four unbounded concurrent reads.
+        //
+        // Held across the loader only. The GPU phase below (sync, accounting,
+        // registration) is not disk work, and holding a permit through it would
+        // shrink effective read concurrency for no benefit.
+        {
+            auto gate_token = model_loader_gate().acquire();
+            loader(*model, device, dtype_);
+        }
         if (device.is_cuda()) {
             c10::cuda::CUDAGuard guard(device);
             torch::cuda::synchronize(device.index());

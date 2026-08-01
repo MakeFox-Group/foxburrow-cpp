@@ -1176,7 +1176,10 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     torch::Tensor px;
     if (vreg && full_cost > avail) {
         // Report VAE_DECODE_TILED (not VAE_DECODE) when the decode actually tiled —
-        // VRAM-driven, matching how SDXL/Anima distinguish the two in queue_stages.
+        // VRAM-driven, matching how SDXL distinguishes the two in queue_stages.
+        // (This comment used to name Anima as well; Anima did NOT do this until
+        // it was fixed alongside Z-Image — LTX and SDXL were the only two
+        // honouring the contract.)
         set_stage_kind(StageKind::VAE_DECODE_TILED);
         // We only reach here AFTER the full_cost reserve above has evicted every
         // finished model — eviction is ALWAYS preferred over tiling (a reload is far

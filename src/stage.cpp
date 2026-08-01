@@ -619,8 +619,25 @@ std::size_t StageBus::evacuate_to_host(const std::vector<std::string>& stage_ids
         const double mib = static_cast<double>(slot.tensor.numel()
                                                * slot.tensor.element_size()) / (1024.0 * 1024.0);
         const int src = slot.device.index();
+        // PRODUCER FENCE, the same one take() blocks on. This copy runs on the
+        // CALLING thread's current stream for the source device — the
+        // SchedulerDriver loop thread, which holds no CUDAStreamGuard, so it is
+        // the default stream. Under parallel_stages > 1 the producer ran on a
+        // non-blocking pool stream with no implicit ordering against it, so
+        // without this the D2H can read a latent whose producing kernels are
+        // still in flight. take() was given this fence explicitly; this path
+        // was simply missed.
+        if (slot.ready_event) {
+            c10::cuda::CUDAGuard g(slot.device);
+            static_cast<c10::cuda::CUDAEvent*>(slot.ready_event.get())
+                ->block(c10::cuda::getCurrentCUDAStream(src));
+        }
         slot.tensor = slot.tensor.to(torch::kCPU, /*non_blocking=*/false);
         slot.device = torch::Device(torch::kCPU);
+        // The tensor now lives on the host; the device event describes a stream
+        // this slot no longer has anything on, so a later take() must not block
+        // on it.
+        slot.ready_event.reset();
         ++moved;
         spdlog::info("[stage-limbo] parked {} slot={} ({:.2f} MiB) cuda:{} -> host; card released while the job waits",
                      key.first, key.second, mib, src);

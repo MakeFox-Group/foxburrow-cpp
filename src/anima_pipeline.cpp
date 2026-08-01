@@ -827,13 +827,6 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     // raw Qwen3ModelImpl* would be dereferenced in exactly that unpinned window.
     // The evictors that can be running there are named at the top of this file
     // (the pinned tagger forward, cross-GPU ESRGAN/VAE via reserve_aux).
-    struct TeLoraClearGuard {
-        AnimaPipeline::Impl* impl;
-        ~TeLoraClearGuard() {
-            if (impl && impl->qwen_loaded && impl->qwen)
-                foxburrow::clear_loras(*impl->qwen);
-        }
-    } te_guard{ nullptr };
     // GPU-SPLIT GUARD, held for the whole stage — the factors sit in the weights
     // until replaced, so releasing after the apply would let a sibling lane
     // rewrite them mid-encode. Taken UNCONDITIONALLY, including for a job with no
@@ -841,9 +834,23 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     // MISMATCH, so it goes exclusive and the clear below actually runs. Gating it
     // on `!resolved_loras.empty()` is what would let a clean job encode through
     // the previous job's conditioning. Same shape as SDXL's CLIP scopes.
+    //
+    // DECLARED BEFORE te_guard, and the order is load-bearing. Scope exit
+    // destroys in REVERSE declaration order, so this arrangement gives
+    // clear_loras() -> unlock. With te_guard first — as it was — the exclusive
+    // lock was released BEFORE the clear ran, so on the throw path a peer lane
+    // could already be forwarding the shared copy while this one stripped its
+    // factors: exactly the window the scope exists to close.
     LoraScope qwen_access(impl_->qwen_mu, impl_->qwen_sig,
                           req.resolved_loras.empty() ? std::string{}
                                                      : canonical_stack_sig(req.loras));
+    struct TeLoraClearGuard {
+        AnimaPipeline::Impl* impl;
+        ~TeLoraClearGuard() {
+            if (impl && impl->qwen_loaded && impl->qwen)
+                foxburrow::clear_loras(*impl->qwen);
+        }
+    } te_guard{ nullptr };
     if (qwen_access.needs_apply()) {
         foxburrow::clear_loras(*q);   // defensive: drop factors an aborted prior TE-LoRA job left
         // APPLY_LORA queue_stages row: the TE LoRA delta read-from-disk + at-output attach on the
@@ -1074,6 +1081,11 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // the module is gone (and a fresh load carries no factors), so there is nothing to
     // clear. Holding a strong module ref instead would pin ~4-8 GiB resident through
     // sampling, so that is deliberately avoided.
+    // Same ordering requirement as stage_text_encode: the LoraScope is declared
+    // BEFORE the clear-guard so reverse-order destruction runs clear_loras()
+    // while the exclusive lock is still held, then unlocks. The other way round
+    // strips factors off a shared copy a peer lane may already be forwarding.
+    LoraScope qwen_reencode_access;
     struct TeLoraClearGuard {
         AnimaPipeline::Impl* impl;
         ~TeLoraClearGuard() {
@@ -1102,11 +1114,10 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     const bool needs_reencode =
         pos_sched.size() > 1 || neg_sched.size() > 1 || regional || composable;
 
-    // Same GPU-SPLIT guard as stage_text_encode — this is the second site that
-    // mutates the SHARED per-card Qwen3 copy. Only taken when a re-encode is
-    // actually needed, because unlike text_encode this path does not run for
-    // every job; when it is skipped no mutation happens, so no guard is owed.
-    LoraScope qwen_reencode_access;
+    // (qwen_reencode_access is declared above the clear-guard — see the note
+    //  there. It is only ASSIGNED when a re-encode is actually needed, because
+    //  unlike text_encode this path does not run for every job; when it is
+    //  skipped no mutation happens, so no guard is owed.)
     if (needs_reencode) {
         auto& q = load_qwen();
         qwen_reencode_access = LoraScope(

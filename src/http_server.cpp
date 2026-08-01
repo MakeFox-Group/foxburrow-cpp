@@ -5128,8 +5128,19 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         std::unordered_map<std::string, int> high;
     };
     auto progress_floor = std::make_shared<ProgressFloor>();
+    // Named, so no terminal path can forget it. frame_for's own terminal branch
+    // covers done/failed/cancelled frames that go THROUGH frame_for — but the
+    // JobFailed subscriber builds its frame by hand (it has to: frame_for
+    // returns a dumped string, so appending error/error_class would mean
+    // re-parsing), and therefore never reached that branch. Every failed job
+    // leaked one map entry for the life of the process, which is the opposite of
+    // what the commit that added this claimed.
+    auto progress_forget = [progress_floor](const std::string& id) {
+        std::lock_guard<std::mutex> lk(progress_floor->mu);
+        progress_floor->high.erase(id);
+    };
 
-    auto frame_for = [gpu_display_names, progress_floor](
+    auto frame_for = [gpu_display_names, progress_floor, progress_forget](
                         const std::string& id, const std::string& kind,
                         const std::string& new_state,
                         const std::string& old_state = "",
@@ -5144,10 +5155,7 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         const bool terminal = (new_state == "done" || new_state == "failed"
                                || new_state == "cancelled");
-        if (terminal) {
-            std::lock_guard<std::mutex> lk(progress_floor->mu);
-            progress_floor->high.erase(id);
-        }
+        if (terminal) progress_forget(id);
         nlohmann::json f;
         f["type"]      = "job_event";
         f["job_id"]    = id;
@@ -5326,10 +5334,14 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
         }
         StatusBroadcaster::get().notify_dirty();
     });
-    bus.subscribe<JobFailed>([](const JobFailed& ev) {
+    bus.subscribe<JobFailed>([progress_forget](const JobFailed& ev) {
         // Terminal → release the job's admitted lane slot(s).
         lane_release_job(ev.job_id);
         prune_claim_fence(ev.job_id);   // #19: bound g_claim_fence to live jobs
+        // This frame is built by hand rather than through frame_for, so it never
+        // reached frame_for's terminal branch — every failed job leaked one
+        // progress-floor entry for the life of the process.
+        progress_forget(ev.job_id);
         auto j = foxburrow::WorkQueue::instance().get_job(ev.job_id);
         const std::string kind =
             j ? std::string(foxburrow::to_string(j->kind())) : "?";

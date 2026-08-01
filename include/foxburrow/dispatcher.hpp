@@ -282,6 +282,20 @@ public:
     // Snapshot for /status.
     ModelRegistry& registry() { return *registry_; }
     const ModelRegistry& registry() const { return *registry_; }
+
+    // §7.6.2 per-component content payloads for an SDXL checkpoint, read from
+    // the .fpcache WITHOUT loading it.
+    //
+    // This is what Stage::keep_set() needs. A stage must be able to NAME the
+    // content it requires while placement is still deciding where to run it —
+    // long before the checkpoint is resident anywhere, and possibly on a card
+    // that has never seen it. Payloads are persisted at first load, so an
+    // as-yet-unloaded checkpoint returns invalid hashes, which correctly match
+    // nothing resident.
+    // Keyed by config_.inference_dtype internally — the payload cache is
+    // dtype-qualified, and a caller passing a different one would silently miss
+    // every entry rather than fail.
+    SDXLCheckpointPayloads sdxl_payloads_for(std::string_view label) const;
     // checkpoint_cache()/lora_cache()/vae_cache()/ltx_cache() are GONE with the
     // Cache<CachedSafetensors> stores behind them. Open a file with
     // SafetensorsFile::open(); pin it if you need it to outlive the call.

@@ -40,6 +40,11 @@
 namespace foxburrow {
 
 class EventBus;
+// Forward-declared, NOT included: content_key.hpp pulls in model.hpp, which
+// includes this header. Only tokens_for()/warm_bytes() name the type, and a
+// declaration taking `const std::vector<ContentKey>&` does not need it
+// complete — gpu.cpp includes the real definition.
+struct ContentKey;
 
 // Coarse architecture family for kernel-registry dispatch.
 // (Specific compute capability is still available via Gpu::compute_capability.)
@@ -232,6 +237,22 @@ public:
     std::size_t pinned_workspace_bytes() const;
     // Tagger/VLM workspace the ledger must treat as permanently spoken for.
     void        reserve_pinned_workspace(std::size_t bytes);
+    // ---- Content-keyed residency (plan §7 / §8) --------------------------
+    //
+    // Answer "what of this set is resident HERE" by CONTENT, not by label.
+    // These are what Stage::keep_set() feeds: tokens_for() turns a declared
+    // keep-set into the token set admission pins, and warm_bytes() is the
+    // placement scorer's warmth answer.
+    //
+    // warm_bytes REPLACES residency_bonus()/warm_on(), which compared
+    // (label, subkind) strings. A label cannot see that two checkpoints share a
+    // byte-identical CLIP-L, and it cannot see that the standalone VAE on this
+    // card is the same file every checkpoint wants. Matching on payload answers
+    // the question directly instead of by string comparison.
+    [[nodiscard]] std::vector<ledger::Token> tokens_for(
+        const std::vector<ContentKey>& keys) const;
+    [[nodiscard]] std::size_t warm_bytes(const std::vector<ContentKey>& keys) const;
+
     // Identity of the residency store backing this card. Two lanes of a split
     // card MUST report the same value; /vram exposes it so a per-lane
     // regression fails loudly at boot rather than as an OOM at 1/N.

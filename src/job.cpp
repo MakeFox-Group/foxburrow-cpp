@@ -185,6 +185,11 @@ namespace {
 
 class VlmStage : public Stage {
 public:
+    // Atomic aux stages own their model for the whole call and protect it with
+    // their own keep-set at the forward (run_caption / bgremove / upscale each
+    // build one from the live residency snapshot). They are single-model and
+    // single-shot, so there is no cross-stage residency to declare here.
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     VlmStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image,
              std::string system_prompt, std::string user_prompt,
              int max_new_tokens, double temperature, double top_p, std::uint64_t seed)
@@ -227,6 +232,7 @@ private:
 
 class BgremoveStage : public Stage {
 public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     BgremoveStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image, std::string output_format)
         : Stage(jid, "bgremove", SchedulingClass::Bgremove, std::move(model)),
           image_(std::move(image)), output_format_(std::move(output_format)) {}
@@ -250,6 +256,7 @@ private:
 
 class UpscaleStage : public Stage {
 public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
     UpscaleStage(JobId jid, ModelRef model, std::vector<std::uint8_t> image,
                  int tile_size_override, int tile_pad, int tile_batch_override)
         : Stage(jid, "upscale", SchedulingClass::Upscale, std::move(model)),

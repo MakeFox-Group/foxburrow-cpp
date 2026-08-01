@@ -840,6 +840,14 @@ SDXLCheckpointPayloads read_cached_payloads(ModelRegistry& reg,
     };
     return SDXLCheckpointPayloads{rd("unet"), rd("clip_l"), rd("clip_g"), rd("vae")};
 }
+// Same read, reachable from outside this TU (Stage::keep_set). Defined as a
+// free function so the member below is a one-liner and the anonymous-namespace
+// helper above stays the single implementation.
+SDXLCheckpointPayloads payloads_for_path(ModelRegistry& reg,
+                                         const std::filesystem::path& path,
+                                         c10::ScalarType dt) {
+    return read_cached_payloads(reg, path, dt);
+}
 void persist_payloads(ModelRegistry& reg, const std::filesystem::path& path,
                       c10::ScalarType dt, const SDXLCheckpoint& ck) {
     const std::string ctag = content_tag(path);
@@ -1321,6 +1329,12 @@ private:
 // callers still receive a shared_ptr<const VLMModel> and still hold it across
 // caption(), which is what keeps the weights alive if an eviction lands
 // mid-caption -- and what the unload hook above reads to answer honestly.
+SDXLCheckpointPayloads Dispatcher::sdxl_payloads_for(std::string_view label) const {
+    auto e = registry_->find_checkpoint(label);
+    if (!e) return SDXLCheckpointPayloads{};
+    return payloads_for_path(*registry_, e->path, config_.inference_dtype);
+}
+
 std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
     torch::Device device, const std::string& model_name) {
     const std::filesystem::path root = config_.vlm_dir;

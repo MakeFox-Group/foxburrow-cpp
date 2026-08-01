@@ -19,6 +19,7 @@
 #include "foxburrow/gpu.hpp"
 #include "foxburrow/lane.hpp"
 #include "foxburrow/model.hpp"
+#include "foxburrow/content_key.hpp"  // Stage::keep_set returns these
 #include "foxburrow/job.hpp"        // SchedulingClass + JobId
 #include "foxburrow/stage_role.hpp" // StageRole + the classify_stage default
 
@@ -102,6 +103,23 @@ public:
     // SdxlBaseContextRegistry) rather than the bus, so the edge needs gating without a placeholder publish.
     const std::vector<OutputRef>&  after()   const { return after_; }
     const std::vector<OutputDecl>& outputs() const { return outputs_; }
+
+    // THE COMPONENTS THIS STAGE MUST KEEP RESIDENT TO RUN (plan §9).
+    //
+    // Previously open-coded per pipeline as a std::set<ComponentKind> and
+    // re-invented inside each family's ensure_vram_for_stage, which is why
+    // Gpu::reserve's keep-set had no single producer. A stage DECLARES what it
+    // needs; admission maps those keys to resident tokens (Gpu::tokens_for) and
+    // pins them for the forward, and placement asks the same question of a card
+    // it is considering (Gpu::warm_bytes).
+    //
+    // Returns CONTENT keys, not labels: two checkpoints whose CLIP-L is
+    // byte-identical are the same resident bytes, and a label comparison cannot
+    // see that. A stage with nothing to keep returns {} — but it must SAY so.
+    // Pure virtual on purpose: a defaulted {} would let a new stage silently
+    // declare no keep-set and be admitted without its own weights protected,
+    // which is the silent-default class of bug this codebase keeps paying for.
+    virtual std::vector<ContentKey> keep_set(const Gpu& g) const = 0;
 
     // Cost (true value; subclass computes from runtime params).
     virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;

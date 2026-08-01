@@ -1,5 +1,6 @@
 #include "foxburrow/gpu.hpp"
 
+#include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/vram_registry.hpp"
@@ -317,6 +318,38 @@ void Gpu::set_ceiling(std::size_t offpool_bytes, std::size_t safety_bytes) {
 
 void Gpu::set_fence_floor(std::size_t bytes) {
     if (auto* reg = ledger()) reg->set_fence_floor(bytes);
+}
+
+// Match declared keys against what is resident, BY PAYLOAD.
+//
+// Entry::payload is the §7.6.2 content identity — the raw payload for
+// ComponentModel (deliberately not its dtype-qualified ContentKey hash), and
+// key().hash for the VAE/upscaler/bgremover/VLM masters. A ContentKey whose
+// hash is invalid (a component whose payload has never been computed, e.g. a
+// checkpoint this daemon has not loaded yet) matches nothing, which is correct:
+// it cannot be resident if we have never read it.
+std::vector<ledger::Token> Gpu::tokens_for(const std::vector<ContentKey>& keys) const {
+    std::vector<ledger::Token> out;
+    if (keys.empty()) return out;
+    for (const auto& e : residency_snapshot()) {
+        if (!e.payload.valid()) continue;
+        for (const auto& k : keys) {
+            if (k.hash.valid() && k.hash == e.payload) { out.push_back(e.token); break; }
+        }
+    }
+    return out;
+}
+
+std::size_t Gpu::warm_bytes(const std::vector<ContentKey>& keys) const {
+    std::size_t n = 0;
+    if (keys.empty()) return n;
+    for (const auto& e : residency_snapshot()) {
+        if (!e.payload.valid()) continue;
+        for (const auto& k : keys) {
+            if (k.hash.valid() && k.hash == e.payload) { n += e.bytes; break; }
+        }
+    }
+    return n;
 }
 
 std::uint64_t Gpu::residency_store_id() const {

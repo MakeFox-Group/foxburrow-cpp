@@ -1075,7 +1075,8 @@ int main(int argc, char** argv) {
         // margin absorbs caching-allocator fragmentation. NOTE: `cfg` was
         // std::move'd into `dispatcher` above, so reach the registry through
         // the dispatcher (worker index == device index == per_device index).
-        if (auto* reg = dispatcher.vram_registry(static_cast<int>(i))) {
+        {
+            auto& card = foxburrow::Gpus::instance().lane(static_cast<int>(i)).card();
             const std::size_t safety_bytes =
                 static_cast<std::size_t>(ini.defaults.vram_safety_margin_mib)
                 * 1024ULL * 1024ULL;
@@ -1092,8 +1093,8 @@ int main(int argc, char** argv) {
             // physical-floor math has ctx_const.
             const std::size_t offpool = (i < per_device_ctx_bytes.size())
                 ? per_device_ctx_bytes[i] : 0;
-            reg->set_ceiling(offpool, safety_bytes);
-            reg->set_fence_floor(
+            card.set_ceiling(offpool, safety_bytes);
+            card.set_fence_floor(
                 static_cast<std::size_t>(ini.defaults.vram_fence_floor_mib) << 20);
         }
     }

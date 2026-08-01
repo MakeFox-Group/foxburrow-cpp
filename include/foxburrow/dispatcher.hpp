@@ -11,7 +11,10 @@
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/tokenization.hpp"
 #include "foxburrow/vlm_model.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"   // forward-declares VRAMRegistry; Worker only
+                                       // HOLDS a shared_ptr to it, which does not
+                                       // need the complete type (the deleter is
+                                       // type-erased at construction in the .cpp)
 
 #include <optional>
 #include <unordered_map>
@@ -310,9 +313,11 @@ public:
     std::shared_ptr<const VLMModel> load_vlm_pooled(torch::Device device,
                                                     const std::string& model_name);
 
-    // Access the per-worker VRAMRegistry (one per CUDA device). Returns
-    // nullptr if the index is out of range or the worker is not CUDA-backed.
-    VRAMRegistry* vram_registry(int worker_index);
+    // vram_registry(int) is GONE. It handed callers a raw VRAMRegistry* out of
+    // the Dispatcher, which is how /vram, /gpus, /taggers, /upscalers,
+    // /bgremovers and main.cpp's ceiling arming all reached past Gpu into the
+    // implementation. They go through Gpus::instance().lane(i).card() now, so
+    // the card really is the only way to the ledger.
 
 private:
     // sdxl_baked_key_path is GONE. It synthesised a "<stem>#bake=<hex>" sibling
@@ -575,11 +580,11 @@ private:
     // DeviceCopy keeps its own, so both are gone rather than relocated.
 
     std::vector<std::unique_ptr<Worker>> workers_;
-    // GPU-split: owning map of PHYSICAL cuda_index -> that card's single VRAMRegistry.
-    // Every logical lane's Worker holds a shared_ptr to its card's entry, so the ledger
-    // (residency, tokens, budget, allocator fence) is per CARD, never per lane.
     // registries_by_cuda_index_ is GONE. The Dispatcher does not own ledgers any
     // more; each Gpu owns its own and a Worker borrows a handle to its card's.
+    // The property that mattered survives and is now structural rather than
+    // maintained: the ledger (residency, tokens, budget, allocator fence) is per
+    // CARD, never per lane, because one Gpu IS one physical card.
 
     // Round-robin cursor for tagger_device() — spreads direct (parallel)
     // tagger forwards across the tagger-loaded GPUs.

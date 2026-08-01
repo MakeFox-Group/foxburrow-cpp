@@ -232,6 +232,37 @@ public:
     std::size_t pinned_workspace_bytes() const;
     // Tagger/VLM workspace the ledger must treat as permanently spoken for.
     void        reserve_pinned_workspace(std::size_t bytes);
+    // Identity of the residency store backing this card. Two lanes of a split
+    // card MUST report the same value; /vram exposes it so a per-lane
+    // regression fails loudly at boot rather than as an OOM at 1/N.
+    // STARTUP ONLY, and the sole route to the allocator fence. offpool is the
+    // measured CUDA-context + warmed-handle constant; safety is the INI margin.
+    // Merged into one call because the old two-step had an ordering dependency
+    // (set_offpool_constant BEFORE set_budget) that lived only in a comment.
+    // Idempotent: with GPU-split it is called once per lane with identical
+    // values, and the fence arms exactly once per CARD regardless.
+    void set_ceiling(std::size_t offpool_bytes, std::size_t safety_bytes);
+    void set_fence_floor(std::size_t bytes);
+
+    std::uint64_t residency_store_id() const;
+    // The rest of the ledger's diagnostic surface, forwarded so /vram reads the
+    // CARD rather than reaching past it into the registry. These are the fields
+    // the plan requires /vram to expose (budget, available, offpool0, fence) --
+    // the read path that made the re-anchor storm diagnosable in the first
+    // place, and with CLI entrypoints gone the only one there is.
+    std::size_t   reclaimable_bytes() const;
+    std::size_t   reserved_bytes()    const;
+    std::size_t   offpool_bytes()     const;
+    std::size_t   card_total_bytes()  const;
+    double        fence_fraction()    const;
+    std::int64_t  fence_set_unix_s()  const;
+    // Total bytes the ledger accounts as resident on this card.
+    std::size_t resident_bytes() const;
+    // Bytes resident for one (family, label). NOTE the plan's correction #5:
+    // the underlying call returns the FIRST matching entry, not a sum, and an
+    // SDXL checkpoint has four -- so treat it as a presence probe, not a total.
+    std::size_t resident_bytes_for(const std::string& family,
+                                   const std::string& label) const;
     std::size_t ledger_free_vram() const;    // registry's cudaMemGetInfo free
     std::size_t ledger_total_vram() const;   // registry's cudaMemGetInfo total,
                                              // 0 on query failure -- NOT the same

@@ -273,6 +273,60 @@ std::shared_ptr<VRAMRegistry> Gpu::ledger_handle() const {
     return ledger_;
 }
 
+void Gpu::set_ceiling(std::size_t offpool_bytes, std::size_t safety_bytes) {
+    if (auto* reg = ledger()) reg->set_ceiling(offpool_bytes, safety_bytes);
+}
+
+void Gpu::set_fence_floor(std::size_t bytes) {
+    if (auto* reg = ledger()) reg->set_fence_floor(bytes);
+}
+
+std::uint64_t Gpu::residency_store_id() const {
+    auto* reg = ledger();
+    return reg ? reg->store_id() : 0;
+}
+
+std::size_t Gpu::reclaimable_bytes() const {
+    auto* reg = ledger();
+    return reg ? reg->reclaimable_bytes() : 0;
+}
+
+std::size_t Gpu::reserved_bytes() const {
+    auto* reg = ledger();
+    return reg ? reg->reserved_bytes() : 0;
+}
+
+std::size_t Gpu::offpool_bytes() const {
+    auto* reg = ledger();
+    return reg ? reg->offpool_bytes() : 0;
+}
+
+std::size_t Gpu::card_total_bytes() const {
+    auto* reg = ledger();
+    return reg ? reg->card_total_bytes() : 0;
+}
+
+double Gpu::fence_fraction() const {
+    auto* reg = ledger();
+    return reg ? reg->fence_fraction() : 0.0;
+}
+
+std::int64_t Gpu::fence_set_unix_s() const {
+    auto* reg = ledger();
+    return reg ? reg->fence_set_unix_s() : 0;
+}
+
+std::size_t Gpu::resident_bytes() const {
+    auto* reg = ledger();
+    return reg ? reg->bytes_resident() : 0;
+}
+
+std::size_t Gpu::resident_bytes_for(const std::string& family,
+                                    const std::string& label) const {
+    auto* reg = ledger();
+    return reg ? reg->resident_bytes_for(family, label) : 0;
+}
+
 std::size_t Gpu::ledger_free_vram() const {
     auto* reg = ledger();
     return reg ? reg->free_vram() : 0;

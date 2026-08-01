@@ -4329,31 +4329,32 @@ void handle_one_request(
             if (path_only == "/vram") {
                 nlohmann::json arr = nlohmann::json::array();
                 for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
-                    auto* reg = dispatcher.vram_registry(static_cast<int>(i));
-                    if (!reg) continue;
+                    const auto& card =
+                        foxburrow::Gpus::instance().lane(static_cast<int>(i)).card();
+                    if (!card.has_ledger()) continue;
                     nlohmann::json j;
                     j["index"]            = i;              // logical worker (lane)
-                    j["cuda_index"]       = reg->device().index();   // physical card
-                    j["store_id"]         = reg->store_id();
-                    j["device"]           = reg->device().str();
-                    j["total_vram_bytes"] = reg->total_vram();
-                    j["free_vram_bytes"]  = reg->free_vram();
-                    j["resident_bytes"]   = reg->bytes_resident();
+                    j["cuda_index"]       = card.cuda_index();       // physical card
+                    j["store_id"]         = card.residency_store_id();
+                    j["device"]           = card.device().str();
+                    j["total_vram_bytes"] = card.ledger_total_vram();
+                    j["free_vram_bytes"]  = card.ledger_free_vram();
+                    j["resident_bytes"]   = card.resident_bytes();
 
                     // The ledger. budget is the static usable cap; available is
                     // the physical-floor admission denominator (fresh
                     // cudaMemGetInfo); cached_available is the scheduler's
                     // first-pass ranking number and must not diverge far from it.
-                    j["budget_bytes"]           = reg->budget_bytes();
-                    j["available_bytes"]        = reg->available_bytes();
-                    j["cached_available_bytes"] = reg->cached_available_bytes();
-                    j["reclaimable_bytes"]      = reg->reclaimable_bytes();
-                    j["reserved_bytes"]         = reg->reserved_bytes();
-                    j["pinned_workspace_bytes"] = reg->pinned_workspace_bytes();
-                    j["offpool0_bytes"]         = reg->offpool_bytes();
-                    j["card_total_bytes"]       = reg->card_total_bytes();
-                    j["fence_fraction"]         = reg->fence_fraction();
-                    j["fence_set_unix_s"]       = reg->fence_set_unix_s();
+                    j["budget_bytes"]           = card.budget_bytes();
+                    j["available_bytes"]        = card.available_bytes();
+                    j["cached_available_bytes"] = card.cached_available_bytes();
+                    j["reclaimable_bytes"]      = card.reclaimable_bytes();
+                    j["reserved_bytes"]         = card.reserved_bytes();
+                    j["pinned_workspace_bytes"] = card.pinned_workspace_bytes();
+                    j["offpool0_bytes"]         = card.offpool_bytes();
+                    j["card_total_bytes"]       = card.card_total_bytes();
+                    j["fence_fraction"]         = card.fence_fraction();
+                    j["fence_set_unix_s"]       = card.fence_set_unix_s();
 
                     // Capability class. Quantization is a per-card fork of one
                     // master and the forks are large enough to flip
@@ -4381,7 +4382,7 @@ void handle_one_request(
                     // holder frees nothing, which is why a planner that sums
                     // declared bytes over a shared payload over-promises.
                     // `payload_shared_by` counts holders within this card.
-                    const auto snap = reg->snapshot();
+                    const auto snap = card.residency_snapshot();
                     std::unordered_map<std::string, int> holders;
                     for (const auto& e : snap)
                         if (e.payload.valid()) ++holders[e.payload.digest.hex()];
@@ -4487,15 +4488,12 @@ void handle_one_request(
                     j["pinned_on"] = nlohmann::json::array();
                     j["loaded_on"] = nlohmann::json::array();
                     for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
-                        if (auto* reg = dispatcher.vram_registry(static_cast<int>(i))) {
-                            const bool resident = reg->resident_bytes_for("tagger", n) > 0;
-                            if (resident) j["loaded_on"].push_back(i);
-                        }
-                        if (auto* reg2 = dispatcher.vram_registry(static_cast<int>(i))) {
-                            if (global_tagger_cache().is_pinned(n, reg2->device())) {
-                                j["pinned_on"].push_back(i);
-                            }
-                        }
+                        const auto& card = foxburrow::Gpus::instance().lane(
+                            static_cast<int>(i)).card();
+                        if (card.resident_bytes_for("tagger", n) > 0)
+                            j["loaded_on"].push_back(i);
+                        if (global_tagger_cache().is_pinned(n, card.device()))
+                            j["pinned_on"].push_back(i);
                     }
                     arr.push_back(std::move(j));
                 }
@@ -4512,10 +4510,9 @@ void handle_one_request(
                     j["name"] = n;
                     j["loaded_on"] = nlohmann::json::array();
                     for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
-                        if (auto* reg = dispatcher.vram_registry(static_cast<int>(i))) {
-                            if (reg->resident_bytes_for("bgremover", n) > 0) {
-                                j["loaded_on"].push_back(i);
-                            }
+                        if (foxburrow::Gpus::instance().lane(static_cast<int>(i))
+                                .card().resident_bytes_for("bgremover", n) > 0) {
+                            j["loaded_on"].push_back(i);
                         }
                     }
                     arr.push_back(std::move(j));
@@ -4533,10 +4530,9 @@ void handle_one_request(
                     j["name"] = n;
                     j["loaded_on"] = nlohmann::json::array();
                     for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
-                        if (auto* reg = dispatcher.vram_registry(static_cast<int>(i))) {
-                            if (reg->resident_bytes_for("upscaler", n) > 0) {
-                                j["loaded_on"].push_back(i);
-                            }
+                        if (foxburrow::Gpus::instance().lane(static_cast<int>(i))
+                                .card().resident_bytes_for("upscaler", n) > 0) {
+                            j["loaded_on"].push_back(i);
                         }
                     }
                     arr.push_back(std::move(j));
@@ -4560,14 +4556,15 @@ void handle_one_request(
                 // includes the display name clients show to users.
                 auto wsts = dispatcher.worker_statuses();
                 for (std::size_t i = 0; i < dispatcher.worker_count(); ++i) {
-                    auto* reg = dispatcher.vram_registry(static_cast<int>(i));
+                    const auto& card =
+                        foxburrow::Gpus::instance().lane(static_cast<int>(i)).card();
                     nlohmann::json g;
                     g["index"] = i;
-                    if (reg) {
-                        g["device"] = reg->device().str();
-                        g["vram"]["free"]     = reg->free_vram();
-                        g["vram"]["total"]    = reg->total_vram();
-                        g["vram"]["resident"] = reg->bytes_resident();
+                    if (card.has_ledger()) {
+                        g["device"] = card.device().str();
+                        g["vram"]["free"]     = card.ledger_free_vram();
+                        g["vram"]["total"]    = card.ledger_total_vram();
+                        g["vram"]["resident"] = card.resident_bytes();
                     }
                     if (i < wsts.size()) {
                         g["name"] = wsts[i].device_name;

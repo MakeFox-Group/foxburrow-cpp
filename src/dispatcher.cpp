@@ -439,12 +439,6 @@ Dispatcher::~Dispatcher() {
     // replaces (that loop existed to make dangling global pointers fail fast).
 }
 
-VRAMRegistry* Dispatcher::vram_registry(int worker_index) {
-    if (worker_index < 0 || worker_index >= static_cast<int>(workers_.size())) {
-        return nullptr;
-    }
-    return workers_[worker_index]->vram.get();
-}
 
 std::optional<torch::Device> Dispatcher::find_aux_for_model(
     const std::string& model_name) const

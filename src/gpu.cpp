@@ -352,6 +352,21 @@ std::size_t Gpu::warm_bytes(const std::vector<ContentKey>& keys) const {
     return n;
 }
 
+bool Gpu::model_resident(ledger::Token t) const {
+    auto* reg = ledger();
+    return reg && reg->is_resident(t);
+}
+
+bool Gpu::model_pinned(ledger::Token t) const {
+    auto* reg = ledger();
+    return reg && reg->is_pinned(t);
+}
+
+bool Gpu::set_model_bytes(ledger::Token t, std::size_t bytes) {
+    auto* reg = ledger();
+    return reg && reg->set_bytes(t, bytes);
+}
+
 std::uint64_t Gpu::residency_store_id() const {
     auto* reg = ledger();
     return reg ? reg->store_id() : 0;

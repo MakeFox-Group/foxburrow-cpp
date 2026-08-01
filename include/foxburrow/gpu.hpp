@@ -234,6 +234,14 @@ public:
 
     ledger::Token register_model(ledger::Entry e);
     void        forget_model(ledger::Token t);
+    // The last three the ledger exposed that Gpu did not. With these,
+    // ComponentManager needs no VRAMRegistry* of its own — the card is the
+    // whole residency surface.
+    bool        model_resident(ledger::Token t) const;
+    bool        model_pinned(ledger::Token t) const;
+    // Correct a registered entry's byte count after the fact (a loader that
+    // learns its true resident footprint only once the weights are up).
+    bool        set_model_bytes(ledger::Token t, std::size_t bytes);
     std::size_t pinned_workspace_bytes() const;
     // Tagger/VLM workspace the ledger must treat as permanently spoken for.
     void        reserve_pinned_workspace(std::size_t bytes);

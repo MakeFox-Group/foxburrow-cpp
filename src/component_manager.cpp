@@ -91,11 +91,14 @@ std::size_t free_vram_on(torch::Device device) {
 }  // namespace
 
 ComponentManager::ComponentManager(torch::Device device,
-                                   c10::ScalarType inference_dtype,
-                                   VRAMRegistry* registry)
-    : device_(device), inference_dtype_(inference_dtype), registry_(registry)
+                                   c10::ScalarType inference_dtype)
+    : device_(device), inference_dtype_(inference_dtype)
 {
     // No-op: nothing loads until first get_*().
+}
+
+Gpu& ComponentManager::card() const {
+    return Gpus::instance().card(device_.index());
 }
 
 ComponentManager::~ComponentManager() {
@@ -159,7 +162,7 @@ void ComponentManager::set_label(std::string label) {
 
 bool ComponentManager::any_component_pinned() {
     auto p = [this](ledger::Token t) {
-        return t != ledger::kInvalidToken && registry_->is_pinned(t);
+        return t != ledger::kInvalidToken && card().model_pinned(t);
     };
     return p(tok_clip_l_) || p(tok_clip_g_) || p(tok_unet_)
         || p(tok_vae_)    || p(tok_lora_);
@@ -188,7 +191,7 @@ void ComponentManager::clear_loras_all() {
     if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
     if (unet_loaded_)   foxburrow::clear_loras(*unet_);
     if (tok_lora_ != ledger::kInvalidToken) {
-        registry_->forget(tok_lora_);
+        card().forget_model(tok_lora_);
         tok_lora_ = ledger::kInvalidToken;
     }
     lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
@@ -200,7 +203,7 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
 
     if (tok_lora_ != ledger::kInvalidToken) {
         if (total == 0) {                    // nothing attached anywhere
-            registry_->forget(tok_lora_);
+            card().forget_model(tok_lora_);
             tok_lora_ = ledger::kInvalidToken;
             return;
         }
@@ -216,7 +219,7 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
         // clear_loras() on the live modules, so the retry and every
         // remaining sampler step would silently run on a CLEAN UNet and the
         // job would report success with the LoRA missing from the output.
-        if (registry_->set_bytes(tok_lora_, total)) return;
+        if (card().set_model_bytes(tok_lora_, total)) return;
         tok_lora_ = ledger::kInvalidToken;   // evicted under us → re-register
     }
     if (total == 0) return;   // nothing attached anywhere → no entry
@@ -244,7 +247,7 @@ void ComponentManager::register_lora_residency(LoraSlot slot, std::size_t bytes)
         lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
         return true;
     };
-    tok_lora_ = registry_->register_entry(std::move(e));
+    tok_lora_ = card().register_model(std::move(e));
 }
 
 // ComponentManager::register_load is DELETED — it was dead, and it did not
@@ -299,7 +302,7 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
         clip_l_sig_    = model->applied_lora_sig_on(card);
         clip_l_loaded_ = true;
     }
-    if (tok_clip_l_) registry_->touch(tok_clip_l_);
+    if (tok_clip_l_) card().touch_model(tok_clip_l_);
     return clip_l_;
 }
 
@@ -324,7 +327,7 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
         clip_g_sig_    = model->applied_lora_sig_on(card);
         clip_g_loaded_ = true;
     }
-    if (tok_clip_g_) registry_->touch(tok_clip_g_);
+    if (tok_clip_g_) card().touch_model(tok_clip_g_);
     return clip_g_;
 }
 
@@ -370,7 +373,7 @@ SDXLUNet& ComponentManager::get_unet() {
         unet_baked_sig_ = pending_bake_sig_;
         unet_loaded_    = true;
     }
-    if (tok_unet_) registry_->touch(tok_unet_);
+    if (tok_unet_) card().touch_model(tok_unet_);
     return unet_;
 }
 
@@ -419,10 +422,6 @@ AutoencoderKL ComponentManager::get_vae() {
     }
     tok_vae_ = handle.token;   // remember for ensure_vram_for_stage / OOM active
     return handle.model;
-}
-
-Gpu& ComponentManager::card() const {
-    return Gpus::instance().card(device_.index());
 }
 
 // LOCKING CONTRACT: this MUTATES the shared device copy (clear_loras below), so
@@ -502,7 +501,7 @@ void ComponentManager::unload_clip_l() {
     clip_l_        = CLIPLEncoder(nullptr);
     clip_l_loaded_ = false;
     tok_clip_l_    = ledger::kInvalidToken;
-    if (tok) registry_->unload(tok);
+    if (tok) card().unload_model(tok);
 }
 void ComponentManager::unload_clip_g() {
     if (!clip_g_loaded_) return;
@@ -510,11 +509,11 @@ void ComponentManager::unload_clip_g() {
     clip_g_        = CLIPGEncoder(nullptr);
     clip_g_loaded_ = false;
     tok_clip_g_    = ledger::kInvalidToken;
-    if (tok) registry_->unload(tok);
+    if (tok) card().unload_model(tok);
 }
 void ComponentManager::unload_unet() {
     if (unet_loaded_ && tok_unet_) {
-        registry_->unload(tok_unet_);
+        card().unload_model(tok_unet_);
     }
 }
 void ComponentManager::unload_vae() {
@@ -610,8 +609,7 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
     // via its eviction hook.) Tokens are monotonic and never recycled, so a missing entry means
     // definitively gone. One re-sync here heals every downstream consumer consistently, and
     // mirrors the lazy validation bytes_of() already does against its snapshot.
-    if (tok_vae_ != ledger::kInvalidToken && registry_
-        && !registry_->is_resident(tok_vae_)) {
+    if (tok_vae_ != ledger::kInvalidToken && !card().model_resident(tok_vae_)) {
         tok_vae_ = ledger::kInvalidToken;
     }
 
@@ -679,7 +677,7 @@ AdmissionResult ComponentManager::ensure_vram_for_stage_adm(
                  cudnn_workspace_bytes_ / (1024.0 * 1024.0),
                  room / (1024.0 * 1024.0),
                  unloaded_keep_bytes / (1024.0 * 1024.0),
-                 registry_->available_bytes() / (1024.0 * 1024.0));
+                 card().available_bytes() / (1024.0 * 1024.0));
 
     // audit HIGH #2: pin the in-use components (the keep set + the at-output LoRA)
     // BEFORE admission so a concurrent stage / OOM-recovery cannot evict them — and
@@ -736,7 +734,7 @@ std::size_t ComponentManager::available_for_activations(
     // safety margin), no cudaMemGetInfo poll: budget − cuDNN workspace −
     // bytes_of(keep). bytes_of(keep) is the registry-measured size if loaded,
     // else the header-derived real_size_for.
-    const std::size_t budget = registry_->budget_bytes();
+    const std::size_t budget = card().budget_bytes();
     if (budget == 0) return SIZE_MAX;   // ledger unconfigured → treat as unlimited
 
     std::size_t keep_bytes = 0;
@@ -744,7 +742,7 @@ std::size_t ComponentManager::available_for_activations(
     // snapshot() takes a lock and deep-copies + scores every entry. We only read
     // `bytes` (constant across these calls within one ensure), so a single
     // snapshot is byte-identical to four.
-    const auto reg_snap = registry_->snapshot();
+    const auto reg_snap = card().residency_snapshot();
     auto bytes_of = [&](ComponentKind k, ledger::Token t) -> std::size_t {
         if (t != ledger::kInvalidToken) {
             // Loaded — its measured bytes are in the registry entry.

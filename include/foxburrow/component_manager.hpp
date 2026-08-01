@@ -10,7 +10,7 @@
 #include "foxburrow/sdxl_checkpoint.hpp"
 #include "foxburrow/unet.hpp"
 #include "foxburrow/vae.hpp"
-#include "foxburrow/vram_registry.hpp"
+#include "foxburrow/vram_ledger.hpp"   // VRAMReservation / AdmissionResult / Token
 
 #include <torch/torch.h>
 
@@ -75,9 +75,9 @@ std::size_t sdxl_component_bytes_on_device(
 // simply drop the torch::nn module to release VRAM.
 class ComponentManager {
 public:
+    // No ledger argument: the card owns residency and card() resolves it.
     ComponentManager(torch::Device device,
-                     c10::ScalarType inference_dtype,
-                     VRAMRegistry* registry);
+                     c10::ScalarType inference_dtype);
 
     ComponentManager(const ComponentManager&) = delete;
     ComponentManager& operator=(const ComponentManager&) = delete;
@@ -345,7 +345,10 @@ private:
 
     torch::Device device_;
     c10::ScalarType inference_dtype_;
-    VRAMRegistry* registry_;
+    // registry_ is GONE. The card IS the residency surface — every call that
+    // used it now goes through the card() accessor above, which resolves
+    // through Gpus (the owner). One fewer pointer to keep in step with the
+    // ledger's lifetime.
     // Liveness guard for registry eviction hooks (same fix as
     // ZImagePipeline::Impl). The per-device VRAMRegistry stores our unload
     // hooks as std::function and invokes them OUTSIDE its lock; a

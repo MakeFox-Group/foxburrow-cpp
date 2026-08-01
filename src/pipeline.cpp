@@ -2447,9 +2447,12 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
 
 // ---------- SDXLPipeline class ----------
 
+// `registry` is accepted and ignored: the ledger is owned by the card now, and
+// ComponentManager resolves it through Gpus. Kept in the signature only until
+// the call sites drop it in the same sweep that deletes VRAMRegistry.
 SDXLPipeline::SDXLPipeline(torch::Device device, c10::ScalarType inference_dtype,
-                           const ClipBPE& bpe, VRAMRegistry* registry)
-    : mgr_(device, inference_dtype, registry), bpe_(bpe) {}
+                           const ClipBPE& bpe, VRAMRegistry* /*registry*/)
+    : mgr_(device, inference_dtype), bpe_(bpe) {}
 
 void SDXLPipeline::set_bundle(Bundle bundle) {
     // SDXL now receives a fully-parsed `SDXLCheckpoint` in

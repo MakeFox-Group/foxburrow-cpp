@@ -71,6 +71,24 @@ public:
 
     void drop(const ContentKey& key);
 
+    // Erase masters that nothing is using and that hold no device copy.
+    //
+    // These stores only ever INSERT, and every master owns a
+    // shared_ptr<const SDXLCheckpoint> so it can re-materialise after eviction.
+    // That pin outlives the checkpoint pool's own accounting: evict_to_fit_
+    // debits host_bytes() and reports the RAM reclaimed while the immortal
+    // masters still reference the bag, so after cycling N checkpoints RSS is
+    // ~N x bag size while /caches shows the pool inside its budget. Distinct
+    // bake signatures multiply it and pin their whole LoRA file set too, on a
+    // keyspace this header itself calls unbounded.
+    //
+    // Called from the checkpoint pool's on_evict. The two conditions make it
+    // safe: use_count()==1 means only this store holds the master, and no
+    // resident copy means nothing on any card is serving from it — so it is
+    // pure host ballast. Anything in use is untouched, and a later request
+    // simply re-produces it.
+    std::size_t sweep_unreferenced();
+
 private:
     std::mutex                                                                  mu_;
     std::unordered_map<ContentKey, std::shared_ptr<ClipModel<Encoder>>, ContentKeyHash> models_;
@@ -128,6 +146,11 @@ public:
         const ContentKey& key, const std::string& label, c10::ScalarType dtype,
         double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
         const UnetModel::BakeStack& bake_stack, const std::string& bake_sig);
+
+    // See ClipStore::sweep_unreferenced. A UnetModel pins the checkpoint bag AND
+    // every LoRA SafetensorsFile in its bake stack, so an immortal one here is
+    // the most expensive version of that leak.
+    std::size_t sweep_unreferenced();
 
 private:
     std::mutex                                                            mu_;

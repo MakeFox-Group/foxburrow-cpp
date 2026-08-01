@@ -135,6 +135,7 @@ public:
         bool load_published = false;
         struct LoadLockGuard {
             DeviceModuleCache* self; const Key& key; const bool& published;
+            const std::shared_ptr<std::mutex>& mine;
             ~LoadLockGuard() {
                 // Runs during unwinding of a FAILED load — see the identical guard
                 // in component_module_cache.hpp. A throw out of a destructor is an
@@ -142,10 +143,29 @@ public:
                 try {
                     if (published) return;
                     std::unique_lock wl(self->mu_);
-                    self->load_locks_.erase(key);
+                    // Erase ONLY IF the slot still holds THIS thread's mutex.
+                    //
+                    // An unconditional erase(key) removed a lock other threads
+                    // were still parked on: T1 fails and erases the slot while T2
+                    // is blocked on L1; T3 then finds no slot, creates L2, and
+                    // loads the same key CONCURRENTLY with T2. Both register a
+                    // ledger Entry, and the publish is an unconditional
+                    // `by_key_[key] = ...` that drops the displaced Entry's token
+                    // without forget()/unload() — permanent phantom residency,
+                    // and the orphan's hook then matches the SURVIVING row and can
+                    // erase that instead.
+                    //
+                    // The destructor runs while this thread still holds *mine
+                    // (load_guard is declared before this guard, so it is
+                    // destroyed after), which is what makes the identity test the
+                    // right one: a slot holding our mutex has no other owner that
+                    // matters.
+                    auto it = self->load_locks_.find(key);
+                    if (it != self->load_locks_.end() && it->second == mine)
+                        self->load_locks_.erase(it);
                 } catch (...) {}
             }
-        } load_lock_guard{this, key, load_published};
+        } load_lock_guard{this, key, load_published, lock_ptr};
 
         // Re-check under the load lock (another thread may have loaded already).
         {
@@ -212,17 +232,29 @@ public:
             token = g->register_model(std::move(re));
         }
 
+        ledger::Token displaced = ledger::kInvalidToken;
         {
             std::unique_lock wl(mu_);
+            // A row already here means a concurrent load for this key won the
+            // publish race. Overwriting it silently dropped that Entry's token —
+            // the ledger kept charging for a module nobody could ever unload.
+            // Capture it and route it through the ledger below instead.
+            if (auto prev = by_key_.find(key); prev != by_key_.end())
+                displaced = prev->second.token;
             Entry ent;
             ent.value  = value;
             ent.token  = token;
             ent.device = device;
             by_key_[key] = std::move(ent);
-            // Erase the load lock atomically with the publish.
+            // Erase the load lock atomically with the publish. Unconditional here
+            // (unlike the failure guard): we are the thread that published, so any
+            // waiter re-checking under the lock now finds the entry.
             load_locks_.erase(key);
         }
         load_published = true;
+        if (displaced != ledger::kInvalidToken && displaced != token) {
+            if (auto* g = ledger_card(device)) g->unload_model(displaced);
+        }
 
         return value;
     }

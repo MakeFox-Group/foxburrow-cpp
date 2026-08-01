@@ -70,15 +70,18 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
     spdlog::info("[{}] {} ({}) ready in {} ms ({:.1f} MiB, shared)",
-                 dev.str(), kName, label_, ms, module_bytes / (1024.0 * 1024.0));
+                 dev.str(), kName, label_, ms, measured / (1024.0 * 1024.0));
 
-    DeviceCopy copy(model, module_bytes);
+    // `measured`, not the bare module footprint — module_bytes.hpp's floor
+    // contract is "callers take max(...) so the registry never under-counts",
+    // which UnetModel and ComponentModel already follow.
+    DeviceCopy copy(model, measured);
     if (g.has_ledger()) {
         ledger::Entry re;
         re.family         = "sdxl";
         re.subkind        = subkind_;
         re.label          = label_;
-        re.bytes          = module_bytes;
+        re.bytes          = measured;   // the floor contract, as above
         re.payload        = this->key().hash;
         re.evict_priority = evict_priority_;
         // DECLINE on the INNER module's refcount, exactly as the
@@ -122,6 +125,36 @@ void ClipStore<Encoder>::drop(const ContentKey& key)
 {
     std::lock_guard<std::mutex> lk(mu_);
     models_.erase(key);
+}
+
+namespace {
+// True iff this master is pure HOST BALLAST: nobody outside the store holds it,
+// and it has no device copy on any card. Its only remaining cost is the pins it
+// carries (the checkpoint bag, and for a UNet every LoRA file in its bake stack).
+//
+// `store_refs` is how many references the store itself accounts for at the call
+// site — the map's own, plus any local the caller is holding to make this test.
+bool is_host_ballast(const std::shared_ptr<ModelBase>& m, long store_refs) {
+    if (!m || m.use_count() != store_refs) return false;   // still in use
+    if (!Gpus::initialised()) return true;
+    for (const Gpu* g : Gpus::instance().all())
+        if (g && m->resident_on(*g)) return false;
+    return true;
+}
+}  // namespace
+
+template <class Encoder>
+std::size_t ClipStore<Encoder>::sweep_unreferenced()
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    std::size_t n = 0;
+    for (auto it = models_.begin(); it != models_.end(); ) {
+        // 2 = the map's reference + `base`.
+        std::shared_ptr<ModelBase> base = it->second;
+        if (is_host_ballast(base, 2)) { it = models_.erase(it); ++n; }
+        else                          { ++it; }
+    }
+    return n;
 }
 
 template class ClipModel<CLIPLEncoder>;
@@ -263,6 +296,18 @@ std::shared_ptr<UnetModel> UnetStore::get_or_produce(
                                          bake_stack, bake_sig);
     models_.emplace(key, m);
     return m;
+}
+
+std::size_t UnetStore::sweep_unreferenced()
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    std::size_t n = 0;
+    for (auto it = models_.begin(); it != models_.end(); ) {
+        std::shared_ptr<ModelBase> base = it->second;   // 2 = map's ref + this one
+        if (is_host_ballast(base, 2)) { it = models_.erase(it); ++n; }
+        else                          { ++it; }
+    }
+    return n;
 }
 
 namespace {

@@ -26,10 +26,20 @@ namespace foxburrow {
 // and every cold miss re-read the file.
 class UpscalerModel final : public Model<RRDBNet> {
 public:
+    // `pinned` is a PREDICATE over the target card, not a bool snapshot.
+    //
+    // A snapshot froze the pin state sampled at the FIRST get_slot into the
+    // master, and the pool producer does not re-run on a hit — so a pin
+    // registered afterwards never reached a copy materialised later, and a
+    // model that was evicted and reloaded came back unpinned. The ContentKey is
+    // device-independent while the pin set is keyed name|device, so the frozen
+    // flag also leaked sideways: a master first created pinned for cuda:0
+    // registered pinned=true on cuda:1.
+    using PinPredicate = std::function<bool(int cuda_index)>;
     UpscalerModel(ContentKey key, std::filesystem::path path,
-                  std::string label, bool pinned)
+                  std::string label, PinPredicate pinned)
         : Model<RRDBNet>(std::move(key)),
-          path_(std::move(path)), label_(std::move(label)), pinned_(pinned) {}
+          path_(std::move(path)), label_(std::move(label)), pinned_(std::move(pinned)) {}
 
     std::size_t host_bytes() const noexcept override { return 0; }
 
@@ -62,7 +72,8 @@ protected:
             re.family  = "upscaler";
             re.subkind = "rrdbnet";
             re.label   = label_;
-            re.pinned  = pinned_;
+            // Asked at MATERIALISE time, per card — see the ctor.
+            re.pinned  = pinned_ && pinned_(g.cuda_index());
             re.bytes   = footprint;
             re.payload = key().hash;   // content identity, so two requests for the
                                        // same file share one entry rather than two
@@ -87,7 +98,7 @@ protected:
 private:
     std::filesystem::path path_;
     std::string           label_;
-    bool                  pinned_ = false;
+    PinPredicate          pinned_;
 };
 
 
@@ -174,9 +185,15 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
         path = fb_path;
     }
 
-    const std::string k = key_of(name, device);
-    bool is_pinned = false;
-    { std::shared_lock lk(meta_mu_); is_pinned = pinned_.count(k) > 0; }
+    // LIVE pin predicate, not a snapshot: the master outlives this call and is
+    // reused across cards and across evict/reload cycles, so it must ask the
+    // cache each time it materialises rather than carry whatever was true here.
+    UpscalerModel::PinPredicate pin_pred =
+        [this, name](int cuda_index) {
+            const std::string kk = key_of(name, torch::Device(torch::kCUDA, cuda_index));
+            std::shared_lock lk(meta_mu_);
+            return pinned_.count(kk) > 0;
+        };
 
     // The master lives in the [cache-3] forever pool: two files, ~134 MB on disk,
     // wanted constantly and cheap to hold. Before this it had NO host cache at
@@ -190,7 +207,7 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
 
     auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
         key, [&]() -> std::shared_ptr<ModelBase> {
-            return std::make_shared<UpscalerModel>(key, path, name, is_pinned);
+            return std::make_shared<UpscalerModel>(key, path, name, pin_pred);
         });
 
     UpscalerSlot out;
@@ -213,8 +230,10 @@ void UpscalerCache::pin_model(const std::string& name, torch::Device device) {
         pinned_.insert(k);
     }
     // Pin whatever is already resident. A model not yet loaded picks the flag
-    // up at materialise() from pinned_, so pinning before OR after a load both
-    // work -- previously only "after" did, because the token was the only route.
+    // up at materialise() by ASKING pinned_ through the model's pin predicate, so
+    // pinning before OR after a load both work -- and, unlike the bool the model
+    // used to carry, so does a pin registered after the master already exists, a
+    // reload following an eviction, and a pin that applies to only one card.
     Gpu& card = Gpus::instance().card(device.index());
     for (const auto& e : card.residency_snapshot()) {
         if (e.family == "upscaler" && e.label == name) card.pin_model(e.token, true);

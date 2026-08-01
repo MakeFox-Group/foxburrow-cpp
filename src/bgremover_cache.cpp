@@ -21,10 +21,18 @@ namespace foxburrow {
 // from ContentKey::of_file on that path rather than from a file digest.
 class BgremoverModel final : public Model<LoadedBiRefNet> {
 public:
+    // `pinned` is a PREDICATE over the target card, not a bool snapshot —
+    // identical reasoning to UpscalerModel. A snapshot froze the state sampled
+    // at the first get(), the pool producer does not re-run on a hit, and the
+    // ContentKey is device-independent while the pin set is keyed name|device:
+    // so a pin registered later never landed, an evict/reload came back
+    // unpinned, and a master first created pinned for one card registered
+    // pinned=true on another.
+    using PinPredicate = std::function<bool(int cuda_index)>;
     BgremoverModel(ContentKey key, std::filesystem::path path, std::string label,
-                   c10::ScalarType dtype, bool pinned)
+                   c10::ScalarType dtype, PinPredicate pinned)
         : Model<LoadedBiRefNet>(std::move(key)), path_(std::move(path)),
-          label_(std::move(label)), dtype_(dtype), pinned_(pinned) {}
+          label_(std::move(label)), dtype_(dtype), pinned_(std::move(pinned)) {}
 
     // build_birefnet loads straight to the device; nothing is retained on the
     // host, so the pool holds identity + device copies, not bytes.
@@ -44,7 +52,7 @@ protected:
             re.family  = "bgremover";
             re.subkind = "birefnet";
             re.label   = label_;
-            re.pinned  = pinned_;
+            re.pinned  = pinned_ && pinned_(g.cuda_index());   // asked per card, at materialise
             re.bytes   = footprint;
             re.payload = key().hash;
             // Must RELEASE, not merely report. The registry drops its Entry
@@ -67,7 +75,7 @@ private:
     std::filesystem::path path_;
     std::string           label_;
     c10::ScalarType       dtype_;
-    bool                  pinned_ = false;
+    PinPredicate          pinned_;
 };
 
 
@@ -125,17 +133,22 @@ std::vector<std::string> BgremoverCache::available_names() const {
 LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device,
                                    c10::ScalarType dtype)
 {
-    const std::string k = make_key(name, device);
-
-    // Snapshot discovery dirs + pin state for this load (the template runs the
-    // loader out of its own lock; dirs_/pinned_ are our state under meta_mu_).
+    // Snapshot the discovery dirs for this load (the producer runs out of our
+    // lock; dirs_ is our state under meta_mu_). The pin state is NOT snapshotted
+    // — see pin_pred below.
     std::vector<std::filesystem::path> dirs_snapshot;
-    bool is_pinned = false;
     {
         std::shared_lock lk(meta_mu_);
         dirs_snapshot = dirs_;
-        is_pinned     = pinned_.count(k) > 0;
     }
+    // LIVE pin predicate rather than a snapshot: the master outlives this call
+    // and is reused across cards and across evict/reload cycles.
+    BgremoverModel::PinPredicate pin_pred =
+        [this, name](int cuda_index) {
+            const std::string kk = make_key(name, torch::Device(torch::kCUDA, cuda_index));
+            std::shared_lock lk(meta_mu_);
+            return pinned_.count(kk) > 0;
+        };
 
     // Resolve up front so a missing model throws before we touch the load lock.
     auto path = resolve(dirs_snapshot, name);
@@ -150,7 +163,7 @@ LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device
 
     auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
         key, [&]() -> std::shared_ptr<ModelBase> {
-            return std::make_shared<BgremoverModel>(key, path, name, dtype, is_pinned);
+            return std::make_shared<BgremoverModel>(key, path, name, dtype, pin_pred);
         });
     // copy_on, not on(): the returned LoadedBiRefNet is copied out of a reference
     // into the master's map, and an eviction can erase that node the instant on()
@@ -176,8 +189,11 @@ void BgremoverCache::pin_model(const std::string& name, torch::Device device) {
         std::unique_lock wl(meta_mu_);
         pinned_.insert(k);
     }
-    // Pin whatever is resident; a not-yet-loaded model picks the flag up at
-    // materialise() from pinned_. Previously only the after-load case worked.
+    // Pin whatever is resident; a not-yet-loaded model picks it up at
+    // materialise() by ASKING pinned_ through the model's pin predicate — which
+    // also covers a pin registered after the master exists, a reload after an
+    // eviction, and a pin that applies to only one card. The bool the model used
+    // to carry was frozen at first construction and did none of those.
     Gpu& card = Gpus::instance().card(device.index());
     for (const auto& e : card.residency_snapshot())
         if (e.family == "bgremover" && e.label == name) card.pin_model(e.token, true);

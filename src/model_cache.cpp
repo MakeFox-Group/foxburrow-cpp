@@ -1,5 +1,7 @@
 #include "foxburrow/model_cache.hpp"
 
+#include "foxburrow/gpus.hpp"   // evict_to_fit_ debits device copies via the ledger
+
 #include "foxburrow/model_loader_gate.hpp"   // cold-load concurrency permit
 
 #include <spdlog/spdlog.h>
@@ -71,6 +73,16 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
             auto m = map_.find(*it);
             if (m == map_.end()) continue;
+            // SKIP host-weightless masters. Evicting one frees ZERO host bytes,
+            // so it cannot move this loop toward its goal — it just throws away a
+            // master (and, since ~Model destroys copies_ directly, its device
+            // copies) for nothing. VaeModel, UpscalerModel, BgremoverModel and
+            // ComponentModel all report host_bytes()==0 because their weights
+            // live on the device, and `types = sdxl` puts sdxl-vae in the same
+            // pool as the multi-GiB checkpoints — so this pool really does
+            // interleave them, and the victim score has no size term to tell
+            // them apart.
+            if (m->second.model->host_bytes() == 0) continue;
             const double prio = priority_of_ ? priority_of_(m->second.model->type()) : 1.0;
             // Position from the back is the recency term; priority scales it, so
             // a low-priority entry needs far less idleness to be chosen.
@@ -79,10 +91,23 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             const double score = prio * age_rank;
             if (score < worst) { worst = score; victim = it; }
         }
+        // Nothing left that can free host bytes — stop rather than spin.
         if (victim == lru_.end()) break;
         const ContentKey k = *victim;
         auto m = map_.find(k);
         if (m != map_.end()) {
+            // Release device copies through the LEDGER before dropping the last
+            // reference to the master. ~Model destroys copies_ directly — no
+            // drop_from, no unload hook — so the GpuLedger Entry would survive as
+            // a phantom charging for VRAM nobody holds. Skipped when another
+            // holder remains, since the master (and its copies) outlive us then.
+            if (m->second.model.use_count() == 1 && Gpus::initialised()) {
+                for (Gpu* g : Gpus::instance().all()) {
+                    if (!g) continue;
+                    if (const auto tok = m->second.model->device_token_on(*g))
+                        g->unload_model(tok);
+                }
+            }
             resident_ -= std::min(resident_, m->second.model->host_bytes());
             map_.erase(m);
         }

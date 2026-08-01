@@ -151,13 +151,19 @@ protected:
                      measured / (1024.0 * 1024.0), dev.str(),
                      stats.missing.size(), stats.shape_mismatches.size());
 
-        DeviceCopy copy(model, module_bytes);
+        // Record `measured`, the same number the log line above prints, not the
+        // bare module footprint. module_bytes.hpp states the contract as
+        // "callers take max(...) so the registry never under-counts", and
+        // UnetModel and ComponentModel both follow it — the VAE recorded the
+        // floor while logging the max, so an operator read one MiB figure in the
+        // load line and a different one on /vram for the same entry.
+        DeviceCopy copy(model, measured);
         if (g.has_ledger()) {
             ledger::Entry re;
             re.family  = "vae";
             re.subkind = subkind_;
             re.label   = label_;
-            re.bytes   = module_bytes;
+            re.bytes   = measured;
             re.payload = key().hash;
             // KEEP-BIAS for the standalone override VAE, from [type-sdxl-vae].
             //

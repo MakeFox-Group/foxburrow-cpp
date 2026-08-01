@@ -241,10 +241,14 @@ struct DefaultsConfig {
     // Headroom the Z-Image DiT block-prefetcher leaves free (replaces the old
     // hardcoded 1536 MiB; available_bytes() is now foreign-aware so 512 suffices).
     int  vram_prefetch_reserve_mib = 512;
-    // >0 = periodically re-anchor each card's budget to live cudaMemGetInfo
-    // (reclaims a departed foreign tenant / tightens for an arrived one). 0=off.
-    // OFF-by-default diagnostic: log off-pool drift; never gates admission.
-    bool vram_offpool_shim = false;
+    // (`vram_offpool_shim` DELETED. It was parsed into this struct and shipped in
+    //  the example INI, and NOTHING ever read it — a documented knob that did
+    //  nothing. The two comment lines above it were staler still: they described
+    //  periodic budget re-anchoring, which was itself deleted when the allocator
+    //  fence became set-once. Not added to the retired-key hard-error list: that
+    //  list is for knobs whose ABSENCE silently changes sizing, and this one
+    //  never changed anything. [defaults] ignores unknown keys, so an operator
+    //  file that still sets it keeps starting.)
     // Proactive defrag: at each job boundary the runner probes the caching
     // allocator's inactive-split ratio (free fragments / total reserved); when
     // it reaches this, the allocator's "reserved but unallocated" blocks are
@@ -432,14 +436,25 @@ struct SchedulerConfig {
     double urgency_free_budget_ms    = 300000.0;   // 5 min
 };
 
-// What this card primarily serves. Drives the endpoint-aware router.
-//   primary — full SDXL/Z-Image worker. Runs /generate. May still serve
-//             /upscale etc. as a fallback when no aux is available.
-//   aux     — dedicated to small/fast endpoints (/upscale, /tag, /bgremove,
-//             VAE-only handoffs from primaries). Won't be picked for
-//             /generate unless no primary has capacity.
-//   mixed   — no preference; treated as both. The default when role is
-//             unset in the INI.
+// DESCRIPTIVE ONLY — this does NOT route anything.
+//
+// The comment here used to promise endpoint-aware routing ("aux won't be picked
+// for /generate unless no primary has capacity"). No code implements that: the
+// scheduler's candidate loop never consults the role, and grep finds no reader
+// outside the parse and the status echo. An operator who set `role = aux`
+// expecting their small card to stay off /generate got no such behaviour.
+//
+// Deliberately NOT implemented rather than documented away in the other
+// direction: a role filter in the placement loop is untested policy that would
+// need its own fallback tier for the case where the only card that FITS a stage
+// is an Aux one — common on a two-card box — and it would have to interact
+// correctly with the fit gate and the deferred-vs-structural reject
+// distinction. Getting that wrong terminalizes jobs. Per-card execution policy
+// already has real, enforced expressions: allow_ops/deny_ops, deny_stages and
+// deny_capabilities.
+//
+//   primary / aux / mixed — a LABEL, surfaced on /status for operators. mixed
+//                           is the default when role is unset.
 enum class GpuRole { Primary, Aux, Mixed };
 
 struct GpuConfig {

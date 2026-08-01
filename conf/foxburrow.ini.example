@@ -281,7 +281,6 @@ vram_prewarm_fp8 = true
 #   vram_fence_floor_mib   off-pool cushion per concurrent admitter (cuBLAS/cuDNN handle scratch).
 #   vram_emptycache_min_reclaim_mib  skip the self-reclaim emptyCache below this cached-free.
 #   vram_prefetch_reserve_mib        Z-Image DiT prefetcher headroom (was a hardcoded 1536).
-#   vram_offpool_shim      diagnostic off-pool drift logger; never gates admission.
 vram_admission_mode            = physical
 vram_admission_reject          = true
 vram_admission_defer           = true
@@ -289,7 +288,6 @@ vram_max_defers                = 3
 vram_fence_floor_mib           = 192
 vram_emptycache_min_reclaim_mib = 64
 vram_prefetch_reserve_mib      = 512
-vram_offpool_shim              = false
 
 # Fragmentation handling (detect-then-rebuild). The per-job-boundary probe walks
 # the DEFAULT caching pool (the retained tagger MemPool is filtered out so it
@@ -518,12 +516,22 @@ overprovision_slots = 2
 #     vlms              every VLM
 #     standalone_vaes   operator-override VAEs (sdxl-vae-fp16-fix, ...)
 #
-# Combined rule: a card runs op O on model M iff
-#     (allow_ops empty || O ∈ allow_ops)  AND  O ∉ deny_ops
-#     AND  for each model m needed by O:
-#         (allow_models empty || m ∈ allow_models)  AND  m ∉ deny_models
+# WHAT EACH LIST ACTUALLY GATES — they are not symmetric, despite reading that
+# way. Placement consults the OP lists only:
 #
-# If both lists are empty, the runtime fit check (per-stage VRAM cost)
+#   allow_ops / deny_ops / deny_stages / deny_capabilities
+#       ENFORCED at placement. A stage whose op is denied here is never placed
+#       on this card. This is the per-card execution policy.
+#
+#   allow_models / deny_models
+#       ADVERTISEMENT filter ONLY. They decide what this burrow tells the bot it
+#       can serve (a model is advertised if at least one alive card allows it),
+#       and they are re-expanded whenever the registry settles. The scheduler
+#       does NOT consult them, so a stage CAN be placed on a card whose
+#       deny_models lists its checkpoint. If the intent is "never run this model
+#       on this card", express it with deny_ops / deny_stages instead.
+#
+# If the op lists are empty, the runtime fit check (per-stage VRAM cost)
 # is the only filter — let the scheduler decide.
 # -----------------------------------------------------------------------------
 
@@ -535,8 +543,18 @@ overprovision_slots = 2
 # falls back to the nvidia-reported model name (e.g. "RTX 4070 SUPER").
 name         = 4070S-1
 enabled      = true
-# role        = mixed                    # primary | aux | mixed (default mixed)
-# (allow_ops / deny_ops / allow_models / deny_models all empty = unrestricted)
+# role        = mixed   # primary | aux | mixed (default mixed).
+#                       # DESCRIPTIVE LABEL ONLY — it is surfaced on /status and
+#                       # routes NOTHING. To keep work off a card, use deny_ops /
+#                       # deny_stages / deny_capabilities, which are enforced.
+#
+# allow_ops / deny_ops / deny_stages / deny_capabilities  — ENFORCED at placement.
+# allow_models / deny_models — ADVERTISEMENT filter only: they decide what this
+#   burrow tells the bot it can serve (a model is advertised if at least one
+#   alive card allows it). They are NOT a per-card execution gate; a stage can
+#   still be placed on a card whose deny_models lists its checkpoint. Use
+#   deny_ops / deny_stages for that.
+# (all empty = unrestricted)
 
 # Upscaler / tagger / bgremover model stems with strong residency on THIS
 # card. Two flavors:

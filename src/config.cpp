@@ -795,7 +795,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.vram_admission_defer  = get_or<bool>(*s, "vram_admission_defer",  c.defaults.vram_admission_defer);
         c.defaults.vram_max_defers = get_or<int>(*s, "vram_max_defers", c.defaults.vram_max_defers);
         c.defaults.vram_prefetch_reserve_mib = get_or<int>(*s, "vram_prefetch_reserve_mib", c.defaults.vram_prefetch_reserve_mib);
-        c.defaults.vram_offpool_shim = get_or<bool>(*s, "vram_offpool_shim", c.defaults.vram_offpool_shim);
         c.defaults.defrag_fragmentation_threshold =
             get_or<double>(*s, "defrag_fragmentation_threshold", c.defaults.defrag_fragmentation_threshold);
         c.defaults.frag_enabled =

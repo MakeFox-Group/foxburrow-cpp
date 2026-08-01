@@ -30,6 +30,7 @@ void FpCache::load() {
     rows_.clear();
     std::ifstream f(cache_path_);
     if (!f) return;
+    std::size_t parsed_lines = 0;   // vs rows_.size() → how much of the log is stale
     std::string line;
     while (std::getline(f, line)) {
         if (line.empty()) continue;
@@ -61,6 +62,39 @@ void FpCache::load() {
         } catch (const nlohmann::json::parse_error&) {
             // skip malformed line
         }
+        ++parsed_lines;
+    }
+    f.close();
+
+    // COMPACT ON LOAD. The file is an append-only log — every re-hash of a
+    // model appends another row for the same file — and its only rewriter was
+    // reachable solely from a LoRA rename. On a fleet with 35k LoRA files that
+    // means a log that grows for the life of the installation and is fully
+    // re-parsed at every startup, for a map that only ever keeps the last row
+    // per file.
+    //
+    // Done HERE rather than in put(): load() runs exactly once per directory per
+    // process, so this costs one rewrite at startup and nothing on the hot path.
+    // rewrite_all_locked writes tmp+rename, so the crash-safety property the
+    // header documents is preserved.
+    //
+    // Dead rows go in the same pass — a row whose file no longer exists can
+    // never be consulted again, and pruning is self-healing.
+    bool pruned = false;
+    for (auto it = rows_.begin(); it != rows_.end(); ) {
+        std::error_code ec;
+        if (!std::filesystem::exists(dir_ / it->first, ec)) {
+            it = rows_.erase(it);
+            pruned = true;
+        } else {
+            ++it;
+        }
+    }
+    if (pruned || parsed_lines > rows_.size() * 2) {
+        const std::size_t before = parsed_lines;
+        rewrite_all_locked();
+        spdlog::info("fpcache {}: compacted {} log line(s) -> {} live row(s)",
+                     cache_path_.string(), before, rows_.size());
     }
 }
 

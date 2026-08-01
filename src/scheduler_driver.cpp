@@ -255,6 +255,15 @@ void SchedulerDriver::loop() {
         // match; per-sample seed/prompt/cfg may differ) — NOT a loose string. Only
         // SDXL fuses in v1. Members placed into a fused set are set Running so they
         // leave jobs_needing_decomposition; singletons fall through to normal stages.
+        // DEFENCE IN DEPTH, not the primary guard. generate_needs_advanced_cond
+        // is total by construction (see pipeline.cpp) — this exists so the NEXT
+        // predicate someone adds here cannot kill the scheduler thread. An
+        // exception escaping loop() reaches the thread-entry net, which logs
+        // "NO further work will be scheduled" and lets the thread exit: every
+        // job in the daemon then wedges in Queued until the process restarts.
+        // Falling through to normal per-job decomposition is always safe;
+        // fusion is an optimisation, never a correctness requirement.
+        try {
         if (broker_instance().config().fusion_enabled) {
             std::vector<std::vector<std::shared_ptr<GenerateJob>>> groups;
             for (auto& j : wq.jobs_needing_decomposition()) {
@@ -336,6 +345,10 @@ void SchedulerDriver::loop() {
                              members.size(), placed_gpu, op_cap);
                 runners_[placed_gpu]->push(std::move(fused));
             }
+        }
+        } catch (const std::exception& e) {
+            spdlog::error("[batch] fusion pass threw ({}) — skipping fusion this "
+                          "tick; jobs fall through to normal decomposition", e.what());
         }
 
         // Composite Jobs that need decomposition into a Stage DAG.

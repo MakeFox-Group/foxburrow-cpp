@@ -3159,15 +3159,38 @@ bool generate_needs_advanced_cond(const GenerateParams& p) {
     // batch PREDICATE never inspected the prompts at all, so its stated contract
     // ("nothing incompatible can fuse") had a hole exactly the shape of every
     // prompt feature this pipeline supports.
-    if (detect_regional_keywords(p.positive_prompt)) return true;
-    const int sched_steps = p.steps > 0 ? p.steps : 1;
-    auto subs = parse_composable(p.positive_prompt);
-    if (subs.size() > 1) return true;
-    for (const auto& s : subs) {
-        if (std::abs(s.weight - 1.0f) > 1e-6f) return true;
-        if (parse_prompt_schedule(s.text, sched_steps).size() > 1) return true;
+    // TOTAL — this function must never throw, and that is not defensive
+    // programming, it is a hard requirement of where it is called from.
+    // parse_composable() throws past kMaxComposableSubprompts, and this
+    // predicate runs inside SchedulerDriver::loop's fusion coalescer, which has
+    // no try/catch around it: an exception there unwinds out of loop() into the
+    // thread-entry net, which logs "NO further work will be scheduled" and lets
+    // the scheduler thread exit — every job in the daemon then wedges in Queued
+    // until a restart. One 33-AND prompt would do it, and because the predicate
+    // is evaluated on BOTH sides of a comparison, that one prompt poisons every
+    // pairing it takes part in.
+    //
+    // "true" is the correct answer for a prompt the parser rejects: it means
+    // "needs the advanced-cond path, do not fuse", which is exactly right for
+    // something that cannot even be parsed. The single-shot path is NOT made
+    // total — its own parse_composable a few hundred lines up still throws and
+    // still fails that one job with a real message, which is where a bad prompt
+    // should surface.
+    try {
+        if (detect_regional_keywords(p.positive_prompt)) return true;
+        const int sched_steps = p.steps > 0 ? p.steps : 1;
+        auto subs = parse_composable(p.positive_prompt);
+        if (subs.size() > 1) return true;
+        for (const auto& s : subs) {
+            if (std::abs(s.weight - 1.0f) > 1e-6f) return true;
+            if (parse_prompt_schedule(s.text, sched_steps).size() > 1) return true;
+        }
+        return parse_prompt_schedule(p.negative_prompt, sched_steps).size() > 1;
+    } catch (const std::exception& e) {
+        spdlog::debug("advanced-cond predicate: prompt rejected by the parser ({}) "
+                      "— treating as not fusable", e.what());
+        return true;
     }
-    return parse_prompt_schedule(p.negative_prompt, sched_steps).size() > 1;
 }
 
 bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const GenerateParams& b) {

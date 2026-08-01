@@ -222,6 +222,14 @@ private:
 
     // Per-stage OOM retry state (see retriable() / take_or_cached). input_cache_ holds
     // inputs so an in-place re-run reuses them; oom_attempts_ bounds the retries.
+    //
+    // CROSS-THREAD. The runner thread fills it inside run(); the WS/asio and
+    // driver threads clear it at the cancel / stage-fail / job-fail doors while
+    // that stage may still be executing. Its own mutex, NOT mu_ below: mu_ is
+    // taken by set_error()/error_message(), which the failure doors also call,
+    // and one lock for both would order a container operation behind an error
+    // string for no reason.
+    mutable std::mutex                     cache_mu_;   // protects input_cache_
     std::unordered_map<int, torch::Tensor> input_cache_;
     int oom_attempts_ = 0;
     int requeue_count_ = 0;

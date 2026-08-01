@@ -91,20 +91,48 @@ torch::Tensor Stage::take_or_cached(foxburrow::StageBus& bus, int input_idx,
     // input into the forward (cross-device operand error, or worse a silent fault on a
     // card we just declared bad). The bus slot is already consumed, so this cache is the
     // only copy: migrate it and keep the migrated tensor so a third attempt is free.
-    if (auto it = input_cache_.find(input_idx); it != input_cache_.end()) {
-        if (it->second.defined() && it->second.device() != dev) {
-            it->second = it->second.to(dev);
+    // LOCKED. This map used to be touched only by the runner thread that is
+    // executing run(), which is why it needed no synchronisation. That stopped
+    // being true when clear_input_cache() gained callers on the WS/asio and
+    // driver threads (the cancel / stage-fail / job-fail doors): those run while
+    // the stage may still be executing — the cancel path's own comment says the
+    // stage records linger precisely so "a stage still finishing on a GPU keeps
+    // its record". A clear() landing inside this function's emplace is
+    // concurrent mutation of one unordered_map, i.e. a torn bucket list or a
+    // double-freed node, in a long-lived daemon.
+    //
+    // The returned tensor is a by-value handle with an atomic refcount, so a
+    // concurrent clear() can never destroy a tensor out from under live compute.
+    // The container is the whole hazard.
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (auto it = input_cache_.find(input_idx); it != input_cache_.end()) {
+            if (it->second.defined() && it->second.device() != dev) {
+                it->second = it->second.to(dev);
+            }
+            return it->second;   // by-value copy — safe once the lock drops
         }
-        return it->second;
     }
+    // bus.take() can BLOCK on the producer's condvar, so it must not run under
+    // cache_mu_ — parking the asio cancel thread behind a producer would be a
+    // worse bug than the one this lock fixes.
     const OutputRef& ref = inputs_.at(static_cast<std::size_t>(input_idx));
     torch::Tensor t = bus.take(ref.producer_stage_id, ref.slot, dev);
-    input_cache_.emplace(input_idx, t);
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        input_cache_.emplace(input_idx, t);   // emplace, not assign: a clear()
+    }                                         // that raced us leaves it consistent
     return t;
 }
 
 void Stage::clear_input_cache() {
-    input_cache_.clear();
+    // Swap out under the lock and destruct OUTSIDE it, so cudaFree never runs
+    // while a peer thread is blocked on cache_mu_.
+    std::unordered_map<int, torch::Tensor> dead;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        dead.swap(input_cache_);
+    }
 }
 
 }  // namespace foxburrow

@@ -743,27 +743,15 @@ VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_byt
     // ~1 GiB. Using file_size made ensure_vram think every cold load
     // would need 6+ GiB free → spurious evictions on every gen → next
     // gen had to cold-reload from scratch → infinite churn.
-    std::size_t unloaded_keep_bytes = 0;
-    auto bytes_if_unloaded = [&](Component c, bool is_loaded, std::size_t expected_bytes) {
-        if (!keep.count(c)) return;
-        if (is_loaded) return;
-        unloaded_keep_bytes += expected_bytes;
+    // The arithmetic, the hard/soft sort and the pin window all live in
+    // reserve_for_stage() now -- it was written out identically here and in
+    // Flux2, down to the cuDNN constant. What is genuinely per-family is only
+    // the component list below.
+    const std::vector<StageComponent> comps{
+        {d->tok_qwen, d->qwen_loaded, d->expected_qwen_bytes, keep.count(Component::Qwen3) > 0},
+        {d->tok_dit,  d->dit_loaded,  d->expected_dit_bytes,  keep.count(Component::DiT)   > 0},
+        {d->tok_vae,  d->vae_loaded,  d->expected_vae_bytes,  keep.count(Component::VAE)   > 0},
     };
-    bytes_if_unloaded(Component::Qwen3, d->qwen_loaded, d->expected_qwen_bytes);
-    bytes_if_unloaded(Component::DiT,   d->dit_loaded,  d->expected_dit_bytes);
-    bytes_if_unloaded(Component::VAE,   d->vae_loaded,  d->expected_vae_bytes);
-
-    // Build hard/soft active sets from the live tokens.
-    std::unordered_set<ledger::Token> hard_active;
-    std::unordered_set<ledger::Token> soft_active;
-    auto sort_into = [&](Component c, ledger::Token t) {
-        if (t == ledger::kInvalidToken) return;
-        if (keep.count(c)) hard_active.insert(t);
-        else               soft_active.insert(t);
-    };
-    sort_into(Component::Qwen3, d->tok_qwen);
-    sort_into(Component::DiT,   d->tok_dit);
-    sort_into(Component::VAE,   d->tok_vae);
 
     auto keep_summary = [&]{
         std::string s;
@@ -774,27 +762,7 @@ VRAMReservation ZImagePipeline::ensure_vram_for_stage(std::size_t activation_byt
         return s.empty() ? std::string("<none>") : s;
     }();
 
-    // 256 MiB cuDNN workspace allowance — matches the SDXL path's constant.
-    constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
-    const std::size_t hold = activation_bytes + kCudnnWs;
-    const std::size_t room = hold + unloaded_keep_bytes;
-    spdlog::info("[{}] ensure_vram (zimage, ledger): keep={{{}}} hold={:.0f} MiB "
-                 "[act={:.0f}+cudnn=256] room={:.0f} MiB [+unloaded-keep={:.0f}] "
-                 "available={:.0f} MiB",
-                 d->device.str(), keep_summary,
-                 hold / (1024.0 * 1024.0),
-                 activation_bytes / (1024.0 * 1024.0),
-                 room / (1024.0 * 1024.0),
-                 unloaded_keep_bytes / (1024.0 * 1024.0),
-                 card.available_bytes() / (1024.0 * 1024.0));
-
-    // Same fix as Flux2: pin the keep set across the forward. hard_active alone
-    // ends its protection when admission returns, and this path had no pin
-    // window at all.
-    const std::vector<ledger::Token> stage_pins(hard_active.begin(),
-                                                      hard_active.end());
-    return Gpus::instance().card(d->device.index())
-               .reserve(room, hold, hard_active, soft_active, stage_pins);
+    return reserve_for_stage(card, "zimage", keep_summary, activation_bytes, comps);
 }
 
 GeneratedImage ZImagePipeline::generate(const GenerateParams& req) {

@@ -273,6 +273,44 @@ std::shared_ptr<VRAMRegistry> Gpu::ledger_handle() const {
     return ledger_;
 }
 
+VRAMReservation reserve_for_stage(Gpu& card, const char* family,
+                                  const std::string& keep_summary,
+                                  std::size_t activation_bytes,
+                                  const std::vector<StageComponent>& comps) {
+    if (!card.has_ledger()) return {};
+
+    // cuDNN workspace allowance — the same 256 MiB constant the SDXL path uses.
+    // It was duplicated as a file-local kCudnnWs in each family; a divergence
+    // here would silently under-reserve for one family only.
+    constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
+
+    std::unordered_set<ledger::Token> hard_active;
+    std::unordered_set<ledger::Token> soft_active;
+    std::size_t unloaded_keep_bytes = 0;
+    for (const auto& c : comps) {
+        if (c.in_keep && !c.resident) unloaded_keep_bytes += c.expected_bytes;
+        if (c.token == ledger::kInvalidToken) continue;
+        if (c.in_keep) hard_active.insert(c.token);
+        else           soft_active.insert(c.token);
+    }
+
+    const std::size_t hold = activation_bytes + kCudnnWs;
+    const std::size_t room = hold + unloaded_keep_bytes;
+    spdlog::info("[{}] ensure_vram ({}, ledger): keep={{{}}} hold={:.0f} MiB "
+                 "[act={:.0f}+cudnn=256] room={:.0f} MiB [+unloaded-keep={:.0f}] "
+                 "available={:.0f} MiB",
+                 card.device().str(), family, keep_summary,
+                 hold / (1024.0 * 1024.0),
+                 activation_bytes / (1024.0 * 1024.0),
+                 room / (1024.0 * 1024.0),
+                 unloaded_keep_bytes / (1024.0 * 1024.0),
+                 card.available_bytes() / (1024.0 * 1024.0));
+
+    // Pin the hard set for the whole forward, not just across admission.
+    const std::vector<ledger::Token> stage_pins(hard_active.begin(), hard_active.end());
+    return card.reserve(room, hold, hard_active, soft_active, stage_pins);
+}
+
 void Gpu::set_ceiling(std::size_t offpool_bytes, std::size_t safety_bytes) {
     if (auto* reg = ledger()) reg->set_ceiling(offpool_bytes, safety_bytes);
 }

@@ -835,51 +835,32 @@ VRAMReservation Flux2Pipeline::ensure_vram_for_stage(std::size_t activation_byte
     // mid-stage), the rest are soft-active. Flux2 previously built only the
     // hard set and left its other components fully evictable, unlike Z-Image
     // and SDXL.
-    std::unordered_set<ledger::Token> hard;
-    std::unordered_set<ledger::Token> soft;
-    auto sort_into = [&](Component c, ledger::Token tk) {
-        if (tk == ledger::kInvalidToken) return;
-        if (keep.count(c)) hard.insert(tk);
-        else               soft.insert(tk);
+    // Only the component list is per-family; the arithmetic, hard/soft sort and
+    // pin window are shared with Z-Image in reserve_for_stage().
+    //
+    // The DiT's expected bytes matter: stage_dit_sample reserves and only THEN
+    // calls load_dit(), so admission has to cover the streamed-resident DiT peak
+    // too -- without it the stage was admitted on activation bytes alone and
+    // then loaded 3.4 GiB the ledger never reserved, which is how a card passes
+    // admission and OOMs on the load right after. The VAE and Qwen3 paths
+    // reserve while already resident, so their zero is correct TODAY; if that
+    // ordering ever changes they need measured constants rather than a silent 0.
+    const std::vector<StageComponent> comps{
+        {impl_->tok_qwen, impl_->qwen_loaded, 0,                                keep.count(Component::Qwen3) > 0},
+        {impl_->tok_dit,  impl_->dit_loaded,  vram_coeff::kFlux2DitReserveBytes, keep.count(Component::DiT)   > 0},
+        {impl_->tok_vae,  impl_->vae_loaded,  0,                                keep.count(Component::VAE)   > 0},
     };
-    sort_into(Component::Qwen3, impl_->tok_qwen);
-    sort_into(Component::DiT,   impl_->tok_dit);
-    sort_into(Component::VAE,   impl_->tok_vae);
 
-    // Room for keep-set components that are NOT resident yet. stage_dit_sample
-    // reserves and only THEN calls load_dit(), so admission has to cover the
-    // streamed-resident DiT peak too -- without this the stage was admitted on
-    // activation bytes alone and then loaded 3.4 GiB the ledger never reserved,
-    // which is how a card passes admission and OOMs on the load right after.
-    // The VAE and Qwen3 paths reserve while already resident, so they
-    // contribute nothing today; if that ordering ever changes they need
-    // measured constants here rather than a silent zero.
-    std::size_t unloaded_keep_bytes = 0;
-    if (keep.count(Component::DiT) && !impl_->dit_loaded)
-        unloaded_keep_bytes += vram_coeff::kFlux2DitReserveBytes;
+    auto keep_summary = [&]{
+        std::string s;
+        auto add = [&](const char* n, bool y){ if (y) { if (!s.empty()) s += ","; s += n; } };
+        add("Qwen3", keep.count(Component::Qwen3));
+        add("DiT",   keep.count(Component::DiT));
+        add("VAE",   keep.count(Component::VAE));
+        return s.empty() ? std::string("<none>") : s;
+    }();
 
-    constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
-    const std::size_t hold = activation_bytes + kCudnnWs;
-    const std::size_t room = hold + unloaded_keep_bytes;
-    // Boolean-pin the keep set for the WHOLE forward, not just for the duration
-    // of admission. hard_active only stops the planner picking a victim during
-    // the call; an off-ledger consumer (tagger forward, cross-GPU ESRGAN/VAE via
-    // reserve_aux) allocates on this device without going through admission, and
-    // could previously drop a Flux2 component mid-forward. This path had no pin
-    // window at all -- fda9864 was applied to SDXL's copy only.
-    spdlog::info("[{}] ensure_vram (flux2, ledger): hold={:.0f} MiB "
-                 "[act={:.0f}+cudnn=256] room={:.0f} MiB [+unloaded-keep={:.0f}] "
-                 "available={:.0f} MiB",
-                 impl_->device.str(),
-                 hold / (1024.0 * 1024.0),
-                 activation_bytes / (1024.0 * 1024.0),
-                 room / (1024.0 * 1024.0),
-                 unloaded_keep_bytes / (1024.0 * 1024.0),
-                 card.available_bytes() / (1024.0 * 1024.0));
-
-    const std::vector<ledger::Token> stage_pins(hard.begin(), hard.end());
-    return Gpus::instance().card(impl_->device.index())
-               .reserve(room, hold, hard, soft, stage_pins);
+    return reserve_for_stage(card, "flux2", keep_summary, activation_bytes, comps);
 }
 
 }  // namespace foxburrow

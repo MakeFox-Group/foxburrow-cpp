@@ -345,10 +345,16 @@ public:
 
     // A Hold that owns ONLY pins, no bytes -- for families whose byte
     // accounting is done by evict_for() rather than by admission. Acquires
-    // exception-safely: if pinning throws partway, every token is released
-    // before rethrowing (boolean pins are idempotent, so the blanket release
-    // is correct for the not-yet-pinned tail). One implementation, because
-    // Anima and Wan had begun to grow their own copies of it.
+    // exception-safely: the pin list is reserved up front so recording a
+    // successful pin cannot throw, and the returned Hold releases exactly the
+    // pins it recorded. One implementation, because Anima and Wan had begun to
+    // grow their own copies of it.
+    //
+    // It does NOT blanket-release on throw, which is what it used to do on the
+    // stated grounds that "boolean pins are idempotent". They are not: GpuLedger::pin
+    // keeps a pin_count and e.pinned is a derived view of it, so a blanket release
+    // decremented pins the Hold was about to release again during unwinding, and
+    // decremented tokens that were never pinned at all.
     [[nodiscard]] Hold pin_hold(const std::unordered_set<ledger::Token>& tokens);
 
     // Off-ledger consumers (cross-GPU ESRGAN / VAE, tagger) that need bytes

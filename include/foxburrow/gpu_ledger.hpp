@@ -135,9 +135,22 @@ public:
     // Unregister WITHOUT calling unload (caller already dropped the state).
     void forget(Token t);
 
+    // Why an unload() freed nothing. A zero return has FOUR distinct causes and
+    // they call for different responses, so a caller that reports one of them as
+    // the explanation for all four is lying to whoever reads the log.
+    enum class UnloadOutcome : std::uint8_t {
+        Freed,      // hook released the storage; bytes debited, entry erased
+        Declined,   // hook returned false — a live holder still references it
+        InFlight,   // another thread had already claimed this entry for unload.
+                    // Dormant at parallel_stages=1 and REACHABLE under GPU-split,
+                    // where two lanes evict against one shared ledger.
+        Gone,       // no such entry: never registered, or erased by a racing unload
+    };
+
     // Force-unload one entry. Returns the bytes that were freed (the entry's
-    // recorded `bytes`), or 0 if the token was unknown.
-    std::size_t unload(Token t);
+    // recorded `bytes`), or 0 if nothing was freed — pass `outcome` to learn
+    // which of the four cases above applied.
+    std::size_t unload(Token t, UnloadOutcome* outcome = nullptr);
 
     // Free space for an upcoming allocation. Two-tier eviction policy:
     //
@@ -150,23 +163,32 @@ public:
     //     evicting them is allowed but only AFTER all non-active
     //     non-pinned entries have been considered.
     //
-    // Algorithm:
-    //   Phase 1: Among (non-pinned ∧ ∉ hard_active ∧ ∉ soft_active)
-    //            candidates, pick the MINIMUM subset whose sum-of-bytes
-    //            ≥ bytes_needed. Tie-break on minimum total reload
-    //            cost (sum of per-entry scores). For ≤16 candidates,
-    //            optimal via subset enumeration; falls back to greedy
-    //            (smallest-first then cheapest-score) for larger.
-    //   Phase 2: If Phase 1 still short, repeat allowing soft_active
-    //            entries to be evicted. Same minimum-subset rule.
+    // Algorithm — SEQUENTIAL, score-ascending, credited by MEASURED bytes:
+    //   Order the (non-pinned ∧ ∉ hard_active) entries stale-tier first and
+    //   soft-active second, ascending by keep-score within each tier. Unload
+    //   them in that order, crediting each by the allocator's ACTUAL `live`
+    //   (allocated_bytes) drop rather than its declared Entry.bytes, and stop
+    //   the moment the credited total reaches bytes_needed. An unload that
+    //   frees nothing — a declined shared module — contributes 0 and the loop
+    //   simply moves on, which is what makes eviction self-heal a reference
+    //   leak instead of wedging on it.
     //
-    // Always calls c10::cuda::CUDACachingAllocator::emptyCache() after
-    // at least one unload so freed VRAM goes back to CUDA, not the
-    // torch allocator's cache.
+    // This is deliberately NOT the exhaustive minimum-subset search. That
+    // algorithm lives in estimate_eviction(), which PROJECTS a cost from
+    // declared bytes and never unloads anything; a projection can afford to
+    // enumerate subsets because it does not have to be right about what a
+    // shared payload will actually release. This header used to document that
+    // solver as if it were this function.
     //
-    // Returns total bytes freed across both phases. Verbose log shows
-    // the residency snapshot before, candidates considered per tier,
-    // and exact picks with rationale.
+    // Calls c10::cuda::CUDACachingAllocator::emptyCache() when at least one
+    // unload actually FREED something, so the released VRAM goes back to the
+    // driver rather than sitting in the torch allocator's cache — a declined
+    // unload alone does not trigger it, because there is nothing to return.
+    //
+    // Returns total bytes freed. Verbose log shows the residency snapshot
+    // before, every candidate with its tier tag and score, and — when an
+    // unload frees nothing — whether that was a live holder DECLINING or a
+    // concurrent evictor having already claimed the entry.
     // `allow_soft = false` confines eviction to the STALE tier: the loop
     // stops when stale is exhausted instead of widening to soft. Admission
     // STEP 2 requires this. Its `EV >= deficit` guard sums DECLARED bytes
@@ -239,6 +261,13 @@ public:
     // SURVIVES the cheap path. The caller (GpuRunner, at a job boundary) applies
     // the inflight/quiesce/interval gates before escalating to hard_teardown.
     FragSample sample_fragmentation();
+
+    // Re-measure trapped_bytes_ (see its declaration). Call after any emptyCache
+    // that can hand whole segments back to the driver — otherwise available_bytes()
+    // keeps subtracting bytes the card no longer has trapped. Re-measures rather
+    // than zeroing: emptyCache returns only FULLY-free segments, so the remainder
+    // inside segments that still hold live blocks is genuinely still trapped.
+    void refresh_trapped_bytes();
 
     // --- Fragmentation-teardown quiescence -----------------------------------
     // A full-card teardown frees modules; if a foreign thread (the WS tagger on
@@ -529,13 +558,19 @@ public:
     VRAMReservation reserve_aux(std::size_t bytes, const std::unordered_set<Token>& keep);
 
     // Like available_bytes() but uses the CACHED drv_free (no cudaMemGetInfo
-    // syscall) — for the scheduler's per-candidate first-pass ranking + the
-    // placement-time DEFER pre-check. The winning card is re-checked fresh.
+    // syscall). Consumed only by /vram, which prints it beside available_bytes so
+    // the drift between the cached and fresh driver reads is visible — the
+    // scheduler paths this once named do not call it.
     std::size_t cached_available_bytes() const;
 
     // Bytes a stage could get if this card were IDLE except for its own keep set:
-    // budget − pinned_ws − offpool0 − own_weights − Σ(hard_active resident). Drives
-    // the STRUCTURAL reject vs TRANSIENT defer split (never evicts to compute it).
+    // budget − pinned_ws − own_weights − Σ(hard_active resident). Drives the
+    // STRUCTURAL reject vs TRANSIENT defer split (never evicts to compute it).
+    //
+    // offpool0 is deliberately NOT subtracted, and this comment used to say it
+    // was. The budget is card_total − safety and off-pool bytes are physically
+    // present in the resident total, so charging offpool0 here would double-count
+    // the CUDA context and structurally reject stages that fit.
     std::size_t capacity_if_idle(std::size_t own_weights_bytes,
                                  const std::unordered_set<Token>& hard_active) const;
 
@@ -557,6 +592,13 @@ public:
     StagePeakMeter& peaks() { return peaks_; }
 
 private:
+    // Walk the DEFAULT allocator pool ({0,0}) and total its reserved bytes, the
+    // free remainder trapped in partially-allocated segments, and the largest
+    // contiguous free run. Shared by sample_fragmentation() and
+    // refresh_trapped_bytes(); takes no registry lock (it reads the allocator).
+    void walk_default_pool(std::size_t& reserved, std::size_t& inactive,
+                           std::size_t& largest_free) const;
+
     // LRU ordering — we keep a list-like vector for O(1) at-front move via
     // generation counters; the snapshot reads them sorted by `last_used`.
     struct InternalEntry {
@@ -619,9 +661,16 @@ private:
     // card that could not serve a 144 MiB request — that over-admission IS the OOM.
     //
     // Refreshed from sample_fragmentation() (runs at every job boundary on the card,
-    // AFTER its internal emptyCache, so this is the genuinely unreclaimable figure)
-    // and zeroed by hard_teardown once the segments are actually returned. Atomic:
+    // AFTER its internal emptyCache, so this is the genuinely unreclaimable figure),
+    // by refresh_trapped_bytes() after every OTHER emptyCache — reserve_for's trailing
+    // reclaim, the admission ladder's STEP 1 and STEP 3.5, reclaim_pool_if_tight — and
+    // zeroed by hard_teardown once the segments are actually returned. Atomic:
     // available_bytes() is on the hot placement path and must not take a lock for it.
+    //
+    // Missing those four sites left the figure stale-HIGH for the rest of an
+    // admission: a returned segment drops `pool` and `phys_used` together, so
+    // off_ledger is unchanged and the cached term becomes phantom bytes subtracted
+    // from a card that actually has them.
     std::atomic<std::size_t> trapped_bytes_{0};
     std::size_t     safety_margin_bytes_ = 0;   // reported; budget = card_total - this
     BudgetState     budget_state_ = BudgetState::Unset;

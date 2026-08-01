@@ -258,21 +258,33 @@ GpuLedger::Token GpuLedger::register_entry(Entry e) {
     Token tok = next_token_.fetch_add(1, std::memory_order_relaxed);
     e.token = tok;
 
-    std::unique_lock lk(mu_);
-    InternalEntry ie;
-    ie.e = std::move(e);
-    // Seed the refcount from the caller's initial pinned flag so a pre-pinned
-    // entry needs exactly one matching unpin, not zero.
-    ie.pin_count = ie.e.pinned ? 1 : 0;
-    resident_bytes_ += ie.e.bytes;
-    entries_.emplace(tok, std::move(ie));
+    // Everything the log line and the event need, copied out so both can run
+    // with mu_ RELEASED. The lock used to be function-scoped, so the spdlog
+    // write, the g_vram_event_bus_mu acquisition and the publish — which runs
+    // arbitrary subscriber callbacks — all executed while holding the registry's
+    // exclusive lock, exactly what the comment below says it avoids. Every
+    // available_bytes()/snapshot() reader blocked behind a subscriber, and any
+    // subscriber that reached back into this ledger would self-deadlock.
+    std::string fam, sub, lab;
+    std::size_t bytes = 0, resident_now = 0;
+    bool pinned = false;
+    {
+        std::unique_lock lk(mu_);
+        InternalEntry ie;
+        ie.e = std::move(e);
+        // Seed the refcount from the caller's initial pinned flag so a pre-pinned
+        // entry needs exactly one matching unpin, not zero.
+        ie.pin_count = ie.e.pinned ? 1 : 0;
+        resident_bytes_ += ie.e.bytes;
+        fam = ie.e.family; sub = ie.e.subkind; lab = ie.e.label;
+        bytes = ie.e.bytes; pinned = ie.e.pinned;
+        entries_.emplace(tok, std::move(ie));
+        resident_now = resident_bytes_;
+    }
     spdlog::info("[{}] vram-registry: + {}:{} '{}' ({:.1f} MiB) — resident now {:.1f} MiB",
-                 device_.str(),
-                 entries_.at(tok).e.family,
-                 entries_.at(tok).e.subkind,
-                 entries_.at(tok).e.label,
-                 entries_.at(tok).e.bytes / (1024.0 * 1024.0),
-                 resident_bytes_ / (1024.0 * 1024.0));
+                 device_.str(), fam, sub, lab,
+                 bytes / (1024.0 * 1024.0),
+                 resident_now / (1024.0 * 1024.0));
     // ARCHITECTURE.md §1.9: ModelLoaded → scheduler residency bonus +
     // bot's models_available view. Snapshot the bus pointer under its
     // mu and publish OUTSIDE the registry's lock to avoid subscriber
@@ -283,10 +295,9 @@ GpuLedger::Token GpuLedger::register_entry(Entry e) {
         bus = g_vram_event_bus;
     }
     if (bus) {
-        const auto& ee = entries_.at(tok).e;
         bus->publish(ModelLoaded{
             device_.is_cuda() ? device_.index() : -1,
-            ee.family, ee.subkind, ee.label, ee.bytes, ee.pinned});
+            fam, sub, lab, bytes, pinned});
     }
     return tok;
 }
@@ -359,7 +370,9 @@ void GpuLedger::forget(Token t) {
     entries_.erase(it);
 }
 
-std::size_t GpuLedger::unload(Token t) {
+std::size_t GpuLedger::unload(Token t, UnloadOutcome* outcome) {
+    auto note = [&](UnloadOutcome o) { if (outcome) *outcome = o; };
+    note(UnloadOutcome::Gone);
     std::function<bool()> hook;
     std::size_t freed = 0;
     std::string fam, sub, lab;
@@ -370,7 +383,7 @@ std::size_t GpuLedger::unload(Token t) {
         // Single-shot guard: if another thread already claimed this entry for
         // unload and is running its hook outside the lock, do NOT invoke the
         // hook again (double-free of a single-owner module) or re-debit. Bail.
-        if (it->second.unloading) return 0;
+        if (it->second.unloading) { note(UnloadOutcome::InFlight); return 0; }
         it->second.unloading = true;   // claim — released on decline, erased on free
         freed = it->second.e.bytes;
         hook  = it->second.e.unload;   // COPY — if the hook DECLINES (a still-shared
@@ -406,6 +419,7 @@ std::size_t GpuLedger::unload(Token t) {
         std::unique_lock lk(mu_);
         auto it = entries_.find(t);
         if (it != entries_.end()) it->second.unloading = false;
+        note(UnloadOutcome::Declined);
         return 0;
     }
 
@@ -413,7 +427,7 @@ std::size_t GpuLedger::unload(Token t) {
     {
         std::unique_lock lk(mu_);
         auto it = entries_.find(t);
-        if (it == entries_.end()) return 0;   // raced — already gone
+        if (it == entries_.end()) return 0;   // raced — already gone (outcome stays Gone)
         resident_bytes_ -= std::min(resident_bytes_, freed);
         spdlog::info("[{}] vram-registry: - {}:{} '{}' ({:.1f} MiB) — resident now {:.1f} MiB",
                      device_.str(), it->second.e.family, it->second.e.subkind,
@@ -433,6 +447,7 @@ std::size_t GpuLedger::unload(Token t) {
             device_.is_cuda() ? device_.index() : -1,
             std::move(fam), std::move(sub), std::move(lab), freed});
     }
+    note(UnloadOutcome::Freed);
     return freed;
 }
 
@@ -663,6 +678,11 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
     // reference-lifetime bug in the family pipeline, not a capacity wall.
     std::vector<std::string> declined;
     std::size_t declined_bytes = 0;
+    // Victims that freed nothing for a reason that is NOT a live holder: the
+    // entry was already claimed by a concurrent evictor, or already erased. Kept
+    // separate so the DECLINED diagnostic keeps meaning exactly one thing.
+    std::vector<std::string> raced;
+    std::size_t raced_bytes = 0;
     int attempted = 0;
     bool soft_warned = false;
 
@@ -713,20 +733,31 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
         // this the unload was billed to whatever stage happened to need room,
         // which is what made TEXT_ENCODE read 3176 ms for ~30 ms of encoding.
         std::size_t hook_freed = 0;
+        UnloadOutcome outcome = UnloadOutcome::Gone;
         {
             ComponentLoadScope evict_scope(StageKind::EVICT, c->label);
-            hook_freed = unload(c->token);                 // drops the holder → live falls
+            hook_freed = unload(c->token, &outcome);       // drops the holder → live falls
         }
         // Only TALLY this victim as evicted if the unload hook actually released
         // the storage. A still-shared content-addressed module DECLINES (hook
         // returns false → unload returns 0): it stays resident, so reporting it
         // as 'evicted' (and logging it in the evicted list) is a lie (audit LOW).
         // The live-delta credit below already self-heals a 0-free unload.
+        //
+        // Bucket by OUTCOME, not by "freed == 0". Only Declined means "a live
+        // holder still references it", which is what the diagnostic below claims;
+        // InFlight means a concurrent evictor already claimed the entry (dormant
+        // at parallel_stages=1, reachable under GPU-split) and Gone means it was
+        // already erased. Reporting either as a decline sends an operator hunting
+        // for a leaked handle that does not exist.
         if (hook_freed > 0) {
             (c->soft_active ? evicted_soft : evicted_stale).push_back(c->label);
-        } else {
+        } else if (outcome == UnloadOutcome::Declined) {
             declined.push_back(c->label);
             declined_bytes += c->bytes;
+        } else {
+            raced.push_back(c->label);
+            raced_bytes += c->bytes;
         }
         const std::size_t live_after = device_live_bytes(device_);
         const std::size_t delta = (live_before > live_after)
@@ -752,6 +783,11 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
         ComponentLoadScope empty_scope(StageKind::EVICT, "<emptyCache>");
         c10::cuda::CUDAGuard g(device_);
         c10::cuda::CUDACachingAllocator::emptyCache();
+        // Segments just went back to the driver, so the trapped figure this
+        // reclaim was measured against is stale-high. Re-measure before anyone
+        // reads available_bytes() again — the whole point of the emptyCache is
+        // to make that number bigger.
+        refresh_trapped_bytes();
     }
 
     auto join = [](const std::vector<std::string>& v) {
@@ -797,7 +833,18 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
                         freed / (1024.0 * 1024.0), avail / (1024.0 * 1024.0),
                         declined.size(), declined.size() == 1 ? "y" : "ies",
                         declined_bytes / (1024.0 * 1024.0), join(declined));
-        } else if (still_short) {
+        }
+        if (!raced.empty()) {
+            // Not a decline: a concurrent evictor on another lane had already
+            // claimed these, or they were gone. Expected under GPU-split; worth
+            // a line so it is never mistaken for a held-handle bug.
+            spdlog::info("[{}] vram-registry: reserve_for — {} entr{} ({:.1f} MiB) "
+                         "skipped, already claimed by a concurrent evictor or "
+                         "already gone: {}",
+                         device_.str(), raced.size(), raced.size() == 1 ? "y" : "ies",
+                         raced_bytes / (1024.0 * 1024.0), join(raced));
+        }
+        if (declined.empty() && still_short) {
             spdlog::info("[{}] vram-registry: reserve_for short — needed {:.1f} MiB, "
                          "attempted {} victim(s), freed {:.1f} MiB, {:.1f} MiB "
                          "available; nothing evictable remains (the deficit is "
@@ -839,56 +886,84 @@ std::size_t GpuLedger::recover_one_oom(const std::unordered_set<Token>& active) 
     return freed;
 }
 
+// Walk the DEFAULT pool ({0,0}) ONLY. The per-device aggregate getDeviceStats
+// folds in private pools (the retained tagger MemPool), whose inactive-split
+// emptyCache({0,0}) cannot release — counting it would trip a phantom
+// teardown that frees nothing. snapshot() + an explicit owner_private_pool_id
+// filter is the only pool-correct read (no per-pool getDeviceStats exists).
+// include_traces=false skips the heavy per-block stack-trace serialization.
+void GpuLedger::walk_default_pool(std::size_t& reserved, std::size_t& inactive,
+                                  std::size_t& largest_free) const {
+    namespace cca = c10::cuda::CUDACachingAllocator;
+    const c10::DeviceIndex didx = static_cast<c10::DeviceIndex>(device_.index());
+    reserved = inactive = largest_free = 0;
+    if (!device_.is_cuda()) return;
+    cca::SnapshotInfo snap;
+    try {
+        snap = cca::snapshot(/*mempool_id=*/{0, 0}, /*include_traces=*/false);
+    } catch (const std::exception& e) {
+        spdlog::debug("[{}] vram-registry: frag snapshot skipped — {}",
+                      device_.str(), e.what());
+        return;
+    }
+    for (const auto& seg : snap.segments) {
+        if (seg.device != didx) continue;
+        if (seg.owner_private_pool_id.first != 0 ||
+            seg.owner_private_pool_id.second != 0) continue;  // default pool only
+        if (seg.is_expandable) continue;
+        reserved += seg.total_size;
+        // A partially-allocated segment cannot be returned to the driver; its
+        // free remainder is trapped inactive-split. A fully-free segment is
+        // returnable (emptyCache reclaims it) and is NOT counted here.
+        if (seg.allocated_size > 0 && seg.allocated_size < seg.total_size)
+            inactive += (seg.total_size - seg.allocated_size);
+        // Largest contiguous run of free blocks within this segment.
+        if (seg.blocks.empty()) {
+            if (seg.allocated_size == 0 && seg.total_size > largest_free)
+                largest_free = seg.total_size;
+        } else {
+            std::size_t run = 0;
+            for (const auto& b : seg.blocks) {
+                if (b.allocated) { run = 0; continue; }
+                run += b.size;
+                if (run > largest_free) largest_free = run;
+            }
+        }
+    }
+}
+
+// Re-measure the trapped figure after an emptyCache that could have handed
+// whole segments back to the driver.
+//
+// available_bytes() subtracts trapped_bytes_ ADDITIVELY, and the only writers
+// used to be sample_fragmentation (a per-work-item job boundary) and
+// hard_teardown. Every emptyCache in reserve_for and the admission ladder left
+// the figure stale-HIGH: once a formerly-partial segment goes back to the
+// driver, `pool` and `phys_used` drop together so off_ledger is unchanged, and
+// the cached trapped term becomes pure phantom. The card then stays
+// under-promised for the rest of the admission — capacity_if_idle does NOT
+// subtract trapped, so the inflated deficit drives STEP 3 into repeated
+// Deferred, then soft eviction of the very components the stage is about to
+// use, and can Reject on a shortfall that does not exist.
+//
+// Re-measured rather than zeroed: emptyCache returns only FULLY-free segments,
+// so the remainder trapped inside segments that still hold live blocks is
+// genuinely still trapped. Zeroing would over-credit by exactly that much.
+// A snapshot walk is far cheaper than the emptyCache that precedes it.
+void GpuLedger::refresh_trapped_bytes() {
+    if (!device_.is_cuda()) return;
+    std::size_t reserved = 0, inactive = 0, largest = 0;
+    walk_default_pool(reserved, inactive, largest);
+    trapped_bytes_.store(reserved == 0 ? 0 : inactive, std::memory_order_relaxed);
+}
+
 GpuLedger::FragSample GpuLedger::sample_fragmentation() {
     FragSample fs;
     if (!device_.is_cuda()) return fs;
     namespace cca = c10::cuda::CUDACachingAllocator;
     const c10::DeviceIndex didx = static_cast<c10::DeviceIndex>(device_.index());
 
-    // Walk the DEFAULT pool ({0,0}) ONLY. The per-device aggregate getDeviceStats
-    // folds in private pools (the retained tagger MemPool), whose inactive-split
-    // emptyCache({0,0}) cannot release — counting it would trip a phantom
-    // teardown that frees nothing. snapshot() + an explicit owner_private_pool_id
-    // filter is the only pool-correct read (no per-pool getDeviceStats exists).
-    // include_traces=false skips the heavy per-block stack-trace serialization.
-    auto walk = [&](std::size_t& reserved, std::size_t& inactive,
-                    std::size_t& largest_free) {
-        reserved = inactive = largest_free = 0;
-        cca::SnapshotInfo snap;
-        try {
-            snap = cca::snapshot(/*mempool_id=*/{0, 0}, /*include_traces=*/false);
-        } catch (const std::exception& e) {
-            spdlog::debug("[{}] vram-registry: frag snapshot skipped — {}",
-                          device_.str(), e.what());
-            return;
-        }
-        for (const auto& seg : snap.segments) {
-            if (seg.device != didx) continue;
-            if (seg.owner_private_pool_id.first != 0 ||
-                seg.owner_private_pool_id.second != 0) continue;  // default pool only
-            if (seg.is_expandable) continue;
-            reserved += seg.total_size;
-            // A partially-allocated segment cannot be returned to the driver; its
-            // free remainder is trapped inactive-split. A fully-free segment is
-            // returnable (emptyCache reclaims it) and is NOT counted here.
-            if (seg.allocated_size > 0 && seg.allocated_size < seg.total_size)
-                inactive += (seg.total_size - seg.allocated_size);
-            // Largest contiguous run of free blocks within this segment.
-            if (seg.blocks.empty()) {
-                if (seg.allocated_size == 0 && seg.total_size > largest_free)
-                    largest_free = seg.total_size;
-            } else {
-                std::size_t run = 0;
-                for (const auto& b : seg.blocks) {
-                    if (b.allocated) { run = 0; continue; }
-                    run += b.size;
-                    if (run > largest_free) largest_free = run;
-                }
-            }
-        }
-    };
-
-    walk(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
+    walk_default_pool(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
     if (fs.reserved_default == 0) {
         trapped_bytes_.store(0, std::memory_order_relaxed);
         return fs;
@@ -972,7 +1047,7 @@ GpuLedger::FragSample GpuLedger::sample_fragmentation() {
                           "sticky error state): {}", device_.str(), e.what());
         }
     }
-    walk(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
+    walk_default_pool(fs.reserved_default, fs.inactive_default, fs.largest_free_default);
     if (fs.reserved_default > 0)
         fs.ratio_default = static_cast<double>(fs.inactive_default)
                          / static_cast<double>(fs.reserved_default);
@@ -1211,20 +1286,35 @@ AdmissionResult GpuLedger::admit_activation_pinned(
     // The ACQUIRE loop is the first statement INSIDE the try, not above it:
     // pin() constructs a unique_lock<shared_mutex> whose lock() can itself
     // throw, and a throw partway through would strand every pin already set.
-    // Idempotency makes the catch's blanket release correct even for the
-    // not-yet-pinned tail.
+    //
+    // `pinned_ok` counts how many pins THIS function currently owns, so the
+    // catch releases exactly those. It used to blanket-release all of
+    // `stage_pins` on the stated grounds of idempotency — but pin() keeps a
+    // pin_count (e.pinned is a derived view), so that both decremented the
+    // never-pinned tail and, when the throw came from hold_pin's push_back,
+    // decremented a second time behind the unwinding reservation that had
+    // already recorded some of the same tokens. Each spurious decrement can
+    // drop a pin another holder still owns, exposing a component to eviction
+    // mid-forward — the exact UAF hold_pin exists to prevent.
+    std::size_t pinned_ok = 0;
     try {
-        for (auto t : stage_pins) pin(t, true);
+        for (auto t : stage_pins) { pin(t, true); ++pinned_ok; }
         auto result = admit_activation(room_needed, hold_bytes, hard_active,
                                        soft_active, own_weights_bytes,
                                        last_resort, defer_count);
-        if (result.status == AdmissionStatus::Admitted)
+        if (result.status == AdmissionStatus::Admitted) {
+            // Reserve first: after this, hold_pin cannot allocate and so cannot
+            // throw, which is what makes the transfer of ownership below atomic
+            // from this function's point of view.
+            result.reservation.reserve_pins(stage_pins.size());
             for (auto t : stage_pins) result.reservation.hold_pin(t);
-        else
+        } else {
             for (auto t : stage_pins) pin(t, false);
+        }
+        pinned_ok = 0;   // released, or ownership handed to the reservation
         return result;
     } catch (...) {
-        for (auto t : stage_pins) pin(t, false);
+        for (std::size_t i = 0; i < pinned_ok; ++i) pin(stage_pins[i], false);
         throw;
     }
 }
@@ -1394,8 +1484,15 @@ std::size_t GpuLedger::available_reuse() const {
 
 std::size_t GpuLedger::cached_available_bytes() const {
     // Mirror of available_bytes() but reads the CACHED drv_free (no cudaMemGetInfo
-    // syscall) — for the scheduler's per-candidate first-pass ranking + the
-    // placement-time DEFER pre-check. The winning card is re-checked fresh.
+    // syscall).
+    //
+    // The ONLY consumer today is /vram, which reports it beside available_bytes so
+    // an operator can see how far the cached driver read has drifted. The comment
+    // here used to name "the scheduler's per-candidate first-pass ranking + the
+    // placement-time DEFER pre-check"; neither calls it (grep: gpu.cpp forwarder
+    // and http_server.cpp only). Being a mirror is therefore the whole contract —
+    // any term available_bytes() applies and this does not shows up as an
+    // unexplained gap between two numbers printed side by side.
     const std::size_t drv_free = drv_free_cached_bytes_.load(std::memory_order_relaxed);
     const PoolLive pl = device_pool_live_bytes(device_);
     const std::size_t pool = pl.pool;
@@ -1404,7 +1501,14 @@ std::size_t GpuLedger::cached_available_bytes() const {
     if (budget_state_ != BudgetState::Value) return SIZE_MAX;
     const int inflight = inflight_.load(std::memory_order_relaxed);
     std::size_t phys_resident;
+    // Free-but-unusable bytes stranded in partially-allocated segments. Counted on
+    // the physical branch ONLY, exactly as available_bytes() does — the `pool`
+    // fallback already spans allocated + trapped, so adding it there would
+    // double-subtract. This term was missing entirely, so the "mirror" reported
+    // MORE headroom than the fresh call on any fragmented card.
+    std::size_t trapped = 0;
     if (drv_free > 0 && card_total_ > 0) {
+        trapped = trapped_bytes_.load(std::memory_order_relaxed);
         const std::size_t phys_used = (card_total_ > drv_free) ? (card_total_ - drv_free) : 0;
         // Mirror of available_bytes(): no startup offset, no clamp.
         const std::size_t off_ledger = (phys_used > pool) ? (phys_used - pool) : 0;
@@ -1412,9 +1516,9 @@ std::size_t GpuLedger::cached_available_bytes() const {
     } else {
         phys_resident = pool;
     }
-    // Additive pinned_ws — see available_bytes() above (mirror).
+    // Additive pinned_ws and trapped — see available_bytes() above (mirror).
     const std::size_t committed =
-        std::max(phys_resident, reserved_bytes_) + pinned_workspace_bytes_;
+        std::max(phys_resident, reserved_bytes_) + pinned_workspace_bytes_ + trapped;
     const std::size_t cushion =
         fence_floor_bytes_ * static_cast<std::size_t>(inflight > 0 ? inflight : 1);
     const std::size_t total = committed + cushion;
@@ -1524,6 +1628,7 @@ void GpuLedger::reclaim_pool_if_tight(std::size_t need) {
         c10::cuda::CUDACachingAllocator::emptyCache();     // fully-free segments → back to driver
     }
     const std::size_t after = refresh_drv_free_();
+    refresh_trapped_bytes();   // segments returned → the cached trapped figure is stale-high
     const char* why = tight ? "tight" : (bloated ? "bloat" : "low-driver");
     spdlog::info("[{}] pool reclaim ({}): driver-free {:.0f}->{:.0f} MiB; returned ~{:.0f} MiB "
                  "(reserved {:.0f} / live {:.0f}); need {:.0f}",
@@ -1631,7 +1736,12 @@ AdmissionResult GpuLedger::admit_activation(
                 c10::cuda::CUDACachingAllocator::emptyCache();
                 // No explicit refresh_drv_free_() here: available_bytes() re-polls the
                 // driver itself as its first action, so a second cudaMemGetInfo is pure
-                // redundancy (the later poll wins regardless).
+                // redundancy (the later poll wins regardless). trapped_bytes_ is NOT
+                // re-polled by available_bytes() though, and the emptyCache just
+                // invalidated it — without this the re-read below still subtracts the
+                // pre-reclaim trapped figure and the STEP-1 reclaim under-reports its
+                // own gain.
+                refresh_trapped_bytes();
                 avail = available_bytes();
             }
         }
@@ -1726,6 +1836,7 @@ AdmissionResult GpuLedger::admit_activation(
                     c10::cuda::CUDAGuard g(device_);
                     c10::cuda::CUDACachingAllocator::emptyCache();
                     refresh_drv_free_();
+                    refresh_trapped_bytes();
                 }
             }
         }

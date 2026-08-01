@@ -454,12 +454,19 @@ Gpu::Hold Gpu::pin_hold(const std::unordered_set<ledger::Token>& tokens) {
     auto* reg = ledger();
     if (!reg) return Hold{};
     Hold hold(reg, 0);
-    try {
-        for (auto t : tokens) { reg->pin(t, true); hold.hold_pin(t); }
-    } catch (...) {
-        for (auto t : tokens) reg->pin(t, false);
-        throw;
-    }
+    // Reserve FIRST so hold_pin() cannot allocate, hence cannot throw. Then each
+    // successful pin is recorded unconditionally, and ~Hold releases exactly the
+    // recorded set if anything below throws.
+    //
+    // This replaces a catch that unpinned every token in `tokens`. That was a
+    // double-release: unwinding also destroys `hold`, whose release() unpins
+    // everything it had already recorded — and pin() is a REFERENCE COUNT (see
+    // GpuLedger::pin), not the idempotent boolean the old comment assumed, so the
+    // second decrement drops a pin some other holder still owns, exposing a
+    // component mid-forward to eviction. It also unpinned tokens whose
+    // pin(t,true) had never run.
+    hold.reserve_pins(tokens.size());
+    for (auto t : tokens) { reg->pin(t, true); hold.hold_pin(t); }
     return hold;
 }
 

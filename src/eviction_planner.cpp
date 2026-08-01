@@ -50,6 +50,19 @@ std::vector<const Candidate*> pick_min_subset_refs(
                 }
             }
         }
+        // No subset reaches `need` — everything evictable together is still
+        // short. Report EVERYTHING, exactly as the greedy branch below does and
+        // as GpuLedger::pick_min_subset (the same algorithm) has done since the
+        // "freed 0.0 MiB while a STALE entry sat right there" fix.
+        //
+        // Returning {} here made a card holding GiBs of evictable residency
+        // price out at total_bytes 0 / total_reload_ms 0. plan() then propagated
+        // the emptiness into phase 2, and scheduler.cpp scores `evict_ms =
+        // plan.total_reload_ms()` with lower-is-better — so the card that must
+        // shed its entire working set out-bid one with a real, costed plan. It
+        // also made the DEFER diagnostic report "0.0 MiB freeable", which is the
+        // precise ambiguity that log line exists to remove.
+        if (best.empty()) return cands;
         return best;
     }
 

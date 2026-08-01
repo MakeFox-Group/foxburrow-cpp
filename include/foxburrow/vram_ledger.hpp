@@ -151,6 +151,16 @@ public:
     // eviction-unload-hook UAF (audit HIGH #2). Caller must have pin(token,true)'d it.
     void hold_pin(std::uint64_t token) { if (token != 0) pins_.push_back(token); }
 
+    // Pre-allocate room for `n` pins so a later hold_pin() cannot allocate, and
+    // therefore cannot throw. That is what lets a pin loop be written as
+    //     reserve_pins(n); for (t : ts) { ledger.pin(t,true); hold.hold_pin(t); }
+    // with no catch block: every pin that succeeded is recorded, and ~Hold
+    // releases exactly those. A catch that blanket-unpins instead double-releases,
+    // because unwinding destroys the Hold which releases the recorded ones again —
+    // and pin() is a REFERENCE COUNT, not a boolean, so the second decrement
+    // steals someone else's pin.
+    void reserve_pins(std::size_t n) { pins_.reserve(n); }
+
 private:
     void release();   // defined in vram_registry.cpp (needs full GpuLedger)
     GpuLedger* reg_ = nullptr;

@@ -116,6 +116,7 @@ void WorkQueue::cancel(const JobId& id) {
     foxburrow::StageBus* sb = nullptr;
     std::vector<StageId> cascaded;
     std::vector<StageId> job_stage_ids;   // all of this job's minted ids → clear_stages
+    std::vector<std::shared_ptr<Stage>> job_stages;   // → clear_input_cache
     bool job_was_present = false;
     {
         std::lock_guard lk(mu_);
@@ -136,9 +137,11 @@ void WorkQueue::cancel(const JobId& id) {
         auto sit = stages_by_job_.find(id);
         if (sit != stages_by_job_.end()) {
             job_stage_ids = sit->second;   // copy: cleared on the StageBus after we drop mu_
+            job_stages.reserve(sit->second.size());
             for (const auto& sid : sit->second) {
                 auto s = stages_.find(sid);
                 if (s == stages_.end()) continue;
+                job_stages.push_back(s->second.stage);   // → clear_input_cache below
                 auto st = s->second.stage->state();
                 if (st != StageState::Done && st != StageState::Failed) {
                     s->second.stage->set_state(StageState::Cancelled);
@@ -163,6 +166,9 @@ void WorkQueue::cancel(const JobId& id) {
     if (sb && job_was_present && !job_stage_ids.empty()) {
         sb->clear_stages(job_stage_ids);
     }
+    // …and each stage's retained OOM-retry inputs, which clear_stages does not
+    // touch. A cancelled stage will never re-run, so the cache has no purpose.
+    for (const auto& s : job_stages) if (s) s->clear_input_cache();
     if (bus && job_was_present) {
         bus->publish(JobCancelled{id});
         for (const auto& sid : cascaded) {
@@ -474,6 +480,17 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
     JobId job_id;
     std::vector<std::pair<StageId, JobId>> cascaded_failed;
     std::vector<StageId> job_stage_ids;   // all of this job's minted ids → clear_stages
+    // The Stage objects themselves, so their take_or_cached input caches can be
+    // released at the same door. clear_stages frees what the bus holds; it does
+    // NOT touch what a stage retained for an in-place OOM retry, and the ONLY
+    // caller of clear_input_cache is the runner's SUCCESS path. So the stage
+    // that actually failed kept its inputs pinned as untracked CUDA bytes until
+    // reap_terminal swept the job ~metadata_ttl_seconds later — and the comment
+    // there claims "the heavy CUDA tensors were already freed at the failure
+    // door", which was not true for that one stage. It matters most when the
+    // failing stage is the one holding a large pixel input (a hires_encode's
+    // full-resolution fp32 ESRGAN output).
+    std::vector<std::shared_ptr<Stage>> job_stages;
     bool job_now_failed = false;
     std::string err_copy;
     {
@@ -486,10 +503,13 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
         auto by_job = stages_by_job_.find(job_id);
         if (by_job != stages_by_job_.end()) {
             job_stage_ids = by_job->second;   // copy: cleared on the StageBus after we drop mu_
+            job_stages.reserve(by_job->second.size() + 1);
+            job_stages.push_back(it->second.stage);   // the stage that FAILED — the leak
             for (const auto& sid : by_job->second) {
                 if (sid == id) continue;
                 auto s = stages_.find(sid);
                 if (s == stages_.end()) continue;
+                job_stages.push_back(s->second.stage);
                 auto st = s->second.stage->state();
                 if (st != StageState::Done && st != StageState::Failed
                     && st != StageState::Cancelled) {
@@ -542,6 +562,12 @@ void WorkQueue::on_stage_failed(const StageId& id, std::string error) {
     if (sb && job_now_failed && !job_stage_ids.empty()) {
         sb->clear_stages(job_stage_ids);
     }
+    // Release the retained inputs too. Safe unconditionally: every stage here is
+    // terminal (failed or cascade-failed) and will never re-run, and the cache
+    // exists only to let an OOM'd stage retry IN PLACE — a door we have already
+    // passed. Outside mu_ for the same reason clear_stages is: dropping tensor
+    // refcounts can run destructors we do not want under the queue lock.
+    for (const auto& s : job_stages) if (s) s->clear_input_cache();
     if (bus) {
         bus->publish(StageFailed{id, job_id, std::move(error)});
         for (const auto& [sid, jid] : cascaded_failed) {
@@ -634,6 +660,7 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
     EventBus* bus = nullptr;
     foxburrow::StageBus* sb = nullptr;
     std::vector<StageId> job_stage_ids;   // captured only when THIS call fails the job
+    std::vector<std::shared_ptr<Stage>> job_stages;   // → clear_input_cache
     bool became_failed = false;
     {
         std::lock_guard lk(mu_);
@@ -653,6 +680,15 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
             auto sit = stages_by_job_.find(id);
             if (sit != stages_by_job_.end()) {
                 job_stage_ids = sit->second;   // copy for clear_stages below
+                // Same as on_stage_failed: collect the Stage objects so their
+                // retained take_or_cached inputs are released at this door too.
+                // clear_stages frees the BUS's tensors, not a stage's private
+                // OOM-retry cache.
+                job_stages.reserve(sit->second.size());
+                for (const auto& sid : sit->second) {
+                    auto s = stages_.find(sid);
+                    if (s != stages_.end()) job_stages.push_back(s->second.stage);
+                }
                 // B2: drop the decomposition INDEX (mirroring cancel()/on_stage_failed) so a re-submit of
                 // the SAME job_id re-decomposes instead of being skipped by jobs_needing_decomposition()
                 // and silently wedged forever (audit B2). INDEX only — the stages_ records linger so an
@@ -672,6 +708,10 @@ void WorkQueue::on_job_failed(const JobId& id, std::string error) {
     if (sb && became_failed && !job_stage_ids.empty()) {
         sb->clear_stages(job_stage_ids);
     }
+    // …and the stages' own retained inputs. See on_stage_failed for why the two
+    // are separate: clear_stages frees the bus, clear_input_cache frees the
+    // OOM-retry cache, and only the runner's success path ever called the latter.
+    for (const auto& s : job_stages) if (s) s->clear_input_cache();
     if (bus && became_failed) {
         const ErrorClass ec = classify_error(err_copy);
         bus->publish(JobFailed{id, std::move(err_copy), ec});
@@ -736,7 +776,10 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
         // B2 follow-up: a FAILED composite has its decomposition index erased at the failure door
         // (on_stage_failed / on_job_failed, so a re-claim of the same id re-decomposes), so the index-based
         // cleanup above never reaches its stages_ records — they would leak (host-side bookkeeping; the
-        // heavy CUDA tensors were already freed via clear_stages at the failure door). Sweep any stages_
+        // heavy CUDA tensors were already freed at the failure door — by clear_stages for what the BUS
+        // held, and by clear_input_cache for what each stage retained for an in-place OOM retry. Only the
+        // first of those used to happen, so the stage that actually failed kept its inputs pinned as
+        // untracked CUDA bytes until this sweep ran). Sweep any stages_
         // record whose owning job is no longer in jobs_ (an orphan — reaped just now or otherwise gone) and
         // drop it. A live or re-claimed job (id still in jobs_) keeps its records (a re-claim overwrites the
         // stale ones by id). clear_stages on the drained ids is a defensive no-op if already freed.

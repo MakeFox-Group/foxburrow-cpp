@@ -1006,7 +1006,17 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // job off an idle card. Dispatch only jobs that can own dst; put the
             // rest back exactly as the dst<0 branch does, so they retry on a later
             // tick once the hold clears.
-            if (!card_free_for(dst, s->job_id())) {
+            // The per-card OP-DENY gate lives only inside place(), which ran for
+            // the LEAD alone — so a bucket sibling could be dispatched to a card
+            // its own op is denied on. Concretely: canonical_gate_op maps
+            // *_hires_encode to vae_encode and *_vae_decode to vae_decode, both
+            // separately deniable, and AnimaHiresEncodeStage and
+            // AnimaVaeDecodeStage are both TailDrain under the SAME Anima label,
+            // so one job's hires_encode rode along on the other's decode. Needs
+            // an asymmetric fleet to bite, which is exactly the configuration a
+            // soak on a uniform box cannot produce.
+            if (!card_free_for(dst, s->job_id())
+                || !foxburrow::gpu_op_allowed(dst, s->op_tag())) {
                 tail_grouper_.enqueue(s, component_group(s->model_ref().label));
                 ++tail_deferred;
                 continue;
@@ -1016,8 +1026,9 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             runners_[dst]->push(s);
         }
         if (tail_deferred)
-            spdlog::debug("tail-drain: {} stage(s) from peer job(s) re-queued — "
-                          "lane {} is held by job {}", tail_deferred, dst, lead->job_id());
+            spdlog::debug("tail-drain: {} bucket stage(s) re-queued — lane {} is "
+                          "held by job {} or denies their op", tail_deferred, dst,
+                          lead->job_id());
     }
 
     // §S.2.4 FAILSAFE short-tick: if any tail bucket is still waiting to coalesce (every card was busy

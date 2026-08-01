@@ -410,6 +410,9 @@ public:
     }
     void subscribe(const std::string& topic)   { std::lock_guard<std::mutex> lk(mu_); subs_.insert(topic); }
     void unsubscribe(const std::string& topic) { std::lock_guard<std::mutex> lk(mu_); subs_.erase(topic); }
+    // Current topic count, so the WS handler can bound peer-driven growth of
+    // subs_ (see the subscribe handler's kMaxTopics).
+    std::size_t topic_count() const { std::lock_guard<std::mutex> lk(mu_); return subs_.size(); }
 
     // ----- Pending submit handshake (text frame followed by a binary frame). -----
     struct PendingSubmit {
@@ -2963,9 +2966,25 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         a["protocol_ok"]      = proto_ok;
         session->push_json(a);
     } else if (type == "subscribe" || type == "unsubscribe") {
+        // Bound the topic set. Subscribe took arbitrary peer strings into an
+        // unbounded unordered_set with no length limit and no count cap, while
+        // a 64 MiB frame can carry an enormous array — peer-driven container
+        // growth that outlives nothing but the socket, but which the outbound
+        // path already treats as something to bound (push_frame caps at 1024
+        // frames and closes past it). Deliberately a SIZE cap rather than an
+        // allow-list of the known grammar ("all", "status", "jobs", "models",
+        // "job:<id>"), so a future topic is not broken by this check.
+        // Unsubscribe is never capped — shrinking the set is always fine.
+        constexpr std::size_t kMaxTopics    = 256;
+        constexpr std::size_t kMaxTopicLen  = 128;
+        std::size_t rejected = 0;
         auto apply = [&](const std::string& t) {
-            if (type == "subscribe") session->subscribe(t);
-            else                     session->unsubscribe(t);
+            if (type != "subscribe") { session->unsubscribe(t); return; }
+            if (t.size() > kMaxTopicLen || session->topic_count() >= kMaxTopics) {
+                ++rejected;
+                return;
+            }
+            session->subscribe(t);
         };
         if (j.contains("topic")) {
             if (j["topic"].is_string()) {
@@ -2976,10 +2995,17 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
                 }
             }
         }
+        if (rejected)
+            spdlog::warn("ws {}: {} topic(s) rejected (limit {} topics, {} bytes each) "
+                         "— session_id={}", type, rejected, kMaxTopics, kMaxTopicLen,
+                         session->session_id());
         nlohmann::json a;
-        a["type"]  = "ack";
-        a["of"]    = type;
-        a["topic"] = j.value("topic", nlohmann::json());
+        a["type"]     = "ack";
+        a["of"]       = type;
+        a["topic"]    = j.value("topic", nlohmann::json());
+        // Tell the peer rather than silently dropping: a client that hit the cap
+        // would otherwise wait forever for events on a topic it believes it has.
+        if (rejected) a["rejected"] = rejected;
         session->push_json(a);
     } else if (type == "cancel") {
         const std::string jid = j.value("job_id", "");

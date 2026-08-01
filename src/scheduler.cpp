@@ -196,6 +196,25 @@ double load_penalty(const Lane& g) {
     return queued * kStageWallMs + inflight_ms;
 }
 
+// Render a SCHEDULER LANE for a log line, as "lane N (cuda:M)".
+//
+// Every diagnostic in this file used to format a lane index with a literal
+// "cuda:" prefix. Those agree only while parallel_stages == 1 on every card,
+// which is why it was invisible: with two lanes on cuda:0, lane 2 IS cuda:1 and
+// the log announced a placement onto "cuda:2" — an ordinal that does not exist
+// on a two-card box. That is the same lane-vs-ordinal confusion 3c2c103 removed
+// from 23 dispatcher sites; it survived here because logging is not type-checked.
+//
+// The placement itself was always correct (it indexes gpus.lane()); only the
+// label lied. But a log that names a nonexistent device is worse than no log —
+// it sends whoever reads it looking for a card that is not there.
+std::string lane_tag(const Gpus& gpus, int lane_index) {
+    if (lane_index < 0 || static_cast<std::size_t>(lane_index) >= gpus.lane_count())
+        return "lane " + std::to_string(lane_index) + " (cuda:?)";
+    return "lane " + std::to_string(lane_index) + " (cuda:"
+         + std::to_string(gpus.lane(lane_index).card().cuda_index()) + ")";
+}
+
 // Rate-limit a per-(gpu, op) placement diagnostic to once per 30 s.
 //
 // place() runs once per pooled stage plus twice per tail bucket, and the driver
@@ -680,9 +699,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // tick, so this warned on every too-small card on every tick — tens
             // of lines per second for as long as the fitting card stayed busy.
             if (placement_warn_due(static_cast<int>(i), sch.op_tag)) {
-                spdlog::warn("[cuda:{}] fit gate {} {}: needs {} px, capacity {} px "
+                spdlog::warn("[{}] fit gate {} {}: needs {} px, capacity {} px "
                              "(idle capacity {} px, gate_bpp={:.0f})",
-                             i, idle_fits ? "DEFERRED (busy)" : "REFUSED (too large)",
+                             lane_tag(gpus, static_cast<int>(i)),
+                             idle_fits ? "DEFERRED (busy)" : "REFUSED (too large)",
                              sch.op_tag, sch.output_pixels,
                              gpu_pixel_capacity(static_cast<int>(i)),
                              gpu_pixel_capacity(static_cast<int>(i), true), gate_bpp);
@@ -941,11 +961,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             auto& stamp = s_clast[{static_cast<int>(i), sch.op_tag}];
             if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
                 stamp = tnow;
-                spdlog::info("[cuda:{}] placement PRESSING ON {}: needs {:.0f} MiB, free {:.0f} MiB, "
+                spdlog::info("[{}] placement PRESSING ON {}: needs {:.0f} MiB, free {:.0f} MiB, "
                              "eviction plan short by {:.0f} MiB — but only {:.0f} MiB is un-evictable "
                              "against a {:.0f} MiB budget, so the card IS clearable. Placing; "
                              "reserve_for + emptyCache will make the room.",
-                             i, sch.op_tag, effective_cost / (1024.0 * 1024.0),
+                             lane_tag(gpus, static_cast<int>(i)),
+                             sch.op_tag, effective_cost / (1024.0 * 1024.0),
                              free_b / (1024.0 * 1024.0),
                              (effective_cost - free_b - plan.total_freeable_bytes()) / (1024.0 * 1024.0),
                              unevictable_b / (1024.0 * 1024.0),
@@ -983,12 +1004,13 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     // this line against a residency dump emitted seconds later
                     // by an unrelated eviction -- which does not reliably answer
                     // it, because the two are not the same instant.
-                    spdlog::warn("[cuda:{}] placement DEFER {}: needs {:.0f} MiB, free {:.0f} MiB, "
+                    spdlog::warn("[{}] placement DEFER {}: needs {:.0f} MiB, free {:.0f} MiB, "
                                  "eviction plan cannot cover the {:.0f} MiB deficit — stage waits. "
                                  "planner found {:.0f} MiB freeable from {} resident "
                                  "(excluded: {} same-label, {} keeper-protected, {} pinned). "
                                  "If this repeats the card is wedged (ledger under-counts residency).",
-                                 i, sch.op_tag, effective_cost / (1024.0 * 1024.0),
+                                 lane_tag(gpus, static_cast<int>(i)),
+                                 sch.op_tag, effective_cost / (1024.0 * 1024.0),
                                  free_b / (1024.0 * 1024.0),
                                  (effective_cost - free_b) / (1024.0 * 1024.0),
                                  plan.total_freeable_bytes() / (1024.0 * 1024.0),
@@ -1084,9 +1106,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         vc.fits_free      = (effective_cost <= free_b);
         vcands.push_back(vc);
 
-        spdlog::debug("[sched] {} cand cuda:{} value={:.0f}ms (switch_cost={:.0f} "
+        spdlog::debug("[sched] {} cand {} value={:.0f}ms (switch_cost={:.0f} "
                       "heat={:.0f} load={:.0f})",
-                      sch.op_tag, i, -score, switch_cost_ms, -value_heat, lp);
+                      sch.op_tag, lane_tag(gpus, static_cast<int>(i)),
+                      -score, switch_cost_ms, -value_heat, lp);
 
         // §7.8.4 forced-path externality (harm to others = victim reload ms) + the
         // eviction plan to execute if this card wins the value() argmax / forcing.
@@ -1158,8 +1181,10 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             if (fcands[k].gpu_id == fdec.target.gpu_id) {
                 if (fdec.target.gpu_id != best.gpu_index)
                     spdlog::info("[force] {} urgent (waited {:.0f}ms) → forced onto "
-                                 "argmin-externality cuda:{} (was cuda:{})",
-                                 sch.op_tag, sch.wait_ms, fdec.target.gpu_id, best.gpu_index);
+                                 "argmin-externality {} (was {})",
+                                 sch.op_tag, sch.wait_ms,
+                                 lane_tag(gpus, fdec.target.gpu_id),
+                                 lane_tag(gpus, best.gpu_index));
                 best.gpu_index     = fdec.target.gpu_id;
                 best.score         = fcands[k].externality;
                 best.eviction_plan = fplans[k];
@@ -1280,10 +1305,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 warm_list += std::to_string(gi) + (idle ? "i" : "b");
             }
         }
-        spdlog::info("[placement] {} model='{}' -> cuda:{} {} ({:.0f} MiB resident{}) "
+        spdlog::info("[placement] {} model='{}' -> {} {} ({:.0f} MiB resident{}) "
                      "| warm cards={} (idle {}) [{}] "
                      "| idle cards={}/{} | cands={}{}",
-                     sch.op_tag, sch.model_ref.label, best.gpu_index,
+                     sch.op_tag, sch.model_ref.label,
+                     lane_tag(gpus, best.gpu_index),
                      winner_warm ? "WARM" : "cold",
                      winner_bytes / (1024.0 * 1024.0),
                      keep_set_declared ? "" : ", by label",
@@ -1317,9 +1343,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     : std::max(0.0, global_traffic_stats().predicted_op_runtime_ms(op)
                                     - g.current_op_running_ms());
                 if (pf < imm_wait) {
-                    spdlog::debug("[imminent_free] {} deferring: cuda:{} frees {} in ~{:.0f}ms (<{:.0f})",
-                                  sch.op_tag, i, sch.model_ref.label, pf, imm_wait);
-                    return RejectReason{"imminent_free: defer for cuda:" + std::to_string(i),
+                    spdlog::debug("[imminent_free] {} deferring: {} frees {} in ~{:.0f}ms (<{:.0f})",
+                                  sch.op_tag, lane_tag(gpus, static_cast<int>(i)),
+                                  sch.model_ref.label, pf, imm_wait);
+                    return RejectReason{"imminent_free: defer for "
+                                            + lane_tag(gpus, static_cast<int>(i)),
                                         /*transient=*/true};
                 }
             }

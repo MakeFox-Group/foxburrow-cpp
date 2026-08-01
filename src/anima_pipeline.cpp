@@ -213,7 +213,19 @@ std::vector<double> build_anima_hires_schedule(const GenerateParams& req) {
 struct AnimaInpaintBox { bool full_res = false; int x1 = 0, y1 = 0, x2 = 0, y2 = 0; };
 static AnimaInpaintBox anima_inpaint_box(const GenerateParams& req, int procW, int procH) {
     AnimaInpaintBox b;
-    if (req.init_image.empty() || req.init_mask.empty() || !req.inpaint_full_res) return b;
+    // Full-res ("only masked") crop is incompatible with hires/Enhance, exactly as in
+    // the SDXL twin (pipeline.cpp:1042-1048): the whole frame gets ESRGAN+hires-refined,
+    // so cropping to the mask (and pasting back) would leave the rest un-enhanced and can
+    // duplicate the subject when the crop overlaps it. Without this term the hires pass
+    // re-derived the box at hires dims and blended a ZOOMED crop into the un-zoomed
+    // full-frame ESRGAN latent, then pasted that canvas back into a plain lanczos upscale
+    // — discarding the whole-frame ESRGAN work outside the box as well. Because this
+    // function is the single pure source consulted by stage_init_latent, run_dit_sampler
+    // and stage_vae_decode, the one term makes all three fall back to whole-frame
+    // consistently. Note the HTTP layer defaults inpaint_full_res to 1, so every Anima
+    // inpaint+hires request reaches here unless the caller explicitly passes 0.
+    if (req.init_image.empty() || req.init_mask.empty() || !req.inpaint_full_res
+        || req.hires_upscale > 1.001f) return b;
     const int W = procW, H = procH;
     auto mh = decode_image_bytes(req.init_mask, /*prefer_rgba=*/false);
     // Reduce ANY multi-channel mask to luminance (channel 0). decode_image_bytes with

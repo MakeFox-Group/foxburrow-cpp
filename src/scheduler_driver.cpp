@@ -595,9 +595,15 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
 
     // Release a GPU's active-job hold once that job is terminal or gone (its whole
     // pipeline is finished/failed/cancelled), so the next accepted job can take the
-    // card. This is the ONLY place active_job_ is cleared — a card stays owned by its
-    // job across the gaps between its stages (incl. while the job runs a CPU prep),
-    // which is exactly what prevents another job from interleaving onto a busy card.
+    // card. This is the only place a hold is released because the job went TERMINAL,
+    // and a card stays owned by its job across the gaps between its stages (incl.
+    // while the job runs a CPU prep) — which is what prevents another job from
+    // interleaving onto a busy card. It is NOT the only place active_job_ is cleared:
+    // take_card() releases the job's PREVIOUS card whenever a mobile stage moves it
+    // (reached from the atomic path, the pooled claim and the tail-drain flush), and
+    // three sites clear a hold while the job is still live — the atomic-stage and
+    // pooled-claim deadlock-breaks, and the host-limbo evacuation (which is why the
+    // "owned across the gaps" inference does not hold for a job parked on the host).
     for (std::size_t g = 0; g < active_job_.size(); ++g) {
         if (active_job_[g].empty()) continue;
         auto pj = wq.get_job(active_job_[g]);
@@ -980,6 +986,7 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             && card_free_for(dst, lead->job_id()))
             take_card(dst, lead->job_id());   // this job owns the card it decodes on
         events_.publish(TailDrainReady{component_group(lead->model_ref().label), dst});
+        int tail_deferred = 0;
         for (auto& s : bucket) {
             if (!s) continue;
             // §S.2 Finding-1: the job may have gone terminal (WS/REST cancel, GpuOffline) DURING the
@@ -987,9 +994,30 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
             // freed -> "Expected a proper Tensor but got None" (same crash class as the tail-dup bug).
             const auto st = s->state();
             if (st == StageState::Done || st == StageState::Failed || st == StageState::Cancelled) continue;
+            // §one-active-job: the gate and the hold above were computed for the
+            // bucket LEAD only. A bucket is keyed by component_group() — the
+            // checkpoint label — so it routinely spans SEVERAL jobs; that is the
+            // whole point ("one load serves tails from every home"). Pushing a
+            // peer job's tail onto dst anyway ran its admission and eviction on a
+            // card another job owns and is mid-pipeline on — the exact interleave
+            // take_card exists to prevent, and the holder's unpinned UNet is
+            // evictable while it sits between stages — while that peer's OWN home
+            // card stayed held with nothing executing on it, keeping every other
+            // job off an idle card. Dispatch only jobs that can own dst; put the
+            // rest back exactly as the dst<0 branch does, so they retry on a later
+            // tick once the hold clears.
+            if (!card_free_for(dst, s->job_id())) {
+                tail_grouper_.enqueue(s, component_group(s->model_ref().label));
+                ++tail_deferred;
+                continue;
+            }
+            take_card(dst, s->job_id());
             s->set_state(StageState::Assigned);
             runners_[dst]->push(s);
         }
+        if (tail_deferred)
+            spdlog::debug("tail-drain: {} stage(s) from peer job(s) re-queued — "
+                          "lane {} is held by job {}", tail_deferred, dst, lead->job_id());
     }
 
     // §S.2.4 FAILSAFE short-tick: if any tail bucket is still waiting to coalesce (every card was busy

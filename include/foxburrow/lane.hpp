@@ -78,6 +78,17 @@ public:
     std::size_t         pending_work() const { return pending_work_.load(std::memory_order_acquire); }
     void                bump_pending(std::ptrdiff_t delta);
 
+    // Jobs whose FINAL stage completed on this lane. Exported as
+    // gpus[].jobs_done / /api/v1/gpus.jobs_completed, which read a permanent 0
+    // because the only increments lived on the direct paths (SD15-only, and
+    // fusion which is off by default) while every live job goes through stages.
+    void                note_job_completed() {
+        jobs_completed_.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::uint64_t       jobs_completed() const {
+        return jobs_completed_.load(std::memory_order_relaxed);
+    }
+
     // ------- Active work (cold-load visibility) -------
     // Label of the checkpoint the running unit is working on ("" idle). With
     // the card's resident set, the bot derives "this GPU is LOADING model M" =
@@ -103,6 +114,7 @@ private:
 
     std::atomic<Gpu::Busy>    busy_{Gpu::Busy::Ready};
     std::atomic<std::size_t>  pending_work_{0};
+    std::atomic<std::uint64_t> jobs_completed_{0};
 
     mutable std::mutex active_mu_;
     std::string        active_model_;

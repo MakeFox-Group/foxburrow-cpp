@@ -337,13 +337,33 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // input-locality scoring and only THEN drop the phantom model term".
     //
     // Still a SOFT tiebreaker -- one additive ms term in value(), not a pin.
+    // The VIDEO families were missing here, and they are the ones with the
+    // largest payloads on the bus. Omitting them pushed Input{gpu, 0}, and
+    // transfer_ms() short-circuits on `bytes == 0` — so a peer card did not
+    // merely score a smaller penalty, it scored IDENTICALLY to the card holding
+    // the data. That defeats this term's whole stated purpose for keep-set-less
+    // stages: WanEncodeVideoStage declares an empty keep_set and is TailDrain,
+    // so warmth gives it nothing and locality was giving it nothing either,
+    // while its input is a 327 MiB uint8 clip at 1280x704x121.
+    const bool is_video =
+        s.op_tag.rfind("wan_", 0) == 0 || s.op_tag.rfind("ltx_", 0) == 0;
     const bool real_bus_payload =
+        is_video ||
         s.op_tag.rfind("zimage_", 0) == 0 || s.op_tag.rfind("flux2_", 0) == 0 ||
         s.op_tag.rfind("anima_", 0) == 0  || s.op_tag.rfind("sdxl_", 0) == 0 ||
         s.op_tag.rfind("sd15_", 0) == 0;
+    // A video clip is not an image. output_pixels for these stages is already
+    // width*height*frames (Geometry::effective_pixels / tokens*1024), so the
+    // per-image latent formula under-counts it badly — the clip that actually
+    // crosses the bus is uint8 RGB, three bytes per pixel-frame. Price the
+    // pixel-space payload for the encode/decode tails and the latent for the
+    // rest; both are far closer than a flat zero.
     const std::size_t latent_bytes =
-        s.output_pixels > 0 ? (16ull * (s.output_pixels / 64) * 4)
-                            : (8ull * 1024 * 1024);
+        s.output_pixels == 0        ? (8ull * 1024 * 1024)
+        : (is_video && (s.op_tag.find("encode_video") != std::string::npos
+                        || s.op_tag.find("vae_decode")  != std::string::npos))
+                                    ? (3ull * s.output_pixels)
+                                    : (16ull * (s.output_pixels / 64) * 4);
     for (const auto& ref : stage.inputs()) {
         const int producer_gpu = WorkQueue::instance().stage_exec_gpu(ref.producer_stage_id);
         s.inputs.push_back(Schedulable::Input{producer_gpu,

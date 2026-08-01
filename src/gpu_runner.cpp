@@ -332,7 +332,19 @@ void GpuRunner::loop() {
                 // stage frag check + any defrag run below; defrag takes the card out of rotation
                 // separately (set_defragging), and the set_ready() at the loop tail then no-ops.
                 lane_.set_ready();
+                const auto jid = stage.job_id();
                 WorkQueue::instance().on_stage_complete(stage.id());
+                // Per-card completed-job counter, attributed to the lane that ran
+                // the job's LAST stage. It is exported as gpus[].jobs_done and
+                // /api/v1/gpus.jobs_completed, and it read a permanent 0: the only
+                // increments were generate_direct (reachable solely for SD15,
+                // which ships no pipeline) and generate_batch_direct (behind
+                // fusion, off by default). The live stage path never touched it.
+                // Checked AFTER on_stage_complete, which is what may flip the job
+                // terminal.
+                if (auto j = WorkQueue::instance().get_job(jid);
+                    j && j->state() == JobState::Done)
+                    lane_.note_job_completed();
             }
         };
 

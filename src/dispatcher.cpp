@@ -738,7 +738,13 @@ std::vector<Dispatcher::WorkerStatus> Dispatcher::worker_statuses() const {
             s.queue_depth = g.pending_work();
         }
         s.warming_up  = w->warming_up.load();
-        s.jobs_completed = w->jobs_completed.load();
+        // Sum both counters: the LANE counts jobs finished on the live stage path
+        // (every job in practice), the Worker counts the two direct paths
+        // (SD15-only generate_direct, and fusion's batch path, off by default).
+        // Reading only the Worker one is why this field was a permanent 0.
+        s.jobs_completed = w->jobs_completed.load()
+                         + (gi >= 0 && gi < static_cast<int>(Gpus::instance().lane_count())
+                                ? Gpus::instance().lane(gi).jobs_completed() : 0);
 
         // Health snapshot — see Worker::Health.
         const auto h = w->health.load(std::memory_order_relaxed);

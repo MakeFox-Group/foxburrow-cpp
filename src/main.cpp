@@ -935,15 +935,26 @@ int main(int argc, char** argv) {
                           device_total / (1024.0 * 1024.0),
                           device_free / (1024.0 * 1024.0));
         });
+    // OomRejectionObserver's signature is
+    // (device, alloc_size, total_allocated, device_total) — the last two were
+    // named device_total/device_free here and PRINTED under those names, so the
+    // line reported our own allocated bytes as the card's capacity and the
+    // card's capacity as free memory. It also described itself as firing "at the
+    // memory fence", which is the wrong mechanism: this observer belongs to the
+    // throw_on_cudamalloc_oom policy (default off, and nothing in this tree
+    // enables it), while the fence this daemon actually arms is
+    // setMemoryFraction, whose rejections surface through the correctly-labelled
+    // attachOutOfMemoryObserver above.
     c10::cuda::CUDACachingAllocator::attachOomRejectionObserver(
-        [](int64_t device, std::size_t alloc_size, std::size_t device_total,
-           std::size_t device_free) {
-            spdlog::warn("[cuda:{}] allocator rejected a {:.0f} MiB alloc at the "
-                         "memory fence (device_total={:.0f}, device_free={:.0f} "
-                         "MiB) — caught as c10::OutOfMemoryError, not a driver OOM",
+        [](int64_t device, std::size_t alloc_size, std::size_t total_allocated,
+           std::size_t device_total) {
+            spdlog::warn("[cuda:{}] allocator rejected a {:.0f} MiB alloc "
+                         "(allocated={:.0f}, device_total={:.0f} MiB) — "
+                         "throw_on_cudamalloc_oom policy, caught as "
+                         "c10::OutOfMemoryError rather than a driver OOM",
                          device, alloc_size / (1024.0 * 1024.0),
-                         device_total / (1024.0 * 1024.0),
-                         device_free / (1024.0 * 1024.0));
+                         total_allocated / (1024.0 * 1024.0),
+                         device_total / (1024.0 * 1024.0));
         });
 
     // Pinned staging ring — the ONLY pinned host memory in the process when

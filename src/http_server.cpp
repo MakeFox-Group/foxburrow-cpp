@@ -4999,11 +4999,23 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     // JobProgress event plumbed through the sampler loops — this
     // stage-level bar is the honest signal available from StageStarted.
     auto stage_progress_pct = [](const std::string& op) -> int {
+        // HIRES-TAIL STAGES FIRST. These are substring tests, and the hires op
+        // tags CONTAIN the base-pass ones: `anima_dit_sample_hires` contains
+        // "dit_sample", so it matched the 20 branch and reported 20% for a stage
+        // that is nearly done — the bar ran 10 -> 20 -> 92 -> 70 -> 20 -> 92 -> 98
+        // against the "never jumps backward" contract below. stage_kind_from_op_tag
+        // already orders the hires tests first for exactly this reason; mirror it.
+        const bool is_hires = op.find("_hires") != std::string::npos;
+        if (is_hires) {
+            if (op.find("hires_encode") != std::string::npos
+                || op.find("vae_encode") != std::string::npos) return 80;
+            if (op.find("dit_sample")   != std::string::npos
+                || op.find("denoise")   != std::string::npos) return 88;
+        }
         // base-pass stages
         if (op.find("text_encode") != std::string::npos) return 8;
         if (op.find("init_latent") != std::string::npos) return 10;
         if (op.find("dit_sample")  != std::string::npos) return 20;   // Z-Image/Flux2
-        if (op.find("denoise_hires") != std::string::npos) return 88;
         if (op.find("denoise_base") != std::string::npos) return 25;
         if (op.find("esrgan") != std::string::npos || op.find("hires_pre") != std::string::npos) return 70;
         if (op.find("vae_encode") != std::string::npos) return 80;
@@ -5028,12 +5040,37 @@ HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
     for (const auto& wst : dispatcher_.worker_statuses())
         gpu_display_names[wst.index] = wst.device_name;
 
-    auto frame_for = [gpu_display_names](const std::string& id, const std::string& kind,
+    // MONOTONIC PROGRESS, enforced rather than merely asserted. The op-tag table
+    // cannot always order a DAG on its own: Anima emits the SAME `anima_vae_decode`
+    // tag for the base-pass decode (which runs BEFORE esrgan) and the final one,
+    // so no substring rule can rank them. Remembering the high-water mark per job
+    // makes the "never jumps backward" contract true for every family, including
+    // any future DAG that reuses a tag. Erased on terminal so the map cannot grow.
+    struct ProgressFloor {
+        std::mutex mu;
+        std::unordered_map<std::string, int> high;
+    };
+    auto progress_floor = std::make_shared<ProgressFloor>();
+
+    auto frame_for = [gpu_display_names, progress_floor](
+                        const std::string& id, const std::string& kind,
                         const std::string& new_state,
                         const std::string& old_state = "",
                         int gpu_index = -1,
                         const std::string& stage = "",
                         int progress_pct = -1) {
+        if (progress_pct >= 0) {
+            std::lock_guard<std::mutex> lk(progress_floor->mu);
+            auto& hi = progress_floor->high[id];
+            if (progress_pct < hi) progress_pct = hi;
+            else                   hi = progress_pct;
+        }
+        const bool terminal = (new_state == "done" || new_state == "failed"
+                               || new_state == "cancelled");
+        if (terminal) {
+            std::lock_guard<std::mutex> lk(progress_floor->mu);
+            progress_floor->high.erase(id);
+        }
         nlohmann::json f;
         f["type"]      = "job_event";
         f["job_id"]    = id;

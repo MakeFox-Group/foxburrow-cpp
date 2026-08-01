@@ -54,8 +54,9 @@ protected:
             std::weak_ptr<LoadedBiRefNet> weak = loaded;
             re.unload  = [weak, this, idx = g.cuda_index()]() -> bool {
                 if (!weak.expired() && weak.use_count() > 1) return false;
-                this->drop_copy(idx);
-                return true;
+                // Propagate the real outcome — see Model::drop_copy. `false`
+                // means the copy is not published yet, so declining is correct.
+                return this->drop_copy(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }
@@ -151,7 +152,11 @@ LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device
         key, [&]() -> std::shared_ptr<ModelBase> {
             return std::make_shared<BgremoverModel>(key, path, name, dtype, is_pinned);
         });
-    return master->on(gpu).as<LoadedBiRefNet>();
+    // copy_on, not on(): the returned LoadedBiRefNet is copied out of a reference
+    // into the master's map, and an eviction can erase that node the instant on()
+    // releases its lock. Taking the DeviceCopy first keeps the module alive across
+    // the read.
+    return master->copy_on(gpu).as<LoadedBiRefNet>();
 }
 
 // ---------- Residency + pinning ----------

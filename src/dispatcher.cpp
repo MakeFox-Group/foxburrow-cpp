@@ -1317,8 +1317,9 @@ protected:
             std::weak_ptr<VLMModel> weak = vlm;
             re.unload = [weak, this, idx = g.cuda_index()]() -> bool {
                 if (!weak.expired() && weak.use_count() > 1) return false;
-                this->drop_copy(idx);
-                return true;
+                // Propagate the real outcome — see Model::drop_copy. `false`
+                // means the copy is not published yet, so declining is correct.
+                return this->drop_copy(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }
@@ -1376,7 +1377,10 @@ std::shared_ptr<const VLMModel> Dispatcher::load_vlm_pooled(
         key, [&]() -> std::shared_ptr<ModelBase> {
             return std::make_shared<VlmModel>(key, load_root, mname, is_qwen);
         });
-    return master->on(Gpus::instance().card(device.index()))
+    // copy_on: on() releases the master's lock at return, so even this single
+    // expression reads ptr_as through a reference an eviction may already have
+    // erased. A caption runs for seconds, so the owning handle matters twice over.
+    return master->copy_on(Gpus::instance().card(device.index()))
                  .ptr_as<const VLMModel>();
 }
 

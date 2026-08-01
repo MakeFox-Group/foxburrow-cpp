@@ -73,8 +73,9 @@ protected:
             std::weak_ptr<RRDBNet> weak = net;
             re.unload  = [weak, this, idx = g.cuda_index()]() -> bool {
                 if (!weak.expired() && weak.use_count() > 1) return false;
-                this->drop_copy(idx);
-                return true;
+                // Propagate the real outcome — see Model::drop_copy. `false`
+                // means the copy is not published yet, so declining is correct.
+                return this->drop_copy(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }
@@ -193,7 +194,9 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
         });
 
     UpscalerSlot out;
-    auto& copy = master->on(gpu);
+    // OWNING copy — on() returns a reference into the master's map and releases
+    // its lock at return, so reading through it races an eviction erasing the node.
+    const DeviceCopy copy = master->copy_on(gpu);
     out.net            = copy.as<RRDBNet>();
     out.registry_token = copy.token();
     return out;

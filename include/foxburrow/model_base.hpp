@@ -186,6 +186,11 @@ public:
 
     // ---- Device residency ----
     virtual DeviceCopy& on(Gpu&)               = 0;   // materialise if absent
+    // OWNING form of on(): the returned copy is taken under the model's own lock,
+    // so it cannot be dangled by a concurrent eviction erasing the map node.
+    // PREFER THIS at any call site that dereferences the module or reads the
+    // token after on() has returned -- which is all of them that do real work.
+    virtual DeviceCopy  copy_on(Gpu&)          = 0;
     virtual void        drop_from(Gpu&)        = 0;   // free THIS card's copy only
     [[nodiscard]] virtual bool resident_on(const Gpu&) const noexcept = 0;
     [[nodiscard]] virtual std::size_t device_bytes_on(const Gpu&) const noexcept = 0;
@@ -240,6 +245,9 @@ public:
     using ModelBase::ModelBase;
 
     DeviceCopy& on(Gpu&) override {
+        throw std::logic_error("host-only master has no device copy: " + key().describe());
+    }
+    DeviceCopy copy_on(Gpu&) override {
         throw std::logic_error("host-only master has no device copy: " + key().describe());
     }
     void drop_from(Gpu&) override {}
@@ -368,9 +376,26 @@ public:
     // Drop by PHYSICAL cuda ordinal. The registry's unload hook runs deep inside
     // eviction and has the ordinal, not a Gpu& -- and reaching back through Gpus
     // from there would take a second lock on the hot eviction path.
-    void drop_copy(int cuda_index) {
+    //
+    // RETURNS whether a copy was actually erased, and every unload hook must
+    // propagate that as its own return value. A hook returning true is asserting
+    // the bytes are gone, and the ledger then debits resident_bytes_ and erases
+    // the Entry -- so a hook that reports `freed` without erasing anything is
+    // lying by exactly the size of the model.
+    //
+    // The case that makes this load-bearing: materialise() registers the ledger
+    // Entry as its LAST act, but on() only publishes the DeviceCopy into copies_
+    // afterwards, once it has retaken copies_mu_. An eviction landing in that
+    // window -- a cross-GPU reserve_aux evicting from a foreign thread, or a
+    // lane's OOM hard_teardown -- found no published copy, erased nothing, and
+    // said `true` anyway. The ledger dropped the Entry and on() then published a
+    // copy carrying a DEAD token, after which every unload/touch/pin on it is a
+    // no-op and the memory is unreclaimable for the life of the process.
+    // Reporting the truth makes that unload DECLINE, and the ledger retries once
+    // the copy is really there.
+    bool drop_copy(int cuda_index) {
         std::lock_guard<std::mutex> lk(copies_mu_);
-        copies_.erase(cuda_index);
+        return copies_.erase(cuda_index) > 0;
     }
 
 protected:
@@ -380,8 +405,39 @@ protected:
     virtual DeviceCopy materialise(Gpu&) = 0;
 
     DeviceCopy& on(Gpu& g) override {
-        const int idx = model_card_index(g);
         std::unique_lock lk(copies_mu_);
+        return ensure_locked_(g, lk);
+    }
+
+    // OWNING form of on(). Materialises identically, but hands back a COPY of the
+    // DeviceCopy made while copies_mu_ is still held.
+    //
+    // on() returns a reference INTO copies_ and releases the lock at return, so
+    // every read through it races drop_copy() erasing that node -- and callers do
+    // real work through the reference (touch_model() takes the ledger lock, then
+    // as<T>() reads the module). Concurrent evictors on one card exist even at
+    // parallel_stages=1: a cross-GPU ESRGAN's reserve_aux evicts on a foreign
+    // card from a foreign thread. Nothing declines in that window either, because
+    // the refcount-based hooks see use_count()==1 until the caller has adopted
+    // the holder, which it cannot do until on() returns.
+    //
+    // The copy holds module_ by shared_ptr, so adopting it is what actually keeps
+    // the weights alive AND makes the unload hook's refcount test honest.
+    //
+    // PUBLIC where on() is protected: this is the accessor call sites should
+    // reach for, including those holding the derived type rather than a
+    // ModelBase&.
+public:
+    DeviceCopy copy_on(Gpu& g) override {
+        std::unique_lock lk(copies_mu_);
+        return ensure_locked_(g, lk);   // copied out before lk is released
+    }
+
+private:
+    // Shared body of on()/copy_on(). Enters with `lk` held on copies_mu_ and
+    // returns with it held; may release it across materialise().
+    DeviceCopy& ensure_locked_(Gpu& g, std::unique_lock<std::mutex>& lk) {
+        const int idx = model_card_index(g);
 
         // PER-CARD SINGLE-FLIGHT. materialise() runs out of the map lock -- it
         // reads from host memory and copies over PCIe, and holding the lock

@@ -459,7 +459,14 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     const std::string unet_at_output_sig =
         (!req.resolved_loras.empty() && !mgr.has_pending_bake())
             ? canonical_stack_sig(req.loras) : std::string{};
-    auto unet_access = mgr.access_unet(unet_at_output_sig);
+    // ENGAGED WHERE THE COPY EXISTS, not here. access_unet() reads the guard and
+    // applied-sig that get_unet() cached on the manager, and get_unet() is lazy —
+    // only the denoise stage calls it, ~780 lines below. Acquiring the scope here
+    // therefore locked NOTHING on a cold manager (null handles yield a scope over
+    // nothing), and on a warm one it locked the PREVIOUS variant's copy, which a
+    // bake-sig change is about to replace. Either way it guarded the wrong object
+    // for the whole generate.
+    LoraScope unet_access;
     // Declared here, engaged where the CLIP factors are applied below. They
     // must outlive the ENCODE, not just the apply: the factors sit in the
     // weights until replaced, so releasing after apply() would let another lane
@@ -528,8 +535,17 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
             spdlog::info("auto-detected ztsnr from checkpoint state_dict marker");
     }
 
-    // SDXL LoRAs are baked into the checkpoint weights (resolved_loras is always
-    // empty here) — no at-output apply, no per-request weight invalidation.
+    // How SDXL LoRAs reach the weights on this path, since the two spellings
+    // below are easy to mix up:
+    //   • CPU bake      — the dispatcher merges the stack into a whole baked
+    //                     SDXLCheckpoint variant and CLEARS resolved_loras.
+    //   • GPU-resident  — the stack is merged into its own keyed UNet master;
+    //     bake            resolved_loras is KEPT so the CLIPs, which are never
+    //                     baked, still get their factors at-output below.
+    // So resolved_loras is NOT always empty here — the CLIP at-output apply a few
+    // dozen lines down is reached on every GPU-resident bake. What IS always true
+    // is that the UNet needs no at-output apply for a baked stack, which is what
+    // has_pending_bake() gates.
 
     torch::NoGradGuard no_grad;
 
@@ -595,37 +611,56 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // encode below (covers regional + advanced-cond + plain fallback). clear_loras first so a shared
         // cached CLIP module never carries a prior request's factors. (cpu-bake clears resolved_loras, so
         // this is a no-op there; the UNet at-output apply stays skipped via has_pending_bake().)
-        if (!req.resolved_loras.empty()) {
+        {
             // GPU-SPLIT GUARD. These CLIP copies are shared content-keyed
             // masters, and CLIP LoRA is ALWAYS at-output -- there is no CLIP
             // equivalent of the UNet's per-stack baked master -- so this block
             // mutates weights every other lane on this card is also using.
             // Same stack => shared, parallel, and the re-apply is skipped
             // entirely; a different stack => exclusive for the encode.
-            const std::string clip_sig = canonical_stack_sig(req.loras);
+            //
+            // Entered UNCONDITIONALLY, including with no LoRAs: an empty want-sig
+            // against a copy that still carries factors is a mismatch, so the
+            // scope goes exclusive and the clear below runs. Gating this on
+            // `!resolved_loras.empty()` is what let a clean request encode
+            // against another request's conditioning.
+            const std::string clip_sig = req.resolved_loras.empty()
+                ? std::string{} : canonical_stack_sig(req.loras);
             clip_l_access = mgr.access_clip_l(clip_sig);
             clip_g_access = mgr.access_clip_g(clip_sig);
-            const bool need_apply =
-                clip_l_access.needs_apply() || clip_g_access.needs_apply();
+            // PER-ENCODER. CLIP-L and CLIP-G are separate copies with separate
+            // applied-sigs, so `needs_apply` must be honoured separately. Under
+            // the old `l.needs_apply() || g.needs_apply()` an encoder whose scope
+            // had taken the SHARED path got its weights rewritten and its sig
+            // written while holding only a shared_lock — a data race against
+            // every other lane reading those same weights, and exactly the case
+            // the shared path exists to make parallel.
             int nl = 0, ng = 0;
             const std::size_t before = allocated_bytes_on(device);
-            if (need_apply) {
-            foxburrow::clear_loras(**clip_l_ptr);   // ptr -> holder -> Impl& (torch::nn::Module&)
-            foxburrow::clear_loras(**clip_g_ptr);
-            for (const auto& [lfile, lscale] : req.resolved_loras) {
-                if (!lfile) continue;
-                nl += apply_lora(**clip_l_ptr, *lfile, "lora_te1_text_model_", lscale);
-                ng += apply_lora_clip_g(**clip_g_ptr, *lfile, lscale);
+            if (clip_l_access.needs_apply()) {
+                foxburrow::clear_loras(**clip_l_ptr);   // ptr -> holder -> Impl& (torch::nn::Module&)
+                for (const auto& [lfile, lscale] : req.resolved_loras) {
+                    if (!lfile) continue;
+                    nl += apply_lora(**clip_l_ptr, *lfile, "lora_te1_text_model_", lscale);
+                }
+                clip_l_access.mark_applied();
             }
-            clip_l_access.mark_applied();
-            clip_g_access.mark_applied();
+            if (clip_g_access.needs_apply()) {
+                foxburrow::clear_loras(**clip_g_ptr);
+                for (const auto& [lfile, lscale] : req.resolved_loras) {
+                    if (!lfile) continue;
+                    ng += apply_lora_clip_g(**clip_g_ptr, *lfile, lscale);
+                }
+                clip_g_access.mark_applied();
             }
             const std::size_t after = allocated_bytes_on(device);
             mgr.register_lora_residency(ComponentManager::LoraSlot::Clip,
                                         after > before ? after - before : 0);
-            spdlog::info("sdxl: applied CLIP LoRAs at-output for local encode (te1={} + te2={} modules, "
-                         "{} lora(s)) — gpu-resident bake / regional / advanced-cond path", nl, ng,
-                         req.resolved_loras.size());
+            if (!req.resolved_loras.empty()) {
+                spdlog::info("sdxl: applied CLIP LoRAs at-output for local encode (te1={} + te2={} modules, "
+                             "{} lora(s)) — gpu-resident bake / regional / advanced-cond path", nl, ng,
+                             req.resolved_loras.size());
+            }
         }
     } else {
         spdlog::info("sdxl: using upstream-encoded prompts (pos_chunks={}, neg_chunks={})",
@@ -1223,8 +1258,41 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                          /*batch=*/1, /*hires=*/false),
         {ComponentKind::UNet});
     auto& unet = mgr.get_unet();
+    // NOW the copy exists, so the guard has something to guard. Held for the rest
+    // of the function: at-output factors sit in the weights until replaced, so
+    // releasing after the apply would let another lane rewrite them mid-sample.
+    unet_access = mgr.access_unet(unet_at_output_sig);
 
-    // SDXL LoRAs are baked into the checkpoint weights — no at-output apply.
+    // ENFORCE the UNet's at-output stack — the scope answers "does this copy
+    // already carry the stack I want", and nothing used to act on the answer.
+    //
+    // On this path unet_at_output_sig is always EMPTY: a CPU bake clears
+    // resolved_loras and a GPU-resident bake merges the stack into its own keyed
+    // master, so the single-request path never applies UNet factors at-output.
+    // But "we never apply them" is not "they are not there" — the UNet is a
+    // SHARED content-keyed master, and the batch path does apply at-output to it.
+    // A batch job followed by a single job on the same card left the previous
+    // request's factors in the weights, and this denoise used them silently.
+    //
+    // needs_apply() is exactly the question "does the copy already carry the
+    // stack I want"; answering it and doing nothing is what made the scope
+    // decorative.
+    if (unet_access.needs_apply()) {
+        foxburrow::clear_loras(*unet);
+        if (!unet_at_output_sig.empty()) {
+            const std::size_t before = allocated_bytes_on(device);
+            for (const auto& [lfile, lscale] : req.resolved_loras) {
+                if (!lfile) continue;
+                apply_lora(*unet, *lfile, "lora_unet_", lscale);
+            }
+            const std::size_t after = allocated_bytes_on(device);
+            mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
+                                        after > before ? after - before : 0);
+        } else {
+            mgr.register_lora_residency(ComponentManager::LoraSlot::Unet, 0);
+        }
+        unet_access.mark_applied();
+    }
 
     const bool v_pred = (req.prediction == PredictionType::VPrediction);
 
@@ -1921,19 +1989,30 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                                  /*batch=*/1, /*hires=*/true),
                 {ComponentKind::UNet});
             (void)mgr.get_unet();   // rebind the lambda's UNet reference
+            // RE-TAKE the guard. The ESRGAN branch evicted the UNet, so this
+            // get_unet() may have materialised a DIFFERENT DeviceCopy with its own
+            // mutex and its own applied-sig — the scope taken before the denoise
+            // guards the old copy and says nothing about this one. Release it
+            // first: re-assigning a held scope onto the same mutex would be a
+            // self-deadlock when the copy did NOT change.
+            unet_access = LoraScope{};
+            unet_access = mgr.access_unet(unet_at_output_sig);
             // Re-apply LoRAs onto the reloaded UNet (the unload/reload cycle lost the prior in-place patch).
             // SKIP when GPU-resident baking: the get_unet() above already reloaded the CLEAN UNet and
             // re-merged the stack W+=Δ in place, so applying them again at-output would double them.
-            if (use_esrgan && !mgr.has_pending_bake()) {
+            if (unet_access.needs_apply()) {
                 foxburrow::clear_loras(*unet);  // no stacking onto a reused UNet
                 const std::size_t before = allocated_bytes_on(device);
-                for (const auto& [lfile, lscale] : req.resolved_loras) {
-                    if (!lfile) continue;
-                    apply_lora(*unet, *lfile, "lora_unet_", lscale);
+                if (!unet_at_output_sig.empty()) {
+                    for (const auto& [lfile, lscale] : req.resolved_loras) {
+                        if (!lfile) continue;
+                        apply_lora(*unet, *lfile, "lora_unet_", lscale);
+                    }
                 }
                 const std::size_t after = allocated_bytes_on(device);
                 mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
                                             after > before ? after - before : 0);
+                unet_access.mark_applied();
             }
         }
 
@@ -2126,12 +2205,19 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     const auto device = mgr.device();
     const auto dtype  = mgr.inference_dtype();
 
-    // Same LoRA-warmth bookkeeping as the single-shot path.
-    static thread_local bool last_request_had_loras_batch = false;
-    if (!reqs[0].resolved_loras.empty() || last_request_had_loras_batch) {
-        mgr.invalidate_loaded();
-    }
-    last_request_had_loras_batch = !reqs[0].resolved_loras.empty();
+    // REMOVED: a `static thread_local bool last_request_had_loras_batch` that
+    // forced a full invalidate_loaded() whenever this request or the previous one
+    // carried LoRAs.
+    //
+    // It was wrong three ways. The flag was per-THREAD while the state it claimed
+    // to track is per-MANAGER, and one runner thread serves every checkpoint on
+    // its card — so a LoRA'd job on checkpoint A tore down checkpoint B's
+    // manager, unloading UNet+CLIP+VAE and calling emptyCache for a LoRA that had
+    // nothing to do with it. Its comment said it mirrored "the single-shot path",
+    // which has no such bookkeeping at all. And it is now unnecessary: at-output
+    // correctness comes from each DeviceCopy's applied_lora_sig and the LoraScope
+    // that reads it, so a stack change is handled by re-applying under an
+    // exclusive guard rather than by discarding the whole checkpoint.
 
     torch::NoGradGuard no_grad;
 
@@ -2146,21 +2232,39 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     auto& clip_l = mgr.get_clip_l();
     auto& clip_g = mgr.get_clip_g();
 
-    foxburrow::clear_loras(*clip_l);  // apply exactly this batch's set
-    foxburrow::clear_loras(*clip_g);
+    // GPU-SPLIT GUARD — the batch path mutates the same shared CLIP masters as
+    // every other lane and had no guard at all. Taken unconditionally so a
+    // LoRA-free batch still clears whatever the previous request left behind.
+    // Both scopes are function-scope locals: they must outlive the ENCODE below,
+    // not just the apply, or another lane can rewrite the weights mid-encode.
+    const std::string batch_clip_sig = reqs[0].resolved_loras.empty()
+        ? std::string{} : canonical_stack_sig(reqs[0].loras);
+    LoraScope clip_l_access = mgr.access_clip_l(batch_clip_sig);
+    LoraScope clip_g_access = mgr.access_clip_g(batch_clip_sig);
     // Measure what the at-output factors cost on-device so the VRAM ledger can
     // see (and evict) them. Allocator delta is the same technique the component
     // cache uses; the one-active-job-per-GPU gate keeps a concurrent runner from
     // polluting it.
     const std::size_t lora_alloc_before = allocated_bytes_on(device);
-    for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
-        if (!lfile) continue;
-        int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
-        if (n > 0) spdlog::info("[batch] lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
-        // CLIP-G (text-encoder 2) — SDXL LoRAs target BOTH encoders; A1111/Forge
-        // apply lora_te2_ as well. Omitting it changed every such LoRA's result.
-        int g = apply_lora_clip_g(*clip_g, *lfile, lscale);
-        if (g > 0) spdlog::info("[batch] lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
+    if (clip_l_access.needs_apply()) {
+        foxburrow::clear_loras(*clip_l);  // apply exactly this batch's set
+        for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
+            if (!lfile) continue;
+            int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
+            if (n > 0) spdlog::info("[batch] lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
+        }
+        clip_l_access.mark_applied();
+    }
+    if (clip_g_access.needs_apply()) {
+        foxburrow::clear_loras(*clip_g);
+        for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
+            if (!lfile) continue;
+            // CLIP-G (text-encoder 2) — SDXL LoRAs target BOTH encoders; A1111/Forge
+            // apply lora_te2_ as well. Omitting it changed every such LoRA's result.
+            int g = apply_lora_clip_g(*clip_g, *lfile, lscale);
+            if (g > 0) spdlog::info("[batch] lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
+        }
+        clip_g_access.mark_applied();
     }
     {
         const std::size_t after = allocated_bytes_on(device);
@@ -2287,19 +2391,32 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
                                          /*batch=*/N, /*hires=*/false),
         {ComponentKind::UNet});
     auto& unet = mgr.get_unet();
-    // SKIP the at-output UNet apply under GPU-resident baking: get_unet() above already merged this stack
-    // W+=Δ into the resident UNet, so applying it again at-output would double the deltas.
-    if (!mgr.has_pending_bake()) {
+    // GPU-SPLIT GUARD for the UNet's at-output factors, which the batch path also
+    // applied unguarded. Held for the whole denoise below: the factors live in the
+    // weights until replaced, so releasing after the apply would let another lane
+    // rewrite them mid-sample.
+    //
+    // Empty want-sig under a pending bake: the baked variant is its OWN keyed
+    // master with the stack already merged W+=Delta, so at-output must stay clean
+    // or the deltas double.
+    const std::string batch_unet_sig =
+        (!reqs[0].resolved_loras.empty() && !mgr.has_pending_bake())
+            ? canonical_stack_sig(reqs[0].loras) : std::string{};
+    LoraScope batch_unet_access = mgr.access_unet(batch_unet_sig);
+    if (batch_unet_access.needs_apply()) {
         foxburrow::clear_loras(*unet);  // apply exactly this batch's set
         const std::size_t before = allocated_bytes_on(device);
-        for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
-            if (!lfile) continue;
-            int n = apply_lora(*unet, *lfile, "lora_unet_", lscale);
-            spdlog::info("[batch] lora: applied {} UNet params (scale={:.2f})", n, lscale);
+        if (!mgr.has_pending_bake()) {
+            for (const auto& [lfile, lscale] : reqs[0].resolved_loras) {
+                if (!lfile) continue;
+                int n = apply_lora(*unet, *lfile, "lora_unet_", lscale);
+                spdlog::info("[batch] lora: applied {} UNet params (scale={:.2f})", n, lscale);
+            }
         }
         const std::size_t after = allocated_bytes_on(device);
         mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
                                     after > before ? after - before : 0);
+        batch_unet_access.mark_applied();
     }
 
     // Per-sample CFG scales broadcast to [N, 1, 1, 1].
@@ -2572,16 +2689,43 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
         {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
     auto& clip_l = mgr_.get_clip_l();
     auto& clip_g = mgr_.get_clip_g();
-    foxburrow::clear_loras(*clip_l);  // apply exactly this request's set
-    foxburrow::clear_loras(*clip_g);
+    // GPU-SPLIT GUARD. This is the COMMON text-encode path and it had no guard at
+    // all -- only the regional/advanced-cond fallback did. The CLIP copies are
+    // shared content-keyed masters and CLIP LoRA is always at-output, so this
+    // block rewrites weights every other lane on this card is using.
+    //
+    // The scope is taken UNCONDITIONALLY, including for a request with no LoRAs:
+    // an empty want-sig against a copy still carrying someone's factors is a
+    // MISMATCH, so it goes exclusive and the clear below actually runs. Guarding
+    // this on `!resolved_loras.empty()` is what would let a clean request inherit
+    // the previous request's conditioning.
+    //
+    // Each encoder is judged on ITS OWN scope: they are independent copies with
+    // independent applied-sigs, and mutating one because the other needed it
+    // would write through a shared_lock.
+    const std::string clip_sig = req.resolved_loras.empty()
+        ? std::string{} : canonical_stack_sig(req.loras);
+    LoraScope clip_l_access = mgr_.access_clip_l(clip_sig);
+    LoraScope clip_g_access = mgr_.access_clip_g(clip_sig);
     const std::size_t lora_before = allocated_bytes_on(mgr_.device());
-    for (const auto& [lfile, lscale] : req.resolved_loras) {
-        if (!lfile) continue;
-        int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
-        if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
-        // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
-        int g = apply_lora_clip_g(*clip_g, *lfile, lscale);
-        if (g > 0) spdlog::info("lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
+    if (clip_l_access.needs_apply()) {
+        foxburrow::clear_loras(*clip_l);  // apply exactly this request's set
+        for (const auto& [lfile, lscale] : req.resolved_loras) {
+            if (!lfile) continue;
+            int n = apply_lora(*clip_l, *lfile, "lora_te1_text_model_", lscale);
+            if (n > 0) spdlog::info("lora: applied {} CLIP-L params (scale={:.2f})", n, lscale);
+        }
+        clip_l_access.mark_applied();
+    }
+    if (clip_g_access.needs_apply()) {
+        foxburrow::clear_loras(*clip_g);
+        for (const auto& [lfile, lscale] : req.resolved_loras) {
+            if (!lfile) continue;
+            // CLIP-G (text-encoder 2) — match A1111/Forge, which apply lora_te2_ too.
+            int g = apply_lora_clip_g(*clip_g, *lfile, lscale);
+            if (g > 0) spdlog::info("lora: applied {} CLIP-G params (scale={:.2f})", g, lscale);
+        }
+        clip_g_access.mark_applied();
     }
     {
         const std::size_t after = allocated_bytes_on(mgr_.device());

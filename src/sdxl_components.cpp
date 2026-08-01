@@ -90,8 +90,12 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
             auto sp = weak.lock();
             if (!sp) return true;
             if ((*sp).ptr().use_count() > 1) return false;   // still adopted
-            this->drop_copy(idx);
-            return true;
+            // Report what drop_copy ACTUALLY did. `false` here means the copy is
+            // not published yet -- materialise() registers this Entry as its last
+            // act and on() publishes only afterwards -- so the ledger must
+            // DECLINE and retry rather than erase an Entry whose token is about
+            // to be stamped onto a copy that will then be unreclaimable forever.
+            return this->drop_copy(idx);
         };
         copy.set_token(g.register_model(std::move(re)));
     }
@@ -235,8 +239,12 @@ DeviceCopy UnetModel::materialise(Gpu& g)
             auto sp = weak.lock();
             if (!sp) return true;
             if ((*sp).ptr().use_count() > 1) return false;   // still adopted
-            this->drop_copy(idx);
-            return true;
+            // Report what drop_copy ACTUALLY did. `false` here means the copy is
+            // not published yet -- materialise() registers this Entry as its last
+            // act and on() publishes only afterwards -- so the ledger must
+            // DECLINE and retry rather than erase an Entry whose token is about
+            // to be stamped onto a copy that will then be unreclaimable forever.
+            return this->drop_copy(idx);
         };
         copy.set_token(g.register_model(std::move(re)));
     }

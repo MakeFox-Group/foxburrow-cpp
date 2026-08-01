@@ -187,9 +187,19 @@ void ComponentManager::invalidate_loaded() {
 static constexpr double kLoraEvictPriority = 0.10;
 
 void ComponentManager::clear_loras_all() {
-    if (clip_l_loaded_) foxburrow::clear_loras(*clip_l_);
-    if (clip_g_loaded_) foxburrow::clear_loras(*clip_g_);
-    if (unet_loaded_)   foxburrow::clear_loras(*unet_);
+    // Deliberately does NOT clear_loras() the modules any more.
+    //
+    // clip_l_/clip_g_/unet_ are SHARED content-keyed device copies. Stripping
+    // their factors from here mutated weights other lanes on this card are using,
+    // with no exclusive guard held, and — like the release paths — left each
+    // copy's applied_lora_sig claiming a stack that was no longer there, so the
+    // next request with that stack took the SHARED path and ran against clean
+    // weights.
+    //
+    // What this function legitimately owns is THIS manager's LoRA accounting, so
+    // that is all it touches. The factors themselves belong to the copy and are
+    // governed by its sig: the next requester's LoraScope clears and re-applies
+    // under an exclusive guard whenever the stack differs.
     if (tok_lora_ != ledger::kInvalidToken) {
         card().forget_model(tok_lora_);
         tok_lora_ = ledger::kInvalidToken;
@@ -293,13 +303,16 @@ CLIPLEncoder& ComponentManager::get_clip_l() {
         auto model = clip_l_store().get_or_produce(key, lbl, inference_dtype_, evp,
                                                    sdxl_ckpt_, "clip_l");
         Gpu& card      = Gpus::instance().card(device_.index());
-        clip_l_        = model->module_on(card);
-        tok_clip_l_    = model->device_token_on(card);
+        // ONE owning snapshot — see get_unet for why four separate lookups was a
+        // race rather than four reads of the same thing.
+        const DeviceCopy copy = model->copy_on(card);
+        clip_l_        = copy.as<CLIPLEncoder>();
+        tok_clip_l_    = copy.token();
         // CLIP LoRA is ALWAYS at-output — there is no CLIP equivalent of the
         // UNet's per-stack baked master — so this shared copy is mutated on
         // every at-output and GPU-bake job. See access_clip_l.
-        clip_l_mu_     = model->mutation_mu_on(card);
-        clip_l_sig_    = model->applied_lora_sig_on(card);
+        clip_l_mu_     = copy.mutation_mu_ptr();
+        clip_l_sig_    = copy.applied_lora_sig_ptr();
         clip_l_loaded_ = true;
     }
     if (tok_clip_l_) card().touch_model(tok_clip_l_);
@@ -321,10 +334,12 @@ CLIPGEncoder& ComponentManager::get_clip_g() {
         auto model = clip_g_store().get_or_produce(key, lbl, inference_dtype_, evp,
                                                    sdxl_ckpt_, "clip_g");
         Gpu& card      = Gpus::instance().card(device_.index());
-        clip_g_        = model->module_on(card);
-        tok_clip_g_    = model->device_token_on(card);
-        clip_g_mu_     = model->mutation_mu_on(card);
-        clip_g_sig_    = model->applied_lora_sig_on(card);
+        // ONE owning snapshot — see get_unet.
+        const DeviceCopy copy = model->copy_on(card);
+        clip_g_        = copy.as<CLIPGEncoder>();
+        tok_clip_g_    = copy.token();
+        clip_g_mu_     = copy.mutation_mu_ptr();
+        clip_g_sig_    = copy.applied_lora_sig_ptr();
         clip_g_loaded_ = true;
     }
     if (tok_clip_g_) card().touch_model(tok_clip_g_);
@@ -363,13 +378,20 @@ SDXLUNet& ComponentManager::get_unet() {
                                                  sdxl_ckpt_, pending_bake_stack_,
                                                  pending_bake_sig_);
         Gpu& card       = Gpus::instance().card(device_.index());
-        unet_           = model->module_on(card);
-        tok_unet_       = model->device_token_on(card);
+        // ONE owning snapshot, then read all four fields out of it. This used to
+        // be four separate lookups (module_on / device_token_on / mutation_mu_on /
+        // applied_lora_sig_on), each retaking the master's lock, so an eviction
+        // landing between them could leave the manager holding a module from one
+        // copy and a token or guard from another -- or from none. copy_on() takes
+        // the handle once, under that lock, and keeps the weights alive.
+        const DeviceCopy copy = model->copy_on(card);
+        unet_           = copy.as<SDXLUNet>();
+        tok_unet_       = copy.token();
         // Cache the SHARED copy's mutation guard: with parallel_stages > 1 both
         // lanes on this card hold this same UNet, and at-output LoRA writes into
         // it. See ComponentManager::lock_unet_for_lora.
-        unet_mu_        = model->mutation_mu_on(card);
-        unet_sig_       = model->applied_lora_sig_on(card);
+        unet_mu_        = copy.mutation_mu_ptr();
+        unet_sig_       = copy.applied_lora_sig_ptr();
         unet_baked_sig_ = pending_bake_sig_;
         unet_loaded_    = true;
     }
@@ -439,11 +461,27 @@ AutoencoderKL ComponentManager::get_vae() {
 // done while the impl holds it.
 void ComponentManager::release_unet_handle() {
     if (!unet_loaded_) return;
-    // At-output LoRA factors go first, while the module is still reachable --
-    // they belong to the forward that just finished, and leaving them on a
-    // SHARED master would hand the next requester someone else's conditioning.
-    // (Baked LoRAs are not touched: they are part of this variant's identity.)
-    if (unet_) foxburrow::clear_loras(*unet_);
+    // The at-output factors are deliberately LEFT ON THE COPY.
+    //
+    // This used to clear_loras() here, reasoning that leaving them on a SHARED
+    // master would hand the next requester someone else's conditioning. The
+    // clear itself was the bug: it stripped the factors without resetting the
+    // copy's applied_lora_sig, so the copy then advertised a stack it no longer
+    // carried. The next request wanting that same stack matched the sig, took
+    // LoraScope's SHARED path, skipped the re-apply as redundant, and denoised
+    // against CLEAN weights — a LoRA silently doing nothing, with no error and
+    // no log line.
+    //
+    // It also could not be fixed by clearing the sig here: release runs inside
+    // the caller's own LoraScope, which may hold the guard SHARED, and writing
+    // the sig under a shared_lock is the very race this guard exists to stop.
+    //
+    // Leaving them is correct because the sig is the source of truth. Every
+    // at-output site now takes a scope and acts on needs_apply(), including
+    // requests with NO LoRA (empty want-sig vs a dirty copy is a mismatch, so it
+    // goes exclusive and clears). A requester wanting this exact stack reuses the
+    // factors — which is the parallelism the shared path was built for.
+    // (Baked LoRAs were never touched here: they are part of the variant's identity.)
     unet_        = SDXLUNet(nullptr);
     unet_loaded_ = false;
     // tok_unet_ and unet_baked_sig_ are deliberately KEPT, exactly as the CLIP
@@ -464,26 +502,25 @@ void ComponentManager::release_clip_handles() {
     // with pinned components look unpinned for the rest of the stage. A stale
     // token is harmless: is_pinned() looks the entry up and returns false once
     // it is gone. The next load overwrites them.
-    // Drop the at-output LoRA factors FIRST, while the modules are still
-    // reachable. They were applied for the encode that just finished and are
-    // not wanted again -- the next encode calls clear_loras and re-applies its
-    // own set regardless, so this costs nothing.
+    // The at-output factors are deliberately LEFT ON THE COPIES, and the CLIP
+    // slot accounting is left alone with them.
     //
-    // Doing it here is what keeps the two ledgers honest. The LoRA entry's
-    // unload hook is guarded by clip_l_loaded_/clip_g_loaded_, which this
-    // function clears; so once the handles are gone the hook can no longer
-    // reach the factors (correctly -- the holders are null and calling through
-    // them would crash), and it would zero lora_slot_bytes_ while ~125 MiB of
-    // factors were still physically resident on the cached module. Admission
-    // would not be fooled, since it reads physical truth rather than the
-    // registry sum, but eviction targeting would be.
-    if (clip_l_loaded_ && clip_l_) foxburrow::clear_loras(*clip_l_);
-    if (clip_g_loaded_ && clip_g_) foxburrow::clear_loras(*clip_g_);
-    // Zero the CLIP slot only. The UNet slot may still carry factors for a
-    // denoise that has not run yet, and register_lora_residency forgets the
-    // shared entry only when BOTH slots are empty.
-    register_lora_residency(LoraSlot::Clip, 0);
-
+    // This used to clear_loras() both encoders and zero the slot. The clear
+    // stripped the factors without resetting each copy's applied_lora_sig, so the
+    // copies advertised a stack they no longer carried; the next request with
+    // that same stack matched the sig, took LoraScope's SHARED path, skipped the
+    // re-apply, and encoded against CLEAN weights. Clearing the sig here instead
+    // is not available: release runs inside the caller's own LoraScope, which may
+    // hold the guard SHARED.
+    //
+    // Zeroing the slot alongside it was the mirror-image lie in the other
+    // direction — it reported ~125 MiB of factors gone while they were still
+    // physically resident on the shared module, which mis-aims eviction. Leaving
+    // both means the sig and the accounting agree with the weights.
+    //
+    // Every at-output site now takes a scope and acts on needs_apply(), so a
+    // requester wanting a different stack (or none) clears under an EXCLUSIVE
+    // guard before encoding.
     clip_l_        = CLIPLEncoder(nullptr);
     clip_g_        = CLIPGEncoder(nullptr);
     clip_l_loaded_ = false;
@@ -512,9 +549,24 @@ void ComponentManager::unload_clip_g() {
     if (tok) card().unload_model(tok);
 }
 void ComponentManager::unload_unet() {
-    if (unet_loaded_ && tok_unet_) {
-        card().unload_model(tok_unet_);
-    }
+    if (!unet_loaded_ && !tok_unet_) return;
+    // RELEASE THIS MANAGER'S HANDLE FIRST, exactly as unload_clip_l does.
+    //
+    // The UNet is a content-shared master, and its unload hook declines while the
+    // inner module's use_count() exceeds the copy's own reference. Asking the
+    // ledger to unload while unet_ still held a strong handle therefore ALWAYS
+    // declined, and the function then returned without clearing unet_,
+    // unet_loaded_ or tok_unet_ — so it could never free the UNet under any
+    // circumstances, and left the manager believing it was still loaded.
+    //
+    // release_unet_handle() also strips at-output factors before dropping the
+    // handle, which matters on a shared master: leaving them would hand the next
+    // requester the finished forward's conditioning.
+    release_unet_handle();
+    const auto tok = tok_unet_;
+    tok_unet_       = ledger::kInvalidToken;
+    unet_baked_sig_.clear();
+    if (tok) card().unload_model(tok);
 }
 void ComponentManager::unload_vae() {
     // The CM's VAE is owned by the global VAECache. Ask it to drop the

@@ -127,8 +127,11 @@ protected:
                 auto sp = weak.lock();
                 if (!sp) return true;
                 if ((*sp).ptr().use_count() > 1) return false;   // still adopted
-                this->drop_copy(idx);
-                return true;
+                // Propagate the real outcome — `false` means the copy is not
+                // published yet (materialise registers before on() publishes), so
+                // the ledger declines and retries instead of erasing an Entry
+                // whose token is about to be stamped onto an unreclaimable copy.
+                return this->drop_copy(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }
@@ -187,10 +190,17 @@ public:
         }
 
         Gpu& card = Gpus::instance().card(device.index());
-        HolderT& m = master->module_on(card);
-        const auto token = master->device_token_on(card);
+        // OWNING copy. This used to hold `HolderT& m = master->module_on(card)`
+        // across device_token_on() and touch_model() -- two more lock
+        // acquisitions -- while a concurrent eviction could erase the very map
+        // node `m` points into. copy_on() takes the handle under the master's own
+        // lock, so the module stays alive for the rest of this function and the
+        // unload hook's use_count() test sees a real holder instead of deciding
+        // nobody has adopted it yet.
+        const DeviceCopy copy = master->copy_on(card);
+        const auto token = copy.token();
         if (token) card.touch_model(token);
-        return {m, token};
+        return {copy.template as<HolderT>(), token};
     }
 
     void drop(const ComponentPayloadHash& payload, torch::Device device,

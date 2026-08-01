@@ -187,8 +187,9 @@ protected:
                 auto sp = weak.lock();
                 if (!sp) return true;
                 if ((*sp).ptr().use_count() > 1) return false;   // still adopted
-                drop_copy(idx);
-                return true;
+                // Propagate the real outcome — see Model::drop_copy. `false`
+                // means the copy is not published yet, so declining is correct.
+                return drop_copy(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }
@@ -253,7 +254,15 @@ LoadedVAE VAECache::load_or_get_internal(
         key_index_[k] = ckey;
     }
 
-    auto& copy = master->on(gpu);
+    // OWNING copy, not `auto& copy = master->on(gpu)`. on() hands back a
+    // reference into the master's map and releases its lock at return, so the
+    // touch_model() below (which blocks on the ledger lock) and the as<>() read
+    // after it both race a concurrent eviction erasing that node. Nothing
+    // declines in that window either: the unload hook keys on the module's
+    // refcount, and this caller has not adopted the holder yet. Taking the copy
+    // under the master's lock both removes the dangle and makes the refcount test
+    // honest for the rest of this function.
+    const DeviceCopy copy = master->copy_on(gpu);
 
     // TOUCH ON USE. Without this the VAE was the ONE component used by every
     // job that never updated last_used, so recency_factor decayed forever and

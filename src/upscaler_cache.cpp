@@ -59,19 +59,24 @@ public:
     // every card regardless of what layout each wants; the permute after upload
     // is trivial next to a re-read plus a re-convert.
     void produce_host_master() {
-        if (!master().empty()) return;
+        if (master()) return;
         RRDBNet net = build_rrdbnet_from_pth(path_);   // CPU fp32
         // Capture the architecture so phase B can rebuild without the file.
         arch_ = Arch{net->scale_, net->num_feat_,
                      static_cast<int>(net->body->size()), net->num_grow_ch_};
-        auto stash = [&](const auto& named) {
-            for (const auto& kv : named) {
-                fill_master().set(kv.key(),
-                                  kv.value().detach().to(torch::kHalf).contiguous());
-            }
+        // Post-math: stored at the dtype the device wants, so load_into's
+        // matched-dtype fast path is a single staged byte copy rather than a
+        // per-tensor CPU convert.
+        auto w = std::make_shared<Weights>(label_, /*prefix=*/"",
+                                           torch::kHalf, /*home_node=*/-1);
+        auto stash = [&](auto named) {
+            for (const auto& kv : named)
+                w->insert(kv.key(), kv.value().detach().to(torch::kHalf).contiguous());
         };
         stash(net->named_parameters());
         stash(net->named_buffers());
+        w->finalize();
+        set_master(std::move(w));
     }
 
 protected:
@@ -80,11 +85,11 @@ protected:
         // Time the cold load as its own LOAD_ESRGAN row so it is not folded
         // into the ESRGAN stage. No-op outside a stage run (e.g. prewarm).
         ComponentLoadScope load_scope(StageKind::LOAD_ESRGAN, label_);
-        // The producer filled this. If it is empty the master was published
+        // The producer installed this. Absent means the master was published
         // without its weights, and pouring garbage into a module would be far
         // harder to diagnose than saying so here.
-        TORCH_CHECK(!master().empty(),
-                    "upscaler '", label_, "': host master is empty -- "
+        TORCH_CHECK(master(),
+                    "upscaler '", label_, "': host master is absent -- "
                     "produce_host_master() did not run before materialise");
 
         // PHASE B: build the shape, then pour the master in. No disk, no parse,
@@ -95,23 +100,19 @@ protected:
         (*net)->to(dev);
         (*net)->to(torch::kHalf);
         (*net)->eval();
+        // Weights::load_into, NOT a hand-rolled copy_ loop: it DMAs through
+        // PinnedStagingRing::copy_h2d (a copy_ loop bypasses the pinned staging
+        // ring, which is the path this master exists to make fast) and reports
+        // missing/unused so a master that disagrees with its module says so
+        // instead of silently half-filling it.
         {
             torch::NoGradGuard ng;
-            // BY VALUE: named_parameters()/named_buffers() return an OrderedDict
-            // by value. The Tensors inside are shared handles, so copy_ through
-            // this dict still writes the module's real storage.
-            auto pour = [&](auto named) {
-                for (auto& kv : named) {
-                    torch::Tensor src = master().get(kv.key());
-                    TORCH_CHECK(src.defined(),
-                                "upscaler: host master is missing '", kv.key(),
-                                "' -- phase A and phase B disagree about the "
-                                "module's shape");
-                    kv.value().copy_(src, /*non_blocking=*/true);
-                }
-            };
-            pour((*net)->named_parameters());
-            pour((*net)->named_buffers());
+            const auto st = master()->load_into(**net, dev, torch::kHalf);
+            TORCH_CHECK(st.missing.empty(),
+                        "upscaler '", label_, "': host master is missing ",
+                        st.missing.size(), " tensor(s), first '",
+                        st.missing.front(), "' -- phase A and phase B disagree "
+                        "about the module's shape");
         }
         if (dev.is_cuda()) {
             for (auto& kv : (*net)->named_parameters()) {

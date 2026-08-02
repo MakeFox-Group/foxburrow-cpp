@@ -20,8 +20,8 @@
 // Conflating them is what makes eviction guess.
 
 #include "foxburrow/content_key.hpp"
-#include "foxburrow/host_weights.hpp"   // §2 Model<Module>::master_
 #include "foxburrow/model_type.hpp"
+#include "foxburrow/weights.hpp"       // §2 Model<Module>::master_
 
 #include <atomic>
 #include <chrono>
@@ -483,18 +483,25 @@ public:
 
     // ---- Plan §2: the materialised host master ----
     //
-    // `master()` is the read side (const, for a builder copying H2D);
-    // `fill_master()` is the write side, called by produce() while the pool's
-    // per-key single-flight latch is held, so exactly one thread fills it.
-    [[nodiscard]] const HostWeights& master() const noexcept { return master_; }
-    [[nodiscard]] HostWeights&       fill_master()  noexcept { return master_; }
+    // set_master() is called by produce() under the pool's per-key single-flight
+    // latch, so exactly one thread installs it. master() is the read side; a
+    // phase-B materialise pours it with master()->load_into(module, dev, dtype).
+    [[nodiscard]] const std::shared_ptr<const Weights>& master() const noexcept {
+        return master_;
+    }
+    void set_master(std::shared_ptr<const Weights> w) noexcept {
+        master_ = std::move(w);
+    }
 
     // DEFAULT host accounting for every typed master: the bytes it actually
-    // holds. A subclass that has not yet been converted to fill master_ reports
-    // 0 through this without special-casing, and converting it is what turns its
-    // pool budget on -- there is no third place to keep the number in sync.
+    // holds. A subclass not yet converted to install a master reports 0 through
+    // this without special-casing, and converting it is what turns its pool
+    // budget on -- there is no third place to keep the number in sync.
+    //
+    // Weights::bytes() is computed once at finalize(), so this is a load, not a
+    // walk -- it is called per admission decision.
     [[nodiscard]] std::size_t host_bytes() const noexcept override {
-        return master_.bytes();
+        return master_ ? master_->bytes() : 0;
     }
 
     // Adopters of this card's copy, not counting the copy's own reference.
@@ -645,12 +652,28 @@ private:
         return slot;
     }
 
-    // Plan §2: the MATERIALISED host copy of this component. Post-math, so a
-    // device materialisation from it is a straight H2D memcpy. The raw file is
-    // transient input to produce() and is closed once this is filled (§6), so
-    // this -- not an mmap, not the kernel page cache -- is what survives a
-    // device eviction and what [cache-N] size_gib budgets.
-    HostWeights master_;
+    // Plan §2's `HostWeights master_`, spelled with the type this codebase
+    // ALREADY has for the concept: Weights is "the materialised host-side
+    // tensors for ONE component of a checkpoint at a specific inference dtype"
+    // (weights.hpp). I first wrote a parallel HostWeights class and it was a
+    // strictly worse duplicate -- the divergent twin this rewrite keeps
+    // deleting. Weights brings, and my version lacked:
+    //
+    //   * load_into(module, device, dtype) -- the phase-B pour, DMA'd through
+    //     PinnedStagingRing::copy_h2d. Hand-rolled copy_ loops bypass the
+    //     pinned staging ring entirely, which is a regression on the one path
+    //     this whole change exists to make fast.
+    //   * LoadStats missing/unused accounting, so a master that disagrees with
+    //     its module says so instead of silently half-filling it.
+    //   * an on-the-fly dtype fallback when master and target disagree.
+    //   * home_node(), which the scheduler's NUMA affinity term reads.
+    //   * documented lock-free concurrent load_into from N GpuRunner threads.
+    //
+    // shared_ptr<const>: a master is built once and then logically immutable,
+    // and the SDXL checkpoint bag already hands its components out this way, so
+    // a per-component master can alias the bag's Weights rather than copying
+    // multi-GiB tensors to own them.
+    std::shared_ptr<const Weights> master_;
 
     mutable std::mutex copies_mu_;
     std::unordered_map<int, DeviceCopy> copies_;

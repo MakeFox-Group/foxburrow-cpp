@@ -52,14 +52,20 @@ public:
     // accounting, so the master cannot diverge from what the loader would
     // produce.
     void produce_host_master() {
-        if (!master().empty()) return;
+        if (master()) return;
         LoadedBiRefNet cpu = build_birefnet(path_, torch::kCPU, dtype_);
+        // dtype_ here so load_into takes its matched-dtype fast path (one
+        // staged byte copy) instead of converting per tensor on every card.
+        auto w = std::make_shared<Weights>(label_, /*prefix=*/"",
+                                           dtype_, /*home_node=*/-1);
         auto stash = [&](auto named) {
             for (const auto& kv : named)
-                fill_master().set(kv.key(), kv.value().detach().contiguous());
+                w->insert(kv.key(), kv.value().detach().contiguous());
         };
         stash(cpu.model->named_parameters());
         stash(cpu.model->named_buffers());
+        w->finalize();
+        set_master(std::move(w));
     }
 
 protected:
@@ -67,8 +73,8 @@ protected:
         const torch::Device dev = g.device();
         spdlog::info("bgremover: loading '{}' on {}", label_, dev.str());
         ComponentLoadScope load_scope(StageKind::LOAD_BGREMOVE, stage_model_or(label_));
-        TORCH_CHECK(!master().empty(),
-                    "bgremover '", label_, "': host master is empty -- "
+        TORCH_CHECK(master(),
+                    "bgremover '", label_, "': host master is absent -- "
                     "produce_host_master() did not run before materialise");
 
         // PHASE B: construct the fixed shape, then pour the master in. No disk,
@@ -80,23 +86,17 @@ protected:
         // explosion inside WindowAttention on the first bgremove.
         auto loaded = std::make_shared<LoadedBiRefNet>();
         loaded->model = build_birefnet_structure(dev, dtype_);
+        // Weights::load_into, NOT a hand-rolled copy_ loop: it DMAs through
+        // PinnedStagingRing::copy_h2d and reports missing/unused, so a master
+        // that disagrees with its module says so rather than half-filling it.
         {
             torch::NoGradGuard ng;
-            // BY VALUE: named_parameters()/named_buffers() return an OrderedDict
-            // by value; the Tensors inside are shared handles, so copy_ through
-            // it still writes the module's real storage.
-            auto pour = [&](auto named) {
-                for (auto& kv : named) {
-                    torch::Tensor src = master().get(kv.key());
-                    TORCH_CHECK(src.defined(),
-                                "bgremover: host master is missing '", kv.key(),
-                                "' -- phase A and phase B disagree about the "
-                                "module's shape");
-                    kv.value().copy_(src, /*non_blocking=*/true);
-                }
-            };
-            pour(loaded->model->named_parameters());
-            pour(loaded->model->named_buffers());
+            const auto st = master()->load_into(*loaded->model, dev, dtype_);
+            TORCH_CHECK(st.missing.empty(),
+                        "bgremover '", label_, "': host master is missing ",
+                        st.missing.size(), " tensor(s), first '",
+                        st.missing.front(), "' -- phase A and phase B disagree "
+                        "about the module's shape");
         }
         loaded->model->eval();
         loaded->bytes = resident_module_bytes(*loaded->model, dev);

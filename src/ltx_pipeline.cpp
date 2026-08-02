@@ -873,8 +873,16 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // the DiT name the stage's ModelRef label carries for scheduling identity.
     set_stage_model(ltx_gemma_path().filename().string());
     auto& te = load_text();
-    auto v = te->encode(req.positive_prompt, device_, dtype_);          // [1,T,4096]
-    auto a = te->encode_audio(req.positive_prompt, device_, dtype_);    // [1,T,2048]
+    // The hidden stack is threaded EXPLICITLY from encode() into encode_audio()
+    // — it used to travel through a member on the shared per-card module, which
+    // two lanes could cross. Scoped so the ~385 MiB stack dies right after the
+    // audio head consumes it, exactly as the old member reset did.
+    torch::Tensor v, a;
+    {
+        auto [ctx, hidden] = te->encode(req.positive_prompt, device_, dtype_);  // [1,T,4096]
+        v = std::move(ctx);
+        a = te->encode_audio(hidden, dtype_);                                   // [1,T,2048]
+    }
 
     // CFG: the negative prompt becomes a SECOND BATCH ROW rather than a second
     // pass. Both rows then ride through the connector and the DiT together, so
@@ -885,8 +893,12 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // Guidance is meaningless on the distilled checkpoint (trained guidance-free,
     // cfg 1.0), so this only engages for the dev model.
     if (ltx_cfg_enabled(req)) {
-        auto vn = te->encode(req.negative_prompt, device_, dtype_);
-        auto an = te->encode_audio(req.negative_prompt, device_, dtype_);
+        torch::Tensor vn, an;
+        {
+            auto [nctx, nhidden] = te->encode(req.negative_prompt, device_, dtype_);
+            vn = std::move(nctx);
+            an = te->encode_audio(nhidden, dtype_);
+        }
         // The two prompts tokenise to different lengths; the connector emits a
         // fixed 1024 either way, but the raw projections must be padded to a
         // common length before they can share a batch.

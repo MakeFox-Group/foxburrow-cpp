@@ -114,27 +114,35 @@ torch::Tensor LtxTextEncoderImpl::project(const torch::Tensor& hidden,
     return linear_streamed(video_aggregate_embed, (x * scale).to(dt));
 }
 
-// `prompt` and `device` are UNNAMED on purpose: this does not re-tokenise or
-// re-run Gemma. It consumes last_hidden_, which encode() left behind on the
-// device it already chose — hence the "encode() must run first" check below.
-// The parameters stay in the signature to match the video-side encode().
-torch::Tensor LtxTextEncoderImpl::encode_audio(const std::string& /*prompt*/,
-                                               torch::Device /*device*/,
+// Takes the hidden stack EXPLICITLY rather than reading it back off the module.
+//
+// It used to consume a `last_hidden_` member that encode() left behind, with the
+// "call me right after encode() with the same prompt" precondition enforced by
+// nothing at all — the prompt and device parameters were ignored, and the only
+// check was `last_hidden_.defined()`. That module is a per-CARD shared
+// ComponentStore copy, so with parallel_stages > 1 two lanes running
+// stage_text_encode concurrently would interleave: lane A's encode() stores its
+// stack, lane B's encode() overwrites it, and lane A's encode_audio() then
+// builds an audio context from B'S PROMPT. Silently — same shapes, no error, a
+// video whose audio branch was conditioned on someone else's text.
+//
+// Passing it as an argument makes the handoff a data dependency the compiler
+// enforces, which no amount of commenting could.
+torch::Tensor LtxTextEncoderImpl::encode_audio(const torch::Tensor& hidden,
                                                c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     TORCH_CHECK(audio_aggregate_embed, "ltx-text: no audio_aggregate_embed loaded");
-    TORCH_CHECK(last_hidden_.defined(), "ltx-text: encode() must run first");
-    auto x = last_hidden_.movedim(1, -1).to(torch::kFloat32);
+    TORCH_CHECK(hidden.defined(), "ltx-text: encode_audio needs encode()'s hidden stack");
+    auto x = hidden.movedim(1, -1).to(torch::kFloat32);
     auto r = torch::rsqrt(x.pow(2).mean(2, true) + 1e-6);
     x = (x * r).flatten(2);
-    const double sc = std::sqrt(2048.0 / static_cast<double>(last_hidden_.size(3)));
-    auto out = linear_streamed(audio_aggregate_embed, (x * sc).to(dtype));
-    last_hidden_.reset();
-    return out;
+    const double sc = std::sqrt(2048.0 / static_cast<double>(hidden.size(3)));
+    return linear_streamed(audio_aggregate_embed, (x * sc).to(dtype));
 }
 
-torch::Tensor LtxTextEncoderImpl::encode(const std::string& prompt, torch::Device device,
-                                         c10::ScalarType dtype) {
+std::pair<torch::Tensor, torch::Tensor>
+LtxTextEncoderImpl::encode(const std::string& prompt, torch::Device device,
+                           c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     if (!tok_) throw std::runtime_error("ltx-text: encode() before load()");
 
@@ -159,8 +167,11 @@ torch::Tensor LtxTextEncoderImpl::encode(const std::string& prompt, torch::Devic
         hidden = hidden.narrow(2, hidden.size(2) - n_real, n_real).contiguous();
     spdlog::info("[ltx-text] {} real tokens of {} (trimmed)", n_real, T);
 
-    last_hidden_ = hidden;
-    return project(hidden);
+    // Return the hidden stack ALONGSIDE the projected context. It used to be
+    // stashed in a member for encode_audio() to pick up; see there for why that
+    // was unsafe on a shared per-card module. `.second` is empty when the caller
+    // does not need it — the audio branch is the only consumer.
+    return {project(hidden), hidden};
 }
 
 

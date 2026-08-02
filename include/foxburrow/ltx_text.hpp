@@ -26,6 +26,7 @@
 #include "foxburrow/safetensors.hpp"
 
 #include <string>
+#include <utility>
 #include <torch/torch.h>
 
 namespace foxburrow {
@@ -39,21 +40,28 @@ public:
     void load(SafetensorsFile& gemma, SafetensorsFile& projection,
               torch::Device device, c10::ScalarType dtype);
 
-    // Returns [1, T, 4096] context tokens for the DiT. T is the padded length
-    // (>= 1024): LTX conditions on the full padded sequence, including the
-    // left-padding positions, so no trimming happens here.
-    torch::Tensor encode(const std::string& prompt, torch::Device device,
-                         c10::ScalarType dtype);
+    // Returns { [1, T, 4096] context tokens for the DiT, the [B,49,T,3840]
+    // hidden stack }. T is the padded length (>= 1024): LTX conditions on the
+    // full padded sequence, including the left-padding positions, so no
+    // trimming happens here.
+    //
+    // The hidden stack (~385 MiB) comes back so the audio branch can build its
+    // head from the SAME Gemma pass without a second 11 GiB run. Discard it if
+    // the job has no audio branch — it is the caller's to hold.
+    std::pair<torch::Tensor, torch::Tensor>
+    encode(const std::string& prompt, torch::Device device, c10::ScalarType dtype);
 
     // Audio-side context (2048 wide) from the same 49 hidden states. Required
     // once the audio branch runs: AVEmbeddingsProcessor builds both heads from
     // one Gemma pass and the audio blocks cross-attend to this.
     //
-    // Must be called immediately after encode() with the same prompt: it
-    // consumes the hidden stack that call left behind rather than paying for a
-    // second 11 GiB Gemma pass. The stack (385 MiB) is released here.
-    torch::Tensor encode_audio(const std::string& prompt, torch::Device device,
-                               c10::ScalarType dtype);
+    // Takes the stack EXPLICITLY. It used to read a member that encode() left
+    // behind, with "call me right after encode() with the same prompt" enforced
+    // by nothing — and this module is a per-CARD shared copy, so two lanes could
+    // interleave and build one job's audio context from another's prompt,
+    // silently. Passing it makes the handoff a data dependency instead of a
+    // convention.
+    torch::Tensor encode_audio(const torch::Tensor& hidden, c10::ScalarType dtype);
 
     // The aggregation itself, exposed for testing: [B,49,T,3840] -> [B,T,4096].
     //
@@ -72,7 +80,9 @@ public:
     nn::Linear    video_aggregate_embed{nullptr};
     nn::Linear    audio_aggregate_embed{nullptr};
 private:
-    torch::Tensor last_hidden_;   // [B,49,T,3840] handoff from encode()
+    // (last_hidden_ DELETED — the encode()->encode_audio() handoff is an explicit
+    //  argument now; see encode_audio. A member handoff on a per-CARD shared copy
+    //  let two lanes interleave and cross their prompts silently.)
     Gemma3Encoder gemma{nullptr};
     std::optional<Gemma3Tokenizer> tok_;
 };

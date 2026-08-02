@@ -1,3 +1,4 @@
+#include <cstring>
 #include "foxburrow/config.hpp"
 
 #include "foxburrow/model_registry.hpp"
@@ -235,6 +236,47 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
                 if (!gpu_has_capability(g, std::string(fam, n - 1))) return false;
                 break;
             }
+        }
+    }
+
+    // AUX CAPABILITY FENCE — the same defect as the family fence above, for the
+    // capabilities whose stage is a BARE leaf tag rather than a family-prefixed
+    // one. The loop above only matches "<family>_*", so `deny_capabilities =
+    // bgremove` stopped the card being advertised for bgremove and did nothing
+    // to stop a bgremove stage landing on it.
+    //
+    // MEASURED: with `deny_capabilities = ... bgremove` on the 5090 and the
+    // other card budget-starved, a bgremove stage placed on the 5090 anyway,
+    // ran 3277 ms, reported success, and returned an ALL-BLACK image (RGB
+    // 0,0,0). The same input on the same build produced a correct cutout when
+    // it ran where it was allowed. A silently wrong image is the worst possible
+    // outcome here -- worse than the job failing -- which is what makes this a
+    // fence rather than a preference.
+    //
+    // Gated on deny_capabilities (the operator's RAW list) rather than
+    // capabilities_derived, and that is load-bearing: compute_derived_caps
+    // BUILDS the derived set by probing this very function with these exact
+    // leaf tags, so consulting the derived set here would ask "is bgremove
+    // allowed" while deciding whether bgremove is allowed, and the capability
+    // could never derive at all.
+    {
+        struct AuxCap { const char* leaf; const char* cap; };
+        static constexpr AuxCap kAux[] = {
+            {"esrgan",      "upscale"},
+            {"bgremove",    "bgremove"},
+            {"vlm_caption", "vlm"},
+            {"tag",         "tag"},
+        };
+        for (const auto& a : kAux) {
+            if (op_tag != a.leaf) continue;
+            if (g.deny_capabilities.count(a.cap) > 0) return false;
+            // `tag`/`tags` are inserted from ONE gate but erased as exact
+            // strings, so an operator who denied only the plural still got the
+            // singular. Honour either spelling rather than leaving that
+            // asymmetry to bite on the placement path too.
+            if (std::strcmp(a.cap, "tag") == 0 && g.deny_capabilities.count("tags") > 0)
+                return false;
+            break;
         }
     }
 

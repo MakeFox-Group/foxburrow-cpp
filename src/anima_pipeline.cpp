@@ -379,39 +379,8 @@ constexpr int kMaxEncodeTileLatent = 64;    // 512 px tile → ~256 MiB peak
 // reserve_aux) allocates on the device without going through admission at all,
 // and could drop an Anima component mid-forward. The caller MUST hold the
 // returned reservation across the stage.
-[[nodiscard]] VRAMReservation ensure_stage_vram(
-                       torch::Device dev, std::size_t need,
-                       const std::unordered_set<ledger::Token>& active,
-                       const char* stage) {
-    if (need == 0) return {};
-    Gpu& card = Gpus::instance().card(dev.index());
-    if (!card.has_ledger()) return {};
-    // Target need + churn floor so the forward runs with caching headroom (prevents
-    // the near-ceiling syscall thrash). evict_for(n) evicts n UNCONDITIONALLY (it does
-    // NOT check free room first — the old comment here was wrong), so evict only the
-    // SHORTFALL or a roomy card thrashes its resident weights every stage.
-    const std::size_t target = need + kStageChurnFloorBytes;
-    const std::size_t avail0 = card.available_bytes();
-    if (target > avail0) card.evict_for(target - avail0, active);
-    // The reserved-but-free caching pool bloats to nearly the whole card across stages/gens
-    // (freed tensors held as reserved, never returned) and FRAGMENTS — so a fresh contiguous
-    // alloc faults against a "full" driver (device_free tiny) even though available_bytes()
-    // credits that pool. This is the enhance/hires "OOM on a roomy card" (VRAM-DIAG: reserved
-    // 11.5 GB / live 5.7 GB / driver-free 157 MiB). Hand the free-in-pool back if the DRIVER's
-    // physical free is short of the need — fully-free-segment only, so it's safe + non-evicting.
-    card.reclaim_pool_if_tight(need);
-    // Hard requirement is the activation alone: proceed if that fits (the floor is a
-    // best-effort margin, not a gate — rejecting a tight-but-fittable job would be
-    // worse than a slightly smaller cache). Only a genuine won't-fit throws.
-    if (card.available_bytes() < need)
-        throw std::runtime_error(
-            std::string("CUDA out of memory: anima ") + stage + " working set ("
-            + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
-            + " even after full eviction");
-
-    // Pins only -- the byte accounting above is evict_for's, unchanged.
-    return card.pin_hold(active);
-}
+// (ensure_stage_vram DELETED -- folded into the shared reserve_stage_run() in
+//  gpu.cpp together with wan_ensure_stage_vram, its near-verbatim twin.)
 
 }  // namespace
 
@@ -878,7 +847,7 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
         const std::unordered_set<ledger::Token>& active = stage_keep();
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
-        stage_hold = ensure_stage_vram(impl_->device, 512ull * 1024 * 1024, active, "text_encode");
+        stage_hold = reserve_stage_run(impl_->device, "anima", "text_encode", 512ull * 1024 * 1024, active, kStageChurnFloorBytes);
     }
 
     // Primary (fast-path) conditioning: encode the pos/neg prompts as given. encode_one
@@ -1352,7 +1321,7 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
             act = vram_cost::resolve(*pk,
                       {"anima:dit_sample", hash_shape({act_w, act_h})}, seed, /*weight_bytes=*/0)
                   .transient_bytes;
-        stage_hold = ensure_stage_vram(impl_->device, act, active, "dit_sample");
+        stage_hold = reserve_stage_run(impl_->device, "anima", "dit_sample", act, active, kStageChurnFloorBytes);
     }
 
     const float cfg = req.cfg_scale;
@@ -1753,9 +1722,9 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
         const double full_px = static_cast<double>(Himg) * static_cast<double>(Wimg);
         const double tile_px = (tile <= 0) ? full_px
             : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
-        stage_hold = ensure_stage_vram(impl_->device,
+        stage_hold = reserve_stage_run(impl_->device, "anima", stage,
                           static_cast<std::size_t>(1024.0 * tile_px + 4.0 * full_px),
-                          active, stage);
+                          active, kStageChurnFloorBytes);
     }
     auto opt  = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});
@@ -1802,12 +1771,12 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
         const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
         const double tile_px = (tile <= 0) ? full_px
             : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
-        stage_hold = ensure_stage_vram(
-                          impl_->device,
+        stage_hold = reserve_stage_run(
+                          impl_->device, "anima", "vae_decode",
                           static_cast<std::size_t>(
                               vram_coeff::kAnimaVaeDecodeTilePxBpp * tile_px
                               + 16.0 * full_px),
-                          active, "vae_decode");
+                          active, kStageChurnFloorBytes);
     }
     auto opt = torch::TensorOptions().dtype(torch::kFloat32).device(impl_->device);
     auto mean = torch::tensor(kLatMean, opt).reshape({1, 16, 1, 1});

@@ -550,6 +550,19 @@ struct StageComponent {
     bool          in_keep        = false;
 };
 
+// ONE per-stage admission implementation for every family.
+//
+// Replaces the file-local `ensure_stage_vram` (anima) and `wan_ensure_stage_vram`
+// (wan), which were near-verbatim twins: same signature, same shortfall
+// arithmetic, same reclaim_pool_if_tight, differing only in which churn-floor
+// constant they named -- and they had ALREADY DRIFTED, Wan reporting what the
+// eviction ladder actually freed where Anima only asserted a won't-fit. The fold
+// keeps Wan's honest diagnostic for both; the floor stays a PARAMETER so each
+// family retains its measured value.
+[[nodiscard]] VRAMReservation reserve_stage_run(
+    torch::Device dev, const char* family, const char* stage, std::size_t need,
+    const std::unordered_set<ledger::Token>& keep, std::size_t churn_floor);
+
 [[nodiscard]] VRAMReservation reserve_for_stage(
     Gpu& card, const char* family, const std::string& keep_summary,
     std::size_t activation_bytes, const std::vector<StageComponent>& comps);

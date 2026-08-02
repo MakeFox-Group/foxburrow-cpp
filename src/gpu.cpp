@@ -5,6 +5,7 @@
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpu_ledger.hpp"
+#include "foxburrow/gpus.hpp"      // Gpus::instance() for reserve_stage_run
 
 #include <cuda_runtime.h>
 #include <nvml.h>
@@ -304,6 +305,48 @@ GpuLedger* Gpu::ledger() const {
 std::shared_ptr<GpuLedger> Gpu::ledger_handle() const {
     (void)ledger();          // force creation, then hand out the owner
     return ledger_;
+}
+
+VRAMReservation reserve_stage_run(torch::Device dev, const char* family,
+                                  const char* stage, std::size_t need,
+                                  const std::unordered_set<ledger::Token>& keep,
+                                  std::size_t churn_floor)
+{
+    if (need == 0) return {};
+    Gpu& card = Gpus::instance().card(dev.index());
+    if (!card.has_ledger()) return {};
+
+    // Target need + churn floor so the forward runs with caching headroom
+    // (prevents near-ceiling syscall thrash). Evict only the SHORTFALL:
+    // evict_for(n) evicts n UNCONDITIONALLY with no free-room check, so passing
+    // the full target cleared resident weights every stage even on a roomy card.
+    const std::size_t target = need + churn_floor;
+    const std::size_t avail0 = card.available_bytes();
+    const std::size_t freed  = (target > avail0) ? card.evict_for(target - avail0, keep) : 0;
+
+    // The reserved-but-free caching pool bloats toward the whole card across
+    // stages and FRAGMENTS, so a fresh contiguous alloc faults against a "full"
+    // driver even though available_bytes() credits that pool (the enhance/hires
+    // "OOM on a roomy card": reserved 11.5 GB / live 5.7 GB / driver-free
+    // 157 MiB). Hand back fully-free segments only -- safe and non-evicting.
+    card.reclaim_pool_if_tight(need);
+
+    // The hard requirement is the activation ALONE. The floor is a best-effort
+    // margin, not a gate: rejecting a tight-but-fittable job would be worse than
+    // running with a slightly smaller cache. Only a genuine won't-fit throws.
+    const std::size_t avail = card.available_bytes();
+    if (avail < need)
+        // Report what ACTUALLY happened, not what was attempted: how much the
+        // eviction ladder really released and what is available now.
+        // (reserve_for logs the per-victim breakdown, including any victim that
+        // DECLINED because a live holder still references it.)
+        throw std::runtime_error(
+            std::string("CUDA out of memory: ") + family + " " + stage
+            + " working set (" + std::to_string(need >> 20) + " MiB) does not fit on "
+            + dev.str() + ": eviction freed " + std::to_string(freed >> 20)
+            + " MiB, only " + std::to_string(avail >> 20) + " MiB available");
+
+    return card.pin_hold(keep);   // pins only; byte accounting is evict_for's
 }
 
 VRAMReservation reserve_for_stage(Gpu& card, const char* family,

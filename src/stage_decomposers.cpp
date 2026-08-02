@@ -2511,14 +2511,41 @@ public:
     std::size_t expected_vram_cost(const Gpu&) const override {
         // The clip itself (already on the bus, but resident on THIS card once
         // taken) plus the encoder's NV12 surfaces: 1.5 B/px, double-buffered.
+        // NVENC ALLOCATES OUTSIDE THE TORCH CACHING ALLOCATOR, so none of this is
+        // visible to the ledger unless the stage declares it. The old figure was
+        // 3 B/px -- one RGB frame -- which ignored everything the session itself
+        // needs: the NV12 input surface (1.5 B/px), the decoded-picture buffer
+        // (several reference frames), and the driver-side session working set.
+        //
+        // Measured symptom of under-declaring: a 5090 sat at 30568/32607 MiB with
+        // the DiT+VAE resident and NvEncOpenEncodeSessionEx returned
+        // NV_ENC_ERR_UNSUPPORTED_DEVICE (2) -- which reads like "this GPU cannot
+        // encode" and actually means "could not stand up the session here".
+        //
+        // 16 B/px ~= NV12 input + an 8-frame DPB, plus a flat session floor.
+        // Deliberately generous: over-declaring costs one eviction, under-declaring
+        // costs the whole job after minutes of sampling.
+        constexpr std::size_t kNvencBppFloor = 16ull;
+        constexpr std::size_t kNvencSessionFloor = 320ull * 1024 * 1024;
         return wan_clip_bytes(geo_)
-             + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height) * 3ull;
+             + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height)
+               * kNvencBppFloor
+             + kNvencSessionFloor;
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_wan_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        // ADMISSION, like every other stage. NVENC allocates outside the torch
+        // allocator, so if this stage does not reserve, nothing ever evicts the
+        // DiT/VAE still resident from sampling and the session opens against
+        // whatever scraps are left. keep_set() is empty here BY DESIGN -- the
+        // encode needs no model weights, so eviction is free to drop all of them.
+        VRAMReservation enc_hold = reserve_stage_run(
+            g.device(), "wan", "encode_video", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
+
         auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         JobResult r;
         r.content_type = "video/mp4";
@@ -2757,14 +2784,41 @@ public:
     }
     StageRole role() const override { return StageRole::TailDrain; }
     std::size_t expected_vram_cost(const Gpu&) const override {
+        // NVENC ALLOCATES OUTSIDE THE TORCH CACHING ALLOCATOR, so none of this is
+        // visible to the ledger unless the stage declares it. The old figure was
+        // 3 B/px -- one RGB frame -- which ignored everything the session itself
+        // needs: the NV12 input surface (1.5 B/px), the decoded-picture buffer
+        // (several reference frames), and the driver-side session working set.
+        //
+        // Measured symptom of under-declaring: a 5090 sat at 30568/32607 MiB with
+        // the DiT+VAE resident and NvEncOpenEncodeSessionEx returned
+        // NV_ENC_ERR_UNSUPPORTED_DEVICE (2) -- which reads like "this GPU cannot
+        // encode" and actually means "could not stand up the session here".
+        //
+        // 16 B/px ~= NV12 input + an 8-frame DPB, plus a flat session floor.
+        // Deliberately generous: over-declaring costs one eviction, under-declaring
+        // costs the whole job after minutes of sampling.
+        constexpr std::size_t kNvencBppFloor = 16ull;
+        constexpr std::size_t kNvencSessionFloor = 320ull * 1024 * 1024;
         return ltx_clip_bytes(geo_)
-             + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height) * 3ull;
+             + static_cast<std::size_t>(geo_.width) * static_cast<std::size_t>(geo_.height)
+               * kNvencBppFloor
+             + kNvencSessionFloor;
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
         pipe->set_stage_keep(keep_tokens(lane.card()));
+        // ADMISSION, like every other stage. NVENC allocates outside the torch
+        // allocator, so if this stage does not reserve, nothing ever evicts the
+        // DiT/VAE still resident from sampling and the session opens against
+        // whatever scraps are left. keep_set() is empty here BY DESIGN -- the
+        // encode needs no model weights, so eviction is free to drop all of them.
+        VRAMReservation enc_hold = reserve_stage_run(
+            g.device(), "ltx", "encode_video", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
+
         auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         JobResult r;
         r.content_type = "video/mp4";

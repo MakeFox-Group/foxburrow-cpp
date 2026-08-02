@@ -25,6 +25,8 @@
 //     distinctly if it ever does slip through.
 
 #include "foxburrow/video_encoder.hpp"
+
+#include <cuda_runtime.h>   // cudaMemGetInfo for the honest open-session diagnostic
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] nvenc_max_sessions (INI, not env)
 
 #include <ATen/cuda/CUDAEvent.h>
@@ -400,14 +402,36 @@ public:
         p.apiVersion = NVENCAPI_VERSION;
 
         NVENCSTATUS st = nvenc_api().fn.nvEncOpenEncodeSessionEx(&p, &enc_);
-        if (st == NV_ENC_ERR_OUT_OF_MEMORY) {
-            // Distinct log: this is virtually always the per-system session cap,
-            // not VRAM. Our SessionGate should keep us under it, so seeing this
-            // means another process on the box is using NVENC too.
-            spdlog::error("nvenc: OpenEncodeSessionEx returned OUT_OF_MEMORY — this is almost certainly the "
-                          "per-system concurrent NVENC session cap (GeForce: 8), not VRAM exhaustion");
-            throw std::runtime_error("video_encoder: no free NVENC session (per-system concurrent session cap "
-                                     "reached; another process is likely encoding)");
+        if (st == NV_ENC_ERR_OUT_OF_MEMORY || st == NV_ENC_ERR_UNSUPPORTED_DEVICE) {
+            // BOTH codes mean "could not stand up a session here", and which one
+            // the driver picks is not a reliable signal about WHY.
+            //
+            //   OUT_OF_MEMORY (10)      - classically the per-system session cap.
+            //   UNSUPPORTED_DEVICE (2)  - reads like "this GPU cannot encode", and
+            //                             on a 5090 that is nonsense. Measured in
+            //                             production: one process, one session, one
+            //                             job slot, card at 30568/32607 MiB with the
+            //                             DiT+VAE still resident -- NVENC simply had
+            //                             no room for its own surfaces. Handling only
+            //                             code 10 sent this straight to the generic
+            //                             error path, so the bot showed a bare
+            //                             "NVENCSTATUS 2" and burned all 5 retries.
+            //
+            // Report BOTH candidate causes with the actual free VRAM, so the next
+            // person does not have to guess which one they are looking at.
+            std::size_t free_b = 0, total_b = 0;
+            (void)cudaMemGetInfo(&free_b, &total_b);
+            spdlog::error("nvenc: OpenEncodeSessionEx failed ({}) with {:.0f} MiB free of {:.0f} MiB. "
+                          "This is a RESOURCE failure, not a capability one: either the card lacks room "
+                          "for the session's own surfaces (NVENC allocates OUTSIDE the torch caching "
+                          "allocator, so weights left resident from sampling are invisible to it), or the "
+                          "per-system concurrent session cap is reached.",
+                          static_cast<int>(st), free_b / (1024.0 * 1024.0), total_b / (1024.0 * 1024.0));
+            throw std::runtime_error(
+                "video_encoder: could not open an NVENC session (" + std::to_string(static_cast<int>(st))
+                + "): " + std::to_string(free_b >> 20) + " MiB free of "
+                + std::to_string(total_b >> 20) + " MiB — out of VRAM headroom for the encode session, "
+                  "or no free NVENC session on this system");
         }
         nv_check(nullptr, st, "NvEncOpenEncodeSessionEx");
     }

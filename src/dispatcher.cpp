@@ -21,6 +21,7 @@
 #include "foxburrow/sdxl_checkpoint_loader.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/traffic_stats.hpp"
+#include "foxburrow/work_queue.hpp"   // live_lane_counts: lane busy/queued truth
 #include "foxburrow/unet.hpp"
 #include "foxburrow/upscale_op.hpp"
 #include "foxburrow/bgremover_cache.hpp"
@@ -2225,17 +2226,21 @@ std::size_t Dispatcher::lane_overprovision_budget(const std::string& cap,
 }
 
 std::size_t Dispatcher::lane_queued(const std::string& cap) const {
-    // The admitted-but-not-running backlog for this lane = occupancy beyond the
-    // lane's GPU count. Over-provisioned jobs wait in the WorkQueue (pre-
-    // placement), NOT the GpuRunner inbox, so pending_work would read ~0 and
-    // miss them; occupancy − total is the real backlog the Y gate compares to
-    // the lane's overprovision budget. (Cross-GPU under-counts vs running-jobs,
-    // but the idle term + the total+ovp occupancy backstop bound it correctly.)
+    // The admitted-but-not-yet-placed backlog for this lane -- the overcommit
+    // HOLDING AREA the Y gate compares against the lane's overprovision budget.
+    // Over-provisioned jobs wait in the WorkQueue pre-placement, NOT in the
+    // GpuRunner inbox, so pending_work would read ~0 and miss them.
+    //
+    // This used to be `lane_occupancy(cap) - total`, which was permanently 0:
+    // lane_occupancy is fed by lane_admit(), whose bookkeeping was deleted in
+    // the push -> pull move, leaving `lane_admit({"tag"})` as the only surviving
+    // call site. So the backlog term the overprovision gate reads was a constant
+    // zero for every family lane. Counted from the WorkQueue's live job map
+    // instead, which cannot drift and needs no hook anyone can forget to call.
     if (cap.empty()) return 0;
-    const std::size_t total = (cap == "main_lane") ? total_main_lane()
-                                                   : total_for_capability(cap);
-    const std::size_t occ = global_traffic_stats().lane_occupancy(cap);
-    return (occ > total) ? (occ - total) : 0;
+    const auto lanes = WorkQueue::instance().live_lane_counts();
+    auto it = lanes.find(cap);
+    return it == lanes.end() ? 0 : it->second.queued;
 }
 
 std::size_t Dispatcher::total_main_lane() const {

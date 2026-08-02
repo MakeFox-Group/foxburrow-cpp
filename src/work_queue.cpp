@@ -1,7 +1,10 @@
 #include "foxburrow/work_queue.hpp"
 
+#include "foxburrow/family_traits.hpp"   // defining-stage rule for lane occupancy
 #include "foxburrow/stage.hpp"
 #include "foxburrow/traffic_stats.hpp"
+
+#include <unordered_set>
 
 #include <spdlog/spdlog.h>
 
@@ -1068,6 +1071,66 @@ WorkQueue::live_kind_counts() const {
         // occupancy of a card, which is what an operator reads in_flight to mean.
         if (st == JobState::Queued) ++o.queued;
         else                        ++o.in_flight;
+    }
+    return out;
+}
+
+std::unordered_map<std::string, WorkQueue::LaneOccupancy>
+WorkQueue::live_lane_counts() const {
+    std::lock_guard lk(mu_);
+    std::unordered_map<std::string, LaneOccupancy> out;
+
+    // Counted per live JOB, not per running stage.
+    //
+    // A stage-based count was the obvious first cut and it is WRONG at exactly
+    // the moment that matters. Measured: through one anima job the anima lane
+    // read busy=1 only while anima_dit_sample was executing, and dropped to
+    // busy=0 free=1 in the gaps -- main_lane went to busy=0 free=2 mid-job,
+    // because between stages no stage is executing at all. A bot polling in
+    // that window sees a free slot and assigns another job, which is the exact
+    // over-assignment this function exists to stop.
+    //
+    // A job holds its slot from placement to TERMINAL. Queued is excluded: it
+    // is not occupying a card, and the slot table reports it separately.
+    for (const auto& [id, job] : jobs_) {
+        (void)id;
+        if (!job) continue;
+        const JobState st = job->state();
+        if (st == JobState::Done || st == JobState::Failed
+            || st == JobState::Cancelled) continue;
+        // Tag runs on the tagger thread, off the shared GPU pool, and keeps its
+        // own inline admit/release -- same exclusion main_lane_in_flight makes.
+        if (job->sched_class() == SchedulingClass::Tag) continue;
+
+        // Queued = admitted but not yet placed. That IS the overcommit holding
+        // area, so it is reported as backlog rather than as an occupied slot.
+        const bool held = (st == JobState::Queued);
+        auto bump = [&](const std::string& lane) {
+            if (held) ++out[lane].queued;
+            else      ++out[lane].busy;
+        };
+
+        bump("main_lane");
+
+        switch (job->kind()) {
+            case JobKind::Upscale:  bump("upscale");  break;
+            case JobKind::Bgremove: bump("bgremove"); break;
+            case JobKind::Caption:  bump("vlm");      break;
+            case JobKind::Generate: {
+                const auto* gj = dynamic_cast<const GenerateJob*>(job.get());
+                if (!gj) break;
+                const auto* t = FamilyRegistry::instance().find(gj->family());
+                if (!t) break;
+                // BOTH spellings of the family ("anima" and "anima_hires")
+                // name the same physical slot and report the same total from
+                // total_for_capability, so occupying one occupies the other.
+                // Reporting otherwise would advertise a hires slot on a card
+                // already running that family.
+                for (const auto& cap : t->capabilities) bump(cap);
+                break;
+            }
+            default: break;
+        }
     }
     return out;
 }

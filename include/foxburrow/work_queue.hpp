@@ -192,6 +192,50 @@ public:
     struct KindOccupancy { std::size_t queued = 0, in_flight = 0; };
     std::unordered_map<JobKind, KindOccupancy> live_kind_counts() const;
 
+    // LIVE LANE OCCUPANCY — how many cards each advertised lane is actually
+    // using right now. Keyed by capability ("sdxl", "anima", "ltx", ...) plus
+    // "main_lane". This is the `busy` term in the slot table the bot mirrors.
+    //
+    // Derived from the authoritative stage map for the SAME reason as
+    // live_kind_counts above, and it replaces a counter that had rotted the
+    // whole way to zero: TrafficStats::lane_occupancy is fed by lane_admit(),
+    // and when the WorkQueue moved from PUSH to PULL that bookkeeping was
+    // deliberately deleted (see lane_release_job: "Push lane-bookkeeping
+    // DELETED"). What survived was ONE call site, `lane_admit({"tag"})`, plus a
+    // try_lane_admit() with no callers at all -- so every family lane reported
+    // busy=0 forever while build_slots_json's comment still called it "the live
+    // admission occupancy".
+    //
+    // That was not cosmetic. free is min(total - busy, idle), so a permanently
+    // zero busy collapses it to min(total, idle) -- and `idle` reads IDLE in the
+    // gaps between a running job's stages. A bot polling mid-job saw
+    // anima free=1 while an anima job was between its text-encode / DiT / VAE
+    // stages and assigned another, repeatedly: measured ~3 concurrent against a
+    // lane advertising total=1, on a burrow with overprovision_slots=0.
+    //
+    // A capability lane counts a card only when that card is running the
+    // family's DEFINING stage (FamilyRegistry), which is the same rule
+    // total_for_capability uses -- holding `ltx` merely to run the VAE ends does
+    // not make a card an LTX slot, and counting it that way is what once
+    // advertised ltx=2 where the WS welcome correctly said 1. `main_lane`
+    // counts a card running ANY stage, because a card busy on a peripheral
+    // stage is still busy.
+    // `queued` is the OVERCOMMIT HOLDING AREA, and it had rotted the same way.
+    // Dispatcher::lane_queued computed `lane_occupancy(cap) - total`, so with
+    // occupancy stuck at 0 it returned 0 for every lane, always -- the Y gate
+    // that compares this backlog against the lane's overprovision budget was
+    // reading a constant zero. The MECHANISM was never lost: over-provisioned
+    // jobs wait in the WorkQueue pre-placement (JobState::Queued), exactly as
+    // lane_queued's own comment says. Only the reporting was dead.
+    //
+    // Counting per JOB also makes this immune to all-stage mobility: a job
+    // holds one slot from placement to terminal no matter how many times its
+    // stages move between cards, so a migration can neither double-count a
+    // slot nor drop one. A per-card or per-running-stage count would have to
+    // be re-derived on every move.
+    struct LaneOccupancy { std::size_t busy = 0, queued = 0; };
+    std::unordered_map<std::string, LaneOccupancy> live_lane_counts() const;
+
 private:
     WorkQueue() = default;
 

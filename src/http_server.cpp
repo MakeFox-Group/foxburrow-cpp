@@ -215,6 +215,20 @@ nlohmann::json build_samplers_available_json() {
 }
 
 nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
+    // `busy` comes from the WORKQUEUE's live stage map, not from
+    // TrafficStats::lane_occupancy. That counter is fed by lane_admit(), whose
+    // bookkeeping was deleted when the queue moved push -> pull; the only
+    // surviving call site is lane_admit({"tag"}), so every family lane read
+    // busy=0 forever. Since free = min(total - busy, idle), that collapsed free
+    // to min(total, idle) -- and idle reads IDLE between a running job's
+    // stages, so a polling bot saw capacity mid-job and kept assigning
+    // (measured: ~3 concurrent anima against a lane advertising total=1, with
+    // overprovision_slots=0). See WorkQueue::live_lane_counts.
+    const auto lane_busy = foxburrow::WorkQueue::instance().live_lane_counts();
+    auto occupancy = [&lane_busy](const std::string& key) -> std::size_t {
+        auto it = lane_busy.find(key);
+        return it == lane_busy.end() ? std::size_t{0} : it->second.busy;
+    };
     auto& stats = foxburrow::global_traffic_stats();
     // `idle` is the gate's real admission term (idle GPUs that can take work
     // now); `free` is redefined to min(total-busy, idle) so the bot's mirror
@@ -224,7 +238,12 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
     auto entry = [&](const std::string& key, std::size_t total,
                      std::size_t idle, std::size_t ovp_resident,
                      std::size_t ovp_cold, std::size_t queued) {
-        const std::size_t busy = stats.lane_occupancy(key);
+        // "tag" is the ONE lane still on the admit path: it runs off the tagger
+        // pool, never enters the WorkQueue, and admits/releases itself inline
+        // (see the lane_admit({"tag"}) site). So it keeps reading TrafficStats;
+        // everything else reads live stage truth.
+        const std::size_t busy = (key == "tag") ? stats.lane_occupancy(key)
+                                                : occupancy(key);
         const std::size_t occ_free = (total > busy) ? (total - busy)
                                                     : std::size_t{0};
         nlohmann::json e;

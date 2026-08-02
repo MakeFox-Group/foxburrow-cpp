@@ -18,9 +18,15 @@ namespace foxburrow {
 // Empty token disables auth (dev mode, with a startup warning).
 class HttpServer {
 public:
+    // `address` is the interface to bind. It was parsed into ServerConfig and
+    // then IGNORED — the acceptor hardcoded INADDR_ANY — so an operator who set
+    // `address = 127.0.0.1` to keep an unauthenticated API off a shared host got
+    // 0.0.0.0 anyway, and the startup line even printed "listening on 0.0.0.0"
+    // as if that were the configuration. Empty = bind all interfaces.
     HttpServer(Dispatcher& dispatcher, EventBus& bus,
                uint16_t port, int io_threads = 4,
-               std::string api_token = "");
+               std::string api_token = "",
+               std::string address = "");
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;

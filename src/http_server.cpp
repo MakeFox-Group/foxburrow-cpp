@@ -2240,6 +2240,12 @@ constexpr int kSocketIoTimeoutSeconds = 30;
 // size is a multiple of 64 already, so this rejects nothing legitimate.
 constexpr int kMinGenEdge = 64;
 
+// Ceiling on `<lora:...>` tags in one prompt. Each entry is scanned against every
+// module for every candidate key during a bake, and each at-output entry holds
+// its own resident factors — so the cost is linear in a number the client picks.
+// 32 is far past any real stack (the canonical heavy repro uses 8).
+constexpr std::size_t kMaxLoras = 32;
+
 // The configured ceiling: the LARGEST eff_max_output_edge across enabled cards,
 // installed at startup. Larger than any card can produce is rejected at submit;
 // the per-card value gates PLACEMENT, via Gpu::max_output_edge() in the
@@ -2578,6 +2584,19 @@ GenerateParams parse_generate_query(
     g.positive_prompt = std::move(stripped_pos);
     g.negative_prompt = get_or<std::string>(q, "negative", "");
     g.loras = std::move(prompt_loras);
+    // BOUNDED, like regions / composable subprompts / prompt chunks. extract_loras
+    // pushes one entry per `<lora:...>` match with no cap, and the bake then
+    // iterates the WHOLE stack for every module and every candidate key — so a
+    // prompt repeating one tag 500 times pays 500x the per-module scan, and an
+    // at-output stack holds 500 sets of factors resident.
+    //
+    // Cap only, deliberately NOT dedup: a repeated name with different weights is
+    // a legitimate (if odd) request whose meaning is the sum, and silently
+    // collapsing it would change output rather than reject it.
+    if (g.loras.size() > kMaxLoras)
+        throw BadParamError("prompt",
+            "prompt requests " + std::to_string(g.loras.size())
+            + " <lora:...> tags, limit is " + std::to_string(kMaxLoras), 0);
 
     g.width  = get_or<int>(q, "width",  kDefaultGenWidth);
     g.height = get_or<int>(q, "height", kDefaultGenHeight);
@@ -5078,8 +5097,11 @@ struct HttpServer::Impl {
     // backpressure between the listener and the fd table.
     std::atomic<int> http_queue_depth{0};
     int              http_queue_cap = 0;   // set from the pool size below
+    // What we ACTUALLY bound, for the startup line — which used to print a
+    // literal "0.0.0.0" regardless of configuration.
+    std::string      bound_address = "0.0.0.0";
 
-    Impl(uint16_t port, int http_pool_threads)
+    Impl(uint16_t port, int http_pool_threads, const std::string& address)
         : acceptor(ioc),
           http_pool(static_cast<std::size_t>(http_pool_threads > 0
                                              ? http_pool_threads : 8)) {
@@ -5093,7 +5115,27 @@ struct HttpServer::Impl {
         // socket is still in TIME_WAIT. Common, harmless, but
         // looks scary ("Aborted (core dumped)" via uncaught
         // boost::system_error from acceptor's terminate handler).
+        // BIND THE CONFIGURED ADDRESS. This used to be an unconditional
+        // tcp::v4() (INADDR_ANY) while [server] address was parsed and dropped,
+        // so `address = 127.0.0.1` silently exposed an unauthenticated API on
+        // every interface.
+        //
+        // A bad address REFUSES TO START rather than falling back to v4(): the
+        // whole point of setting it is to NARROW exposure, and a silent
+        // widening fallback reproduces exactly the bug being fixed.
         tcp::endpoint ep(tcp::v4(), port);
+        if (!address.empty() && address != "0.0.0.0") {
+            beast::error_code aec;
+            const auto addr = asio::ip::make_address(address, aec);
+            if (aec) {
+                throw std::runtime_error(
+                    "[server] address '" + address + "' is not a valid IP address: "
+                    + aec.message() + " — refusing to start rather than binding "
+                    "every interface");
+            }
+            ep = tcp::endpoint(addr, port);
+        }
+        bound_address = ep.address().to_string();
         acceptor.open(ep.protocol());
         acceptor.set_option(asio::socket_base::reuse_address(true));
         acceptor.bind(ep);
@@ -5103,13 +5145,14 @@ struct HttpServer::Impl {
 
 HttpServer::HttpServer(Dispatcher& dispatcher, EventBus& bus,
                        uint16_t port, int io_threads,
-                       std::string api_token)
+                       std::string api_token, std::string address)
     : dispatcher_(dispatcher), events_(bus), port_(port),
       io_threads_(io_threads), api_token_(std::move(api_token)),
       // Size the HTTP pool generously relative to io threads: these threads
       // spend their lives BLOCKED on keep-alive reads, so the pool is sized for
       // concurrent idle connections, not for CPU parallelism.
-      impl_(std::make_unique<Impl>(port, io_threads > 0 ? io_threads * 8 : 32))
+      impl_(std::make_unique<Impl>(port, io_threads > 0 ? io_threads * 8 : 32,
+                                   address))
 {
     // Start the live-status broadcaster — pushes per-kind capacity over
     // WS to all sessions subscribed to the `status` topic. Sleeping
@@ -5683,7 +5726,10 @@ void HttpServer::stop() {
 }
 
 void HttpServer::run() {
-    spdlog::info("http: listening on 0.0.0.0:{} ({} io threads)", port_, io_threads_);
+    // The ACTUAL bound address, not a hardcoded "0.0.0.0" — that literal is what
+    // made a mis-bound daemon look correctly configured in its own startup log.
+    spdlog::info("http: listening on {}:{} ({} io threads)",
+                 impl_->bound_address, port_, io_threads_);
 
     // Spawn accept loop. CRITICAL: we re-arm async_accept BEFORE running the
     // synchronous handler. Otherwise the server can only accept one connection

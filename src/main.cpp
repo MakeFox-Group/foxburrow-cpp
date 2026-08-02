@@ -1536,7 +1536,8 @@ int main(int argc, char** argv) {
 
     foxburrow::HttpServer server(dispatcher, bus,
                                   static_cast<uint16_t>(port), io_threads,
-                                  ini.server.api_token);
+                                  ini.server.api_token,
+                                  ini.server.address);
     if (ini.server.api_token.empty()) {
         spdlog::warn("foxburrow is running UNAUTHENTICATED — set [server] api_token = "
                      "<secret> in foxburrow.ini to require Bearer / ?apikey= on /api/v1");

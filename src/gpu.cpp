@@ -1,6 +1,7 @@
 #include "foxburrow/gpu.hpp"
 
 #include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
+#include "foxburrow/model.hpp"          // to_string(ModelSubkind) for key_matches_entry
 #include "foxburrow/event_bus.hpp"
 #include "foxburrow/events.hpp"
 #include "foxburrow/gpu_ledger.hpp"
@@ -363,12 +364,40 @@ std::vector<ledger::Token> Gpu::tokens_for(const std::vector<ContentKey>& keys) 
     std::vector<ledger::Token> out;
     if (keys.empty()) return out;
     for (const auto& e : residency_snapshot()) {
-        if (!e.payload.valid()) continue;
         for (const auto& k : keys) {
-            if (k.hash.valid() && k.hash == e.payload) { out.push_back(e.token); break; }
+            if (!key_matches_entry(k, e)) continue;
+            out.push_back(e.token);
+            break;
         }
     }
     return out;
+}
+
+// Does this declared key name this resident entry?
+//
+// TWO predicates, and which one applies is the caller's DECLARATION, not a
+// fallback ladder:
+//
+//   hash valid  -> CONTENT. "the same bytes, whoever loaded them." This is what
+//                  warmth wants: another checkpoint's byte-identical CLIP-L is
+//                  genuinely reusable, and a label comparison cannot see that.
+//   hash absent -> REFERENCE (family, subkind, label). This is what a KEEP set
+//                  wants: "pin MY component for this forward." Content identity
+//                  is the wrong question there -- a stage is not asking whether
+//                  someone else's copy would do, it is asking not to have its
+//                  own weights evicted out from under it.
+//
+// Supporting the reference form is what made Stage::keep_set() writable at all.
+// Every family except SDXL computes its payloads INSIDE the pipeline from
+// content_tag(file), so a stage had nothing to consult to name its components by
+// content -- which is why 39 of 43 keep_set() bodies were empty stubs and the
+// keep_set -> tokens_for -> reserve chain was built at both ends and joined
+// nowhere. It was not joinable, and this is the missing half.
+bool Gpu::key_matches_entry(const ContentKey& k, const ledger::EntrySnapshot& e) noexcept {
+    if (k.hash.valid()) return e.payload.valid() && k.hash == e.payload;
+    if (k.ref.label.empty() || e.label != k.ref.label) return false;
+    if (e.family != family_to_string(k.ref.family)) return false;
+    return e.subkind == to_string(k.ref.subkind);
 }
 
 std::size_t Gpu::warm_bytes(const std::vector<ContentKey>& keys) const {

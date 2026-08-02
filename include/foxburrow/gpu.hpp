@@ -292,6 +292,12 @@ public:
     // byte-identical CLIP-L, and it cannot see that the standalone VAE on this
     // card is the same file every checkpoint wants. Matching on payload answers
     // the question directly instead of by string comparison.
+    // Key->entry predicate: CONTENT when the key carries a payload, REFERENCE
+    // (family, subkind, label) when it does not. See the definition in gpu.cpp
+    // for why both forms exist and which caller wants which.
+    [[nodiscard]] static bool key_matches_entry(const ContentKey& k,
+                                                const ledger::EntrySnapshot& e) noexcept;
+
     [[nodiscard]] std::vector<ledger::Token> tokens_for(
         const std::vector<ContentKey>& keys) const;
     [[nodiscard]] std::size_t warm_bytes(const std::vector<ContentKey>& keys) const;

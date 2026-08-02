@@ -2754,7 +2754,13 @@ GenerateParams parse_generate_query(
 
     g.vae_tile_size    = parse_tile_size(q);
     g.vae_tile_overlap = get_or<int>(q, "tile_overlap", 8);
-    g.vae_tile_batch     = std::max(1, get_or<int>(q, "tile_batch",     1));
+    // 0 = "client said nothing", so the configured vae_tile_batch applies.
+    // This defaulted to a concrete 1 and the resolver treats `<= 1` as unset, so
+    // an explicit ?tile_batch=1 was indistinguishable from absence and got
+    // overwritten by the config — tile_batch=1 (no tile batching) was simply not
+    // selectable. The sibling upscale_tile_batch already uses 0-as-unset; this
+    // was the odd one out.
+    g.vae_tile_batch     = std::max(0, get_or<int>(q, "tile_batch",     0));
     g.vae_enc_tile_batch = std::max(0, get_or<int>(q, "enc_tile_batch", 0));
 
     g.hires_upscale  = get_or<float>(q, "hires_upscale", 1.0f);

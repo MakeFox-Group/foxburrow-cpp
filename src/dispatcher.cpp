@@ -1830,7 +1830,10 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         config_.defaults.vae_tile_batch);
     const int eff_upscale_batch = w->gpu.upscale_tile_batch.value_or(
         config_.defaults.upscale_tile_batch);
-    if (req.vae_tile_batch <= 1)     req.vae_tile_batch     = eff_tile_batch;
+    // `<= 0`, matching upscale_tile_batch below. `<= 1` made an explicit
+    // tile_batch=1 unselectable: it read as "unset" and was replaced by the
+    // configured value.
+    if (req.vae_tile_batch <= 0)     req.vae_tile_batch     = eff_tile_batch;
     if (req.upscale_tile_batch <= 0) req.upscale_tile_batch = eff_upscale_batch;
     // Each knob resolves from its OWN sentinel. cache_branch_id used to be
     // applied only inside this cache_interval branch, which was wrong in both

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/weights.hpp"
+
 // LtxDiT — the LTX-2.3 22B video transformer.
 //
 // Reference: ~/dev/comfyui-ref/comfy/ldm/lightricks/model.py. Config verified
@@ -389,6 +391,14 @@ private:
     // Streaming source. The safetensors mapping stays alive for the pipeline's
     // lifetime, so blocks can be pulled per forward without re-opening.
     SafetensorsFile* stream_src_ = nullptr;
+    // HOST MASTER for the streamed blocks, at FILE dtype (packed NVFP4 stays
+    // u8). When set, load_block reads RAM and never touches the mmap -- the DiT
+    // is the largest model in the fleet and was re-reading it from DISK on every
+    // load, which is the churn the host tier exists to remove.
+    const Weights*   stream_host_ = nullptr;
+public:
+    void set_stream_host(const Weights* w) { stream_host_ = w; }
+private:
     torch::Device    stream_device_{torch::kCPU};
     c10::ScalarType  stream_dtype_ = torch::kBFloat16;
 

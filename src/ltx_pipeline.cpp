@@ -545,7 +545,20 @@ LtxTextEncoder& LtxPipeline::load_text() {
                 m = LtxTextEncoder();
                 m->load(*gf, *pf, dev, dt);
             },
-            /*family=*/"ltx");
+            /*family=*/"ltx", /*min_bytes=*/nullptr,
+            /*builder=*/{}, /*finish=*/{}, /*stream_total_bytes=*/0,
+            // HOST MASTER for Gemma at FILE dtype -- it is packed NVFP4 and the
+            // per-arch dequant-vs-packed fork happens inside load(), so the
+            // master must hold the file's own bytes and let that fork run per
+            // card. Same rule as the LTX DiT.
+            //
+            // NOTE: LtxTextEncoder::load() reads it directly rather than through
+            // a streaming source, so this master makes the RELOAD cheap (no disk,
+            // no re-parse) even though there is no per-block fetch to redirect.
+            // That is still the point: 11.6 GiB re-read from disk on every load.
+            /*host_fn=*/[f = gf](torch::Device, c10::ScalarType dt) {
+                return capture_file_to_host(*f, "", "ltx:gemma", dt);
+            });
         // NO HOST MASTER, and unlike the streamed families this one is not
         // structurally impossible -- it is blocked on a fork that lives in the
         // wrong place, which is worth stating precisely so it is not mistaken
@@ -819,6 +832,10 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                                            df->path().filename().string());
                     m->load(*df, dev, dt);
                 }
+                // Stream blocks from the HOST MASTER, not the mmap. Set AFTER
+                // load() because load() installs stream_src_; this overrides the
+                // source for every subsequent per-block fetch.
+                if (host_w) m->set_stream_host(host_w);
                 // One APPLY_LORA row per LoRA, named by its file, so the queue log
                 // shows each LoRA that was applied and how long it took. LTX
                 // applies at-output (not baked into weights), hence APPLY_LORA.
@@ -828,7 +845,14 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                     m->apply_lora(*file, scale, dev, dt);
                 }
             },
-            /*family=*/"ltx", resident_floor);
+            /*family=*/"ltx", resident_floor,
+            /*builder=*/{}, /*finish=*/{}, /*stream_total_bytes=*/0,
+            // HOST MASTER at FILE dtype: the DiT is packed NVFP4 and load_block
+            // dequants on the GPU, so the master must keep it packed. Whole file
+            // (empty prefix) -- it holds only the DiT.
+            /*host_fn=*/[f = df](torch::Device, c10::ScalarType dt) {
+                return capture_file_to_host(*f, "", "ltx:dit", dt);
+            });
         dit_ = loaded.model;
         dit_token_ = loaded.token;
         // Shared-copy guard for the streamed forward, exactly as Z-Image and

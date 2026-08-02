@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/weights.hpp"
+
 // WanDiT — the Wan 2.2 TI2V-5B diffusion transformer.
 //
 // Reference: ~/dev/comfyui-ref/comfy/ldm/wan/model.py (class WanModel). ComfyUI is
@@ -161,6 +163,14 @@ private:
 TORCH_MODULE(WanDiTBlock);
 
 class WanDiTImpl : public torch::nn::Module {
+    // HOST MASTER at file dtype. When set, load() reads RAM instead of the mmap:
+    // Wan does a full resident load rather than block-streaming, so without this
+    // every reload re-reads multi-GiB weights from DISK.
+public:
+    const foxburrow::Weights* host_src_ = nullptr;
+    void set_host_src(const foxburrow::Weights* w) { host_src_ = w; }
+private:
+
 public:
     explicit WanDiTImpl(const WanDiTConfig& cfg = {});
 

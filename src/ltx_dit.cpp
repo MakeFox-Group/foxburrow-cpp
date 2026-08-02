@@ -810,6 +810,57 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
 // holding all 48 resident is not an option.
 void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
                             c10::ScalarType dtype) {
+    // HOST-MASTER-FIRST source. Same lookups, RAM instead of the mmap when a
+    // master exists. A miss against a present master is a REAL miss -- falling
+    // back to the file would silently reintroduce the disk read the master
+    // exists to remove and hide a mis-built master.
+    struct Src {
+        SafetensorsFile* f; const foxburrow::Weights* h;
+        struct Info {
+            bool                 ok = false;
+            std::vector<int64_t> shape;
+            std::string          dtype;      // safetensors spelling, e.g. "U8"
+            explicit operator bool() const { return ok; }
+        };
+        static std::string st_dtype(c10::ScalarType t) {
+            switch (t) {
+                case torch::kUInt8:         return "U8";
+                case torch::kFloat8_e4m3fn: return "F8_E4M3";
+                case torch::kBFloat16:      return "BF16";
+                case torch::kFloat16:       return "F16";
+                case torch::kFloat32:       return "F32";
+                default:                    return "OTHER";
+            }
+        }
+        Info has(const std::string& k) const {
+            Info o;
+            if (h) {
+                const torch::Tensor* t = h->get(k);
+                if (!t || !t->defined()) return o;
+                o.ok = true;
+                o.shape.assign(t->sizes().begin(), t->sizes().end());
+                o.dtype = st_dtype(t->scalar_type());
+                return o;
+            }
+            if (auto e = f->get(k)) {
+                o.ok = true;
+                o.shape.assign(e->shape.begin(), e->shape.end());
+                o.dtype = e->dtype;
+            }
+            return o;
+        }
+        torch::Tensor raw(const std::string& k) const {
+            if (!h) return f->materialize(k);
+            const torch::Tensor* t = h->get(k);
+            return t ? *t : torch::Tensor{};
+        }
+        torch::Tensor ready(const std::string& k, c10::ScalarType dt) const {
+            if (!h) return f->materialize_ready(k, dt);
+            const torch::Tensor* t = h->get(k);
+            return t ? t->to(dt) : torch::Tensor{};
+        }
+    } S{&f, stream_host_};
+
     torch::NoGradGuard ng;
     const std::string P = "model.diffusion_model.";
     int loaded = 0, missing = 0, fp8n = 0;
@@ -827,14 +878,14 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
     // (the whole 23.5 GiB checkpoint streams every denoise step), so this is
     // where the time is.
     auto stage = [&](torch::Tensor& dst, const std::string& key, c10::ScalarType dt) {
-        auto src = f.materialize(key);
+        auto src = S.raw(key);
         if (src.scalar_type() != dt) src = src.to(dt);
         dst.copy_(src.pin_memory(), /*non_blocking=*/true);
     };
     auto put = [&](torch::Tensor dst, const std::string& key) {
-        auto e = f.get(key);
+        auto e = S.has(key);
         if (!e) { ++missing; return; }
-        std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
+        std::vector<int64_t> sizes(e.shape.begin(), e.shape.end());
         dst.set_data(at::empty(sizes, at::TensorOptions().device(device).dtype(dtype)));
         auto d = dst.data();
         stage(d, key, dtype);
@@ -842,9 +893,9 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
     };
     auto put_lin = [&](nn::Linear& l, const std::string& base) {
         const std::string wk = P + base + ".weight";
-        auto e   = f.get(wk);
-        auto se  = f.get(P + base + ".weight_scale");
-        auto se2 = f.get(P + base + ".weight_scale_2");
+        auto e   = S.has(wk);
+        auto se  = S.has(P + base + ".weight_scale");
+        auto se2 = S.has(P + base + ".weight_scale_2");
         // NVFP4 (the dev checkpoint): packed 4-bit weights, an F8_E4M3 per-16
         // block scale and one F32 global scale. Only SOME tensors carry it --
         // the file is mixed, block 0 is bf16 while block 10 is nvfp4 -- so the
@@ -857,20 +908,20 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
         // fallback below, for pre-Blackwell cards) does neither: it inflates the
         // block 4x on the bus and drops to a bf16 GEMM, which is exactly what
         // made this checkpoint 2.2x SLOWER than the fp8 one instead of faster.
-        if (e && se && se2 && e->dtype == "U8"
+        if (e && se && se2 && e.dtype == "U8"
             && foxburrow::nvfp4::has_nvfp4_tensorcores(device)) {
-            std::vector<int64_t> wsizes(e->shape.begin(), e->shape.end());
+            std::vector<int64_t> wsizes(e.shape.begin(), e.shape.end());
             auto packed = at::empty(wsizes, at::TensorOptions()
                                                 .device(device).dtype(torch::kUInt8));
             stage(packed, wk, torch::kUInt8);
             // Block scale uploaded EXACTLY as stored (still swizzled + row-padded
             // to a multiple of 128) — that is the layout the tensor cores read.
             // Un-swizzling is only for the software dequant path below.
-            std::vector<int64_t> ssizes(se->shape.begin(), se->shape.end());
+            std::vector<int64_t> ssizes(se.shape.begin(), se.shape.end());
             auto sc = at::empty(ssizes, at::TensorOptions()
                                             .device(device).dtype(c10::kFloat8_e4m3fn));
             stage(sc, P + base + ".weight_scale", c10::kFloat8_e4m3fn);
-            auto g2 = f.materialize_ready(P + base + ".weight_scale_2", torch::kFloat32)
+            auto g2 = S.ready(P + base + ".weight_scale_2", torch::kFloat32)
                           .to(device);
             l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
             l->weight.set_data(at::empty({0},
@@ -883,20 +934,20 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
         // crosses PCIe is 4 bits per weight rather than the 16 it expands to.
         // Pre-Blackwell only: no fp4 tensor cores, so unpack to bf16 and use the
         // ordinary GEMM.
-        if (e && se && se2 && e->dtype == "U8") {
+        if (e && se && se2 && e.dtype == "U8") {
             // No out_dim here on purpose: the scale is passed WHOLE (see below),
             // so the row count is never needed. It used to be read for a narrow()
             // that turned out to be wrong.
-            const int64_t in_dim = static_cast<int64_t>(e->shape[1]) * 2;
-            auto u8 = f.materialize(wk).to(device, /*non_blocking=*/true);
+            const int64_t in_dim = static_cast<int64_t>(e.shape[1]) * 2;
+            auto u8 = S.raw(wk).to(device, /*non_blocking=*/true);
             // Scale rows are padded up to a multiple of 128 in this checkpoint;
             // the dequant wants exactly out_dim rows.
             // Passed whole: the scale is in ComfyUI's blocked layout and the
             // dequant undoes the swizzle and the padding together. Narrowing the
             // rows here would silently keep the wrong 32 of 128.
-            auto sc = f.materialize(P + base + ".weight_scale")
+            auto sc = S.raw(P + base + ".weight_scale")
                           .to(device, /*non_blocking=*/true);
-            const float g = f.materialize(P + base + ".weight_scale_2")
+            const float g = S.raw(P + base + ".weight_scale_2")
                                 .to(torch::kFloat32).item<float>();
             auto bf = dequant_nvfp4_to_bf16(u8, sc, g, in_dim, /*blocked_scale=*/true);
             l->weight.set_data(bf.to(dtype));
@@ -907,9 +958,9 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
             if (l->bias.defined()) put(l->bias, P + base + ".bias");
             return;
         }
-        if (e && se && e->dtype == "F8_E4M3") {
-            std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
-            const float sc = f.materialize_ready(P + base + ".weight_scale",
+        if (e && se && e.dtype == "F8_E4M3") {
+            std::vector<int64_t> sizes(e.shape.begin(), e.shape.end());
+            const float sc = S.ready(P + base + ".weight_scale",
                                                  torch::kFloat32).item<float>();
             auto g8 = at::empty(sizes, at::TensorOptions().device(device)
                                            .dtype(c10::kFloat8_e4m3fn));

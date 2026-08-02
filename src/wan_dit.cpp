@@ -615,6 +615,17 @@ WanDiTConfig wan_dit_config_from(SafetensorsFile& f) {
 }
 
 void WanDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
+    // HOST-MASTER-FIRST source. A miss against a present master is a REAL miss;
+    // falling back to the file would reintroduce the disk read the master exists
+    // to remove and hide a mis-built master.
+    auto MAT = [&](const std::string& k) -> torch::Tensor {
+        if (host_src_) {
+            const torch::Tensor* t = host_src_->get(k);
+            return t ? *t : torch::Tensor{};
+        }
+        return f.materialize(k);
+    };
+
     torch::NoGradGuard ng;
     int missing = 0, loaded = 0;
 
@@ -628,7 +639,7 @@ void WanDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
                    std::optional<c10::ScalarType> as = std::nullopt) {
         auto e = f.get(key);
         if (!e) { spdlog::warn("[wan-dit] missing key: {}", key); ++missing; return; }
-        auto cpu = f.materialize(key);
+        auto cpu = MAT(key);
         const auto want = as.value_or(dtype);
         const auto tdt = at::isFloatingType(cpu.scalar_type()) ? want : cpu.scalar_type();
         std::vector<int64_t> sizes(e->shape.begin(), e->shape.end());
@@ -651,11 +662,11 @@ void WanDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
 
         if (entry && scale_e && entry->dtype == "F8_E4M3" && cfg_.prefer_fp8_native) {
             std::vector<int64_t> sizes(entry->shape.begin(), entry->shape.end());
-            const float wscale = f.materialize(base + ".scale_weight")
+            const float wscale = MAT(base + ".scale_weight")
                                      .to(torch::kFloat32).item<float>();
             auto fp8_gpu = at::empty(sizes,
                 at::TensorOptions().device(device).dtype(c10::kFloat8_e4m3fn));
-            fp8_gpu.copy_(f.materialize(wkey).pin_memory(), /*non_blocking=*/true);
+            fp8_gpu.copy_(MAT(wkey).pin_memory(), /*non_blocking=*/true);
 
             l->weight_fp8        = std::move(fp8_gpu);
             l->weight_scale      = torch::full({1}, wscale,
@@ -672,7 +683,7 @@ void WanDiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType 
             // would spend the first generation deriving a scale it was handed.
             if (f.get(base + ".scale_input")) {
                 l->set_fp8_act_scale(
-                    f.materialize(base + ".scale_input").to(torch::kFloat32).item<float>());
+                    MAT(base + ".scale_input").to(torch::kFloat32).item<float>());
             }
             ++loaded; ++fp8_native;
             if (l->bias.defined() && l->bias.numel() > 0) put(l->bias, base + ".bias");

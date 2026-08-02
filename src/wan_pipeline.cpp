@@ -510,6 +510,7 @@ UmT5Encoder& WanPipeline::load_umt5() {
                 // path — 11.2 GiB instead of 6.2, and a slower matmul, for no
                 // benefit. The DiT casts the context itself, so the encoder's
                 // dtype need not match the sampler's.
+                m->set_host_src(host_w);   // read RAM, not the mmap
                 m->load(*src, dev, dt);
             },
             /*family=*/"wan",
@@ -526,6 +527,13 @@ UmT5Encoder& WanPipeline::load_umt5() {
             // there is no per-arch fork to keep out of the master either.
             /*builder=*/[](UmT5Encoder& m, torch::Device, c10::ScalarType) {
                 m = UmT5Encoder(UmT5Config{});
+            },
+            /*finish=*/{}, /*stream_total_bytes=*/0,
+            // HOST MASTER from the FILE. Wan does a full resident load rather
+            // than block-streaming, so without this a ~6.2 GiB encoder re-reads
+            // from DISK on every load -- the largest single cold cost in a Wan job.
+            /*host_fn=*/[f = impl_->bundle.text_encoder](torch::Device, c10::ScalarType dt) {
+                return capture_file_to_host(*f, "", "wan:umt5", dt);
             });
         impl_->umt5       = loaded.model;
         impl_->umt5_token = loaded.token;
@@ -575,6 +583,7 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
         [src = impl_->bundle.primary, fp8, loras]
         (WanDiT& m, torch::Device dev, c10::ScalarType ldt, const Weights* host_w) {
             m = WanDiT();
+            m->set_host_src(host_w);   // read RAM, not the mmap
             {
                 ComponentLoadScope load_scope(StageKind::LOAD_DIT,
                                               stage_model_or("Wan-DiT"));

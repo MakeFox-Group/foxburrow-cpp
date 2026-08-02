@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/weights.hpp"
+
 // foxburrow::UmT5Encoder — the umT5-XXL TEXT ENCODER (encoder stack only,
 // no decoder, no cross-attention). This is the text conditioner for Wan 2.2
 // video generation.
@@ -295,6 +297,12 @@ TORCH_MODULE(T5Stack);
 
 // ---------- umT5 encoder (top level) ----------
 struct UmT5EncoderImpl : torch::nn::Module {
+    // HOST MASTER at file dtype. When set, load() reads RAM instead of the mmap:
+    // Wan does a full resident load rather than block-streaming, so without this
+    // every reload re-reads multi-GiB weights from DISK.
+    const foxburrow::Weights* host_src_ = nullptr;
+    void set_host_src(const foxburrow::Weights* w) { host_src_ = w; }
+
     explicit UmT5EncoderImpl(const UmT5Config& cfg = UmT5Config{});
 
     // ids:  [B, L] int64 token ids (SentencePiece; </s>=1 appended, 0-padded).

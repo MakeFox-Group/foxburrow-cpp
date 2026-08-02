@@ -546,6 +546,24 @@ LtxTextEncoder& LtxPipeline::load_text() {
                 m->load(*gf, *pf, dev, dt);
             },
             /*family=*/"ltx");
+        // NO HOST MASTER, and unlike the streamed families this one is not
+        // structurally impossible -- it is blocked on a fork that lives in the
+        // wrong place, which is worth stating precisely so it is not mistaken
+        // for either.
+        //
+        // LtxTextEncoder::load decides NVFP4-packed vs dequantised INSIDE the
+        // load, from the card: ~8.9 GiB packed on Blackwell against ~24.5 GiB
+        // dequantised on Ada. That is a 2.76x difference that flips feasibility,
+        // so the two are not the same bytes and a master captured on one arch is
+        // wrong for the other -- and ContentKey carries no architecture.
+        //
+        // The fix is the same shape as Anima's DiT: split load() into an
+        // arch-neutral fill and an arch-dependent FinishFn, then master the
+        // neutral half. That is real work inside the LTX module, on a path this
+        // box cannot run (>12 GiB) and that is user-tested only. This plan's own
+        // record of the LTX active sets is what argues against doing it blind:
+        // the previous "obviously right" LTX fix was inert for months because it
+        // was written without a card that could execute it. Recorded, not guessed.
         text_ = loaded.model;
         text_token_ = loaded.token;
     }
@@ -719,6 +737,15 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // cleared -> silent permanent placement defer. The loader knows the real number,
         // so it publishes it here and the cache records max(measured, floor). Left 0 on
         // the STREAMING path, whose resident footprint really is just the head.
+        // NO HOST MASTER -- the strongest case of the three LTX components, and
+        // for a different reason than Gemma. This loader chooses RESIDENT vs
+        // STREAMING per card from live free VRAM (see below), so the module's
+        // shape is not a function of its content: the same file yields all-blocks
+        // -on-card here and a streaming head there, on the same daemon, minutes
+        // apart. A ContentKey cannot express that, and a master captured on one
+        // path would be restored onto the other. The streaming path also keeps a
+        // raw SafetensorsFile* alive for the copy's life, so there would be
+        // nothing to save.
         auto resident_floor = std::make_shared<std::size_t>(0);
         auto loaded = ltx_dit_cache().get(
             payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
@@ -828,7 +855,15 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
                 m = LtxLatentUpsampler();
                 m->load(*uf, dev, dt);
             },
-            /*family=*/"ltx");
+            /*family=*/"ltx",
+            /*min_bytes=*/nullptr,
+            // HOST MASTER. Fixed structure, plain full load, no quantisation and
+            // no streaming -- the same shape as the LTX VAE and both connectors,
+            // which already master. COMPILE-VERIFIED ONLY: LTX is user-tested
+            // (video is always i2v) and is not run from here.
+            /*builder=*/[](LtxLatentUpsampler& m, torch::Device, c10::ScalarType) {
+                m = LtxLatentUpsampler();
+            });
         ups_ = loaded.model;
         ups_token_ = loaded.token;
     }

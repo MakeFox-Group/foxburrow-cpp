@@ -1278,8 +1278,19 @@ public:
         : Model<VLMModel>(std::move(key)), root_(std::move(root)),
           name_(std::move(name)), is_qwen_(is_qwen) {}
 
-    // build_from_shards streams to the device and the shards close behind it,
-    // so the master owns identity and device copies, not host bytes.
+    // NO HOST MASTER, and this one cannot have one even in principle -- it is
+    // not a deferral.
+    //
+    // build_from_shards streams straight to the device and the shards close
+    // behind it, so there is never a host-side module to capture. Nor is the
+    // result a torch::nn::Module: VLMModel wraps a JoyCaption or a
+    // Qwen25VLCaptioner, so capture_module_to_host has no named_parameters to
+    // walk. The master owns identity and device copies; host bytes are genuinely
+    // zero rather than unaccounted, which is the distinction that matters now
+    // that the pool charges every other family for real.
+    //
+    // Qwen2.5-VL additionally quantises per-arch to fit, so it would need the
+    // FinishFn split on top of a host phase that does not exist.
     [[nodiscard]] std::size_t host_bytes() const noexcept override { return 0; }
 
 protected:

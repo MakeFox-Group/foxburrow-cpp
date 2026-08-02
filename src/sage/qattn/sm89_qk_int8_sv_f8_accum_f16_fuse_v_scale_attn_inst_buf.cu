@@ -1,3 +1,5 @@
+#include <ATen/cuda/CUDAContext.h>   // getCurrentCUDAStream — see the launch below
+
 #include "attn_cuda_sm89.h"
 #include "qk_int_sv_f8_cuda_sm89.cuh"
 torch::Tensor qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf(torch::Tensor query,
@@ -159,7 +161,14 @@ torch::Tensor qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf(torch::Tensor q
             dim3 grid(div_ceil(qo_len, CTA_Q), num_qo_heads, batch_size);
             dim3 block(32, (CTA_Q / WARP_Q) * (CTA_K / WARP_K));
 
-            kernel_func<<<grid, block, smem_max>>>(
+            // Current stream, NOT the legacy default one. A raw launch with no
+            // stream argument targets the default stream, which is only ordered
+            // against the surrounding torch ops when the caller's current stream
+            // IS the default. Under parallel_stages > 1 each lane draws a
+            // distinct NON-BLOCKING pool stream, so the attention kernel ran
+            // unordered against the quantisation that feeds it and the output it
+            // writes -- producing NaN, which surfaced as an all-black Anima frame.
+            kernel_func<<<grid, block, smem_max, at::cuda::getCurrentCUDAStream()>>>(
               query.data_ptr<int8_t>(), 
               key.data_ptr<int8_t>(),
               reinterpret_cast<int8_t*>(value.data_ptr()),

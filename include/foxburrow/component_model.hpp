@@ -284,6 +284,17 @@ public:
     // The ctor's src_pin_ protects only the FIRST loader's file, which is why
     // this went unnoticed — the hazard needs a re-materialise after an eviction
     // followed by another get() for the same key.
+    // builder_ and finish_ are deliberately NOT refreshed, and that is an
+    // invariant rather than an oversight: a ContentKey identifies CONTENT, so
+    // every get() for one key must describe the same module shape and the same
+    // per-card finishing work. The first one wins, and any later one that
+    // disagreed would be a bug in the caller, not something to hot-swap.
+    //
+    // This is what lets one store be shared by families that build different
+    // geometries -- qwen_module_cache() serves Anima's 0.6B, Z-Image's 4B and
+    // Flux2's 8B -- because a different encoder file is a different key and gets
+    // its own master with its own builder. Keying on anything coarser than file
+    // content would break it silently.
     void refresh_loader(const LoadFn& loader,
                         std::shared_ptr<std::size_t> min_bytes,
                         std::shared_ptr<const void>  src_pin) {

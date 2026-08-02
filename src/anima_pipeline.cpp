@@ -493,6 +493,17 @@ void AnimaPipeline::invalidate_loaded() {
 
 // ─────────────────────────── component loaders ──────────────────────────────
 
+// Qwen3-0.6B geometry, in ONE place. The loader and the host-master builder must
+// agree exactly -- a master restored into a differently-shaped module would fail
+// at load_into with a missing/unused report rather than silently, but the two
+// spellings would still be a latent drift. FULL resident load: the 0.6B encoder is
+// small, so no per-layer streaming like Z-Image's 4B.
+static Qwen3Model anima_qwen3_structure() {
+    return Qwen3Model(/*vocab=*/151936, /*hidden=*/1024, /*num_layers=*/28,
+                      /*num_heads=*/16, /*num_kv=*/8, /*head_dim=*/128,
+                      /*intermediate=*/3072, /*rope_theta=*/1000000.0, /*max_pos=*/40960);
+}
+
 Qwen3Model& AnimaPipeline::load_qwen() {
     if (!impl_->qwen_loaded) {
         if (!impl_->bundle.text_encoder) throw std::runtime_error("anima: no text_encoder in bundle");
@@ -507,16 +518,27 @@ Qwen3Model& AnimaPipeline::load_qwen() {
             stage_model_or("Anima-Qwen3"), /*evict_priority=*/1.0,
             impl_->bundle.text_encoder,   // src_pin (type-erased; lifetime only)
             [src = impl_->bundle.text_encoder](Qwen3Model& m, torch::Device dev, c10::ScalarType dt) {
-                // Qwen3-0.6B config; FULL resident load (the 0.6B encoder is small —
-                // no per-layer streaming like Z-Image's 4B).
-                m = Qwen3Model(/*vocab=*/151936, /*hidden=*/1024, /*num_layers=*/28,
-                               /*num_heads=*/16, /*num_kv=*/8, /*head_dim=*/128,
-                               /*intermediate=*/3072, /*rope_theta=*/1000000.0, /*max_pos=*/40960);
+                m = anima_qwen3_structure();
                 // LOAD_TEXT_ENCODER queue_stages row: the Qwen3 disk-read + H2D (cold miss only).
                 ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Anima-Qwen3"));
                 load_resident(*m, *src, "model.", dev, dt);
             },
-            /*family=*/"anima");
+            /*family=*/"anima",
+            /*min_bytes=*/nullptr,
+            // HOST MASTER. Anima's Qwen3-0.6B is a plain resident load with no
+            // quantisation and no in-place mutation, and its geometry is fixed
+            // constants rather than anything read from the file -- so the structure
+            // can be rebuilt without the file, which is the whole precondition for
+            // a master. No FinishFn: there is no per-card work to keep out of it.
+            //
+            // Note this store is SHARED with Z-Image (4B) and Flux2 (8B), which
+            // build different geometries. That is safe because the key is the
+            // file's content_tag: a different encoder is a different key and gets
+            // its own master with its own builder. It would NOT be safe to key on
+            // anything coarser.
+            /*builder=*/[](Qwen3Model& m, torch::Device, c10::ScalarType) {
+                m = anima_qwen3_structure();
+            });
         impl_->qwen        = loaded.model;
         impl_->qwen_token  = loaded.token;
         impl_->qwen_mu     = loaded.mu;    // shared-copy mutation guard (GPU-split)

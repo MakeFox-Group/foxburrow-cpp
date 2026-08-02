@@ -4,6 +4,7 @@
 #include "foxburrow/component_id.hpp"            // payload_hash_of / content_tag
 #include "foxburrow/component_model.hpp"         // ComponentStore (ledger-visible loads)
 #include "foxburrow/cost_model.hpp"              // vram_coeff::kWan*
+#include "foxburrow/fp8_native.hpp"              // has_fp8_tensorcores (sm_89+ gate)
 #include "foxburrow/image_io.hpp"                // decode_image_bytes / lanczos_resize_u8 (I2V)
 #include "foxburrow/runtime_tuning.hpp"          // INI [wan] fp8 toggle
 #include "foxburrow/stage_bus.hpp"               // stage_model_or / ComponentLoadScope
@@ -476,6 +477,23 @@ bool WanPipeline::fp8_enabled(const Geometry& g) const {
     // ~40% of its sampling speed to solve a problem the 5080 does not have.
     // Decide from the card's own budget instead, and let the INI override it
     // explicitly when an operator wants to force one way or the other.
+    // CAPABILITY BEATS INTENT, and it is checked BEFORE the mode switch so that
+    // even an explicit `on` cannot force it. quantize_blocks_to_fp8 rewrites 300
+    // block linears onto at::_scaled_mm, whose E4M3 tensor cores exist only on
+    // sm_89+; on anything older that is not a slow path, it is an unsupported
+    // operation. Every other family already gates this way (Anima checks
+    // has_fp8_tensorcores before quantize_fp8, and says the INI toggle is intent
+    // rather than capability) -- Wan was the one that decided purely on whether
+    // fp16 FITS, so a pre-Ada card short on VRAM would quantize and then fail in
+    // the GEMM. Returning false is the honest answer: the job then needs fp16 to
+    // fit, and if it does not, admission is the right place to refuse it.
+    if (!foxburrow::fp8::has_fp8_tensorcores(impl_->device)) {
+        spdlog::info("[wan] {} fp8=false — no fp8 tensor cores (sm_89+ required); "
+                     "fp16 weights are the only option this card can execute",
+                     impl_->device.str());
+        return false;
+    }
+
     switch (foxburrow::runtime_tuning().wan.fp8_mode) {
         case foxburrow::WanFp8Mode::Off: return false;
         case foxburrow::WanFp8Mode::On:  return true;
@@ -512,8 +530,7 @@ UmT5Encoder& WanPipeline::load_umt5() {
             impl_->bundle.text_encoder,
             [src = impl_->bundle.text_encoder](UmT5Encoder& m, torch::Device dev,
                                                c10::ScalarType dt) {
-                UmT5Config cfg;
-                m = UmT5Encoder(cfg);
+                m = UmT5Encoder(UmT5Config{});
                 ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER,
                                               stage_model_or("Wan-umT5"));
                 // bf16, NOT fp16: the native fp8 GEMM (at::_scaled_mm) emits
@@ -523,7 +540,21 @@ UmT5Encoder& WanPipeline::load_umt5() {
                 // dtype need not match the sampler's.
                 m->load(*src, dev, dt);
             },
-            /*family=*/"wan");
+            /*family=*/"wan",
+            /*min_bytes=*/nullptr,
+            // HOST MASTER. umT5 is a plain full-resident load: default UmT5Config
+            // geometry (nothing read from the file to shape it), no quantisation,
+            // no in-place mutation, no streaming. So the structure rebuilds without
+            // the file and the master is the post-math truth -- which matters here
+            // more than most, because umT5 is ~6.2 GiB and its re-read is the
+            // single largest cold cost in a Wan job.
+            //
+            // No FinishFn: nothing about this component is per-card. The dtype is
+            // pinned to bf16 at the call above for the reason in the loader, so
+            // there is no per-arch fork to keep out of the master either.
+            /*builder=*/[](UmT5Encoder& m, torch::Device, c10::ScalarType) {
+                m = UmT5Encoder(UmT5Config{});
+            });
         impl_->umt5       = loaded.model;
         impl_->umt5_token = loaded.token;
         impl_->umt5_ready = true;
@@ -563,7 +594,11 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
     auto loras = req.resolved_loras;
     auto loaded = wan_dit_cache().get(
         payload, impl_->device, dt, "wan_dit",
-        stage_model_or("Wan-DiT"), /*evict_priority=*/1.0,
+        stage_model_or("Wan-DiT"),
+        // A LoRA'd variant has an unbounded keyspace (one master per distinct
+        // stack), so it evicts ahead of the clean base it was derived from --
+        // the same 0.10 the plan gives sdxl-bakes, and now Anima's DiT.
+        /*evict_priority=*/sig.empty() ? 1.0 : 0.10,
         impl_->bundle.primary,
         [src = impl_->bundle.primary, fp8, loras]
         (WanDiT& m, torch::Device dev, c10::ScalarType ldt) {
@@ -591,7 +626,41 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
                 apply_wan_lora(*m, *file, scale, &lora_bytes);
             }
         },
-        /*family=*/"wan");
+        /*family=*/"wan",
+        /*min_bytes=*/nullptr,
+        // HOST MASTER -- but ONLY for the non-fp8 variant, and the asymmetry is
+        // forced by what quantisation does to the module, not by unfinished work.
+        //
+        // LinearImpl::quantize_to_fp8 writes weight_fp8 + weight_scale, which are
+        // PLAIN MEMBERS rather than registered parameters or buffers, and then
+        // set_data()s `weight` to an EMPTY tensor. capture_module_to_host iterates
+        // named_parameters/named_buffers and skips zero-numel entries -- so
+        // capturing a quantised DiT would silently produce a master holding
+        // NOTHING for all 300 block linears. It would look like a successful
+        // capture and charge no meaningful bytes.
+        //
+        // A builder cannot rebuild that shape either: the fp8 structure only
+        // exists as a consequence of quantising real weights, so there is nothing
+        // to restore INTO. Moving the quantise into a FinishFn does not rescue it
+        // either -- it would then run after the LoRA apply, inverting the order
+        // the loader documents (quantise first so the bf16 storage is released
+        // before the merge, and so the rank-64 factors stay out of the quantizer).
+        //
+        // The fp16 variant has none of that: dense bf16/fp16 weights throughout,
+        // and apply_wan_lora folds its deltas in place WITHOUT changing dtype or
+        // structure, so a post-LoRA capture is exact. The key already carries both
+        // `:fp8`/`:fp16` and the LoRA sig, so the two variants are distinct
+        // ContentKeys and an fp16 master can never be handed to an fp8 request.
+        //
+        // No FinishFn is needed on the fp16 path: nothing there is per-card.
+        // Wan's fp8 weights would in fact be arch-portable (a plain per-tensor
+        // E4M3 quantise with no per-arch calibration, unlike Anima's), so it is
+        // the STRUCTURE that blocks this, not architecture.
+        /*builder=*/fp8 ? ComponentStore<WanDiT>::BuildFn{}
+                        : ComponentStore<WanDiT>::BuildFn{
+                              [](WanDiT& m, torch::Device, c10::ScalarType) {
+                                  m = WanDiT();
+                              }});
     impl_->dit          = loaded.model;
     impl_->dit_token    = loaded.token;
     impl_->dit_lora_sig = sig;

@@ -465,6 +465,13 @@ struct ZImagePipeline::Impl {
         // ONE entry per real file. src_pin = the bundle's text_encoder SafetensorsFile
         // shared_ptr: the Qwen3StreamingSource below holds a RAW SafetensorsFile* into
         // it, so the pin MUST be that shared_ptr or the streaming source dangles.
+        //
+        // NO HOST MASTER -- structural, not unfinished. A block-streamed component
+        // cannot have one: `layers.*` are CPU-empty here and copied in per-forward,
+        // so a capture would snapshot whichever block was seated; and the streaming
+        // source keeps a raw SafetensorsFile* alive for the life of the device copy,
+        // so the mmap the master is meant to replace has to stay open anyway. See
+        // the fuller note at the Flux2 sibling.
         const int prefetch_depth = dit_prefetch_depth;
         const auto payload = payload_hash_of(
             content_tag(bundle.text_encoder->path()) + ":qwen");

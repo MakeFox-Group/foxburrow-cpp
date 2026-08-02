@@ -258,6 +258,21 @@ struct Flux2Pipeline::Impl {
         // below holds a RAW SafetensorsFile* into it, so the pin MUST be that
         // shared_ptr or the streaming source dangles. subkind "qwen3" matches the
         // Z-Image entry (the DiT residency credit reads a *dit subkind, not this).
+        //
+        // NO HOST MASTER, and this is structural rather than unfinished work.
+        // A BLOCK-STREAMED component cannot have one, for two independent reasons:
+        //
+        //   1. The module never holds all its weights at once. `layers.*` are
+        //      CPU-empty here and are copied in per-forward, so capture_module_to_host
+        //      would snapshot whichever block happened to be seated -- capturing a
+        //      mutated module, the exact hazard FinishFn exists to avoid.
+        //   2. The master is supposed to REPLACE the file, but a streaming source
+        //      holds a raw SafetensorsFile* for the life of the device copy. The
+        //      mmap has to stay open regardless, so a master would buy nothing and
+        //      would additionally charge the resident half's bytes twice.
+        //
+        // The streamed families therefore keep the LoadFn-every-time path on
+        // purpose. Do not add a builder here expecting a win.
         const int prefetch_depth = dit_prefetch_depth;
         const auto payload = payload_hash_of(
             content_tag(bundle.text_encoder->path()) + ":qwen");

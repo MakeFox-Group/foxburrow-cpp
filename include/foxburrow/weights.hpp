@@ -4,6 +4,7 @@
 #include "foxburrow/state_dict_loader.hpp"   // LoadStats
 
 #include <torch/torch.h>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -128,11 +129,34 @@ inline Weights capture_module_to_host(torch::nn::Module& m,
                                       std::string label,
                                       c10::ScalarType dt) {
     torch::NoGradGuard ng;
+    const std::string label_copy = label;
     Weights w(std::move(label), /*prefix=*/"", dt, /*home_node=*/-1);
+    // A DEFINED parameter with zero elements is the signature of a module whose
+    // weights have been moved somewhere this function cannot see. The concrete
+    // case is in-place fp8 quantisation: LinearImpl::quantize_to_fp8 stores
+    // weight_fp8 + weight_scale as PLAIN MEMBERS (neither parameters nor buffers)
+    // and set_data()s `weight` to an empty tensor. Capturing such a module yields
+    // a master that holds nothing for those layers while looking like a perfectly
+    // successful capture -- so the failure would surface much later, as a restored
+    // module full of missing weights.
+    //
+    // Counted and reported rather than thrown: a genuinely empty parameter is
+    // legal, and the callers that quantise deliberately withhold their BuildFn so
+    // they never reach here. This is the tripwire for the NEXT family that adds an
+    // in-place transform and does not realise it has to.
+    std::size_t stripped = 0;
     for (const auto& kv : m.named_parameters(/*recurse=*/true)) {
         const auto& t = kv.value();
-        if (!t.defined() || t.numel() == 0) continue;
+        if (!t.defined()) continue;
+        if (t.numel() == 0) { ++stripped; continue; }
         w.insert(kv.key(), t.detach().to(torch::kCPU).contiguous());
+    }
+    if (stripped) {
+        spdlog::warn("[weights] capture '{}': {} defined parameter(s) had zero "
+                     "elements and were NOT captured — if this module was "
+                     "quantised or otherwise transformed in place, its master is "
+                     "incomplete and it must not pass a BuildFn",
+                     label_copy, stripped);
     }
     for (const auto& kv : m.named_buffers(/*recurse=*/true)) {
         const auto& t = kv.value();

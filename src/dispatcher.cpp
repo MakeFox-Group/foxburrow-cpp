@@ -1035,7 +1035,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
         // Safe to destroy them HERE — we're on this worker's runner thread,
         // between stages, so nothing is using them. Never drop the checkpoint
         // we're about to use (its pipeline is still valid even though the file
-        // left the FileCache — the SdxlComponentOwner holds the loaded weights).
+        // left the FileCache — the SDXLPipeline holds the loaded weights).
         {
             std::set<std::string> drops;
             {
@@ -1058,7 +1058,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
         //
         // This map is keyed by checkpoint and only cleared on a FAMILY switch, so
         // a card cycling through SDXL checkpoints accumulates one pipeline PER
-        // MODEL, and each pipeline's SdxlComponentOwner strong-holds that model's
+        // MODEL, and each pipeline's SDXLPipeline strong-holds that model's
         // CLIP/UNet/VAE (use_count>1). The registry's stale-eviction then DECLINES
         // to free them ("freed 0.0 MiB") and the card fills until it OOMs.
         // Destroying a pipeline releases the strong refs so its components fall to
@@ -1091,7 +1091,7 @@ Pipeline* ensure_pipeline(WorkerT* w,
             std::vector<std::pair<std::chrono::steady_clock::time_point, std::string>> cold;
             for (auto& [stem, pipe] : w->sdxl_pipelines) {
                 if (stem == checkpoint_label) continue;
-                if (!pipe || pipe->manager().any_component_pinned()) continue;
+                if (!pipe || pipe->any_component_pinned()) continue;
                 auto it = w->sdxl_pipeline_last_used.find(stem);
                 cold.emplace_back(it != w->sdxl_pipeline_last_used.end()
                                       ? it->second
@@ -1123,9 +1123,9 @@ Pipeline* ensure_pipeline(WorkerT* w,
         auto sdit = w->sdxl_pipelines.find(checkpoint_label);
         if (sdit == w->sdxl_pipelines.end()) {
             auto p = std::make_unique<SDXLPipeline>(w->device, dtype, *bpe, nullptr);
-            p->manager().set_cudnn_workspace_bytes(cudnn_workspace_bytes);
-            p->manager().set_label(checkpoint_label);
-            p->manager().set_baked_evict_priority(baked_evict_priority);
+            p->set_cudnn_workspace_bytes(cudnn_workspace_bytes);
+            p->set_label(checkpoint_label);
+            p->set_baked_evict_priority(baked_evict_priority);
             if (aux_finder) p->set_aux_finder(std::move(aux_finder));
             // Cross-GPU VAE handoff: route via Dispatcher's smart picker
             // (prefers siblings with the VAE already cached, falls back to
@@ -1789,7 +1789,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         // Build (or hit cache for) the typed SDXLCheckpoint. Per user
         // directive, the cache key does NOT include `want_embedded_vae`
         // — first load fixes whether the embedded VAE is materialised;
-        // a later mismatch is handled inside SdxlComponentOwner.
+        // a later mismatch is handled inside SDXLPipeline.
         const auto target_dtype = config_.inference_dtype;
         const std::filesystem::path base_path = entry->path;
         // Clean (unbaked) checkpoint loader — used directly and as the bake source (shared helper so the
@@ -1802,7 +1802,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
             // denoise stage calls it — so bake + denoise co-locate naturally, with no host Weights bag and
             // no D2H/H2D round-trip). resolved_loras is KEPT so CLIP LoRAs still apply at-output in
             // encode_prompts_only (the content-shared text encoders are NOT baked in place); the pipeline
-            // skips the at-output UNet apply via SdxlComponentOwner::has_pending_bake() so the merged deltas
+            // skips the at-output UNet apply via SDXLPipeline::has_pending_bake() so the merged deltas
             // are never doubled.
             bundle.sdxl_ckpt          = std::static_pointer_cast<const SDXLCheckpoint>(
                 load_sdxl_checkpoint_pooled(base_path, /*bake_sig=*/"", clean_loader));

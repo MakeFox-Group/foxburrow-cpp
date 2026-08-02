@@ -54,7 +54,7 @@ namespace foxburrow {
 //     locally regardless of where it was decoded.
 // ---------------------------------------------------------------------------
 torch::Tensor sdxl_vae_decode_to_image(
-    SdxlComponentOwner& mgr,
+    SDXLPipeline& mgr,
     const torch::Tensor& x_latent,
     int tile_size,
     int tile_overlap,
@@ -409,7 +409,7 @@ torch::Tensor sdxl_vae_decode_to_image(
 //     caller's UpscalerAuxFinder picked (aux_dev may be {} = local).
 //   • Per-card activation budget (local: mgr.available_for_activations,
 //     aux: cudaMemGetInfo × 0.85 — we don't manage the aux card's
-//     SdxlComponentOwner from here).
+//     SDXLPipeline from here).
 //   • Upscaler resolution via global_upscaler_cache().get_slot — slot
 //     ownership keeps the RRDBNet weights warm across calls; tiling
 //     rules come from the model's own properties.
@@ -426,7 +426,7 @@ torch::Tensor sdxl_vae_decode_to_image(
 //     a different device than the one used in the eviction calc.
 // ---------------------------------------------------------------------------
 EsrganResult sdxl_esrgan_upscale(
-    SdxlComponentOwner& mgr,
+    SDXLPipeline& mgr,
     const torch::Tensor& img01,
     const std::string& upscaler_name,
     int tile_batch,
@@ -533,7 +533,7 @@ torch::Tensor sdxl_bicubic_to_target(
 // tiled encode + the kSDXLScalingFactor scale.
 // ---------------------------------------------------------------------------
 torch::Tensor sdxl_vae_encode_to_latent(
-    SdxlComponentOwner& mgr,
+    SDXLPipeline& mgr,
     const torch::Tensor& img01,
     torch::Device encode_dev,
     torch::Dtype out_dtype,

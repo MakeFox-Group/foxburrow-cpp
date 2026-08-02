@@ -182,7 +182,7 @@ namespace {
 // future StagePeakMeter using CUDACachingAllocator peak-stats could capture
 // the UNet mid-loop peak too; not needed for the never-OOM contract.)
 
-std::size_t sdxl_unet_activation_reservation(SdxlComponentOwner& mgr,
+std::size_t sdxl_unet_activation_reservation(SDXLPipeline& mgr,
                                              int width, int height,
                                              int batch, bool hires) {
     const std::size_t seed = cost_formulas::sdxl_unet_activation_bytes(
@@ -193,7 +193,7 @@ std::size_t sdxl_unet_activation_reservation(SdxlComponentOwner& mgr,
                               mgr.real_size_for(ComponentKind::UNet)).transient_bytes;
 }
 
-std::size_t sdxl_clip_activation_reservation(SdxlComponentOwner& mgr, int batch) {
+std::size_t sdxl_clip_activation_reservation(SDXLPipeline& mgr, int batch) {
     // Conservative seq seed (77×8 ≈ 8 chunks) covers typical prompts; the
     // measured max ratchets above it for longer prompts after first run. The
     // formula sums CLIP-L + CLIP-G (both encoders run) and over-counts layers
@@ -408,7 +408,7 @@ struct SdxlPreEncodedIn {
     bool valid() const { return pos_sequence.defined() && neg_sequence.defined(); }
 };
 
-static GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr,
+static GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr,
                                          const ClipBPE& bpe,
                                          const AuxDeviceFinder& aux_finder,
                                          const VAEAuxFinder& vae_aux_finder,
@@ -423,7 +423,7 @@ static GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr,
 }  // anonymous namespace
 
 namespace {
-GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
+GeneratedImage sdxl_generate_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                                   const AuxDeviceFinder& aux_finder,
                                   const VAEAuxFinder& vae_aux_finder,
                                   const UpscalerAuxFinder& upscaler_aux_finder,
@@ -688,7 +688,7 @@ GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
                 clip_g_access.mark_applied();
             }
             const std::size_t after = allocated_bytes_on(device);
-            mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Clip,
+            mgr.register_lora_residency(SDXLPipeline::LoraSlot::Clip,
                                         after > before ? after - before : 0,
                                         &vram_hold);
             if (!req.resolved_loras.empty()) {
@@ -1357,11 +1357,11 @@ GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
                 apply_lora(*unet, *lfile, "lora_unet_", lscale);
             }
             const std::size_t after = allocated_bytes_on(device);
-            mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Unet,
+            mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet,
                                         after > before ? after - before : 0,
                                         &vram_hold);
         } else {
-            mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Unet, 0,
+            mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet, 0,
                                         &vram_hold);
         }
         unet_access.mark_applied();
@@ -2104,7 +2104,7 @@ GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
                     }
                 }
                 const std::size_t after = allocated_bytes_on(device);
-                mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Unet,
+                mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet,
                                             after > before ? after - before : 0,
                                             &vram_hold);
                 unet_access.mark_applied();
@@ -2195,7 +2195,7 @@ GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
     // Phase-split exit: when the caller wants to ship x_final cross-GPU
     // and run the VAE decode on a different card (SdxlVaeDecodeFinalStage),
     // bail out HERE with the post-denoise latent + dims. Caller invokes
-    // sdxl_vae_decode_to_image itself on its own SdxlComponentOwner.
+    // sdxl_vae_decode_to_image itself on its own SDXLPipeline.
     if (split_out && split_out->skip_decode) {
         split_out->x_final = x_final.detach().cpu();
         split_out->width   = out_width;
@@ -2273,7 +2273,7 @@ GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
 // All members of `reqs` are processed in one UNet+VAE pass (B = reqs.size()),
 // with per-sample seeds, prompts, negative prompts, and CFG scales.
 std::vector<GeneratedImage>
-sdxl_generate_batch_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
+sdxl_generate_batch_impl(SDXLPipeline& mgr, const ClipBPE& bpe,
                          const AuxDeviceFinder& aux_finder,
                          const VAEAuxFinder& vae_aux_finder,
                          const UpscalerAuxFinder& upscaler_aux_finder,
@@ -2379,7 +2379,7 @@ sdxl_generate_batch_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
     {
         const std::size_t after = allocated_bytes_on(device);
         mgr.register_lora_residency(
-            SdxlComponentOwner::LoraSlot::Clip,
+            SDXLPipeline::LoraSlot::Clip,
             after > lora_alloc_before ? after - lora_alloc_before : 0,
             &vram_hold);
     }
@@ -2543,7 +2543,7 @@ sdxl_generate_batch_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
             }
         }
         const std::size_t after = allocated_bytes_on(device);
-        mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Unet,
+        mgr.register_lora_residency(SDXLPipeline::LoraSlot::Unet,
                                     after > before ? after - before : 0,
                                     &vram_hold);
         batch_unet_access.mark_applied();
@@ -2695,11 +2695,11 @@ sdxl_generate_batch_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
 // ---------- SDXLPipeline class ----------
 
 // `registry` is accepted and ignored: the ledger is owned by the card now, and
-// SdxlComponentOwner resolves it through Gpus. Kept in the signature only until
+// SDXLPipeline resolves it through Gpus. Kept in the signature only until
 // the call sites drop it in the same sweep that deletes GpuLedger.
 SDXLPipeline::SDXLPipeline(torch::Device device, c10::ScalarType inference_dtype,
                            const ClipBPE& bpe, GpuLedger* /*registry*/)
-    : mgr_(device, inference_dtype), bpe_(bpe) {}
+    : device_(device), inference_dtype_(inference_dtype), bpe_(bpe) {}
 
 void SDXLPipeline::set_bundle(Bundle bundle) {
     // SDXL now receives a fully-parsed `SDXLCheckpoint` in
@@ -2712,31 +2712,31 @@ void SDXLPipeline::set_bundle(Bundle bundle) {
             "SDXLPipeline::set_bundle: missing sdxl_ckpt (dispatcher must "
             "populate bundle.sdxl_ckpt via sdxl_checkpoint_cache().get_or_load)");
     }
-    mgr_.set_sdxl_checkpoint(std::move(bundle.sdxl_ckpt));
+    (*this).set_sdxl_checkpoint(std::move(bundle.sdxl_ckpt));
     // GPU-RESIDENT bake: hand the LoRA stack + sig to the CM so get_unet merges it W+=Δ into the resident
     // UNet on the denoise card (order matters: set AFTER set_sdxl_checkpoint, which may have kept the
     // resident unet_ when rebinding the same clean checkpoint — get_unet then compares this sig against
     // what's currently baked in and reloads+rebakes only on a mismatch). Empty for clean / cpu-baked jobs.
-    mgr_.set_pending_bake(std::move(bundle.pending_bake_stack), std::move(bundle.pending_bake_sig));
+    (*this).set_pending_bake(std::move(bundle.pending_bake_stack), std::move(bundle.pending_bake_sig));
     // bundle.vae is optional — null means "use the VAE embedded in the
     // checkpoint", non-null means a standalone VAE file (e.g.
     // sdxl-vae-fp16-fix) supplied by the dispatcher per request.
-    mgr_.set_vae_override(std::move(bundle.vae));
+    (*this).set_vae_override(std::move(bundle.vae));
 }
 
 // Per-request VAE compute-dtype override. Empty string → nullopt (use the
-// VAECache's configured default). Applied to the SdxlComponentOwner so the
+// VAECache's configured default). Applied to the SDXLPipeline so the
 // VAE get()/decode/encode paths pick it up.
 void SDXLPipeline::apply_vae_dtype(const GenerateParams& req) {
     std::optional<c10::ScalarType> dt;
     if (!req.vae_dtype.empty())
         dt = foxburrow::compute_dtype_from_string(req.vae_dtype, c10::kFloat);
-    mgr_.set_vae_dtype_override(dt);
+    (*this).set_vae_dtype_override(dt);
 }
 
 GeneratedImage SDXLPipeline::generate(const GenerateParams& req) {
     apply_vae_dtype(req);
-    return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+    return sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                               upscaler_aux_finder_, req);
 }
 
@@ -2748,7 +2748,7 @@ GeneratedImage SDXLPipeline::generate_base_only(const GenerateParams& req) {
     // request was a hires job.
     GenerateParams patched = req;
     patched.hires_upscale = 1.0f;
-    return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+    return sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                               upscaler_aux_finder_, patched);
 }
 
@@ -2786,7 +2786,7 @@ SDXLPipeline::generate_base_no_decode(const GenerateParams& req,
         pin.neg_pooled   = pre->neg_pooled;
         pin.neg_chunks   = pre->neg_chunks;
     }
-    (void)sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+    (void)sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                              upscaler_aux_finder_, patched,
                              /*resume_base_image=*/nullptr,
                              /*resume_image_pre_upscaled=*/false,
@@ -2814,11 +2814,11 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     if (detect_regional_keywords(req.positive_prompt)) {
         return out;   // fall back
     }
-    auto vram_hold = mgr_.ensure_vram_for_stage(
-        sdxl_clip_activation_reservation(mgr_, /*batch=*/1),
+    auto vram_hold = (*this).ensure_vram_for_stage(
+        sdxl_clip_activation_reservation((*this), /*batch=*/1),
         {ComponentKind::CLIP_L, ComponentKind::CLIP_G});
-    auto& clip_l = mgr_.get_clip_l();
-    auto& clip_g = mgr_.get_clip_g();
+    auto& clip_l = (*this).get_clip_l();
+    auto& clip_g = (*this).get_clip_g();
     // GPU-SPLIT GUARD. This is the COMMON text-encode path and it had no guard at
     // all -- only the regional/advanced-cond fallback did. The CLIP copies are
     // shared content-keyed masters and CLIP LoRA is always at-output, so this
@@ -2835,9 +2835,9 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     // would write through a shared_lock.
     const std::string clip_sig = req.resolved_loras.empty()
         ? std::string{} : canonical_stack_sig(req.loras);
-    LoraScope clip_l_access = mgr_.access_clip_l(clip_sig);
-    LoraScope clip_g_access = mgr_.access_clip_g(clip_sig);
-    const std::size_t lora_before = allocated_bytes_on(mgr_.device());
+    LoraScope clip_l_access = (*this).access_clip_l(clip_sig);
+    LoraScope clip_g_access = (*this).access_clip_g(clip_sig);
+    const std::size_t lora_before = allocated_bytes_on((*this).device());
     if (clip_l_access.needs_apply()) {
         foxburrow::clear_loras(*clip_l);  // apply exactly this request's set
         for (const auto& [lfile, lscale] : req.resolved_loras) {
@@ -2858,18 +2858,18 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
         clip_g_access.mark_applied();
     }
     {
-        const std::size_t after = allocated_bytes_on(mgr_.device());
-        mgr_.register_lora_residency(
-            SdxlComponentOwner::LoraSlot::Clip,
+        const std::size_t after = allocated_bytes_on((*this).device());
+        (*this).register_lora_residency(
+            SDXLPipeline::LoraSlot::Clip,
             after > lora_before ? after - lora_before : 0,
             &vram_hold);
     }
     torch::NoGradGuard no_grad;
     auto pos = encode_prompt(clip_l, clip_g, bpe_, req.positive_prompt,
-                             mgr_.device());
+                             (*this).device());
     auto neg = encode_prompt(clip_l, clip_g, bpe_, req.negative_prompt,
-                             mgr_.device());
-    align_chunk_counts(pos, neg, clip_l, clip_g, bpe_, mgr_.device());
+                             (*this).device());
+    align_chunk_counts(pos, neg, clip_l, clip_g, bpe_, (*this).device());
     out.pos_sequence = pos.sequence.detach().cpu();
     out.pos_pooled   = pos.pooled.detach().cpu();
     out.pos_chunks   = pos.num_chunks;
@@ -2886,7 +2886,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     // there's a deficit" silently meant "never evict", and the deficit turned
     // into a placement DEFER instead. The last use of clip_l/clip_g is
     // align_chunk_counts above, so this is the correct point to let go.
-    mgr_.release_clip_handles();
+    (*this).release_clip_handles();
 
     // Don't unconditionally unload CLIPs here. EXPECTATIONS §3 / §5(2)
     // says "Maximise model residency. Models stay loaded until something
@@ -2905,7 +2905,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
 
 // Phase-split other half: take the CPU-side latent + dims from the
 // upstream stage, run the VAE decode on THIS pipeline's GPU. The
-// `mgr_` here may be a different SdxlComponentOwner on a different
+// `(*this)` here may be a different SDXLPipeline on a different
 // device than the one that ran the denoise — the spec's "VAE card"
 // (EXPECTATIONS §5(4)).
 GeneratedImage
@@ -2923,7 +2923,7 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     // Keeping UNet+CLIPs resident here lets the scheduler's
     // residency_bonus co-locate subsequent same-checkpoint requests
     // (UNet+LoRA placement, EXPECTATIONS §5).
-    auto x_final = x_final_cpu.to(mgr_.device(), mgr_.inference_dtype());
+    auto x_final = x_final_cpu.to((*this).device(), (*this).inference_dtype());
     // Pass an EMPTY aux finder — the stage scheduler already placed
     // this stage on its chosen GPU based on eviction-aware scoring.
     // Letting sdxl_vae_decode_to_image's internal aux finder re-route
@@ -2932,7 +2932,7 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     // accumulated → aux picks the OTHER card thinking it's roomier,
     // even though that card's true free is lower than reported).
     auto img = sdxl_vae_decode_to_image(
-        mgr_, x_final,
+        (*this), x_final,
         req.vae_tile_size,
         req.vae_tile_overlap,
         req.vae_tile_batch,
@@ -2949,7 +2949,7 @@ SDXLPipeline::vae_decode_x_final(const torch::Tensor& x_final_cpu,
     // yield masked=inpaint + unmasked=original-enhanced; pasting the raw
     // (bilinear-upscaled) original back would un-enhance the unmasked region.
     if (req.hires_upscale <= 1.001f) {
-        InpaintPrep ip = prepare_inpaint(req, mgr_.device());
+        InpaintPrep ip = prepare_inpaint(req, (*this).device());
         if (ip.active && ip.orig_img.defined() && ip.overlay_mask.defined()) {
             namespace F = torch::nn::functional;
             const int64_t Hout = img_01.size(2), Wout = img_01.size(3);
@@ -2999,7 +2999,7 @@ GeneratedImage SDXLPipeline::generate_hires_from_image(const GeneratedImage& bas
         throw std::invalid_argument(
             "generate_hires_from_image called with hires_upscale <= 1");
     }
-    return sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+    return sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                               upscaler_aux_finder_, req, /*resume_base_image=*/&base);
 }
 
@@ -3019,8 +3019,8 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
         throw std::invalid_argument(
             "generate_hires_pre requires a pixel-space upscaler (req.hires_upscaler)");
     }
-    const auto device = mgr_.device();
-    const auto dtype  = mgr_.inference_dtype();
+    const auto device = (*this).device();
+    const auto dtype  = (*this).inference_dtype();
     // /64, matching the decomposer + hires denoise (latent must be /8 through
     // the UNet's 3 downsamples). Must agree with stage_decomposers.cpp's hw/hh
     // or the vae_encode_hires "resume image dimensions" check mismatches.
@@ -3047,7 +3047,7 @@ GeneratedImage SDXLPipeline::generate_hires_pre(const GeneratedImage& base,
     // the maximum available activations budget (we don't need to
     // preserve any SDXL components on this stage).
     auto esrgan = sdxl_esrgan_upscale(
-        mgr_, img01, req.hires_upscaler,
+        (*this), img01, req.hires_upscaler,
         req.upscale_tile_batch, /*aux_dev=*/std::nullopt,
         /*keep_components=*/{});
     auto up = std::move(esrgan.img_upscaled);
@@ -3081,7 +3081,7 @@ SDXLPipeline::hires_vae_encode_only(const GeneratedImage& upscaled,
     }
     SdxlSplitDecodeOut split;
     split.skip_after_hires_encode = true;
-    (void)sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+    (void)sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                              upscaler_aux_finder_, req,
                              /*resume_base_image=*/&upscaled,
                              /*resume_image_pre_upscaled=*/true,
@@ -3139,7 +3139,7 @@ SDXLPipeline::hires_denoise_only(const torch::Tensor& x_hr_cpu,
         pin.neg_pooled   = pre->neg_pooled;
         pin.neg_chunks   = pre->neg_chunks;
     }
-    (void)sdxl_generate_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+    (void)sdxl_generate_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                              upscaler_aux_finder_, req,
                              /*resume_base_image=*/&stub,
                              /*resume_image_pre_upscaled=*/true,
@@ -3174,7 +3174,7 @@ bool lora_stacks_match(const std::vector<LoraRequest>& a,
 std::vector<GeneratedImage>
 SDXLPipeline::generate_batch(const std::vector<GenerateParams>& reqs) {
     if (!reqs.empty()) apply_vae_dtype(reqs.front());  // batch shares dtype
-    return sdxl_generate_batch_impl(mgr_, bpe_, aux_finder_, vae_aux_finder_,
+    return sdxl_generate_batch_impl((*this), bpe_, aux_finder_, vae_aux_finder_,
                                      upscaler_aux_finder_, reqs);
 }
 

@@ -1,4 +1,4 @@
-#include "foxburrow/sdxl_component_owner.hpp"
+#include "foxburrow/sdxl_pipeline.hpp"
 #include "foxburrow/stage_bus.hpp"                // notify_component_load (loading <component> events)
 
 #include "foxburrow/broker.hpp"          // §7.6.4 bandwidth-ledger feed
@@ -90,18 +90,12 @@ std::size_t free_vram_on(torch::Device device) {
 
 }  // namespace
 
-SdxlComponentOwner::SdxlComponentOwner(torch::Device device,
-                                   c10::ScalarType inference_dtype)
-    : device_(device), inference_dtype_(inference_dtype)
-{
-    // No-op: nothing loads until first get_*().
-}
 
-Gpu& SdxlComponentOwner::card() const {
+Gpu& SDXLPipeline::card() const {
     return Gpus::instance().card(device_.index());
 }
 
-SdxlComponentOwner::~SdxlComponentOwner() {
+void SDXLPipeline::destroy_components() {
     // Close the cross-thread eviction-hook use-after-free: flip alive=false
     // under the guard FIRST (this also blocks until any hook already running
     // on another thread finishes, since the hook holds life_->m for its whole
@@ -121,15 +115,15 @@ SdxlComponentOwner::~SdxlComponentOwner() {
     try {
         invalidate_loaded();
     } catch (const std::exception& e) {
-        spdlog::error("~SdxlComponentOwner: invalidate_loaded threw (suppressed — a "
+        spdlog::error("~SDXLPipeline: invalidate_loaded threw (suppressed — a "
                       "destructor must not terminate the process): {}", e.what());
     } catch (...) {
-        spdlog::error("~SdxlComponentOwner: invalidate_loaded threw a non-std exception "
+        spdlog::error("~SDXLPipeline: invalidate_loaded threw a non-std exception "
                       "(suppressed)");
     }
 }
 
-void SdxlComponentOwner::set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoint> ckpt) {
+void SDXLPipeline::set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoint> ckpt) {
     if (sdxl_ckpt_ == ckpt) return;
     invalidate_loaded();
     sdxl_ckpt_ = std::move(ckpt);
@@ -144,7 +138,7 @@ void SdxlComponentOwner::set_sdxl_checkpoint(std::shared_ptr<const SDXLCheckpoin
     }
 }
 
-void SdxlComponentOwner::set_vae_override(std::shared_ptr<SafetensorsFile> vae) {
+void SDXLPipeline::set_vae_override(std::shared_ptr<SafetensorsFile> vae) {
     if (vae_override_ == vae) return;
     // VAE residency is the VAECache's concern; we just record which file
     // should be served next time get_vae() is called. If a previous load
@@ -156,11 +150,11 @@ void SdxlComponentOwner::set_vae_override(std::shared_ptr<SafetensorsFile> vae) 
     real_sizes_[static_cast<std::size_t>(ComponentKind::VAE)] = 0;
 }
 
-void SdxlComponentOwner::set_label(std::string label) {
+void SDXLPipeline::set_label(std::string label) {
     label_ = std::move(label);
 }
 
-bool SdxlComponentOwner::any_component_pinned() {
+bool SDXLPipeline::any_component_pinned() {
     auto p = [this](ledger::Token t) {
         return t != ledger::kInvalidToken && card().model_pinned(t);
     };
@@ -168,7 +162,7 @@ bool SdxlComponentOwner::any_component_pinned() {
         || p(tok_vae_)    || p(tok_lora_);
 }
 
-void SdxlComponentOwner::invalidate_loaded() {
+void SDXLPipeline::invalidate_components() {
     clear_loras_all();
     if (clip_l_loaded_) unload_clip_l();
     if (clip_g_loaded_) unload_clip_g();
@@ -186,7 +180,7 @@ void SdxlComponentOwner::invalidate_loaded() {
 // effective lifetime because their per-byte reuse probability is low).
 static constexpr double kLoraEvictPriority = 0.10;
 
-void SdxlComponentOwner::clear_loras_all() {
+void SDXLPipeline::clear_loras_all() {
     // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
     // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
     // lane's hard_teardown) and reads these exact fields — the holders, their
@@ -214,7 +208,7 @@ void SdxlComponentOwner::clear_loras_all() {
     lora_slot_bytes_[0] = lora_slot_bytes_[1] = 0;
 }
 
-void SdxlComponentOwner::register_lora_residency(LoraSlot slot, std::size_t bytes,
+void SDXLPipeline::register_lora_residency(LoraSlot slot, std::size_t bytes,
                                                VRAMReservation* hold) {
     // Guarded by life_->m like the other mutators — it writes lora_slot_bytes_
     // and tok_lora_, the SAME fields the at-output unload hook writes under that
@@ -262,7 +256,7 @@ void SdxlComponentOwner::register_lora_residency(LoraSlot slot, std::size_t byte
     // never mutated). Clears the token so a later clear_loras_all is a no-op.
     e.unload = [this, life = life_]() -> bool {
         std::lock_guard<std::mutex> lk(life->m);
-        if (!life->alive) return true;   // SdxlComponentOwner destroyed — no-op, not UAF
+        if (!life->alive) return true;   // SDXLPipeline destroyed — no-op, not UAF
         // Clear a component's factors and its applied-sig TOGETHER, or neither.
         //
         // Two things have to hold for a clear to be legitimate here:
@@ -346,7 +340,7 @@ void SdxlComponentOwner::register_lora_residency(LoraSlot slot, std::size_t byte
     if (hold) hold->hold_pin(tok_lora_);
 }
 
-// SdxlComponentOwner::register_load is DELETED — it was dead, and it did not
+// SDXLPipeline::register_load is DELETED — it was dead, and it did not
 // compile.
 //
 // It was the UNet's single-owner registration path. The UNet moved to a
@@ -372,10 +366,10 @@ namespace {
 // reservation covers the load; a true OOM propagates to the caller's recovery).
 }  // namespace
 
-CLIPLEncoder& SdxlComponentOwner::get_clip_l() {
+CLIPLEncoder& SDXLPipeline::get_clip_l() {
     if (!clip_l_loaded_) {
         if (!sdxl_ckpt_)
-            throw std::runtime_error("SdxlComponentOwner::get_clip_l: no SDXLCheckpoint bound");
+            throw std::runtime_error("SDXLPipeline::get_clip_l: no SDXLCheckpoint bound");
         std::string lbl = label_;
         double evp = 1.0;
         if (!sdxl_ckpt_->baked_lora_sig.empty()) {
@@ -409,10 +403,10 @@ CLIPLEncoder& SdxlComponentOwner::get_clip_l() {
     return clip_l_;
 }
 
-CLIPGEncoder& SdxlComponentOwner::get_clip_g() {
+CLIPGEncoder& SDXLPipeline::get_clip_g() {
     if (!clip_g_loaded_) {
         if (!sdxl_ckpt_)
-            throw std::runtime_error("SdxlComponentOwner::get_clip_g: no SDXLCheckpoint bound");
+            throw std::runtime_error("SDXLPipeline::get_clip_g: no SDXLCheckpoint bound");
         std::string lbl = label_;
         double evp = 1.0;
         if (!sdxl_ckpt_->baked_lora_sig.empty()) {
@@ -440,7 +434,7 @@ CLIPGEncoder& SdxlComponentOwner::get_clip_g() {
     return clip_g_;
 }
 
-SDXLUNet& SdxlComponentOwner::get_unet() {
+SDXLUNet& SDXLPipeline::get_unet() {
     // GPU-RESIDENT bake: if the stack pending for this request differs from what is currently merged into
     // the resident unet_ (a different LoRA set, or clean vs baked), the resident weights are dirty for this
     // job — drop them so the block below reloads the CLEAN UNet and re-bakes. A matching sig reuses the
@@ -462,7 +456,7 @@ SDXLUNet& SdxlComponentOwner::get_unet() {
             evp = baked_evict_priority_;   // <1.0 → baked variants evict first
         }
         if (!sdxl_ckpt_)
-            throw std::runtime_error("SdxlComponentOwner::get_unet: no SDXLCheckpoint bound");
+            throw std::runtime_error("SDXLPipeline::get_unet: no SDXLCheckpoint bound");
         // One master per (base weights, WHOLE stack). The clean UNet and every
         // distinct stack coexist and evict independently, so returning to a stack
         // that is still resident costs nothing.
@@ -487,7 +481,7 @@ SDXLUNet& SdxlComponentOwner::get_unet() {
         tok_unet_       = copy.token();
         // Cache the SHARED copy's mutation guard: with parallel_stages > 1 both
         // lanes on this card hold this same UNet, and at-output LoRA writes into
-        // it. See SdxlComponentOwner::lock_unet_for_lora.
+        // it. See SDXLPipeline::lock_unet_for_lora.
         unet_mu_        = copy.mutation_mu_ptr();
         unet_sig_       = copy.applied_lora_sig_ptr();
         unet_baked_sig_ = pending_bake_sig_;
@@ -504,19 +498,19 @@ SDXLUNet& SdxlComponentOwner::get_unet() {
 // Null handles (component not loaded) yield a scope that locks nothing: there
 // is no shared copy to protect yet, and the load itself is already single-
 // flighted by Model::on()'s per-card latch.
-LoraScope SdxlComponentOwner::access_unet(const std::string& want_sig) {
+LoraScope SDXLPipeline::access_unet(const std::string& want_sig) {
     return LoraScope(unet_mu_, unet_sig_, want_sig);
 }
 
-LoraScope SdxlComponentOwner::access_clip_l(const std::string& want_sig) {
+LoraScope SDXLPipeline::access_clip_l(const std::string& want_sig) {
     return LoraScope(clip_l_mu_, clip_l_sig_, want_sig);
 }
 
-LoraScope SdxlComponentOwner::access_clip_g(const std::string& want_sig) {
+LoraScope SDXLPipeline::access_clip_g(const std::string& want_sig) {
     return LoraScope(clip_g_mu_, clip_g_sig_, want_sig);
 }
 
-AutoencoderKL SdxlComponentOwner::get_vae() {
+AutoencoderKL SDXLPipeline::get_vae() {
     // Delegated to the global VAECache. Two flavors share the same cache:
     //   override → keyed by SafetensorsFile*, qualifier=""
     //   embedded → keyed by &SDXLCheckpoint::vae (Weights*), qualifier="embedded"
@@ -536,7 +530,7 @@ AutoencoderKL SdxlComponentOwner::get_vae() {
             sdxl_ckpt_, device_, label_, vae_dtype_override_);
     } else {
         throw std::runtime_error(
-            "SdxlComponentOwner::get_vae: no override VAE and no embedded VAE "
+            "SDXLPipeline::get_vae: no override VAE and no embedded VAE "
             "on the bound SDXLCheckpoint (checkpoint cached with "
             "want_embedded_vae=false; ad-hoc embedded reload NYI)");
     }
@@ -546,7 +540,7 @@ AutoencoderKL SdxlComponentOwner::get_vae() {
 
 // LOCKING CONTRACT: this MUTATES the shared device copy (clear_loras below), so
 // the caller must already hold the UNet guard. Both live call sites are inside
-// sdxl_generate_impl, which takes SdxlComponentOwner::access_unet() for the whole
+// sdxl_generate_impl, which takes SDXLPipeline::access_unet() for the whole
 // generate — so taking the guard here would self-deadlock (std::shared_mutex is
 // not recursive), not add safety.
 //
@@ -557,7 +551,7 @@ AutoencoderKL SdxlComponentOwner::get_vae() {
 // stop-the-world event on that card, but it is a real gap if GPU-split is
 // enabled. Closing it needs the OOM path to escalate the guard, which cannot be
 // done while the impl holds it.
-void SdxlComponentOwner::release_unet_handle() {
+void SDXLPipeline::release_unet_handle() {
     // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
     // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
     // lane's hard_teardown) and reads these exact fields — the holders, their
@@ -594,7 +588,7 @@ void SdxlComponentOwner::release_unet_handle() {
     // sig records which variant this manager last resolved.
 }
 
-void SdxlComponentOwner::release_clip_handles() {
+void SDXLPipeline::release_clip_handles() {
     // Guarded by life_->m, the SAME mutex the at-output LoRA unload hook takes.
     // That hook runs from a FOREIGN evictor (a cross-GPU reserve_aux, a peer
     // lane's hard_teardown) and reads these exact fields — the holders, their
@@ -639,7 +633,7 @@ void SdxlComponentOwner::release_clip_handles() {
     clip_g_loaded_ = false;
 }
 
-void SdxlComponentOwner::unload_clip_l() {
+void SDXLPipeline::unload_clip_l() {
     if (!clip_l_loaded_) return;
     // CLIP is content-shared (ComponentModuleCache). Release THIS pipeline's handle,
     // then ask the cache to drop the payload-keyed entry — its unload hook rechecks
@@ -652,7 +646,7 @@ void SdxlComponentOwner::unload_clip_l() {
     tok_clip_l_    = ledger::kInvalidToken;
     if (tok) card().unload_model(tok);
 }
-void SdxlComponentOwner::unload_clip_g() {
+void SDXLPipeline::unload_clip_g() {
     if (!clip_g_loaded_) return;
     const auto tok = tok_clip_g_;
     clip_g_        = CLIPGEncoder(nullptr);
@@ -660,7 +654,7 @@ void SdxlComponentOwner::unload_clip_g() {
     tok_clip_g_    = ledger::kInvalidToken;
     if (tok) card().unload_model(tok);
 }
-void SdxlComponentOwner::unload_unet() {
+void SDXLPipeline::unload_unet() {
     if (!unet_loaded_ && !tok_unet_) return;
     // RELEASE THIS MANAGER'S HANDLE FIRST, exactly as unload_clip_l does.
     //
@@ -684,7 +678,7 @@ void SdxlComponentOwner::unload_unet() {
     unet_baked_sig_.clear();
     if (tok) card().unload_model(tok);
 }
-void SdxlComponentOwner::unload_vae() {
+void SDXLPipeline::unload_vae() {
     // The CM's VAE is owned by the global VAECache. Ask it to drop the
     // entry — that releases the cache's ref so the module destructs,
     // freeing GPU memory. Identity matches the get/get_embedded keying:
@@ -698,13 +692,13 @@ void SdxlComponentOwner::unload_vae() {
     tok_vae_ = ledger::kInvalidToken;
 }
 
-std::size_t SdxlComponentOwner::free_vram() const {
+std::size_t SDXLPipeline::free_vram() const {
     return free_vram_on(device_);
 }
 
 // Free-function: walk a SafetensorsFile and sum tensor bytes for the
 // component, applying target-dtype conversion. Shared by
-// SdxlComponentOwner::real_size_for and stage-builder predictions.
+// SDXLPipeline::real_size_for and stage-builder predictions.
 std::size_t sdxl_component_bytes_on_device(
     const SafetensorsFile& file,
     ComponentKind kind,
@@ -729,7 +723,7 @@ std::size_t sdxl_component_bytes_on_device(
     return total;
 }
 
-std::size_t SdxlComponentOwner::real_size_for(ComponentKind k) {
+std::size_t SDXLPipeline::real_size_for(ComponentKind k) {
     auto& cached = real_sizes_[static_cast<int>(k)];
     if (cached > 0) return cached;
 
@@ -759,14 +753,14 @@ std::size_t SdxlComponentOwner::real_size_for(ComponentKind k) {
     return cached;
 }
 
-AdmissionResult SdxlComponentOwner::ensure_vram_for_stage_adm(
+AdmissionResult SDXLPipeline::ensure_vram_for_stage_adm(
     std::size_t activation_bytes, const std::set<ComponentKind>& keep,
     bool last_resort, unsigned defer_count)
 {
     if (!device_.is_cuda()) return {AdmissionStatus::Admitted, {}, 0};
 
     // Re-sync a STALE tok_vae_ before anything below reads it. Unlike CLIP/UNet, this
-    // SdxlComponentOwner holds NO strong ref to its VAE — get_vae() returns by value and the
+    // SDXLPipeline holds NO strong ref to its VAE — get_vae() returns by value and the
     // global VAECache owns the module, shared N:1 across managers. So the cache's LRU can
     // evict this CM's VAE between stages while tok_vae_ still names the erased entry. Every
     // consumer below then reads that ghost as "resident": bytes_if_unloaded adds 0 reload
@@ -906,7 +900,7 @@ AdmissionResult SdxlComponentOwner::ensure_vram_for_stage_adm(
                             unloaded_keep_bytes, last_resort, defer_count);
 }
 
-VRAMReservation SdxlComponentOwner::ensure_vram_for_stage(
+VRAMReservation SDXLPipeline::ensure_vram_for_stage(
     std::size_t activation_bytes, const std::set<ComponentKind>& keep)
 {
     // Legacy best-effort wrapper (last_resort=true ⇒ never Rejected/Deferred ⇒
@@ -916,7 +910,7 @@ VRAMReservation SdxlComponentOwner::ensure_vram_for_stage(
                                      /*defer_count=*/0).reservation;
 }
 
-std::size_t SdxlComponentOwner::available_for_activations(
+std::size_t SDXLPipeline::available_for_activations(
     const std::set<ComponentKind>& keep)
 {
     if (!device_.is_cuda()) return SIZE_MAX;
@@ -953,5 +947,12 @@ std::size_t SdxlComponentOwner::available_for_activations(
     if (budget <= reserved) return 0;
     return budget - reserved;
 }
+
+
+// SDXLPipeline's destructor. The dissolved class's ~SdxlComponentOwner did real
+// work -- it closes the cross-thread eviction-hook use-after-free -- so the
+// merge is only correct if that body still runs on teardown. It is now
+// destroy_components(), invoked here.
+SDXLPipeline::~SDXLPipeline() { destroy_components(); }
 
 }  // namespace foxburrow

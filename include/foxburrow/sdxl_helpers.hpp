@@ -55,7 +55,7 @@ namespace foxburrow {
 //                    faster but bigger activation peak.
 //   vae_aux_finder — optional placement callback. nullptr → always local.
 torch::Tensor sdxl_vae_decode_to_image(
-    SdxlComponentOwner& mgr,
+    SDXLPipeline& mgr,
     const torch::Tensor& x_latent,
     int tile_size,
     int tile_overlap,
@@ -87,7 +87,7 @@ struct EsrganResult {
     bool          ran_remote;       // true iff device != mgr.device()
 };
 EsrganResult sdxl_esrgan_upscale(
-    SdxlComponentOwner& mgr,
+    SDXLPipeline& mgr,
     const torch::Tensor& img01,
     const std::string& upscaler_name,
     int tile_batch,
@@ -135,7 +135,7 @@ torch::Tensor sdxl_bicubic_to_target(
 //              kSDXLScalingFactor (caller's contract). Lives on
 //              `encode_dev` so caller can transfer back if needed.
 torch::Tensor sdxl_vae_encode_to_latent(
-    SdxlComponentOwner& mgr,
+    SDXLPipeline& mgr,
     const torch::Tensor& img01,
     torch::Device encode_dev,
     torch::Dtype out_dtype,

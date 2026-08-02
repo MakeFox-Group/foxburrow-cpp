@@ -62,8 +62,9 @@ void copy_one(
     }
 
     auto stream = at::cuda::getCurrentCUDAStream(target_device.index());
-    const bool same_dtype =
-        safetensors_dtype_to_torch(entry->dtype) == dst.scalar_type();
+    // (`same_dtype` REMOVED — it was computed and never read. materialize_ready
+    //  always returns the destination dtype now, so the comparison could only
+    //  ever be true and the branch it once guarded is gone.)
 
 
     // Default path: the load source is ALWAYS our malloc'd, dest-dtype cache

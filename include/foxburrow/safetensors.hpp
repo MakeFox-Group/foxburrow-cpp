@@ -43,6 +43,19 @@ public:
     // All tensor keys in the file, in unspecified order.
     std::vector<std::string> keys() const;
 
+    // Header-only sum of every tensor whose key starts with `prefix`.
+    //
+    // For a BLOCK-STREAMED component this is what a FULL materialisation would
+    // cost, which is the number DeviceCopy::total_weight_bytes() exists to
+    // report -- a streamed DiT's resident bytes are its working set, so nothing
+    // else on the card can answer "could this ever be held outright".
+    //
+    // Reads the parsed header only: no tensor data is touched and nothing is
+    // materialised. EXACT AT FILE DTYPE -- a model stored fp8 and run bf16 needs
+    // more resident than this reports, so treat it as the file's own figure
+    // rather than a per-card prediction.
+    [[nodiscard]] std::size_t sum_bytes_with_prefix(std::string_view prefix) const;
+
     // Raw entry lookup (no torch::Tensor construction). nullopt if missing.
     std::optional<TensorEntry> get(std::string_view key) const;
 

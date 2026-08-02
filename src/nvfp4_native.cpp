@@ -60,7 +60,9 @@ at::Tensor pack_e2m1(const at::Tensor& x /* [M,K] fp32, already scaled */) {
     auto idx = torch::searchsorted(mid, mag.reshape({-1}).contiguous()).reshape(mag.sizes());
     auto code = (idx + sign).to(torch::kUInt8);        // [M,K] nibble values 0..15
 
-    const int64_t M = code.size(0), K = code.size(1);
+    // Only the column count is needed for the even/odd nibble split; the row
+    // count was read into an `M` that nothing used.
+    const int64_t K = code.size(1);
     auto even = code.narrow(1, 0, K).slice(1, 0, K, 2);   // columns 0,2,4,...
     auto odd  = code.narrow(1, 0, K).slice(1, 1, K, 2);   // columns 1,3,5,...
     // HIGH nibble = even column, LOW = odd, matching dequant_nvfp4_to_bf16.

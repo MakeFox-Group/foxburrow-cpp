@@ -78,12 +78,20 @@ public:
                    std::string family, std::string subkind, c10::ScalarType dtype,
                    double evict_priority, std::shared_ptr<const void> src_pin,
                    LoadFn loader, std::shared_ptr<std::size_t> min_bytes,
-                   BuildFn builder = {}, FinishFn finish = {})
+                   BuildFn builder = {}, FinishFn finish = {},
+                   std::size_t stream_total_bytes = 0)
         : Model<HolderT>(std::move(key)), payload_(payload), label_(std::move(label)),
           family_(std::move(family)), subkind_(std::move(subkind)), dtype_(dtype),
           evict_priority_(evict_priority), src_pin_(std::move(src_pin)),
           loader_(std::move(loader)), min_bytes_(std::move(min_bytes)),
-          builder_(std::move(builder)), finish_(std::move(finish)) {}
+          builder_(std::move(builder)), finish_(std::move(finish)),
+          stream_total_bytes_(stream_total_bytes) {}
+
+    // A component that BLOCK-STREAMS says so once, here, and every residency
+    // consumer can then tell its working set from its weight total.
+    [[nodiscard]] bool streamed() const noexcept override {
+        return stream_total_bytes_ > 0;
+    }
 
     // host_bytes() DELIBERATELY NOT OVERRIDDEN — it falls through to
     // Model<HolderT>'s default, which reports master_->bytes().
@@ -227,7 +235,14 @@ protected:
                      subkind_, device.str(), measured / (1024.0 * 1024.0),
                      payload_.digest.hex().substr(0, 12));
 
-        DeviceCopy copy(model, measured);
+        // STREAMED components declare what a FULL materialisation would cost, so
+        // bytes() stays the honest resident working set while total_weight_bytes()
+        // can still answer "could this card ever hold it outright". A family that
+        // passes 0 (the default) keeps Form::Full and today's behaviour exactly.
+        DeviceCopy copy(model, measured,
+                        stream_total_bytes_ ? DeviceCopy::Form::Streamed
+                                            : DeviceCopy::Form::Full,
+                        stream_total_bytes_);
         if (g.has_ledger()) {
             ledger::Entry re;
             re.family         = family_;
@@ -369,6 +384,10 @@ private:
     // lives in the loader.
     BuildFn                      builder_;
     FinishFn                     finish_;       // per-card, post-capture
+    // >0 ⇒ this component streams, and this is what a FULL materialisation
+    // would cost. 0 ⇒ fully resident (Form::Full), which is the default.
+    // Declared last to match the constructor's initialiser order.
+    std::size_t                  stream_total_bytes_ = 0;
     std::shared_ptr<const void>  pending_pin_;  // source for the NEXT materialise
     // Source held per resident copy, released by on_copy_dropped. Bounded by the
     // number of cards, not by uptime — which matters because the dispatcher
@@ -420,7 +439,13 @@ public:
                BuildFn builder = {},
                // Arch-dependent per-card work (fp8/nvfp4 quantisation). Runs
                // after the master is captured, so it never enters it.
-               FinishFn finish = {})
+               FinishFn finish = {},
+               // >0 ⇒ this component BLOCK-STREAMS, and this is what a full
+               // materialisation would cost. Marks the DeviceCopy Form::Streamed
+               // so bytes() stays the resident working set while
+               // total_weight_bytes() answers "could this card hold it outright".
+               // 0 (default) = fully resident, unchanged.
+               std::size_t stream_total_bytes = 0)
     {
         remember_slot(subkind);
         const ContentKey key = key_for(payload, dtype, subkind, family, label, src_pin.get());
@@ -438,7 +463,8 @@ public:
         auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
             return std::make_shared<ComponentModel<HolderT>>(
                 key, payload, label, family, subkind, dtype,
-                evict_priority, src_pin, loader, min_bytes, builder, finish);
+                evict_priority, src_pin, loader, min_bytes, builder, finish,
+                stream_total_bytes);
         });
         auto master = std::dynamic_pointer_cast<ComponentModel<HolderT>>(base);
         if (!master) {

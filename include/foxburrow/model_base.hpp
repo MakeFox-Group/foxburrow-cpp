@@ -217,6 +217,17 @@ public:
     // pageable, and there is no per-model pinned allocation at all.)
     [[nodiscard]] virtual std::size_t host_bytes() const noexcept = 0;
 
+    // Does this model BLOCK-STREAM its weights rather than hold them all
+    // resident? (LTX DiT, Wan, Flux2/Z-Image DiT + Qwen3.)
+    //
+    // Load-bearing for residency reasoning: a streamed model's DeviceCopy::bytes()
+    // is its WORKING SET, not its weight total, so anything asking "how much would
+    // dropping this free" or "could this card ever hold it outright" must know the
+    // difference. Default false -- a model that does not say it streams is treated
+    // as fully resident, which is the safe direction (it over-states what dropping
+    // it yields rather than under-stating what holding it costs).
+    [[nodiscard]] virtual bool streamed() const noexcept { return false; }
+
     // Enumerate the host ALLOCATIONS this master keeps alive, by identity, so a
     // pool can sum DISTINCT ones rather than trusting each entry's own view.
     //

@@ -97,6 +97,22 @@ std::shared_ptr<SafetensorsFile> SafetensorsFile::open(const std::filesystem::pa
     self->data_section_ = mmap_data_section;
 
     const auto t_after_header = std::chrono::steady_clock::now();
+    {   // Phase breakdown for the open. These four timestamps had lost their log
+        // line and sat unread (four -Wunused-but-set warnings that only surfaced
+        // when this TU was next recompiled). Restored rather than deleted: which
+        // phase dominates is the difference between a slow disk and a slow header
+        // parse on a multi-GiB file, and that is exactly what gets asked when a
+        // cold load is unexpectedly expensive.
+        using ms = std::chrono::duration<double, std::milli>;
+        spdlog::debug("safetensors[{}]: open={:.1f} ms mmap={:.1f} ms header={:.1f} ms "
+                      "(total {:.1f} ms, {:.1f} MiB)",
+                      self->debug_name_,
+                      ms(t_after_open   - t_start).count(),
+                      ms(t_after_mmap   - t_after_open).count(),
+                      ms(t_after_header - t_after_mmap).count(),
+                      ms(t_after_header - t_start).count(),
+                      self->map_size_ / (1024.0 * 1024.0));
+    }
 
     // The mmap is a TRANSIENT read source, not a cache. The model cache is the
     // LOADED, post-math tensors (materialize_ready -> our malloc, evicted only by
@@ -233,6 +249,14 @@ std::vector<std::string> SafetensorsFile::keys() const {
     out.reserve(index_.size());
     for (const auto& [k, _] : index_) out.push_back(k);
     return out;
+}
+
+std::size_t SafetensorsFile::sum_bytes_with_prefix(std::string_view prefix) const {
+    std::size_t n = 0;
+    for (const auto& [k, e] : index_)
+        if (k.size() >= prefix.size() && k.compare(0, prefix.size(), prefix) == 0)
+            n += e.bytes;
+    return n;
 }
 
 void SafetensorsFile::prefetch_data() {

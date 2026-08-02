@@ -537,7 +537,19 @@ struct ZImagePipeline::Impl {
                 ssrc.dtype = dt;
                 m->set_streaming_source(std::move(ssrc));
             },
-            /*family=*/"zimage");
+            /*family=*/"zimage",
+            /*min_bytes=*/nullptr, /*builder=*/{}, /*finish=*/{},
+            // BLOCK-STREAMED: mark the copy Form::Streamed and declare what a FULL
+            // materialisation would cost, so bytes() stays the honest resident
+            // working set (embeddings + final norm + prefetch window) while
+            // total_weight_bytes() can answer "could this card hold it outright".
+            // Measured from the file header -- no tensor data is read.
+            //
+            // The DiT beside this one streams too, but its streamed keys go
+            // through a `mapper` rather than a fixed prefix, so it has no
+            // one-string answer and is deliberately left Form::Full rather than
+            // given a guessed total.
+            /*stream_total_bytes=*/bundle.text_encoder->sum_bytes_with_prefix("model.layers."));
         qwen        = loaded.model;
         tok_qwen    = loaded.token;
         // Same reason the DiT keeps its guard: this Qwen3 copy is shared per

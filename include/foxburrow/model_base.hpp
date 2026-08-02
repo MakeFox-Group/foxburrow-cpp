@@ -20,6 +20,7 @@
 // Conflating them is what makes eviction guess.
 
 #include "foxburrow/content_key.hpp"
+#include "foxburrow/host_weights.hpp"   // §2 Model<Module>::master_
 #include "foxburrow/model_type.hpp"
 
 #include <atomic>
@@ -480,6 +481,22 @@ public:
 
     bool drop_copy_idx(int cuda_index) override { return drop_copy(cuda_index); }
 
+    // ---- Plan §2: the materialised host master ----
+    //
+    // `master()` is the read side (const, for a builder copying H2D);
+    // `fill_master()` is the write side, called by produce() while the pool's
+    // per-key single-flight latch is held, so exactly one thread fills it.
+    [[nodiscard]] const HostWeights& master() const noexcept { return master_; }
+    [[nodiscard]] HostWeights&       fill_master()  noexcept { return master_; }
+
+    // DEFAULT host accounting for every typed master: the bytes it actually
+    // holds. A subclass that has not yet been converted to fill master_ reports
+    // 0 through this without special-casing, and converting it is what turns its
+    // pool budget on -- there is no third place to keep the number in sync.
+    [[nodiscard]] std::size_t host_bytes() const noexcept override {
+        return master_.bytes();
+    }
+
     // Adopters of this card's copy, not counting the copy's own reference.
     //
     // The generic answer is the outer module pointer's refcount, which is right
@@ -627,6 +644,13 @@ private:
         loading_cv_.notify_all();
         return slot;
     }
+
+    // Plan §2: the MATERIALISED host copy of this component. Post-math, so a
+    // device materialisation from it is a straight H2D memcpy. The raw file is
+    // transient input to produce() and is closed once this is filled (§6), so
+    // this -- not an mmap, not the kernel page cache -- is what survives a
+    // device eviction and what [cache-N] size_gib budgets.
+    HostWeights master_;
 
     mutable std::mutex copies_mu_;
     std::unordered_map<int, DeviceCopy> copies_;

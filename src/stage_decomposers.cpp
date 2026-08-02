@@ -124,6 +124,32 @@ sdxl_keep_keys(const foxburrow::ModelRef& m, std::initializer_list<SdxlComp> com
     return out;
 }
 
+// KEEP-SET KEYS BY REFERENCE — "pin MY components", the question a keep set asks.
+//
+// sdxl_keep_keys() above answers it by CONTENT, which it can only do because the
+// dispatcher caches per-component payloads for SDXL alone. Every other family
+// computes its payloads inside the pipeline from content_tag(file), so a stage
+// has nothing to consult -- which is exactly why 39 of these bodies were empty
+// stubs and the keep_set -> tokens_for -> reserve chain was unjoinable.
+//
+// A key with no payload resolves through Gpu::key_matches_entry's REFERENCE arm
+// (family, subkind, label). That is the right predicate here: a stage is not
+// asking whether someone else's byte-identical copy would do, it is asking not
+// to have its own weights evicted mid-forward.
+inline std::vector<foxburrow::ContentKey>
+ref_keep_keys(const foxburrow::ModelRef& m,
+              std::initializer_list<foxburrow::ModelSubkind> sks)
+{
+    std::vector<foxburrow::ContentKey> out;
+    if (m.label.empty()) return out;      // unnamed stage -> nothing to pin
+    for (auto sk : sks) {
+        foxburrow::ContentKey k;
+        k.ref = foxburrow::ModelRef{m.family, sk, m.label};
+        out.push_back(k);                 // hash deliberately left invalid
+    }
+    return out;
+}
+
 foxburrow::SDXLPipeline*
 ensure_sdxl_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 {
@@ -1124,7 +1150,9 @@ public:
     // payload resolvable from disk the way sdxl_payloads_for() does it -- the
     // paths exist (ltx_gemma_path() and friends), so this is extendable, but it
     // is a separate landing per family and is NOT done by returning a guess.
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::ZImageQwen3});
+    }
     ZImageTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc,
                           ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
@@ -1183,7 +1211,9 @@ private:
 
 class ZImageDitSampleStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::ZImageS3Dit});
+    }
     ZImageDitSampleStage(JobId jid, OpTag op, SchedulingClass sc,
                          ModelRef m,
                          OutputRef text_hidden_ref,
@@ -1229,7 +1259,9 @@ private:
 
 class ZImageVaeDecodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::ZImageVae});
+    }
     ZImageVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc,
                          ModelRef m, OutputRef x_final_ref, int consumers,
                          int width, int height)
@@ -1357,7 +1389,9 @@ constexpr int kSlotF2ImageFp32  = 0;
 
 class Flux2TextEncodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::Flux2Qwen3});
+    }
     Flux2TextEncodeStage(JobId jid, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, "flux2_text_encode",
                 sc, std::move(m))
@@ -1414,7 +1448,9 @@ private:
 
 class Flux2DitSampleStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::Flux2Dit});
+    }
     Flux2DitSampleStage(JobId jid, SchedulingClass sc, ModelRef m,
                         OutputRef text_ref, OutputRef noise_ref,
                         int consumers, int width, int height)
@@ -1461,7 +1497,9 @@ private:
 
 class Flux2VaeDecodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::Flux2Vae});
+    }
     Flux2VaeDecodeStage(JobId jid, SchedulingClass sc, ModelRef m,
                         OutputRef lat_ref, int consumers,
                         int width, int height)
@@ -1592,7 +1630,9 @@ constexpr std::size_t kAnimaVaeBytes  =  600ull * kMiB;   // Qwen-Image VAE fp32
 
 class AnimaTextEncodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaQwen3});
+    }
     AnimaTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
@@ -1656,7 +1696,9 @@ private:
 
 class AnimaDitSampleStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaDit});
+    }
     AnimaDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                         OutputRef qh_pos, OutputRef qh_neg,
                         OutputRef t5_pos, OutputRef t5_neg,
@@ -1712,7 +1754,9 @@ private:
 
 class AnimaVaeDecodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaVae});
+    }
     AnimaVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                         OutputRef x_final, int consumers, int width, int height)
         : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
@@ -1775,7 +1819,9 @@ public:
 // DAG root — decodes req.init_image to pixels and runs in PARALLEL with text_encode.
 class AnimaEnhanceSourceStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaVae});
+    }
     AnimaEnhanceSourceStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
@@ -1831,7 +1877,9 @@ private:
 // sigma (stage_hires_encode). Sized by the hires pixels (fp32 encode activation).
 class AnimaHiresEncodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaVae});
+    }
     AnimaHiresEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                           OutputRef up_pix, int consumers, int hr_width, int hr_height)
         : Stage(jid, std::move(op), sc, std::move(m)), hr_w_(hr_width), hr_h_(hr_height)
@@ -1863,7 +1911,9 @@ private:
 // schedule from the mix's sigma_start).
 class AnimaDitSampleHiresStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaDit});
+    }
     AnimaDitSampleHiresStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                              OutputRef qh_pos, OutputRef qh_neg,
                              OutputRef t5_pos, OutputRef t5_neg,
@@ -1928,7 +1978,9 @@ private:
 // DAG root — runs in PARALLEL with text_encode. AnimaHiresLatentStage then interpolates z0.
 class AnimaEnhanceEncodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::AnimaVae});
+    }
     AnimaEnhanceEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
@@ -2213,7 +2265,9 @@ std::size_t wan_dit_activation_bytes(const foxburrow::WanPipeline::Geometry& g) 
 // a 480p 49-frame clip and a 720p 121-frame clip cost this stage the same.
 class WanTextEncodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::WanUmT5});
+    }
     WanTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
@@ -2241,7 +2295,9 @@ public:
 // resident, happily on a DIFFERENT card).
 class WanImageEncodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::WanVae});
+    }
     WanImageEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                         int consumers, int width, int height)
         : Stage(jid, std::move(op), sc, std::move(m)), width_(width), height_(height)
@@ -2303,7 +2359,9 @@ private:
 // scheduler's per-card ceiling is really gating on.
 class WanDitSampleStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::WanDit});
+    }
     WanDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                       OutputRef ctx_pos, OutputRef ctx_neg, OutputRef init_latent,
                       std::optional<OutputRef> cond_latent, int consumers,
@@ -2355,7 +2413,9 @@ private:
 // Streaming decode → the whole clip as [T,H,W,3] uint8 on the GPU.
 class WanVaeDecodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::WanVae});
+    }
     WanVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                       OutputRef latent, int consumers,
                       foxburrow::WanPipeline::Geometry geo)
@@ -2468,7 +2528,9 @@ ensure_ltx_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
 // Gemma 3 12B -> the 49-state aggregation -> [1,1024,4096].
 class LtxTextEncodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxGemma});
+    }
     LtxTextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
     {
@@ -2498,7 +2560,9 @@ public:
 // so it runs exactly once per job rather than once per step.
 class LtxConnectStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxConnector});
+    }
     LtxConnectStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                     OutputRef ctx, int consumers)
         : Stage(jid, std::move(op), sc, std::move(m))
@@ -2530,7 +2594,9 @@ public:
 // Gemma-resident (10.9), happily on a DIFFERENT card.
 class LtxImageEncodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxTae});
+    }
     LtxImageEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                         int consumers, foxburrow::LtxPipeline::Geometry geo)
         : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
@@ -2560,7 +2626,9 @@ private:
 // gating on.
 class LtxDitSampleStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxDit});
+    }
     LtxDitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                       OutputRef ctx, std::optional<OutputRef> cond, int consumers,
                       foxburrow::LtxPipeline::Geometry geo)
@@ -2604,7 +2672,9 @@ private:
 
 class LtxVaeDecodeStage : public Stage {
 public:
-    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::LtxTae});
+    }
     LtxVaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
                       OutputRef latent, int consumers,
                       foxburrow::LtxPipeline::Geometry geo)

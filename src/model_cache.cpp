@@ -49,8 +49,20 @@ std::shared_ptr<ModelBase> ModelPool::get(const ContentKey& k) const {
 // Entries number in the tens and host_bytes() is a load (Weights::bytes() is
 // computed once at finalize), so summing is cheap and cannot drift.
 std::size_t ModelPool::resident_bytes_locked_() const {
+    // Sum DISTINCT host allocations, not per-entry host_bytes(). Several entries
+    // can keep one allocation alive -- an SDXL checkpoint bag and the CLIP/UNet
+    // masters carved out of it -- and summing each entry's own view would charge
+    // those bytes once per holder. Deduping by pointer identity makes the total
+    // exactly the resident host RAM this pool is responsible for.
     std::size_t n = 0;
-    for (const auto& [k, e] : map_) { (void)k; if (e.model) n += e.model->host_bytes(); }
+    std::unordered_set<const void*> seen;
+    for (const auto& [k, e] : map_) {
+        (void)k;
+        if (!e.model) continue;
+        e.model->for_each_host_alloc([&](const void* p, std::size_t bytes) {
+            if (p && seen.insert(p).second) n += bytes;
+        });
+    }
     return n;
 }
 

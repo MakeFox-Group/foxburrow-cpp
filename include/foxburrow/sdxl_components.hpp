@@ -7,9 +7,11 @@
 // requesting checkpoint's label -- an SDXL finetune that ships a re-serialised
 // text encoder gets its own master, and the (rare) shared one is shared.
 //
-// The master here is a device-copy holder: the host-side weights live in the
-// SDXLCheckpoint that Cache<Checkpoint> owns, so host_bytes() is 0 and these
-// are not charged to a RAM pool.
+// These masters OWN their host slice (ModelBase::master_) and live in ModelPool
+// like every other family, so each charges its own bytes and can be evicted
+// independently. They used to be device-copy holders reporting host_bytes() == 0,
+// with the weights owned by an SDXLCheckpoint bag that could only be dropped
+// whole -- plan defect D2.
 
 #include <memory>
 #include <mutex>
@@ -78,29 +80,9 @@ public:
         double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
         const char* subkind);
 
-    void drop(const ContentKey& key);
 
-    // Erase masters that nothing is using and that hold no device copy.
-    //
-    // These stores only ever INSERT, and every master owns a
-    // shared_ptr<const SDXLCheckpoint> so it can re-materialise after eviction.
-    // That pin outlives the checkpoint pool's own accounting: evict_to_fit_
-    // debits host_bytes() and reports the RAM reclaimed while the immortal
-    // masters still reference the bag, so after cycling N checkpoints RSS is
-    // ~N x bag size while /caches shows the pool inside its budget. Distinct
-    // bake signatures multiply it and pin their whole LoRA file set too, on a
-    // keyspace this header itself calls unbounded.
-    //
-    // Called from the checkpoint pool's on_evict. The two conditions make it
-    // safe: use_count()==1 means only this store holds the master, and no
-    // resident copy means nothing on any card is serving from it — so it is
-    // pure host ballast. Anything in use is untouched, and a later request
-    // simply re-produces it.
-    std::size_t sweep_unreferenced();
-
-private:
-    std::mutex                                                                  mu_;
-    std::unordered_map<ContentKey, std::shared_ptr<ClipModel<Encoder>>, ContentKeyHash> models_;
+    // No map and no mutex: masters live in ModelPool now, under its budget,
+    // its LRU and its single-flight latch. This class is just the typed door.
 };
 
 ClipStore<CLIPLEncoder>& clip_l_store();
@@ -163,14 +145,8 @@ public:
         double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
         const UnetModel::BakeStack& bake_stack, const std::string& bake_sig);
 
-    // See ClipStore::sweep_unreferenced. A UnetModel pins the checkpoint bag AND
-    // every LoRA SafetensorsFile in its bake stack, so an immortal one here is
-    // the most expensive version of that leak.
-    std::size_t sweep_unreferenced();
 
-private:
-    std::mutex                                                            mu_;
-    std::unordered_map<ContentKey, std::shared_ptr<UnetModel>, ContentKeyHash> models_;
+    // No map and no mutex -- see ClipStore.
 };
 
 UnetStore& unet_store();
@@ -204,27 +180,22 @@ public:
     // Materialised bag: unet + clip_l + clip_g + optional vae. Deliberately not
     // the on-disk file size -- the safetensors file is closed before the
     // checkpoint publishes, so file bytes would budget memory nobody holds.
-    // FULL bytes, deliberately -- do NOT amortise this yet.
-    //
-    // Amortising is only honest when every other holder of a slice is ITSELF a
-    // pool entry charging its own share. The SDXL component masters are not:
-    // ClipStore and UnetStore are bespoke maps outside ModelPool, so they charge
-    // nothing to any budget. Splitting the bag's charge across them made the pool
-    // report ~1/3 of the real resident RAM -- measured at 2152 MiB per checkpoint
-    // against a true 6456 MiB -- which is strictly worse than the over-count it
-    // was trying to fix, because a budget that under-reports never evicts.
-    //
-    // So the bag remains the one entry accounting for these bytes, exactly as
-    // before the slice split. What the split changed is LIFETIME, not accounting:
-    // a live UnetModel now pins its ~4.9 GiB slice instead of the whole 6.45 GiB
-    // bag, and a live CLIP-L pins ~235 MiB instead of 6.45 GiB. ClipStore's
-    // sweep_unreferenced still runs on bag eviction to drop masters nothing is
-    // using, so an eviction still reclaims what it reports.
-    //
-    // Switch to pool_charge_bytes() in the same change that moves ClipStore and
-    // UnetStore into ModelPool -- not before, and not separately.
+    // The FULL bag -- what this checkpoint costs. Sharing is handled by the pool
+    // deduping ALLOCATIONS (for_each_host_alloc), not by each entry guessing its
+    // share, so this can stay the honest per-entry answer.
     [[nodiscard]] std::size_t host_bytes() const noexcept override {
         return ckpt_ ? ckpt_->bytes() : 0;
+    }
+
+    // The four slices, by identity. A CLIP or UNet master carved out of this bag
+    // reports the SAME pointer, so the pool counts those bytes exactly once no
+    // matter how many entries hold them.
+    void for_each_host_alloc(
+        const std::function<void(const void*, std::size_t)>& fn) const override {
+        auto* sd = dynamic_cast<const SDXLCheckpoint*>(ckpt_.get());
+        if (!sd) { if (ckpt_) fn(ckpt_.get(), ckpt_->bytes()); return; }
+        for (const auto* w : {&sd->unet, &sd->clip_l, &sd->clip_g, &sd->vae})
+            if (*w) fn(w->get(), (*w)->bytes());
     }
 
     [[nodiscard]] const std::shared_ptr<const Checkpoint>& checkpoint() const noexcept {

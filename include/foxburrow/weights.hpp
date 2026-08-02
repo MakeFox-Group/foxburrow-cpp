@@ -125,29 +125,6 @@ private:
 // the master cannot disagree with what that loader would build. The cost is one
 // D2H per cold load; the return is that every later materialise is an H2D from
 // RAM with no disk read, no header parse and no dtype conversion.
-// Host-RAM charge for a slice that MAY be shared by several pool entries.
-//
-// The pool bounds host RAM by summing host_bytes() over its entries, so a slice
-// referenced by N of them must not be counted N times. Splitting it N ways makes
-// the sum equal the real allocation no matter how the sharing is arranged, and
-// no entry has to know who the other holders are.
-//
-// The alternatives are both wrong in a way that matters: charging the full bytes
-// at every holder over-counts (the pool evicts while under its real budget), and
-// charging only a "sole owner" over-counts nothing but UNDER-counts to zero as
-// soon as two entries share -- so a shared slice would become invisible to the
-// budget entirely, which is how a pool ends up unbounded.
-//
-// SDXL is where this is live: an SDXL bag and the four component masters carved
-// out of it hold the same allocations. Everything else has use_count() == 1 and
-// is charged in full, unchanged.
-inline std::size_t amortised_host_bytes(const std::shared_ptr<const Weights>& w) noexcept {
-    if (!w) return 0;
-    const auto n = w.use_count();
-    if (n <= 1) return w->bytes();
-    return w->bytes() / static_cast<std::size_t>(n);
-}
-
 inline Weights capture_module_to_host(torch::nn::Module& m,
                                       std::string label,
                                       c10::ScalarType dt) {

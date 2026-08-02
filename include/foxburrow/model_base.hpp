@@ -217,6 +217,24 @@ public:
     // pageable, and there is no per-model pinned allocation at all.)
     [[nodiscard]] virtual std::size_t host_bytes() const noexcept = 0;
 
+    // Enumerate the host ALLOCATIONS this master keeps alive, by identity, so a
+    // pool can sum DISTINCT ones rather than trusting each entry's own view.
+    //
+    // Needed because two entries can share one allocation: an SDXL checkpoint bag
+    // and the CLIP/UNet masters carved out of it hold the same Weights. Summing
+    // host_bytes() would charge those bytes once per holder.
+    //
+    // An earlier attempt divided each slice by its use_count(). It read
+    // inconsistently within a single pass (a bag dividing by 3 beside a master
+    // dividing by 2) and under-reported the pool by ~2.4 GiB, which makes a
+    // budget evict LATE -- strictly worse than over-counting. Identity is exact;
+    // refcounts sampled without a lock are not.
+    //
+    // Default: report nothing, so a master with no host bytes (VLM, HostOnly
+    // without a bag) is correctly free.
+    virtual void for_each_host_alloc(
+        const std::function<void(const void*, std::size_t)>&) const {}
+
     // ---- Device residency ----
     virtual DeviceCopy& on(Gpu&)               = 0;   // materialise if absent
     // OWNING form of on(): the returned copy is taken under the model's own lock,
@@ -500,12 +518,26 @@ public:
     //
     // Weights::bytes() is computed once at finalize(), so this is a load, not a
     // walk -- it is called per admission decision.
-    // Amortised across everyone holding this slice, so a master carved out of an
-    // SDXL bag (which still references it) charges its share rather than the
-    // full allocation at each holder. Unshared masters -- every non-SDXL family --
-    // have use_count() == 1 and are charged in full, exactly as before.
     [[nodiscard]] std::size_t host_bytes() const noexcept override {
-        return amortised_host_bytes(master_);
+        return master_ ? master_->bytes() : 0;
+    }
+
+    // Enumerate the host ALLOCATIONS this master keeps alive, by identity.
+    //
+    // host_bytes() alone cannot bound a pool once two entries can share one
+    // allocation -- an SDXL bag and the component masters carved out of it hold
+    // the same Weights -- because summing it counts those bytes once per holder.
+    // The pool therefore sums DISTINCT pointers instead, which is exact by
+    // construction and needs no reference counting.
+    //
+    // An earlier attempt divided each slice's bytes by its use_count(). It read
+    // differently from different entries in the same pass (a bag dividing by 3
+    // beside a master dividing by 2) and under-reported the pool by ~2.4 GiB, so
+    // the budget would have evicted late. Identity is not approximate; refcounts
+    // sampled without a lock are.
+    void for_each_host_alloc(
+        const std::function<void(const void*, std::size_t)>& fn) const override {
+        if (master_) fn(master_.get(), master_->bytes());
     }
 
     // Adopters of this card's copy, not counting the copy's own reference.

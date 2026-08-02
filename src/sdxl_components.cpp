@@ -123,57 +123,40 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     return copy;
 }
 
+// ONE master store, for SDXL too. These used to be a private `models_` map
+// right here, outside ModelPool -- so the CLIP and UNet masters had no LRU and
+// NOTHING ever erased one, which is what made a bag-eviction sweep necessary in
+// the first place. Now they are ordinary pool entries under the same budget and
+// the same single-flight latch as every other family.
 template <class Encoder>
 std::shared_ptr<ClipModel<Encoder>> ClipStore<Encoder>::get_or_produce(
     const ContentKey& key, const std::string& label, c10::ScalarType dtype,
     double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
     const char* subkind)
 {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = models_.find(key);
-    if (it != models_.end()) return it->second;
-    auto m = std::make_shared<ClipModel<Encoder>>(key, label, dtype, evict_priority,
-                                                  ckpt, subkind);
-    models_.emplace(key, m);
+    auto& pool = ModelCache::system().pool_for(key.type());
+    auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
+        return std::make_shared<ClipModel<Encoder>>(key, label, dtype, evict_priority,
+                                                    ckpt, subkind);
+    });
+    auto m = std::dynamic_pointer_cast<ClipModel<Encoder>>(base);
+    if (!m) {
+        // CLIP-L and CLIP-G share this pool namespace with the UNet and the bag,
+        // so a key collision here is TYPE CONFUSION rather than a stale entry.
+        // The per-store maps made that structurally impossible; it becomes
+        // possible with the unification, so it gets a real check.
+        throw std::runtime_error("clip-store: key collision on " + key.describe() +
+                                 " -- a master of another component type already "
+                                 "owns this key");
+    }
     return m;
 }
 
-template <class Encoder>
-void ClipStore<Encoder>::drop(const ContentKey& key)
-{
-    std::lock_guard<std::mutex> lk(mu_);
-    models_.erase(key);
-}
-
-namespace {
-// True iff this master is pure HOST BALLAST: nobody outside the store holds it,
-// and it has no device copy on any card. Its only remaining cost is the pins it
-// carries (the checkpoint bag, and for a UNet every LoRA file in its bake stack).
-//
-// `store_refs` is how many references the store itself accounts for at the call
-// site — the map's own, plus any local the caller is holding to make this test.
-bool is_host_ballast(const std::shared_ptr<ModelBase>& m, long store_refs) {
-    if (!m || m.use_count() != store_refs) return false;   // still in use
-    if (!Gpus::initialised()) return true;
-    for (const Gpu* g : Gpus::instance().all())
-        if (g && m->resident_on(*g)) return false;
-    return true;
-}
-}  // namespace
-
-template <class Encoder>
-std::size_t ClipStore<Encoder>::sweep_unreferenced()
-{
-    std::lock_guard<std::mutex> lk(mu_);
-    std::size_t n = 0;
-    for (auto it = models_.begin(); it != models_.end(); ) {
-        // 2 = the map's reference + `base`.
-        std::shared_ptr<ModelBase> base = it->second;
-        if (is_host_ballast(base, 2)) { it = models_.erase(it); ++n; }
-        else                          { ++it; }
-    }
-    return n;
-}
+// (is_host_ballast + both sweep_unreferenced implementations DELETED. They
+//  existed because these stores only ever INSERTED and therefore held masters
+//  forever, so a bag eviction had to reach in and sweep the derived masters that
+//  were still pinning it. Pool entries have an LRU and a reap path, so the
+//  condition the sweep was written for cannot arise.)
 
 template class ClipModel<CLIPLEncoder>;
 template class ClipModel<CLIPGEncoder>;
@@ -320,30 +303,24 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     return copy;
 }
 
+// See ClipStore::get_or_produce -- same move into ModelPool, same reasoning.
 std::shared_ptr<UnetModel> UnetStore::get_or_produce(
     const ContentKey& key, const std::string& label, c10::ScalarType dtype,
     double evict_priority, const std::shared_ptr<const SDXLCheckpoint>& ckpt,
     const UnetModel::BakeStack& bake_stack, const std::string& bake_sig)
 {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = models_.find(key);
-    if (it != models_.end()) return it->second;
-    auto m = std::make_shared<UnetModel>(key, label, dtype, evict_priority, ckpt,
-                                         bake_stack, bake_sig);
-    models_.emplace(key, m);
-    return m;
-}
-
-std::size_t UnetStore::sweep_unreferenced()
-{
-    std::lock_guard<std::mutex> lk(mu_);
-    std::size_t n = 0;
-    for (auto it = models_.begin(); it != models_.end(); ) {
-        std::shared_ptr<ModelBase> base = it->second;   // 2 = map's ref + this one
-        if (is_host_ballast(base, 2)) { it = models_.erase(it); ++n; }
-        else                          { ++it; }
+    auto& pool = ModelCache::system().pool_for(key.type());
+    auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
+        return std::make_shared<UnetModel>(key, label, dtype, evict_priority, ckpt,
+                                           bake_stack, bake_sig);
+    });
+    auto m = std::dynamic_pointer_cast<UnetModel>(base);
+    if (!m) {
+        throw std::runtime_error("unet-store: key collision on " + key.describe() +
+                                 " -- a master of another component type already "
+                                 "owns this key");
     }
-    return n;
+    return m;
 }
 
 namespace {

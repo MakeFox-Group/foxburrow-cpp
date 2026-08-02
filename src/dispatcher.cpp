@@ -1561,27 +1561,13 @@ void Dispatcher::wire_pool_eviction() {
             .pool_for(ModelType{ModelFamily::SDXL, role})
             .set_on_evict([drop = pipeline_drop_](const ContentKey& k) {
                 drop(std::filesystem::path(k.ref.label));
-                // Release the derived masters this checkpoint's bag is pinned by.
-                //
-                // UnetStore/ClipStore only ever INSERT, and every master owns a
-                // shared_ptr<const SDXLCheckpoint> so it can re-materialise after
-                // a device eviction. That pin outlives the pool's accounting:
-                // evict_to_fit_ debits host_bytes() and reports the RAM
-                // reclaimed while three immortal masters per checkpoint still
-                // reference the bag — so RSS grew ~N x bag size across N
-                // checkpoints while /caches showed the pool inside its budget.
-                // A UNet master additionally pins every LoRA file in its bake
-                // stack, on an unbounded keyspace.
-                //
-                // The sweep only takes masters nothing is using that hold no
-                // device copy, so anything live is untouched and a later request
-                // simply re-produces it.
-                const std::size_t swept = unet_store().sweep_unreferenced()
-                                        + clip_l_store().sweep_unreferenced()
-                                        + clip_g_store().sweep_unreferenced();
-                if (swept > 0)
-                    spdlog::debug("[pool] checkpoint evicted — released {} derived "
-                                  "SDXL master(s) still pinning its host bag", swept);
+                // (The derived-master sweep that used to follow is GONE. It existed because
+                // UnetStore/ClipStore only ever INSERTED, so three immortal
+                // masters per checkpoint kept pinning a bag the pool had already
+                // debited -- RSS grew ~N x bag size while /caches showed the pool
+                // inside its budget. Those masters are ordinary pool entries now,
+                // with their own LRU and their own byte charge, so the condition
+                // the sweep corrected for cannot arise.)
             });
     }
 }

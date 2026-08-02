@@ -103,33 +103,18 @@ struct SDXLCheckpoint : Checkpoint {
     // distinctly. NOT part of bytes() (a short string).
     std::string baked_lora_sig{};
 
-    // Total bytes held in RAM by this checkpoint's `Weights` -- i.e. what the
-    // whole checkpoint costs, regardless of who else references a slice. This is
-    // the DIAGNOSTIC total, still useful for "how big is this checkpoint".
+    // Total bytes held in RAM by this checkpoint's `Weights` -- what the whole
+    // checkpoint costs, regardless of who else references a slice.
     //
-    // It is deliberately NOT what SdxlCheckpointModel charges to its pool: once
-    // component masters own slices, charging the full sum here AND the slice
-    // bytes there would count the same allocation twice, which is exactly the
-    // double-apply the [cache-N] rewrite exists to remove. See
-    // SdxlCheckpointModel::host_bytes(), which charges only what the bag alone
-    // keeps alive.
+    // Sharing is NOT handled here. A component master carved out of this bag owns
+    // the same allocation, and the pool dedupes by identity via
+    // SdxlCheckpointModel::for_each_host_alloc, so this stays the honest "how big
+    // is this checkpoint" answer rather than a guess at a share.
     std::size_t bytes() const noexcept override {
         return (unet ? unet->bytes() : 0) + (clip_l ? clip_l->bytes() : 0)
              + (clip_g ? clip_g->bytes() : 0) + (vae ? vae->bytes() : 0);
     }
 
-    // What this bag charges to its [cache-N] pool: each slice's bytes split
-    // across everyone holding it. Component masters carved out of this bag hold
-    // the same allocations and charge their own share, so summing the full bytes
-    // here as well would count them twice. See amortised_host_bytes.
-    //
-    // use_count() is approximate under concurrency, but the pool re-sums on every
-    // query rather than tracking a running counter, so a transiently stale read
-    // self-corrects on the next one and can never accumulate drift.
-    std::size_t pool_charge_bytes() const noexcept {
-        return amortised_host_bytes(unet)   + amortised_host_bytes(clip_l)
-             + amortised_host_bytes(clip_g) + amortised_host_bytes(vae);
-    }
 };
 
 // §7.6.2 a set of per-component payloads handed to load_sdxl_checkpoint when the

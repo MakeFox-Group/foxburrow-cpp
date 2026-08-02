@@ -51,6 +51,13 @@ struct RRDBNetImpl : torch::nn::Module {
 
     int scale_;
     int num_feat_;   // internal channel width (conv_first out-channels)
+    // Retained so the architecture can be REBUILT without re-reading the .pth.
+    // The host master (plan §2) holds post-math weights only; phase B needs the
+    // shape to pour them into, and num_grow_ch is the one ctor argument that
+    // cannot be recovered from a built net (scale_/num_feat_ are members and
+    // num_block is body->size()). Defaulting it to 32 "because that is what
+    // RealESRGAN x2/x4plus use" would silently mis-build any other architecture.
+    int num_grow_ch_;
     foxburrow::nn::Conv2d conv_first{nullptr};
     torch::nn::Sequential body{nullptr};
     foxburrow::nn::Conv2d conv_body{nullptr};

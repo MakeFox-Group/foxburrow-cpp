@@ -66,7 +66,7 @@ torch::Tensor pixel_unshuffle(const torch::Tensor& x, int scale) {
 
 RRDBNetImpl::RRDBNetImpl(int scale, int num_in_ch, int num_out_ch,
                          int num_feat, int num_block, int num_grow_ch)
-    : scale_(scale), num_feat_(num_feat)
+    : scale_(scale), num_feat_(num_feat), num_grow_ch_(num_grow_ch)
 {
     // The first conv sees pre-unshuffled channels for scale=2.
     int conv_first_in = num_in_ch;

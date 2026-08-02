@@ -4,6 +4,7 @@
 #include "foxburrow/model_cache.hpp"
 #include "foxburrow/vram_ledger.hpp"
 
+#include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/realesrgan.hpp"
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope (LOAD_ESRGAN timing)
@@ -41,7 +42,37 @@ public:
         : Model<RRDBNet>(std::move(key)),
           path_(std::move(path)), label_(std::move(label)), pinned_(std::move(pinned)) {}
 
-    std::size_t host_bytes() const noexcept override { return 0; }
+    // host_bytes() now comes from Model<RRDBNet>'s default -- master_.bytes().
+
+public:
+    // PHASE A (plan §2/§6): read the source ONCE into the host master, then let
+    // the file go. Post-math means final dtype here, so a materialise is a
+    // memcpy: the .pth is fp32 and the device wants fp16, and converting on
+    // every card every time is exactly the work this master exists to remove.
+    //
+    // Called by the POOL PRODUCER, not by materialise: ModelPool charges
+    // resident_ from host_bytes() at insert, so filling later would insert the
+    // master at 0 bytes and its budget would never be enforced.
+    //
+    // Channels-last is deliberately NOT baked in here. It is a DEVICE layout,
+    // and HostWeights holds standard-contiguous tensors so one master serves
+    // every card regardless of what layout each wants; the permute after upload
+    // is trivial next to a re-read plus a re-convert.
+    void produce_host_master() {
+        if (!master().empty()) return;
+        RRDBNet net = build_rrdbnet_from_pth(path_);   // CPU fp32
+        // Capture the architecture so phase B can rebuild without the file.
+        arch_ = Arch{net->scale_, net->num_feat_,
+                     static_cast<int>(net->body->size()), net->num_grow_ch_};
+        auto stash = [&](const auto& named) {
+            for (const auto& kv : named) {
+                fill_master().set(kv.key(),
+                                  kv.value().detach().to(torch::kHalf).contiguous());
+            }
+        };
+        stash(net->named_parameters());
+        stash(net->named_buffers());
+    }
 
 protected:
     DeviceCopy materialise(Gpu& g) override {
@@ -49,11 +80,40 @@ protected:
         // Time the cold load as its own LOAD_ESRGAN row so it is not folded
         // into the ESRGAN stage. No-op outside a stage run (e.g. prewarm).
         ComponentLoadScope load_scope(StageKind::LOAD_ESRGAN, label_);
-        auto net = std::make_shared<RRDBNet>(build_rrdbnet_from_pth(path_));
+        // The producer filled this. If it is empty the master was published
+        // without its weights, and pouring garbage into a module would be far
+        // harder to diagnose than saying so here.
+        TORCH_CHECK(!master().empty(),
+                    "upscaler '", label_, "': host master is empty -- "
+                    "produce_host_master() did not run before materialise");
+
+        // PHASE B: build the shape, then pour the master in. No disk, no parse,
+        // no dtype conversion -- every tensor below is already what the card
+        // wants, so each copy_ is a straight H2D.
+        auto net = std::make_shared<RRDBNet>(
+            arch_.scale, 3, 3, arch_.num_feat, arch_.num_block, arch_.num_grow_ch);
         (*net)->to(dev);
+        (*net)->to(torch::kHalf);
         (*net)->eval();
+        {
+            torch::NoGradGuard ng;
+            // BY VALUE: named_parameters()/named_buffers() return an OrderedDict
+            // by value. The Tensors inside are shared handles, so copy_ through
+            // this dict still writes the module's real storage.
+            auto pour = [&](auto named) {
+                for (auto& kv : named) {
+                    torch::Tensor src = master().get(kv.key());
+                    TORCH_CHECK(src.defined(),
+                                "upscaler: host master is missing '", kv.key(),
+                                "' -- phase A and phase B disagree about the "
+                                "module's shape");
+                    kv.value().copy_(src, /*non_blocking=*/true);
+                }
+            };
+            pour((*net)->named_parameters());
+            pour((*net)->named_buffers());
+        }
         if (dev.is_cuda()) {
-            (*net)->to(torch::kHalf);
             for (auto& kv : (*net)->named_parameters()) {
                 if (kv.value().dim() == 4) {
                     kv.value().set_data(
@@ -105,9 +165,14 @@ protected:
     }
 
 private:
+    // The ctor arguments phase B needs to rebuild the shape. Captured in phase A
+    // while the file is open, because HostWeights holds WEIGHTS, not structure.
+    struct Arch { int scale = 4, num_feat = 64, num_block = 23, num_grow_ch = 32; };
+
     std::filesystem::path path_;
     std::string           label_;
     PinPredicate          pinned_;
+    Arch                  arch_{};
 };
 
 
@@ -214,9 +279,22 @@ UpscalerSlot UpscalerCache::get_slot(const std::string& requested, torch::Device
     const ContentKey key = ContentKey::of_file(
         ModelRef{ModelFamily::Unknown, ModelSubkind::Upscaler, name}, path);
 
+    // §6: "Model<Module>::produce opens, converts, closes." The host master is
+    // filled HERE, inside the producer, not lazily on first materialise --
+    // ModelPool charges resident_ from host_bytes() at INSERT, so a master that
+    // fills itself later is inserted at 0 bytes and its budget is never
+    // enforced. (Measured exactly that: the entry read 31.9 MiB while the pool
+    // total read 0.0 MiB.)
+    //
+    // Gated: this is the multi-MiB disk read, and model_loader_gate is what
+    // bounds concurrent cold loads. get_or_produce is single-flight per key, so
+    // exactly one thread runs this.
     auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
         key, [&]() -> std::shared_ptr<ModelBase> {
-            return std::make_shared<UpscalerModel>(key, path, name, pin_pred);
+            auto m = std::make_shared<UpscalerModel>(key, path, name, pin_pred);
+            auto gate_token = model_loader_gate().acquire();
+            m->produce_host_master();
+            return m;
         });
 
     UpscalerSlot out;

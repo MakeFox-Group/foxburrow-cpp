@@ -4,17 +4,24 @@
 
 namespace foxburrow {
 
-// Polymorphic base for every host-RAM baked/loaded model held in the shared
-// checkpoint cache (`Cache<Checkpoint>`, bounded by [caches] checkpoint_gib).
+// Polymorphic base for a host-RAM MULTI-COMPONENT BAG -- a value that owns the
+// materialised weights of several components at once and is charged to a
+// [cache-N] pool as one unit, via SdxlCheckpointModel.
 //
-// SDXLCheckpoint and AnimaCheckpoint (and any future family) derive from this, so a
-// SINGLE cache pool holds them all and evicts cross-family by one LRU. `Cache<T>`
-// requires only `T::bytes() const noexcept` and stores `shared_ptr<const T>`, never a
-// T by value — so an abstract base is a drop-in T with no changes to cache.hpp.
+// SDXLCheckpoint is the only derived type. AnimaCheckpoint used to be the other,
+// holding a baked Anima DiT; it was deleted once that DiT gained a real
+// ComponentModel host master, because the two were the same bytes charged twice
+// -- once per FILE here and once per COMPONENT there. §6 allows a master exactly
+// one pool, so a per-file bag beside a per-component master is not a second cache
+// tier, it is a double-charge.
 //
-// Callers downcast the cache's `shared_ptr<const Checkpoint>` to the concrete family
-// with `std::static_pointer_cast`: the cache KEY (path) encodes the family, so an
-// SDXL key can never return an Anima entry — the cast is sound, not a dynamic guess.
+// A bag is therefore the LEGACY shape, kept only while SDXL still loads its six
+// components as one unit (plan defect D2: "SDXL map dropped as one unit"). Every
+// family converted since masters per COMPONENT, which is what lets a 5 GiB UNet
+// evict without dragging its 240 MiB CLIP-L with it. Do not add a family here.
+//
+// Callers downcast with `std::static_pointer_cast`: the ContentKey encodes the
+// family, so the cast is sound rather than a dynamic guess.
 struct Checkpoint {
     virtual ~Checkpoint() = default;
     // Host-RAM bytes this value holds — the cache's byte-budget accounting term.

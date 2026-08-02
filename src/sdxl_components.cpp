@@ -342,17 +342,6 @@ ContentKey checkpoint_key(ModelFamily family,
 }
 }  // namespace
 
-std::shared_ptr<const Checkpoint> get_checkpoint_pooled_if_present(
-    ModelFamily                  family,
-    const std::filesystem::path& base_path,
-    const std::string&           bake_sig)
-{
-    const ContentKey key = checkpoint_key(family, base_path, bake_sig);
-    auto master = ModelCache::system().pool_for(key.type()).get(key);
-    if (!master) return nullptr;
-    return static_cast<SdxlCheckpointModel*>(master.get())->checkpoint();
-}
-
 std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
     ModelFamily                  family,
     const std::filesystem::path& base_path,

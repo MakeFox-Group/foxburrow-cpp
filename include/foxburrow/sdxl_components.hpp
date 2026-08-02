@@ -239,23 +239,21 @@ private:
 using SdxlCheckpointLoader =
     std::function<std::shared_ptr<const Checkpoint>(std::function<void()>)>;
 
-// Family-parameterised: SDXL checkpoints AND Anima's baked-DiT bags share this
-// store, exactly as they shared Cache<Checkpoint>. `family` decides which pool
-// the master is charged to, so an Anima bake can never be evicted by SDXL
-// traffic accounting.
+// Family-parameterised, though SDXL is now the only family that bags. Anima's
+// baked-DiT bag used to share this store; it became a ComponentModel host master
+// instead, since a per-file bag beside a per-component master charges the same
+// bytes to two pools. `family` decides which pool the master is charged to and
+// stays parameterised because that is the property a future bag would need --
+// not because one exists.
+//
+// get_checkpoint_pooled_if_present() was deleted with the Anima bag: it existed
+// so that path could ask "is the host bag already there?" before re-capturing
+// from VRAM, and the generic master answers that question itself.
 std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
     ModelFamily                  family,
     const std::filesystem::path& base_path,
     const std::string&           bake_sig,
     const SdxlCheckpointLoader&  loader);
-
-// Presence check WITHOUT producing -- Anima's baked-DiT path asks "is the host
-// bag already there?" before deciding to re-capture from VRAM. Returns null on
-// a miss; never runs a loader and never takes a gate permit.
-std::shared_ptr<const Checkpoint> get_checkpoint_pooled_if_present(
-    ModelFamily                  family,
-    const std::filesystem::path& base_path,
-    const std::string&           bake_sig);
 
 inline std::shared_ptr<const Checkpoint> load_sdxl_checkpoint_pooled(
     const std::filesystem::path& base_path,

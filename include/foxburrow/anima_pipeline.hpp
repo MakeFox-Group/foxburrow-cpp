@@ -47,12 +47,15 @@ public:
     ModelFamily family() const override { return ModelFamily::Anima; }
     void set_bundle(Bundle bundle) override;
 
-    // Shared host-RAM checkpoint pool (the SAME Cache<Checkpoint> SDXL uses). When set, a
-    // baked LoRA DiT is D2H-copied here after the GPU bake, so VRAM eviction drops only the
-    // GPU copy and the next load restores via H2D instead of a 30 s re-bake.
-    // set_baked_checkpoint_cache is GONE: the baked-DiT host tier is reached
-    // through load_checkpoint_pooled(ModelFamily::Anima, ...) directly, so there
-    // is no cache pointer to inject and no way to forget to inject it.
+    // The baked-DiT host tier needs NO injection and no Anima-specific plumbing:
+    // the DiT is a ComponentModel with a host master like every other component,
+    // and its ContentKey folds in the canonical LoRA-stack signature, so a baked
+    // variant is its own master. VRAM eviction drops only the GPU copy and the
+    // next load is an H2D restore rather than a ~30 s re-bake.
+    //
+    // Both the earlier mechanisms are gone: set_baked_checkpoint_cache (an
+    // injected cache pointer a caller could forget) and the AnimaCheckpoint bag
+    // it fed (a per-FILE host store that double-charged the per-COMPONENT master).
     void invalidate_loaded() override;
     GeneratedImage generate(const GenerateParams& req) override;
 

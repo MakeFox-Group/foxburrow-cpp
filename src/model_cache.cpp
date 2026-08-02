@@ -34,9 +34,29 @@ std::shared_ptr<ModelBase> ModelPool::get(const ContentKey& k) const {
     return it == map_.end() ? nullptr : it->second.model;
 }
 
+// Summed from the map on demand, NOT an incremental counter.
+//
+// The counter version charged host_bytes() at INSERT and refunded it at erase,
+// which cannot see bytes that appear LATER -- and for every ComponentModel they
+// do: a host master is captured during materialise (it is a D2H of what the
+// family's loader produced, so it cannot exist before the first device load),
+// long after the pool inserted the master at zero. Measured: the Anima VAE
+// master reported 423-MiB-class content while its pool total read 0.00 GiB.
+//
+// It is also the same drift hazard live_kind_counts and live_lane_counts were
+// written to avoid: an incremental byte counter leaks whenever one path forgets
+// to refund, and a pool that believes it is fuller than it is evicts forever.
+// Entries number in the tens and host_bytes() is a load (Weights::bytes() is
+// computed once at finalize), so summing is cheap and cannot drift.
+std::size_t ModelPool::resident_bytes_locked_() const {
+    std::size_t n = 0;
+    for (const auto& [k, e] : map_) { (void)k; if (e.model) n += e.model->host_bytes(); }
+    return n;
+}
+
 std::size_t ModelPool::resident_bytes() const {
     std::lock_guard lk(mu_);
-    return resident_;
+    return resident_bytes_locked_();
 }
 
 std::size_t ModelPool::entry_count() const {
@@ -50,7 +70,7 @@ bool ModelPool::would_overflow(std::size_t bytes) const {
     // pending_: bytes promised to producers still building. A forever pool that
     // "fits" only because two in-flight masters have not inserted yet is a pool
     // that is about to fail its own guarantee.
-    if (resident_ + pending_ + bytes <= max_bytes_) return false;
+    if (resident_bytes_locked_() + pending_ + bytes <= max_bytes_) return false;
     if (forever_) return true;          // nothing is evictable, by definition
     // Otherwise it only overflows if it does not fit even with everything gone.
     return bytes > max_bytes_;
@@ -73,21 +93,23 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     // pending_ counts masters other threads are mid-produce on. Including it is
     // what makes the pre-commit mean anything: without it every concurrent
     // producer measures a budget none of them has spent yet.
-    while (resident_ + pending_ + incoming > max_bytes_ && !lru_.empty()) {
+    while (resident_bytes_locked_() + pending_ + incoming > max_bytes_ && !lru_.empty()) {
         auto victim = lru_.end();
         double worst = 1e18;
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
             auto m = map_.find(*it);
             if (m == map_.end()) continue;
             // SKIP host-weightless masters. Evicting one frees ZERO host bytes,
-            // so it cannot move this loop toward its goal — it just throws away a
-            // master (and, since ~Model destroys copies_ directly, its device
-            // copies) for nothing. VaeModel, UpscalerModel, BgremoverModel and
-            // ComponentModel all report host_bytes()==0 because their weights
-            // live on the device, and `types = sdxl` puts sdxl-vae in the same
-            // pool as the multi-GiB checkpoints — so this pool really does
-            // interleave them, and the victim score has no size term to tell
-            // them apart.
+            // so it cannot move this loop toward its goal — it just throws away
+            // a master (and, since ~Model destroys copies_ directly, its device
+            // copies) for nothing.
+            //
+            // This set is SHRINKING as engines are converted: upscale, bgremove
+            // and the Anima VAE now carry real host masters and are evictable
+            // here; an unconverted ComponentModel still reports 0 and is
+            // skipped, which is exactly the "unconverted cannot regress"
+            // property the opt-in builder was designed for. reap_dead() is what
+            // gives the zero-byte ones a finite lifetime.
             if (m->second.model->host_bytes() == 0) continue;
             const double prio = priority_of_ ? priority_of_(m->second.model->type()) : 1.0;
             // Position from the back is the recency term; priority scales it, so
@@ -114,7 +136,6 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
                         g->unload_model(tok);
                 }
             }
-            resident_ -= std::min(resident_, m->second.model->host_bytes());
             map_.erase(m);
         }
         lru_.erase(victim);
@@ -247,13 +268,13 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
         inflight_.erase(key);
         if (!err && made) {
             const std::size_t bytes = made->host_bytes();
-            if (forever_ && max_bytes_ > 0 && resident_ + bytes > max_bytes_) {
+            if (forever_ && max_bytes_ > 0 && resident_bytes_locked_() + bytes > max_bytes_) {
                 // A never-evict pool that fills has no safe behaviour: silently
                 // pinning past the budget makes size_gib a lie, and quietly
                 // evicting contradicts the whole point of declaring it forever.
                 err = std::make_exception_ptr(std::runtime_error(
                     "model pool '" + id_ + "' is forever=true and full (" +
-                    std::to_string(resident_ / (1024 * 1024)) + " of " +
+                    std::to_string(resident_bytes_locked_() / (1024 * 1024)) + " of " +
                     std::to_string(max_bytes_ / (1024 * 1024)) + " MiB) — cannot admit " +
                     key.describe() + " (" + std::to_string(bytes / (1024 * 1024)) +
                     " MiB). Raise its size_gib or move a type out of it."));
@@ -262,7 +283,6 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
                 evict_to_fit_(bytes, lk);
                 lru_.push_front(key);
                 map_.emplace(key, Entry{made, lru_.begin()});
-                resident_ += bytes;
                 made->touch();
             }
         }
@@ -301,7 +321,6 @@ void ModelPool::erase(const ContentKey& k) {
     std::lock_guard lk(mu_);
     auto it = map_.find(k);
     if (it == map_.end()) return;
-    resident_ -= std::min(resident_, it->second.model->host_bytes());
     lru_.erase(it->second.lru);
     map_.erase(it);
 }

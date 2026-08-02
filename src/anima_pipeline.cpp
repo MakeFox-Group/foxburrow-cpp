@@ -759,7 +759,21 @@ QwenImageVAE& AnimaPipeline::load_vae() {
                 ComponentLoadScope load_scope(StageKind::LOAD_VAE, stage_model_or("Anima-VAE"));
                 m->load(*src, dev, torch::kFloat32);
             },
-            /*family=*/"anima");
+            /*family=*/"anima", /*min_bytes=*/nullptr,
+            // HOST MASTER opt-in (plan §2). The VAE is the safe first conversion
+            // in this family: fixed architecture, fp32, no LoRA and no
+            // quantisation, so the captured master is card-independent and
+            // cannot carry another request's state.
+            //
+            // The DiT is deliberately NOT converted yet. Its ContentKey is the
+            // DiT payload WITHOUT the LoRA sig, and its LoRA branch bakes the
+            // stack into the module -- so a master captured from a baked load
+            // would be restored for a clean request, silently rendering with
+            // someone else's LoRA. That needs the key to fold in the bake sig
+            // (ContentKey::of_bake) first; see the note at load_dit.
+            /*builder=*/[](QwenImageVAE& m, torch::Device, c10::ScalarType) {
+                m = QwenImageVAE();
+            });
         impl_->vae        = loaded.model;
         impl_->vae_token  = loaded.token;
         impl_->vae_loaded = true;

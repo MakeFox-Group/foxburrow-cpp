@@ -107,6 +107,65 @@ private:
     std::unordered_map<std::string, torch::Tensor> params_;
 };
 
+// ---------------------------------------------------------------------------
+// HOST MASTER capture / restore — plan §2's two phases, as generic primitives.
+//
+// Both existed already as Anima statics (capture_anima_dit_to_host /
+// materialize_anima_dit_from_weights) and were generic over torch::nn::Module in
+// everything but their label. Promoted rather than copied: a per-family copy of
+// either is the divergent-twin defect this rewrite keeps deleting, and the
+// restore side in particular hides a trap worth having in exactly one place.
+// ---------------------------------------------------------------------------
+
+// PHASE A. D2H-capture every parameter of a loaded module into a host master.
+//
+// Deliberately a capture rather than a second file reader: it reuses whatever
+// the family's own loader produced -- quantised, packed, fused, fixed-up -- so
+// the master cannot disagree with what that loader would build. The cost is one
+// D2H per cold load; the return is that every later materialise is an H2D from
+// RAM with no disk read, no header parse and no dtype conversion.
+inline Weights capture_module_to_host(torch::nn::Module& m,
+                                      std::string label,
+                                      c10::ScalarType dt) {
+    torch::NoGradGuard ng;
+    Weights w(std::move(label), /*prefix=*/"", dt, /*home_node=*/-1);
+    for (const auto& kv : m.named_parameters(/*recurse=*/true)) {
+        const auto& t = kv.value();
+        if (!t.defined() || t.numel() == 0) continue;
+        w.insert(kv.key(), t.detach().to(torch::kCPU).contiguous());
+    }
+    for (const auto& kv : m.named_buffers(/*recurse=*/true)) {
+        const auto& t = kv.value();
+        if (!t.defined() || t.numel() == 0) continue;
+        w.insert(kv.key(), t.detach().to(torch::kCPU).contiguous());
+    }
+    w.finalize();
+    return w;
+}
+
+// PHASE B. Allocate every parameter on-device and DMA the master in.
+//
+// NON-FLOATING TENSORS KEEP THEIR OWN DTYPE. Casting an integer index buffer to
+// the inference dtype is not a theoretical hazard: libtorch's
+// Module::to(device, dtype) does exactly that (PyTorch's Python equivalent skips
+// integers), and it is what makes BiRefNet's Swin relative_position_index blow
+// up inside index_select with "gather(): Expected dtype int32/int64". Keeping
+// the rule here means no caller has to remember it.
+inline void restore_module_from_host(torch::nn::Module& m, const Weights& w,
+                                     torch::Device dev, c10::ScalarType dt) {
+    torch::NoGradGuard ng;
+    auto alloc = [&](torch::Tensor& t) {
+        if (!t.defined() || t.numel() == 0) return;
+        const auto td = at::isFloatingType(t.scalar_type()) ? dt : t.scalar_type();
+        t.set_data(at::empty(t.sizes(), at::TensorOptions().device(dev).dtype(td)));
+    };
+    for (auto& kv : m.named_parameters(/*recurse=*/true)) alloc(kv.value());
+    for (auto& kv : m.named_buffers(/*recurse=*/true))    alloc(kv.value());
+    // load_into DMAs through PinnedStagingRing::copy_h2d and reports
+    // missing/unused, so a master that disagrees with its module says so.
+    (void)w.load_into(m, dev, dt);
+}
+
 // §7.6.2 content payload hash of a component's (host-side) Weights: a deterministic
 // fingerprint over a bounded-per-tensor sample of EVERY tensor — each tensor's
 // (stripped key, dtype, shape) plus a few bytes of its data — so two byte-identical

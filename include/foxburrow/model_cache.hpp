@@ -182,10 +182,21 @@ private:
     };
     std::unordered_map<ContentKey, Entry, ContentKeyHash> map_;
     std::list<ContentKey> lru_;          // front = most recently used
-    std::size_t resident_ = 0;
+    // (`resident_` DELETED — an incremental byte counter charged at insert and
+    //  refunded at erase. It could not see bytes that appear LATER, and for
+    //  every ComponentModel they do: the host master is a D2H capture of what
+    //  the family's loader produced, so it cannot exist until the first device
+    //  load, long after the pool inserted the master at zero. Summed from the
+    //  map instead — see resident_bytes_locked_.)
+    //
+    // Summed live under mu_. Entries number in the tens and host_bytes() is a
+    // load, so this is cheap and, unlike a counter, cannot drift.
+    [[nodiscard]] std::size_t resident_bytes_locked_() const;
+
     // Bytes PROMISED to producers that have not inserted yet. Counted against
-    // the budget alongside resident_ so concurrent cold produces of different
-    // keys see each other, instead of each measuring a budget none has spent.
+    // the budget alongside the resident sum so concurrent cold produces of
+    // different keys see each other, instead of each measuring a budget none
+    // has spent.
     std::size_t pending_  = 0;
     OnEvict     on_evict_;
     std::function<double(ModelType)> priority_of_;

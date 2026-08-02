@@ -44,34 +44,62 @@ class ComponentModel final : public Model<HolderT> {
 public:
     using LoadFn = std::function<void(HolderT&, torch::Device, c10::ScalarType)>;
 
+    // OPT-IN structure builder — plan §2's phase B, per family.
+    //
+    // The host master can only replace a file read if something can build the
+    // module's SHAPE without the file. LoadFn cannot: it builds structure and
+    // fills weights in one opaque call. Rather than split all 17 loaders at
+    // once, a family opts in by passing this -- usually one line, e.g.
+    // `[](AnimaDiT& m, torch::Device, c10::ScalarType){ m = AnimaDiT(); }` for a
+    // fixed architecture, or a config-capturing lambda where the shape comes
+    // from the checkpoint (LTX reads dim/layers/heads from its metadata).
+    //
+    // Absent => that family keeps today's behaviour exactly: LoadFn every time,
+    // no master, host_bytes() 0. So conversion is incremental and a family that
+    // has not been done cannot regress.
+    using BuildFn = std::function<void(HolderT&, torch::Device, c10::ScalarType)>;
+
+    // PER-CARD FINISH, run after BOTH the cold load and a master restore, and
+    // ALWAYS after the host master is captured.
+    //
+    // This is where arch-dependent work goes, and it is not optional bookkeeping
+    // -- getting it wrong silently corrupts output. §4: "Quantization is a
+    // per-card fork of one master." Anima's DiT calls
+    // quantize_fp8(payload, arch), and cosmos_dit keys those scales per-arch
+    // precisely "so the 4070S (sm_89) and 5080 (sm_120) instances never
+    // cross-use scales". A master is shared by every card and its ContentKey
+    // carries no arch, so capturing a QUANTISED module would hand one card's
+    // fp8 scales to a different architecture -- no crash, no log line, wrong
+    // numbers. The master therefore holds the canonical form and each card
+    // re-derives its own quantisation here.
+    using FinishFn = std::function<void(HolderT&, torch::Device, c10::ScalarType)>;
+
     ComponentModel(ContentKey key, ComponentPayloadHash payload, std::string label,
                    std::string family, std::string subkind, c10::ScalarType dtype,
                    double evict_priority, std::shared_ptr<const void> src_pin,
-                   LoadFn loader, std::shared_ptr<std::size_t> min_bytes)
+                   LoadFn loader, std::shared_ptr<std::size_t> min_bytes,
+                   BuildFn builder = {}, FinishFn finish = {})
         : Model<HolderT>(std::move(key)), payload_(payload), label_(std::move(label)),
           family_(std::move(family)), subkind_(std::move(subkind)), dtype_(dtype),
           evict_priority_(evict_priority), src_pin_(std::move(src_pin)),
-          loader_(std::move(loader)), min_bytes_(std::move(min_bytes)) {}
+          loader_(std::move(loader)), min_bytes_(std::move(min_bytes)),
+          builder_(std::move(builder)), finish_(std::move(finish)) {}
 
-    // Zero, and it is a MEASUREMENT rather than a placeholder.
+    // host_bytes() DELIBERATELY NOT OVERRIDDEN — it falls through to
+    // Model<HolderT>'s default, which reports master_->bytes().
     //
-    // materialise() below runs the loader with the DEVICE as its destination:
-    // weights go mmap -> (transient convert) -> VRAM, and the transient dies
-    // with the call. What this master retains host-side is a loader closure and
-    // a mapping. The mapping's pages are page cache, which the kernel reclaims
-    // under pressure whether or not we hold the mapping -- so charging its size
-    // to a pool budget would make the pool evict masters to protect memory that
-    // was never at risk, and would do it while the file stayed just as cached.
+    // This class used to hard-code `return 0`, with a long comment arguing the
+    // zero was a MEASUREMENT: the loader materialises straight to the device, so
+    // the only host-side residue is a closure and an mmap, and mmap pages are
+    // reclaimable page cache the pool has no business budgeting.
     //
-    // Measured on Sucrose, a dedicated LTX burrow with ~34 GiB of model files:
-    // 7.7 GiB anonymous in use, 43 GiB in buff/cache. The weights are real host
-    // memory, but they are the KERNEL's to account for, not this pool's.
-    //
-    // The consequence to be honest about: `size_gib` therefore does not bound
-    // LTX/Anima/Wan/Z-Image/Flux2. What the pool gives them is identity,
-    // single-flight, an LRU and a finite lifetime -- see ComponentStore, which
-    // now masters them in the pool instead of a second private map.
-    std::size_t host_bytes() const noexcept override { return 0; }
+    // That was true of the code as it stood and is now the thing being fixed. A
+    // converted family (one that passes a BuildFn) captures a real host master,
+    // and the override would have hidden it: the Anima VAE held a full Weights
+    // bag while the pool total read 0.00 GiB. An unconverted family has no
+    // master, so the default returns 0 anyway -- the honest zero, without a
+    // hard-coded one that outlives its own justification.
+
 
     // DECLINE on the INNER torch holder's refcount. Callers adopt the module out
     // of the DeviceCopy (`copy.as<HolderT>()`), so the OUTER shared_ptr stays
@@ -116,7 +144,15 @@ protected:
         // Held across the loader only. The GPU phase below (sync, accounting,
         // registration) is not disk work, and holding a permit through it would
         // shrink effective read concurrency for no benefit.
-        {
+        // PHASE B when this family has opted in AND a master exists: build the
+        // shape and DMA the host master into it. No gate permit -- there is no
+        // disk read to bound. This is the whole point of the master: a VRAM
+        // eviction costs an H2D, not a re-read plus a re-parse plus a re-convert.
+        const bool restored = builder_ && this->master();
+        if (restored) {
+            builder_(*model, device, dtype_);
+            restore_module_from_host(**model, *this->master(), device, dtype_);
+        } else {
             auto gate_token = model_loader_gate().acquire();
             loader(*model, device, dtype_);
         }
@@ -124,6 +160,21 @@ protected:
             c10::cuda::CUDAGuard guard(device);
             torch::cuda::synchronize(device.index());
         }
+        // PHASE A, done as a CAPTURE of what the family's own loader produced
+        // rather than as a second file reader -- so the master cannot disagree
+        // with the loader about quantisation, fusion or fix-ups. One D2H per
+        // cold load buys an H2D on every later one.
+        //
+        // Only for opted-in families: without a builder there is no way to
+        // rebuild the shape later, so a master would be dead weight that the
+        // pool budget would nonetheless charge for.
+        if (builder_ && !restored) {
+            this->set_master(std::make_shared<const Weights>(
+                capture_module_to_host(**model, subkind_ + ":" + label_, dtype_)));
+        }
+        // AFTER the capture, on BOTH paths: arch-dependent work that must never
+        // enter the shared master. See FinishFn.
+        if (finish_) finish_(*model, device, dtype_);
         const auto after = allocated_bytes_on(device);
         const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
         const std::size_t module_bytes = resident_module_bytes(**model, device);
@@ -281,6 +332,13 @@ private:
     mutable std::mutex           load_mu_;
     LoadFn                       loader_;
     std::shared_ptr<std::size_t> min_bytes_;
+    // Structure-only builder. Set => this family is converted to the host
+    // master; unset => it keeps the loader-every-time path unchanged. Never
+    // refreshed by refresh_loader: the SHAPE is a property of the model, not of
+    // the requesting job, and the per-job state refresh_loader exists to adopt
+    // lives in the loader.
+    BuildFn                      builder_;
+    FinishFn                     finish_;       // per-card, post-capture
     std::shared_ptr<const void>  pending_pin_;  // source for the NEXT materialise
     // Source held per resident copy, released by on_copy_dropped. Bounded by the
     // number of cards, not by uptime — which matters because the dispatcher
@@ -294,7 +352,9 @@ private:
 template <typename HolderT>
 class ComponentStore {
 public:
-    using LoadFn = typename ComponentModel<HolderT>::LoadFn;
+    using LoadFn   = typename ComponentModel<HolderT>::LoadFn;
+    using BuildFn  = typename ComponentModel<HolderT>::BuildFn;
+    using FinishFn = typename ComponentModel<HolderT>::FinishFn;
 
     struct Loaded {
         HolderT             model{nullptr};
@@ -323,7 +383,14 @@ public:
                std::shared_ptr<const void> src_pin,
                const LoadFn& loader,
                const char* family = "sdxl",
-               std::shared_ptr<std::size_t> min_bytes = nullptr)
+               std::shared_ptr<std::size_t> min_bytes = nullptr,
+               // Opt-in host master: pass a structure-only builder and this
+               // component gains a Weights master, so a VRAM eviction costs an
+               // H2D instead of a full re-read. Omit and nothing changes.
+               BuildFn builder = {},
+               // Arch-dependent per-card work (fp8/nvfp4 quantisation). Runs
+               // after the master is captured, so it never enters it.
+               FinishFn finish = {})
     {
         remember_slot(subkind);
         const ContentKey key = key_for(payload, dtype, subkind, family, label, src_pin.get());
@@ -341,7 +408,7 @@ public:
         auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
             return std::make_shared<ComponentModel<HolderT>>(
                 key, payload, label, family, subkind, dtype,
-                evict_priority, src_pin, loader, min_bytes);
+                evict_priority, src_pin, loader, min_bytes, builder, finish);
         });
         auto master = std::dynamic_pointer_cast<ComponentModel<HolderT>>(base);
         if (!master) {

@@ -415,15 +415,9 @@ std::vector<torch::Tensor> BiRefNetImpl::forward(const torch::Tensor& x) {
 
 // ---------- Loader ----------
 
-LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
-                              torch::Device device, c10::ScalarType dtype)
+BiRefNet build_birefnet_structure(torch::Device device, c10::ScalarType dtype)
 {
-    auto wf = SafetensorsFile::open(weights_path);
-
     auto model = BiRefNet();
-    // Bracket the on-device materialisation with the caching allocator's
-    // per-process allocated_bytes; floor with the exact storage footprint.
-    const std::size_t alloc_before = allocated_bytes_on(device);
     model->to(device, dtype);
     // libtorch's Module::to(device, dtype) converts EVERY buffer to the new
     // dtype, including integer index buffers. PyTorch's Python equivalent
@@ -441,6 +435,24 @@ LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
                 wa->relative_position_index.to(torch::kInt64));
         }
     }
+    return model;
+}
+
+LoadedBiRefNet build_birefnet(const std::filesystem::path& weights_path,
+                              torch::Device device, c10::ScalarType dtype)
+{
+    auto wf = SafetensorsFile::open(weights_path);
+
+    // Bracket the on-device materialisation with the caching allocator's
+    // per-process allocated_bytes; floor with the exact storage footprint.
+    const std::size_t alloc_before = allocated_bytes_on(device);
+    // SHARED with the host-master path (BgremoverModel phase B), deliberately.
+    // This function does more than "construct": the int64 index-buffer restore
+    // above is load-bearing, and a second caller that re-implemented
+    // construction WITHOUT it produced exactly the documented explosion --
+    // "gather(): Expected dtype int32/int64 for index" inside WindowAttention.
+    // One definition of a correctly-shaped BiRefNet, used by both paths.
+    auto model = build_birefnet_structure(device, dtype);
     auto stats = load_state_dict_with_prefix(*model, *wf, /*prefix=*/"", device, dtype);
 
     if (!stats.missing.empty() || !stats.shape_mismatches.empty()) {

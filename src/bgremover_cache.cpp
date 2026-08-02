@@ -2,6 +2,8 @@
 
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_cache.hpp"
+#include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
+#include "foxburrow/module_bytes.hpp"        // resident_module_bytes
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (LOAD_BGREMOVE timing)
 
 #include <c10/cuda/CUDAGuard.h>
@@ -34,16 +36,70 @@ public:
         : Model<LoadedBiRefNet>(std::move(key)), path_(std::move(path)),
           label_(std::move(label)), dtype_(dtype), pinned_(std::move(pinned)) {}
 
-    // build_birefnet loads straight to the device; nothing is retained on the
-    // host, so the pool holds identity + device copies, not bytes.
-    std::size_t host_bytes() const noexcept override { return 0; }
+    // host_bytes() now comes from Model<LoadedBiRefNet>'s default: master_.bytes().
+
+    // PHASE A (plan §2/§6): read the weights ONCE into the host master, in the
+    // dtype the device will want, then let the file go. Called by the POOL
+    // PRODUCER -- ModelPool charges resident_ from host_bytes() at INSERT, so
+    // filling lazily in materialise() would insert the master at zero bytes and
+    // its budget would never be enforced.
+    //
+    // BiRefNet's architecture is FIXED (build_birefnet default-constructs
+    // BiRefNet()), so unlike the upscaler there is no config to capture -- phase
+    // B just constructs and pours. Building a throwaway CPU model here rather
+    // than reading the safetensors by hand is deliberate: it reuses
+    // load_state_dict_with_prefix's exact name mapping and missing/unused
+    // accounting, so the master cannot diverge from what the loader would
+    // produce.
+    void produce_host_master() {
+        if (!master().empty()) return;
+        LoadedBiRefNet cpu = build_birefnet(path_, torch::kCPU, dtype_);
+        auto stash = [&](auto named) {
+            for (const auto& kv : named)
+                fill_master().set(kv.key(), kv.value().detach().contiguous());
+        };
+        stash(cpu.model->named_parameters());
+        stash(cpu.model->named_buffers());
+    }
 
 protected:
     DeviceCopy materialise(Gpu& g) override {
         const torch::Device dev = g.device();
         spdlog::info("bgremover: loading '{}' on {}", label_, dev.str());
         ComponentLoadScope load_scope(StageKind::LOAD_BGREMOVE, stage_model_or(label_));
-        auto loaded = std::make_shared<LoadedBiRefNet>(build_birefnet(path_, dev, dtype_));
+        TORCH_CHECK(!master().empty(),
+                    "bgremover '", label_, "': host master is empty -- "
+                    "produce_host_master() did not run before materialise");
+
+        // PHASE B: construct the fixed shape, then pour the master in. No disk,
+        // no parse, no dtype conversion -- every copy_ below is a straight H2D.
+        // build_birefnet_structure, NOT `BiRefNet(); to(dev,dtype)`. Module::to
+        // casts integer buffers too, so the Swin relative_position_index must be
+        // restored to int64 -- open-coding construction here dropped that and
+        // produced the documented "gather(): Expected dtype int32/int64"
+        // explosion inside WindowAttention on the first bgremove.
+        auto loaded = std::make_shared<LoadedBiRefNet>();
+        loaded->model = build_birefnet_structure(dev, dtype_);
+        {
+            torch::NoGradGuard ng;
+            // BY VALUE: named_parameters()/named_buffers() return an OrderedDict
+            // by value; the Tensors inside are shared handles, so copy_ through
+            // it still writes the module's real storage.
+            auto pour = [&](auto named) {
+                for (auto& kv : named) {
+                    torch::Tensor src = master().get(kv.key());
+                    TORCH_CHECK(src.defined(),
+                                "bgremover: host master is missing '", kv.key(),
+                                "' -- phase A and phase B disagree about the "
+                                "module's shape");
+                    kv.value().copy_(src, /*non_blocking=*/true);
+                }
+            };
+            pour(loaded->model->named_parameters());
+            pour(loaded->model->named_buffers());
+        }
+        loaded->model->eval();
+        loaded->bytes = resident_module_bytes(*loaded->model, dev);
         const std::size_t footprint = loaded->bytes;
 
         DeviceCopy copy(loaded, footprint);
@@ -168,9 +224,17 @@ LoadedBiRefNet BgremoverCache::get(const std::string& name, torch::Device device
     const ContentKey key = ContentKey::of_file(
         ModelRef{ModelFamily::Unknown, ModelSubkind::Bgremover, name}, path);
 
+    // §6: produce opens, converts, closes. Filling the host master HERE (inside
+    // the producer) rather than on first materialise is what lets ModelPool
+    // charge resident_ correctly -- it reads host_bytes() at INSERT. Gated,
+    // since this is the multi-hundred-MiB disk read; get_or_produce is
+    // single-flight per key, so exactly one thread runs it.
     auto master = ModelCache::system().pool_for(key.type()).get_or_produce(
         key, [&]() -> std::shared_ptr<ModelBase> {
-            return std::make_shared<BgremoverModel>(key, path, name, dtype, pin_pred);
+            auto m = std::make_shared<BgremoverModel>(key, path, name, dtype, pin_pred);
+            auto gate_token = model_loader_gate().acquire();
+            m->produce_host_master();
+            return m;
         });
     // copy_on, not on(): the returned LoadedBiRefNet is copied out of a reference
     // into the master's map, and an eviction can erase that node the instant on()

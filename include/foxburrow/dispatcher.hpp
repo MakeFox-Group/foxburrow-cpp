@@ -2,7 +2,6 @@
 
 #include "foxburrow/sdxl_components.hpp"   // SdxlCheckpointLoader (cache.hpp is gone)
 #include "foxburrow/component_manager.hpp"
-#include "foxburrow/cached_safetensors.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/model_registry.hpp"

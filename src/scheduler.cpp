@@ -871,6 +871,15 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 const double now_ms = static_cast<double>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()).count());
+                // SHARED-PAYLOAD GROUPS. Two residents backed by one payload free
+                // nothing until the LAST of them goes, so the planner has to know
+                // which entries share before it optimises summed bytes -- otherwise
+                // a plan that "covers" the deficit can yield zero and the stage
+                // defers with no way to tell why.
+                std::unordered_map<std::uint64_t, int> payload_holders;
+                for (const auto& e : snap)
+                    if (e.payload.valid())
+                        ++payload_holders[e.payload.digest.hi ^ e.payload.digest.lo];
                 for (const auto& e : snap) {
                     foxburrow::eviction::Candidate c;
                     c.id          = e.token;
@@ -878,6 +887,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                     c.score       = e.score;
                     c.pinned      = e.pinned;
                     c.label       = e.label;
+                    // 0 = ungrouped (payload not computed), which the planner
+                    // treats as unique -- the correct fallback, since an unknown
+                    // payload must not be assumed shared with anything.
+                    c.group_id    = e.payload.valid()
+                                  ? (e.payload.digest.hi ^ e.payload.digest.lo) : 0;
+                    c.holders     = c.group_id ? payload_holders[c.group_id] : 1;
                     // §7.8.2: a keeper-protected hot model (the sole / top-N warm
                     // copy) is evict-LAST — excluded from the evictable set so a
                     // large model's admission cannot cannibalize the last warm copy

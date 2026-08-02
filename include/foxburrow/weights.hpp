@@ -125,6 +125,23 @@ private:
 // the master cannot disagree with what that loader would build. The cost is one
 // D2H per cold load; the return is that every later materialise is an H2D from
 // RAM with no disk read, no header parse and no dtype conversion.
+// PHASE A for a BLOCK-STREAMED component: capture straight from the FILE.
+//
+// capture_module_to_host cannot serve these -- it walks named_parameters() of a
+// module that never holds all its blocks, so it would snapshot whichever one was
+// seated. This reads every tensor under `prefix` once, keyed by its FULL file key
+// so the streaming loop's lookups are unchanged.
+//
+// AT FILE DTYPE, deliberately: packed NVFP4 stays u8, fp8 stays fp8. The purpose
+// is to replace the mmap as the streaming SOURCE, not to re-quantise -- the
+// per-block dequant still happens on the GPU exactly as before, just fed from RAM.
+//
+// Declared here but DEFINED in component_model.hpp, which already owns both this
+// vocabulary and SafetensorsFile; weights.hpp must not take that dependency.
+class SafetensorsFile;
+Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
+                             std::string label, c10::ScalarType dt);
+
 inline Weights capture_module_to_host(torch::nn::Module& m,
                                       std::string label,
                                       c10::ScalarType dt) {

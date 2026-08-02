@@ -17,6 +17,8 @@
 // exactly the bug the SDXL VAE port shipped; see 4ef8dd1.) All 17 existing
 // call sites were audited and already capture owning shared_ptrs by value.
 
+#include "foxburrow/safetensors.hpp"   // capture_file_to_host
+
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -38,6 +40,26 @@
 #include "foxburrow/vram_ledger.hpp"
 
 namespace foxburrow {
+
+// See the declaration in weights.hpp for why streamed components need this
+// instead of capture_module_to_host.
+inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
+                                    std::string label, c10::ScalarType dt) {
+    Weights w(std::move(label), std::string(prefix), dt, f.home_node());
+    std::size_t n = 0;
+    for (const auto& k : f.keys()) {
+        if (k.size() < prefix.size() || k.compare(0, prefix.size(), prefix) != 0) continue;
+        // materialize(), NOT materialize_ready(): the latter converts to an
+        // inference dtype, which would unpack NVFP4/fp8 and defeat the point.
+        w.insert(k, f.materialize(k));
+        ++n;
+    }
+    w.finalize();
+    spdlog::info("weights: captured {} tensor(s) under '{}' -> {:.0f} MiB host master "
+                 "(streaming will read RAM, not the mmap)",
+                 n, prefix, w.bytes() / (1024.0 * 1024.0));
+    return w;
+}
 
 template <typename HolderT>
 class ComponentModel final : public Model<HolderT> {

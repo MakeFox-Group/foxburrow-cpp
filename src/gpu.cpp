@@ -472,10 +472,22 @@ bool Gpu::key_matches_entry(const ContentKey& k, const ledger::EntrySnapshot& e)
 std::size_t Gpu::warm_bytes(const std::vector<ContentKey>& keys) const {
     std::size_t n = 0;
     if (keys.empty()) return n;
+    // SAME PREDICATE AS tokens_for. This used to match payload ONLY, which I
+    // justified as "warmth should be content-based" -- and that was wrong the
+    // moment 22 stages started declaring REFERENCE keys (no payload), because
+    // only SDXL can name its components by content. The result was
+    // warm_bytes() == 0 for Z-Image, Flux2, Anima, Wan and LTX: placement
+    // affinity and retention heat silently dead for five of six families, with
+    // the scheduler reporting every card cold.
+    //
+    // Content matching still applies wherever a key carries a payload, so the
+    // cross-checkpoint sharing SDXL gets is unchanged; reference keys simply
+    // stop being invisible.
     for (const auto& e : residency_snapshot()) {
-        if (!e.payload.valid()) continue;
         for (const auto& k : keys) {
-            if (k.hash.valid() && k.hash == e.payload) { n += e.bytes; break; }
+            if (!key_matches_entry(k, e)) continue;
+            n += e.bytes;
+            break;
         }
     }
     return n;

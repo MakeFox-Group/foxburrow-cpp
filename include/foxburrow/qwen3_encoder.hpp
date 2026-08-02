@@ -2,6 +2,7 @@
 
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/weights.hpp"
 
 #include <torch/torch.h>
 
@@ -87,6 +88,11 @@ TORCH_MODULE(Qwen3DecoderLayer);
 // 4060 Ti run Qwen3-4B which doesn't fit at bf16 (~8 GiB params).
 struct Qwen3StreamingSource {
     SafetensorsFile* file = nullptr;
+    // HOST MASTER holding every streamed block at file dtype. When set, blocks are
+    // fetched from RAM and the mmap is never touched on the hot path -- which is
+    // the whole point: these are the largest models on the box and they were
+    // re-reading from DISK on every load.
+    const Weights*   host = nullptr;
     bool is_fp8_mixed = false;        // true for ComfyUI's fp8_mixed Qwen3
     torch::Device device{torch::kCPU};
     c10::ScalarType dtype = c10::kBFloat16;

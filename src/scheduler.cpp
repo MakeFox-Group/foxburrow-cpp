@@ -1302,13 +1302,19 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             if (!keys.empty()) return card.warm_bytes(keys);
             // FALLBACK when the stage declares no keep-set.
             //
-            // Only the four SDXL stages return content keys today; the other 38
-            // return {} (deliberately, pending the per-family landing). warm_bytes
-            // over an empty set is 0, so for Z-Image / Flux2 / Anima / Wan / LTX
-            // this line printed `cold (0 MiB resident) | warm cards=0` on EVERY
-            // placement, and the "COLD WINNER, WARM IDLE CARD PASSED OVER" alarm —
-            // which this block's own comment calls the line to grep for — could
-            // never fire for five of six families.
+            // 26 stages now declare a keep-set: SDXL's four by CONTENT (it is the
+            // only family whose per-component payloads the dispatcher caches) and
+            // 22 more by REFERENCE. warm_bytes() answers both, so the branch above
+            // is the live path for all of them.
+            //
+            // This fallback is for the 17 stages that genuinely keep nothing --
+            // init_latent, finalize, esrgan, encode_video, the SDXL prep stages.
+            //
+            // It is load-bearing history: while warm_bytes matched PAYLOAD only,
+            // reference keys counted as zero, so this line printed
+            // `cold (0 MiB resident) | warm cards=0` on EVERY placement for
+            // Z-Image / Flux2 / Anima / Wan / LTX, and the "COLD WINNER, WARM IDLE
+            // CARD PASSED OVER" alarm could never fire for five of six families.
             //
             // Worse, it contradicted the decision it was reporting: the scorer DID
             // credit those resident bytes, via the label + cross-payload sum in

@@ -1,3 +1,4 @@
+#include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/gpu_ledger.hpp"
 
 #include "foxburrow/honest_floor.hpp"   // §R-AG poll-generation settle-window
@@ -480,92 +481,25 @@ namespace {
 
 // Per-entry view used by reserve_for + estimate_eviction. Carries the
 // data needed for subset-sum selection + verbose logging.
-struct EvictCand {
-    GpuLedger::Token token;
-    double      score;        // lower = preferred-to-evict (cheaper reload)
-    std::size_t bytes;
-    std::string label;
-    bool        pinned;
-    bool        hard_active;
-    bool        soft_active;
-};
+// (EvictCand DELETED — it was eviction::Candidate with `token` spelled instead
+//  of `id` and three fields missing. The plan says in terms: "A pure planner
+//  already exists — eviction_planner.hpp. Do not build a second one." This file
+//  had one anyway, and the twins were being kept in sync BY HAND: the surviving
+//  copy's own comment reads "exactly as GpuLedger::pick_min_subset (the same
+//  algorithm) has done since the 'freed 0.0 MiB' fix". A comment asserting
+//  parity with another copy is the divergent-twin smell this rewrite deletes
+//  everywhere else — ComponentModuleCache/DeviceModuleCache were the same shape.)
+using EvictCand = eviction::Candidate;
 
 // Reload-cost estimator (bytes -> ms). PCIe Gen3 ceiling + cached I/O
-// throughput. Calibrated to ~10 GB/s effective rate (warm page cache).
-// Used for tie-breaking eviction picks AND scoring entries by reload
-// cost in the scheduler.
-constexpr double kReloadGbps    = 10.0;
-constexpr double kReloadFixedMs = 25.0;
-inline double reload_cost_ms(std::size_t bytes) {
-    const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
-    return kReloadFixedMs + gb * 1000.0 / kReloadGbps;
-}
-
-// Solve: minimum subset of `cands` (by bytes) whose sum >= need.
-// Tie-break: minimum sum of reload-cost (cheapest to re-fetch).
-//
-// For N ≤ 16 (typical: 3-8 candidates) we enumerate 2^N subsets — the
-// truly optimal selection that never over-evicts more than necessary.
-// For N > 16 we fall back to bytes-asc greedy, which is near-optimal
-// in practice and still very fast.
-std::vector<const EvictCand*> pick_min_subset(
-    const std::vector<const EvictCand*>& cands,
-    std::size_t need)
-{
-    if (need == 0 || cands.empty()) return {};
-
-    if (cands.size() <= 16) {
-        std::vector<const EvictCand*> best;
-        std::size_t best_bytes = SIZE_MAX;
-        double      best_reload = std::numeric_limits<double>::infinity();
-        const std::size_t N = cands.size();
-        const std::size_t lim = (1u << N);
-        for (std::size_t mask = 1; mask < lim; ++mask) {
-            std::size_t b = 0;
-            double      r = 0.0;
-            for (std::size_t i = 0; i < N; ++i) {
-                if (mask & (1u << i)) {
-                    b += cands[i]->bytes;
-                    r += reload_cost_ms(cands[i]->bytes);
-                }
-            }
-            if (b < need) continue;
-            if (b < best_bytes ||
-                (b == best_bytes && r < best_reload))
-            {
-                best_bytes = b;
-                best_reload = r;
-                best.clear();
-                for (std::size_t i = 0; i < N; ++i) {
-                    if (mask & (1u << i)) best.push_back(cands[i]);
-                }
-            }
-        }
-        // No subset reaches `need` — the total of everything evictable is
-        // still short. Free EVERYTHING available (best-effort) rather than
-        // nothing: returning {} here was the "freed 0.0 MiB while a STALE
-        // entry sat right there" bug. The caller + OOM-recovery handle the
-        // residual shortfall; giving up 4954 MiB of headroom because it
-        // wasn't the full 8835 MiB only guarantees the next alloc OOMs too.
-        if (best.empty()) return cands;
-        return best;
-    }
-
-    // Fallback greedy: smallest-bytes first to minimize over-eviction.
-    auto sorted = cands;
-    std::sort(sorted.begin(), sorted.end(),
-              [](const EvictCand* a, const EvictCand* b) {
-                  return a->bytes < b->bytes;
-              });
-    std::vector<const EvictCand*> pick;
-    std::size_t cum = 0;
-    for (const auto* c : sorted) {
-        pick.push_back(c);
-        cum += c->bytes;
-        if (cum >= need) break;
-    }
-    return pick;
-}
+// (The local reload_cost_ms + its kReloadGbps/kReloadFixedMs constants and the
+//  whole pick_min_subset subset-sum solver are DELETED. Both were byte-for-byte
+//  re-implementations of eviction::estimate_reload_ms and
+//  eviction::pick_min_byte_subset, down to the same 10 GB/s and 25 ms numbers
+//  and the same "no subset reaches need -> return everything" best-effort branch
+//  that the "freed 0.0 MiB while a STALE entry sat right there" fix added to
+//  BOTH copies. Two constants that must agree, maintained in two files, is how
+//  a fleet ends up pricing eviction differently depending on which caller asked.)
 
 }  // anonymous namespace
 
@@ -584,37 +518,37 @@ GpuLedger::EvictionEstimate GpuLedger::estimate_eviction(
         all.reserve(entries_.size());
         for (const auto& [tok, ie] : entries_) {
             EvictCand c;
-            c.token       = tok;
-            c.score       = score_entry(ie.e, ie.e.access_count, now);
-            c.bytes       = ie.e.bytes;
-            c.label       = ie.e.family + ":" + ie.e.subkind + " '" + ie.e.label + "'";
-            c.pinned      = ie.e.pinned;
-            c.hard_active = (hard_active.count(tok) > 0);
-            c.soft_active = (soft_active.count(tok) > 0) && !c.hard_active;
+            c.id             = tok;
+            c.score          = score_entry(ie.e, ie.e.access_count, now);
+            c.bytes          = ie.e.bytes;
+            c.reload_cost_ms = eviction::estimate_reload_ms(ie.e.bytes);
+            c.label          = ie.e.family + ":" + ie.e.subkind + " '" + ie.e.label + "'";
+            c.pinned         = ie.e.pinned;
+            c.hard_active    = (hard_active.count(tok) > 0);
+            c.soft_active    = (soft_active.count(tok) > 0) && !c.hard_active;
+            // Shared-payload identity: entries backed by one payload free nothing
+            // until the LAST of them goes. 0 = payload not computed, which the
+            // planner treats as unique -- an unknown payload must never be
+            // ASSUMED shared with anything.
+            c.group_id       = ie.e.payload.valid()
+                             ? (ie.e.payload.digest.hi ^ ie.e.payload.digest.lo) : 0;
             all.push_back(std::move(c));
         }
     }
-    std::vector<const EvictCand*> p1, p2;
-    for (const auto& c : all) {
-        if (c.pinned || c.hard_active) continue;
-        if (c.soft_active) p2.push_back(&c);
-        else               p1.push_back(&c);
+    {   // holders per group, so the planner can order last-holder-last
+        std::unordered_map<std::uint64_t, int> n;
+        for (const auto& c : all) if (c.group_id) ++n[c.group_id];
+        for (auto& c : all) if (c.group_id) c.holders = n[c.group_id];
     }
-
-    auto pick1 = pick_min_subset(p1, bytes_needed);
-    std::size_t freed = 0;
-    for (const auto* c : pick1) { freed += c->bytes; est.reload_cost_ms += reload_cost_ms(c->bytes); }
-    est.entries_evicted += static_cast<int>(pick1.size());
-
-    if (freed < bytes_needed) {
-        // Phase 2: also consider soft-active.
-        const std::size_t still = bytes_needed - freed;
-        auto pick2 = pick_min_subset(p2, still);
-        for (const auto* c : pick2) { freed += c->bytes; est.reload_cost_ms += reload_cost_ms(c->bytes); }
-        est.entries_evicted += static_cast<int>(pick2.size());
-    }
-    est.bytes_freeable = freed;
-    est.sufficient = (freed >= bytes_needed);
+    // THE SHARED PLANNER. eviction::plan() does exactly what the two open-coded
+    // phases here did -- phase 1 stale-only, phase 2 dipping into soft-active for
+    // the residual -- including skipping pinned/hard_active and the best-effort
+    // "nothing reaches need, so report everything" branch.
+    const auto plan = eviction::plan(bytes_needed, all);
+    est.bytes_freeable  = plan.total_freeable_bytes();
+    est.reload_cost_ms  = plan.total_reload_ms();
+    est.entries_evicted = static_cast<int>(plan.total_entries());
+    est.sufficient      = plan.sufficient(bytes_needed);
     return est;
 }
 
@@ -632,15 +566,27 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
         all.reserve(entries_.size());
         for (const auto& [tok, ie] : entries_) {
             EvictCand c;
-            c.token       = tok;
-            c.score       = score_entry(ie.e, ie.e.access_count, now);
-            c.bytes       = ie.e.bytes;
-            c.label       = ie.e.family + ":" + ie.e.subkind + " '" + ie.e.label + "'";
-            c.pinned      = ie.e.pinned;
-            c.hard_active = (hard_active.count(tok) > 0);
-            c.soft_active = (soft_active.count(tok) > 0) && !c.hard_active;
+            c.id             = tok;
+            c.score          = score_entry(ie.e, ie.e.access_count, now);
+            c.bytes          = ie.e.bytes;
+            c.reload_cost_ms = eviction::estimate_reload_ms(ie.e.bytes);
+            c.label          = ie.e.family + ":" + ie.e.subkind + " '" + ie.e.label + "'";
+            c.pinned         = ie.e.pinned;
+            c.hard_active    = (hard_active.count(tok) > 0);
+            c.soft_active    = (soft_active.count(tok) > 0) && !c.hard_active;
+            // Shared-payload identity: entries backed by one payload free nothing
+            // until the LAST of them goes. 0 = payload not computed, which the
+            // planner treats as unique -- an unknown payload must never be
+            // ASSUMED shared with anything.
+            c.group_id       = ie.e.payload.valid()
+                             ? (ie.e.payload.digest.hi ^ ie.e.payload.digest.lo) : 0;
             all.push_back(std::move(c));
         }
+    }
+    {   // holders per group, so the planner can order last-holder-last
+        std::unordered_map<std::uint64_t, int> n;
+        for (const auto& c : all) if (c.group_id) ++n[c.group_id];
+        for (auto& c : all) if (c.group_id) c.holders = n[c.group_id];
     }
 
     // Verbose residency log: shows EVERY entry with its tier tag so the
@@ -663,7 +609,7 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
                          "(reload≈{:.0f}ms)  {}",
                          device_.str(), tag, c.score,
                          c.bytes / (1024.0 * 1024.0),
-                         reload_cost_ms(c.bytes),
+                         c.reload_cost_ms,
                          c.label);
         }
     }
@@ -684,12 +630,40 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
     std::vector<const EvictCand*> ordered;   // stale first, then soft; score asc within
     for (const auto& c : all)
         if (!c.pinned && !c.hard_active && !c.soft_active) ordered.push_back(&c);
+    // Pull shared-payload groups together, LAST HOLDER LAST, without disturbing
+    // the score ordering between groups (a group takes the position of its
+    // first member). Releasing a non-last holder frees nothing, so a group split
+    // across the list makes the loop do real work for zero bytes and then
+    // possibly widen to soft-active it did not need.
+    //
+    // This is a WORK saving, not a correctness fix: the loop below credits each
+    // victim by the allocator's ACTUAL live drop, so a release that frees
+    // nothing already contributes 0 and moves on. Correctness comes from
+    // measuring, exactly as the plan requires; grouping just stops it measuring
+    // the same zero several times.
+    auto regroup = [](std::vector<const EvictCand*>& v) {
+        std::vector<std::uint64_t> seq;
+        std::unordered_map<std::uint64_t, std::vector<const EvictCand*>> members;
+        std::vector<const EvictCand*> out;
+        out.reserve(v.size());
+        for (const auto* c : v) {
+            if (!c->group_id || c->holders <= 1) { out.push_back(c); continue; }
+            if (!members.count(c->group_id)) seq.push_back(c->group_id);
+            members[c->group_id].push_back(c);
+        }
+        for (std::uint64_t g : seq)
+            for (const auto* c : members[g]) out.push_back(c);
+        v.swap(out);
+    };
+    regroup(ordered);
+
     bool widened = false;
-    auto widen_to_soft = [&]() {
+    auto widen_to_soft = [&, regroup]() {
         if (widened) return;
         widened = true;
         for (const auto& c : all)
             if (!c.pinned && !c.hard_active && c.soft_active) ordered.push_back(&c);
+        regroup(ordered);
     };
 
     std::size_t freed = 0;       // allocator-confirmed logical release (live delta)
@@ -768,7 +742,7 @@ std::size_t GpuLedger::reserve_for(std::size_t bytes_needed,
         UnloadOutcome outcome = UnloadOutcome::Gone;
         {
             ComponentLoadScope evict_scope(StageKind::EVICT, c->label);
-            hook_freed = unload(c->token, &outcome, /*respect_pins=*/true);   // drops the holder → live falls
+            hook_freed = unload(c->id, &outcome, /*respect_pins=*/true);   // drops the holder → live falls
         }
         // Only TALLY this victim as evicted if the unload hook actually released
         // the storage. A still-shared content-addressed module DECLINES (hook

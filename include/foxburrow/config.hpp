@@ -122,7 +122,14 @@ struct PoolConfig {
 // schedule as a 6.7 GiB checkpoint.
 struct TypePolicy {
     double evict_priority = 1.0;    // <1 = evicted first (matches the LoRA convention)
-    int    max_age_min    = 0;      // 0 = no age cap
+    // (`max_age_min` DELETED. It was parsed here and shipped in the example —
+    //  and set in a live INI — with NO reader anywhere, so the per-type age cap
+    //  was a no-op. Deleted rather than implemented: an absolute wall-clock cap
+    //  on a HOST RAM cache is the wrong policy. Evicting a 200 MiB LoRA at
+    //  2 hours idle while the pool sits well under its size_gib frees bytes
+    //  nobody wants and guarantees a disk re-read — the exact cost the pool
+    //  exists to avoid. Unused budgeted RAM is not a saved resource; the
+    //  priority-weighted recency the pool already uses is the right policy.)
 };
 
 struct CachesConfig {

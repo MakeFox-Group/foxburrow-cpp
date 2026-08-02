@@ -1252,13 +1252,18 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     return px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
 }
 
-std::vector<std::uint8_t> LtxPipeline::stage_encode_video(const Geometry& geo,
+std::vector<std::uint8_t> LtxPipeline::stage_encode_video(const GenerateParams& req,
+                                                          const Geometry& geo,
                                                           const torch::Tensor& clip) {
     VideoEncodeParams vp;
     vp.width   = geo.width;
     vp.height  = geo.height;
     vp.fps_num = geo.fps;
-    vp.cq      = 23;
+    // req.video_cq, not a hardcoded 23. The HTTP layer parses and
+    // range-validates this and Wan honours it, so LTX was silently discarding a
+    // parameter the caller had every reason to believe applied — the same
+    // shape of silent drop as Anima's variation seed.
+    vp.cq      = req.video_cq;
     VideoEncoderSession enc(vp, device_.index());
     enc.submit(clip.to(device_));
     auto out = enc.finish();

@@ -787,7 +787,7 @@ inline constexpr int kMaxSteps = 150;
 // branch emits SdxlEsrganStage with no latent alternative. Inpaint + hires DOES
 // have a base latent and is served by SdxlLatentUpscaleHiresStage, so it must
 // not be rejected here.
-void validate_enhance_upscaler(const GenerateParams& p);
+void validate_enhance_upscaler(const GenerateParams& p, ModelFamily family);
 
 // get_or<T> template — primary declared once, specialized below; both
 // the HTTP and WS paths consume the same overload set, so we forward-
@@ -1387,7 +1387,13 @@ void ws_handle_submit(WSSession& session,
             // Enhance + latent/empty upscaler is unrunnable — reject here, now
             // that init_image/init_mask are populated (they are not inside
             // parse_generate_query).
-            validate_enhance_upscaler(p);
+            // Family FIRST — the enhance rule is SDXL-specific (see the
+            // validator), and resolving it after the check is what let it reject
+            // Anima's implemented latent-enhance path.
+            foxburrow::ModelFamily fam_for_validate = foxburrow::ModelFamily::SDXL;
+            if (auto e0 = dispatcher.registry().find_checkpoint(p.model))
+                fam_for_validate = family_of(e0->kind);
+            validate_enhance_upscaler(p, fam_for_validate);
             // Reject work for unhashed/unknown models before queuing.
             if (auto why = validate_models_ready(dispatcher.registry(), p)) {
                 return err("model_not_ready", *why);
@@ -1592,13 +1598,14 @@ void ws_handle_claim(WSSession& session,
                     get_or<float>(q, "denoising_strength", 0.75f);
             }
             // See the sibling WS submitter: init_image/init_mask are only
-            // populated here, not inside parse_generate_query.
-            validate_enhance_upscaler(p);
-            if (auto why = validate_models_ready(dispatcher.registry(), p))
-                return err("model_not_ready", *why);
+            // populated here, not inside parse_generate_query. Family is
+            // resolved BEFORE the enhance check — that rule is SDXL-specific.
             foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
             if (auto entry = dispatcher.registry().find_checkpoint(p.model))
                 family = family_of(entry->kind);
+            validate_enhance_upscaler(p, family);
+            if (auto why = validate_models_ready(dispatcher.registry(), p))
+                return err("model_not_ready", *why);
             // Spec retention-heat (§7.12.6): record the real model use so the
             // keeper-lease (§7.9) + value() warmth bias (§7.10.3) track demand.
             foxburrow::broker_instance().on_model_use(
@@ -2501,7 +2508,14 @@ std::pair<std::string, std::vector<LoraRequest>> extract_loras(const std::string
     return {out, loras};
 }
 
-void validate_enhance_upscaler(const GenerateParams& p) {
+void validate_enhance_upscaler(const GenerateParams& p, ModelFamily family) {
+    // SDXL ONLY. The rule below is a property of SDXL's enhance DAG, but the
+    // check ran family-agnostically at submit — so it rejected Anima enhance
+    // requests whose latent path is fully implemented, making a working feature
+    // unreachable from the API. Every other family either has no enhance DAG at
+    // all (in which case nothing reaches here) or has one that accepts a latent
+    // upscaler, so gating on SDXL is both necessary and sufficient.
+    if (family != ModelFamily::SDXL) return;
     const bool enhance = p.hires_upscale > 1.001f
                       && !p.init_image.empty() && p.init_mask.empty();
     if (!enhance) return;
@@ -4101,8 +4115,16 @@ void handle_one_request(
                             // Enhance + latent/empty upscaler — checked here, where
                             // init_image/init_mask are finally populated. Throws
                             // BadParamError, caught by this handler's own wrapper
-                            // and rendered as a 400 naming the parameter.
-                            validate_enhance_upscaler(p);
+                            // and rendered as a 400 naming the parameter. Family
+                            // first: the rule is SDXL-specific.
+                            {
+                                foxburrow::ModelFamily fam_v =
+                                    foxburrow::ModelFamily::SDXL;
+                                if (auto e0 = dispatcher.registry()
+                                        .find_checkpoint(p.model))
+                                    fam_v = family_of(e0->kind);
+                                validate_enhance_upscaler(p, fam_v);
+                            }
                             // Reject work for unhashed/unknown models before queuing.
                             if (auto why = validate_models_ready(
                                     dispatcher.registry(), p)) {

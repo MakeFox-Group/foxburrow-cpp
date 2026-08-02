@@ -914,6 +914,14 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     // resident, and reserve exactly that. choose_tiling PREDICTS; it never
     // generates-and-catches an OOM.
     auto tiling = WanVAEImpl::choose_tiling(g.lh, g.lw, g.lt, impl_->device, torch::kBFloat16, clip_bytes);
+    // Honour the VAE_DECODE_TILED contract stage.cpp documents. Wan tiles
+    // routinely — choose_tiling only returns a positive tile_latent when the
+    // decode will actually split — and every one of those was being recorded as
+    // a plain VAE_DECODE, so the analytics dimension was wrong for the family
+    // that uses tiling most. Same fix Anima and Z-Image got; Wan was the last.
+    foxburrow::set_stage_kind(tiling.tile_latent > 0
+                                  ? foxburrow::StageKind::VAE_DECODE_TILED
+                                  : foxburrow::StageKind::VAE_DECODE);
     const std::size_t act = WanVAEImpl::predict_decode_bytes(
         g.lh, g.lw, g.lt, tiling.tile_latent, tiling.overlap_latent, torch::kBFloat16)
         + clip_bytes;

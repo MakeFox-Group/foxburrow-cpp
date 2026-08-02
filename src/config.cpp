@@ -695,7 +695,6 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         }
         TypePolicy tp;
         tp.evict_priority = get_or<double>(*sptr, "evict_priority", tp.evict_priority);
-        tp.max_age_min    = std::max(0, get_or<int>(*sptr, "max_age_min", tp.max_age_min));
         c.caches.type_policy[tname] = tp;
     }
     if (!c.caches.pools.empty()) {

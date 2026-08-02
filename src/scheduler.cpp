@@ -937,8 +937,17 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                 // tier is insufficient. Within each allowed set the planner stays
                 // byte-optimal. A model is never evicted to make room while a
                 // strictly-colder candidate could have freed the space.
+                // Bound is EvictLast, not ActiveJob. Keeper/pinned residents
+                // classify as EvictLast, so an ActiveJob bound never admitted
+                // them to `allowed` at any escalation step — which made the
+                // "keeper is a PREFERENCE, not an exclusion" fix directly above
+                // inert: the tier system was supposed to reach keepers as a last
+                // resort and could not. Harmless today only because keeper
+                // election needs on_model_use, which the WS path does not call;
+                // the moment anyone wires that up, this silently becomes the
+                // empty-evictable-set stall the earlier fix was written to cure.
                 for (int max_tier = 0;
-                     max_tier <= foxburrow::evict_order(foxburrow::EvictTier::ActiveJob);
+                     max_tier <= foxburrow::evict_order(foxburrow::EvictTier::EvictLast);
                      ++max_tier) {
                     std::vector<foxburrow::eviction::Candidate> allowed;
                     allowed.reserve(cands.size());

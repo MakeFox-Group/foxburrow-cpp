@@ -213,7 +213,8 @@ public:
                                    const torch::Tensor& cond = {});   // -> latent
     torch::Tensor stage_vae_decode(const GenerateParams& req, const Geometry& geo,
                                    const torch::Tensor& latent);  // -> [t,3,H,W] in [0,1]
-    std::vector<std::uint8_t> stage_encode_video(const Geometry& geo,
+    std::vector<std::uint8_t> stage_encode_video(const GenerateParams& req,
+                                                 const Geometry& geo,
                                                  const torch::Tensor& clip);
 
     // Component load/unload, each independently evictable.

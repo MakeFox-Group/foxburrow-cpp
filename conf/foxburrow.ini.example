@@ -133,7 +133,6 @@ qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
 #
 # [type-sdxl-loras]
 # evict_priority = 0.10     # <1 = evicted before checkpoints
-# max_age_min    = 120
 #
 # The standalone override VAE is the case where >1 matters: ONE ~161 MiB file
 # shared by every SDXL checkpoint, and the cheapest resident to reload -- so a

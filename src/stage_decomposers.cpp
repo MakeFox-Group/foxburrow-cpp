@@ -2660,7 +2660,7 @@ public:
         auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         JobResult r;
         r.content_type = "video/mp4";
-        r.bytes = pipe->stage_encode_video(geo_, clip);
+        r.bytes = pipe->stage_encode_video(req, geo_, clip);
         WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
         set_state(StageState::Done);
     }

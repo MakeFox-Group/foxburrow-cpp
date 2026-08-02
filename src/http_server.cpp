@@ -4,6 +4,7 @@
 #include "foxburrow/bgremover_cache.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/gpu_class.hpp"   // /vram: per-card capability class
+#include "foxburrow/family_traits.hpp"   // accepts_init_image submit gate
 #include "foxburrow/model_cache.hpp"   // /host_cache: [cache-N] pool state
 #include "foxburrow/sdxl_components.hpp"   // SdxlCheckpointModel (warm_baked reads its value)
 #include "foxburrow/model_loader_gate.hpp"
@@ -788,6 +789,9 @@ inline constexpr int kMaxSteps = 150;
 // have a base latent and is served by SdxlLatentUpscaleHiresStage, so it must
 // not be rejected here.
 void validate_enhance_upscaler(const GenerateParams& p, ModelFamily family);
+// Reject init_image/init_mask for a family with no img2img path (Z-Image,
+// Flux2) instead of silently rendering txt2img. Defined beside the above.
+void validate_init_image_support(const GenerateParams& p, ModelFamily family);
 
 // get_or<T> template — primary declared once, specialized below; both
 // the HTTP and WS paths consume the same overload set, so we forward-
@@ -1398,6 +1402,7 @@ void ws_handle_submit(WSSession& session,
             foxburrow::ModelFamily fam_for_validate = foxburrow::ModelFamily::SDXL;
             if (auto e0 = dispatcher.registry().find_checkpoint(p.model))
                 fam_for_validate = family_of(e0->kind);
+            validate_init_image_support(p, fam_for_validate);
             validate_enhance_upscaler(p, fam_for_validate);
             // Reject work for unhashed/unknown models before queuing.
             if (auto why = validate_models_ready(dispatcher.registry(), p)) {
@@ -1608,6 +1613,7 @@ void ws_handle_claim(WSSession& session,
             foxburrow::ModelFamily family = foxburrow::ModelFamily::SDXL;
             if (auto entry = dispatcher.registry().find_checkpoint(p.model))
                 family = family_of(entry->kind);
+            validate_init_image_support(p, family);
             validate_enhance_upscaler(p, family);
             if (auto why = validate_models_ready(dispatcher.registry(), p))
                 return err("model_not_ready", *why);
@@ -2572,6 +2578,26 @@ std::pair<std::string, std::vector<LoraRequest>> extract_loras(const std::string
     static const std::regex multispace(R"( {2,})");
     out = std::regex_replace(out, multispace, " ");
     return {out, loras};
+}
+
+// Reject init_image / init_mask for a family whose pipeline never reads them.
+//
+// Z-Image and Flux2 contain ZERO references to init_image, so img2img, inpaint
+// and enhance requests to either were rendered as pure txt2img and returned
+// SUCCESS -- the caller got a plausible image for their prompt and no signal
+// that the thing they supplied had been discarded. Round 4 closed exactly this
+// shape for samplers and schedulers; this is the same defect one parameter over.
+//
+// Keyed on FamilyTraits rather than a list here, so a family that gains img2img
+// flips one registration field instead of needing someone to remember this site.
+void validate_init_image_support(const GenerateParams& p, ModelFamily family) {
+    if (p.init_image.empty() && p.init_mask.empty()) return;
+    const auto* t = FamilyRegistry::instance().find(family);
+    if (!t || t->accepts_init_image) return;
+    throw BadParamError("init_image",
+        std::string(family_to_string(family)) + " does not implement img2img: it "
+        "has no init_image path, so the supplied image would be ignored and a "
+        "plain txt2img returned", 0);
 }
 
 void validate_enhance_upscaler(const GenerateParams& p, ModelFamily family) {
@@ -4238,6 +4264,7 @@ void handle_one_request(
                                 if (auto e0 = dispatcher.registry()
                                         .find_checkpoint(p.model))
                                     fam_v = family_of(e0->kind);
+                                validate_init_image_support(p, fam_v);
                                 validate_enhance_upscaler(p, fam_v);
                             }
                             // Reject work for unhashed/unknown models before queuing.

@@ -64,6 +64,25 @@ struct FamilyTraits {
     // Blackwell and 24576 MiB dequantised on Ada -- a 2.76x error, in the
     // dangerous direction, for any card that cannot execute NVFP4.
     std::function<std::size_t(const GpuClass&)> keep_estimate;
+
+    // Does this family's pipeline actually CONSUME init_image / init_mask?
+    //
+    // Registered rather than switched, per this file's whole premise: a family
+    // is added by REGISTRATION, and a submit-time gate holding a hardcoded list
+    // would be one more place to forget when a family gains img2img.
+    //
+    // False for Z-Image and Flux2, whose pipelines contain ZERO references to
+    // init_image -- so an img2img, inpaint or enhance request to either was
+    // silently rendered as pure txt2img and reported as SUCCESS. Same
+    // silent-substitution class as the sampler/scheduler `.value_or()` closed in
+    // round 4: the daemon answered a different question than the one asked, with
+    // no error and no log line.
+    //
+    // LAST FIELD ON PURPOSE. Every register_family() call is positional
+    // aggregate initialisation, so inserting this mid-struct would silently
+    // shift every later member; at the end, the existing registrations keep the
+    // `true` default and only the two that differ have to say so.
+    bool accepts_init_image = true;
 };
 
 class FamilyRegistry {

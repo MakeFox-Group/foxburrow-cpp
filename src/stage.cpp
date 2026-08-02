@@ -341,6 +341,14 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     if (op == "vae_decode_final_hires" ||
         op == "vae_decode_final" ||
         op == "vae_decode")              return StageKind::VAE_DECODE;
+    // Pipeline-prepare (resolve + materialise the checkpoint bag) and the LoRA
+    // bake. BOTH were unmapped, so every SDXL job emitted an UNKNOWN
+    // queue_stages row for its heaviest cold step — and UNKNOWN is precisely
+    // what a "LOAD_* share of stage-seconds" analysis has to discard, which is
+    // this plan's primary metric. The kinds already existed; only the two
+    // strings were missing.
+    if (op == "load")                    return StageKind::LOAD_CHECKPOINT;
+    if (op == "bake")                    return StageKind::BAKE_LORA;
     if (op == "esrgan")                  return StageKind::ESRGAN;
     if (op == "finalize")                return StageKind::FINALIZE;
     if (op == "enhance_source")          return StageKind::ENHANCE_SOURCE;

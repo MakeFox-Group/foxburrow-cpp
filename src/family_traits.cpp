@@ -53,7 +53,8 @@ void register_builtin_families(FamilyRegistry& r) {
         [](const GpuClass&) {
             return vram_coeff::kZImageDitReserveBytes +
                    vram_coeff::kZImageQwen3WeightsBytes;
-        }});
+        },
+        /*accepts_init_image=*/false});   // zimage_pipeline.cpp: 0 references
 
     // ---- Flux2 -----------------------------------------------------------
     r.register_family({
@@ -61,7 +62,8 @@ void register_builtin_families(FamilyRegistry& r) {
         {S::Flux2Dit, S::Flux2Qwen3, S::Flux2Vae},
         [](const GpuClass&) {
             return vram_coeff::kFlux2DitReserveBytes + 4000ull * MiB;
-        }});
+        },
+        /*accepts_init_image=*/false});   // flux2_pipeline.cpp: 0 references
 
     // ---- LTX -------------------------------------------------------------
     // Gemma dominates and does NOT stream; the DiT does. NVFP4 stays PACKED

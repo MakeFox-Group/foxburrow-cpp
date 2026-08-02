@@ -81,8 +81,28 @@ public:
     [[nodiscard]] bool would_overflow(std::size_t bytes) const;
 
     void erase(const ContentKey&);
-    void trim_to_budget();
+    // (`trim_to_budget()` DELETED — zero callers, and nothing could ever need
+    //  it: evict_to_fit_ already runs on every insert and max_bytes_ is fixed at
+    //  construction, so there is no moment when the pool is over budget and not
+    //  already trimming. It was a manual lever for a state that cannot occur.)
     void set_on_evict(OnEvict cb);
+
+    // Drop masters that are DEAD: no host bytes, no device copy left on any
+    // card, and nobody but this pool holding them. Returns how many went.
+    //
+    // Needed because the byte-driven evictor cannot touch them -- evicting a
+    // host-weightless master frees zero host bytes, so it can never move
+    // evict_to_fit_ toward its goal and is skipped there by design. Without a
+    // second path those masters are IMMORTAL, which is precisely what
+    // ComponentStore's old private map did: it had no erase at all, so every
+    // distinct payload the process ever saw kept a loader closure and a
+    // SafetensorsFile mapping alive until exit.
+    //
+    // Deliberately does NOT fire on_evict_. That callback sheds pipelines
+    // holding an evicted checkpoint; a master with no copies and no holders is
+    // not something any pipeline is using, so announcing it as an eviction
+    // would shed live work for a reclaim that freed nothing anyone wanted.
+    std::size_t reap_dead();
 
     [[nodiscard]] std::size_t resident_bytes() const;
     [[nodiscard]] std::size_t max_bytes() const noexcept { return max_bytes_; }
@@ -168,6 +188,19 @@ public:
 
     [[nodiscard]] std::size_t host_bytes_total() const;
     [[nodiscard]] std::vector<ModelPool*> pools();
+
+    // Find a master by CONTENT alone, across every pool. Does not bump LRU and
+    // never produces.
+    //
+    // For callers that hold a payload digest but not the identity that produced
+    // it -- ComponentStore's resident_copy()/drop() are given (payload, device,
+    // dtype) and nothing else, so they cannot name a pool. ContentKey compares
+    // and hashes on the payload only when the hash is valid, so a key carrying
+    // just the digest matches the stored one. Scanning is fine: pools number in
+    // the low single digits, and the alternative -- a payload->pool side index --
+    // is a second map that can disagree with the first, which is the exact defect
+    // this unification exists to remove.
+    [[nodiscard]] std::shared_ptr<ModelBase> find(const ContentKey&) const;
 
 private:
     ModelCache() = default;

@@ -189,13 +189,18 @@ protected:
             // "use_count() <= 1 on the wrapper" test used by the upscaler and
             // bgremover ports would free a module still in use mid-decode.
             std::weak_ptr<AutoencoderKL> weak = model;
-            re.unload = [weak, this, idx = g.cuda_index()]() -> bool {
+            // weak_from_this(), not `this` — the pool can now reap a master, so a
+            // raw capture would leave this hook calling into freed memory.
+            std::weak_ptr<ModelBase> wself = this->weak_from_this();
+            re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
                 auto sp = weak.lock();
                 if (!sp) return true;
                 if ((*sp).ptr().use_count() > 1) return false;   // still adopted
+                auto self = wself.lock();
+                if (!self) return true;   // master reaped; the copy went with it
                 // Propagate the real outcome — see Model::drop_copy. `false`
                 // means the copy is not published yet, so declining is correct.
-                return drop_copy(idx);
+                return self->drop_copy_idx(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }

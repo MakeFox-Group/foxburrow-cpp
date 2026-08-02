@@ -148,6 +148,13 @@ public:
         return std::static_pointer_cast<M>(module_);
     }
 
+    // Strong references to the module, INCLUDING this copy's own. Model's
+    // holders_on() subtracts that one. Exposed raw because the families do not
+    // agree on what "held" means: ComponentModel's DECLINE is on the INNER torch
+    // holder's refcount (callers adopt the module OUT of the copy, so this outer
+    // pointer stays unique and testing it would free a module mid-forward).
+    [[nodiscard]] long module_use_count() const noexcept { return module_.use_count(); }
+
 private:
     // Never null: created with the copy so mutation_mu() is always valid, even
     // on a default-constructed (invalid) DeviceCopy.
@@ -163,7 +170,14 @@ private:
     Form          form_  = Form::Full;
 };
 
-class ModelBase {
+// enable_shared_from_this is LOAD-BEARING, not a convenience. Every ledger
+// unload hook needs a way back to its master, and capturing a raw `this` leaves
+// a hook pointing at freed memory the moment a master is actually erased --
+// pthread_mutex_lock on garbage the next time eviction runs. That was latent
+// only because no store had a real drop path: ComponentStore never erased and
+// ModelPool skipped host_bytes()==0 masters, so masters were immortal. Giving
+// the pool a reaper makes it live, so the hooks take weak_from_this() instead.
+class ModelBase : public std::enable_shared_from_this<ModelBase> {
 public:
     explicit ModelBase(ContentKey key) : key_(std::move(key)) {}
     virtual ~ModelBase() = default;
@@ -198,6 +212,26 @@ public:
     // eviction through the registry (so its unload hook re-checks under the
     // registry lock) need the token rather than dropping the copy directly.
     [[nodiscard]] virtual std::uint64_t device_token_on(const Gpu&) const noexcept = 0;
+
+    // Parties holding this card's payload BEYOND the store itself. >0 means an
+    // evictor must DECLINE: someone adopted the module out of the DeviceCopy and
+    // may be mid-forward on it.
+    //
+    // This is the plan's holders(), and it exists to give ONE name to a test
+    // that was open-coded three different ways -- ComponentModel checked the
+    // INNER torch holder's refcount, the upscaler/bgremover checked the OUTER
+    // shared_ptr, the VAE checked ptr().use_count(). Those differ because the
+    // families genuinely differ in what callers adopt, so this stays virtual
+    // rather than forcing one spelling on all of them; what it removes is three
+    // hand-written refcount comparisons whose polarity had to be re-derived at
+    // every site.
+    [[nodiscard]] virtual std::size_t holders_on(const Gpu&) const noexcept = 0;
+
+    // Drop this card's copy by ORDINAL. Needed by the unload hooks, which run
+    // from the ledger with no Gpu& in hand and must not resurrect one by index
+    // (that is the lane-vs-ordinal confusion 3c2c103 removed). False = there was
+    // no copy to drop, which the ledger reads as "already gone".
+    virtual bool drop_copy_idx(int cuda_index) = 0;
 
     // ---- Warmth. ONE notion, here, rather than one per cache. ----
     void touch() noexcept {
@@ -254,6 +288,10 @@ public:
     [[nodiscard]] bool resident_on(const Gpu&) const noexcept override { return false; }
     [[nodiscard]] std::size_t device_bytes_on(const Gpu&) const noexcept override { return 0; }
     [[nodiscard]] std::uint64_t device_token_on(const Gpu&) const noexcept override { return 0; }
+    // No device copy exists, so nobody can be holding one and there is nothing
+    // to drop. Both answers are facts about this class, not "unknown".
+    [[nodiscard]] std::size_t holders_on(const Gpu&) const noexcept override { return 0; }
+    bool drop_copy_idx(int) override { return false; }
 };
 
 // Typed master. `Module` is the concrete thing a card ends up holding --
@@ -421,6 +459,23 @@ public:
     }
 
     void drop_from(Gpu& g) override { drop_copy(model_card_index(g)); }
+
+    bool drop_copy_idx(int cuda_index) override { return drop_copy(cuda_index); }
+
+    // Adopters of this card's copy, not counting the copy's own reference.
+    //
+    // The generic answer is the outer module pointer's refcount, which is right
+    // for every master whose callers hold the shared_ptr they were handed
+    // (upscaler, bgremover, VLM). ComponentModel OVERRIDES this: its callers
+    // adopt the inner torch holder out of the copy, so the outer pointer stays
+    // unique and this would report 0 while a forward is running on the weights.
+    [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
+        std::lock_guard<std::mutex> lk(copies_mu_);
+        auto it = copies_.find(model_card_index(g));
+        if (it == copies_.end() || !it->second.valid()) return 0;
+        const long uc = it->second.module_use_count();
+        return uc > 1 ? static_cast<std::size_t>(uc - 1) : 0;
+    }
 
     // Drop by PHYSICAL cuda ordinal. The registry's unload hook runs deep inside
     // eviction and has the ordinal, not a Gpu& -- and reaching back through Gpus

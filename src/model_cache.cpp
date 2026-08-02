@@ -116,6 +116,36 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     }
 }
 
+std::size_t ModelPool::reap_dead() {
+    // A forever pool is defined by never dropping anything; reaping there would
+    // contradict the one guarantee it makes.
+    if (forever_) return 0;
+    std::size_t reaped = 0;
+    std::unique_lock lk(mu_);
+    for (auto it = lru_.begin(); it != lru_.end(); ) {
+        auto m = map_.find(*it);
+        if (m == map_.end()) { it = lru_.erase(it); continue; }   // stale index
+        const auto& model = m->second.model;
+        // use_count()==1 means THIS POOL is the only owner. Anything else — a
+        // pipeline mid-stage, a store handing out a master — and it is live.
+        if (model.use_count() != 1 || model->host_bytes() != 0) { ++it; continue; }
+        bool resident_anywhere = false;
+        if (Gpus::initialised()) {
+            for (Gpu* g : Gpus::instance().all()) {
+                if (g && model->device_token_on(*g)) { resident_anywhere = true; break; }
+            }
+        }
+        // A resident copy is the master's whole reason to exist: reaping it
+        // would strand the ledger Entry (~Model destroys copies_ directly, with
+        // no unload hook) as a phantom charging for VRAM nobody holds.
+        if (resident_anywhere) { ++it; continue; }
+        map_.erase(m);
+        it = lru_.erase(it);
+        ++reaped;
+    }
+    return reaped;
+}
+
 std::shared_ptr<ModelBase>
 ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
     std::shared_ptr<Latch> latch;
@@ -205,6 +235,18 @@ ModelPool::get_or_produce(const ContentKey& key, const Producer& produce) {
     }
     latch->cv.notify_all();
     if (err) std::rethrow_exception(err);
+    // Sweep dead masters on the COLD path only. A cold produce is the one moment
+    // new masters appear, it already costs a disk load (which dwarfs an
+    // O(entries) scan), and putting the sweep here keeps it off every warm get().
+    // Runs with the pool mutex RELEASED -- reap_dead takes it itself.
+    //
+    // It cannot reap what we just made: `made`, map_ and latch->value all hold
+    // it, so its use_count is >= 3 and reap_dead only takes masters this pool
+    // alone owns.
+    if (const std::size_t n = reap_dead(); n > 0) {
+        spdlog::info("cache pool '{}': reaped {} dead master(s) — no host bytes, "
+                     "no device copy, no holder", id_, n);
+    }
     return made;
 }
 
@@ -215,11 +257,6 @@ void ModelPool::erase(const ContentKey& k) {
     resident_ -= std::min(resident_, it->second.model->host_bytes());
     lru_.erase(it->second.lru);
     map_.erase(it);
-}
-
-void ModelPool::trim_to_budget() {
-    std::unique_lock lk(mu_);
-    evict_to_fit_(0, lk);
 }
 
 std::vector<ModelPool::EntryInfo> ModelPool::entries() const {
@@ -331,6 +368,13 @@ std::vector<ModelPool*> ModelCache::pools() {
     out.reserve(pools_.size());
     for (auto& p : pools_) out.push_back(p.get());
     return out;
+}
+
+std::shared_ptr<ModelBase> ModelCache::find(const ContentKey& key) const {
+    for (const auto& p : pools_) {
+        if (auto m = p->get(key)) return m;
+    }
+    return nullptr;
 }
 
 }  // namespace foxburrow

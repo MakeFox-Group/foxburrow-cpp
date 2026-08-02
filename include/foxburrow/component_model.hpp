@@ -31,6 +31,7 @@
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/gpus.hpp"
 #include "foxburrow/model_base.hpp"
+#include "foxburrow/model_cache.hpp"         // masters live in ModelPool, not here
 #include "foxburrow/model_loader_gate.hpp"   // bound concurrent cold disk reads
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"
@@ -52,9 +53,36 @@ public:
           evict_priority_(evict_priority), src_pin_(std::move(src_pin)),
           loader_(std::move(loader)), min_bytes_(std::move(min_bytes)) {}
 
-    // Materialised straight onto the device; src_pin_ keeps the upstream source
-    // alive but is not a host copy this pool budgets.
+    // Zero, and it is a MEASUREMENT rather than a placeholder.
+    //
+    // materialise() below runs the loader with the DEVICE as its destination:
+    // weights go mmap -> (transient convert) -> VRAM, and the transient dies
+    // with the call. What this master retains host-side is a loader closure and
+    // a mapping. The mapping's pages are page cache, which the kernel reclaims
+    // under pressure whether or not we hold the mapping -- so charging its size
+    // to a pool budget would make the pool evict masters to protect memory that
+    // was never at risk, and would do it while the file stayed just as cached.
+    //
+    // Measured on Sucrose, a dedicated LTX burrow with ~34 GiB of model files:
+    // 7.7 GiB anonymous in use, 43 GiB in buff/cache. The weights are real host
+    // memory, but they are the KERNEL's to account for, not this pool's.
+    //
+    // The consequence to be honest about: `size_gib` therefore does not bound
+    // LTX/Anima/Wan/Z-Image/Flux2. What the pool gives them is identity,
+    // single-flight, an LRU and a finite lifetime -- see ComponentStore, which
+    // now masters them in the pool instead of a second private map.
     std::size_t host_bytes() const noexcept override { return 0; }
+
+    // DECLINE on the INNER torch holder's refcount. Callers adopt the module out
+    // of the DeviceCopy (`copy.as<HolderT>()`), so the OUTER shared_ptr stays
+    // unique -- the generic outer-pointer test in Model<> would report 0 holders
+    // while a forward was running on these weights and free them mid-flight.
+    [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
+        DeviceCopy c = this->try_copy_on(g);
+        if (!c.valid()) return 0;
+        const long uc = c.template as<HolderT>().ptr().use_count();
+        return uc > 1 ? static_cast<std::size_t>(uc - 1) : 0;
+    }
 
     const std::string& label() const noexcept { return label_; }
 
@@ -148,15 +176,22 @@ protected:
             // copy, so the outer shared_ptr stays unique and a wrapper-level
             // test would free a module still in use mid-forward.
             std::weak_ptr<HolderT> weak = model;
-            re.unload = [weak, this, idx = g.cuda_index()]() -> bool {
+            // weak_from_this(), NEVER a raw `this`. The hook outlives no master
+            // today only because nothing erased one; the pool's reaper changes
+            // that, and a raw capture would leave this lambda calling into freed
+            // memory on the next eviction. See ModelBase's enable_shared_from_this.
+            std::weak_ptr<ModelBase> wself = this->weak_from_this();
+            re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
                 auto sp = weak.lock();
                 if (!sp) return true;
                 if ((*sp).ptr().use_count() > 1) return false;   // still adopted
+                auto self = wself.lock();
+                if (!self) return true;   // master reaped; the copy went with it
                 // Propagate the real outcome — `false` means the copy is not
                 // published yet (materialise registers before on() publishes), so
                 // the ledger declines and retries instead of erasing an Entry
                 // whose token is about to be stamped onto an unreclaimable copy.
-                return this->drop_copy(idx);
+                return self->drop_copy_idx(idx);
             };
             copy.set_token(g.register_model(std::move(re)));
         }
@@ -282,26 +317,39 @@ public:
                const char* family = "sdxl",
                std::shared_ptr<std::size_t> min_bytes = nullptr)
     {
+        remember_slot(subkind);
         const ContentKey key = key_for(payload, dtype, subkind, family, label, src_pin.get());
 
-        std::shared_ptr<ComponentModel<HolderT>> master;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = models_.find(key);
-            if (it != models_.end()) {
-                master = it->second;
-                // ADOPT THIS CALLER'S loader + floor. Masters are never erased,
-                // so without this the first get() for a key governs every later
-                // re-materialise — and these closures carry PER-JOB state (see
-                // refresh_loader).
-                master->refresh_loader(loader, std::move(min_bytes), src_pin);
-            } else {
-                master = std::make_shared<ComponentModel<HolderT>>(
-                    key, payload, std::move(label), family, subkind, dtype,
-                    evict_priority, std::move(src_pin), loader, std::move(min_bytes));
-                models_.emplace(key, master);
-            }
+        // ONE master store, for every family.
+        //
+        // These used to live in a private `models_` map right here, outside
+        // ModelPool entirely — so `[cache-N]` governed nothing for LTX, Anima,
+        // Wan, Z-Image or Flux2, the masters had no LRU, and NOTHING ever erased
+        // one: a store with no drop path is a store whose entries are immortal.
+        // That is the "two ways to do the same thing" this rewrite exists to
+        // remove, and it is why a burrow could declare `types = ltx` and have it
+        // mean nothing at all.
+        auto& pool = ModelCache::system().pool_for(key.type());
+        auto base = pool.get_or_produce(key, [&]() -> std::shared_ptr<ModelBase> {
+            return std::make_shared<ComponentModel<HolderT>>(
+                key, payload, label, family, subkind, dtype,
+                evict_priority, src_pin, loader, min_bytes);
+        });
+        auto master = std::dynamic_pointer_cast<ComponentModel<HolderT>>(base);
+        if (!master) {
+            // Only reachable if two slots hashed to one key, which key_for now
+            // prevents by folding the slot in. Throw rather than static_cast:
+            // in a SHARED pool namespace a key collision is type confusion, and
+            // the old per-store maps made that structurally impossible, so this
+            // hazard is new with the unification and gets a real check.
+            throw std::runtime_error("component-store: key collision on " +
+                                     key.describe() + " — a master of another "
+                                     "component type already owns this key");
         }
+        // ADOPT THIS CALLER'S loader + floor (see refresh_loader). Unconditional:
+        // on a hit this replaces the previous job's captures, and on a miss the
+        // producer just installed exactly these, so it is a no-op.
+        master->refresh_loader(loader, min_bytes, src_pin);
 
         Gpu& card = Gpus::instance().card(device.index());
         // OWNING copy. This used to hold `HolderT& m = master->module_on(card)`
@@ -330,13 +378,7 @@ public:
                                            torch::Device device,
                                            c10::ScalarType dtype) const
     {
-        std::shared_ptr<ComponentModel<HolderT>> master;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (const auto& [k, m] : models_) {
-                if (k.hash == key_hash(payload, dtype)) { master = m; break; }
-            }
-        }
+        auto master = find_master(payload, dtype);
         if (!master) return {};
         return master->try_copy_on(Gpus::instance().card(device.index()));
     }
@@ -347,24 +389,56 @@ public:
         // Route through the registry's unload hook so the inner-refcount
         // recheck happens under its lock -- a copy another pipeline still
         // holds stays resident and the drop is DECLINED.
-        std::shared_ptr<ComponentModel<HolderT>> master;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (auto& [k, m] : models_) {
-                if (k.hash == key_hash(payload, dtype)) { master = m; break; }
-            }
-        }
+        auto master = find_master(payload, dtype);
         if (!master) return;
         Gpu& card = Gpus::instance().card(device.index());
         if (const auto token = master->device_token_on(card)) card.unload_model(token);
     }
 
 private:
-    static ComponentPayloadHash key_hash(const ComponentPayloadHash& payload,
-                                         c10::ScalarType dtype)
+    // The component slot this store serves ("ltx_dit", "qwen3", ...). One
+    // ComponentStore instance is one slot, so this is set on the first get() and
+    // never changes. It exists because the masters now share ONE pool namespace
+    // with every other store: without it, ltx_conn_cache() and
+    // ltx_audio_conn_cache() -- both ComponentStore<LtxConnector> -- would be
+    // one key apart from their payloads, and the old per-store maps are no
+    // longer there to keep them separate.
+    void remember_slot(const char* subkind) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_.empty()) slot_ = subkind;
+    }
+
+    // Look a master up by content, across every pool. Returns null when this
+    // store has never produced one (slot_ still empty) or nothing matches.
+    [[nodiscard]] std::shared_ptr<ComponentModel<HolderT>> find_master(
+        const ComponentPayloadHash& payload, c10::ScalarType dtype) const
     {
+        std::string slot;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            slot = slot_;
+        }
+        if (slot.empty()) return nullptr;
+        ContentKey probe;
+        probe.hash = key_hash(payload, dtype, slot);
+        // Payload-only equality (content_key.hpp:65) means a hash-only probe
+        // matches the stored key regardless of its ref.
+        return std::dynamic_pointer_cast<ComponentModel<HolderT>>(
+            ModelCache::system().find(probe));
+    }
+
+    static ComponentPayloadHash key_hash(const ComponentPayloadHash& payload,
+                                         c10::ScalarType dtype,
+                                         std::string_view slot)
+    {
+        // dtype AND slot. dtype because one card holds one materialisation;
+        // slot because the pool namespace is now shared across every store, and
+        // two slots that happen to load the same file at the same dtype must
+        // still be two masters -- which is exactly what the private per-store
+        // maps used to guarantee for free.
         return payload_hash_of(payload.digest.hex() + ":" +
-                               std::to_string(static_cast<int>(dtype)));
+                               std::to_string(static_cast<int>(dtype)) + ":" +
+                               std::string(slot));
     }
 
     static ContentKey key_for(const ComponentPayloadHash& payload, c10::ScalarType dtype,
@@ -379,15 +453,19 @@ private:
                                    ":" + subkind);
         }
         ContentKey k;
+        // The ref carries the FAMILY, which is what ModelType::of() reads to
+        // resolve the pool -- so `types = ltx` really does claim these masters.
         k.ref  = ModelRef{family_from_string(family), ModelSubkind::Unknown, label};
-        k.hash = key_hash(base, dtype);
+        k.hash = key_hash(base, dtype, subkind);
         return k;
     }
 
-    // mutable: resident_copy() is a const query that still has to take it.
-    mutable std::mutex mu_;
-    std::unordered_map<ContentKey, std::shared_ptr<ComponentModel<HolderT>>,
-                       ContentKeyHash> models_;
+    // Guards slot_ ONLY. The master map that used to live here is gone — masters
+    // are in ModelPool now, which brings its own lock, its own single-flight
+    // latch and its own LRU. Keeping a second map beside it would reintroduce
+    // the two-stores split this change removes.
+    mutable std::mutex  mu_;
+    mutable std::string slot_;
 };
 
 }  // namespace foxburrow

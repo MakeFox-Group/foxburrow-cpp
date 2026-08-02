@@ -89,16 +89,21 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
         // of the copy, so the outer shared_ptr stays unique and the generic
         // wrapper test would free an encoder still in use mid-forward.
         std::weak_ptr<Encoder> weak = model;
-        re.unload = [weak, this, idx = g.cuda_index()]() -> bool {
+        // weak_from_this(), not `this` — the pool can now reap a master, so a raw
+        // capture would leave this hook calling into freed memory.
+        std::weak_ptr<ModelBase> wself = this->weak_from_this();
+        re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
             auto sp = weak.lock();
             if (!sp) return true;
             if ((*sp).ptr().use_count() > 1) return false;   // still adopted
+            auto self = wself.lock();
+            if (!self) return true;   // master reaped; the copy went with it
             // Report what drop_copy ACTUALLY did. `false` here means the copy is
             // not published yet -- materialise() registers this Entry as its last
             // act and on() publishes only afterwards -- so the ledger must
             // DECLINE and retry rather than erase an Entry whose token is about
             // to be stamped onto a copy that will then be unreclaimable forever.
-            return this->drop_copy(idx);
+            return self->drop_copy_idx(idx);
         };
         copy.set_token(g.register_model(std::move(re)));
     }
@@ -268,16 +273,21 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                                             ":bake:" + bake_sig_);
         re.evict_priority = evict_priority_;
         std::weak_ptr<SDXLUNet> weak = model;
-        re.unload = [weak, this, idx = g.cuda_index()]() -> bool {
+        // weak_from_this(), not `this` — the pool can now reap a master, so a raw
+        // capture would leave this hook calling into freed memory.
+        std::weak_ptr<ModelBase> wself = this->weak_from_this();
+        re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
             auto sp = weak.lock();
             if (!sp) return true;
             if ((*sp).ptr().use_count() > 1) return false;   // still adopted
+            auto self = wself.lock();
+            if (!self) return true;   // master reaped; the copy went with it
             // Report what drop_copy ACTUALLY did. `false` here means the copy is
             // not published yet -- materialise() registers this Entry as its last
             // act and on() publishes only afterwards -- so the ledger must
             // DECLINE and retry rather than erase an Entry whose token is about
             // to be stamped onto a copy that will then be unreclaimable forever.
-            return this->drop_copy(idx);
+            return self->drop_copy_idx(idx);
         };
         copy.set_token(g.register_model(std::move(re)));
     }

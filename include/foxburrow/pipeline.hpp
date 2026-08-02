@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/vram_ledger.hpp"
+
 #include "foxburrow/model_family.hpp"
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/sdxl_checkpoint.hpp"
@@ -9,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace foxburrow {
@@ -284,6 +287,25 @@ public:
 
     virtual ModelFamily family() const = 0;
 
+    // THE KEEP SET, PRODUCED BY THE STAGE (plan §9).
+    //
+    // Every family used to answer "what must survive the eviction I am about to
+    // plan" from its own held tokens -- six re-inventions of one idea, which is
+    // what Stage::keep_set() was specified to replace and why this plan lists
+    // ensure_vram_for_stage for deletion.
+    //
+    // Installed here rather than threaded through ~10 pipeline signatures
+    // because it is per-STAGE-INVOCATION state and a pipeline is per-LANE:
+    // GpuRunner pops one stage at a time on a lane, and under parallel_stages
+    // each lane owns its own pipeline object. Exactly one stage can be mid-run
+    // against a given pipeline. (If that stops being true, revisit this.)
+    void set_stage_keep(std::unordered_set<ledger::Token> keep) {
+        stage_keep_ = std::move(keep);
+    }
+    [[nodiscard]] const std::unordered_set<ledger::Token>& stage_keep() const noexcept {
+        return stage_keep_;
+    }
+
     // Bind the pipeline to a specific checkpoint. For multi-file families
     // (Z-Image) the dispatcher resolves and passes all relevant SafetensorsFile
     // handles; the pipeline picks what it needs from the bundle.
@@ -330,6 +352,11 @@ public:
         for (const auto& r : reqs) out.push_back(generate(r));
         return out;
     }
+
+private:
+    // Resolved keep tokens for the stage currently running against this
+    // pipeline. Empty between stages, which is correct: nothing is mid-forward.
+    std::unordered_set<ledger::Token> stage_keep_;
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.

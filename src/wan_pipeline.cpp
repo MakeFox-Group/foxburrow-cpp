@@ -739,7 +739,7 @@ WanPipeline::TextCond WanPipeline::stage_text_encode(const GenerateParams& req) 
                           vram_coeff::kWanUmT5Bytes + 512ull * kWanMiB,
                           {}, "text_encode");
     auto& enc = load_umt5();
-    const std::unordered_set<ledger::Token> active{impl_->umt5_token};
+    const std::unordered_set<ledger::Token>& active = stage_keep();
     stage_hold = wan_ensure_stage_vram(impl_->device, 512ull * kWanMiB, active, "text_encode");
 
     const int64_t text_len = UmT5Config{}.text_len;
@@ -783,7 +783,7 @@ torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
                           impl_->device, vram_coeff::kWanVaeBytes + act,
                           {}, "image_encode");
     auto& vae = load_vae();
-    const std::unordered_set<ledger::Token> active{impl_->vae_token};
+    const std::unordered_set<ledger::Token>& active = stage_keep();
     stage_hold = wan_ensure_stage_vram(impl_->device, act, active, "image_encode");
 
     auto img = wan_decode_init_image(req.init_image, g.width, g.height);
@@ -862,7 +862,7 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     VRAMReservation stage_hold =
         wan_ensure_stage_vram(impl_->device, weights + act, {}, "dit_sample");
     auto& dit = load_dit(req);
-    const std::unordered_set<ledger::Token> active{impl_->dit_token};
+    const std::unordered_set<ledger::Token>& active = stage_keep();
     stage_hold = wan_ensure_stage_vram(impl_->device, act, active, "dit_sample");
 
     // THE DiT IS THE SOLE AUTHORITY ON DTYPE, and it must cast everything it is
@@ -991,7 +991,7 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
                           impl_->device, vram_coeff::kWanVaeBytes + floor_act,
                           {}, "vae_decode");
     auto& vae = load_vae();
-    const std::unordered_set<ledger::Token> active{impl_->vae_token};
+    const std::unordered_set<ledger::Token>& active = stage_keep();
 
     // Now pick the tiling against the VRAM that is genuinely free with the VAE
     // resident, and reserve exactly that. choose_tiling PREDICTS; it never

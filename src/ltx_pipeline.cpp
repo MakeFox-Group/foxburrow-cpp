@@ -718,7 +718,6 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // takes a cache hit that never re-runs the resident-vs-stream decision.
         const DeviceCopy warm_dit =
             ltx_dit_cache().resident_copy(payload, device_, dtype_);
-        const auto warm_dit_token = warm_dit.token();
         const bool cached_resident =
             warm_dit.valid() && !warm_dit.as<LtxDiT>()->config().stream_blocks;
         const std::size_t dit_need =
@@ -728,7 +727,15 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // branch could pick the resident DiT as its min-subset victim
         // milliseconds before the get() below would have reused it — a full
         // ~10 GiB cold reload to make room for itself.
-        ltx_ensure_vram(device_, dit_need, ltx_active({warm_dit_token}),
+        //
+        // That set now comes from LtxDitSampleStage::keep_set() (subkind
+        // LtxDit), not from a token read back off `warm_dit` here. Note the
+        // history: an earlier pass wrote `ltx_active({dit_token_})` INSIDE
+        // `if (!dit_)`, where dit_token_ is kInvalidToken by construction, so the
+        // "fix" was inert for months. A declared keep set cannot go inert that
+        // way -- it does not depend on which handle happens to be non-null at
+        // this point in the function.
+        ltx_ensure_vram(device_, dit_need, stage_keep(),
                         "dit_sample", ltx_active({keep_vae}));
 
         // TRUE-FOOTPRINT floor for the ledger. The automatic measures under-count this

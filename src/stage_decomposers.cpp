@@ -502,6 +502,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         // Run JUST CLIP encoding on THIS GPU. Result moves to CPU
         // so SdxlDenoiseStage on a possibly-different GPU can
         // .to(its_device). encode_prompts_only unloads CLIPs +
@@ -569,6 +570,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         // Reuse the prompts SdxlTextEncodeStage produced (CPU tensors; .to(device) inside the pipeline).
         // Empty encoded → regional / CLIP-LoRA path re-encodes locally.
         auto ctx = SdxlBaseContextRegistry::instance()
@@ -649,6 +651,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img = pipe->vae_decode_x_final(
             ctx->x_final, ctx->width, ctx->height, req);
         bus.publish(id(), out_slot_, tensor_from_image(img), g.device());
@@ -749,6 +752,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto base_t = bus.take(inputs()[0].producer_stage_id,
                                inputs()[0].slot, torch::kCPU);
         auto base   = image_from_tensor(base_t);
@@ -801,6 +805,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_sdxl_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto ctx = SdxlBaseContextRegistry::instance()
                        .get_or_create(job_id());
         // Pull upscaled image from upstream Esrgan stage's ctx slot.
@@ -1170,6 +1175,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto text_hidden = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotTextHidden,
                     std::move(text_hidden), g.device());
@@ -1201,6 +1207,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x = pipe->stage_init_latent(req);
         bus.publish(id(), kSlotInitLatent, std::move(x), g.device());
         set_state(StageState::Done);
@@ -1247,6 +1254,7 @@ private:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto text_hidden = bus.take(inputs()[0].producer_stage_id,
                                     inputs()[0].slot, g.device());
         auto x_init      = bus.take(inputs()[1].producer_stage_id,
@@ -1285,6 +1293,7 @@ private:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x_final = bus.take(inputs()[0].producer_stage_id,
                                 inputs()[0].slot, g.device());
         auto img = pipe->stage_vae_decode(req, x_final);
@@ -1313,6 +1322,7 @@ public:
         // pipeline to keep req in its "post-prepare" shape (per-card
         // defaults are folded in, matching what stage_pack_image expects).
         auto* pipe = ensure_zimage_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img_t = bus.take(inputs()[0].producer_stage_id,
                               inputs()[0].slot, g.device());
         auto img = pipe->stage_pack_image(req, img_t);
@@ -1408,6 +1418,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto ctx = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotF2TextHidden, std::move(ctx), g.device());
         set_state(StageState::Done);
@@ -1438,6 +1449,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto noise = pipe->stage_init_latent(req);
         bus.publish(id(), kSlotF2InitNoise, std::move(noise), g.device());
         set_state(StageState::Done);
@@ -1485,6 +1497,7 @@ private:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto text_ctx = bus.take(inputs()[0].producer_stage_id,
                                  inputs()[0].slot, g.device());
         auto noise    = bus.take(inputs()[1].producer_stage_id,
@@ -1523,6 +1536,7 @@ private:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img_lat = bus.take(inputs()[0].producer_stage_id,
                                 inputs()[0].slot, g.device());
         auto img_out = pipe->stage_vae_decode(req, img_lat);
@@ -1549,6 +1563,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_flux2_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img_t = bus.take(inputs()[0].producer_stage_id,
                               inputs()[0].slot, g.device());
         auto img = pipe->stage_pack_image(req, img_t);
@@ -1651,6 +1666,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto cond = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotAnimaQhPos, std::move(cond.qh_pos), g.device());
         bus.publish(id(), kSlotAnimaQhNeg, std::move(cond.qh_neg), g.device());
@@ -1687,6 +1703,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotAnimaInit, pipe->stage_init_latent(req), g.device());
         set_state(StageState::Done);
     }
@@ -1738,6 +1755,7 @@ private:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         foxburrow::AnimaPipeline::TextCond cond;
         cond.qh_pos  = take_or_cached(bus, 0, g.device());
         cond.qh_neg  = take_or_cached(bus, 1, g.device());
@@ -1782,6 +1800,7 @@ private:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x_final = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaImage, pipe->stage_vae_decode(req, x_final), g.device());
         set_state(StageState::Done);
@@ -1802,6 +1821,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto img_t = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         auto img = pipe->stage_pack_image(req, img_t);
         JobResult r;
@@ -1833,6 +1853,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotAnimaBasePix, pipe->stage_decode_init_pixels(req), g.device());
         set_state(StageState::Done);
     }
@@ -1865,6 +1886,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto base = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaUpPix, pipe->stage_esrgan_upscale(req, base), g.device());
         set_state(StageState::Done);
@@ -1898,6 +1920,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto up = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_encode(req, up), g.device());
         set_state(StageState::Done);
@@ -1959,6 +1982,7 @@ private:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         foxburrow::AnimaPipeline::TextCond cond;
         cond.qh_pos  = take_or_cached(bus, 0, g.device());
         cond.qh_neg  = take_or_cached(bus, 1, g.device());
@@ -1993,6 +2017,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotAnimaInit, pipe->stage_encode_init_only(req), g.device());
         set_state(StageState::Done);
     }
@@ -2023,6 +2048,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_anima_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto x_base = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         bus.publish(id(), kSlotAnimaXHrInit, pipe->stage_hires_init(req, x_base), g.device());
         set_state(StageState::Done);
@@ -2282,6 +2308,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_wan_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto cond = pipe->stage_text_encode(req);
         bus.publish(id(), kSlotWanCtxPos, std::move(cond.pos), g.device());
         bus.publish(id(), kSlotWanCtxNeg, std::move(cond.neg), g.device());
@@ -2316,6 +2343,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_wan_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotWanCondLat, pipe->stage_image_encode(req), g.device());
         set_state(StageState::Done);
     }
@@ -2348,6 +2376,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_wan_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotWanInit, pipe->stage_init_latent(req), g.device());
         set_state(StageState::Done);
     }
@@ -2395,6 +2424,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_wan_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         foxburrow::WanPipeline::TextCond cond;
         cond.pos    = take_or_cached(bus, 0, g.device());
         cond.neg    = take_or_cached(bus, 1, g.device());
@@ -2456,6 +2486,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_wan_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotWanClip, pipe->stage_vae_decode(req, latent), g.device());
         set_state(StageState::Done);
@@ -2487,6 +2518,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_wan_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         JobResult r;
         r.content_type = "video/mp4";
@@ -2549,6 +2581,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotLtxCtx, pipe->stage_text_encode(req), g.device());
         set_state(StageState::Done);
     }
@@ -2582,6 +2615,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto ctx = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxCtx, pipe->stage_connect(req, ctx), g.device());
         set_state(StageState::Done);
@@ -2615,6 +2649,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         bus.publish(id(), kSlotLtxCond, pipe->stage_image_encode(req, geo_), g.device());
         set_state(StageState::Done);
     }
@@ -2659,6 +2694,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto ctx  = take_or_cached(bus, 0, g.device());
         auto cond = has_cond_ ? take_or_cached(bus, 1, g.device()) : torch::Tensor();
         bus.publish(id(), kSlotLtxLatent,
@@ -2698,6 +2734,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto latent = take_or_cached(bus, 0, g.device());
         bus.publish(id(), kSlotLtxClip,
                     pipe->stage_vae_decode(req, geo_, latent), g.device());
@@ -2727,6 +2764,7 @@ public:
         auto gj = generate_job_for(*this);
         auto req = params_copy_for(*gj);
         auto* pipe = ensure_ltx_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
         auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
         JobResult r;
         r.content_type = "video/mp4";

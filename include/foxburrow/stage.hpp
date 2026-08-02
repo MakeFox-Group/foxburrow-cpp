@@ -30,6 +30,7 @@
 #include <string>
 #include <unordered_map>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 namespace foxburrow {
@@ -120,6 +121,16 @@ public:
     // declare no keep-set and be admitted without its own weights protected,
     // which is the silent-default class of bug this codebase keeps paying for.
     virtual std::vector<ContentKey> keep_set(const Gpu& g) const = 0;
+
+    // keep_set() resolved against the card this stage actually landed on. THE
+    // JOIN: keep_set() was implemented on all 43 stages and Gpu::tokens_for()
+    // existed, and nothing called tokens_for -- the chain was complete at both
+    // ends and connected nowhere. A key with no resident copy resolves to
+    // nothing, which is correct: you cannot pin what is not there.
+    [[nodiscard]] std::unordered_set<ledger::Token> keep_tokens(const Gpu& g) const {
+        const auto toks = g.tokens_for(keep_set(g));
+        return {toks.begin(), toks.end()};
+    }
 
     // Cost (true value; subclass computes from runtime params).
     virtual std::size_t expected_vram_cost(const Gpu& g) const = 0;

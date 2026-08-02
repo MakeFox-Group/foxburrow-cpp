@@ -875,8 +875,9 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     // Held to the end of the stage: the pins die with it, not with the block.
     VRAMReservation stage_hold;
     {
-        std::unordered_set<ledger::Token> active;
-        if (impl_->qwen_token != ledger::kInvalidToken) active.insert(impl_->qwen_token);
+        const std::unordered_set<ledger::Token>& active = stage_keep();
+        // The STAGE declares what it keeps; this used to be rebuilt here from
+        // impl_->*_token, one of six per-family re-inventions of one idea.
         stage_hold = ensure_stage_vram(impl_->device, 512ull * 1024 * 1024, active, "text_encode");
     }
 
@@ -1334,8 +1335,11 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         unload_qwen();
         unload_vae();
 
-        std::unordered_set<ledger::Token> active;
-        if (impl_->dit_token != ledger::kInvalidToken) active.insert(impl_->dit_token);
+        const std::unordered_set<ledger::Token>& active = stage_keep();
+
+        // The STAGE declares what it keeps; this used to be rebuilt here from
+
+        // impl_->*_token, one of six per-family re-inventions of one idea.
         // CLAIRVOYANT reserve: the StagePeakMeter's measured worst-case activation for THIS exact
         // (w,h) — committed by the Probe below — RATCHETS the reservation; the kAnimaDitGateBpp formula
         // is only the cold-start FLOOR for a never-seen shape (a guaranteed over-estimate: measured
@@ -1732,8 +1736,9 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_ledger()) {
         card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
                                          // free_vram() reflects what a fresh alloc can actually get
-        std::unordered_set<ledger::Token> active_sel;
-        if (impl_->vae_token != ledger::kInvalidToken) active_sel.insert(impl_->vae_token);
+        const std::unordered_set<ledger::Token>& active_sel = stage_keep();
+        // The STAGE declares what it keeps; this used to be rebuilt here from
+        // impl_->*_token, one of six per-family re-inventions of one idea.
         auto choice = pick_vae_tile_encode(card, card.ledger_free_vram(), Himg, Wimg,
                                            /*requested_tile_batch=*/1, active_sel,
                                            kMaxEncodeTileLatent, /*allow_whole_frame=*/false);
@@ -1742,8 +1747,9 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     }
     VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled encode below)
     {   // reserve the per-TILE encode activation + the latent blend accumulator only.
-        std::unordered_set<ledger::Token> active;
-        if (impl_->vae_token != ledger::kInvalidToken) active.insert(impl_->vae_token);
+        const std::unordered_set<ledger::Token>& active = stage_keep();
+        // The STAGE declares what it keeps; this used to be rebuilt here from
+        // impl_->*_token, one of six per-family re-inventions of one idea.
         const double full_px = static_cast<double>(Himg) * static_cast<double>(Wimg);
         const double tile_px = (tile <= 0) ? full_px
             : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;
@@ -1772,8 +1778,9 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_ledger()) {
         card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
                                          // free_vram() reflects what a fresh alloc can actually get
-        std::unordered_set<ledger::Token> active_sel;
-        if (impl_->vae_token != ledger::kInvalidToken) active_sel.insert(impl_->vae_token);
+        const std::unordered_set<ledger::Token>& active_sel = stage_keep();
+        // The STAGE declares what it keeps; this used to be rebuilt here from
+        // impl_->*_token, one of six per-family re-inventions of one idea.
         // Pass Anima's OWN per-tile-pixel cost. The selector defaulted to the
         // SDXL figure (1100 B/px) while the reservation twelve lines below
         // charges 2048 for the same tile — so it sized against a budget ~1.9x
@@ -1789,8 +1796,9 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled decode below)
     {   // Reserve the per-TILE decode activation + the full-frame fp32 blend accumulator ONLY —
         // not the whole-frame decode, so a 2048² decode admits on a card a full-frame decode wouldn't.
-        std::unordered_set<ledger::Token> active;
-        if (impl_->vae_token != ledger::kInvalidToken) active.insert(impl_->vae_token);
+        const std::unordered_set<ledger::Token>& active = stage_keep();
+        // The STAGE declares what it keeps; this used to be rebuilt here from
+        // impl_->*_token, one of six per-family re-inventions of one idea.
         const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;
         const double tile_px = (tile <= 0) ? full_px
             : static_cast<double>(tile) * 8.0 * static_cast<double>(tile) * 8.0;

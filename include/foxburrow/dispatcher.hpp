@@ -95,11 +95,12 @@ public:
 
         int hasher_threads = 4;
 
-        // Request batching (SDXL only for now). 0 ms / 1 max disables it.
-        //   batch_window_ms = max time to wait for compatible peers after a job arrives
-        //   batch_max       = upper bound on samples per UNet pass
-        int batch_window_ms = 0;
-        int batch_max       = 1;
+        // (`batch_window_ms` / `batch_max` DELETED from this struct — they were
+        //  written by main() from the CLI flags and read by NOBODY. The live
+        //  values are DefaultsConfig::batch_* and the per-[GPU-<uuid>]
+        //  overrides, resolved through eff_batch_max/eff_batch_window_ms in
+        //  scheduler_driver. Two fields with one name, only one of them wired,
+        //  is how an operator ends up tuning the dead one.)
 
         std::vector<torch::Device> devices;
         // Per-device config (parallel to `devices`; one GpuConfig per entry).

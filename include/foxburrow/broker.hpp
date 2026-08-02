@@ -173,12 +173,11 @@ public:
         prewarmed_.insert(logical_id);
     }
 
-    // §7.10.7 micro-batch fusion width for a same-signature formation. Returns 1
-    // when fusion is disabled (the B=1 default) so the runner stays single-job.
-    int fuse_width(std::uint64_t resident_free_bytes, std::uint64_t per_member_marginal_bytes) const {
-        if (!cfg_.fusion_enabled) return 1;
-        return max_fuse_width(resident_free_bytes, per_member_marginal_bytes);
-    }
+    // (`fuse_width()` DELETED — zero callers. Width is decided by the live
+    //  coalescer in scheduler_driver: per-GPU `batch_max`, then shrink to the
+    //  widest formation that PLACES, so the VRAM ledger admits the width rather
+    //  than an open-coded free-bytes division. `fusion_enabled` is still read
+    //  there, via config().fusion_enabled. See micro_batch.hpp.)
 
     // §7.9: keep the top-N hot models' keeper-lease elected on their custody GPU.
     void reconcile_keepers(double now_ms, const std::unordered_map<std::string, std::pair<int, std::uint64_t>>& warm_copies) {

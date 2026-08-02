@@ -237,8 +237,29 @@ void SchedulerDriver::loop() {
         // §7.10.7 batch window: hold a generate job for up to batch_window_ms so
         // compatible peers can arrive and fuse with it (operator-tunable in
         // [defaults]/[GPU-<uuid>]; 0 = no wait, fusion is then opportunistic-only).
+        //
+        // Resolved PER GPU below, beside the op_cap that shares its section. This
+        // read used to be defaults()-only while op_cap honoured the per-card
+        // override, so `[GPU-<uuid>] batch_window_ms` was parsed, documented and
+        // silently fleet-wide -- one of a pair of sibling keys behaving
+        // differently, which is worse than neither working.
         auto* g_disp = foxburrow::dispatcher_for_generate();
-        const int window_ms = g_disp ? g_disp->defaults().batch_window_ms : 0;
+        // Fleet-level window, for the SOLO-hold further down where no card has
+        // been chosen yet. The MAX across cards is the right question there —
+        // "could ANY card still want to fuse this?" — because taking defaults()
+        // alone would mean a fleet whose only fusing card sets the key under
+        // [GPU-<uuid>] never holds a job at all, so that card could never form a
+        // batch no matter how it was configured.
+        int fleet_window_ms = 0;
+        if (g_disp) {
+            const auto& df  = g_disp->defaults();
+            fleet_window_ms = df.batch_window_ms;
+            for (std::size_t i = 0; i < runners_.size(); ++i) {
+                fleet_window_ms = std::max(fleet_window_ms,
+                    foxburrow::eff_batch_window_ms(
+                        g_disp->gpu_config(static_cast<int>(i)), df));
+            }
+        }
         auto job_wait_ms = [](const std::shared_ptr<Job>& j) -> double {
             auto sa = j->timings().submitted_at;
             if (sa.time_since_epoch().count() == 0) return 1e9;   // unknown → already "old"
@@ -302,8 +323,18 @@ void SchedulerDriver::loop() {
                 //   • the REAL free VRAM ÷ REAL per-sample activation (so a fused
                 //     formation is admitted only at a width the card can hold),
                 //   • the kMaxFusedWidth hard ceiling.
-                int op_cap = 1;
-                if (g_disp) op_cap = g_disp->gpu_config(gpu).batch_max.value_or(g_disp->defaults().batch_max);
+                // Both knobs resolve through the SHARED eff_* helpers rather than
+                // re-spelling `.value_or(defaults())` here. The open-coded copy is
+                // how the two drifted: op_cap got the per-card override and
+                // window_ms silently did not.
+                int op_cap    = 1;
+                int window_ms = 0;
+                if (g_disp) {
+                    const auto& gc = g_disp->gpu_config(gpu);
+                    const auto& df = g_disp->defaults();
+                    op_cap    = foxburrow::eff_batch_max(gc, df);
+                    window_ms = foxburrow::eff_batch_window_ms(gc, df);
+                }
 
                 // §7.10.7 BATCH WINDOW: if this group could still grow (below the
                 // per-GPU cap) and its oldest member is still inside batch_window_ms,
@@ -363,8 +394,8 @@ void SchedulerDriver::loop() {
             // §7.10.7 batch window: hold a generate job for batch_window_ms before
             // decomposing it solo, so compatible peers can still arrive and fuse
             // with it instead of it dispatching as a width-1 batch.
-            if (gj && window_ms > 0 && broker_instance().config().fusion_enabled
-                && job_wait_ms(j) < window_ms) {
+            if (gj && fleet_window_ms > 0 && broker_instance().config().fusion_enabled
+                && job_wait_ms(j) < fleet_window_ms) {
                 fusion_pending = true;
                 continue;
             }

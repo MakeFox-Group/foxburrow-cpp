@@ -614,6 +614,26 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.server.hasher_threads = get_or<int>(*s, "hasher_threads",         c.server.hasher_threads);
         c.server.enabled        = get_or<bool>(*s, "enabled",               c.server.enabled);
         c.server.api_token      = get_or<std::string>(*s, "api_token",      c.server.api_token);
+        // io_threads is the io_context thread COUNT, looped over verbatim when
+        // the server starts. At 0 the loop body never runs: no thread ever polls
+        // the acceptor, so the daemon binds the port, logs "listening on ...",
+        // advertises itself to the fleet and answers NOTHING. A burrow that is
+        // silently off the fleet while looking healthy is the worst failure this
+        // config can produce, and 0 is never a meaningful request of a daemon
+        // whose only job is to serve. Reject by name rather than clamp — a
+        // clamp would run fine and leave the operator believing the key did
+        // something.
+        if (c.server.io_threads < 1) {
+            throw std::runtime_error(
+                "config: [server] io_threads = " + std::to_string(c.server.io_threads) +
+                " — must be >= 1. At 0 the daemon binds its port and serves no "
+                "request at all, while still logging that it is listening.");
+        }
+        if (c.server.port < 1 || c.server.port > 65535) {
+            throw std::runtime_error(
+                "config: [server] port = " + std::to_string(c.server.port) +
+                " — must be 1..65535");
+        }
     }
 
     if (auto* s = find_section(ini, "dirs")) {

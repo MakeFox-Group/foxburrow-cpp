@@ -323,6 +323,11 @@ int main(int argc, char** argv) {
     // three settings that appear in both places.
     bool port_from_cli = false, io_threads_from_cli = false,
          hasher_threads_from_cli = false;
+    // Same contract for the batch knobs. They used to be assigned to
+    // Dispatcher::Config::batch_*, which NOTHING read — so `--batch-max 4` was
+    // accepted, logged and silently ignored. They now override the DEFAULTS the
+    // fusion coalescer actually resolves through.
+    bool batch_window_ms_from_cli = false, batch_max_from_cli = false;
     std::string vaes_dir;
     std::string vae_sdxl_default;
     std::string vae_sd15_default;
@@ -366,8 +371,8 @@ int main(int argc, char** argv) {
         else if (a == "--bgremovers-dir")  bgremovers_dirs.push_back(need("--bgremovers-dir"));
         else if (a == "--vlm-dir")         vlm_dir = need("--vlm-dir");
         else if (a == "--qwen3-tokenizer") qwen3_tokenizer_dir = need("--qwen3-tokenizer");
-        else if (a == "--batch-window-ms") batch_window_ms = need_int("--batch-window-ms");
-        else if (a == "--batch-max")       batch_max = need_int("--batch-max");
+        else if (a == "--batch-window-ms") { batch_window_ms = need_int("--batch-window-ms"); batch_window_ms_from_cli = true; }
+        else if (a == "--batch-max")       { batch_max = need_int("--batch-max"); batch_max_from_cli = true; }
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { spdlog::error("unknown arg: {}", a); usage(); return 2; }
     }
@@ -700,13 +705,17 @@ int main(int argc, char** argv) {
     cfg.vae_sd15_default   = vae_sd15_default;
     cfg.vae_zimage_default = vae_zimage_default;
     cfg.hasher_threads = hasher_threads;
-    cfg.batch_window_ms = batch_window_ms;
-    cfg.batch_max = batch_max;
     cfg.per_gpu = std::move(per_gpu);
     cfg.defaults = ini.defaults;
+    // CLI beats INI, and lands on the fields the coalescer resolves through
+    // (eff_batch_max / eff_batch_window_ms over [defaults] + [GPU-<uuid>]).
+    if (batch_window_ms_from_cli) cfg.defaults.batch_window_ms = batch_window_ms;
+    if (batch_max_from_cli)       cfg.defaults.batch_max       = batch_max;
     cfg.overprovision_slots = ini.scheduler.overprovision_slots;
-    if (batch_window_ms > 0 && batch_max > 1) {
-        spdlog::info("batching: window={}ms, max={}", batch_window_ms, batch_max);
+    if (cfg.defaults.batch_window_ms > 0 && cfg.defaults.batch_max > 1) {
+        spdlog::info("batching: window={}ms, max={} (fusion {})",
+                     cfg.defaults.batch_window_ms, cfg.defaults.batch_max,
+                     ini.scheduler.fusion ? "ENABLED" : "off — set [scheduler] fusion = true");
     }
     cfg.devices = std::move(devices);
     cfg.inference_dtype = c10::kHalf;
@@ -1176,8 +1185,23 @@ int main(int argc, char** argv) {
             // rebuilds it from all chains) — only the line was stale.
             pcie_topo_log.push_back({cuda_idx, bdf, width, gen});
         }
-        const std::size_t cudnn_ws_bytes = static_cast<std::size_t>(
-            ini.defaults.cudnn_workspace_mib) * 1024ULL * 1024ULL;
+        // PER-CARD, not the fleet default. `cudnn_workspace_mib` is settable
+        // under [GPU-<uuid>] and the DISPATCHER already honours the override
+        // when it caps cuDNN's workspace (dispatcher.cpp) — but this, the
+        // ledger's matching RESERVATION, read [defaults] only. So a card raised
+        // to 512 would let cuDNN take 512 while the ledger held back 256 and
+        // handed the difference out as activation budget: admission over-promises
+        // by exactly the override, on precisely the card an operator raised
+        // because it was already tight. Both sides now resolve through the same
+        // eff_ helper.
+        const foxburrow::GpuConfig* gcfg = nullptr;
+        for (const auto& c : ini.gpus) {
+            if (c.uuid == g_uuid) { gcfg = &c; break; }
+        }
+        const int ws_mib = gcfg ? foxburrow::eff_cudnn_workspace_mib(*gcfg, ini.defaults)
+                                : ini.defaults.cudnn_workspace_mib;
+        const std::size_t cudnn_ws_bytes =
+            static_cast<std::size_t>(ws_mib) * 1024ULL * 1024ULL;
         const std::size_t ctx_bytes = (i < per_device_ctx_bytes.size())
             ? per_device_ctx_bytes[i] : 0;
         g.set_reserved_overhead(cudnn_ws_bytes, ctx_bytes);

@@ -2487,8 +2487,17 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
         // Per-row per-call generator — isolates each row's init noise from
         // the global RNG (see the generator note at the base sample() call).
         auto row_gen = foxburrow::make_job_generator(device, static_cast<uint64_t>(seed));
-        auto row = torch::randn({1, 4, H_latent, W_latent}, row_gen,
-                                torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        // VARIATION SEED, per row. This was a bare torch::randn, so the fused
+        // batch path silently ignored subseed/subseed_strength — the bot's
+        // re-roll came back bit-identical to the base image, with no error and
+        // no log line. Exactly the drop fixed for Anima, in the other executor.
+        // Per-ROW because subseed is a per-sample setting: the fusion predicate
+        // requires model/dims/steps/sampler to match but explicitly allows seed,
+        // prompt and cfg to differ, so two members of one batch can legitimately
+        // carry different variation settings.
+        auto row = foxburrow::build_init_noise_for(
+            row_gen, reqs[i].subseed, reqs[i].subseed_strength,
+            {1, 4, H_latent, W_latent}, device);
         noise_rows.push_back(row);
     }
     // One generator drives the batched ancestral sampler below (seeded from
@@ -3254,6 +3263,16 @@ bool generate_params_can_batch(ModelFamily fam, const GenerateParams& a, const G
     // VAE source must agree — the pipeline only binds one bundle per batch,
     // so different overrides can't be served together.
     if (a.vae_override != b.vae_override) return false;
+    // DeepCache: sdxl_generate_batch_impl has NO feature-reuse branch — it never
+    // builds a UNetCache — so a fused member silently runs at full cost with no
+    // caching. DeepCache is an APPROXIMATION, so that is an output change, not
+    // just a slowdown: a caller who asked for cache_interval=2 gets a different
+    // image from the one the single path would produce.
+    //
+    // Refuse to fuse anything that asked for it, rather than fusing and
+    // dropping it. The default is 1 (off), so this costs nothing on the common
+    // path and only excludes requests that explicitly opted in.
+    if (a.cache_interval > 1 || b.cache_interval > 1) return false;
     return true;
 }
 

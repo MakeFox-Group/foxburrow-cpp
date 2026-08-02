@@ -1832,10 +1832,15 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         config_.defaults.upscale_tile_batch);
     if (req.vae_tile_batch <= 1)     req.vae_tile_batch     = eff_tile_batch;
     if (req.upscale_tile_batch <= 0) req.upscale_tile_batch = eff_upscale_batch;
-    if (req.cache_interval <= 0) {
-        req.cache_interval  = config_.defaults.cache_interval;
-        req.cache_branch_id = config_.defaults.cache_branch_id;
-    }
+    // Each knob resolves from its OWN sentinel. cache_branch_id used to be
+    // applied only inside this cache_interval branch, which was wrong in both
+    // directions: a request that set cache_interval never picked up the
+    // configured branch, and a request that set ONLY cache_branch had its
+    // explicit choice overwritten by the config. They are independent settings
+    // and the coupling was an accident of where the assignment sat.
+    if (req.cache_interval <= 0)  req.cache_interval  = config_.defaults.cache_interval;
+    if (req.cache_branch_id < 0)  req.cache_branch_id = config_.defaults.cache_branch_id;
+    req.cache_branch_id = std::clamp(req.cache_branch_id, 0, 2);
     if (req.hires_cache_interval <= 0) {
         req.hires_cache_interval = config_.defaults.hires_cache_interval;
     }

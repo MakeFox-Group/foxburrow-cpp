@@ -2759,7 +2759,13 @@ GenerateParams parse_generate_query(
     // dead code.)
 
     g.cache_interval       = get_or<int>(q, "cache_interval", 0);
-    g.cache_branch_id      = std::clamp(get_or<int>(q, "cache_branch", 1), 0, 2);
+    // -1 = "client said nothing", so the [defaults] cache_branch_id can be
+    // applied downstream. Defaulting to a CONCRETE 1 here made the two
+    // indistinguishable, which is why that config key only ever took effect on
+    // the one path that happened to overwrite it. Range-checked once it is known
+    // to be a real request; the resolver clamps the configured value.
+    g.cache_branch_id      = get_or<int>(q, "cache_branch", -1);
+    if (g.cache_branch_id >= 0) g.cache_branch_id = std::clamp(g.cache_branch_id, 0, 2);
     g.hires_cache_interval = get_or<int>(q, "hires_cache_interval", 0);
 
     const auto pred = get_or<std::string>(q, "prediction", "eps");

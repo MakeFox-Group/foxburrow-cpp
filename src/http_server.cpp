@@ -807,6 +807,11 @@ template <> int64_t     get_or(const std::unordered_map<std::string, std::string
 template <> double      get_or(const std::unordered_map<std::string, std::string>&,
                                const std::string&, double);
 
+// ?tile_size: 0/absent = auto, else >= kMinExplicitTileSize. Declared here
+// because the upscale entry points above precede BadParamError's definition;
+// defined beside that type, with the reasoning.
+int parse_tile_size(const std::unordered_map<std::string, std::string>& q);
+
 // ===========================================================================
 // InventoryDeltaBroadcaster — when the on-disk catalog changes at runtime
 // (inotify discovery → hash → Ready, or a file removed) coalesce the churn
@@ -1341,7 +1346,7 @@ void ws_handle_submit(WSSession& session,
                     foxburrow::ModelSubkind::Upscaler,
                     get_or<std::string>(q, "upscaler", "RealESRGAN_x2plus")},
                 std::move(image_bytes),
-                std::max(0, get_or<int>(q, "tile_size", 0)),
+                parse_tile_size(q),
                 std::max(0, get_or<int>(q, "tile_pad", 10)),
                 std::max(0, get_or<int>(q, "tile_batch", 0)));
         } else if (kind_str == "bgremove") {
@@ -1557,7 +1562,7 @@ void ws_handle_claim(WSSession& session,
                     foxburrow::ModelSubkind::Upscaler,
                     get_or<std::string>(q, "upscaler", "RealESRGAN_x2plus")},
                 std::move(image_bytes),
-                std::max(0, get_or<int>(q, "tile_size", 0)),
+                parse_tile_size(q),
                 std::max(0, get_or<int>(q, "tile_pad", 10)),
                 std::max(0, get_or<int>(q, "tile_batch", 0)));
         } else if (kind_str == "bgremove") {
@@ -2246,6 +2251,43 @@ constexpr int kMinGenEdge = 64;
 // 32 is far past any real stack (the canonical heavy repro uses 8).
 constexpr std::size_t kMaxLoras = 32;
 
+// Ceiling on RAW prompt text, in bytes, per field. The caps added in round 3
+// bound what a prompt expands INTO (nesting depth, regions, composable
+// subprompts, 75-token chunks); this bounds the string those parsers walk in the
+// first place, which they all do before any of those caps can reject anything.
+// Without it the only limit was the 64 MiB body cap. 64 KiB is ~1000x a real
+// prompt and still clears the adversarial 40 KB case round 3 verified.
+constexpr std::size_t kMaxPromptChars = 65536;
+
+// Smallest ACCEPTED explicit tile edge, in pixels. 0 stays "auto" (the selector
+// picks from free VRAM); anything positive but tiny is the hazard. The ESRGAN
+// tiler treats `tile_size <= 0` as untiled and otherwise walks a
+// ceil(H/tile) x ceil(W/tile) grid, so ?tile_size=1 asks for one forward PER
+// PIXEL -- ~1M tiles at 1024^2, each with its own pad, copy and launch. The card
+// never OOMs and nothing errors; the job simply never finishes, which reads as a
+// wedged burrow rather than a bad request.
+//
+// REJECT rather than clamp: tile size changes seam behaviour and throughput, so
+// silently substituting 64 for a requested 1 would answer a question the caller
+// did not ask. 64 is already below anything useful (the selector's own floor is
+// far higher).
+constexpr int kMinExplicitTileSize = 64;
+
+// Parse ?tile_size: 0/absent = auto, else >= kMinExplicitTileSize. Shared so the
+// three upscale entry points and the generate path cannot drift apart -- they
+// previously all spelled `std::max(0, ...)`, which bounded only the sign.
+int parse_tile_size(const std::unordered_map<std::string, std::string>& q) {
+    const int t = get_or<int>(q, "tile_size", 0);
+    if (t <= 0) return 0;                       // auto
+    if (t < kMinExplicitTileSize) {
+        throw BadParamError("tile_size",
+            "tile_size " + std::to_string(t) + " is below the minimum of " +
+            std::to_string(kMinExplicitTileSize) +
+            " px (use 0 for automatic tile selection)", 0);
+    }
+    return t;
+}
+
 // The configured ceiling: the LARGEST eff_max_output_edge across enabled cards,
 // installed at startup. Larger than any card can produce is rejected at submit;
 // the per-card value gates PLACEMENT, via Gpu::max_output_edge() in the
@@ -2579,6 +2621,24 @@ GenerateParams parse_generate_query(
     //   ?vae_dtype=fp16|bf16|fp32   (empty = use [vae] config default)
     g.vae_dtype = get_or<std::string>(q, "vae_dtype", "");
 
+    // BOUND THE RAW TEXT before anything walks it. Round 3 capped the things a
+    // prompt EXPANDS into -- nesting depth, regions, composable subprompts,
+    // chunks -- but never its length, and the body cap is 64 MiB. Everything
+    // upstream of those caps is O(n) over the raw string and runs first: the
+    // schedule/alternation parser, extract_loras, then BPE tokenization, which
+    // allocates per token before the chunk cap can reject anything.
+    //
+    // 64 KiB is ~1000x any real prompt (A1111 prompts run to hundreds of bytes)
+    // and still leaves the deliberately adversarial 40 KB case from round 3
+    // working, so this rejects abuse without narrowing legitimate use.
+    for (const char* field : {"prompt", "negative"}) {
+        const auto raw = get_or<std::string>(q, field, "");
+        if (raw.size() > kMaxPromptChars) {
+            throw BadParamError(field,
+                std::string(field) + " is " + std::to_string(raw.size()) +
+                " bytes, limit is " + std::to_string(kMaxPromptChars), 0);
+        }
+    }
     auto [stripped_pos, prompt_loras] =
         extract_loras(get_or<std::string>(q, "prompt", "a photo of a cat"));
     g.positive_prompt = std::move(stripped_pos);
@@ -2666,7 +2726,7 @@ GenerateParams parse_generate_query(
     if (g.video_cq < 0 || g.video_cq > 51)
         throw BadParamError("cq", "cq out of range (0..51)", 0);
 
-    g.vae_tile_size    = get_or<int>(q, "tile_size", 0);
+    g.vae_tile_size    = parse_tile_size(q);
     g.vae_tile_overlap = get_or<int>(q, "tile_overlap", 8);
     g.vae_tile_batch     = std::max(1, get_or<int>(q, "tile_batch",     1));
     g.vae_enc_tile_batch = std::max(0, get_or<int>(q, "enc_tile_batch", 0));
@@ -2758,7 +2818,11 @@ GenerateParams parse_generate_query(
     g.inpaint_fill              = std::clamp(get_or<int>(q, "inpaint_fill", 0), 0, 3);
     g.mask_blur                 = std::max(0, get_or<int>(q, "mask_blur", 10));
     g.inpaint_full_res          = get_or<int>(q, "inpaint_full_res", 1) != 0;
-    g.inpaint_full_res_padding  = std::max(0, get_or<int>(q, "inpaint_full_res_padding", 32));
+    // Bounded at BOTH ends. The floor alone left the ceiling open, and this
+    // value is added to a crop box in crop_region(); padding beyond the largest
+    // image we accept cannot mean anything, since it clamps to W/H regardless.
+    g.inpaint_full_res_padding  = std::clamp(
+        get_or<int>(q, "inpaint_full_res_padding", 32), 0, kMaxOutputEdgeHard);
     g.mask_invert               = get_or<int>(q, "mask_invert", 0) != 0;
 
     // Soft inpainting (Forge soft-inpainting extension). Defaults match
@@ -4135,7 +4199,7 @@ void handle_one_request(
                                     foxburrow::ModelSubkind::Upscaler,
                                     get_or<std::string>(q, "upscaler", "RealESRGAN_x2plus")},
                                 std::move(body_bytes),
-                                std::max(0, get_or<int>(q, "tile_size", 0)),
+                                parse_tile_size(q),
                                 std::max(0, get_or<int>(q, "tile_pad", 10)),
                                 std::max(0, get_or<int>(q, "tile_batch", 0)));
                         } else if (kind_str == "generate" || kind_str == "img2img") {

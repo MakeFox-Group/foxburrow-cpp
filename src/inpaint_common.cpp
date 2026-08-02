@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace foxburrow {
@@ -72,8 +73,21 @@ bool crop_region(const torch::Tensor& mask, int pad, int W, int H,
     y1 = rnz[0].item<int>();  y2 = rnz[rnz.size(0) - 1].item<int>() + 1;
     x1 = cnz[0].item<int>();  x2 = cnz[cnz.size(0) - 1].item<int>() + 1;
     if (pad > 0) {
-        x1 = std::max(x1 - pad, 0); y1 = std::max(y1 - pad, 0);
-        x2 = std::min(x2 + pad, W); y2 = std::min(y2 + pad, H);
+        // WIDEN before adding. `x2 + pad` in int is signed overflow -- UB -- for
+        // a large pad, and in practice it wraps NEGATIVE, which std::min then
+        // happily keeps, giving x2 < x1 and a negative-size narrow() downstream.
+        // inpaint_full_res_padding comes straight off the wire with only a
+        // >= 0 floor, so the value is caller-controlled.
+        //
+        // Clamping in 64-bit is the fix rather than validating at one call site:
+        // both the SDXL and Anima inpaint paths reach here, and padding past the
+        // image edge is already meaningless (it clamps to W/H), so a huge value
+        // has no legitimate reading to preserve.
+        const std::int64_t p = pad;
+        x1 = static_cast<int>(std::max<std::int64_t>(x1 - p, 0));
+        y1 = static_cast<int>(std::max<std::int64_t>(y1 - p, 0));
+        x2 = static_cast<int>(std::min<std::int64_t>(x2 + p, W));
+        y2 = static_cast<int>(std::min<std::int64_t>(y2 + p, H));
     }
     return true;
 }

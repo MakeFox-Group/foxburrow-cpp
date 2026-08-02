@@ -280,8 +280,7 @@ struct Flux2Pipeline::Impl {
             payload, device, inference_dtype, "qwen3",
             stage_model_or("Qwen3-8B"), /*evict_priority=*/1.0,
             bundle.text_encoder,   // src_pin (type-erased; lifetime only)
-            [src = bundle.text_encoder, prefetch_depth](
-                Qwen3Model& m, torch::Device dev, c10::ScalarType dt) {
+            [src = bundle.text_encoder, prefetch_depth](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
                 m = Qwen3Model(
                     /*vocab=*/151936, /*hidden=*/4096, /*num_layers=*/36,
                     /*num_heads=*/32, /*num_kv=*/8, /*head_dim=*/128,
@@ -373,7 +372,7 @@ struct Flux2Pipeline::Impl {
             payload, device, inference_dtype, "flux2_dit",
             stage_model_or("Flux2 DiT"), /*evict_priority=*/1.0,
             bundle.primary,   // src_pin (type-erased; lifetime only)
-            [src = bundle.primary](Flux2DiT& m, torch::Device dev, c10::ScalarType dt) {
+            [src = bundle.primary](Flux2DiT& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
                 Klein9BParams params;   // klein-9b-kv has identical arch to klein-9b
                 m = Flux2DiT(params);
                 auto is_block = [](const std::string& k) {
@@ -451,7 +450,7 @@ struct Flux2Pipeline::Impl {
             payload, device, torch::kFloat32, "vae",
             stage_model_or("Flux2 VAE"), /*evict_priority=*/1.0,
             bundle.vae,   // src_pin (type-erased; lifetime only)
-            [src = bundle.vae](Flux2VAE& m, torch::Device dev, c10::ScalarType dt) {
+            [src = bundle.vae](Flux2VAE& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
                 m = Flux2VAE();
                 m->to(dev);
                 auto stats = load_state_dict_with_prefix(

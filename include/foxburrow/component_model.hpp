@@ -42,7 +42,29 @@ namespace foxburrow {
 template <typename HolderT>
 class ComponentModel final : public Model<HolderT> {
 public:
-    using LoadFn = std::function<void(HolderT&, torch::Device, c10::ScalarType)>;
+    // The loader gains the component's HOST MASTER as a 4th argument.
+    //
+    // Non-streaming families ignore it -- they fill the module from the file and
+    // the master is captured from the module afterwards. STREAMING families point
+    // their block source at it instead of at a raw SafetensorsFile*, which is
+    // what makes "stream from the cache, not from disk" a property of the MODEL
+    // rather than of which function the caller happened to reach for.
+    //
+    // nullptr when this component has no master (the family opted into neither
+    // BuildFn nor HostFn), which is the pre-existing behaviour for everything
+    // that has not been converted.
+    using LoadFn = std::function<void(HolderT&, torch::Device, c10::ScalarType,
+                                      const Weights*)>;
+
+    // Build the master FROM THE SOURCE FILE rather than by capturing a module.
+    //
+    // capture_module_to_host walks named_parameters(), which is the wrong
+    // instrument for a block-streamed component: the module never holds all its
+    // blocks at once, so a capture snapshots whichever one happened to be seated.
+    // A streamed master is read once from the file, covering EVERY block, at file
+    // dtype -- packed NVFP4/fp8 stay packed, because the point is to replace the
+    // mmap as the streaming source, not to re-quantise.
+    using HostFn = std::function<Weights(torch::Device, c10::ScalarType)>;
 
     // OPT-IN structure builder — plan §2's phase B, per family.
     //
@@ -79,13 +101,13 @@ public:
                    double evict_priority, std::shared_ptr<const void> src_pin,
                    LoadFn loader, std::shared_ptr<std::size_t> min_bytes,
                    BuildFn builder = {}, FinishFn finish = {},
-                   std::size_t stream_total_bytes = 0)
+                   std::size_t stream_total_bytes = 0, HostFn host_fn = {})
         : Model<HolderT>(std::move(key)), payload_(payload), label_(std::move(label)),
           family_(std::move(family)), subkind_(std::move(subkind)), dtype_(dtype),
           evict_priority_(evict_priority), src_pin_(std::move(src_pin)),
           loader_(std::move(loader)), min_bytes_(std::move(min_bytes)),
           builder_(std::move(builder)), finish_(std::move(finish)),
-          stream_total_bytes_(stream_total_bytes) {}
+          stream_total_bytes_(stream_total_bytes), host_fn_(std::move(host_fn)) {}
 
     // A component that BLOCK-STREAMS says so once, here, and every residency
     // consumer can then tell its working set from its weight total.
@@ -156,6 +178,14 @@ protected:
         // shape and DMA the host master into it. No gate permit -- there is no
         // disk read to bound. This is the whole point of the master: a VRAM
         // eviction costs an H2D, not a re-read plus a re-parse plus a re-convert.
+        // HOST MASTER for a streamed component: built from the file ONCE, before
+        // the loader runs, so the loader can point its block source at RAM.
+        if (host_fn_ && !this->master()) {
+            this->set_master(std::make_shared<const Weights>(host_fn_(device, dtype_)));
+            spdlog::info("component-model: {} '{}' host master built from source — "
+                         "{:.0f} MiB, streaming will read RAM not disk",
+                         subkind_, label_, this->master()->bytes() / (1024.0 * 1024.0));
+        }
         const bool restored = builder_ && this->master();
         if (restored) {
             // OBSERVABILITY, and it is load-bearing rather than decorative. A
@@ -181,7 +211,7 @@ protected:
                          this->master()->bytes() / (1024.0 * 1024.0), ms);
         } else {
             auto gate_token = model_loader_gate().acquire();
-            loader(*model, device, dtype_);
+            loader(*model, device, dtype_, this->master().get());
         }
         if (device.is_cuda()) {
             c10::cuda::CUDAGuard guard(device);
@@ -195,7 +225,7 @@ protected:
         // Only for opted-in families: without a builder there is no way to
         // rebuild the shape later, so a master would be dead weight that the
         // pool budget would nonetheless charge for.
-        if (builder_ && !restored) {
+        if (builder_ && !restored && !host_fn_) {
             this->set_master(std::make_shared<const Weights>(
                 capture_module_to_host(**model, subkind_ + ":" + label_, dtype_)));
         }
@@ -388,6 +418,7 @@ private:
     // would cost. 0 ⇒ fully resident (Form::Full), which is the default.
     // Declared last to match the constructor's initialiser order.
     std::size_t                  stream_total_bytes_ = 0;
+    HostFn                       host_fn_;
     std::shared_ptr<const void>  pending_pin_;  // source for the NEXT materialise
     // Source held per resident copy, released by on_copy_dropped. Bounded by the
     // number of cards, not by uptime — which matters because the dispatcher
@@ -404,6 +435,7 @@ public:
     using LoadFn   = typename ComponentModel<HolderT>::LoadFn;
     using BuildFn  = typename ComponentModel<HolderT>::BuildFn;
     using FinishFn = typename ComponentModel<HolderT>::FinishFn;
+    using HostFn   = typename ComponentModel<HolderT>::HostFn;
 
     struct Loaded {
         HolderT             model{nullptr};
@@ -445,7 +477,9 @@ public:
                // so bytes() stays the resident working set while
                // total_weight_bytes() answers "could this card hold it outright".
                // 0 (default) = fully resident, unchanged.
-               std::size_t stream_total_bytes = 0)
+               std::size_t stream_total_bytes = 0,
+               // Streamed components: build the master from the file (see HostFn).
+               HostFn host_fn = {})
     {
         remember_slot(subkind);
         const ContentKey key = key_for(payload, dtype, subkind, family, label, src_pin.get());
@@ -464,7 +498,7 @@ public:
             return std::make_shared<ComponentModel<HolderT>>(
                 key, payload, label, family, subkind, dtype,
                 evict_priority, src_pin, loader, min_bytes, builder, finish,
-                stream_total_bytes);
+                stream_total_bytes, host_fn);
         });
         auto master = std::dynamic_pointer_cast<ComponentModel<HolderT>>(base);
         if (!master) {

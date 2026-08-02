@@ -407,6 +407,7 @@ void WorkQueue::on_stage_complete(const StageId& id) {
             return;
         }
         it->second.stage->set_state(StageState::Done);
+        it->second.finished_at = std::chrono::steady_clock::now();   // watchdog liveness
         done_job_id = it->second.stage->job_id();
         for (const auto& decl : it->second.stage->outputs()) {
             it->second.published[decl.slot]++;
@@ -805,6 +806,16 @@ std::size_t WorkQueue::reap_terminal(std::chrono::seconds ttl) {
     return reaped;
 }
 
+// Absolute floor for a stage that is ACTIVELY RUNNING, independent of the
+// operator's gap deadline. Deliberately generous: this is the last-resort catch
+// for a genuinely hung CUDA op in an op_tag with no runtime history — a fresh
+// model family on a fresh burrow — and a false positive costs a duplicated
+// multi-minute render plus a zombie stage burning a card, because nothing
+// interrupts a GpuRunner mid-stage. Not a config key: it protects against a
+// daemon bug, not a workload property, and an operator lowering it would only
+// re-create the failure this exists to prevent.
+constexpr std::chrono::seconds kStallRunningStageFloor{1800};
+
 std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
     if (deadline <= std::chrono::seconds::zero()) return 0;
     struct Reaped {
@@ -856,12 +867,23 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
             // hung. Both are needed: stage transitions alone still fail a
             // legitimately long single DiT stage.
             const auto& t = job->timings();
+            // Liveness = the most recent stage TRANSITION, start OR finish. Both
+            // edges are required: measuring a between-stages gap from the
+            // previous stage's START charges that stage's entire runtime to the
+            // gap, so a 20 s stage that completed a moment ago reads as a 20 s
+            // stall. (Found by testing this watchdog at a 5 s deadline rather
+            // than assuming the start-only version was sufficient.)
             std::chrono::steady_clock::time_point newest_stage_start{};
+            std::chrono::steady_clock::time_point last_transition{};
             std::string  running_op;
             if (auto sit = stages_by_job_.find(id); sit != stages_by_job_.end()) {
                 for (const auto& sid : sit->second) {
                     auto s = stages_.find(sid);
                     if (s == stages_.end()) continue;
+                    if (s->second.finished_at > last_transition)
+                        last_transition = s->second.finished_at;
+                    if (s->second.started_at > last_transition)
+                        last_transition = s->second.started_at;
                     if (s->second.started_at > newest_stage_start) {
                         newest_stage_start = s->second.started_at;
                         const auto st_s = s->second.stage->state();
@@ -871,23 +893,51 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
                 }
             }
 
+            // TWO REGIMES, deliberately separate. The configured `deadline` is a
+            // GAP bound — how long a job may sit between stages. It must NOT be
+            // the bound on a stage that is actively running, and treating it as
+            // one was the defect in the previous version of this code:
+            //
+            //   it widened the deadline by 5x predicted_op_runtime_ms, but that
+            //   returns 0.0 below FIVE samples and the series is process-local,
+            //   so for the first five runs of every op after each restart the
+            //   widening silently did not apply and `deadline` was a hard floor
+            //   for a running stage. A Wan/LTX dit_sample — one stage covering
+            //   the whole sampling loop — was force-failed at 300 s mid-render,
+            //   the failure classifies Retryable, the bot re-claims, and the
+            //   burrow runs two copies. Exactly the pathology the rewrite was
+            //   supposed to remove, just rarer and therefore harder to see.
+            //
+            // A running stage is bounded by max(5x its OBSERVED p95, an absolute
+            // floor) instead. p95 not p50: one op_tag spans a 4-step 512² and a
+            // 50-step 2048² hires, so p50 under-describes the legitimate tail
+            // however many samples exist. The floor covers the never-before-seen
+            // op on a fresh burrow — the case a sample-count gate leaves naked,
+            // which is why "skip when there is no prediction" is NOT the fix.
             std::chrono::seconds effective = deadline;
             std::chrono::steady_clock::time_point start;
-            if (newest_stage_start != std::chrono::steady_clock::time_point{}) {
-                // At least one stage has run: measure from the most recent start.
-                start = newest_stage_start;
+            if (last_transition != std::chrono::steady_clock::time_point{}) {
+                // At least one stage has run: measure from the most recent
+                // transition — a finish counts as progress just as a start does.
+                start = last_transition;
                 if (!running_op.empty()) {
-                    // Scale by what this op is OBSERVED to take, so a slow-but-
-                    // healthy stage is not confused with a hung one. K=5 is
-                    // deliberately loose — this is a last-resort watchdog, and a
-                    // false positive costs a duplicated multi-minute render.
-                    const double pred_ms =
-                        global_traffic_stats().predicted_op_runtime_ms(running_op);
-                    if (pred_ms > 0.0) {
+                    // A stage IS executing: measure from ITS start, not from the
+                    // last transition (which is that same start anyway), and use
+                    // the running bound below.
+                    start = newest_stage_start;
+                    const double obs_ms = global_traffic_stats()
+                        .observed_op_runtime_ms(running_op, /*min_samples=*/1,
+                                                /*quantile=*/0.95);
+                    auto running_bound = kStallRunningStageFloor;
+                    if (obs_ms > 0.0) {
                         const auto scaled = std::chrono::seconds(
-                            static_cast<long long>(pred_ms * 5.0 / 1000.0));
-                        if (scaled > effective) effective = scaled;
+                            static_cast<long long>(obs_ms * 5.0 / 1000.0));
+                        if (scaled > running_bound) running_bound = scaled;
                     }
+                    // The running bound REPLACES the gap deadline — it does not
+                    // merely raise it — so lowering job_stall_deadline_seconds
+                    // can never reap a stage that is executing.
+                    effective = running_bound;
                 }
             } else {
                 // No stage ever started — the accepted-but-wedged case this
@@ -901,11 +951,22 @@ std::size_t WorkQueue::reap_stalled(std::chrono::seconds deadline) {
 
             Reaped r;
             r.id    = id;
-            r.error = "stall watchdog: no stage progress for > "
-                    + std::to_string(effective.count()) + "s"
+            // Three DISTINCT states, said distinctly. `running_op` is empty both
+            // when no stage ever started AND when the newest one has finished —
+            // so reporting "no stage ever started" off that flag alone stamped
+            // it on jobs whose stages had plainly run, sending an operator to
+            // look for an admission bug that is not there.
+            const bool any_stage_ran =
+                newest_stage_start != std::chrono::steady_clock::time_point{};
+            r.error = "stall watchdog: "
                     + (running_op.empty()
-                           ? std::string(" (no stage ever started)")
-                           : (" (stage '" + running_op + "' still running)"));
+                         ? (any_stage_ran
+                              ? "no stage started for > " + std::to_string(effective.count())
+                                + "s since the last one finished (job stuck between stages)"
+                              : "no stage ever started within " + std::to_string(effective.count())
+                                + "s of admission")
+                         : "stage '" + running_op + "' has been running > "
+                           + std::to_string(effective.count()) + "s");
             // Cascade-cancel its not-yet-terminal Stages (mirrors cancel()).
             auto sit = stages_by_job_.find(id);
             if (sit != stages_by_job_.end()) {

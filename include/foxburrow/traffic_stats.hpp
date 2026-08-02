@@ -122,7 +122,26 @@ public:
     // scheduler reads predicted_op_runtime_ms for cost scoring; the
     // /api/v1/status surface folds it into a per-op breakdown.
     void on_stage_complete(const std::string& op_tag, double runtime_ms);
+    // SCHEDULER PRICING. Returns 0.0 below 5 samples so a thin series cannot
+    // distort placement — "no data" means "don't price on it". Do NOT reuse this
+    // where 0.0 must mean LENIENT; see observed_op_runtime_ms.
     double predicted_op_runtime_ms(const std::string& op_tag) const;
+
+    // WATCHDOG / DIAGNOSTIC view of the same series, with the caller choosing
+    // its own confidence. Split from predicted_op_runtime_ms because the two
+    // want OPPOSITE polarity on missing data: the scheduler wants 0.0 = "ignore
+    // me", while a watchdog that widens its deadline by this value gets STRICTER
+    // when the answer is 0 — which is exactly backwards, and is what made the
+    // stall watchdog reap healthy long stages for the first five runs of every
+    // op after a restart.
+    //
+    // `quantile` matters as much as the sample floor: one op_tag spans very
+    // different work (sdxl_denoise covers a 4-step 512² and a 50-step 2048²
+    // hires alike), so a p50 under-describes the legitimate tail no matter how
+    // many samples exist. A watchdog should ask for p95.
+    double observed_op_runtime_ms(const std::string& op_tag,
+                                  std::size_t min_samples = 1,
+                                  double quantile = 0.95) const;
 
     struct OpStats {
         std::string op_tag;

@@ -44,6 +44,11 @@ struct StageBookkeeping {
     // DAG admission — which force-fails healthy video renders and, on a busy
     // burrow, ordinary work that merely waited in the pool.
     std::chrono::steady_clock::time_point started_at{};
+    // When this stage FINISHED (set by on_stage_complete; epoch until then).
+    // The watchdog needs both edges: measuring a between-stages gap from the
+    // previous stage's START counts that stage's whole runtime as gap, so a
+    // 20 s stage that completed a moment ago reads as a 20 s stall.
+    std::chrono::steady_clock::time_point finished_at{};
     std::string op_tag;   // cached for the watchdog's per-op expectation
 };
 

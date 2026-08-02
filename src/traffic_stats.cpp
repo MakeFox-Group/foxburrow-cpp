@@ -206,6 +206,15 @@ double TrafficStats::predicted_op_runtime_ms(const std::string& op_tag) const {
     return percentile(it->second, 0.5);
 }
 
+double TrafficStats::observed_op_runtime_ms(const std::string& op_tag,
+                                            std::size_t min_samples,
+                                            double quantile) const {
+    std::shared_lock lk(mu_);
+    auto it = op_series_.find(op_tag);
+    if (it == op_series_.end() || it->second.size() < min_samples) return 0.0;
+    return percentile(it->second, quantile);
+}
+
 std::vector<TrafficStats::OpStats> TrafficStats::op_snapshot() const {
     std::vector<OpStats> out;
     std::shared_lock lk(mu_);

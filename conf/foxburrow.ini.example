@@ -397,9 +397,16 @@ fbcache_taylor_order = 1
 # scheduler force-fails it: releases the lane, wakes any parked runner, and tells
 # the bot to re-queue. 0 = off.
 #
-# Size it to the longest plausible GAP BETWEEN STAGES, not to the slowest job —
-# the old advice ("must exceed the slowest legitimate single job") was
-# unfollowable, because the timer then included pool-wait behind other jobs.
+# Size it to the longest plausible GAP BETWEEN STAGES. It bounds ONLY the gap:
+# a job sitting inside one long stage is bounded separately (5x that op's
+# observed p95 runtime, floored at 30 min), so lowering this key can never reap
+# a stage that is actively running.
+#
+# That separation is load-bearing, and an earlier version of this advice shipped
+# before the code delivered it: the running-stage bound was derived from a
+# predictor that returns nothing below five samples, so for the first few runs of
+# every op after a restart this value WAS the bound on a running stage — and a
+# burrow configured on the advice above would force-fail healthy renders.
 # job_stall_deadline_seconds = 300
 
 # §S.3.1 use predicted_free_ms for busy-card pricing: price a busy GPU by its real remaining time

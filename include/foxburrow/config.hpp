@@ -113,6 +113,26 @@ struct PoolConfig {
     // names the pool rather than a silent eviction or an over-budget pin.
     bool                   forever = false;
     std::vector<ModelType> types;
+    // Catch-all for every type no pool named explicitly.
+    //
+    // Full coverage stays a real invariant — ModelPool is where a master's host
+    // budget and LRU live, so a type with no pool has neither and
+    // ModelCache::pool_for throws at load time. And an unclaimed type is NOT
+    // unreachable just because the family is denied: deny_capabilities gates on
+    // the CANONICALISED op tag (anima_dit_sample collapses to unet_sample), so
+    // it is not a residency fence.
+    //
+    // But requiring every type to be SPELLED OUT is busywork that scales with
+    // the build, not with the box. A dedicated LTX burrow had to declare
+    // budgets for sd15/zimage/flux2/wan/vlm/tag/upscale/bgremove — models it
+    // will never load — purely to satisfy the parser, and adding a family to
+    // ModelType::all() broke every operator's config at once.
+    //
+    // This is NOT a silent default. An unknown type name is still fatal, a type
+    // in two pools is still fatal, two pools both claiming default is fatal, and
+    // whatever the catch-all absorbs is LOGGED at startup. The only thing it
+    // removes is having to name types the operator has no opinion about.
+    bool                   is_default = false;
 };
 
 // [type-<name>] overrides. Aging is per-TYPE and independent of which pool a

@@ -672,10 +672,15 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (p.size_bytes == 0) {
             throw std::runtime_error("config: [" + name + "] has no size_gib");
         }
+        p.is_default = get_or<bool>(sec, "default", false);
         const std::string types = get_or<std::string>(sec, "types", "");
-        if (types.empty()) {
-            throw std::runtime_error("config: [" + name + "] declares no types — "
-                                     "a pool nothing masters in is dead budget");
+        // A catch-all with no `types` is legitimate — "everything else lives
+        // here" is a complete description of a pool. Any other empty pool is
+        // dead budget.
+        if (types.empty() && !p.is_default) {
+            throw std::runtime_error("config: [" + name + "] declares no types and is not "
+                                     "`default = true` — a pool nothing masters in is dead "
+                                     "budget");
         }
         for (const auto& t : split_csv(types)) {
             auto mt = ModelType::parse(t);
@@ -735,16 +740,62 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             for (auto& t : implied) p.types.push_back(t);
         }
         // Every type the build can produce must land somewhere. A missing one
-        // means a model with no budget and no eviction policy at runtime.
+        // means a model with no budget and no eviction policy at runtime —
+        // ModelCache::pool_for THROWS on an unclaimed type, and a denied family
+        // is not proof of unreachability (deny_capabilities gates on the
+        // canonicalised op tag, so it is not a residency fence).
+        //
+        // But that invariant does NOT require the operator to spell out all of
+        // ModelType::all(). Requiring it made a single-purpose burrow declare
+        // budgets for every family in the build — a dedicated LTX box had to
+        // name sd15/zimage/flux2/wan/vlm/tag/upscale/bgremove to boot — and made
+        // adding a family to ModelType::all() break every existing config at
+        // once. The catch-all absorbs the remainder instead.
+        PoolConfig* fallback = nullptr;
+        for (auto& p : c.caches.pools) {
+            if (!p.is_default) continue;
+            if (fallback) {
+                throw std::runtime_error("config: [cache-" + fallback->id + "] and [cache-" +
+                                         p.id + "] both declare `default = true` — only one "
+                                         "pool can be the catch-all");
+            }
+            fallback = &p;
+        }
+        // One pool and no explicit default: it is the ONLY place a master could
+        // go, so there is nothing to choose between. That is not a silent guess,
+        // and it is what makes a single-purpose burrow a two-line config.
+        if (!fallback && c.caches.pools.size() == 1) fallback = &c.caches.pools.front();
+
+        std::vector<std::string> absorbed;
         std::string missing;
         for (const auto& t : ModelType::all()) {
-            if (!owner.count(t.name())) {
+            const std::string tn = t.name();
+            if (owner.count(tn)) continue;
+            if (!fallback) {
                 if (!missing.empty()) missing += ", ";
-                missing += t.name();
+                missing += tn;
+                continue;
             }
+            fallback->types.push_back(t);
+            owner[tn] = fallback->id;
+            absorbed.push_back(tn);
         }
         if (!missing.empty()) {
-            throw std::runtime_error("config: no [cache-N] pool claims these types: " + missing);
+            throw std::runtime_error(
+                "config: no [cache-N] pool claims these types: " + missing +
+                " — either list them in a pool's `types`, or mark one pool "
+                "`default = true` to absorb everything not named explicitly");
+        }
+        if (!absorbed.empty()) {
+            // Logged, never silent: which families landed in the catch-all must
+            // be visible without reading this parser.
+            std::string list;
+            for (const auto& n : absorbed) {
+                if (!list.empty()) list += ", ";
+                list += n;
+            }
+            spdlog::info("config: [cache-{}] is the catch-all — it also claims {} type(s) "
+                         "no pool named: {}", fallback->id, absorbed.size(), list);
         }
     }
 

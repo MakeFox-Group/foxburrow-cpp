@@ -103,10 +103,20 @@ qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
 # removes it from that implicit claim, so moving just the LoRAs elsewhere is a
 # one-line edit.
 #
-# Validation is FATAL and names the section: a type claimed twice, an unknown
-# type name, a pool with no types, or any type the build can produce that no
-# pool claims, all abort at startup. A model with no pool would have no budget
-# and no eviction policy.
+# Every type the build can produce must end up in exactly one pool -- a model
+# with no pool would have no budget and no eviction policy. You do NOT have to
+# spell them all out: `default = true` marks one pool as the catch-all for
+# everything no pool named, and a config with a SINGLE pool is its own catch-all
+# automatically (there is nowhere else a master could go).
+#
+# That matters on a single-purpose box. A dedicated video burrow can declare one
+# pool and stop, instead of naming budgets for every image family in the build
+# just to satisfy the parser. Whatever the catch-all absorbs is logged at
+# startup, so it is visible rather than silent.
+#
+# Validation is still FATAL and names the section: a type claimed twice, an
+# unknown type name, two pools both claiming `default`, a non-default pool with
+# no types, or -- when no catch-all exists -- any producible type no pool claims.
 #
 # These are the ONLY host-cache budgets. checkpoint_gib / lora_gib / vae_gib /
 # ltx_gib are retired and declaring one is a fatal config error.
@@ -114,6 +124,7 @@ qwen3 = /var/lib/foxburrow/assets/qwen3_tokenizer
 # [cache-1]
 # size_gib = 300
 # types    = sdxl, anima, sd15, zimage, flux2
+# default  = true          # absorbs upscale/bgremove/vlm/tag and any new family
 #
 # [cache-2]
 # size_gib = 96

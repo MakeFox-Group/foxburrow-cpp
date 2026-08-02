@@ -580,7 +580,17 @@ LtxConnector& LtxPipeline::load_conn() {
                 m = LtxConnector(LtxDiTImpl::config_from(*df));
                 m->load(*df, dev, dt);
             },
-            /*family=*/"ltx");
+            /*family=*/"ltx", /*min_bytes=*/nullptr,
+            // Host master (plan §2). The shape comes from the checkpoint, so the
+            // builder captures the CONFIG BY VALUE rather than the
+            // SafetensorsFile: capturing the file would pin its mmap for the
+            // master's whole life, which is exactly the raw-file retention §6
+            // says must stay transient. config_from reads already-parsed header
+            // metadata, not tensor data, so this costs nothing.
+            /*builder=*/[cfg = LtxDiTImpl::config_from(*df)](
+                LtxConnector& m, torch::Device, c10::ScalarType) {
+                m = LtxConnector(cfg);
+            });
         conn_ = loaded.model;
         conn_token_ = loaded.token;
     }
@@ -606,7 +616,12 @@ LtxConnector& LtxPipeline::load_audio_conn() {
                 m = LtxConnector(LtxDiTImpl::config_from(*df), kLtxAudioDim, /*audio=*/true);
                 m->load(*df, dev, dt);
             },
-            /*family=*/"ltx");
+            /*family=*/"ltx", /*min_bytes=*/nullptr,
+            // Config BY VALUE, same reasoning as the video connector above.
+            /*builder=*/[cfg = LtxDiTImpl::config_from(*df)](
+                LtxConnector& m, torch::Device, c10::ScalarType) {
+                m = LtxConnector(cfg, kLtxAudioDim, /*audio=*/true);
+            });
         aconn_ = loaded.model;
         aconn_token_ = loaded.token;
     }

@@ -624,7 +624,21 @@ WanVAE& WanPipeline::load_vae() {
                                               stage_model_or("Wan-VAE"));
                 m->load(*src, dev, dt);
             },
-            /*family=*/"wan");
+            /*family=*/"wan", /*min_bytes=*/nullptr,
+            // Host master (plan §2). The VAE is the only Wan component that is
+            // safe to capture as-is: fixed architecture, no LoRA, no
+            // arch-dependent quantisation.
+            //
+            // The DiT is NOT converted -- its loader captures BOTH `fp8` and
+            // `loras`, so a master would risk carrying one card's fp8 scales
+            // AND another request's baked stack. umT5 is not either: its load
+            // path takes `prefer_fp8_native && has_fp8_tensorcores(device)`, so
+            // a capture would bake a per-arch decision into a shared master.
+            // Both need the same treatment Anima's DiT does -- FinishFn for the
+            // arch half, a bake-aware key for the LoRA half.
+            /*builder=*/[](WanVAE& m, torch::Device, c10::ScalarType) {
+                m = WanVAE();
+            });
         impl_->vae       = loaded.model;
         impl_->vae_token = loaded.token;
         impl_->vae_ready = true;

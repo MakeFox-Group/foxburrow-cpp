@@ -95,9 +95,12 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
         re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
             auto sp = weak.lock();
             if (!sp) return true;
-            if ((*sp).ptr().use_count() > 1) return false;   // still adopted
             auto self = wself.lock();
             if (!self) return true;   // master reaped; the copy went with it
+            // ONE NAMED TEST — see ModelBase::holders_on. Was an open-coded
+            // inner-refcount comparison, one of six.
+            if (Gpus::initialised() &&
+                self->holders_on(Gpus::instance().card(idx)) > 0) return false;
             // Report what drop_copy ACTUALLY did. `false` here means the copy is
             // not published yet -- materialise() registers this Entry as its last
             // act and on() publishes only afterwards -- so the ledger must
@@ -279,9 +282,12 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
             auto sp = weak.lock();
             if (!sp) return true;
-            if ((*sp).ptr().use_count() > 1) return false;   // still adopted
             auto self = wself.lock();
             if (!self) return true;   // master reaped; the copy went with it
+            // ONE NAMED TEST — see ModelBase::holders_on. Was an open-coded
+            // inner-refcount comparison, one of six.
+            if (Gpus::initialised() &&
+                self->holders_on(Gpus::instance().card(idx)) > 0) return false;
             // Report what drop_copy ACTUALLY did. `false` here means the copy is
             // not published yet -- materialise() registers this Entry as its last
             // act and on() publishes only afterwards -- so the ledger must
@@ -375,9 +381,23 @@ std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
     // under-reserving costs the overshoot this exists to prevent. The real,
     // measured bytes replace it at insert; this is only a placeholder for the
     // produce window.
-    std::error_code ec;
-    const auto file_bytes = std::filesystem::file_size(base_path, ec);
-    auto hold = pool.reserve_host(ec ? 0 : static_cast<std::size_t>(file_bytes));
+    // ONLY ON A MISS. reserve_host EVICTS to make room, so reserving
+    // unconditionally could evict the very master the next line is about to
+    // return -- turning a warm hit into a cold multi-GiB reload, under exactly
+    // the pressure where that hurts most, and churning the pool on every
+    // repeat request for a checkpoint it already holds.
+    //
+    // The probe races (a peer can produce or evict in the gap), and both
+    // outcomes are benign: a reservation that turns out unnecessary and is
+    // released a moment later, or a produce that admits itself through
+    // evict_to_fit_ at insert as it always did. get() does not bump LRU, so
+    // probing cannot distort recency either.
+    ModelPool::HostReservation hold;
+    if (!pool.get(key)) {
+        std::error_code ec;
+        const auto file_bytes = std::filesystem::file_size(base_path, ec);
+        hold = pool.reserve_host(ec ? 0 : static_cast<std::size_t>(file_bytes));
+    }
 
     auto master = pool.get_or_produce_gated(
         key, [&](ModelPool::GateRelease release) -> std::shared_ptr<ModelBase> {

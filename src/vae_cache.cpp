@@ -112,6 +112,12 @@ public:
     // The weights are materialised straight onto the device; the pins keep the
     // upstream source alive but are not a host-side copy this pool budgets.
     std::size_t host_bytes() const noexcept override { return 0; }
+    // INNER refcount: VAE callers retain only the AutoencoderKL holder out of
+    // the copy, so the outer shared_ptr is always unique and Model<>'s generic
+    // reading would free a module still in use mid-decode. See inner_holders_of.
+    [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
+        return inner_holders_of<AutoencoderKL>(this->try_copy_on(g));
+    }
 
     const std::string& label() const noexcept { return label_; }
     c10::ScalarType    dtype() const noexcept { return dtype_; }
@@ -195,9 +201,13 @@ protected:
             re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
                 auto sp = weak.lock();
                 if (!sp) return true;
-                if ((*sp).ptr().use_count() > 1) return false;   // still adopted
                 auto self = wself.lock();
                 if (!self) return true;   // master reaped; the copy went with it
+                // ONE NAMED TEST — see ModelBase::holders_on. VaeModel's callers
+                // retain the inner AutoencoderKL holder, which is exactly what
+                // Model<>::holders_on measures through the copy.
+                if (Gpus::initialised() &&
+                    self->holders_on(Gpus::instance().card(idx)) > 0) return false;
                 // Propagate the real outcome — see Model::drop_copy. `false`
                 // means the copy is not published yet, so declining is correct.
                 return self->drop_copy_idx(idx);

@@ -177,6 +177,24 @@ private:
 // only because no store had a real drop path: ComponentStore never erased and
 // ModelPool skipped host_bytes()==0 masters, so masters were immortal. Giving
 // the pool a reaper makes it live, so the hooks take weak_from_this() instead.
+// Adopters of the INNER torch holder inside a device copy, NOT counting the
+// copy's own reference.
+//
+// For every master whose callers take the module OUT of the DeviceCopy -- SDXL
+// CLIP/UNet/VAE and all five ComponentModel families -- the OUTER shared_ptr
+// stays unique by construction, so Model<>'s generic reading would report zero
+// holders while a forward was running and free the weights mid-flight. The VAE's
+// own unload hook has carried a comment saying exactly that since the port.
+//
+// Taken BY VALUE: copying a DeviceCopy bumps the outer pointer, which this does
+// not read, and leaves the inner count untouched.
+template <class HolderT>
+[[nodiscard]] inline std::size_t inner_holders_of(DeviceCopy c) noexcept {
+    if (!c.valid()) return 0;
+    const long uc = c.template as<HolderT>().ptr().use_count();
+    return uc > 1 ? static_cast<std::size_t>(uc - 1) : 0;
+}
+
 class ModelBase : public std::enable_shared_from_this<ModelBase> {
 public:
     explicit ModelBase(ContentKey key) : key_(std::move(key)) {}

@@ -86,9 +86,13 @@ protected:
             // raw capture would leave this hook calling into freed memory.
             std::weak_ptr<ModelBase> wself = this->weak_from_this();
             re.unload  = [weak, wself, idx = g.cuda_index()]() -> bool {
-                if (!weak.expired() && weak.use_count() > 1) return false;
                 auto self = wself.lock();
                 if (!self) return true;   // master reaped; the copy went with it
+                // ONE NAMED TEST — see ModelBase::holders_on. Replaces
+                // `weak.use_count() > 1`, which is the same question asked in a
+                // way each site had to re-derive.
+                if (Gpus::initialised() &&
+                    self->holders_on(Gpus::instance().card(idx)) > 0) return false;
                 // Propagate the real outcome — see Model::drop_copy. `false`
                 // means the copy is not published yet, so declining is correct.
                 return self->drop_copy_idx(idx);

@@ -78,10 +78,7 @@ public:
     // unique -- the generic outer-pointer test in Model<> would report 0 holders
     // while a forward was running on these weights and free them mid-flight.
     [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
-        DeviceCopy c = this->try_copy_on(g);
-        if (!c.valid()) return 0;
-        const long uc = c.template as<HolderT>().ptr().use_count();
-        return uc > 1 ? static_cast<std::size_t>(uc - 1) : 0;
+        return inner_holders_of<HolderT>(this->try_copy_on(g));
     }
 
     const std::string& label() const noexcept { return label_; }
@@ -184,9 +181,20 @@ protected:
             re.unload = [weak, wself, idx = g.cuda_index()]() -> bool {
                 auto sp = weak.lock();
                 if (!sp) return true;
-                if ((*sp).ptr().use_count() > 1) return false;   // still adopted
                 auto self = wself.lock();
                 if (!self) return true;   // master reaped; the copy went with it
+                // ONE NAMED TEST. This was an open-coded `(*sp).ptr().use_count()
+                // > 1`, one of six such comparisons whose polarity had to be
+                // re-derived at every site. holders_on() is ModelBase's, and
+                // ComponentModel overrides it with exactly the inner-refcount
+                // reading this site needs, so the behaviour is unchanged and the
+                // rule now lives in one place.
+                //
+                // Guarded on initialised(): during static destruction there is no
+                // Gpus to ask, and nothing is mid-forward either, so falling
+                // through to the drop is correct rather than declining forever.
+                if (Gpus::initialised() &&
+                    self->holders_on(Gpus::instance().card(idx)) > 0) return false;
                 // Propagate the real outcome — `false` means the copy is not
                 // published yet (materialise registers before on() publishes), so
                 // the ledger declines and retries instead of erasing an Entry

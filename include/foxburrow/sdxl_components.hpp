@@ -40,6 +40,12 @@ public:
               std::shared_ptr<const SDXLCheckpoint> ckpt_pin, const char* subkind);
 
     std::size_t host_bytes() const noexcept override { return 0; }
+    // INNER refcount: callers adopt the Encoder holder out of the copy, so the
+    // outer pointer stays unique and Model<>'s generic reading would report zero
+    // holders mid-forward. See inner_holders_of.
+    [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
+        return inner_holders_of<Encoder>(this->try_copy_on(g));
+    }
     double      evict_priority() const noexcept { return evict_priority_; }
 
     const std::string& label() const noexcept { return label_; }
@@ -123,6 +129,10 @@ public:
               BakeStack bake_stack, std::string bake_sig);
 
     std::size_t host_bytes() const noexcept override { return 0; }
+    // INNER refcount — see ClipModel above and inner_holders_of.
+    [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
+        return inner_holders_of<SDXLUNet>(this->try_copy_on(g));
+    }
 
     const std::string& label() const noexcept { return label_; }
     const std::string& bake_sig() const noexcept { return bake_sig_; }

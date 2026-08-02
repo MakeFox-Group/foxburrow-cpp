@@ -61,38 +61,27 @@ struct GpuClass {
     // The ONE place cudaDeviceProp is read.
     [[nodiscard]] static GpuClass of(const Gpu&);
 
-    // Can this card compute in `t` at full rate? Storage-only support does not
-    // count -- see the fp8 note above.
-    [[nodiscard]] bool supports(c10::ScalarType t) const noexcept {
-        switch (t) {
-            case c10::kFloat8_e4m3fn:
-            case c10::kFloat8_e5m2:
-                return fp8_tensorcores;
-            case c10::kBFloat16:
-                return cc_major >= 8;      // Ampere+
-            case c10::kHalf:
-            case c10::kFloat:
-                return true;
-            default:
-                return true;
-        }
-    }
-
-    // What a model of this type should be MATERIALISED as on this card.
-    // Replaces the per-pipeline fp8/nvfp4 if-ladders: the family says what it
-    // would like via FamilyTraits, the card says what it can execute, and this
-    // is where the two meet.
-    [[nodiscard]] c10::ScalarType preferred_weight_dtype(
-        c10::ScalarType requested) const noexcept {
-        if (supports(requested)) return requested;
-        // Falling back from fp8/fp4 means DEQUANTISING, which costs VRAM rather
-        // than saving it -- the 24576-vs-8900 MiB LTX Gemma case. Callers must
-        // re-price with weight_bytes(GpuClass, dtype) after this returns, never
-        // assume the quantised figure still holds.
-        if (requested == c10::kFloat8_e4m3fn || requested == c10::kFloat8_e5m2)
-            return cc_major >= 8 ? c10::kBFloat16 : c10::kHalf;
-        return requested;
-    }
+    // (`supports()` and `preferred_weight_dtype()` DELETED — both were
+    //  implemented, shipped, and had ZERO callers. preferred_weight_dtype was
+    //  specified to "replace the per-pipeline fp8/nvfp4 if-ladders", and the
+    //  goal behind it -- capability as data, never `if (Blackwell)` -- is met,
+    //  just not through this function:
+    //
+    //    * SIZING forks on GpuClass already, which is the case that actually
+    //      changes decisions (family_traits.cpp prices the LTX Gemma at
+    //      8900 MiB NVFP4 on Blackwell vs 24576 dequantised on Ada, and the
+    //      Anima DiT at 2441 fp8 vs 4016 bf16).
+    //    * The LOAD-TIME dtype choice is made by named capability probes at the
+    //      point of decision -- has_fp8_tensorcores(device),
+    //      nvfp4::has_nvfp4_tensorcores(device). Those take a torch::Device;
+    //      routing them through GpuClass would mean plumbing a Gpu& down into
+    //      module loaders that have no business knowing about one.
+    //
+    //  So this was a third spelling of a question already answered twice, and
+    //  an unused one rots silently -- exactly like the register_load template
+    //  that stopped compiling without the build noticing. Deleted rather than
+    //  wired, on the same evidence standard as max_age_min and
+    //  vram_offpool_shim.)
 
     // Realistic one-direction host->device bandwidth for THIS card, derived
     // from the measured topology rather than a compiled-in constant, and

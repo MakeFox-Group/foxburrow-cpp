@@ -47,7 +47,10 @@ std::size_t ModelPool::entry_count() const {
 bool ModelPool::would_overflow(std::size_t bytes) const {
     std::lock_guard lk(mu_);
     if (max_bytes_ == 0) return false;
-    if (resident_ + bytes <= max_bytes_) return false;
+    // pending_: bytes promised to producers still building. A forever pool that
+    // "fits" only because two in-flight masters have not inserted yet is a pool
+    // that is about to fail its own guarantee.
+    if (resident_ + pending_ + bytes <= max_bytes_) return false;
     if (forever_) return true;          // nothing is evictable, by definition
     // Otherwise it only overflows if it does not fit even with everything gone.
     return bytes > max_bytes_;
@@ -67,7 +70,10 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     // its neighbours even when recency would tie -- that is how "baked variants
     // before clean checkpoints" and "LoRAs before UNets" become data rather
     // than a special case in the eviction code.
-    while (resident_ + incoming > max_bytes_ && !lru_.empty()) {
+    // pending_ counts masters other threads are mid-produce on. Including it is
+    // what makes the pre-commit mean anything: without it every concurrent
+    // producer measures a budget none of them has spent yet.
+    while (resident_ + pending_ + incoming > max_bytes_ && !lru_.empty()) {
         auto victim = lru_.end();
         double worst = 1e18;
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
@@ -114,6 +120,47 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
         lru_.erase(victim);
         if (on_evict_) on_evict_(k);
     }
+}
+
+ModelPool::HostReservation ModelPool::reserve_host(std::size_t bytes) {
+    if (bytes == 0 || max_bytes_ == 0) return {};
+    std::unique_lock lk(mu_);
+    // Make room for the promise the same way an insert would. A forever pool
+    // never evicts, so there is nothing to make room WITH — the reservation is
+    // still recorded, because its job there is to let would_overflow see the
+    // in-flight bytes and fail the load by name rather than silently overshoot.
+    if (!forever_) evict_to_fit_(bytes, lk);
+    pending_ += bytes;
+    return HostReservation{this, bytes};
+}
+
+ModelPool::HostReservation::~HostReservation() {
+    if (!pool_) return;
+    std::lock_guard lk(pool_->mu_);
+    pool_->pending_ -= std::min(pool_->pending_, bytes_);
+}
+
+ModelPool::HostReservation::HostReservation(HostReservation&& o) noexcept
+    : pool_(o.pool_), bytes_(o.bytes_) {
+    o.pool_  = nullptr;
+    o.bytes_ = 0;
+}
+
+ModelPool::HostReservation&
+ModelPool::HostReservation::operator=(HostReservation&& o) noexcept {
+    if (this != &o) {
+        // Release what we already hold first, or moving onto a live reservation
+        // leaks its bytes into pending_ for the life of the process.
+        if (pool_) {
+            std::lock_guard lk(pool_->mu_);
+            pool_->pending_ -= std::min(pool_->pending_, bytes_);
+        }
+        pool_    = o.pool_;
+        bytes_   = o.bytes_;
+        o.pool_  = nullptr;
+        o.bytes_ = 0;
+    }
+    return *this;
 }
 
 std::size_t ModelPool::reap_dead() {

@@ -80,6 +80,38 @@ public:
     // load loudly and by name rather than silently pin past its budget.
     [[nodiscard]] bool would_overflow(std::size_t bytes) const;
 
+    // PRE-COMMIT against the budget for a master that is about to be built.
+    //
+    // get_or_produce is single-flight per KEY, which stops the same model being
+    // built twice — it does nothing about two DIFFERENT keys being built at
+    // once. Each producer charges the pool only when it INSERTS, so N concurrent
+    // producers all measure a budget that none of them has spent yet and the
+    // pool peaks at budget + (N-1) x master. A materialised SDXL bag is ~6.5 GiB
+    // and a bake takes ~2.1 s to build, so that window is wide and the overshoot
+    // is whole GiB.
+    //
+    // Reserving makes the in-flight bytes visible to everyone else's admission
+    // for the duration. RAII: the reservation is a PLACEHOLDER, released on
+    // destruction — by then the produce has either inserted (and charged its
+    // real, measured bytes) or thrown (and charged nothing). Never call this
+    // holding the pool mutex.
+    class HostReservation {
+    public:
+        HostReservation() = default;
+        ~HostReservation();
+        HostReservation(HostReservation&&) noexcept;
+        HostReservation& operator=(HostReservation&&) noexcept;
+        HostReservation(const HostReservation&)            = delete;
+        HostReservation& operator=(const HostReservation&) = delete;
+        [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+    private:
+        friend class ModelPool;
+        HostReservation(ModelPool* p, std::size_t b) : pool_(p), bytes_(b) {}
+        ModelPool*  pool_  = nullptr;
+        std::size_t bytes_ = 0;
+    };
+    [[nodiscard]] HostReservation reserve_host(std::size_t bytes);
+
     void erase(const ContentKey&);
     // (`trim_to_budget()` DELETED — zero callers, and nothing could ever need
     //  it: evict_to_fit_ already runs on every insert and max_bytes_ is fixed at
@@ -151,6 +183,10 @@ private:
     std::unordered_map<ContentKey, Entry, ContentKeyHash> map_;
     std::list<ContentKey> lru_;          // front = most recently used
     std::size_t resident_ = 0;
+    // Bytes PROMISED to producers that have not inserted yet. Counted against
+    // the budget alongside resident_ so concurrent cold produces of different
+    // keys see each other, instead of each measuring a budget none has spent.
+    std::size_t pending_  = 0;
     OnEvict     on_evict_;
     std::function<double(ModelType)> priority_of_;
 

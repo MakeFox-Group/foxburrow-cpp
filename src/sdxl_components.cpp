@@ -360,6 +360,25 @@ std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
     const ContentKey key = checkpoint_key(family, base_path, bake_sig);
 
     auto& pool = ModelCache::system().pool_for(key.type());
+
+    // PRE-COMMIT the budget before producing. This is the one produce in the
+    // tree that builds multi-GiB HOST bytes (a materialised bag; a bake takes
+    // ~2.1 s), so it is the one where two concurrent cold loads of DIFFERENT
+    // keys would each measure a budget neither had spent and overshoot by a
+    // whole checkpoint. Every other master materialises onto the DEVICE and
+    // charges the pool nothing, so reserving there would promise bytes that
+    // never arrive.
+    //
+    // The file size is the estimate: it is what the bag is built FROM, it is
+    // free to read (the path is already in hand), and it is the honest
+    // direction to be wrong in — over-reserving briefly costs an eviction,
+    // under-reserving costs the overshoot this exists to prevent. The real,
+    // measured bytes replace it at insert; this is only a placeholder for the
+    // produce window.
+    std::error_code ec;
+    const auto file_bytes = std::filesystem::file_size(base_path, ec);
+    auto hold = pool.reserve_host(ec ? 0 : static_cast<std::size_t>(file_bytes));
+
     auto master = pool.get_or_produce_gated(
         key, [&](ModelPool::GateRelease release) -> std::shared_ptr<ModelBase> {
             return std::make_shared<SdxlCheckpointModel>(key, loader(std::move(release)));

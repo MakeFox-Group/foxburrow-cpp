@@ -432,7 +432,13 @@ struct Flux2Pipeline::Impl {
                 for (const auto& miss : stats.missing)
                     spdlog::warn("Flux2 VAE missing: {}", miss);
             },
-            /*family=*/"flux2");
+            /*family=*/"flux2", /*min_bytes=*/nullptr,
+            // Host master (plan §2): fixed architecture, fp32, no LoRA, no
+            // arch-dependent quantisation -- card-independent by construction.
+            /*builder=*/[](Flux2VAE& m, torch::Device dev, c10::ScalarType) {
+                m = Flux2VAE();
+                m->to(dev);
+            });
         vae        = loaded.model;
         tok_vae    = loaded.token;
         vae_loaded = true;

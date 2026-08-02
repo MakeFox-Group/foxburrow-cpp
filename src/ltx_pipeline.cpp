@@ -843,7 +843,14 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
                 m = LtxVideoVAE();
                 m->load(*tf, dev, dt);
             },
-            /*family=*/"ltx");
+            /*family=*/"ltx", /*min_bytes=*/nullptr,
+            // Host master (plan §2): fixed architecture, no LoRA, no
+            // arch-dependent quantisation. Worth the most here of anywhere --
+            // this is the family whose component set is ~34 GiB on disk, so a
+            // re-read is the expensive thing the master removes.
+            /*builder=*/[](LtxVideoVAE& m, torch::Device, c10::ScalarType) {
+                m = LtxVideoVAE();
+            });
         tae_ = loaded.model;
         tae_token_ = loaded.token;
     }

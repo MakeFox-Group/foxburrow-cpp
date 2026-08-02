@@ -669,7 +669,14 @@ struct ZImagePipeline::Impl {
                     -> std::optional<std::string> { return name; };
                 load_with_mapper(m, *src, mapper, dev, dt, "Flux-VAE");
             },
-            /*family=*/"zimage");
+            /*family=*/"zimage", /*min_bytes=*/nullptr,
+            // Host master (plan §2): fixed architecture, no LoRA, no
+            // arch-dependent quantisation, so the captured master is
+            // card-independent. A VRAM eviction now costs an H2D from RAM
+            // instead of a disk read plus a re-parse plus a re-convert.
+            /*builder=*/[](FluxAutoencoderKL& m, torch::Device, c10::ScalarType) {
+                m = FluxAutoencoderKL();
+            });
         vae        = loaded.model;
         tok_vae    = loaded.token;
         vae_loaded = true;

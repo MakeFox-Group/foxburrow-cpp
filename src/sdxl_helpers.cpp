@@ -135,8 +135,8 @@ torch::Tensor sdxl_vae_decode_to_image(
         if (mgr.current_vae_override()) {
             vae_identity  = mgr.current_vae_override().get();
             vae_qualifier = "";
-        } else if (auto ck = mgr.current_sdxl_checkpoint(); ck && ck->vae.has_value()) {
-            vae_identity  = &ck->vae.value();
+        } else if (auto ck = mgr.current_sdxl_checkpoint(); ck && ck->vae) {
+            vae_identity  = ck->vae.get();
             vae_qualifier = "embedded";
         }
         if (vae_identity) {

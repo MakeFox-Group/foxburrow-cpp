@@ -531,7 +531,7 @@ AutoencoderKL ComponentManager::get_vae() {
         set_stage_model(vae_override_->path().stem().string());
         handle = global_vae_cache().get(
             vae_override_, "", device_, label_, vae_dtype_override_);
-    } else if (sdxl_ckpt_ && sdxl_ckpt_->vae.has_value()) {
+    } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {
         handle = global_vae_cache().get_embedded(
             sdxl_ckpt_, device_, label_, vae_dtype_override_);
     } else {
@@ -692,8 +692,8 @@ void ComponentManager::unload_vae() {
     //   embedded → &SDXLCheckpoint::vae (Weights*) + qualifier="embedded"
     if (vae_override_) {
         global_vae_cache().drop(vae_override_.get(), "", device_);
-    } else if (sdxl_ckpt_ && sdxl_ckpt_->vae.has_value()) {
-        global_vae_cache().drop(&sdxl_ckpt_->vae.value(), "embedded", device_);
+    } else if (sdxl_ckpt_ && sdxl_ckpt_->vae) {
+        global_vae_cache().drop(sdxl_ckpt_->vae.get(), "embedded", device_);
     }
     tok_vae_ = ledger::kInvalidToken;
 }
@@ -747,9 +747,9 @@ std::size_t ComponentManager::real_size_for(ComponentKind k) {
 
     std::size_t total = 0;
     switch (k) {
-        case ComponentKind::CLIP_L: total = sdxl_ckpt_->clip_l.bytes(); break;
-        case ComponentKind::CLIP_G: total = sdxl_ckpt_->clip_g.bytes(); break;
-        case ComponentKind::UNet:   total = sdxl_ckpt_->unet.bytes();   break;
+        case ComponentKind::CLIP_L: total = sdxl_ckpt_->clip_l->bytes(); break;
+        case ComponentKind::CLIP_G: total = sdxl_ckpt_->clip_g->bytes(); break;
+        case ComponentKind::UNet:   total = sdxl_ckpt_->unet->bytes();   break;
         case ComponentKind::VAE:
             total = sdxl_ckpt_->vae ? sdxl_ckpt_->vae->bytes() : 0;
             break;

@@ -1537,26 +1537,33 @@ SDXLCheckpoint bake_loras_into_weights(
     // intra-op pool (N×N thrash). Ref-counted across concurrent bakes on the bounded CPU lane (see guard).
     BakeIntraopGuard intraop_guard;
     BakeStats bake_stats;   // phase-timer buckets for THIS bake (folded by the component workers)
-    SDXLCheckpoint baked = clean;   // copies Weights (shares tensors) + metadata/flags
-    baked.unet   = bake_component(clean.unet,   "lora_unet_",            stack, device, bake_stats);
-    baked.clip_l = bake_component(clean.clip_l, "lora_te1_text_model_",  stack, device, bake_stats);
-    baked.clip_g = bake_clip_g_component(clean.clip_g, stack);
+    // Copies metadata/flags and SHARES the slice pointers. The three baked
+    // components are replaced outright below, so only the VAE stays shared --
+    // which is correct, and is now a genuine share rather than the tensor-level
+    // aliasing copy the inline members used to do.
+    SDXLCheckpoint baked = clean;
+    baked.unet   = std::make_shared<Weights>(
+        bake_component(*clean.unet,   "lora_unet_",           stack, device, bake_stats));
+    baked.clip_l = std::make_shared<Weights>(
+        bake_component(*clean.clip_l, "lora_te1_text_model_", stack, device, bake_stats));
+    baked.clip_g = std::make_shared<Weights>(
+        bake_clip_g_component(*clean.clip_g, stack));
     // §7.6.2 the baked components have DIFFERENT bytes than the clean checkpoint, so
     // their content payloads MUST be recomputed here — `baked = clean` copied the
     // CLEAN hashes, and leaving them would let the content-addressed component reuse
     // (and the scheduler's cross-checkpoint residency credit) FALSE-MATCH the baked
     // module to the clean one (serving the wrong weights / mis-crediting VRAM). The
     // VAE is unbaked, so baked.vae_payload stays valid as copied.
-    baked.unet_payload   = sampled_payload(baked.unet);
-    baked.clip_l_payload = sampled_payload(baked.clip_l);
-    baked.clip_g_payload = sampled_payload(baked.clip_g);
+    baked.unet_payload   = sampled_payload(*baked.unet);
+    baked.clip_l_payload = sampled_payload(*baked.clip_l);
+    baked.clip_g_payload = sampled_payload(*baked.clip_g);
     // VAE + metadata/flags/sha256/home_node/source_path: shared/copied verbatim.
     baked.baked_lora_sig = stack_signature;
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
     const bool used_gpu = device.is_cuda() && bake_on_gpu();
     spdlog::info("lora-bake: baked {} LoRA(s) into '{}' on {} ({}) in {:.0f}ms (sig={})",
-                 stack.size(), clean.unet.label(), device.str(), used_gpu ? "GPU" : "CPU",
+                 stack.size(), clean.unet->label(), device.str(), used_gpu ? "GPU" : "CPU",
                  ms, stack_signature);
     // Phase breakdown (unet + clip_l; clip_g excluded — small). fileLoad = upfront prefetch of the LoRA
     // files; read = per-module factor materialize; compute = reconstruct Δ + W += Δ math; stage = the

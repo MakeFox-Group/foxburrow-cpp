@@ -26,7 +26,17 @@ ClipModel<Encoder>::ClipModel(ContentKey key, std::string label, c10::ScalarType
                               std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
                               const char* subkind)
     : Model<Encoder>(std::move(key)), label_(std::move(label)), dtype_(dtype),
-      evict_priority_(evict_priority), ckpt_pin_(std::move(ckpt_pin)), subkind_(subkind) {}
+      evict_priority_(evict_priority), subkind_(subkind)
+{
+    // TAKE OWNERSHIP OF THIS COMPONENT'S SLICE, not a pin on the whole bag.
+    // The bag may now be evicted from the pool independently; this master keeps
+    // exactly the ~235 MiB (CLIP-L) or ~1.3 GiB (CLIP-G) it actually needs to
+    // re-materialise, and charges that rather than nothing.
+    if (ckpt_pin) {
+        this->set_master(std::is_same_v<Encoder, CLIPLEncoder> ? ckpt_pin->clip_l
+                                                               : ckpt_pin->clip_g);
+    }
+}
 
 template <class Encoder>
 DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
@@ -40,11 +50,11 @@ DeviceCopy ClipModel<Encoder>::materialise(Gpu& g)
     spdlog::info("[{}] loading {} ({})", dev.str(), kName, label_);
     ComponentLoadScope load_scope(kStage, stage_model_or(label_));
 
-    if (!ckpt_pin_) {
-        throw std::runtime_error(std::string("ClipModel::materialise: no SDXLCheckpoint bound for ")
+    if (!this->master()) {
+        throw std::runtime_error(std::string("ClipModel::materialise: no host weights bound for ")
                                  + kName);
     }
-    const Weights& weights = kIsL ? ckpt_pin_->clip_l : ckpt_pin_->clip_g;
+    const Weights& weights = *this->master();
 
     auto model = std::make_shared<Encoder>();
     const auto before = allocated_bytes_on(dev);
@@ -191,8 +201,18 @@ UnetModel::UnetModel(ContentKey key, std::string label, c10::ScalarType dtype,
                      std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
                      BakeStack bake_stack, std::string bake_sig)
     : Model<SDXLUNet>(std::move(key)), label_(std::move(label)), dtype_(dtype),
-      evict_priority_(evict_priority), ckpt_pin_(std::move(ckpt_pin)),
-      bake_stack_(std::move(bake_stack)), bake_sig_(std::move(bake_sig)) {}
+      evict_priority_(evict_priority),
+      bake_stack_(std::move(bake_stack)), bake_sig_(std::move(bake_sig))
+{
+    // Owns the CLEAN UNet slice. A baked variant shares that same slice with its
+    // clean sibling -- the bake happens on the DEVICE copy in materialise(), so
+    // the host weights are identical and must not be duplicated. amortised
+    // charging is what keeps two masters over one allocation honest.
+    if (ckpt_pin) {
+        this->set_master(ckpt_pin->unet);
+        unet_payload_ = ckpt_pin->unet_payload;
+    }
+}
 
 DeviceCopy UnetModel::materialise(Gpu& g)
 {
@@ -201,11 +221,11 @@ DeviceCopy UnetModel::materialise(Gpu& g)
     spdlog::info("[{}] loading UNet ({})", dev.str(), label_);
     ComponentLoadScope load_scope(StageKind::LOAD_UNET, stage_model_or(label_));
 
-    if (!ckpt_pin_) throw std::runtime_error("UnetModel::materialise: no SDXLCheckpoint bound");
+    if (!this->master()) throw std::runtime_error("UnetModel::materialise: no host weights bound");
 
     auto model = std::make_shared<SDXLUNet>();
     const auto before = allocated_bytes_on(dev);
-    load_module_from_weights(*model, ckpt_pin_->unet, dev, dtype_, "UNet");
+    load_module_from_weights(*model, *this->master(), dev, dtype_, "UNet");
 
     if (!bake_stack_.empty()) {
         // GPU-RESIDENT bake: merge W += delta straight into the freshly-loaded CLEAN
@@ -271,8 +291,8 @@ DeviceCopy UnetModel::materialise(Gpu& g)
         // believe dropping one frees both. Clean keeps the raw checkpoint
         // payload so existing §7.6.2 content matching is unchanged.
         re.payload        = bake_sig_.empty()
-                          ? ckpt_pin_->unet_payload
-                          : payload_hash_of(ckpt_pin_->unet_payload.digest.hex() +
+                          ? unet_payload_
+                          : payload_hash_of(unet_payload_.digest.hex() +
                                             ":bake:" + bake_sig_);
         re.evict_priority = evict_priority_;
         std::weak_ptr<SDXLUNet> weak = model;

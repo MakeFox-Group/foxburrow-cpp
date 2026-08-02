@@ -132,7 +132,7 @@ SDXLCheckpoint load_sdxl_checkpoint(
     out.home_node   = home;
     out.source_path = path;
     if (want_embedded_vae) {
-        out.vae.emplace(stem + ".vae", kPrefixVae, target_dtype, home);
+        out.vae = std::make_shared<Weights>(stem + ".vae", kPrefixVae, target_dtype, home);
     }
 
     // STAGE 3 — markers + metadata (top-level, no component prefix).
@@ -211,8 +211,8 @@ SDXLCheckpoint load_sdxl_checkpoint(
             Weights* bucket = nullptr;
             std::string_view stripped;
             std::tie(bucket, stripped) = route_tensor(
-                key, out.unet, out.clip_l, out.clip_g,
-                out.vae ? &*out.vae : nullptr);
+                key, *out.unet, *out.clip_l, *out.clip_g,
+                out.vae ? out.vae.get() : nullptr);
             if (!bucket) {
                 if (!want_embedded_vae &&
                     starts_with(key, std::string_view{kPrefixVae})) {
@@ -231,9 +231,9 @@ SDXLCheckpoint load_sdxl_checkpoint(
             const auto t1 = clk::now();
             const auto dms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
             const std::size_t nb = static_cast<std::size_t>(ready.nbytes());
-            PerComp* pc = (bucket == &out.unet)        ? &pc_unet
-                        : (bucket == &out.clip_l)      ? &pc_clip_l
-                        : (bucket == &out.clip_g)      ? &pc_clip_g
+            PerComp* pc = (bucket == out.unet.get())   ? &pc_unet
+                        : (bucket == out.clip_l.get()) ? &pc_clip_l
+                        : (bucket == out.clip_g.get()) ? &pc_clip_g
                                                        : &pc_vae;
             pc->ms.fetch_add(dms, std::memory_order_relaxed);
             pc->params.fetch_add(1, std::memory_order_relaxed);
@@ -304,9 +304,9 @@ SDXLCheckpoint load_sdxl_checkpoint(
 
     // STAGE 5 — finalise the bags (computes bytes_).
     const auto t_finalize_begin = clk::now();
-    out.unet.finalize();
-    out.clip_l.finalize();
-    out.clip_g.finalize();
+    out.unet->finalize();
+    out.clip_l->finalize();
+    out.clip_g->finalize();
     if (out.vae) out.vae->finalize();
     spdlog::info("sdxl_checkpoint[{}]:   stage5 finalize    = {} ms",
                  stem, ms_since(t_finalize_begin));
@@ -327,9 +327,9 @@ SDXLCheckpoint load_sdxl_checkpoint(
         if (out.vae && !out.vae_payload.valid()) out.vae_payload = sampled_payload(*out.vae);
         spdlog::info("sdxl_checkpoint[{}]:   stage5 payload-hash = cached", stem);
     } else {
-        out.unet_payload   = sampled_payload(out.unet);
-        out.clip_l_payload = sampled_payload(out.clip_l);
-        out.clip_g_payload = sampled_payload(out.clip_g);
+        out.unet_payload   = sampled_payload(*out.unet);
+        out.clip_l_payload = sampled_payload(*out.clip_l);
+        out.clip_g_payload = sampled_payload(*out.clip_g);
         if (out.vae) out.vae_payload = sampled_payload(*out.vae);
         spdlog::info("sdxl_checkpoint[{}]:   stage5 payload-hash = {} ms (computed)",
                      stem, ms_since(t_payload_begin));
@@ -346,9 +346,9 @@ SDXLCheckpoint load_sdxl_checkpoint(
                 "): no tensors matched the " + name + " prefix — wrong family?");
         }
     };
-    require_nonempty("UNet (model.diffusion_model.*)", out.unet);
-    require_nonempty("CLIP-L (conditioner.embedders.0.transformer.text_model.*)", out.clip_l);
-    require_nonempty("CLIP-G (conditioner.embedders.1.model.*)", out.clip_g);
+    require_nonempty("UNet (model.diffusion_model.*)", *out.unet);
+    require_nonempty("CLIP-L (conditioner.embedders.0.transformer.text_model.*)", *out.clip_l);
+    require_nonempty("CLIP-G (conditioner.embedders.1.model.*)", *out.clip_g);
     if (want_embedded_vae) {
         require_nonempty("VAE (first_stage_model.*)", *out.vae);
     }

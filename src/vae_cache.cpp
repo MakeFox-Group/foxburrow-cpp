@@ -69,12 +69,12 @@ LoadedVAE VAECache::get_embedded(const std::shared_ptr<const SDXLCheckpoint>& ck
     const c10::ScalarType vae_dtype = dtype_override.has_value()
         ? *dtype_override
         : embedded_dtype_;
-    if (!ckpt || !ckpt->vae.has_value()) {
+    if (!ckpt || !ckpt->vae) {
         throw std::runtime_error(
             "VAECache::get_embedded: SDXLCheckpoint has no embedded VAE "
             "(cached without it under an override; rare-case slow path NYI)");
     }
-    const Weights* vae_bag = &ckpt->vae.value();
+    const Weights* vae_bag = ckpt->vae.get();
     return load_or_get_internal(
         /*identity=*/ vae_bag,
         /*qualifier=*/ "embedded",

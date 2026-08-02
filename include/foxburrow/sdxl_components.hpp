@@ -39,7 +39,11 @@ public:
     ClipModel(ContentKey key, std::string label, c10::ScalarType dtype, double evict_priority,
               std::shared_ptr<const SDXLCheckpoint> ckpt_pin, const char* subkind);
 
-    std::size_t host_bytes() const noexcept override { return 0; }
+    // host_bytes() is Model<>'s amortised default now: this master OWNS its
+    // CLIP slice (ModelBase::master_) rather than pinning the whole checkpoint
+    // bag, so it charges real RAM and can be evicted without taking the UNet
+    // beside it. It used to hard-return 0 because the bag was the only owner.
+    //
     // INNER refcount: callers adopt the Encoder holder out of the copy, so the
     // outer pointer stays unique and Model<>'s generic reading would report zero
     // holders mid-forward. See inner_holders_of.
@@ -58,7 +62,6 @@ private:
     std::string                           label_;
     c10::ScalarType                       dtype_;
     double                                evict_priority_;
-    std::shared_ptr<const SDXLCheckpoint> ckpt_pin_;
     const char*                           subkind_;
 };
 
@@ -128,7 +131,7 @@ public:
               std::shared_ptr<const SDXLCheckpoint> ckpt_pin,
               BakeStack bake_stack, std::string bake_sig);
 
-    std::size_t host_bytes() const noexcept override { return 0; }
+    // host_bytes() is Model<>'s amortised default — see ClipModel.
     // INNER refcount — see ClipModel above and inner_holders_of.
     [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
         return inner_holders_of<SDXLUNet>(this->try_copy_on(g));
@@ -144,7 +147,10 @@ private:
     std::string                           label_;
     c10::ScalarType                       dtype_;
     double                                evict_priority_;
-    std::shared_ptr<const SDXLCheckpoint> ckpt_pin_;
+    // Captured at construction rather than read back off the bag: this master no
+    // longer pins the checkpoint, and the ledger entry needs the clean payload to
+    // derive its own (clean, or clean+":bake:"+sig for a baked variant).
+    ComponentPayloadHash                  unet_payload_{};
     BakeStack                             bake_stack_;
     std::string                           bake_sig_;
 };
@@ -198,6 +204,25 @@ public:
     // Materialised bag: unet + clip_l + clip_g + optional vae. Deliberately not
     // the on-disk file size -- the safetensors file is closed before the
     // checkpoint publishes, so file bytes would budget memory nobody holds.
+    // FULL bytes, deliberately -- do NOT amortise this yet.
+    //
+    // Amortising is only honest when every other holder of a slice is ITSELF a
+    // pool entry charging its own share. The SDXL component masters are not:
+    // ClipStore and UnetStore are bespoke maps outside ModelPool, so they charge
+    // nothing to any budget. Splitting the bag's charge across them made the pool
+    // report ~1/3 of the real resident RAM -- measured at 2152 MiB per checkpoint
+    // against a true 6456 MiB -- which is strictly worse than the over-count it
+    // was trying to fix, because a budget that under-reports never evicts.
+    //
+    // So the bag remains the one entry accounting for these bytes, exactly as
+    // before the slice split. What the split changed is LIFETIME, not accounting:
+    // a live UnetModel now pins its ~4.9 GiB slice instead of the whole 6.45 GiB
+    // bag, and a live CLIP-L pins ~235 MiB instead of 6.45 GiB. ClipStore's
+    // sweep_unreferenced still runs on bag eviction to drop masters nothing is
+    // using, so an eviction still reclaims what it reports.
+    //
+    // Switch to pool_charge_bytes() in the same change that moves ClipStore and
+    // UnetStore into ModelPool -- not before, and not separately.
     [[nodiscard]] std::size_t host_bytes() const noexcept override {
         return ckpt_ ? ckpt_->bytes() : 0;
     }

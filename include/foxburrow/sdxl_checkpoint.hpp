@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -37,12 +38,31 @@ struct SDXLCheckpoint : Checkpoint {
     // set right after construction by the loader). Copy/move stay implicit, so
     // bake_loras_into_weights' `SDXLCheckpoint baked = clean;` is unaffected.
     SDXLCheckpoint(Weights unet_, Weights clip_l_, Weights clip_g_)
-        : unet(std::move(unet_)), clip_l(std::move(clip_l_)), clip_g(std::move(clip_g_)) {}
+        : unet(std::make_shared<Weights>(std::move(unet_))),
+          clip_l(std::make_shared<Weights>(std::move(clip_l_))),
+          clip_g(std::make_shared<Weights>(std::move(clip_g_))) {}
 
-    Weights unet;
-    Weights clip_l;
-    Weights clip_g;
-    std::optional<Weights> vae;   // present iff loaded with want_embedded_vae=true
+    // SEPARATELY OWNED SLICES -- plan defect D2, "SDXL map dropped as one unit".
+    //
+    // These were inline `Weights` members, which made the bag the only possible
+    // unit of host-RAM lifetime: a component master could not outlive it and
+    // could not be dropped without it. That is why every SDXL component master
+    // reported host_bytes() == 0 and the whole 6.7 GiB bag was charged as one
+    // entry, so freeing a 5 GiB UNet was impossible without also discarding a
+    // 235 MiB CLIP-L that a dozen other checkpoints might share.
+    //
+    // As shared_ptr, each component master OWNS its own slice (ModelBase::master_)
+    // and charges its own bytes. An ALIASING shared_ptr into an inline member
+    // would have given identity without independent lifetime -- it keeps the
+    // entire bag alive -- so real separate allocations are the point, not an
+    // implementation detail.
+    //
+    // Never null for the trio; `vae` is null when the loader skipped the
+    // first_stage_model.* keys because a standalone override was already chosen.
+    std::shared_ptr<Weights> unet;
+    std::shared_ptr<Weights> clip_l;
+    std::shared_ptr<Weights> clip_g;
+    std::shared_ptr<Weights> vae;   // non-null iff loaded with want_embedded_vae=true
 
     // §7.6.2 per-component content payload hashes — the residency identity the
     // value() switch_cost keys on. Two checkpoints' CLIP-L share a payload iff
@@ -83,12 +103,32 @@ struct SDXLCheckpoint : Checkpoint {
     // distinctly. NOT part of bytes() (a short string).
     std::string baked_lora_sig{};
 
-    // Total bytes held in RAM by this checkpoint's `Weights`. Required by
-    // the generic `Cache<SDXLCheckpoint>` for budget tracking — the
-    // template invokes this via `T::bytes()`.
+    // Total bytes held in RAM by this checkpoint's `Weights` -- i.e. what the
+    // whole checkpoint costs, regardless of who else references a slice. This is
+    // the DIAGNOSTIC total, still useful for "how big is this checkpoint".
+    //
+    // It is deliberately NOT what SdxlCheckpointModel charges to its pool: once
+    // component masters own slices, charging the full sum here AND the slice
+    // bytes there would count the same allocation twice, which is exactly the
+    // double-apply the [cache-N] rewrite exists to remove. See
+    // SdxlCheckpointModel::host_bytes(), which charges only what the bag alone
+    // keeps alive.
     std::size_t bytes() const noexcept override {
-        return unet.bytes() + clip_l.bytes() + clip_g.bytes()
-             + (vae ? vae->bytes() : 0);
+        return (unet ? unet->bytes() : 0) + (clip_l ? clip_l->bytes() : 0)
+             + (clip_g ? clip_g->bytes() : 0) + (vae ? vae->bytes() : 0);
+    }
+
+    // What this bag charges to its [cache-N] pool: each slice's bytes split
+    // across everyone holding it. Component masters carved out of this bag hold
+    // the same allocations and charge their own share, so summing the full bytes
+    // here as well would count them twice. See amortised_host_bytes.
+    //
+    // use_count() is approximate under concurrency, but the pool re-sums on every
+    // query rather than tracking a running counter, so a transiently stale read
+    // self-corrects on the next one and can never accumulate drift.
+    std::size_t pool_charge_bytes() const noexcept {
+        return amortised_host_bytes(unet)   + amortised_host_bytes(clip_l)
+             + amortised_host_bytes(clip_g) + amortised_host_bytes(vae);
     }
 };
 

@@ -500,8 +500,12 @@ public:
     //
     // Weights::bytes() is computed once at finalize(), so this is a load, not a
     // walk -- it is called per admission decision.
+    // Amortised across everyone holding this slice, so a master carved out of an
+    // SDXL bag (which still references it) charges its share rather than the
+    // full allocation at each holder. Unshared masters -- every non-SDXL family --
+    // have use_count() == 1 and are charged in full, exactly as before.
     [[nodiscard]] std::size_t host_bytes() const noexcept override {
-        return master_ ? master_->bytes() : 0;
+        return amortised_host_bytes(master_);
     }
 
     // Adopters of this card's copy, not counting the copy's own reference.

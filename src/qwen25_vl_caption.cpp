@@ -140,7 +140,10 @@ torch::Tensor
 Qwen25VLCaptioner::preprocess_image_(const std::vector<std::uint8_t>& bytes,
                                      int64_t& grid_h, int64_t& grid_w) const {
     auto hwc = decode_image_bytes(bytes, /*prefer_rgba=*/false);   // [H,W,C] u8 CPU
-    if (hwc.size(2) == 4) hwc = hwc.slice(2, 0, 3).contiguous();   // drop alpha
+    // 1/2/3/4 channels -> RGB. This handled ONLY C==4, so a greyscale (C==1) or
+    // grey+alpha (C==2) upload reached the patch embedder as a non-3-channel
+    // buffer that it reads H*W*3 bytes from.
+    hwc = foxburrow::to_rgb_hwc(hwc);
     const int64_t H = hwc.size(0), W = hwc.size(1);
 
     const int factor = patch_size_ * merge_size_;   // 28

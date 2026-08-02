@@ -112,13 +112,11 @@ std::unique_ptr<JoyCaption> JoyCaption::load(
 torch::Tensor JoyCaption::preprocess_image_(const torch::Tensor& hwc_u8) const {
     TORCH_CHECK(hwc_u8.dim() == 3, "JoyCaption: image must be HWC");
     TORCH_CHECK(hwc_u8.scalar_type() == at::kByte, "JoyCaption: image must be uint8");
-    // Drop alpha if present.
-    auto img = hwc_u8;
-    if (img.size(2) == 4) {
-        img = img.slice(2, 0, 3).contiguous();
-    } else if (img.size(2) == 1) {
-        img = img.expand({img.size(0), img.size(1), 3}).contiguous();
-    }
+    // Normalise to 3 channels. Covered 4 and 1 but fell through on 2
+    // (grey+alpha), handing a 2-channel buffer to a resize + patch path that
+    // reads H*W*3 — the heap over-read class round 3 closed on the SDXL enhance
+    // path, at a site that fix did not reach.
+    auto img = foxburrow::to_rgb_hwc(hwc_u8);
     // Lanczos resize to 384×384 (matches SiglipImageProcessor resample=1).
     auto resized = lanczos_resize_u8(img, 384, 384);
 

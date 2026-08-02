@@ -978,10 +978,12 @@ torch::Tensor AnimaPipeline::stage_init_latent(const GenerateParams& req) {
     // 1. Decode the input bytes → drop alpha / expand gray → resize to the (snapped) pixel dims so
     //    the /8 VAE latent lands exactly on {Hlat, Wlat} → [-1,1] NCHW fp32.
     auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-    if (img_hwc.size(2) == 4)
-        img_hwc = img_hwc.slice(2, 0, 3).contiguous();
-    else if (img_hwc.size(2) == 1)
-        img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
+    // Handles 1/2/3/4 channels. The open-coded pair this replaces covered 4 and
+    // 1 but fell through on 2 (grey+alpha), leaving a 2-channel buffer for a
+    // consumer that reads H*W*3 — the same heap over-read round 3 fixed on the
+    // SDXL enhance path, at the sites that fix did not reach. LA PNGs reach this
+    // daemon in production; this file documents the incident.
+    img_hwc = foxburrow::to_rgb_hwc(img_hwc);
     const int Himg = Hlat * 8, Wimg = Wlat * 8;
     if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
         img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);
@@ -1650,10 +1652,12 @@ torch::Tensor AnimaPipeline::stage_decode_init_pixels(const GenerateParams& req)
     if (req.init_image.empty())
         throw std::runtime_error("anima enhance: no init_image");
     auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-    if (img_hwc.size(2) == 4)
-        img_hwc = img_hwc.slice(2, 0, 3).contiguous();
-    else if (img_hwc.size(2) == 1)
-        img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
+    // Handles 1/2/3/4 channels. The open-coded pair this replaces covered 4 and
+    // 1 but fell through on 2 (grey+alpha), leaving a 2-channel buffer for a
+    // consumer that reads H*W*3 — the same heap over-read round 3 fixed on the
+    // SDXL enhance path, at the sites that fix did not reach. LA PNGs reach this
+    // daemon in production; this file documents the incident.
+    img_hwc = foxburrow::to_rgb_hwc(img_hwc);
     return img_hwc.to(torch::kFloat32).div_(255.0f).mul_(2.0f).sub_(1.0f)
                   .permute({2, 0, 1}).contiguous().unsqueeze(0).to(impl_->device);
 }
@@ -1703,10 +1707,12 @@ torch::Tensor AnimaPipeline::stage_encode_init_only(const GenerateParams& req) {
     if (Hlat & 1) ++Hlat;
     if (Wlat & 1) ++Wlat;
     auto img_hwc = decode_image_bytes(req.init_image, /*prefer_rgba=*/false);
-    if (img_hwc.size(2) == 4)
-        img_hwc = img_hwc.slice(2, 0, 3).contiguous();
-    else if (img_hwc.size(2) == 1)
-        img_hwc = img_hwc.expand({img_hwc.size(0), img_hwc.size(1), 3}).contiguous();
+    // Handles 1/2/3/4 channels. The open-coded pair this replaces covered 4 and
+    // 1 but fell through on 2 (grey+alpha), leaving a 2-channel buffer for a
+    // consumer that reads H*W*3 — the same heap over-read round 3 fixed on the
+    // SDXL enhance path, at the sites that fix did not reach. LA PNGs reach this
+    // daemon in production; this file documents the incident.
+    img_hwc = foxburrow::to_rgb_hwc(img_hwc);
     const int Himg = Hlat * 8, Wimg = Wlat * 8;
     if (img_hwc.size(0) != Himg || img_hwc.size(1) != Wimg)
         img_hwc = lanczos_resize_u8(img_hwc, Himg, Wimg);

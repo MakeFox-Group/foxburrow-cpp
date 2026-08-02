@@ -342,7 +342,10 @@ struct Flux2Pipeline::Impl {
             // through a `mapper` rather than a fixed prefix, so it has no
             // one-string answer and is deliberately left Form::Full rather than
             // given a guessed total.
-            /*stream_total_bytes=*/bundle.text_encoder->sum_bytes_with_prefix("model.layers."));
+            /*stream_total_bytes=*/bundle.text_encoder->sum_bytes_with_prefix("model.layers."),
+            /*host_fn=*/[src = bundle.text_encoder](torch::Device, c10::ScalarType dt) {
+                return capture_file_to_host(*src, "model.layers.", "flux2:qwen3", dt);
+            });
         qwen        = loaded.model;
         tok_qwen    = loaded.token;
         qwen_mu     = loaded.mu;   // shared-copy guard for the streamed encode

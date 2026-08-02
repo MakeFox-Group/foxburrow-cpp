@@ -64,6 +64,71 @@ static inline void async_h2d_pinned(void* dst_gpu, const void* src_host,
                                            stream, device_index);
 }
 
+
+// ── Streaming source adapter: HOST MASTER first, mmap only as fallback ───────
+//
+// The block loader below DMAs raw bytes and branches on the safetensors dtype
+// string, so it needs (ptr, bytes, shape, dtype) rather than a torch tensor.
+// This yields that from EITHER source, so the hot path is unchanged in shape and
+// the only difference is where the bytes live.
+//
+// Host master = a Weights bag holding every streamed tensor at FILE dtype
+// (packed NVFP4 stays u8, fp8 stays fp8 -- the per-block dequant still runs on
+// the GPU exactly as before, just fed from RAM). That is the whole point: these
+// are the largest models in the fleet and without it every load re-reads them
+// from DISK, which is the churn the host tier exists to eliminate.
+struct SrcTensor {
+    const void*          data  = nullptr;
+    std::size_t          bytes = 0;
+    std::vector<int64_t> shape;
+    std::string          dtype;          // safetensors spelling, e.g. "U8"
+    explicit operator bool() const { return data != nullptr; }
+};
+
+static std::string st_dtype_of(c10::ScalarType t) {
+    switch (t) {
+        case torch::kUInt8:         return "U8";
+        case torch::kFloat8_e4m3fn: return "F8_E4M3";
+        case torch::kBFloat16:      return "BF16";
+        case torch::kFloat16:       return "F16";
+        case torch::kFloat32:       return "F32";
+        default:                    return "OTHER";
+    }
+}
+
+static SrcTensor src_fetch(const Qwen3StreamingSource& src, const std::string& key) {
+    SrcTensor o;
+    if (src.host) {
+        if (const torch::Tensor* t = src.host->get(key)) {
+            if (t->defined() && t->numel()) {
+                o.data  = t->data_ptr();
+                o.bytes = static_cast<std::size_t>(t->nbytes());
+                o.shape.assign(t->sizes().begin(), t->sizes().end());
+                o.dtype = st_dtype_of(t->scalar_type());
+                return o;
+            }
+        }
+        return o;   // absent from the master => absent, full stop. Falling back to
+                    // the file here would silently reintroduce the disk read the
+                    // master exists to remove, and hide a mis-built master.
+    }
+    if (auto e = src.file->get(key)) {
+        o.data  = e->data;
+        o.bytes = e->bytes;
+        o.shape.assign(e->shape.begin(), e->shape.end());
+        o.dtype = e->dtype;
+    }
+    return o;
+}
+
+static torch::Tensor src_cpu(const Qwen3StreamingSource& src, const std::string& key) {
+    if (src.host) {
+        if (const torch::Tensor* t = src.host->get(key)) return *t;
+        return {};
+    }
+    return src.file->materialize(key);
+}
+
 void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                             const Qwen3StreamingSource& src,
                             bool sync_at_end = true)
@@ -99,7 +164,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         if (!dst.defined() || dst.numel() == 0) continue;
         const std::string file_key = prefix + kv.key();
 
-        auto entry = src.file->get(file_key);
+        auto entry = src_fetch(src, file_key);
         if (!entry) {
             spdlog::warn("Qwen3 stream layer {}: {} MISSING in file", layer_idx, file_key);
             continue;
@@ -115,8 +180,8 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                                at::TensorOptions().device(src.device).dtype(tdt)));
 
         // Re-fetch scale lookups (used by NVFP4 + fp8 branches below).
-        const auto scale_entry  = src.file->get(file_key + "_scale");
-        const auto scale2_entry = src.file->get(file_key + "_scale_2");
+        const auto scale_entry  = src_fetch(src, file_key + "_scale");
+        const auto scale2_entry = src_fetch(src, file_key + "_scale_2");
 
         // ---- NVFP4 path: weight_scale_2 (F32 scalar) exists → packed fp4 in U8.
         //
@@ -128,35 +193,35 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         // the previous layer's GPU compute. With the dequant on GPU, the
         // loader callback is just memcpy + a few cheap kernels and returns
         // immediately so the next layer's compute can fire.
-        if (entry->dtype == "U8" && scale_entry && scale2_entry) {
+        if (entry.dtype == "U8" && scale_entry && scale2_entry) {
             if (dst_sizes.size() != 2) {
                 throw std::runtime_error("nvfp4: expected 2D weight at " + file_key);
             }
             // scale_2 is a single F32 — cheap to read as item().
-            auto scale2_cpu = src.file->materialize(file_key + "_scale_2");
+            auto scale2_cpu = src_cpu(src, file_key + "_scale_2");
             const float gscale = scale2_cpu.to(torch::kFloat32).item<float>();
 
             // Stage the u8 packed weight on GPU. Shape from the file entry.
             auto u8_gpu = at::empty(
-                c10::IntArrayRef(entry->shape),
+                c10::IntArrayRef(entry.shape),
                 at::TensorOptions().device(src.device).dtype(torch::kUInt8));
             if (raw_stream) {
-                async_h2d_pinned(u8_gpu.data_ptr(), entry->data,
-                                 entry->bytes, raw_stream, dev_idx);
+                async_h2d_pinned(u8_gpu.data_ptr(), entry.data,
+                                 entry.bytes, raw_stream, dev_idx);
             } else {
-                auto u8_cpu = src.file->materialize(file_key);
+                auto u8_cpu = src_cpu(src, file_key);
                 u8_gpu.copy_(u8_cpu, /*non_blocking=*/true);
             }
 
             // Same for the per-block fp8 scales.
             auto scale_gpu = at::empty(
-                c10::IntArrayRef(scale_entry->shape),
+                c10::IntArrayRef(scale_entry.shape),
                 at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
             if (raw_stream) {
-                async_h2d_pinned(scale_gpu.data_ptr(), scale_entry->data,
-                                 scale_entry->bytes, raw_stream, dev_idx);
+                async_h2d_pinned(scale_gpu.data_ptr(), scale_entry.data,
+                                 scale_entry.bytes, raw_stream, dev_idx);
             } else {
-                auto scale_cpu = src.file->materialize(file_key + "_scale");
+                auto scale_cpu = src_cpu(src, file_key + "_scale");
                 scale_gpu.copy_(scale_cpu, /*non_blocking=*/true);
             }
 
@@ -192,8 +257,8 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         //       by the per-tensor scale. Was the only path before; kept
         //       for completeness even though every card in the foxburrow
         //       fleet currently supports fp8 tensor cores.
-        if (entry->dtype == "F8_E4M3" && scale_entry && src.is_fp8_mixed) {
-            auto fp8_cpu = src.file->materialize(file_key);
+        if (entry.dtype == "F8_E4M3" && scale_entry && src.is_fp8_mixed) {
+            auto fp8_cpu = src_cpu(src, file_key);
             if (fp8_cpu.sizes() != dst_sizes) {
                 std::string ds, fs;
                 for (auto d : dst_sizes)       { ds += std::to_string(d) + "x"; }
@@ -226,7 +291,7 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                     at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
                 fp8_gpu.copy_(fp8_cpu, /*non_blocking=*/true);
                 lin->weight_fp8 = std::move(fp8_gpu);
-                auto sc_cpu = src.file->materialize(file_key + "_scale");
+                auto sc_cpu = src_cpu(src, file_key + "_scale");
                 auto sc_gpu = at::empty({1}, at::TensorOptions()
                                                 .device(src.device)
                                                 .dtype(torch::kFloat32));
@@ -234,14 +299,14 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
                 lin->weight_scale = std::move(sc_gpu);
             } else {
                 // Fallback: dequant fp8 → bf16, write to the Parameter.
-                auto sc_cpu = src.file->materialize(file_key + "_scale");
+                auto sc_cpu = src_cpu(src, file_key + "_scale");
                 const float scale = sc_cpu.to(torch::kFloat32).item<float>();
                 auto fp8_gpu = at::empty(dst_sizes,
                     at::TensorOptions().device(src.device).dtype(c10::kFloat8_e4m3fn));
                 // Raw async H→D from the pinned safetensors buffer (bypass the
                 // libtorch copy_ path that was forcing this synchronous).
-                async_h2d_pinned(fp8_gpu.data_ptr(), entry->data,
-                                 entry->bytes, raw_stream, dev_idx);
+                async_h2d_pinned(fp8_gpu.data_ptr(), entry.data,
+                                 entry.bytes, raw_stream, dev_idx);
                 dst.data().copy_(
                     fp8_gpu.to(torch::kFloat32).mul_(scale).to(torch::kBFloat16),
                     /*non_blocking=*/true);
@@ -250,20 +315,20 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         }
 
         // ---- Direct load (BF16, F32, norms, etc.) — must match dst shape.
-        auto cpu = src.file->materialize(file_key);
+        auto cpu = src_cpu(src, file_key);
         if (cpu.sizes() != dst_sizes) {
             std::string ds, cs;
             for (auto d : dst_sizes)   { ds += std::to_string(d) + "x"; }
             for (auto d : cpu.sizes()) { cs += std::to_string(d) + "x"; }
             spdlog::error("Qwen3 stream layer {}: DIRECT shape mismatch '{}' dst=[{}] file=[{}] dtype={}",
-                          layer_idx, kv.key(), ds, cs, entry->dtype);
+                          layer_idx, kv.key(), ds, cs, entry.dtype);
             throw std::runtime_error("qwen3 direct-load shape mismatch on " + file_key);
         }
         if (cpu.scalar_type() == dst.scalar_type() && raw_stream) {
             // Same-dtype fast path: raw async H→D direct from the pinned
             // safetensors buffer. Skips libtorch's copy_ which goes sync
             // on from_blob sources.
-            async_h2d_pinned(dst.data_ptr(), entry->data, entry->bytes,
+            async_h2d_pinned(dst.data_ptr(), entry.data, entry.bytes,
                              raw_stream, dev_idx);
         } else {
             // Cross-dtype: CPU convert (rare for Qwen3 norms/embeds), then

@@ -529,6 +529,12 @@ struct ZImagePipeline::Impl {
                              resident_bytes / (1024.0 * 1024.0));
 
                 Qwen3StreamingSource ssrc;
+                // STREAM FROM THE HOST MASTER when we have one. host_w is built
+                // once by the HostFn below and lives in the [cache-N] pool, so a
+                // re-materialise after eviction is a RAM->VRAM copy instead of a
+                // fresh disk read of a multi-GiB encoder. The file pointer stays
+                // as the fallback for the pre-master path.
+                ssrc.host = host_w;
                 ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
                 ssrc.prefetch_depth = prefetch_depth;
                 ssrc.is_fp8_mixed = is_fp8_mixed;
@@ -548,7 +554,14 @@ struct ZImagePipeline::Impl {
             // through a `mapper` rather than a fixed prefix, so it has no
             // one-string answer and is deliberately left Form::Full rather than
             // given a guessed total.
-            /*stream_total_bytes=*/bundle.text_encoder->sum_bytes_with_prefix("model.layers."));
+            /*stream_total_bytes=*/bundle.text_encoder->sum_bytes_with_prefix("model.layers."),
+            // HOST MASTER for a STREAMED component -- built from the FILE, not by
+            // capturing the module (which never holds all its blocks at once).
+            // Every `model.layers.*` tensor at file dtype, so packed NVFP4/fp8
+            // stay packed and the GPU-side dequant is untouched.
+            /*host_fn=*/[src = bundle.text_encoder](torch::Device, c10::ScalarType dt) {
+                return capture_file_to_host(*src, "model.layers.", "zimage:qwen3", dt);
+            });
         qwen        = loaded.model;
         tok_qwen    = loaded.token;
         // Same reason the DiT keeps its guard: this Qwen3 copy is shared per

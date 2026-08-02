@@ -53,6 +53,17 @@ BlockPrefetcher::~BlockPrefetcher() = default;
 
 void BlockPrefetcher::configure(SafetensorsFile* file, KeyMapper mapper) {
     file_ = file;
+    host_ = nullptr;
+    mapper_ = std::move(mapper);
+}
+
+void BlockPrefetcher::configure_host(const Weights* host, KeyMapper mapper) {
+    // Same mapper, same copy loop, same pinned staging ring -- only the byte
+    // source changes. file_ is left null on purpose: with a master present the
+    // mmap must not be touched on the hot path, and a null here makes that a
+    // crash rather than a silent fallback to disk.
+    host_   = host;
+    file_   = nullptr;
     mapper_ = std::move(mapper);
 }
 
@@ -251,6 +262,17 @@ void BlockPrefetcher::issue_copies_(torch::nn::Module& block,
         const std::string full_relkey = block_prefix + rel;
         auto mapped = mapper_ ? mapper_(full_relkey) : std::optional<std::string>(full_relkey);
         if (!mapped) continue;
+        if (host_) {
+            // HOST MASTER path: the bag already holds this block at the ready
+            // dtype, so the copy is RAM->VRAM with no file touch and no convert.
+            const torch::Tensor* ht = host_->get(*mapped);
+            if (!ht || !ht->defined()) continue;
+            const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
+            PinnedStagingRing::instance().copy_h2d(dst.data_ptr(), ht->data_ptr(),
+                                                   ht->nbytes(), stream.stream(),
+                                                   device_.index());
+            continue;
+        }
         auto entry = file_->get(*mapped);
         if (!entry) continue;
         const auto stream = at::cuda::getCurrentCUDAStream(device_.index());
@@ -272,7 +294,7 @@ void BlockPrefetcher::prefetch(torch::nn::Module& block,
                                const std::string& block_prefix,
                                std::function<void()> post_load_hook)
 {
-    if (!file_) return;
+    if (!file_ && !host_) return;
 
     // Lazy stream creation — needs a CUDA context, which only exists
     // after the first CUDAGuard has run on this device.

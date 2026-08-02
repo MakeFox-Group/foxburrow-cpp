@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/weights.hpp"
+
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/qwen3_encoder.hpp"   // for RMSNorm
 #include "foxburrow/safetensors.hpp"
@@ -29,6 +31,11 @@ struct ZImageLora {
 // card that can't hold all 11.46 GiB of params at once (e.g. RTX 4070 12GB).
 struct DiTStreamingSource {
     SafetensorsFile* file = nullptr;
+    // HOST MASTER holding every streamed block at the ready dtype. When set the
+    // prefetcher reads RAM and never touches the mmap -- see BlockPrefetcher::
+    // configure_host. Without it these multi-GiB DiTs re-read from DISK on every
+    // load, which is exactly the churn the host tier exists to remove.
+    const Weights*   host = nullptr;
     std::function<std::optional<std::string>(const std::string&)> mapper;
     torch::Device device{torch::kCPU};
     c10::ScalarType dtype = c10::kBFloat16;

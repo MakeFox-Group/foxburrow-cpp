@@ -484,12 +484,25 @@ void Flux2DiTImpl::stream_load_block(torch::nn::Module& block,
         auto& dst = kv.value();
         if (!dst.defined()) continue;
         const std::string fkey = block_prefix + kv.key();
-        auto entry = streamer_.file->get(fkey);
-        if (!entry) { spdlog::warn("flux2 dit block missing: {}", fkey); continue; }
-        std::vector<int64_t> sizes(entry->shape.begin(), entry->shape.end());
-        dst.set_data(at::empty(sizes,
+        // HOST MASTER first. When present it is authoritative -- a miss is a
+        // real miss, NOT a reason to fall back to the file: falling back would
+        // silently reintroduce the disk read the master exists to remove and
+        // hide a mis-built master.
+        torch::Tensor cpu;
+        if (streamer_.host) {
+            const torch::Tensor* ht = streamer_.host->get(fkey);
+            if (!ht || !ht->defined()) {
+                spdlog::warn("flux2 dit block missing from host master: {}", fkey);
+                continue;
+            }
+            cpu = *ht;
+        } else {
+            auto entry = streamer_.file->get(fkey);
+            if (!entry) { spdlog::warn("flux2 dit block missing: {}", fkey); continue; }
+            cpu = streamer_.file->materialize(fkey);
+        }
+        dst.set_data(at::empty(cpu.sizes(),
             at::TensorOptions().device(streamer_.device).dtype(streamer_.dtype)));
-        auto cpu = streamer_.file->materialize(fkey);
         if (cpu.scalar_type() != streamer_.dtype) cpu = cpu.to(streamer_.dtype);
         dst.data().copy_(cpu, /*non_blocking=*/true);
     }

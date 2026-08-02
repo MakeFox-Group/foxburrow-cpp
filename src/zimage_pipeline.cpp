@@ -660,6 +660,7 @@ struct ZImagePipeline::Impl {
                              stats.bytes_copied / (1024.0 * 1024.0));
 
                 DiTStreamingSource ssrc;
+                ssrc.host = host_w;      // stream from RAM, not the mmap
                 ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
                 ssrc.mapper = mapper;    // shares the same prefix-aware mapper
                 ssrc.device = dev;
@@ -667,7 +668,16 @@ struct ZImagePipeline::Impl {
                 ssrc.prefetch_depth = prefetch_depth;  // 0 = auto
                 m->set_streaming_source(std::move(ssrc));
             },
-            /*family=*/"zimage");
+            /*family=*/"zimage",
+            /*min_bytes=*/nullptr, /*builder=*/{}, /*finish=*/{},
+            /*stream_total_bytes=*/0,
+            // HOST MASTER at the READY dtype -- what BlockPrefetcher asks the
+            // file for. Whole file (empty prefix): the DiT's streamed keys go
+            // through a `mapper`, not a fixed prefix, and this file holds only
+            // the DiT.
+            /*host_fn=*/[f = bundle.primary](torch::Device, c10::ScalarType dt) {
+                return capture_file_to_host(*f, "", "zimage:s3_dit", dt, /*ready=*/true);
+            });
         dit        = loaded.model;
         tok_dit    = loaded.token;
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward

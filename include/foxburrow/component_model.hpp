@@ -43,15 +43,25 @@ namespace foxburrow {
 
 // See the declaration in weights.hpp for why streamed components need this
 // instead of capture_module_to_host.
+// `ready` selects WHICH form the master holds, and the choice is per-consumer:
+//
+//   ready=false  materialize()       -- FILE dtype, packed NVFP4/fp8 preserved.
+//                For sources that DMA raw bytes and dequant on the GPU
+//                (Qwen3's block loader).
+//   ready=true   materialize_ready() -- converted to `dt`, i.e. exactly what
+//                BlockPrefetcher asks the file for. Holding the file form here
+//                would move a per-block CPU convert onto the hot path, which is
+//                the cost materialize_ready's own memo exists to avoid.
 inline Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
-                                    std::string label, c10::ScalarType dt) {
+                                    std::string label, c10::ScalarType dt,
+                                    bool ready = false) {
     Weights w(std::move(label), std::string(prefix), dt, f.home_node());
     std::size_t n = 0;
     for (const auto& k : f.keys()) {
         if (k.size() < prefix.size() || k.compare(0, prefix.size(), prefix) != 0) continue;
         // materialize(), NOT materialize_ready(): the latter converts to an
         // inference dtype, which would unpack NVFP4/fp8 and defeat the point.
-        w.insert(k, f.materialize(k));
+        w.insert(k, ready ? f.materialize_ready(k, dt).clone() : f.materialize(k));
         ++n;
     }
     w.finalize();

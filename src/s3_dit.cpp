@@ -971,7 +971,8 @@ torch::Tensor S3DiTImpl::forward(const torch::Tensor& x,
     if (streamer_.enabled() && !prefetcher_) {
         prefetcher_ = std::make_unique<BlockPrefetcher>(
             streamer_.device, streamer_.dtype);
-        prefetcher_->configure(streamer_.file, streamer_.mapper);
+        if (streamer_.host) prefetcher_->configure_host(streamer_.host, streamer_.mapper);
+        else                prefetcher_->configure(streamer_.file, streamer_.mapper);
         // Per-GPU INI value (resolved by the dispatcher into
         // streamer_.prefetch_depth). 0 = auto-tune.
         prefetcher_->configure_lookahead(*context_refiner[0],

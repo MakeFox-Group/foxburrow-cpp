@@ -322,6 +322,7 @@ struct Flux2Pipeline::Impl {
 
                 // Streaming source — layers load per-forward through BlockPrefetcher.
                 Qwen3StreamingSource ssrc;
+                ssrc.host = host_w;      // stream from RAM, not the mmap
                 ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
                 ssrc.is_fp8_mixed = src->get(
                     "model.layers.0.mlp.gate_proj.weight_scale").has_value();
@@ -423,12 +424,20 @@ struct Flux2Pipeline::Impl {
                 // SafetensorsFile* is kept alive by the cache's src_pin (= the same
                 // bundle.primary shared_ptr passed above).
                 Flux2DiTStreamingSource ssrc;
+                ssrc.host = host_w;      // stream from RAM, not the mmap
                 ssrc.file = src.get();   // raw ptr kept alive by the cache's src_pin
                 ssrc.device = dev;
                 ssrc.dtype = dt;
                 m->set_streaming_source(std::move(ssrc));
             },
-            /*family=*/"flux2");
+            /*family=*/"flux2",
+            /*min_bytes=*/nullptr, /*builder=*/{}, /*finish=*/{},
+            /*stream_total_bytes=*/0,
+            // Whole file (empty prefix): this file holds only the DiT, and its
+            // streamed keys are block-prefixed rather than sharing one prefix.
+            /*host_fn=*/[f = bundle.primary](torch::Device, c10::ScalarType dt) {
+                return capture_file_to_host(*f, "", "flux2:dit", dt, /*ready=*/true);
+            });
         dit        = loaded.model;
         tok_dit    = loaded.token;
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward

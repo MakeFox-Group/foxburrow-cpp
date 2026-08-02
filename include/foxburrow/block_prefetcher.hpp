@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/weights.hpp"
+
 // BlockPrefetcher — multi-slot async stream-ahead for layer-by-layer
 // streaming models (Z-Image S3-DiT, Qwen3 text encoder).
 //
@@ -52,6 +54,11 @@ public:
     // Tell the prefetcher about the data source. `mapper` translates
     // (block_prefix + relative_param_name) → full safetensors key.
     void configure(SafetensorsFile* file, KeyMapper mapper);
+    // Stream blocks from a HOST MASTER instead of the mmap. Same mapper, same
+    // copy loop; only the byte source changes. Passing a non-null host makes the
+    // file unnecessary on the hot path -- which is the point, these are the
+    // largest models in the fleet and were re-reading from disk every load.
+    void configure_host(const Weights* host, KeyMapper mapper);
 
     // Pre-flight: pick a lookahead depth. Resolution order:
     //   1. `[defaults] prefetch_depth_override` (runtime_tuning), clamped to
@@ -134,6 +141,7 @@ private:
     torch::Device      device_;
     c10::ScalarType    dtype_;
     SafetensorsFile*   file_ = nullptr;
+    const Weights*     host_ = nullptr;
     KeyMapper          mapper_;
     int                lookahead_ = 2;
     std::size_t        largest_block_bytes_ = 0;

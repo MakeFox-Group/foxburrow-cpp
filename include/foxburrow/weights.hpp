@@ -136,11 +136,10 @@ private:
 // is to replace the mmap as the streaming SOURCE, not to re-quantise -- the
 // per-block dequant still happens on the GPU exactly as before, just fed from RAM.
 //
-// Declared here but DEFINED in component_model.hpp, which already owns both this
-// vocabulary and SafetensorsFile; weights.hpp must not take that dependency.
-class SafetensorsFile;
-Weights capture_file_to_host(SafetensorsFile& f, std::string_view prefix,
-                             std::string label, c10::ScalarType dt);
+// DEFINED in component_model.hpp, which already owns both this vocabulary and
+// SafetensorsFile; weights.hpp must not take that dependency. Deliberately NOT
+// forward-declared here: a 4-arg declaration alongside that file's 5-arg
+// definition (with its `ready` default) makes every 4-arg call ambiguous.
 
 inline Weights capture_module_to_host(torch::nn::Module& m,
                                       std::string label,

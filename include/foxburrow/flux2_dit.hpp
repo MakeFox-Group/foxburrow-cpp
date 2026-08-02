@@ -1,5 +1,7 @@
 #pragma once
 
+#include "foxburrow/weights.hpp"
+
 // foxburrow::Flux2DiT — the rectified-flow DiT half of FLUX.2-klein-9B[-kv].
 //
 // Mirrors src/flux2/model.py from black-forest-labs/flux2. Two block types
@@ -48,6 +50,9 @@ namespace foxburrow {
 // Flux2 has NO LoRA path, so there is no per-block LoRA merge here.
 struct Flux2DiTStreamingSource {
     SafetensorsFile* file = nullptr;
+    // HOST MASTER: every streamed block at the ready dtype. Set => blocks come
+    // from RAM and the mmap is never touched on the hot path.
+    const Weights*   host = nullptr;
     torch::Device    device{torch::kCPU};
     c10::ScalarType  dtype = c10::kBFloat16;
     bool enabled() const { return file != nullptr; }

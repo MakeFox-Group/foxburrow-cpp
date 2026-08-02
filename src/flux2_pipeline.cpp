@@ -779,7 +779,7 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     }
     // Let go of this pipeline's handle so the component becomes EVICTABLE
     // (use_count -> 1 in the content-addressed cache). Same fix as
-    // ComponentManager::release_clip_handles (c91222d) and Anima (ab63bf3),
+    // SdxlComponentOwner::release_clip_handles (c91222d) and Anima (ab63bf3),
     // both measured: while a pipeline holds a strong member, the cache's
     // unload hook declines every eviction and the deficit turns into a
     // placement DEFER instead. The module stays resident, so the next use is
@@ -828,7 +828,7 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
     if (probe) probe->sample();
     // Let go of this pipeline's handle so the component becomes EVICTABLE
     // (use_count -> 1 in the content-addressed cache). Same fix as
-    // ComponentManager::release_clip_handles (c91222d) and Anima (ab63bf3),
+    // SdxlComponentOwner::release_clip_handles (c91222d) and Anima (ab63bf3),
     // both measured: while a pipeline holds a strong member, the cache's
     // unload hook declines every eviction and the deficit turns into a
     // placement DEFER instead. The module stays resident, so the next use is

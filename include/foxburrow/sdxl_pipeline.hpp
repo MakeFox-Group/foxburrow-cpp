@@ -1,6 +1,6 @@
 #pragma once
 
-#include "foxburrow/component_manager.hpp"
+#include "foxburrow/sdxl_component_owner.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/tokenization.hpp"
 
@@ -46,7 +46,7 @@ using UpscalerAuxFinder = std::function<std::optional<torch::Device>(
     const std::string& model_name,
     std::size_t predicted_bytes)>;
 
-// SDXL family pipeline. Owns its ComponentManager (CLIP-L, CLIP-G, UNet, VAE).
+// SDXL family pipeline. Owns its SdxlComponentOwner (CLIP-L, CLIP-G, UNet, VAE).
 // Bundles for SDXL are just `{ primary: <checkpoint> }`.
 class SDXLPipeline : public Pipeline {
 public:
@@ -178,8 +178,8 @@ public:
                                        const GenerateParams& req,
                                        const EncodedPrompts* pre = nullptr);
 
-    // Direct accessor for the ComponentManager (used by dispatcher status).
-    ComponentManager& manager() { return mgr_; }
+    // Direct accessor for the SdxlComponentOwner (used by dispatcher status).
+    SdxlComponentOwner& manager() { return mgr_; }
     // BPE tokenizer used for all text-encode work — exposed so the
     // operator-level stages (op_clip_l_encode / op_clip_g_encode) can
     // tokenize without going through the per-pipeline encode_prompt
@@ -205,10 +205,10 @@ public:
     const UpscalerAuxFinder& upscaler_aux_finder() const { return upscaler_aux_finder_; }
 
 private:
-    // Apply req.vae_dtype to the ComponentManager (empty → config default).
+    // Apply req.vae_dtype to the SdxlComponentOwner (empty → config default).
     void apply_vae_dtype(const GenerateParams& req);
 
-    ComponentManager mgr_;
+    SdxlComponentOwner mgr_;
     const ClipBPE& bpe_;
     AuxDeviceFinder    aux_finder_;
     VAEAuxFinder       vae_aux_finder_;

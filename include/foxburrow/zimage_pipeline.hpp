@@ -76,7 +76,7 @@ public:
     // flux_vae).
     enum class Component { Qwen3, DiT, VAE };
 
-    // Mirror of ComponentManager::ensure_vram_for_stage for Z-Image:
+    // Mirror of SdxlComponentOwner::ensure_vram_for_stage for Z-Image:
     // tells the per-device GpuLedger to free `activation_bytes +
     // any unloaded component in `keep`` worth of room, using the
     // two-tier policy (hard_active = components in `keep` that are

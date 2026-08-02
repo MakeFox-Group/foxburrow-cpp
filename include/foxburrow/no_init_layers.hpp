@@ -19,7 +19,7 @@
 // Memory: torch::empty on CPU uses lazy mmap for large allocations. Since we
 // never touch the memory (no init fill), the OS never backs the pages with
 // physical RAM. A "constructed-but-not-loaded" SDXL UNet costs ~0 RAM, not
-// ~5 GB. After construction, ComponentManager swaps each param's storage to
+// ~5 GB. After construction, SdxlComponentOwner swaps each param's storage to
 // GPU via set_data(), then the safetensors loader writes real weights there.
 
 #include "foxburrow/fp8_native.hpp"

@@ -9,7 +9,7 @@
 #include "foxburrow/sdxl_helpers.hpp"
 #include "foxburrow/sdxl_pipeline.hpp"
 
-#include "foxburrow/component_manager.hpp"
+#include "foxburrow/sdxl_component_owner.hpp"
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/image_io.hpp"
 #include "foxburrow/progress.hpp"
@@ -182,7 +182,7 @@ namespace {
 // future StagePeakMeter using CUDACachingAllocator peak-stats could capture
 // the UNet mid-loop peak too; not needed for the never-OOM contract.)
 
-std::size_t sdxl_unet_activation_reservation(ComponentManager& mgr,
+std::size_t sdxl_unet_activation_reservation(SdxlComponentOwner& mgr,
                                              int width, int height,
                                              int batch, bool hires) {
     const std::size_t seed = cost_formulas::sdxl_unet_activation_bytes(
@@ -193,7 +193,7 @@ std::size_t sdxl_unet_activation_reservation(ComponentManager& mgr,
                               mgr.real_size_for(ComponentKind::UNet)).transient_bytes;
 }
 
-std::size_t sdxl_clip_activation_reservation(ComponentManager& mgr, int batch) {
+std::size_t sdxl_clip_activation_reservation(SdxlComponentOwner& mgr, int batch) {
     // Conservative seq seed (77×8 ≈ 8 chunks) covers typical prompts; the
     // measured max ratchets above it for longer prompts after first run. The
     // formula sums CLIP-L + CLIP-G (both encoders run) and over-counts layers
@@ -408,7 +408,7 @@ struct SdxlPreEncodedIn {
     bool valid() const { return pos_sequence.defined() && neg_sequence.defined(); }
 };
 
-static GeneratedImage sdxl_generate_impl(ComponentManager& mgr,
+static GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr,
                                          const ClipBPE& bpe,
                                          const AuxDeviceFinder& aux_finder,
                                          const VAEAuxFinder& vae_aux_finder,
@@ -423,7 +423,7 @@ static GeneratedImage sdxl_generate_impl(ComponentManager& mgr,
 }  // anonymous namespace
 
 namespace {
-GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
+GeneratedImage sdxl_generate_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
                                   const AuxDeviceFinder& aux_finder,
                                   const VAEAuxFinder& vae_aux_finder,
                                   const UpscalerAuxFinder& upscaler_aux_finder,
@@ -688,7 +688,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                 clip_g_access.mark_applied();
             }
             const std::size_t after = allocated_bytes_on(device);
-            mgr.register_lora_residency(ComponentManager::LoraSlot::Clip,
+            mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Clip,
                                         after > before ? after - before : 0,
                                         &vram_hold);
             if (!req.resolved_loras.empty()) {
@@ -1357,11 +1357,11 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                 apply_lora(*unet, *lfile, "lora_unet_", lscale);
             }
             const std::size_t after = allocated_bytes_on(device);
-            mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
+            mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Unet,
                                         after > before ? after - before : 0,
                                         &vram_hold);
         } else {
-            mgr.register_lora_residency(ComponentManager::LoraSlot::Unet, 0,
+            mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Unet, 0,
                                         &vram_hold);
         }
         unet_access.mark_applied();
@@ -2104,7 +2104,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
                     }
                 }
                 const std::size_t after = allocated_bytes_on(device);
-                mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
+                mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Unet,
                                             after > before ? after - before : 0,
                                             &vram_hold);
                 unet_access.mark_applied();
@@ -2195,7 +2195,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
     // Phase-split exit: when the caller wants to ship x_final cross-GPU
     // and run the VAE decode on a different card (SdxlVaeDecodeFinalStage),
     // bail out HERE with the post-denoise latent + dims. Caller invokes
-    // sdxl_vae_decode_to_image itself on its own ComponentManager.
+    // sdxl_vae_decode_to_image itself on its own SdxlComponentOwner.
     if (split_out && split_out->skip_decode) {
         split_out->x_final = x_final.detach().cpu();
         split_out->width   = out_width;
@@ -2273,7 +2273,7 @@ GeneratedImage sdxl_generate_impl(ComponentManager& mgr, const ClipBPE& bpe,
 // All members of `reqs` are processed in one UNet+VAE pass (B = reqs.size()),
 // with per-sample seeds, prompts, negative prompts, and CFG scales.
 std::vector<GeneratedImage>
-sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
+sdxl_generate_batch_impl(SdxlComponentOwner& mgr, const ClipBPE& bpe,
                          const AuxDeviceFinder& aux_finder,
                          const VAEAuxFinder& vae_aux_finder,
                          const UpscalerAuxFinder& upscaler_aux_finder,
@@ -2379,7 +2379,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
     {
         const std::size_t after = allocated_bytes_on(device);
         mgr.register_lora_residency(
-            ComponentManager::LoraSlot::Clip,
+            SdxlComponentOwner::LoraSlot::Clip,
             after > lora_alloc_before ? after - lora_alloc_before : 0,
             &vram_hold);
     }
@@ -2543,7 +2543,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
             }
         }
         const std::size_t after = allocated_bytes_on(device);
-        mgr.register_lora_residency(ComponentManager::LoraSlot::Unet,
+        mgr.register_lora_residency(SdxlComponentOwner::LoraSlot::Unet,
                                     after > before ? after - before : 0,
                                     &vram_hold);
         batch_unet_access.mark_applied();
@@ -2695,7 +2695,7 @@ sdxl_generate_batch_impl(ComponentManager& mgr, const ClipBPE& bpe,
 // ---------- SDXLPipeline class ----------
 
 // `registry` is accepted and ignored: the ledger is owned by the card now, and
-// ComponentManager resolves it through Gpus. Kept in the signature only until
+// SdxlComponentOwner resolves it through Gpus. Kept in the signature only until
 // the call sites drop it in the same sweep that deletes GpuLedger.
 SDXLPipeline::SDXLPipeline(torch::Device device, c10::ScalarType inference_dtype,
                            const ClipBPE& bpe, GpuLedger* /*registry*/)
@@ -2725,7 +2725,7 @@ void SDXLPipeline::set_bundle(Bundle bundle) {
 }
 
 // Per-request VAE compute-dtype override. Empty string → nullopt (use the
-// VAECache's configured default). Applied to the ComponentManager so the
+// VAECache's configured default). Applied to the SdxlComponentOwner so the
 // VAE get()/decode/encode paths pick it up.
 void SDXLPipeline::apply_vae_dtype(const GenerateParams& req) {
     std::optional<c10::ScalarType> dt;
@@ -2860,7 +2860,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
     {
         const std::size_t after = allocated_bytes_on(mgr_.device());
         mgr_.register_lora_residency(
-            ComponentManager::LoraSlot::Clip,
+            SdxlComponentOwner::LoraSlot::Clip,
             after > lora_before ? after - lora_before : 0,
             &vram_hold);
     }
@@ -2905,7 +2905,7 @@ SDXLPipeline::encode_prompts_only(const GenerateParams& req) {
 
 // Phase-split other half: take the CPU-side latent + dims from the
 // upstream stage, run the VAE decode on THIS pipeline's GPU. The
-// `mgr_` here may be a different ComponentManager on a different
+// `mgr_` here may be a different SdxlComponentOwner on a different
 // device than the one that ran the denoise — the spec's "VAE card"
 // (EXPECTATIONS §5(4)).
 GeneratedImage

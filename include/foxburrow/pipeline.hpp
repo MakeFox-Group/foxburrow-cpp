@@ -62,7 +62,7 @@ struct GenerateParams {
     std::string vae_override;
 
     // Per-request VAE compute dtype ("fp32"|"fp16"|"bf16"; empty = config
-    // default). Threaded into ComponentManager::set_vae_dtype_override.
+    // default). Threaded into SdxlComponentOwner::set_vae_dtype_override.
     std::string vae_dtype;
 
     // LoRAs to apply on top of the base for this request. SDXL-only for now;

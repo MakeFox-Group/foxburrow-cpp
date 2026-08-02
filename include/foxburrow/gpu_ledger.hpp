@@ -2,7 +2,7 @@
 
 // GpuLedger — per-device source of truth for GPU-resident state.
 //
-// Every cache that can hold weights on a CUDA device (SDXL ComponentManager,
+// Every cache that can hold weights on a CUDA device (SDXL SdxlComponentOwner,
 // UpscalerCache, TaggerCache, BgremoverCache, override VAE files held in
 // vae_cache) registers each loaded item with the per-device registry. The
 // registry owns:
@@ -155,7 +155,7 @@ public:
     // `respect_pins` is for SCAN-THEN-UNLOAD callers only — reserve_for,
     // recover_one_oom, hard_teardown — which pick victims under a shared lock
     // and unload outside it, so a token can be pinned in between. An OWNER
-    // releasing its own component (ComponentManager::unload_unet, a family
+    // releasing its own component (SdxlComponentOwner::unload_unet, a family
     // pipeline dropping its handle) must NOT respect pins: the terminal-OOM
     // teardown runs while the failing stage's own reservation still pins the
     // very UNet it exists to free, so honouring the pin there made
@@ -452,7 +452,7 @@ public:
     // through reserve_aux) allocate on this device without going through
     // admission at all.
     //
-    // This existed only inside ComponentManager. Z-Image and Flux2 called
+    // This existed only inside SdxlComponentOwner. Z-Image and Flux2 called
     // reserve_activation directly and therefore had NO pin window, so fda9864 --
     // the fix for the "runs fine for a while, then degrades" starvation, where a
     // leaked or missing pin wedges a card holding an un-droppable stale model --

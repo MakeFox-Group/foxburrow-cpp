@@ -35,7 +35,7 @@ namespace foxburrow {
 namespace {
 
 // Swap each param/buffer of a module to a freshly-allocated GPU tensor.
-// Same pattern as ComponentManager::allocate_storage_on — see component_manager.cpp.
+// Same pattern as SdxlComponentOwner::allocate_storage_on — see component_manager.cpp.
 void allocate_storage_on(torch::nn::Module& m, torch::Device dev,
                          c10::ScalarType float_dtype)
 {
@@ -779,7 +779,7 @@ bool               ZImagePipeline::vae_loaded() const { return impl_->vae_loaded
 ledger::Token ZImagePipeline::vae_token() const { return impl_->tok_vae; }
 
 // Two-tier eviction front-end for Z-Image. Mirrors
-// ComponentManager::ensure_vram_for_stage — hard_active is the set of
+// SdxlComponentOwner::ensure_vram_for_stage — hard_active is the set of
 // loaded components in `keep` (must NOT be evicted to run this stage);
 // soft_active is the set of OTHER loaded Z-Image components (preferred-
 // keep — the next stage probably needs them, but evictable as fallback
@@ -1104,7 +1104,7 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     // requests on this GPU.
     // Let go of this pipeline's handle so the component becomes EVICTABLE
     // (use_count -> 1 in the content-addressed cache). Same fix as
-    // ComponentManager::release_clip_handles (c91222d) and Anima (ab63bf3),
+    // SdxlComponentOwner::release_clip_handles (c91222d) and Anima (ab63bf3),
     // both measured: while a pipeline holds a strong member, the cache's
     // unload hook declines every eviction and the deficit turns into a
     // placement DEFER instead. The module stays resident, so the next use is
@@ -1251,7 +1251,7 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
     if (probe) probe->sample();
     // Let go of this pipeline's handle so the component becomes EVICTABLE
     // (use_count -> 1 in the content-addressed cache). Same fix as
-    // ComponentManager::release_clip_handles (c91222d) and Anima (ab63bf3),
+    // SdxlComponentOwner::release_clip_handles (c91222d) and Anima (ab63bf3),
     // both measured: while a pipeline holds a strong member, the cache's
     // unload hook declines every eviction and the deficit turns into a
     // placement DEFER instead. The module stays resident, so the next use is

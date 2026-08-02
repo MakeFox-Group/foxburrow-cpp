@@ -295,7 +295,7 @@ LoadedVAE VAECache::load_or_get_internal(
     // permanently fresh. That is backwards, and it is what produced the plan's
     // "1384 loads / 218 GiB of the same 161 MiB file in 110 minutes".
     //
-    // Every other path already does this -- ComponentManager touches clip_l /
+    // Every other path already does this -- SdxlComponentOwner touches clip_l /
     // clip_g / unet on get, ComponentStore touches in get(). The VAE was simply
     // missed when it moved off the old cache.
     if (copy.token()) gpu.touch_model(copy.token());

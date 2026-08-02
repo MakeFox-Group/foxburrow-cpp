@@ -22,7 +22,7 @@ namespace foxburrow {
 namespace {
 
 // SDXL component prefixes — kept in lock-step with
-// `ComponentManager::prefix_for` (`src/component_manager.cpp:95-103`).
+// `SdxlComponentOwner::prefix_for` (`src/component_manager.cpp:95-103`).
 // Keys whose prefix matches one of these are routed into the
 // corresponding `Weights` bag with the prefix stripped, so the stripped
 // key matches the name `nn::Module::named_parameters()` will report.

@@ -164,7 +164,7 @@ public:
     // load. cuDNN workspace comes from the INI's [defaults]
     // cudnn_workspace_mib; CUDA context overhead is measured at
     // dispatcher init (touch a tiny tensor + read free delta).
-    // ComponentManager + reserved_vram_bytes() consume the sum.
+    // SdxlComponentOwner + reserved_vram_bytes() consume the sum.
     void                set_reserved_overhead(std::size_t cudnn_ws_bytes,
                                               std::size_t cuda_ctx_bytes);
 
@@ -265,7 +265,7 @@ public:
     ledger::Token register_model(ledger::Entry e);
     void        forget_model(ledger::Token t);
     // The last three the ledger exposed that Gpu did not. With these,
-    // ComponentManager needs no GpuLedger* of its own — the card is the
+    // SdxlComponentOwner needs no GpuLedger* of its own — the card is the
     // whole residency surface.
     // Every currently-pinned entry. The cross-GPU placement caller passes this
     // as a REAL active keep-set: it runs on a foreign thread concurrent with

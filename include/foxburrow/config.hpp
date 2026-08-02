@@ -490,7 +490,7 @@ struct GpuConfig {
     bool enabled = true;
     GpuRole role = GpuRole::Mixed;
     // Model stems (e.g. "RealESRGAN_x2plus", "RMBG-2.0", "JTP_PILOT2") that
-    // should NEVER be evicted from this card. ComponentManager + the caches
+    // should NEVER be evicted from this card. SdxlComponentOwner + the caches
     // honor this in their eviction loops. Pinned models are also eager-loaded
     // at dispatcher startup (across upscaler/tagger/bgremover caches), so
     // the first request after boot pays no load cost.

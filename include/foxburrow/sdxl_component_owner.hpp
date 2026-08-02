@@ -32,7 +32,7 @@ inline constexpr int kComponentCount = 4;
 
 // Fallback param-byte estimates used by the predictor when the safetensors
 // index hasn't been scanned yet (or for tests). The PRIMARY source of truth
-// is ComponentManager::real_size_for(), which sums the actual safetensors
+// is SdxlComponentOwner::real_size_for(), which sums the actual safetensors
 // entries under each component's prefix scaled by the GPU-side dtype.
 struct ComponentSizes {
     static constexpr std::size_t clip_l_bytes    = 250ULL * 1024 * 1024;
@@ -47,9 +47,9 @@ class SafetensorsFile;
 // matches the prefix corresponding to `kind`, with target-dtype
 // conversion applied (floats convert to inference_dtype; the VAE
 // is always fp32). Returns 0 if nothing matches. Mirrors the logic
-// inside ComponentManager::real_size_for but as a free function so
+// inside SdxlComponentOwner::real_size_for but as a free function so
 // stage builders can predict per-component VRAM at graph-build
-// time without instantiating a ComponentManager.
+// time without instantiating a SdxlComponentOwner.
 //
 // `vae_from_override`: when querying the VAE component, set true to
 // indicate the file is a standalone VAE override (no prefix) rather
@@ -67,27 +67,27 @@ std::size_t sdxl_component_bytes_on_device(
 // components can co-reside in VRAM when memory allows. All eviction is
 // delegated to the per-device GpuLedger.
 //
-// Threading: one ComponentManager is touched only by its owning worker
+// Threading: one SdxlComponentOwner is touched only by its owning worker
 // thread for the lifecycle methods (set_checkpoint, get_*, unload_*). The
 // GpuLedger coordinates cross-checkpoint and cross-cache eviction; its
 // unload hooks may invoke unload_* on this manager from the registry's
 // thread of choice. Those hooks acquire no locks of their own — they
 // simply drop the torch::nn module to release VRAM.
-class ComponentManager {
+class SdxlComponentOwner {
 public:
     // No ledger argument: the card owns residency and card() resolves it.
-    ComponentManager(torch::Device device,
+    SdxlComponentOwner(torch::Device device,
                      c10::ScalarType inference_dtype);
 
-    ComponentManager(const ComponentManager&) = delete;
-    ComponentManager& operator=(const ComponentManager&) = delete;
+    SdxlComponentOwner(const SdxlComponentOwner&) = delete;
+    SdxlComponentOwner& operator=(const SdxlComponentOwner&) = delete;
 
-    ~ComponentManager();
+    ~SdxlComponentOwner();
 
     // Bind to a (different) checkpoint. Loaded components for the previous
     // checkpoint are unloaded — they belonged to that file and would be
     // semantically wrong to keep with new weights. (Multi-checkpoint co-
-    // residence is achieved by the Worker holding MULTIPLE ComponentManager
+    // residence is achieved by the Worker holding MULTIPLE SdxlComponentOwner
     // instances, one per checkpoint; not by one CM holding multiple.)
     //
     // SDXLCheckpoint is the typed, post-load, file-detached form: the four
@@ -377,11 +377,11 @@ private:
     // ZImagePipeline::Impl). The per-device GpuLedger stores our unload
     // hooks as std::function and invokes them OUTSIDE its lock; a
     // cross-thread evictor (the pinned tagger on this device) can extract a
-    // hook, release the lock, then call it AFTER this ComponentManager is
+    // hook, release the lock, then call it AFTER this SdxlComponentOwner is
     // destroyed on a family switch -> use-after-free reading a freed `this`
     // (the [lazy:-96] / Unknown-device class of crash). Each hook captures
     // this shared_ptr BY VALUE and checks alive under the mutex before
-    // touching this; ~ComponentManager flips alive=false under the same
+    // touching this; ~SdxlComponentOwner flips alive=false under the same
     // mutex BEFORE teardown, so an in-flight hook completes on a live object
     // (dtor blocks on the mutex) and any later hook is a clean no-op.
     struct Life { std::mutex m; bool alive = true; };

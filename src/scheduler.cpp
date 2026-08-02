@@ -1,6 +1,6 @@
 #include "foxburrow/scheduler.hpp"
 
-#include "foxburrow/component_manager.hpp"   // ComponentSizes::unet_bytes
+#include "foxburrow/sdxl_component_owner.hpp"   // ComponentSizes::unet_bytes
 #include "foxburrow/cost_model.hpp"          // vram_coeff::kSdxlUnetGateBpp
 #include "foxburrow/eviction_planner.hpp"
 #include "foxburrow/eviction_tier.hpp"   // §S.1.13 tiered eviction ladder
@@ -533,7 +533,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // `assume_idle` = ignore OTHER jobs' transient stage pins, answering "could this
     // card ever host this stage" rather than "is it free this instant".
     //
-    // ComponentManager pins a stage's components only for the DURATION of that
+    // SdxlComponentOwner pins a stage's components only for the DURATION of that
     // stage (component_manager.cpp: release -> pin(false) on finish), so a pinned
     // entry means "busy right now", NOT "permanently reserved". Charging those
     // bytes against capacity made a BUSY card look like a card that is too SMALL —

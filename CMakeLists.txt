@@ -165,7 +165,7 @@ add_library(foxburrow_core STATIC
     src/checksum.cpp
     src/clip_g.cpp
     src/clip_l.cpp
-    src/component_manager.cpp
+    src/sdxl_component_owner.cpp
     src/cost_model.cpp
     src/demand_tracker.cpp
     src/dit_common.cpp

@@ -1106,7 +1106,7 @@ int main(int argc, char** argv) {
     //
     // Also populate per-card reserved_vram_bytes from (a) the INI's
     // cuDNN workspace budget and (b) the pre-measured CUDA context
-    // overhead. ComponentManager already has its own cuDNN budget;
+    // overhead. SdxlComponentOwner already has its own cuDNN budget;
     // this exposes the same numbers at the Gpu level for
     // EvictionPlanner + status callers.
     // Iterate the ENABLED positions (the index i that also keys per_device_* and

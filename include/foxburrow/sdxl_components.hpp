@@ -94,7 +94,7 @@ ClipStore<CLIPGEncoder>& clip_g_store();
 // A bake mutates the weights irreversibly, so a baked variant is a DIFFERENT
 // model with its own key -- base payload + the canonical stack signature -- not
 // a mutation applied on top of the clean master. That is what lets two LoRA
-// stacks stay resident at once: today ComponentManager sees the sig change and
+// stacks stay resident at once: today SdxlComponentOwner sees the sig change and
 // logs "reloading clean + rebaking", paying a full ~5 GiB reload plus a ~2.1 s
 // bake EVERY time the stack flips. Keyed variants make the second visit a
 // resident hit.
@@ -222,7 +222,7 @@ private:
 // RETURN TYPE IS PRESERVED ON PURPOSE. Callers keep receiving the same
 // shared_ptr they always did, so the store moves into ModelPool without the
 // handle type rippling through the dispatcher, the bake path,
-// ComponentManager::bind and Anima's baked_cache. That is what turns a
+// SdxlComponentOwner::bind and Anima's baked_cache. That is what turns a
 // handle-type migration into a store swap.
 //
 // `bake_sig` empty = the clean checkpoint; a non-empty canonical stack sig

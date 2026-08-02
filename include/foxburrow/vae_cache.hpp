@@ -70,7 +70,7 @@ public:
     // SDXLCheckpoint (when no standalone override is in play). Shares the
     // same underlying cache (keyed by opaque identity = address of the
     // checkpoint's Weights bag) so cross-GPU dispatch, hires-fix, and the
-    // ComponentManager paths all hit a single entry per device per dtype.
+    // SdxlComponentOwner paths all hit a single entry per device per dtype.
     // Pinning the shared_ptr<const SDXLCheckpoint> in the cache entry keeps
     // the Weights bag alive even if the dispatcher's Cache<SDXLCheckpoint>
     // evicts the source checkpoint while this VAE is still resident.

@@ -23,7 +23,7 @@ class  Qwen3ModelImpl;     struct Qwen3Model;
 class  Flux2DiTImpl;       struct Flux2DiT;
 class  Flux2VAEImpl;       struct Flux2VAE;
 
-// Flux2 family pipeline. Owns its ComponentManager (Qwen3-8B encoder,
+// Flux2 family pipeline. Owns its SdxlComponentOwner (Qwen3-8B encoder,
 // Klein-9B DiT, Flux2 VAE) and a Qwen3 tokenizer reference.
 //
 // Bundle layout (same shape as Z-Image; just different files):

@@ -1148,7 +1148,7 @@ static bool bake_module_into(
 // exceed ~half the free VRAM, so a broad stack (union of targets ≈ the whole UNet) never grows to the
 // whole UNet in f32. The transient is bounded to ~one module regardless of stack size, so 20+ LoRAs merge
 // in a SINGLE module walk without ever holding them all resident. Returns modules touched. GPU-resident
-// bake path: called from ComponentManager on the denoise card's live UNet.
+// bake path: called from SdxlComponentOwner on the denoise card's live UNet.
 int bake_module_inplace(
     torch::nn::Module& module, const std::string& prefix,
     const std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>>& stack,

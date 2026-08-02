@@ -186,7 +186,7 @@ RRDBNet build_rrdbnet_from_pth(const std::filesystem::path& path) {
                        num_feat, num_block, /*num_grow_ch=*/32);
 
     // Copy weights into the freshly-constructed module by name. We didn't go
-    // through ComponentManager — this is a small standalone net.
+    // through SdxlComponentOwner — this is a small standalone net.
     torch::NoGradGuard ng;
     int loaded = 0, missing = 0;
     for (auto& kv : net->named_parameters(/*recurse=*/true)) {

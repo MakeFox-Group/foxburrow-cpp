@@ -1,7 +1,7 @@
 // anima_pipeline.cpp — production pipeline for the Anima (Cosmos-Predict2-2B) family.
 //
 // Mirrors ZImagePipeline's stage structure, but:
-//   * RESIDENT load (no GpuLedger / BlockPrefetcher / ComponentManager) — the
+//   * RESIDENT load (no GpuLedger / BlockPrefetcher / SdxlComponentOwner) — the
 //     whole stack is ~5.5 GB (DiT 3.9 + Qwen 1.1 + VAE 0.25), so all three
 //     components stay resident on the pipeline's device.
 //   * Classifier-free guidance: the text-encode stage carries BOTH pos and neg
@@ -406,7 +406,7 @@ struct AnimaPipeline::Impl {
     // resolves to ONE copy per card. The at-output TE-LoRA apply/clear below
     // mutates it in place, which under parallel_stages > 1 is a data race on the
     // module's own factor vector, not just crossed conditioning. Cached from the
-    // copy at load time, exactly as ComponentManager does for SDXL's CLIPs.
+    // copy at load time, exactly as SdxlComponentOwner does for SDXL's CLIPs.
     std::shared_ptr<std::shared_mutex> qwen_mu;
     std::shared_ptr<std::string>       qwen_sig;
     // LoRA signature of the currently-held DiT ("" = clean, no LoRA baked). load_dit

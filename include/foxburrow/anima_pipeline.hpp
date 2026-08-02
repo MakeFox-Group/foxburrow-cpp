@@ -33,7 +33,7 @@ class  QwenImageVAEImpl;  struct QwenImageVAE;
 //   text_encoder → Qwen3-0.6B safetensors           (prefix model.)
 //
 // NOTE (vs ZImagePipeline): this is a RESIDENT-LOAD pipeline — it does NOT use
-// the GpuLedger / BlockPrefetcher streaming / ComponentManager machinery.
+// the GpuLedger / BlockPrefetcher streaming / SdxlComponentOwner machinery.
 // The full stack is only ~5.5 GB, so all three components load resident. LoRA,
 // variation-seed slerp, img2img and hires are NOT implemented (TODO). See .cpp.
 class AnimaPipeline : public Pipeline {
@@ -76,7 +76,7 @@ public:
     void unload_dit();   bool dit_loaded()  const;
 
     // Drop THIS pipeline's handles on the DiT / VAE without dropping the
-    // modules. Same fix as ComponentManager::release_clip_handles: the
+    // modules. Same fix as SdxlComponentOwner::release_clip_handles: the
     // content-addressed cache's unload hook declines on use_count() > 1, so
     // while this pipeline holds a strong member its components can never be
     // evicted. Measured on Glucose by alternating Anima and SDXL on one card:

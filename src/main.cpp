@@ -1042,6 +1042,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Build the [cache-N] pools BEFORE the Dispatcher, because the Dispatcher's
+    // constructor eager-loads pinned/preload upscalers, taggers and bgremovers
+    // THROUGH these pools. This used to run ~300 lines later, so on any burrow
+    // that pins one, every eager load at startup failed — silently, since the
+    // lazy path reloads it on first use and the only symptom is a cold first
+    // request on a model the operator explicitly asked to be hot.
+    //
+    // Safe to hoist: it depends only on ini.caches (fully parsed far above) and
+    // on nothing the Dispatcher creates, and the pool-eviction path it feeds
+    // guards on Gpus::initialised(), which is true by here.
+    //
+    // Validation already happened at config parse (unknown type, a type claimed
+    // twice, any producible type nobody claims — all fatal there, naming the
+    // section), so this only wires what was accepted. A config with no
+    // [cache-N] sections leaves the cache empty and the per-kind caches in force.
+    foxburrow::ModelCache::init(ini.caches);
+
     foxburrow::Dispatcher dispatcher(std::move(cfg));
     dispatcher.registry().attach(bus);
     // Expand allow_models / deny_models group aliases. This first pass is
@@ -1307,12 +1324,8 @@ int main(int argc, char** argv) {
     // at runtime — the symptom is jobs that never get placed.
     foxburrow::FamilyRegistry::instance().validate();
 
-    // Build the [cache-N] pools. Validation already happened at config parse
-    // (unknown type, a type claimed twice, any producible type nobody claims --
-    // all fatal there, naming the section), so this only wires what was
-    // accepted. A config with no [cache-N] sections leaves the cache empty and
-    // the legacy per-kind caches in force.
-    foxburrow::ModelCache::init(ini.caches);
+    // (ModelCache::init moved ABOVE the Dispatcher — see there. It used to run
+    //  here, ~300 lines after the constructor that eager-loads through it.)
     // Pools exist now: hook the checkpoint-eviction -> pipeline-drop path that
     // the dispatcher could not wire in its own constructor.
     dispatcher.wire_pool_eviction();

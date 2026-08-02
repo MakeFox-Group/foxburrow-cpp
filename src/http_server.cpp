@@ -2222,6 +2222,12 @@ constexpr int kMaxOutputEdgeHard = 8192;
 // thread for long.
 constexpr int kSocketIoTimeoutSeconds = 30;
 
+// Smallest generate edge the geometry can express. Four sites round the working
+// resolution DOWN to a multiple of 64 and must agree, so a request below this
+// floors to a 0x0 target rather than erroring. Every real SDXL/Anima/Z-Image
+// size is a multiple of 64 already, so this rejects nothing legitimate.
+constexpr int kMinGenEdge = 64;
+
 // The configured ceiling: the LARGEST eff_max_output_edge across enabled cards,
 // installed at startup. Larger than any card can produce is rejected at submit;
 // the per-card value gates PLACEMENT, via Gpu::max_output_edge() in the
@@ -2567,12 +2573,20 @@ GenerateParams parse_generate_query(
     // multiply so a hostile huge value can't overflow a signed int. Reject
     // <=0 or > max_output_edge_limit(). Valid sizes (1024², 1536², 4096², …) pass
     // untouched — the round8 result for normal sizes is unchanged.
-    if (g.width <= 0 || g.width > max_output_edge_limit())
+    // Lower bound is kMinGenEdge, not 1. Downstream geometry rounds DOWN to a
+    // multiple of 64 in four places that must stay in lockstep (the SDXL hires
+    // target, its resume check, and two decomposer sites), so anything under 64
+    // floors to a 0x0 target — an empty tensor, not an error. Flooring a subset
+    // of those sites would break their agreement, so the bound belongs here at
+    // the boundary, where it is checked once.
+    if (g.width < kMinGenEdge || g.width > max_output_edge_limit())
         throw BadParamError("width",
-            "width out of range (1.." + std::to_string(max_output_edge_limit()) + ")", 0);
-    if (g.height <= 0 || g.height > max_output_edge_limit())
+            "width out of range (" + std::to_string(kMinGenEdge) + ".."
+            + std::to_string(max_output_edge_limit()) + ")", 0);
+    if (g.height < kMinGenEdge || g.height > max_output_edge_limit())
         throw BadParamError("height",
-            "height out of range (1.." + std::to_string(max_output_edge_limit()) + ")", 0);
+            "height out of range (" + std::to_string(kMinGenEdge) + ".."
+            + std::to_string(max_output_edge_limit()) + ")", 0);
     // BOUNDED, like width/height above and frames/fps below. `steps` becomes the
     // denoise loop trip count, and NOTHING interrupts a running stage — the stall
     // watchdog releases the lane slot while the thread keeps spinning (see

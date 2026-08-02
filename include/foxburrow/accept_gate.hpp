@@ -24,6 +24,7 @@ namespace foxburrow {
 // stage.hpp -> stage_bus.hpp -> torch into broker.hpp (every broker.hpp includer).
 class Stage;
 
+// Only Unaccepted/Accepted are ever produced now — see the note in AcceptGate.
 enum class GatePhase { Unaccepted, Accepted, Claimed, Done };
 
 class AcceptGate {
@@ -43,50 +44,18 @@ public:
         return true;
     }
 
-    // §7.2.2 CLAIM: the per-stage CAS gating the expensive denoise. The job MUST
-    // be Accepted; the claim_epoch must not be stale relative to the accept.
-    bool claim_denoise(const std::string& job, Epoch claim_epoch) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = states_.find(job);
-        if (it == states_.end()) return false;
-        if (it->second.phase == GatePhase::Claimed) return true;    // already ours (idempotent)
-        if (it->second.phase != GatePhase::Accepted) return false;
-        if (claim_epoch < it->second.attempt_epoch) return false;   // stale CLAIM
-        it->second.phase = GatePhase::Claimed;
-        it->second.claim_epoch = claim_epoch;
-        return true;
-    }
-
-    // §7.2.2 CLAIM (single-burrow self-epoch): claim an ACCEPTED pull job's denoise
-    // with the epoch it was accepted under. Idempotent across a job's multiple
-    // denoise stages (base + hires both CLAIM the one job). A job NOT in the gate
-    // is an INTERNAL job (pre-warm, REST submit) not subject to the pull ACCEPT/
-    // CLAIM protocol → passes. Declines only a pull job that is Done (already
-    // finished) — i.e. a superseded/stale denoise that must not re-run.
-    bool claim_denoise(const std::string& job) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = states_.find(job);
-        if (it == states_.end()) return true;                       // internal job — not gated
-        if (it->second.phase == GatePhase::Claimed) return true;    // already ours (idempotent)
-        if (it->second.phase == GatePhase::Done) return false;      // finished — never re-run
-        it->second.phase = GatePhase::Claimed;                      // ACCEPTED → CLAIMED
-        it->second.claim_epoch = it->second.attempt_epoch;
-        return true;
-    }
-
-    [[nodiscard]] GatePhase phase(const std::string& job) const {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = states_.find(job);
-        return it == states_.end() ? GatePhase::Unaccepted : it->second.phase;
-    }
-    [[nodiscard]] bool is_accepted(const std::string& job) const { return phase(job) == GatePhase::Accepted; }
-    [[nodiscard]] bool is_claimed(const std::string& job) const { return phase(job) == GatePhase::Claimed; }
-
-    void finish(const std::string& job) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = states_.find(job);
-        if (it != states_.end()) it->second.phase = GatePhase::Done;
-    }
+    // (The CLAIM half — claim_denoise x2, phase(), is_accepted(), is_claimed(),
+    //  finish() and size() — is DELETED. Zero callers anywhere, so
+    //  GatePhase::Claimed and ::Done were never produced and the two-phase
+    //  ACCEPT/CLAIM protocol these described existed only in this header. What
+    //  survives is what is actually called: accept() from the WS claim path and
+    //  release() from the driver's terminal sweep.
+    //
+    //  NOTE for whoever revisits this: nothing READS the resulting map either —
+    //  accept()'s bool return is discarded at its only call site — so the gate
+    //  is currently write-only and fences nothing. It is left in place rather
+    //  than removed wholesale because it sits on the live claim path and
+    //  deserves its own change, not a drive-by deletion.)
     void release(const std::string& job) {
         std::lock_guard<std::mutex> lk(mu_);
         states_.erase(job);

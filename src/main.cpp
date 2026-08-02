@@ -712,6 +712,19 @@ int main(int argc, char** argv) {
     cfg.inference_dtype = c10::kHalf;
     cfg.tokenizer_vocab  = std::filesystem::path(assets_dir) / "vocab.json";
     cfg.tokenizer_merges = std::filesystem::path(assets_dir) / "merges.txt";
+    // PRE-VALIDATE, like the qwen3/t5/umt5 tokenizers below already do. Without
+    // this the CLIP tokenizer's absence surfaces as a throw out of the
+    // Dispatcher constructor, which escapes main into std::terminate — an
+    // ordinary "you pointed me at the wrong assets dir" reported as a crash
+    // dump and exit 134. The config-less mode main documents as supported uses
+    // a BUILT-IN default assets path, so a fresh checkout hits exactly this.
+    if (!std::filesystem::exists(cfg.tokenizer_vocab)
+        || !std::filesystem::exists(cfg.tokenizer_merges)) {
+        spdlog::error("CLIP tokenizer not found at '{}' — need both vocab.json and "
+                      "merges.txt. Set [tokenizers] clip in the INI, or pass "
+                      "--assets <dir>.", assets_dir);
+        return 1;
+    }
     auto qwen_tok_path = std::filesystem::path(qwen3_tokenizer_dir) / "tokenizer.json";
     if (std::filesystem::exists(qwen_tok_path)) {
         cfg.qwen3_tokenizer_json = qwen_tok_path;

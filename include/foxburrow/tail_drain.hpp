@@ -23,40 +23,13 @@
 
 namespace foxburrow {
 
-enum class TailComponent { None, VAE, Upscaler, Finalize };
-
-[[nodiscard]] inline const char* tail_component_name(TailComponent c) {
-    switch (c) {
-        case TailComponent::VAE:      return "vae";
-        case TailComponent::Upscaler: return "upscaler";
-        case TailComponent::Finalize: return "finalize";
-        case TailComponent::None:     return "none";
-    }
-    return "none";
-}
-
-// The shared component a TailDrain stage belongs to (the drain-grouping key).
-// Non-tail stages return None.
-[[nodiscard]] inline TailComponent tail_component(std::string_view stage_op) {
-    if (classify_stage(stage_op) != StageRole::TailDrain) return TailComponent::None;
-    auto has = [&](std::string_view n) { return stage_op.find(n) != std::string_view::npos; };
-    if (has("vae") || has("decode") || has("encode")) return TailComponent::VAE;
-    if (has("esrgan") || has("upscale") || has("hires")) return TailComponent::Upscaler;
-    if (has("finalize")) return TailComponent::Finalize;
-    return TailComponent::Finalize;   // unknown tail → finalize group
-}
-
-// The batch key the drainer groups trailing stages by (component-group, so the
-// switch cost amortizes). Stages sharing a key drain together.
-[[nodiscard]] inline std::string tail_drain_key(std::string_view stage_op) {
-    return std::string("tail:") + tail_component_name(tail_component(stage_op));
-}
-
-// §7.8.2.2: when a job is reclaimed while in its tail drain, the component its
-// bond must FORCE is the tail component currently executing — never the UNet.
-[[nodiscard]] inline TailComponent bond_force_target_in_tail(std::string_view current_tail_stage) {
-    return tail_component(current_tail_stage);
-}
+// (The TailComponent grouping API — the enum, tail_component_name,
+//  tail_component, tail_drain_key and bond_force_target_in_tail — is DELETED.
+//  It had zero callers, and worse, the key it computed DISAGREED with the one
+//  TailDrainGrouper actually uses: it grouped by component ("tail:vae"), while
+//  the grouper buckets by component_group(model_ref().label), i.e. the
+//  checkpoint stem. Anyone reading this header to understand the bucket key
+//  would have learned the wrong thing. The live key is in the grouper below.)
 
 
 // ===========================================================================

@@ -547,7 +547,16 @@ void SchedulerDriver::run_prep_on_cpu(const std::shared_ptr<Stage>& s) {
     // hand s->run a valid Gpu& for API symmetry (the bake/load is pure CPU and ignores it) + locality.
     set_stage_load_context(s->job_id(), s->id(), -1);
     set_stage_model(s->model_ref().label);
-    s->set_state(StageState::Running);
+    // Honour the terminal refusal, as GpuRunner does. A cancel can flip this
+    // stage terminal between placement and here; running it anyway burns a
+    // scarce CPU bake/load permit for the full duration of a bake nobody is
+    // waiting on — and the permit is the whole point of the lane being bounded.
+    if (!s->set_state(StageState::Running)) {
+        spdlog::info("[prep] stage {} (job {}) went terminal before run-start "
+                     "— skipping", s->id(), s->job_id());
+        clear_stage_load_context();
+        return;
+    }
     wq.on_stage_started(s->id(), -1);
     try {
         Lane& g = Gpus::instance().lane(home);   // passed for API symmetry; the prep ignores it (pure CPU)

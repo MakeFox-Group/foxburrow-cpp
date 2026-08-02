@@ -116,50 +116,14 @@ inline ForceTarget select_force_target(const std::vector<ForceCandidate>& cands)
     return t;
 }
 
-// ---- code_design [value-scorer] FeasibilityPredicate: D0-D3 demotion ladder ----
-// §F.1.14 ladder: D0=free+speculative; D1=+idle pre-warm; D2=+cold-idle real;
-// D3=(forcer-only)+last-warm-copy+active-convoy. §F.2.1 d_place = min feasible D.
-// Keeper-protected sole-host residents are EXCLUDED below D3 (§7.8.2) — the caller
-// fills evictable_at[] from the eviction-tier classification (eviction_tier.hpp).
-enum class DemotionLevel { D0, D1, D2, D3 };
-enum class ReqRole { Admission, Forcer, Formation, Child, Probe };
-enum class BlockingTerm { None, Capability, Fit, Quarantine, Lease };
-
-struct GpuFitViewD {
-    double free_bytes = 0.0;
-    double evictable_at[4] = {0, 0, 0, 0};   // CUMULATIVE evictable bytes at [D0],[D1],[D2],[D3]
-    bool   capability_ok = true;
-    bool   quarantined = false;
-    bool   lease_ok = true;
-};
-
-struct FeasResultD {
-    bool         ok = false;
-    BlockingTerm blocking = BlockingTerm::None;
-    double       honest_floor_b = 0.0;   // free + evictable_at[D]
-    double       working_set_b = 0.0;
-};
-
-// §F.1 hard predicate: feasible at demotion level D for role REQ. D3 needs REQ==Forcer (§F.1.14).
-inline FeasResultD feasible_at(const GpuFitViewD& g, double working_set_bytes,
-                               DemotionLevel D, ReqRole REQ) {
-    FeasResultD r; r.working_set_b = working_set_bytes;
-    if (!g.capability_ok) { r.blocking = BlockingTerm::Capability; return r; }
-    if (g.quarantined)    { r.blocking = BlockingTerm::Quarantine; return r; }
-    if (!g.lease_ok)      { r.blocking = BlockingTerm::Lease; return r; }
-    if (D == DemotionLevel::D3 && REQ != ReqRole::Forcer) { r.blocking = BlockingTerm::Fit; return r; }
-    const int di = static_cast<int>(D);
-    r.honest_floor_b = g.free_bytes + g.evictable_at[di];   // §F.1.5
-    r.ok = r.honest_floor_b >= working_set_bytes;
-    if (!r.ok) r.blocking = BlockingTerm::Fit;
-    return r;
-}
-
-// §F.2.1 d_place = min feasible D index (0..3), or -1 if infeasible at every level.
-inline int d_place(const GpuFitViewD& g, double working_set_bytes, ReqRole REQ) {
-    for (int di = 0; di < 4; ++di)
-        if (feasible_at(g, working_set_bytes, static_cast<DemotionLevel>(di), REQ).ok) return di;
-    return -1;
-}
-
+// (The D0-D3 DEMOTION LADDER is DELETED: DemotionLevel, ReqRole, BlockingTerm,
+//  GpuFitViewD, FeasResultD and the predicate over them. Every one had zero
+//  references outside this header.
+//
+//  It could never have fired anyway: the sole try_accept call passes
+//  demotion_D = 0 and the live predicate ignores the argument, so no level
+//  above D0 was ever evaluated and "fleet_infeasible" was never produced. The
+//  work it describes — deciding what is evictable at successive levels of
+//  aggression — is done by the eviction-tier escalation in Scheduler and by
+//  GpuLedger's admission ladder, both of which are live and tested.)
 }  // namespace foxburrow

@@ -1645,6 +1645,17 @@ void ws_handle_claim(WSSession& session,
         foxburrow::GpuHorizonView hv; hv.evict_deadline_abs_ms = 1e18;     // fresh claim: ample horizon
         fi.fleet_horizon = {{hv}};
 
+        // EVERY AoC cap is hardwired to pass here, and always has been: cap3 is
+        // bypassed outright and cap1/cap2 get 1e18 sentinels. So the only thing
+        // this call can decide is the FEASIBILITY level — whether the request
+        // exceeds the largest GPU — and the "(feasibility lattice)" branch below
+        // is unreachable by construction.
+        //
+        // Left calling Broker::admit rather than gutted: the Broker is the live
+        // composition point for these modules (place / urgency / on_model_use
+        // are all called for real), and removing its admission surface to make
+        // one call site honest is the wrong trade. What is fixed is the LIE — a
+        // rejection message that named a mechanism this call cannot exercise.
         foxburrow::AocInputs ai;
         ai.model_already_resident = true;          // cap3 bypass (coarse-routed already)
         ai.demand_weighted_share_bpms = 1e18; ai.bytes_needed_by_ms = 1e18;  // cap1 lenient
@@ -1656,7 +1667,8 @@ void ws_handle_claim(WSSession& session,
                 dec.feas == foxburrow::FeasLevel::ExceedsLargestGpu
                     ? "requested " + std::to_string((long)want_px) + " px exceeds this "
                       "burrow's " + std::to_string((long)limit) + " px limit"
-                    : "job infeasible on this burrow (feasibility lattice)");
+                    : "requested " + std::to_string((long)want_px) + " px does not fit "
+                      "any GPU on this burrow");
     }
 
     // BURROW CAPACITY BACKSTOP (hard per-burrow cap). The bot's main_lane slot gate is the primary

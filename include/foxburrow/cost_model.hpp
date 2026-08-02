@@ -79,7 +79,14 @@ inline constexpr double kSdxlVaeDecodeTilePxBpp = 1100.0; // per tile px (decode
 // on a card that can run a large Anima decode; until then the safe side is right.
 inline constexpr double kAnimaVaeDecodeTilePxBpp = 2048.0;
 inline constexpr double kSdxlVaeEncodeTilePxBpp = 800.0;  // per tile px (encode, ~30% lighter)
-inline constexpr double kVaeAccumBytesPerPx     = 12.0;   // [B,3,H,W] fp32 accumulator = 12 B/px (EXACT)
+// [B,3,H,W] fp32 blend accumulator = 12 B/px. NOT "exact" for the whole decode,
+// as this used to claim: tiled_vae_decode_impl allocates a [1,1,H,W] fp32
+// WEIGHTS plane beside it (a further 4 B/px) plus transient output+clamp buffers
+// for the final divide. 12 is the accumulator alone. Deliberately left at 12
+// rather than raised: it is one term in a sum whose per-tile coefficient already
+// carries a fudge factor, and inflating a second term to cover the first's
+// slack would double-count. The claim was the bug, not the number.
+inline constexpr double kVaeAccumBytesPerPx     = 12.0;
 inline constexpr double kZImageDitSeedBpp     = 1200.0;  // pessimistic; gate uses 600
 inline constexpr double kFlux2DitSeedBpp      = 2200.0;  // pessimistic; gate uses 1100
 inline constexpr double kEsrganSeedBpp        = 4500.0;  // per OUTPUT pixel

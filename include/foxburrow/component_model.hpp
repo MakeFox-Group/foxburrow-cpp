@@ -150,8 +150,27 @@ protected:
         // eviction costs an H2D, not a re-read plus a re-parse plus a re-convert.
         const bool restored = builder_ && this->master();
         if (restored) {
+            // OBSERVABILITY, and it is load-bearing rather than decorative. A
+            // restore does NOT run the family's loader, so it emits none of the
+            // LOAD_DIT / LOAD_TEXT_ENCODER queue_stages rows a cold load does --
+            // which means that without this line the fast path is INVISIBLE and
+            // indistinguishable from the slow one in a log. "Every job passed" is
+            // not evidence a re-materialise took the master; proving the pipeline
+            // actually ran needs the pipeline to say so.
+            const auto t0 = std::chrono::steady_clock::now();
             builder_(*model, device, dtype_);
             restore_module_from_host(**model, *this->master(), device, dtype_);
+            if (device.is_cuda()) {
+                c10::cuda::CUDAGuard guard(device);
+                torch::cuda::synchronize(device.index());
+            }
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0).count();
+            spdlog::info("component-model: {} '{}' HOST-MASTER RESTORE on {} — "
+                         "{:.1f} MiB H2D in {:.0f} ms (no disk read, no re-parse, "
+                         "no re-convert)",
+                         subkind_, label_, device.str(),
+                         this->master()->bytes() / (1024.0 * 1024.0), ms);
         } else {
             auto gate_token = model_loader_gate().acquire();
             loader(*model, device, dtype_);

@@ -396,8 +396,34 @@ std::vector<ledger::Token> Gpu::tokens_for(const std::vector<ContentKey>& keys) 
 bool Gpu::key_matches_entry(const ContentKey& k, const ledger::EntrySnapshot& e) noexcept {
     if (k.hash.valid()) return e.payload.valid() && k.hash == e.payload;
     if (k.ref.label.empty() || e.label != k.ref.label) return false;
-    if (e.family != family_to_string(k.ref.family)) return false;
-    return e.subkind == to_string(k.ref.subkind);
+    const std::string_view fam = family_to_string(k.ref.family);
+    if (e.family != fam) return false;
+
+    // TWO SPELLINGS, and both are required. The enum's name and the string the
+    // ledger entry actually carries DISAGREE for most components:
+    //
+    //   ModelSubkind::SdxlUnet   -> "sdxl_unet"    ledger entry: "unet"
+    //   ModelSubkind::AnimaQwen3 -> "anima_qwen3"  ledger entry: "qwen3"
+    //   ModelSubkind::ZImageS3Dit-> "zimage_s3_dit" ledger entry: "s3_dit"
+    //   ModelSubkind::AnimaDit   -> "anima_dit"    ledger entry: "anima_dit"  (agree)
+    //
+    // because each ComponentStore::get() passes its own bare subkind literal
+    // while to_string() is family-qualified. Comparing only the qualified form
+    // would match NOTHING for sdxl/zimage and for the shared Qwen3 encoders --
+    // silently, since a keep set that resolves to no tokens looks exactly like a
+    // stage that legitimately keeps nothing.
+    //
+    // So accept the qualified name or the same name with its "<family>_" prefix
+    // stripped. This is the identical accommodation scheduler.cpp's warmth check
+    // already makes, and it is recorded in the plan as an argument for
+    // content-keyed residency: the registry's identity strings disagree.
+    const std::string_view sk = to_string(k.ref.subkind);
+    if (e.subkind == sk) return true;
+    if (sk.size() > fam.size() + 1 && sk.compare(0, fam.size(), fam) == 0
+        && sk[fam.size()] == '_') {
+        return e.subkind == sk.substr(fam.size() + 1);
+    }
+    return false;
 }
 
 std::size_t Gpu::warm_bytes(const std::vector<ContentKey>& keys) const {

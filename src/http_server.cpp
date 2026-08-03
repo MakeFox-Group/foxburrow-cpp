@@ -290,36 +290,12 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
                        dispatcher.lane_overprovision_budget(cap, true),
                        dispatcher.lane_overprovision_budget(cap, false),
                        dispatcher.lane_queued(cap));
-        // DO NOT ADVERTISE A SLOT WE WOULD NOT START ON.
-        //
-        // A free slot is a promise to begin work immediately. If no card can fit
-        // this family's working set alongside what is already committed, the
-        // claim gate will refuse the job anyway — advertising the slot just
-        // invites a round-trip and, worse, tells the bot to stop looking for
-        // another home. Report 0 and let it route elsewhere or wait.
-        //
-        // Only clamps `free`; `total` still reports the card's real capacity so
-        // the bot can distinguish "busy right now" from "cannot ever".
-        if (e["free"].get<std::size_t>() > 0) {
-            const auto* ft = foxburrow::FamilyRegistry::instance().find_by_capability(cap);
-            if (ft && ft->keep_estimate) {
-                const std::string fam_key{foxburrow::family_to_string(ft->family)};
-                bool can_start = false;
-                for (auto* g : foxburrow::Gpus::instance().all()) {
-                    if (!g || !g->has_ledger()) continue;
-                    if (g->power_status() != foxburrow::Gpu::Power::Online || g->defragging()) continue;
-                    const std::size_t budget = g->budget_bytes();
-                    if (budget == 0) { can_start = true; break; }
-                    const std::size_t usable =
-                        budget > g->trapped_bytes() ? budget - g->trapped_bytes() : budget / 3;
-                    const std::size_t need = g->family_committed(fam_key)
-                                                 ? 0
-                                                 : ft->keep_estimate(foxburrow::GpuClass::of(*g));
-                    if (g->committed_bytes() + need <= usable) { can_start = true; break; }
-                }
-                if (!can_start) e["free"] = 0;
-            }
-        }
+        // `free` is already lanes-minus-(busy+queued), clamped by idle and by
+        // total_for_capability's per-type cap — i.e. by how many jobs of this
+        // type the card will actually take. No byte-level clamp: a stage that
+        // needs more VRAM than is free waits at its OWN reserve, which is right,
+        // and predicting that here only stopped jobs whose cheap head stages
+        // would have run immediately.
         slots[cap] = std::move(e);
     }
     // Tag is its own serialised lane (tagger thread, off main_lane) and IS
@@ -1807,45 +1783,12 @@ void ws_handle_claim(WSSession& session,
                 }
             }
 
-            // A BURROW MUST NOT ACCEPT WORK IT CANNOT START.
-            //
-            // Accepting and then deferring internally is the worst of both: the
-            // bot has handed the job over and stopped looking for a home, and it
-            // sits in OUR queue doing nothing — invisible to the user except as
-            // a job that never starts. Measured on a 2-lane LTX burrow, a queued
-            // video did no text encode, no image encode, nothing at all, until
-            // the running one finished.
-            //
-            // So refuse here, at the claim, while the bot can still route it to
-            // another burrow or hold it. "wont_fit" is a transient reject the bot
-            // backs off and re-offers, so nothing is lost.
-            //
-            // The test is whether SOME card could start it now: the family's
-            // measured working set must fit that card's budget net of what is
-            // already committed and what fragmentation has trapped. A family
-            // already resident on a card costs nothing extra to start.
-            if (const auto* ft = foxburrow::FamilyRegistry::instance().find(gj->family())) {
-                const std::string fam_key{foxburrow::family_to_string(gj->family())};
-                bool any_can_start = false;
-                for (auto* g : foxburrow::Gpus::instance().all()) {
-                    if (!g || !g->has_ledger()) continue;
-                    if (g->power_status() != foxburrow::Gpu::Power::Online || g->defragging()) continue;
-                    const std::size_t budget = g->budget_bytes();
-                    if (budget == 0) { any_can_start = true; break; }
-                    const std::size_t usable =
-                        budget > g->trapped_bytes() ? budget - g->trapped_bytes() : budget / 3;
-                    const std::size_t need =
-                        g->family_committed(fam_key) || !ft->keep_estimate
-                            ? 0
-                            : ft->keep_estimate(foxburrow::GpuClass::of(*g));
-                    if (g->committed_bytes() + need <= usable) { any_can_start = true; break; }
-                }
-                if (!any_can_start)
-                    return err("wont_fit",
-                        "no card can START a '" + fam_key + "' job right now "
-                        "(working set does not fit alongside what is already "
-                        "committed); re-offer shortly");
-            }
+            // (No byte-level feasibility test here. The per-type cap above is
+            // the admission policy; whether a given STAGE fits is decided by
+            // that stage's own reserve when it runs, with live numbers. A
+            // static estimate at claim time cannot beat that and, when it
+            // tried, it refused jobs whose next step was a 1 GiB text encode
+            // because their eventual denoise was 12 GiB.)
         }
     }
 

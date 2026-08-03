@@ -106,198 +106,76 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
 // integration") while ProvisionalPin carried no such member and reserved
 // nothing.
 static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lane) {
+    // WHAT THIS GATE IS FOR — and what it deliberately does NOT do.
+    //
+    // It enforces OPERATOR POLICY: the per-job-type lane caps from
+    // [GPU-...] max_parallel. It does NOT try to predict VRAM.
+    //
+    // An earlier version priced each job's PEAK stage against the card's budget
+    // and refused when the sum did not fit. That was wrong twice over:
+    //
+    //   * It duplicated work the runtime already does better. Every heavy stage
+    //     already reserves through reserve_stage_run / ltx_ensure_vram at the
+    //     moment it runs, with LIVE numbers — free bytes, real residency, real
+    //     fragmentation — and evicts or tiles to make room. Admission was
+    //     guessing hours ahead of that with static estimates.
+    //
+    //   * It serialised work that should pipeline. A job's stages run in
+    //     sequence, so a second video only needs ~1 GiB for its text encode
+    //     while the first is deep in a 12 GiB denoise. Refusing the whole DAG on
+    //     its eventual peak left a lane idle and the job sitting in the queue
+    //     doing nothing — the exact "assigned but not progressing" symptom.
+    //
+    // The small stages of several jobs SHOULD run concurrently; only the big
+    // ones need to take turns, and the per-stage reserve is what makes them.
+    // So: cap concurrency by type, admit, and let each stage answer for itself.
     if (!pj || lane < 0) return true;
     if (!foxburrow::Gpus::initialised()
         || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count())) return true;
     auto& card = foxburrow::Gpus::instance().lane(lane).card();
-    if (!card.has_ledger()) return true;
-    const std::size_t raw_cap = card.budget_bytes();
-    if (raw_cap == 0) return true;   // no ceiling configured -> nothing to over-commit
-    // NET OUT FRAGMENTATION. budget_bytes() is a STATIC ceiling; it does not know
-    // that the caching allocator is sitting on segments it cannot hand back
-    // because each still holds one live block. emptyCache only returns FULLY-FREE
-    // segments, so with several lanes interleaving different-sized activations
-    // that trapped figure grows over a run — which is why a card that was fine
-    // for an hour starts thrashing.
-    //
-    // Measured on the 47.5 s DENOISE_BASE (job 30895713):
-    //   phys_used=25711 reserved=24644 live=10510 tracked=10603
-    // The ledger was ACCURATE (untracked -94 MiB) and 14 GiB was simply trapped
-    // in partially-used segments. Admission, planning against the static 31.1
-    // GiB, had admitted 4 same-model SDXL jobs at 6.9 + 4x6.0 = 30.9 GiB — a
-    // 200 MiB margin against 14 GiB of fragmentation. The allocator then spent
-    // the whole denoise failing, emptying and retrying.
-    //
-    // Netting it out makes the cap SELF-CORRECTING: as the card fragments,
-    // admission tightens and jobs queue instead of piling on. The floor stops a
-    // pathological reading from wedging the card entirely — one job must always
-    // be admissible, or nothing ever runs to free the fragmentation.
-    const std::size_t trapped = card.trapped_bytes();
-    const std::size_t cap = (raw_cap > trapped && raw_cap - trapped > raw_cap / 3)
-                                ? raw_cap - trapped
-                                : raw_cap / 3;
 
-    // PEAK for the commitment, ENTRY for the decision.
-    //
-    // A job's stages run SEQUENTIALLY and each has its own reserve
-    // (reserve_stage_run / ltx_ensure_vram) that gates it at the moment it runs.
-    // Refusing the whole DAG because its eventual peak does not fit RIGHT NOW is
-    // both redundant and harmful: a second video was blocked outright because
-    // its 12 GiB denoise would not fit, when its next actual step was a ~1 GiB
-    // text encode that fits trivially. The card ran strictly one video at a time
-    // with a lane idle, and the queued job did nothing at all until the first
-    // finished — no text encode, no image encode, no pipelining.
-    //
-    // So decide on what the job needs to START. If the cheap head stages fit, it
-    // gets in and makes progress; when it reaches its heavy stage, THAT stage's
-    // own reserve decides whether it runs now or waits, which is the mechanism
-    // built for exactly this question and the only one with live numbers.
-    //
-    // The COMMITMENT stays the peak (clamped below), so it still throttles what
-    // is admitted after it — this loosens the entry test, not the accounting.
-    std::size_t peak  = 0;
-    std::size_t entry = std::numeric_limits<std::size_t>::max();
-    for (const auto& st : foxburrow::WorkQueue::instance().stages_of(pj->id())) {
-        if (!st) continue;
-        const std::size_t c = st->expected_vram_cost(card);
-        peak = std::max(peak, c);
-        if (c > 0) entry = std::min(entry, c);
-    }
-    if (peak == 0) return true;
-    if (entry == std::numeric_limits<std::size_t>::max()) entry = peak;
-
-    // ...PLUS THE FAMILY'S SHARED RESIDENT WORKING SET.
-    //
-    // expected_vram_cost is the peak of ONE STAGE. It is not what a job leaves
-    // on the card. An LTX job's dit_sample peak is ~13.6 GiB, but while it runs
-    // the store is ALSO still holding that job's Gemma (8.9), connectors (3.8)
-    // and TAE (1.4) — the pipeline drops its handles, the ledger keeps them warm
-    // until something evicts them. Roughly 14 GiB the model never counted, which
-    // is how a 31.1 GiB card reported "committed 18.9 GiB" with 494 MB actually
-    // free and then OOMed (job 30894236).
-    //
-    // Charged ONCE PER FAMILY, not per job: those components are shared, so a
-    // second LTX job costs its own stage peak and nothing more. Charging it per
-    // job would refuse work that genuinely fits; charging it never is the bug.
-    std::string fam;              // job TYPE — drives the max_parallel policy
-    std::string model;            // WEIGHT identity (ckpt + LoRA stack) — drives sharing
-    std::size_t shared = 0;       // charged ONCE per distinct model on the card
-    std::size_t fam_ws = 0;       // that family's resident weights, always known
-    // The standalone kinds are NOT GenerateJobs and have no ModelFamily, but
-    // max_parallel documents upscale/bgremove/vlm/tag as valid keys — so name
-    // them the same way live_lane_counts() does, or those caps would silently
-    // never apply.
+    // The job TYPE, named the same way live_lane_counts() names it so the
+    // max_parallel keys mean the same thing everywhere. The standalone kinds are
+    // not GenerateJobs and have no ModelFamily.
+    std::string fam;
     switch (pj->kind()) {
         case foxburrow::JobKind::Upscale:  fam = "upscale";  break;
         case foxburrow::JobKind::Bgremove: fam = "bgremove"; break;
         case foxburrow::JobKind::Caption:  fam = "vlm";      break;
         default: break;
     }
+    if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get()))
+        fam = std::string(foxburrow::family_to_string(gj->family()));
+    if (fam.empty()) return true;
+
+    // `ltx:1` means never two LTX jobs on this card even if the bytes would fit
+    // — a hard policy, not an estimate. A type with NO entry is UNCAPPED and
+    // inherits parallel_stages, so capping only ltx still lets four bgremove
+    // jobs share the card.
+    const int lim = card.max_parallel_for(fam);
+    if (lim >= 0) {
+        const std::size_t running = card.family_job_count(fam, pj->id());
+        if (running >= static_cast<std::size_t>(lim)) {
+            spdlog::info("[co-residency] defer job {} on cuda:{} — {} at its "
+                         "per-type limit ({} running, max_parallel {})",
+                         pj->id(), card.cuda_index(), fam, running, lim);
+            return false;
+        }
+    }
+
+    // Recorded for the per-type counting above and for /vram visibility. The
+    // BYTES are nominal now: nothing refuses on them, so an inexact figure
+    // costs nothing, and the model identity keeps same-checkpoint jobs from
+    // looking like separate residents.
+    std::string model = pj->primary_model().label;
     if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
-        if (const auto* ft = foxburrow::FamilyRegistry::instance().find(gj->family())) {
-            fam = std::string(foxburrow::family_to_string(gj->family()));
-            if (ft->keep_estimate)
-                fam_ws = ft->keep_estimate(foxburrow::GpuClass::of(card));
-            // MODEL IDENTITY, not family, decides sharing — and it must include
-            // the LoRA stack. Two SDXL jobs are one family but two different
-            // checkpoints share NOTHING (each needs its own ~5 GiB UNet), and a
-            // BAKED stack is a different UNet again: the fusion is a distinct
-            // set of weights, so `ckpt` and `ckpt+loraA` cannot be charged as
-            // one. canonical_stack_sig is the same signature the bake path
-            // already keys its ContentKey on, so this agrees with what the store
-            // will actually do rather than guessing alongside it.
-            model = pj->primary_model().label;
-            if (const auto sig = foxburrow::canonical_stack_sig(gj->params().loras);
-                !sig.empty()) {
-                model += "#bake=" + sig;
-            }
+        if (const auto sig = foxburrow::canonical_stack_sig(gj->params().loras);
+            !sig.empty()) {
+            model += "#bake=" + sig;
         }
     }
-    if (model.empty()) model = fam;   // standalone kinds: one model per type
-    // Weights are paid ONCE per distinct model on the card; every job pays its
-    // own activations. Charging the full stage peak per job double-counted the
-    // shared weights and made four SDXL lanes "commit" 28.3 GiB of a 31.1 GiB
-    // card when the truth is one weight set plus four sets of activations.
-    if (!card.model_committed(model, pj->id())) shared = fam_ws;
-    const std::size_t priv = peak > fam_ws ? peak - fam_ws : peak;
-
-    // PER-JOB-TYPE LANE CAP ([GPU-...] max_parallel), checked BEFORE the byte
-    // arithmetic: it is a hard operator policy, not a VRAM estimate. `ltx:1`
-    // means never two LTX jobs on this card even if the bytes would fit, which
-    // is the point — a second resident LTX working set does not co-exist with
-    // the first no matter how many lanes are idle.
-    //
-    // A type with no entry is UNCAPPED and inherits parallel_stages, so capping
-    // only ltx still lets four bgremove jobs share the card.
-    if (!fam.empty()) {
-        const int lim = card.max_parallel_for(fam);
-        if (lim >= 0) {
-            const std::size_t running = card.family_job_count(fam, pj->id());
-            if (running >= static_cast<std::size_t>(lim)) {
-                spdlog::info("[co-residency] defer job {} on cuda:{} — {} at its "
-                             "per-type limit ({} running, max_parallel {})",
-                             pj->id(), card.cuda_index(), fam, running, lim);
-                return false;
-            }
-        }
-    }
-
-    // Exclude our own prior commitment: a job re-admitted onto the card it
-    // already holds must not be charged twice and refused by itself.
-    const std::size_t others = card.committed_bytes(pj->id());
-    // AN EMPTY CARD ALWAYS ADMITS. This gate exists to stop jobs piling ONTO
-    // each other; it must never refuse the FIRST one, because then nothing runs,
-    // nothing frees, and the deferral can never clear.
-    //
-    // Observed on Sucrose the moment the honest estimates landed: LTX-only card,
-    // both lanes idle, `activations 10.7 GiB + weights 24.0 GiB + committed
-    // 0.0 GiB > budget 31.1 GiB` — deferred forever with the card doing nothing.
-    // The peak here is the VAE DECODE, which the stage TILES when it does not
-    // fit, so the 34.7 GiB it declares is not a number the job will actually
-    // demand in one piece.
-    //
-    // With the card empty, the runtime's own machinery (reserve, eviction,
-    // tiling, the OOM backstop) is what decides whether the job is runnable.
-    // Refusing here just guarantees it never finds out.
-    if (others > 0 && priv + shared + others > cap) {
-        // ONCE PER JOB, not once per tick. A deferral is re-evaluated on every
-        // scheduler tick for as long as the card is busy, and a job can wait out
-        // several minutes of queue: one measured job logged this 280 times,
-        // which buried the fact that it DID eventually run. The first line is
-        // the diagnosis; the repeats are just the card still being full.
-        static std::mutex mu;
-        static std::unordered_set<std::string> announced;
-        bool first = false;
-        {
-            std::lock_guard lk(mu);
-            first = announced.insert(pj->id()).second;
-        }
-        if (first) {
-            spdlog::info("[co-residency] defer job {} on cuda:{} — activations {:.1f} GiB "
-                         "+ weights {:.1f} GiB ({}) + committed {:.1f} GiB > budget {:.1f} GiB "
-                         "(will retry until the card frees; logged once)",
-                         pj->id(), card.cuda_index(), priv / 1073741824.0,
-                         shared / 1073741824.0,
-                         shared ? "first job on this model" : "model already resident",
-                         others / 1073741824.0, cap / 1073741824.0);
-        }
-        return false;
-    }
-    // Commit activations ALWAYS, weights only if this job is the one bringing
-    // that model in. A second job on the SAME model then costs its activations
-    // and nothing more; a second job on a DIFFERENT checkpoint — or the same
-    // checkpoint with a different baked LoRA stack — pays for its own weights.
-    // CLAMP TO THE CARD. A commitment larger than the budget can never be
-    // satisfied by anything else, so it wedges the card into strict serial
-    // execution: the holder runs, every peer is refused against a number the
-    // card cannot express, and idle lanes stay idle. Measured on a 2-lane LTX
-    // burrow — one job committed 36.2 GiB of a 31.1 GiB card and the second lane
-    // never received work.
-    //
-    // A job that genuinely needs more than the card has is the runtime's problem
-    // (tiling, eviction, the OOM backstop), not something admission can fix by
-    // reserving memory that does not exist.
-    card.commit_job(pj->id(), std::min(priv + shared, cap), fam, model);
+    if (model.empty()) model = fam;
+    card.commit_job(pj->id(), 0, fam, model);
     return true;
 }
 }  // namespace

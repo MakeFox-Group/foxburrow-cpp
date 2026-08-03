@@ -191,6 +191,37 @@ public:
     std::size_t available_bytes()        const;   // fresh cudaMemGetInfo truth
     std::size_t cached_available_bytes() const;   // scheduler first-pass rank
     std::size_t budget_bytes()           const;   // static ceiling (0 = unset)
+
+    // ---- CO-RESIDENCY ADMISSION: whole-job commitments, per PHYSICAL card ----
+    //
+    // The gap this closes: with parallel_stages > 1 there are N runner lanes on
+    // ONE card, each accepting jobs independently, and every feasibility test
+    // asks only about residency RIGHT NOW. So four lanes could each admit a job
+    // whose peak working sets sum far past the card, because at accept time none
+    // of them had loaded anything yet. The collision then surfaces as an
+    // eviction storm -- each job evicting the others' components mid-flight --
+    // or an allocator OOM, neither of which is a placement decision.
+    //
+    // DagAcceptGate::install_pin documents a soft VRAM reservation ("filled by
+    // the sibling GpuLedger soft-mode integration"); ProvisionalPin has three
+    // members and none of them is one. This is that reservation, made real.
+    //
+    // A commitment is the job's PEAK stage cost, not the sum of its stages: the
+    // stages of one job run sequentially, so its high-water mark is
+    // max(expected_vram_cost) over them. Summing would refuse work that fits.
+    //
+    // Keyed by physical card because that is where the ledger lives -- all split
+    // lanes of a card share one Gpu, so a sibling lane's commitment is visible
+    // here by construction rather than by any cross-lane plumbing.
+    //
+    // Idempotent per job id: re-committing a job already holding a commitment
+    // REPLACES its figure rather than stacking, so a re-admission after a
+    // requeue cannot leak budget.
+    bool        commit_job(const std::string& job, std::size_t bytes);
+    void        release_job(const std::string& job);
+    // Sum of live commitments, optionally excluding one job -- the caller's own,
+    // so a job re-asking about a card it already holds is not charged twice.
+    std::size_t committed_bytes(std::string_view except_job = {}) const;
     // Residency list for this card, warmth-ordered. ≡ the old
     // vram_registry_for(dev)->snapshot(); /vram and the placement scorer both
     // read it.
@@ -452,6 +483,11 @@ public:
 private:
     int                 cuda_index_;                // physical CUDA device ordinal
     std::vector<int>    lane_indices_;              // scheduler slots on this card
+    // Accept-time whole-job commitments (see commit_job). Its own mutex: the
+    // admission path reads it while holding nothing else, and it must not
+    // serialise against the residency lock.
+    mutable std::mutex                             commit_mu_;
+    std::unordered_map<std::string, std::size_t>   commits_;
     std::string         uuid_;
     std::string         name_;
     cudaDeviceProp      props_{};

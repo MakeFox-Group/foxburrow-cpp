@@ -69,6 +69,66 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
         return true;
     }
 };
+
+// CO-RESIDENCY ADMISSION — the check that makes parallel_stages > 1 safe with
+// MORE THAN ONE FAMILY on a card.
+//
+// stage_feasible_at_D above is deliberately STRUCTURAL: "could this card EVER
+// run this stage once idle". That is the right question for cold_infeasible,
+// and it is the reason a busy card still accepts — but it means N lanes on one
+// card each answer it independently, in ignorance of each other. Four lanes
+// therefore admitted four jobs whose PEAKS summed far past the card, because at
+// accept time none had loaded anything yet. What follows is an eviction storm:
+// each job evicts the others' components mid-flight, every one of them reloads,
+// and the card thrashes instead of running.
+//
+// So: charge each accepted job's peak against the PHYSICAL card and refuse to
+// over-commit it. Notes on the shape:
+//
+//   * PEAK, not sum. A job's stages run sequentially, so its high-water mark is
+//     max(expected_vram_cost). Summing would refuse work that fits comfortably.
+//   * PHYSICAL card, not lane. Gpus::lane(i).card() folds every split lane onto
+//     the one Gpu that owns the ledger, so a sibling lane's commitment is
+//     visible with no cross-lane plumbing at all.
+//   * budget_bytes() is the denominator, matching the predicate above -- the
+//     usable ceiling, not this instant's free bytes. Another job's pinned
+//     weights free when it finishes; its COMMITMENT is what actually competes.
+//   * Refusal here is TRANSIENT, never a job failure. The caller leaves the
+//     stage Ready so it re-offers next tick, exactly as a stage that "doesn't
+//     fit yet" already behaves.
+//
+// This is the reservation DagAcceptGate::install_pin has always claimed to make
+// ("VRAMReservation handles are filled by the sibling GpuLedger soft-mode
+// integration") while ProvisionalPin carried no such member and reserved
+// nothing.
+static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lane) {
+    if (!pj || lane < 0) return true;
+    if (!foxburrow::Gpus::initialised()
+        || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count())) return true;
+    auto& card = foxburrow::Gpus::instance().lane(lane).card();
+    if (!card.has_ledger()) return true;
+    const std::size_t cap = card.budget_bytes();
+    if (cap == 0) return true;   // no ceiling configured -> nothing to over-commit
+
+    std::size_t peak = 0;
+    for (const auto& st : foxburrow::WorkQueue::instance().stages_of(pj->id()))
+        if (st) peak = std::max(peak, st->expected_vram_cost(card));
+    if (peak == 0) return true;
+
+    // Exclude our own prior commitment: a job re-admitted onto the card it
+    // already holds must not be charged twice and refused by itself.
+    const std::size_t others = card.committed_bytes(pj->id());
+    if (peak + others > cap) {
+        spdlog::info("[co-residency] defer job {} on cuda:{} — peak {:.1f} GiB + "
+                     "committed {:.1f} GiB > budget {:.1f} GiB ({} other job(s) hold this card)",
+                     pj->id(), card.cuda_index(), peak / 1073741824.0,
+                     others / 1073741824.0, cap / 1073741824.0,
+                     others > 0 ? "some" : "no");
+        return false;
+    }
+    card.commit_job(pj->id(), peak);
+    return true;
+}
 }  // namespace
 
 SchedulerDriver::SchedulerDriver(EventBus& events, foxburrow::StageBus& bus,
@@ -620,6 +680,13 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 const int h = pj->home_gpu();
                 if (h >= 0 && !pj->pin_firmed() && h < static_cast<int>(accept_pins_.size()))
                     accept_pins_[h]--;   // §B2 accepted but never firmed -> undo the accept bump
+                // Co-residency commitment dies with the pin, and for the same
+                // reason the accept bump does: a job that never reached the
+                // active-job hold (its first ready stage was a CPU Prep) would
+                // otherwise hold budget on this card forever.
+                if (h >= 0 && foxburrow::Gpus::initialised()
+                    && h < static_cast<int>(foxburrow::Gpus::instance().lane_count()))
+                    foxburrow::Gpus::instance().lane(h).card().release_job(jid);
                 pj->release_pin();
             }
         }
@@ -661,8 +728,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         if (active_job_[g].empty()) continue;
         auto pj = wq.get_job(active_job_[g]);
         if (!pj || pj->state() == JobState::Done || pj->state() == JobState::Failed
-                || pj->state() == JobState::Cancelled)
+                || pj->state() == JobState::Cancelled) {
+            // Release the co-residency commitment with the active-job hold. A
+            // commitment that outlives its job would shrink the card's
+            // admissible budget permanently -- the same leak class as the
+            // accept_pins_ undo above, and the reason release is driven from the
+            // terminal sweep rather than from any one completion path.
+            if (foxburrow::Gpus::initialised()
+                && g < foxburrow::Gpus::instance().lane_count())
+                foxburrow::Gpus::instance().lane(static_cast<int>(g)).card()
+                    .release_job(active_job_[g]);
             active_job_[g].clear();
+        }
     }
     // Terminal jobs must also leave host limbo, or a job that died while parked
     // would suppress a slot for the life of the process.
@@ -697,6 +774,14 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
                 || pj->state() == JobState::Done) continue;
         if (pj->home_gpu() < 0) {                       // §S.2.2 ACCEPT whole DAG -> one home GPU
             auto dec = accept_gate_->try_accept(pj->id(), /*demotion_D=*/0);
+            if (dec.accepted && !co_resident_admit(pj, dec.home_gpu)) {
+                // Over-committed card: leave the stage Ready and re-offer next
+                // tick. NOT on_stage_failed -- this is "not right now", the same
+                // transient the pooled path already models, and failing the job
+                // would turn a scheduling decision into a user-visible error.
+                prep_pending_.store(true, std::memory_order_release);
+                continue;
+            }
             if (dec.accepted) {
                 pj->set_home_gpu(dec.home_gpu);
                 if (dec.home_gpu >= 0 && dec.home_gpu < static_cast<int>(accept_pins_.size()))

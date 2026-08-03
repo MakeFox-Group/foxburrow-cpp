@@ -508,6 +508,30 @@ bool Gpu::model_pinned(ledger::Token t) const {
     return reg && reg->is_pinned(t);
 }
 
+bool Gpu::commit_job(const std::string& job, std::size_t bytes) {
+    if (job.empty()) return false;
+    std::lock_guard lk(commit_mu_);
+    // ASSIGN, never accumulate. A job that is re-admitted (requeue after an OOM,
+    // or a mobile stage bringing it back to this card) would otherwise stack a
+    // second full commitment on top of its first and permanently shrink the
+    // card's admissible budget for the life of the process.
+    commits_[job] = bytes;
+    return true;
+}
+
+void Gpu::release_job(const std::string& job) {
+    std::lock_guard lk(commit_mu_);
+    commits_.erase(job);
+}
+
+std::size_t Gpu::committed_bytes(std::string_view except_job) const {
+    std::lock_guard lk(commit_mu_);
+    std::size_t n = 0;
+    for (const auto& [id, b] : commits_)
+        if (id != except_job) n += b;
+    return n;
+}
+
 bool Gpu::set_model_bytes(ledger::Token t, std::size_t bytes) {
     auto* reg = ledger();
     return reg && reg->set_bytes(t, bytes);

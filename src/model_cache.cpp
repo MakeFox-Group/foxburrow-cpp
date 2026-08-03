@@ -420,6 +420,34 @@ void ModelCache::init(const CachesConfig& cfg) {
                      pc.forever ? " FOREVER (never evicts)" : "", pc.types.size());
         mc->pools_.push_back(std::move(p));
     }
+
+    // A FAMILY AND ITS BAKES MUST SHARE A POOL.
+    //
+    // A baked SDXL bag's host allocation is owned by masters in TWO ModelTypes:
+    // the bag itself types as "<family>-bakes", while the CLIP/UNet component
+    // masters carved out of it type as "<family>". Deduping is per-pool (a pool
+    // sums DISTINCT allocations across its OWN entries), so splitting those two
+    // types across [cache-N] sections charges the same ~5 GiB twice -- and worse,
+    // evicting the low-priority bake entry then frees roughly NOTHING, because
+    // the component masters in the other pool still hold the slices.
+    //
+    // Refuse at parse rather than silently mis-accounting. Nothing on this fleet
+    // splits them today; this makes it impossible to start a burrow that would.
+    for (const auto& fam : {"sdxl", "sd15", "zimage", "flux2", "anima", "wan", "ltx"}) {
+        const std::string base = fam;
+        const std::string bake = base + "-bakes";
+        auto b = mc->by_type_.find(base);
+        auto k = mc->by_type_.find(bake);
+        if (b == mc->by_type_.end() || k == mc->by_type_.end()) continue;
+        if (b->second != k->second) {
+            throw std::runtime_error(
+                "cache pools: '" + base + "' and '" + bake + "' are in DIFFERENT pools ('" +
+                b->second->id() + "' vs '" + k->second->id() + "'). A baked bag's host "
+                "allocation is shared with the component masters carved from it, and pool "
+                "dedup does not span pools -- split like this the same bytes are charged "
+                "twice and evicting the bake frees nothing. Put both types in one pool.");
+        }
+    }
     holder() = std::move(mc);
 }
 

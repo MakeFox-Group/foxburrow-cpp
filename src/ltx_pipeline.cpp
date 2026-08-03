@@ -541,8 +541,12 @@ LtxTextEncoder& LtxPipeline::load_text() {
                                       : SafetensorsFile::open(ltx_proj_path());
     const auto payload = payload_hash_of(content_tag(gf->path()) + ":ltx_text");
     // Store, not handle — see load_conn().
-    if (text_ && !ltx_text_cache().resident_copy(payload, device_, dtype_).valid())
+    if (const auto warm = ltx_text_cache().resident_copy(payload, device_, dtype_);
+        text_ && warm.valid()) {
+        text_token_ = warm.token();
+    } else if (text_) {
         unload_text();
+    }
     if (!text_) {
         auto loaded = ltx_text_cache().get(
             payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
@@ -628,8 +632,14 @@ LtxConnector& LtxPipeline::load_conn() {
     //
     // Ask the store. resident_copy() never materialises, so this is a lookup on
     // the warm path and a correct reload on the cold one.
-    if (conn_ && !ltx_conn_cache().resident_copy(payload, device_, dtype_).valid())
+    // Token refreshed from the copy, not just residency-checked — see load_tae()
+    // for why a stale token makes pin_hold a no-op.
+    if (const auto warm = ltx_conn_cache().resident_copy(payload, device_, dtype_);
+        conn_ && warm.valid()) {
+        conn_token_ = warm.token();
+    } else if (conn_) {
         unload_conn();
+    }
     if (!conn_) {
         unload_text();
         ltx_ensure_vram(device_, vram_coeff::kLtxConnBytes + vram_coeff::kLtxAudioConnBytes +
@@ -675,7 +685,10 @@ LtxConnector& LtxPipeline::load_audio_conn() {
     const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_aconn");
     // Store, not handle — see load_conn(). This one was evicted in the same
     // sweep as the video connector on job 30890266.
-    if (aconn_ && !ltx_audio_conn_cache().resident_copy(payload, device_, dtype_).valid()) {
+    if (const auto warm = ltx_audio_conn_cache().resident_copy(payload, device_, dtype_);
+        aconn_ && warm.valid()) {
+        aconn_token_ = warm.token();
+    } else if (aconn_) {
         aconn_token_ = ledger::kInvalidToken;
         aconn_ = LtxConnector{nullptr};
     }
@@ -992,8 +1005,12 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
     auto uf = SafetensorsFile::open(g_ltx_dir / kUpsFile);
     const auto payload = payload_hash_of(content_tag(uf->path()) + ":ltx_ups");
     // Store, not handle — see load_conn().
-    if (ups_ && !ltx_ups_cache().resident_copy(payload, device_, dtype_).valid())
+    if (const auto warm = ltx_ups_cache().resident_copy(payload, device_, dtype_);
+        ups_ && warm.valid()) {
+        ups_token_ = warm.token();
+    } else if (ups_) {
         unload_ups();
+    }
     if (!ups_) {
         unload_text(); unload_conn(); unload_dit();
         ltx_ensure_vram(device_, 1200ull * 1024 * 1024, {}, "upsample");
@@ -1032,7 +1049,24 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     const auto payload = payload_hash_of(content_tag(tf->path()) + ":ltx_vae");
     // Store, not handle — see load_conn(). This is the same defect that made a
     // VAE_DECODE complete in 35 ms with no reload on job 30886666.
-    if (tae_ && !ltx_vae_cache().resident_copy(payload, device_, dtype_).valid()) {
+    // ...AND REFRESH THE TOKEN FROM THAT COPY.
+    //
+    // Checking residency but keeping the old token was half a fix. tae_token_ is
+    // what stage_image_encode / stage_vae_decode pin with
+    // (pin_hold(ltx_active({tae_token_}))), and the store can evict and
+    // re-materialise a copy between jobs -- the new copy carries a NEW ledger
+    // token. Reusing the warm handle with the stale token pins something that no
+    // longer identifies the live entry, so the pin protects nothing and the
+    // eviction planner is free to take the copy mid-stage.
+    //
+    // Measured, job 30892616: VAE_ENCODE started 03:22:25.879 and
+    // `EVICT ltx:ltx_tae 'LTX-VAE'` landed 03:22:25.913 -- 34 ms INTO its own
+    // encode, which then "completed" in 142 ms against nothing (a real guide
+    // encode is 5-8 s). Same shape on 30892615.
+    if (const auto warm = ltx_vae_cache().resident_copy(payload, device_, dtype_);
+        tae_ && warm.valid()) {
+        tae_token_ = warm.token();          // authoritative, per re-materialise
+    } else if (tae_) {
         tae_token_ = ledger::kInvalidToken;
         tae_ = LtxVideoVAE{nullptr};
     }

@@ -16,6 +16,7 @@
 #include "foxburrow/vram_ledger.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/s3_dit.hpp"
+#include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/tiled_vae.hpp"
 
@@ -576,6 +577,7 @@ struct ZImagePipeline::Impl {
         // mid-forward, and build_freqs_ writes cached_cos_/cached_sin_ on the
         // module itself. Two lanes forwarding it concurrently is the same race.
         qwen_mu     = loaded.mu;
+        publish_writer_fence(qwen_mu, device);   // peer lanes must wait out this H2D
         qwen_loaded = true;
         return qwen;
     }
@@ -691,6 +693,7 @@ struct ZImagePipeline::Impl {
         dit        = loaded.model;
         tok_dit    = loaded.token;
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
+        publish_writer_fence(dit_mu, device);   // peer lanes must wait out this H2D
         dit_loaded = true;
         return dit;
     }
@@ -902,8 +905,11 @@ torch::Tensor ZImagePipeline::stage_text_encode(const GenerateParams& req) {
     // writes the module (block re-seating, RoPE cos/sin cache), so unlike the
     // LoRA case there is no read-only path to share. Taken AFTER load_qwen() so
     // the admission/eviction work inside it is not done under the lock.
-    std::unique_lock<std::shared_mutex> qwen_lk;
-    if (impl_->qwen_mu) qwen_lk = std::unique_lock<std::shared_mutex>(*impl_->qwen_mu);
+    // Via SharedModuleGuard rather than a bare unique_lock: the mutex orders the
+    // HOST enqueue only, and lanes run on distinct CUDA streams, so releasing it
+    // hands the next lane a module whose kernels are still in flight.
+    SharedModuleGuard qwen_lk(impl_->qwen_mu, device,
+                              SharedModuleGuard::Mode::Exclusive);
     auto text_hidden = qwen->encode_penultimate(input_ids);  // [1, T, 2560]
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);
@@ -1025,8 +1031,8 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
     // A shared_lock would be wrong here: this is not the LoRA case where an
     // identical stack lets two readers proceed. Every streamed forward writes.
     // Uncontended at parallel_stages = 1, which is every card in prod today.
-    std::unique_lock<std::shared_mutex> dit_stream_lk;
-    if (impl_->dit_mu) dit_stream_lk = std::unique_lock<std::shared_mutex>(*impl_->dit_mu);
+    SharedModuleGuard dit_stream_lk(impl_->dit_mu, device,
+                                    SharedModuleGuard::Mode::Exclusive);
     // SHARED-DiT LoRA leak guard: the DiT is now content-shared in zimage_dit_cache()
     // across pipeline instances on this device, and set_streamer_loras mutates the
     // shared module's streamer_.loras in place. Explicitly clear any LoRA set left by a

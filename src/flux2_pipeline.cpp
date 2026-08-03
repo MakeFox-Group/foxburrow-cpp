@@ -17,6 +17,7 @@
 #include "foxburrow/qwen3_encoder.hpp"
 #include "foxburrow/qwen3_tokenizer.hpp"
 #include "foxburrow/safetensors.hpp"
+#include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/state_dict_loader.hpp"
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/vram_ledger.hpp"
@@ -358,6 +359,7 @@ struct Flux2Pipeline::Impl {
         qwen        = loaded.model;
         tok_qwen    = loaded.token;
         qwen_mu     = loaded.mu;   // shared-copy guard for the streamed encode
+        publish_writer_fence(qwen_mu, device);   // peer lanes must wait out this H2D
         qwen_loaded = true;
         return qwen;
     }
@@ -452,6 +454,7 @@ struct Flux2Pipeline::Impl {
         dit        = loaded.model;
         tok_dit    = loaded.token;
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
+        publish_writer_fence(dit_mu, device);   // peer lanes must wait out this H2D
         dit_loaded = true;
         return dit;
     }
@@ -565,8 +568,10 @@ struct Flux2Pipeline::Impl {
         // Exclusive for the streamed encode — this is the MONOLITHIC generate()
         // path, which is just as exposed as the stage path below it and is easy
         // to miss because the two encode the same thing in different places.
-        std::unique_lock<std::shared_mutex> qwen_lk;
-        if (qwen_mu) qwen_lk = std::unique_lock<std::shared_mutex>(*qwen_mu);
+        // Guard, not bare mutex: the mutex orders the host enqueue only, and
+        // lanes run on distinct CUDA streams (see shared_module_guard.hpp).
+        SharedModuleGuard qwen_lk(qwen_mu, device,
+                                  SharedModuleGuard::Mode::Exclusive);
         auto ctx = qwen->encode_concat_layers(input_ids,
             {kQwenLayer1, kQwenLayer2, kQwenLayer3});
 
@@ -698,8 +703,8 @@ torch::Tensor Flux2Pipeline::stage_text_encode(const GenerateParams& req)
         torch::TensorOptions().dtype(torch::kInt64))
         .reshape({1, kMaxLength}).to(device);
     impl_->load_qwen();
-    std::unique_lock<std::shared_mutex> qwen_lk;
-    if (impl_->qwen_mu) qwen_lk = std::unique_lock<std::shared_mutex>(*impl_->qwen_mu);
+    SharedModuleGuard qwen_lk(impl_->qwen_mu, device,
+                              SharedModuleGuard::Mode::Exclusive);
     auto out = impl_->qwen->encode_concat_layers(input_ids,
         {kQwenLayer1, kQwenLayer2, kQwenLayer3});
     // Release the shared Qwen3 handle. The hidden states are already computed,
@@ -778,8 +783,8 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     // onto CPU tensors mid-forward) and drives one member BlockPrefetcher from
     // the forwarding thread, so two lanes on a card must serialise rather than
     // merely be ordered. Uncontended at parallel_stages = 1.
-    std::unique_lock<std::shared_mutex> dit_stream_lk;
-    if (impl_->dit_mu) dit_stream_lk = std::unique_lock<std::shared_mutex>(*impl_->dit_mu);
+    SharedModuleGuard dit_stream_lk(impl_->dit_mu, device,
+                                    SharedModuleGuard::Mode::Exclusive);
     const int Hlat = req.height / kVaeStride;
     const int Wlat = req.width  / kVaeStride;
     const int L_img = Hlat * Wlat;

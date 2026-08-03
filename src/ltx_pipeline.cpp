@@ -544,6 +544,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
     if (const auto warm = ltx_text_cache().resident_copy(payload, device_, dtype_);
         text_ && warm.valid()) {
         text_token_ = warm.token();
+        text_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
     } else if (text_) {
         unload_text();
     }
@@ -637,6 +638,7 @@ LtxConnector& LtxPipeline::load_conn() {
     if (const auto warm = ltx_conn_cache().resident_copy(payload, device_, dtype_);
         conn_ && warm.valid()) {
         conn_token_ = warm.token();
+        conn_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
     } else if (conn_) {
         unload_conn();
     }
@@ -688,6 +690,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
     if (const auto warm = ltx_audio_conn_cache().resident_copy(payload, device_, dtype_);
         aconn_ && warm.valid()) {
         aconn_token_ = warm.token();
+        aconn_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
     } else if (aconn_) {
         aconn_token_ = ledger::kInvalidToken;
         aconn_ = LtxConnector{nullptr};
@@ -1063,9 +1066,20 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     // `EVICT ltx:ltx_tae 'LTX-VAE'` landed 03:22:25.913 -- 34 ms INTO its own
     // encode, which then "completed" in 142 ms against nothing (a real guide
     // encode is 5-8 s). Same shape on 30892615.
+    // THE GUARD MUST BE REFRESHED WITH THE TOKEN, for the same reason.
+    //
+    // tae_mu_ was only assigned inside the LOAD path, so on the warm path a lane
+    // kept whatever mutex it acquired the last time IT loaded the VAE. The
+    // shared-copy guard only serialises lanes if every lane locks the SAME
+    // mutex -- the one living on the current DeviceCopy. After a re-materialise
+    // (or simply for a lane that loaded it earlier) the pointers differ, each
+    // lane locks its own dead mutex, and 587bd2f's serialisation silently does
+    // NOTHING. Job 30893000 decoded with a warm TAE and no LOAD_VAE row at all,
+    // so it ran entirely on this path.
     if (const auto warm = ltx_vae_cache().resident_copy(payload, device_, dtype_);
         tae_ && warm.valid()) {
         tae_token_ = warm.token();          // authoritative, per re-materialise
+        tae_mu_    = warm.mutation_mu_ptr();
     } else if (tae_) {
         tae_token_ = ledger::kInvalidToken;
         tae_ = LtxVideoVAE{nullptr};

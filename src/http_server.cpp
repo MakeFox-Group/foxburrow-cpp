@@ -2098,7 +2098,32 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
                 else sdxl_baked.emplace_back(std::move(stem), c->baked_lora_sig);
             });
     }
-    for (auto& s : sdxl_clean_stems) warm.push_back(std::move(s));
+    // ONE deduped, registry-validated list.
+    //
+    // Two things this has to get right, both learned by looking at the wire:
+    //
+    //  1. DEDUPE ACROSS EVERYTHING. A family contributes several masters under
+    //     one label (DiT + VAE + text encoder; SDXL bag + unet + clip_l/g), so a
+    //     naive append repeated one SDXL stem three times.
+    //  2. ONLY REAL CHECKPOINT STEMS. The bot matches these against checkpoint
+    //     names. LTX registers its components under LITERAL labels ("LTX-DiT",
+    //     "LTX-Gemma3", "LTX-Connector") which are not stems and match nothing --
+    //     advertising them is noise at best. Validating against the registry
+    //     keeps whatever IS a checkpoint and drops the literals.
+    {
+        std::set<std::string> stems(sdxl_clean_stems.begin(), sdxl_clean_stems.end());
+        for (foxburrow::ModelPool* pool : foxburrow::ModelCache::system().pools()) {
+            if (!pool) continue;
+            pool->snapshot_values([&](const std::shared_ptr<foxburrow::ModelBase>& m) {
+                if (!m || m->host_bytes() == 0) return;   // nothing resident to be warm about
+                if (dynamic_cast<foxburrow::SdxlCheckpointModel*>(m.get())) return;  // above
+                const auto& lbl = m->key().ref.label;
+                if (!lbl.empty()) stems.insert(lbl);
+            });
+        }
+        for (const auto& stem : stems)
+            if (dispatcher.registry().find_checkpoint(stem)) warm.push_back(stem);
+    }
     out["warm_models"] = std::move(warm);
     // warm_baked: the matchable descriptor is the RAW human-readable canonical sig
     // ("name:scale|...") the burrow already stores on the variant — no hash on the

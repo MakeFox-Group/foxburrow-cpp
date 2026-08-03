@@ -252,6 +252,27 @@ private:
     // sampling; reset in unload_dit() so a later load of a different payload
     // cannot lock the copy this pipeline no longer holds.
     std::shared_ptr<std::shared_mutex> dit_mu_;
+    // SHARED-COPY GUARDS for the components that are NOT block-streamed.
+    //
+    // ResidencySlot gives per-lane copies only to models reporting streamed(),
+    // which for LTX is the DiT alone. The TAE, both connectors and Gemma
+    // therefore collapse to slot 0 and ONE module serves every lane of the card
+    // -- and their forwards are not pure reads (the LTX VAE is timestep
+    // conditioned; the encoders carry per-call state on the module).
+    //
+    // Measured, prod jobs 30890498/30890519: job A's VAE_DECODE ran 01:52:34.971
+    // for 9310 ms while job B's VAE_ENCODE ran 01:52:35.937 for 8354 ms -- eight
+    // seconds of overlap on one TAE. Every stage in both jobs shows a real
+    // duration (nothing ran against freed storage, unlike 30890266), and the
+    // video was still corrupt.
+    //
+    // Held EXCLUSIVELY across the forward. These are short stages next to
+    // dit_sample, so serialising them costs little; sharing them costs
+    // correctness.
+    std::shared_ptr<std::shared_mutex> tae_mu_;
+    std::shared_ptr<std::shared_mutex> conn_mu_;
+    std::shared_ptr<std::shared_mutex> aconn_mu_;
+    std::shared_ptr<std::shared_mutex> text_mu_;
     // Registry tokens: what makes this residency VISIBLE to the ledger, so it
     // can be evicted for another family and counted against admission.
     ledger::Token text_token_ = ledger::kInvalidToken;

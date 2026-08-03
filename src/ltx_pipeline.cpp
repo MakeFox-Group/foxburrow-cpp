@@ -592,6 +592,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
         // the previous "obviously right" LTX fix was inert for months because it
         // was written without a card that could execute it. Recorded, not guessed.
         text_ = loaded.model;
+        text_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
         text_token_ = loaded.token;
     }
     return text_;
@@ -656,6 +657,7 @@ LtxConnector& LtxPipeline::load_conn() {
                 m = LtxConnector(cfg);
             });
         conn_ = loaded.model;
+        conn_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
         conn_token_ = loaded.token;
     }
     return conn_;
@@ -693,6 +695,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
                 m = LtxConnector(cfg, kLtxAudioDim, /*audio=*/true);
             });
         aconn_ = loaded.model;
+        aconn_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
         aconn_token_ = loaded.token;
     }
     return aconn_;
@@ -1054,6 +1057,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
                 m = LtxVideoVAE();
             });
         tae_ = loaded.model;
+        tae_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
         tae_token_ = loaded.token;
     }
 
@@ -1134,6 +1138,11 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // — it used to travel through a member on the shared per-card module, which
     // two lanes could cross. Scoped so the ~385 MiB stack dies right after the
     // audio head consumes it, exactly as the old member reset did.
+    // EXCLUSIVE across the encode: Gemma is a shared per-card copy (not
+    // streamed, so slot 0 for every lane) and its forward is not a pure read.
+    std::unique_lock<std::shared_mutex> _te_lk;
+    if (text_mu_) _te_lk = std::unique_lock<std::shared_mutex>(*text_mu_);
+
     torch::Tensor v, a;
     {
         auto [ctx, hidden] = te->encode(req.positive_prompt, device_, dtype_);  // [1,T,4096]
@@ -1187,6 +1196,10 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     auto& aconn = load_audio_conn();
     const auto _pin = Gpus::instance().card(device_.index())
                           .pin_hold(ltx_active({conn_token_, aconn_token_}));
+    // EXCLUSIVE across both connector forwards — shared per-card copies.
+    std::unique_lock<std::shared_mutex> _c_lk, _ac_lk;
+    if (conn_mu_)  _c_lk  = std::unique_lock<std::shared_mutex>(*conn_mu_);
+    if (aconn_mu_) _ac_lk = std::unique_lock<std::shared_mutex>(*aconn_mu_);
     v = conn->forward(v);
     a = aconn->forward(a);
     return torch::cat({v, a}, 2).contiguous();
@@ -1276,6 +1289,10 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
         small = lanczos_resize_u8(hwc, geo.blh * LtxVideoVAEImpl::kSpatialScale,
                                        geo.blw * LtxVideoVAEImpl::kSpatialScale);
     auto simg = small.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
+    // EXCLUSIVE across the guide encode. Job 30890519's VAE_ENCODE overlapped
+    // job 30890498's VAE_DECODE by 8 seconds on this one shared TAE.
+    std::unique_lock<std::shared_mutex> _tae_lk;
+    if (tae_mu_) _tae_lk = std::unique_lock<std::shared_mutex>(*tae_mu_);
     auto base = tae->encode(simg.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_))
                     .narrow(1, 0, 1).contiguous();                   // [1,1,128,blh,blw]
 
@@ -1470,6 +1487,12 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
         ltx_active({tae_token_}));
 
+    // EXCLUSIVE across the whole decode, tiled or not. The TAE is a shared
+    // per-card copy and this stage overlapped another job's VAE_ENCODE on it
+    // for 8 seconds (jobs 30890498 / 30890519) while every stage duration
+    // looked perfectly healthy.
+    std::unique_lock<std::shared_mutex> _tae_lk;
+    if (tae_mu_) _tae_lk = std::unique_lock<std::shared_mutex>(*tae_mu_);
 
     // Decode peak scales with (pixel frames x frame area) and is the largest
     // single allocation in the whole job -- 73 frames at 960x544 measured

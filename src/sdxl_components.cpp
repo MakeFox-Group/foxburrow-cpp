@@ -387,7 +387,20 @@ std::shared_ptr<const Checkpoint> load_checkpoint_pooled(
 
     auto master = pool.get_or_produce_gated(
         key, [&](ModelPool::GateRelease release) -> std::shared_ptr<ModelBase> {
-            return std::make_shared<SdxlCheckpointModel>(key, loader(std::move(release)));
+            auto ck = loader(std::move(release));
+            // DROP THE PRE-COMMIT NOW, before the insert charges the real bytes.
+            //
+            // The reservation exists to stop two concurrent cold produces from
+            // both measuring a budget neither has spent. Once THIS produce has
+            // its bytes, its own reservation has done its job -- and holding it
+            // across the insert makes evict_to_fit_ count this checkpoint TWICE
+            // (once as pending_, once as `incoming`), evicting roughly 2x the bag
+            // it needed to. The bake path nests these, which made it 3x.
+            //
+            // Peers' reservations stay in pending_, which is the part that
+            // actually matters.
+            hold = ModelPool::HostReservation{};
+            return std::make_shared<SdxlCheckpointModel>(key, std::move(ck));
         });
     if (!master) return nullptr;
     return static_cast<SdxlCheckpointModel*>(master.get())->checkpoint();

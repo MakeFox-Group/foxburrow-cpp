@@ -228,12 +228,25 @@ struct DefaultsConfig {
     // you hit OOM during a forward pass.
     int cudnn_workspace_mib   = 256;
     // Safety margin held out of the deterministic VRAM ledger budget per GPU
-    // (budget = total − CUDA context − this). Default 0: the ledger now reads
-    // framework-tracked allocator bytes directly + NVML per-process truth +
-    // OOM observer for the irreducible remainder, so guessing at a static
-    // fragmentation pad is no longer load-bearing. Raise only when debugging
-    // a specific fragmentation issue on a particular card.
-    int vram_safety_margin_mib = 0;
+    // (budget = card_total − this).
+    //
+    // DEFAULT 256, not 0 -- and the zero was not a neutral choice. The budget
+    // rewrite made the formula `card_total − safety`, so safety=0 means
+    // budget == card_total and `setMemoryFraction(budget/total)` == 1.0, which
+    // is the CUDA default: NO FENCE AT ALL. The fence is armed exactly once and
+    // never re-armed, so it can never tighten later either. The startup line
+    // still says "memory fence armed", which is how this stayed invisible.
+    //
+    // The pre-rewrite build anchored to free_post (post-context driver-free) and
+    // got a real fraction of ~0.94-0.97. Measured off-pool on this fleet is
+    // 259-423 MiB, so 256 MiB restores a fence that is meaningful without being
+    // punitive: ~0.992 on a 32 GiB card, ~0.978 on a 12 GiB one.
+    //
+    // Admission is still the primary defence (it re-polls physical truth); this
+    // is the backstop that makes an allocator OOM mean "genuinely full" rather
+    // than "the driver got there first". Plan §Budget: "safety needs a real
+    // default".
+    int vram_safety_margin_mib = 256;
     // Startup VRAM pre-warm. Before the budget anchor is measured, run a tiny
     // mm + conv2d per device so the one-time, off-pool cuBLAS/cuDNN HANDLE
     // scratch (which a direct cudaMalloc inside the library reserves, invisible

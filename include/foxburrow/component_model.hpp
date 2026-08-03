@@ -256,6 +256,8 @@ protected:
         // here is what keeps the pointee alive for the loader's lifetime.
         const std::shared_ptr<const Weights> master_pin = this->master();
         const bool restored = builder_ && master_pin;
+        // Pure H2D time for the restore path, fed to the bandwidth ledger below.
+        double restore_ms = 0.0;
         if (restored) {
             // OBSERVABILITY, and it is load-bearing rather than decorative. A
             // restore does NOT run the family's loader, so it emits none of the
@@ -267,12 +269,27 @@ protected:
             const auto t0 = std::chrono::steady_clock::now();
             builder_(*model, device, dtype_);
             restore_module_from_host(**model, *master_pin, device, dtype_);
+            // CURRENT STREAM, NOT THE DEVICE.
+            //
+            // torch::cuda::synchronize(index) waits for EVERY stream on the
+            // card. With parallel_stages > 1 that means this lane blocks on its
+            // peers' in-flight work — and the restore that most often happens
+            // mid-job is the VAE, pulled back for the decode while another lane
+            // is 26 s into a denoise. Measured: the LTX VAE reported
+            // "1384.9 MiB H2D in 4244 ms" (0.32 GiB/s) against 3075.7 MiB in
+            // 603 ms (4.98 GiB/s) for a connector restored while the card was
+            // quiet. Same link, same code — the 15x gap was peer waiting, not
+            // bandwidth, and the log line blamed the transfer for it.
+            //
+            // All this has to guarantee is that THIS lane's copies have landed
+            // before it uses the module, which is exactly a current-stream sync.
             if (device.is_cuda()) {
                 c10::cuda::CUDAGuard guard(device);
-                torch::cuda::synchronize(device.index());
+                at::cuda::getCurrentCUDAStream(device.index()).synchronize();
             }
             const double ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t0).count();
+            restore_ms = ms;
             spdlog::info("component-model: {} '{}' HOST-MASTER RESTORE on {} — "
                          "{:.1f} MiB H2D in {:.0f} ms (no disk read, no re-parse, "
                          "no re-convert)",
@@ -282,9 +299,13 @@ protected:
             auto gate_token = model_loader_gate().acquire();
             loader(*model, device, dtype_, master_pin);
         }
+        // Same again for the cold-load path: this lane's uploads must be visible
+        // before the capture below reads them back, but a peer lane's denoise is
+        // none of our business. A device-wide sync here made every cold load on
+        // a busy card wait out whatever else the card was doing.
         if (device.is_cuda()) {
             c10::cuda::CUDAGuard guard(device);
-            torch::cuda::synchronize(device.index());
+            at::cuda::getCurrentCUDAStream(device.index()).synchronize();
         }
         // PHASE A, done as a CAPTURE of what the family's own loader produced
         // rather than as a second file reader -- so the master cannot disagree
@@ -348,11 +369,22 @@ protected:
             measured = *min_bytes;
         }
 
-        // §7.6.4 bandwidth-ledger feed — the H2D load is a real upstream-PCIe
-        // sample, identical to the UNet / VAE feeds. Fed under the broker lock.
-        if (device.is_cuda() && measured > 0) {
-            const double load_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - t0).count();
+        // §7.6.4 bandwidth-ledger feed — RESTORE PATH ONLY.
+        //
+        // This sampled `measured / (now - t0)` where t0 is set at the TOP of
+        // materialise, so the denominator included the loader-gate wait, the
+        // multi-GiB host-master build (a disk read + parse + convert) and the
+        // family loader. Dividing device bytes by that is end-to-end
+        // materialisation throughput, not link bandwidth, and it under-reported
+        // by ~3x: the broker saw 1.5-1.9 GB/s on a Gen3 x16 link whose real
+        // measured H2D is ~4.9 GiB/s. Everything that prices a reload off the
+        // broker was reading a number three times too pessimistic.
+        //
+        // A restore IS a pure RAM->VRAM copy, so it is the only path here that
+        // measures the link honestly. Cold loads are disk-bound and are no
+        // longer sampled at all — a wrong number is worse than none.
+        if (device.is_cuda() && measured > 0 && restored) {
+            const double load_ms = restore_ms;
             if (load_ms > 0.5) {   // ignore sub-ms loads (timer noise dominates)
                 const int sw = PcieTopology::instance().switch_of(device.index());
                 broker_instance().add_switch_sample(

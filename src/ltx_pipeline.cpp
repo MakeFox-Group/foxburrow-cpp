@@ -536,7 +536,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
         auto loaded = ltx_text_cache().get(
             payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
             /*evict_priority=*/1.0, gf,
-            [gf, pf](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [gf, pf](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
                 // Cold disk read + H2D of the Gemma text encoder — its own timed
                 // LOAD_TEXT_ENCODER row, named by the actual file so the queue log
                 // shows which encoder (nvfp4 vs fp8) this job used.
@@ -606,7 +606,7 @@ LtxConnector& LtxPipeline::load_conn() {
             // Lowest retention of the four: 1.9 GiB that runs ONCE per job, so
             // it is the cheapest thing on the card to give up.
             /*evict_priority=*/0.25, df,
-            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
                 ComponentLoadScope _ls(StageKind::LOAD_CONNECTOR, "LTX-Connector");
                 m = LtxConnector(LtxDiTImpl::config_from(*df));
                 m->load(*df, dev, dt);
@@ -642,7 +642,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
         auto loaded = ltx_audio_conn_cache().get(
             payload, device_, dtype_, "ltx_audio_connector", "LTX-AudioConnector",
             /*evict_priority=*/0.25, df,
-            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
                 ComponentLoadScope _ls(StageKind::LOAD_CONNECTOR, "LTX-AudioConnector");
                 m = LtxConnector(LtxDiTImpl::config_from(*df), kLtxAudioDim, /*audio=*/true);
                 m->load(*df, dev, dt);
@@ -896,7 +896,7 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
         auto loaded = ltx_ups_cache().get(
             payload, device_, dtype_, "ltx_ups", "LTX-Upsampler",
             /*evict_priority=*/0.3, uf,
-            [uf](LtxLatentUpsampler& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [uf](LtxLatentUpsampler& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
                 m = LtxLatentUpsampler();
                 m->load(*uf, dev, dt);
             },
@@ -931,7 +931,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
         auto loaded = ltx_vae_cache().get(
             payload, device_, dtype_, "ltx_tae", "LTX-VAE",
             /*evict_priority=*/0.5, tf,
-            [tf](LtxVideoVAE& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [tf](LtxVideoVAE& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
                 // Cold VAE disk read + H2D — its own LOAD_VAE row named by the file.
                 ComponentLoadScope _ls(StageKind::LOAD_VAE,
                                        tf->path().filename().string());
@@ -975,6 +975,23 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // the DiT name the stage's ModelRef label carries for scheduling identity.
     set_stage_model(ltx_gemma_path().filename().string());
     auto& te = load_text();
+    // PIN THIS STAGE'S COMPONENTS FOR THE WHOLE STAGE.
+    //
+    // The reserve only runs on the LOAD path (inside `if (!x_)`), so a component
+    // that is already warm was pinned by NOTHING for the entire stage that uses
+    // it. With SDXL sharing the card, an SDXL admission would evict a warm LTX
+    // component MID-STAGE and the stage kept running against freed storage --
+    // no error, just corrupt output.
+    //
+    // Measured on prod job 30886666: `EVICT ltx:ltx_tae 'LTX-VAE'` at 23:29:06.497,
+    // then VAE_DECODE at 23:29:11.747 completing in 35 ms with NO reload (a real
+    // decode of that clip took 863 ms). It "decoded" against a dropped module.
+    //
+    // pin_hold is refcounted and released by the destructor, so this is a scope,
+    // not a leak. Invalid tokens are skipped by pin_hold itself.
+    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+        ltx_active({text_token_}));
+
     // The hidden stack is threaded EXPLICITLY from encode() into encode_audio()
     // — it used to travel through a member on the shared per-card module, which
     // two lanes could cross. Scoped so the ~385 MiB stack dies right after the
@@ -1025,8 +1042,15 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     auto packed = ctx.to(device_);
     auto v = packed.narrow(2, 0, LtxTextEncoderImpl::kContextDim).contiguous();
     auto a = packed.narrow(2, LtxTextEncoderImpl::kContextDim, kLtxAudioDim).contiguous();
-    v = load_conn()->forward(v);
-    a = load_audio_conn()->forward(a);
+    // Resolve BOTH connectors first, then pin, then forward. The pin has to
+    // cover the forwards -- taking it afterwards protects nothing, which is
+    // exactly the mistake this stage already made by having no pin at all.
+    auto& conn  = load_conn();
+    auto& aconn = load_audio_conn();
+    const auto _pin = Gpus::instance().card(device_.index())
+                          .pin_hold(ltx_active({conn_token_, aconn_token_}));
+    v = conn->forward(v);
+    a = aconn->forward(a);
     return torch::cat({v, a}, 2).contiguous();
 }
 
@@ -1134,6 +1158,16 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     // Single pass at the target resolution.
     {
         auto& dit = load_dit(req);
+        // PIN THE DiT FOR THE WHOLE SAMPLING BLOCK.
+        //
+        // ltx_ensure_vram returns VOID -- it influences which entry the reserve
+        // picks as a victim, and then holds nothing. So even after the active
+        // set was corrected, the DiT was unprotected for the entire sample once
+        // the reserve returned. That is the second half of the same defect: the
+        // first half was an empty active set, this half is that there was never
+        // a pin window at all.
+        const auto _pin = Gpus::instance().card(device_.index())
+                              .pin_hold(ltx_active({dit_token_}));
         // EXCLUSIVE for the whole sampling block, covering both forward() and
         // forward_av_graphed(). Taken AFTER load_dit so its eviction and
         // ltx_ensure_vram work is not serialised under the lock.
@@ -1261,6 +1295,23 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // Name this VAE_DECODE row after the VAE file (not the DiT label).
     set_stage_model(ltx_vae_path().filename().string());
     auto z = latent.to(device_);
+    // PIN THIS STAGE'S COMPONENTS FOR THE WHOLE STAGE.
+    //
+    // The reserve only runs on the LOAD path (inside `if (!x_)`), so a component
+    // that is already warm was pinned by NOTHING for the entire stage that uses
+    // it. With SDXL sharing the card, an SDXL admission would evict a warm LTX
+    // component MID-STAGE and the stage kept running against freed storage --
+    // no error, just corrupt output.
+    //
+    // Measured on prod job 30886666: `EVICT ltx:ltx_tae 'LTX-VAE'` at 23:29:06.497,
+    // then VAE_DECODE at 23:29:11.747 completing in 35 ms with NO reload (a real
+    // decode of that clip took 863 ms). It "decoded" against a dropped module.
+    //
+    // pin_hold is refcounted and released by the destructor, so this is a scope,
+    // not a leak. Invalid tokens are skipped by pin_hold itself.
+    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+        ltx_active({tae_token_}));
+
 
     // Decode peak scales with (pixel frames x frame area) and is the largest
     // single allocation in the whole job -- 73 frames at 960x544 measured

@@ -1145,6 +1145,26 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);      // [3,H,W]
 
     auto& tae = load_tae();
+    // PIN THE TAE FOR THIS STAGE. This is the FIFTH LTX stage and it was missed by
+    // the pass that added the other four -- whose commit message asserted "every
+    // LTX stage now holds a real pin_hold" and enumerated text_encode, connect,
+    // dit_sample and vae_decode. This one is on the I2V path, and video is ALWAYS
+    // i2v, so the stage the claim missed is the one every video job runs.
+    //
+    // load_tae() protects nothing here: its ltx_ensure_vram sits inside `if (!tae_)`
+    // (so a warm TAE reserves nothing) and its evict_for(..., {tae_token_}) block is
+    // gated on activation_bytes != 0, which this caller does not pass. The outer
+    // set_stage_keep is a planner HINT, not a pin (pipeline.hpp) -- it biases victim
+    // choice and holds no refcount.
+    //
+    // Failure mode is the silent one: an SDXL admission drops the TAE between
+    // load_tae() and tae->encode(), the encode runs against freed storage, and the
+    // job returns a corrupt guide latent that the sampler then propagates into every
+    // frame. No error, no crash -- just noise. Wan's identically-shaped stage has
+    // held this pin all along.
+    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+        ltx_active({tae_token_}));
+
     // Only the HALF-RES guide is produced. A full-resolution encode used to be packed
     // alongside it for "the refinement pass", but nothing ever consumed it: the sampler
     // unpacked it into g_full and then only ever applied g_base. That made every i2v job

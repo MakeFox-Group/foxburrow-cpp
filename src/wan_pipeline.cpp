@@ -688,7 +688,7 @@ WanVAE& WanPipeline::load_vae() {
             payload, impl_->device, torch::kBFloat16, "wan_vae",
             stage_model_or("Wan-VAE"), /*evict_priority=*/1.0,
             impl_->bundle.vae,
-            [src = impl_->bundle.vae](WanVAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+            [src = impl_->bundle.vae](WanVAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = WanVAE();
                 ComponentLoadScope load_scope(StageKind::LOAD_VAE,
                                               stage_model_or("Wan-VAE"));

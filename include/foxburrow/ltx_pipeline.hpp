@@ -293,17 +293,41 @@ private:
     // busy and only the host-side handoff is ordered. A blocking sync here would
     // stall the whole lane on every shared-component stage.
     struct SharedModuleGuard {
+        // Exclusive = one holder, for forwards that MUTATE the module (block
+        // streaming, CUDA-graph capture) and for the load/restore that writes
+        // its weights. Shared = many concurrent holders, for forwards that only
+        // READ the weights.
+        //
+        // The distinction exists because gating the guard off entirely for
+        // stateless forwards -- which is what "the DiT forward is pure now, it
+        // needs no lock" concluded -- threw away the CUDA event fence along with
+        // the mutual exclusion, and the fence is needed by BOTH modes.
+        //
+        // Lanes draw distinct streams (lane.cpp: getStreamFromPool) and every
+        // stage runs under CUDAStreamGuard(lane_.stream()) (gpu_runner.cpp). So
+        // lane 0 restoring a shared component enqueues its H2D on lane 0's
+        // stream while lane 1 reads those same weights on lane 1's stream, with
+        // nothing ordering the read behind the write. ltx_record_module_stream
+        // does NOT close this: recordStream keeps the allocator from REUSING
+        // freed storage early, it does not make one stream wait for another.
+        //
+        // The result is a torn read of partially-copied weights: finite, roughly
+        // the right magnitude, and completely wrong -- which is why the stage
+        // fingerprints stayed in-band while the video came out corrupt.
+        enum class Mode { Exclusive, Shared };
         SharedModuleGuard() = default;
         SharedModuleGuard(const std::shared_ptr<std::shared_mutex>& mu,
-                          torch::Device dev);
+                          torch::Device dev, Mode mode = Mode::Exclusive);
         ~SharedModuleGuard();
         SharedModuleGuard(SharedModuleGuard&&) = delete;
         SharedModuleGuard& operator=(SharedModuleGuard&&) = delete;
     private:
-        std::unique_lock<std::shared_mutex> lk_;
+        std::unique_lock<std::shared_mutex> wlk_;
+        std::shared_lock<std::shared_mutex> rlk_;
         torch::Device dev_{torch::kCPU};
         void* key_   = nullptr;   // the guarded mutex, identifying the module
         bool  armed_ = false;
+        Mode  mode_  = Mode::Exclusive;
     };
 
     // SHARED-COPY GUARDS for the components that are NOT block-streamed.

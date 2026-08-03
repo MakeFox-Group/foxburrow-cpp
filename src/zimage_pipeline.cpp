@@ -711,7 +711,7 @@ struct ZImagePipeline::Impl {
             payload, device, c10::kFloat, "vae",
             stage_model_or("Z-Image VAE"), /*evict_priority=*/1.0,
             bundle.vae,   // src_pin (type-erased; lifetime only)
-            [src = bundle.vae](FluxAutoencoderKL& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+            [src = bundle.vae](FluxAutoencoderKL& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = FluxAutoencoderKL();
                 // No prefix — Flux VAE keys are bare `decoder.*` etc.
                 auto mapper = [](const std::string& name)

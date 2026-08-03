@@ -486,7 +486,7 @@ Qwen3Model& AnimaPipeline::load_qwen() {
             payload, impl_->device, impl_->dtype, "qwen3",
             stage_model_or("Anima-Qwen3"), /*evict_priority=*/1.0,
             impl_->bundle.text_encoder,   // src_pin (type-erased; lifetime only)
-            [src = impl_->bundle.text_encoder](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+            [src = impl_->bundle.text_encoder](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = anima_qwen3_structure();
                 // LOAD_TEXT_ENCODER queue_stages row: the Qwen3 disk-read + H2D (cold miss only).
                 ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER, stage_model_or("Anima-Qwen3"));
@@ -598,7 +598,7 @@ AnimaDiT& AnimaPipeline::load_dit(
         // type priority; it moves here with the master.
         /*evict_priority=*/lora_sig.empty() ? 1.0 : 0.10,
         impl_->bundle.primary,   // src_pin
-        [src = impl_->bundle.primary, loras, lora_named](AnimaDiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+        [src = impl_->bundle.primary, loras, lora_named](AnimaDiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
             m = AnimaDiT();
 
             {   // LOAD_DIT queue_stages row: the DiT disk-read + H2D (only on a cold cache miss).

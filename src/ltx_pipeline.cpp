@@ -565,10 +565,24 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
 // holder blocks its own stream on it before running. Keyed by the guard object
 // so a module with no guard (single-lane, or a component that never got one)
 // costs nothing.
+//
+// Two kinds of completion are tracked per module, because readers and writers
+// do not need to order against the same thing:
+//
+//   writer_ev  -- the last EXCLUSIVE holder (a load/restore, or a mutating
+//                 forward). EVERY subsequent holder, reader or writer, must
+//                 block on it: that is the fence that was missing.
+//   reader_evs -- every SHARED holder still potentially in flight. Only the
+//                 next writer waits on these, so concurrent readers never
+//                 serialise against each other. Drained once consumed.
 namespace {
 std::mutex& shared_ev_mu() { static std::mutex m; return m; }
-std::unordered_map<void*, std::shared_ptr<c10::cuda::CUDAEvent>>& shared_ev_map() {
-    static std::unordered_map<void*, std::shared_ptr<c10::cuda::CUDAEvent>> m;
+struct SharedModuleEvents {
+    std::shared_ptr<c10::cuda::CUDAEvent> writer_ev;
+    std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> reader_evs;
+};
+std::unordered_map<void*, SharedModuleEvents>& shared_ev_map() {
+    static std::unordered_map<void*, SharedModuleEvents> m;
     return m;
 }
 }  // namespace
@@ -650,25 +664,35 @@ void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
 }
 
 LtxPipeline::SharedModuleGuard::SharedModuleGuard(
-        const std::shared_ptr<std::shared_mutex>& mu, torch::Device dev)
-    : dev_(dev)
+        const std::shared_ptr<std::shared_mutex>& mu, torch::Device dev, Mode mode)
+    : dev_(dev), mode_(mode)
 {
     if (!mu) return;                       // no guard for this component
-    lk_ = std::unique_lock<std::shared_mutex>(*mu);
+    if (mode_ == Mode::Exclusive) wlk_ = std::unique_lock<std::shared_mutex>(*mu);
+    else                          rlk_ = std::shared_lock<std::shared_mutex>(*mu);
     armed_ = true;
     key_ = mu.get();
     if (!dev_.is_cuda()) return;
-    // Wait for the PREVIOUS holder's kernels before touching the module.
-    std::shared_ptr<c10::cuda::CUDAEvent> prev;
+    // Collect what WE have to wait for. A reader waits for the last writer only
+    // — two readers cannot corrupt each other. A writer additionally waits for
+    // every reader still in flight, since it is about to overwrite or free the
+    // storage they are reading.
+    std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> wait_on;
     {
         std::lock_guard lk(shared_ev_mu());
         auto it = shared_ev_map().find(key_);
-        if (it != shared_ev_map().end()) prev = it->second;
+        if (it != shared_ev_map().end()) {
+            if (it->second.writer_ev) wait_on.push_back(it->second.writer_ev);
+            if (mode_ == Mode::Exclusive) {
+                for (auto& e : it->second.reader_evs) wait_on.push_back(e);
+                it->second.reader_evs.clear();   // consumed by this fence
+            }
+        }
     }
-    if (prev) {
-        c10::cuda::CUDAGuard g(dev_);
-        prev->block(c10::cuda::getCurrentCUDAStream(dev_.index()));
-    }
+    if (wait_on.empty()) return;
+    c10::cuda::CUDAGuard g(dev_);
+    auto s = c10::cuda::getCurrentCUDAStream(dev_.index());
+    for (auto& e : wait_on) e->block(s);
 }
 
 LtxPipeline::SharedModuleGuard::~SharedModuleGuard() {
@@ -682,8 +706,42 @@ LtxPipeline::SharedModuleGuard::~SharedModuleGuard() {
             ev->record(c10::cuda::getCurrentCUDAStream(dev_.index()));
         }
         std::lock_guard lk(shared_ev_mu());
-        shared_ev_map()[key_] = std::move(ev);
+        auto& slot = shared_ev_map()[key_];
+        if (mode_ == Mode::Exclusive) {
+            // A completed write supersedes every reader that preceded it: they
+            // were already waited on when this guard was acquired.
+            slot.writer_ev = std::move(ev);
+            slot.reader_evs.clear();
+        } else {
+            slot.reader_evs.push_back(std::move(ev));
+        }
     }
+}
+
+// PUBLISH THE FENCE FOR A FRESHLY LOADED / RESTORED SHARED MODULE.
+//
+// A load enqueues its H2D copies on the LOADING lane's stream. That lane's own
+// forward is ordered behind them intrinsically, so the hazard is invisible
+// single-lane -- but a peer lane reading the same cached module runs on a
+// different stream and has nothing to wait for unless the load leaves an event
+// behind. Recording one here is what gives SharedModuleGuard's readers
+// something to block on; without it a Shared acquire finds an empty slot and
+// proceeds straight into weights that are still being copied.
+//
+// Called at the post-load sites only. A warm resident_copy() hit needs no fence:
+// whatever wrote that copy already published one.
+static void ltx_publish_writer_fence(const std::shared_ptr<std::shared_mutex>& mu,
+                                     torch::Device dev) {
+    if (!mu || !dev.is_cuda()) return;
+    auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
+    {
+        c10::cuda::CUDAGuard g(dev);
+        ev->record(c10::cuda::getCurrentCUDAStream(dev.index()));
+    }
+    std::lock_guard lk(shared_ev_mu());
+    auto& slot = shared_ev_map()[mu.get()];
+    slot.writer_ev = std::move(ev);
+    slot.reader_evs.clear();   // readers of the PREVIOUS copy are irrelevant now
 }
 
 LtxTextEncoder& LtxPipeline::load_text() {
@@ -753,6 +811,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
         // was written without a card that could execute it. Recorded, not guessed.
         text_ = loaded.model;
         text_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
+        ltx_publish_writer_fence(text_mu_, device_);
         text_token_ = loaded.token;
     }
     return text_;
@@ -825,6 +884,7 @@ LtxConnector& LtxPipeline::load_conn() {
             });
         conn_ = loaded.model;
         conn_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
+        ltx_publish_writer_fence(conn_mu_, device_);
         conn_token_ = loaded.token;
     }
     return conn_;
@@ -867,6 +927,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
             });
         aconn_ = loaded.model;
         aconn_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
+        ltx_publish_writer_fence(aconn_mu_, device_);
         aconn_token_ = loaded.token;
     }
     return aconn_;
@@ -1222,6 +1283,10 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // concurrently corrupt each other's weights — this family simply never
         // captured the guard the store hands out.
         dit_mu_ = loaded.mu;
+        // ~10 GiB of H2D just went onto THIS lane's stream. Leave the event a
+        // peer lane's shared read has to wait for, or it samples through weights
+        // that are still landing.
+        ltx_publish_writer_fence(dit_mu_, device_);
         dit_lora_key_ = key;
     }
     return dit_;
@@ -1336,6 +1401,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
             });
         tae_ = loaded.model;
         tae_mu_ = loaded.mu;   // shared-copy guard (see ltx_pipeline.hpp)
+        ltx_publish_writer_fence(tae_mu_, device_);
         tae_token_ = loaded.token;
     }
 
@@ -1655,11 +1721,18 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // Neither is active on a card that holds the DiT resident with graphs
         // off, which is the configuration this is tuned for; when either IS
         // active the guard orders both the host enqueue and the GPU work.
+        // ...but "safe to read concurrently" is NOT "safe to read unguarded".
+        // Taking no guard at all also skipped the CUDA event fence, so a lane
+        // could read weights another lane's restore was still copying in on a
+        // different stream. The SHARED mode keeps N lanes sampling at once out
+        // of one copy while still ordering every one of them behind the last
+        // write to it.
         const bool dit_needs_exclusive =
             dit->config().stream_blocks || ltx_cuda_graph_enabled();
-        std::optional<SharedModuleGuard> dit_stream_lk;
-        if (dit_needs_exclusive) dit_stream_lk.emplace(dit_mu_, device_);
-        ltx_record_module_stream(*dit, device_);
+        SharedModuleGuard dit_stream_lk(
+            dit_mu_, device_,
+            dit_needs_exclusive ? SharedModuleGuard::Mode::Exclusive
+                                : SharedModuleGuard::Mode::Shared);
         ltx_record_module_stream(*dit, device_);
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they

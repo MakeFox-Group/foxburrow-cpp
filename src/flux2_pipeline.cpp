@@ -473,7 +473,7 @@ struct Flux2Pipeline::Impl {
             payload, device, torch::kFloat32, "vae",
             stage_model_or("Flux2 VAE"), /*evict_priority=*/1.0,
             bundle.vae,   // src_pin (type-erased; lifetime only)
-            [src = bundle.vae](Flux2VAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
+            [src = bundle.vae](Flux2VAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = Flux2VAE();
                 m->to(dev);
                 auto stats = load_state_dict_with_prefix(

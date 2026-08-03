@@ -201,7 +201,6 @@ protected:
         // Bind the source to THIS card's copy before the load, so it cannot be
         // released between here and publication.
         retain_pin_for_(g.cuda_index(), lp.pin);
-        const auto t0 = std::chrono::steady_clock::now();
         const auto before = allocated_bytes_on(device);
         // DISK-LOADER GATE. `loader` is the multi-GiB read off the mmap, and this
         // is the path EVERY non-SDXL family materialises through — Z-Image,

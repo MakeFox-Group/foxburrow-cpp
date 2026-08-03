@@ -328,9 +328,19 @@ protected:
         // bytes() stays the honest resident working set while total_weight_bytes()
         // can still answer "could this card ever hold it outright". A family that
         // passes 0 (the default) keeps Form::Full and today's behaviour exactly.
+        // FORM FOLLOWS THE MEASUREMENT, not merely "a total was supplied".
+        //
+        // The LTX DiT runs EITHER block-streamed or fully resident, decided per
+        // job (cfg.stream_blocks = !resident), from ONE registration that passes
+        // one stream total. Keying the form off `stream_total_bytes_ != 0` would
+        // therefore label a fully-resident DiT Streamed, and Streamed asserts
+        // "bytes() is a working set, the rest is elsewhere" -- false for a copy
+        // that holds every block. Comparing against what was actually measured
+        // gets both cases right from the same declaration.
+        const bool is_streamed = stream_total_bytes_ > measured;
         DeviceCopy copy(model, measured,
-                        stream_total_bytes_ ? DeviceCopy::Form::Streamed
-                                            : DeviceCopy::Form::Full,
+                        is_streamed ? DeviceCopy::Form::Streamed
+                                    : DeviceCopy::Form::Full,
                         stream_total_bytes_);
         if (g.has_ledger()) {
             ledger::Entry re;

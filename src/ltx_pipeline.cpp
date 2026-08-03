@@ -868,7 +868,24 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 }
             },
             /*family=*/"ltx", resident_floor,
-            /*builder=*/{}, /*finish=*/{}, /*stream_total_bytes=*/0,
+            // STREAM TOTAL, MEASURED FROM THE FILE. This is the one component in
+            // the tree that actually block-streams (set_stream_host above, and
+            // cfg.stream_blocks in the sampler) and it was declaring 0 -- so its
+            // DeviceCopy came out Form::Full and total_weight_bytes() collapsed to
+            // the resident working set. That is the plan's LTX-declares-25-GiB
+            // failure inverted: instead of a streamed DiT claiming its full size
+            // and making every card look infeasible, it claimed only its window
+            // and nothing could answer "could this card hold it outright".
+            //
+            // Whole file (empty prefix) because this file holds only the DiT --
+            // the same fact the host_fn below relies on. Measured, never guessed.
+            //
+            // Wan's DiT and umT5 and LTX's Gemma legitimately pass 0: all three
+            // are FULL resident loads (wan_dit.hpp: "Wan does a full resident load
+            // rather than block-streaming"), so for them bytes() already IS the
+            // total and Form::Full is the honest answer.
+            /*builder=*/{}, /*finish=*/{},
+            /*stream_total_bytes=*/df->sum_bytes_with_prefix(""),
             // HOST MASTER at FILE dtype: the DiT is packed NVFP4 and load_block
             // dequants on the GPU, so the master must keep it packed. Whole file
             // (empty prefix) -- it holds only the DiT.

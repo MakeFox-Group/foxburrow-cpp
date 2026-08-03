@@ -77,6 +77,31 @@ void register_builtin_families(FamilyRegistry& r) {
             const std::size_t gemma = gc.fp4_tensorcores
                 ? vram_coeff::kLtxGemmaBytesNvfp4
                 : vram_coeff::kLtxGemmaBytesNvfp4OnAda;
+            // THE DiT FIGURE MUST MATCH WHAT THIS CARD WILL ACTUALLY HOLD.
+            //
+            // This returned kLtxDitBytes — the 1 GiB BLOCK-STREAMING working set
+            // — on every card. But load_dit prefers a RESIDENT load and only
+            // streams when the blocks do not fit, so on a 32 GiB card the truth
+            // is ~10 GiB, and the connectors and TAE sit alongside it.
+            //
+            // Admission charges a family's working set from this, so LTX was
+            // costed at ~9.9 GiB while genuinely occupying ~24 GiB (Gemma 8.7 +
+            // DiT 9.8 + connectors 3.75 + TAE 1.4). The gate then cheerfully
+            // admitted three SDXL lanes alongside a video job and the card
+            // thrashed: 2542 allocator-OOM retries, a 73 s dit_sample and a 62 s
+            // sdxl_denoise_base, with ~17 GiB trapped in fragmented segments.
+            //
+            // Same card-aware rule as LtxDitSampleStage::expected_vram_cost, and
+            // the connectors + TAE are counted because they stay resident across
+            // the job rather than being torn down between stages. A card too
+            // small for a resident DiT still gets the streaming figure, which is
+            // the case the original under-declaration existed to protect.
+            const std::size_t resident_set = gemma
+                                           + vram_coeff::kLtxDitResidentBytes
+                                           + vram_coeff::kLtxConnBytes
+                                           + vram_coeff::kLtxAudioConnBytes
+                                           + vram_coeff::kLtxTaeBytes;
+            if (gc.vram_bytes == 0 || resident_set <= gc.vram_bytes) return resident_set;
             return gemma + vram_coeff::kLtxDitBytes;
         }});
 

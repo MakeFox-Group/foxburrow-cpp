@@ -2290,7 +2290,17 @@ std::size_t Dispatcher::total_for_kind(std::string_view kind) const {
 std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
     if (cap.empty()) return 0;
     const char* defining = family_defining_stage(cap);
-    std::size_t n = 0;
+    // COUNT PER CARD, then apply that card's per-type cap.
+    //
+    // This counted capable LANES and returned the raw total, so a card with
+    // parallel_stages=4 advertised FOUR ltx slots even under
+    // `max_parallel = ltx:1`. The bot believed it and kept assigning video the
+    // burrow would only refuse at accept — wasted round-trips, and jobs that
+    // look stuck to the user because nothing says why they are not starting.
+    //
+    // The advertisement has to agree with what admission will actually do:
+    // lanes per card, clamped by that card's cap for this capability's family.
+    std::unordered_map<int, std::size_t> per_card;
     for (const auto& w : workers_) {
         if (w->warming_up.load(std::memory_order_relaxed)) continue;
         if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
@@ -2303,7 +2313,29 @@ std::size_t Dispatcher::total_for_capability(const std::string& cap) const {
         // Capability alone is not a slot — the card must be able to run the
         // family's defining stage, or it is only an assistant to someone else's job.
         if (defining && !gpu_allows_op(w->gpu, defining)) continue;
-        ++n;
+        ++per_card[w->device.index()];
+    }
+
+    // max_parallel is keyed by FAMILY NAME, while `cap` may be a spelling of it
+    // ("sdxl_hires" -> sdxl, "anima_hires" -> anima). Resolve through the family
+    // registry so both spellings clamp to the same underlying limit rather than
+    // one of them silently escaping the cap.
+    std::string fam_key;
+    if (const auto* ft = FamilyRegistry::instance().find_by_capability(cap))
+        fam_key = std::string(family_to_string(ft->family));
+    else
+        fam_key = cap;   // standalone kinds (upscale/bgremove/vlm/tag) ARE the key
+
+    std::size_t n = 0;
+    for (const auto& [dev, lanes] : per_card) {
+        std::size_t allowed = lanes;
+        if (dev >= 0 && dev < static_cast<int>(Gpus::instance().lane_count())) {
+            const int lim = Gpus::instance().lane(dev).card().max_parallel_for(fam_key);
+            // <0 = uncapped (no entry); 0 = disabled here. Never raise the count
+            // above the lanes that actually exist.
+            if (lim >= 0) allowed = std::min<std::size_t>(lanes, static_cast<std::size_t>(lim));
+        }
+        n += allowed;
     }
     return n;
 }

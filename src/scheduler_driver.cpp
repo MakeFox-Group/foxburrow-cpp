@@ -133,6 +133,16 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // job would refuse work that genuinely fits; charging it never is the bug.
     std::string fam;
     std::size_t shared = 0;
+    // The standalone kinds are NOT GenerateJobs and have no ModelFamily, but
+    // max_parallel documents upscale/bgremove/vlm/tag as valid keys — so name
+    // them the same way live_lane_counts() does, or those caps would silently
+    // never apply.
+    switch (pj->kind()) {
+        case foxburrow::JobKind::Upscale:  fam = "upscale";  break;
+        case foxburrow::JobKind::Bgremove: fam = "bgremove"; break;
+        case foxburrow::JobKind::Caption:  fam = "vlm";      break;
+        default: break;
+    }
     if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
         if (const auto* ft = foxburrow::FamilyRegistry::instance().find(gj->family())) {
             fam = std::string(foxburrow::family_to_string(gj->family()));

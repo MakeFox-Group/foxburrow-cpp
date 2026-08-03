@@ -373,6 +373,27 @@ private:
     std::vector<int64_t> graph_ctx_shape_;   // text-context / RoPE shapes are ALSO part of the
     std::vector<int64_t> graph_actx_shape_;  // capture identity — a same-x-shape job with a different
     std::vector<int64_t> graph_pos_shape_;   // prompt length must recapture, not silently replay.
+    // SCALARS ARE PART OF THE IDENTITY TOO, and these two were missing.
+    //
+    // The replay refreshes TENSORS (x, ax, ctx, actx, pos, sigma) but a graph
+    // bakes in every non-tensor value the capture saw. Both of these drive real
+    // computation:
+    //
+    //   frame_rate  -> frame_rate_, then ltx_fractional_coords(pos, frame_rate)
+    //                  — the RoPE TIME BASE. Two jobs with identical latent and
+    //                  prompt shapes but different fps replayed each other's
+    //                  temporal coordinates.
+    //   cond_tokens -> `const bool i2v = cond_tokens > 0`, b->cond_tokens_ on
+    //                  every block, and the split at
+    //                  `if (cond_tokens > 0 && cond_tokens < xn.size(1))`
+    //                  — i.e. WHICH tokens are guide-conditioned. A t2v job
+    //                  (0) and an i2v job (n_base) at the same resolution have
+    //                  identical shapes and silently shared one graph.
+    //
+    // Neither can be refreshed like a buffer: they are compiled into the
+    // captured kernels and control flow. So they must force a RE-CAPTURE.
+    double  graph_frame_rate_  = 0.0;
+    int64_t graph_cond_tokens_ = -1;
     torch::Tensor g_x_, g_ax_, g_sig_;   // static graph INPUTS — overwritten in-place before each replay
     // The conditioning is captured BY POINTER into the graph, so it must live in
     // persistent buffers we own and refresh before every replay. Binding the caller's

@@ -1518,15 +1518,19 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     //
     // pin_hold is refcounted and released by the destructor, so this is a scope,
     // not a leak. Invalid tokens are skipped by pin_hold itself.
-    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
-        ltx_active({tae_token_}));
-
-    // EXCLUSIVE across the whole decode, tiled or not. The TAE is a shared
-    // per-card copy and this stage overlapped another job's VAE_ENCODE on it
-    // for 8 seconds (jobs 30890498 / 30890519) while every stage duration
-    // looked perfectly healthy.
-    std::unique_lock<std::shared_mutex> _tae_lk;
-    if (tae_mu_) _tae_lk = std::unique_lock<std::shared_mutex>(*tae_mu_);
+    // THE PIN CANNOT BE TAKEN HERE -- it used to be, and it protected NOTHING.
+    //
+    // tae_token_ is only assigned by load_tae(), which this stage does not call
+    // until the cost model below has sized the decode. On a COLD VAE the token
+    // is still kInvalidToken at this point, ltx_active() drops invalid tokens,
+    // and pin_hold() therefore received an EMPTY SET for the entire decode --
+    // precisely the failure the comment above cites from job 30886666. Even on a
+    // warm VAE the token could name a copy the store had since re-materialised.
+    //
+    // Resolve first, pin second: the pin now lives immediately after
+    // load_tae(full_cost) below, where the token is authoritative. It also must
+    // not be held ACROSS load_tae, whose reserve deliberately evicts the
+    // finished DiT/connectors to fund an untiled decode.
 
     // Decode peak scales with (pixel frames x frame area) and is the largest
     // single allocation in the whole job -- 73 frames at 960x544 measured
@@ -1566,6 +1570,14 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // about-to-be-freed weights and mis-sizes the decode to the floor tile when
     // 15+ GiB frees moments later.
     auto vae = load_tae(full_cost);
+
+    // NOW pin, with the token load_tae() just made authoritative, and hold the
+    // shared-copy guard for the whole decode (tiled or not, including the
+    // OOM-retry loop below, which re-runs the forward at a smaller tile).
+    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+        ltx_active({tae_token_}));
+    std::unique_lock<std::shared_mutex> _tae_lk;
+    if (tae_mu_) _tae_lk = std::unique_lock<std::shared_mutex>(*tae_mu_);
 
     const std::size_t avail = vreg ? vcard.available_bytes() : 0;
 

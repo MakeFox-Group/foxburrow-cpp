@@ -1518,7 +1518,15 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
     const auto poss  = pos.defined()       ? pos.sizes().vec()       : std::vector<int64_t>{};
     if (graph_ready_ && (xs != graph_x_shape_ || axs != graph_ax_shape_
                          || ctxs != graph_ctx_shape_ || actxs != graph_actx_shape_
-                         || poss != graph_pos_shape_)) {
+                         || poss != graph_pos_shape_
+                         // SCALARS: baked into the capture, unrefreshable on
+                         // replay. frame_rate is the RoPE time base; cond_tokens
+                         // decides which tokens are guide-conditioned. Same
+                         // shapes with either of these different is a DIFFERENT
+                         // computation, and replaying silently produced the
+                         // capturing job's temporal coords / conditioning split.
+                         || frame_rate  != graph_frame_rate_
+                         || cond_tokens != graph_cond_tokens_)) {
         graph_ready_ = false;              // resolution / CFG batch / prompt shape changed → recapture
         graph_.reset();
     }
@@ -1537,6 +1545,8 @@ LtxDiTImpl::forward_av_graphed(const torch::Tensor& x_in, const torch::Tensor& a
         graph_ctx_shape_  = ctxs;          // conditioning shapes are part of the capture identity
         graph_actx_shape_ = actxs;
         graph_pos_shape_  = poss;
+        graph_frame_rate_  = frame_rate;    // scalars are capture identity
+        graph_cond_tokens_ = cond_tokens;
         return eager;                      // step 0 returns the verified eager result
     }
 

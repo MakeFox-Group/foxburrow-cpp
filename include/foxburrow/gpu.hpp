@@ -223,8 +223,15 @@ public:
     // must charge them ONCE per family present — not per job, and not never.
     // Charging per job refuses work that fits; charging never is what let a
     // 31.1 GiB card report "committed 18.9 GiB" with 0.5 GiB actually free.
+    // `family` drives the per-type max_parallel policy; `model` is the identity
+    // that decides SHARING. They are not the same question: two SDXL jobs are
+    // one family but two different checkpoints share NOTHING — each needs its
+    // own ~5 GiB UNet — while two jobs on the SAME checkpoint share one copy.
+    // Charging by family alone over-counts the second case and under-counts the
+    // first.
     bool        commit_job(const std::string& job, std::size_t bytes,
-                           const std::string& family = {});
+                           const std::string& family = {},
+                           const std::string& model = {});
     void        release_job(const std::string& job);
     // Is any OTHER job of this family already holding the card? If so its shared
     // working set is already paid for and must not be charged again.
@@ -233,6 +240,12 @@ public:
     // How many OTHER jobs of this family hold the card right now.
     [[nodiscard]] std::size_t family_job_count(const std::string& family,
                                                std::string_view except_job = {}) const;
+    // Is this exact MODEL already held by another job? Model identity includes
+    // the LoRA-stack signature, so a baked stack is a DIFFERENT model from the
+    // clean checkpoint (a fused UNet is its own ~5 GiB) while two clean jobs on
+    // one checkpoint genuinely share.
+    [[nodiscard]] bool model_committed(const std::string& model,
+                                       std::string_view except_job = {}) const;
 
     // ---- PER-JOB-TYPE PARALLELISM CAP ([GPU-...] max_parallel) -------------
     //
@@ -514,7 +527,7 @@ private:
     // admission path reads it while holding nothing else, and it must not
     // serialise against the residency lock.
     mutable std::mutex                             commit_mu_;
-    struct JobCommit { std::size_t bytes = 0; std::string family; };
+    struct JobCommit { std::size_t bytes = 0; std::string family; std::string model; };
     std::unordered_map<std::string, JobCommit>     commits_;
     // Per-job-type lane caps (see set_max_parallel). Written once at startup,
     // read under commit_mu_ alongside the commitments it is compared against.

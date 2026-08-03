@@ -509,15 +509,24 @@ bool Gpu::model_pinned(ledger::Token t) const {
 }
 
 bool Gpu::commit_job(const std::string& job, std::size_t bytes,
-                     const std::string& family) {
+                     const std::string& family, const std::string& model) {
     if (job.empty()) return false;
     std::lock_guard lk(commit_mu_);
     // ASSIGN, never accumulate. A job that is re-admitted (requeue after an OOM,
     // or a mobile stage bringing it back to this card) would otherwise stack a
     // second full commitment on top of its first and permanently shrink the
     // card's admissible budget for the life of the process.
-    commits_[job] = JobCommit{bytes, family};
+    commits_[job] = JobCommit{bytes, family, model};
     return true;
+}
+
+bool Gpu::model_committed(const std::string& model,
+                          std::string_view except_job) const {
+    if (model.empty()) return false;
+    std::lock_guard lk(commit_mu_);
+    for (const auto& [id, c] : commits_)
+        if (id != except_job && c.model == model) return true;
+    return false;
 }
 
 bool Gpu::family_committed(const std::string& family,

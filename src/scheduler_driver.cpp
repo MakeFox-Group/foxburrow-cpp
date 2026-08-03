@@ -131,8 +131,10 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // Charged ONCE PER FAMILY, not per job: those components are shared, so a
     // second LTX job costs its own stage peak and nothing more. Charging it per
     // job would refuse work that genuinely fits; charging it never is the bug.
-    std::string fam;
-    std::size_t shared = 0;
+    std::string fam;              // job TYPE — drives the max_parallel policy
+    std::string model;            // WEIGHT identity (ckpt + LoRA stack) — drives sharing
+    std::size_t shared = 0;       // charged ONCE per distinct model on the card
+    std::size_t fam_ws = 0;       // that family's resident weights, always known
     // The standalone kinds are NOT GenerateJobs and have no ModelFamily, but
     // max_parallel documents upscale/bgremove/vlm/tag as valid keys — so name
     // them the same way live_lane_counts() does, or those caps would silently
@@ -146,10 +148,30 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
         if (const auto* ft = foxburrow::FamilyRegistry::instance().find(gj->family())) {
             fam = std::string(foxburrow::family_to_string(gj->family()));
-            if (!card.family_committed(fam, pj->id()) && ft->keep_estimate)
-                shared = ft->keep_estimate(foxburrow::GpuClass::of(card));
+            if (ft->keep_estimate)
+                fam_ws = ft->keep_estimate(foxburrow::GpuClass::of(card));
+            // MODEL IDENTITY, not family, decides sharing — and it must include
+            // the LoRA stack. Two SDXL jobs are one family but two different
+            // checkpoints share NOTHING (each needs its own ~5 GiB UNet), and a
+            // BAKED stack is a different UNet again: the fusion is a distinct
+            // set of weights, so `ckpt` and `ckpt+loraA` cannot be charged as
+            // one. canonical_stack_sig is the same signature the bake path
+            // already keys its ContentKey on, so this agrees with what the store
+            // will actually do rather than guessing alongside it.
+            model = pj->primary_model().label;
+            if (const auto sig = foxburrow::canonical_stack_sig(gj->params().loras);
+                !sig.empty()) {
+                model += "#bake=" + sig;
+            }
         }
     }
+    if (model.empty()) model = fam;   // standalone kinds: one model per type
+    // Weights are paid ONCE per distinct model on the card; every job pays its
+    // own activations. Charging the full stage peak per job double-counted the
+    // shared weights and made four SDXL lanes "commit" 28.3 GiB of a 31.1 GiB
+    // card when the truth is one weight set plus four sets of activations.
+    if (!card.model_committed(model, pj->id())) shared = fam_ws;
+    const std::size_t priv = peak > fam_ws ? peak - fam_ws : peak;
 
     // PER-JOB-TYPE LANE CAP ([GPU-...] max_parallel), checked BEFORE the byte
     // arithmetic: it is a hard operator policy, not a VRAM estimate. `ltx:1`
@@ -175,18 +197,20 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // Exclude our own prior commitment: a job re-admitted onto the card it
     // already holds must not be charged twice and refused by itself.
     const std::size_t others = card.committed_bytes(pj->id());
-    if (peak + shared + others > cap) {
-        spdlog::info("[co-residency] defer job {} on cuda:{} — stage peak {:.1f} GiB "
-                     "+ family working set {:.1f} GiB + committed {:.1f} GiB "
-                     "> budget {:.1f} GiB",
-                     pj->id(), card.cuda_index(), peak / 1073741824.0,
-                     shared / 1073741824.0, others / 1073741824.0, cap / 1073741824.0);
+    if (priv + shared + others > cap) {
+        spdlog::info("[co-residency] defer job {} on cuda:{} — activations {:.1f} GiB "
+                     "+ weights {:.1f} GiB ({}) + committed {:.1f} GiB > budget {:.1f} GiB",
+                     pj->id(), card.cuda_index(), priv / 1073741824.0,
+                     shared / 1073741824.0,
+                     shared ? "first job on this model" : "model already resident",
+                     others / 1073741824.0, cap / 1073741824.0);
         return false;
     }
-    // Commit the job's own peak AND the family working set it just paid for, so
-    // the next job of a DIFFERENT family sees the true occupancy — while the
-    // next job of the SAME family is only charged its own stage peak.
-    card.commit_job(pj->id(), peak + shared, fam);
+    // Commit activations ALWAYS, weights only if this job is the one bringing
+    // that model in. A second job on the SAME model then costs its activations
+    // and nothing more; a second job on a DIFFERENT checkpoint — or the same
+    // checkpoint with a different baked LoRA stack — pays for its own weights.
+    card.commit_job(pj->id(), priv + shared, fam, model);
     return true;
 }
 }  // namespace

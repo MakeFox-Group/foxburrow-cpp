@@ -220,7 +220,21 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // Exclude our own prior commitment: a job re-admitted onto the card it
     // already holds must not be charged twice and refused by itself.
     const std::size_t others = card.committed_bytes(pj->id());
-    if (priv + shared + others > cap) {
+    // AN EMPTY CARD ALWAYS ADMITS. This gate exists to stop jobs piling ONTO
+    // each other; it must never refuse the FIRST one, because then nothing runs,
+    // nothing frees, and the deferral can never clear.
+    //
+    // Observed on Sucrose the moment the honest estimates landed: LTX-only card,
+    // both lanes idle, `activations 10.7 GiB + weights 24.0 GiB + committed
+    // 0.0 GiB > budget 31.1 GiB` — deferred forever with the card doing nothing.
+    // The peak here is the VAE DECODE, which the stage TILES when it does not
+    // fit, so the 34.7 GiB it declares is not a number the job will actually
+    // demand in one piece.
+    //
+    // With the card empty, the runtime's own machinery (reserve, eviction,
+    // tiling, the OOM backstop) is what decides whether the job is runnable.
+    // Refusing here just guarantees it never finds out.
+    if (others > 0 && priv + shared + others > cap) {
         // ONCE PER JOB, not once per tick. A deferral is re-evaluated on every
         // scheduler tick for as long as the card is busy, and a job can wait out
         // several minutes of queue: one measured job logged this 280 times,

@@ -515,11 +515,49 @@ public:
     // set_master() is called by produce() under the pool's per-key single-flight
     // latch, so exactly one thread installs it. master() is the read side; a
     // phase-B materialise pours it with master()->load_into(module, dev, dtype).
-    [[nodiscard]] const std::shared_ptr<const Weights>& master() const noexcept {
+    //
+    // RETURNED BY VALUE. A reference to the member is only sound if the member
+    // cannot change under the caller, and the comment above -- "called under the
+    // pool's per-key single-flight latch, so exactly one thread installs it" --
+    // is FALSE for ComponentModel. That latch (ensure_locked_) is keyed by CUDA
+    // INDEX and its own comment says "different cards never touch each other's
+    // latch", while ONE ComponentModel serves every card (ComponentStore::key_for
+    // folds no device in). Two cards materialising the same component therefore
+    // both passed `!master()` and both assigned -- a torn non-atomic shared_ptr
+    // write, and the loser's Weights freed while component_model handed
+    // `master().get()` (a RAW pointer) to the family loader. LTX keeps that raw
+    // pointer for the whole life of the device copy and dereferences it per
+    // block, so the dangling read is not a narrow window -- it is every block of
+    // every step. Handing back a refcounted copy is what makes .get() legitimate.
+    [[nodiscard]] std::shared_ptr<const Weights> master() const noexcept {
+        std::lock_guard lk(master_mu_);
         return master_;
     }
     void set_master(std::shared_ptr<const Weights> w) noexcept {
+        std::lock_guard lk(master_mu_);
         master_ = std::move(w);
+    }
+
+    // Build and install the master EXACTLY ONCE across all cards, returning the
+    // installed one -- which may be another card's, not the one `make` built.
+    //
+    // The build runs under its own mutex rather than under master_mu_ because it
+    // is a multi-GiB file read: readers like host_bytes() are consulted per
+    // admission decision and must not block behind it. Lock order is always
+    // master_build_mu_ -> master_mu_, never the reverse.
+    //
+    // This also removes the DOUBLE BUILD the race implied. Two cards each
+    // materialising a ~12 GiB Gemma master transiently held two of them; the
+    // second now waits and takes the first's.
+    std::shared_ptr<const Weights> install_master_once(
+        const std::function<Weights()>& make) {
+        if (auto m = master()) return m;
+        std::lock_guard build_lk(master_build_mu_);
+        if (auto m = master()) return m;   // another card won while we waited
+        auto built = std::make_shared<const Weights>(make());
+        std::lock_guard lk(master_mu_);
+        master_ = built;
+        return built;
     }
 
     // DEFAULT host accounting for every typed master: the bytes it actually
@@ -530,7 +568,8 @@ public:
     // Weights::bytes() is computed once at finalize(), so this is a load, not a
     // walk -- it is called per admission decision.
     [[nodiscard]] std::size_t host_bytes() const noexcept override {
-        return master_ ? master_->bytes() : 0;
+        const auto m = master();
+        return m ? m->bytes() : 0;
     }
 
     // Enumerate the host ALLOCATIONS this master keeps alive, by identity.
@@ -548,7 +587,10 @@ public:
     // sampled without a lock are.
     void for_each_host_alloc(
         const std::function<void(const void*, std::size_t)>& fn) const override {
-        if (master_) fn(master_.get(), master_->bytes());
+        // Copy out, then call fn OUTSIDE master_mu_: the pool invokes this while
+        // holding its own lock, and taking ours underneath it in the other order
+        // elsewhere would be a lock-order inversion.
+        if (const auto m = master()) fn(m.get(), m->bytes());
     }
 
     // Adopters of this card's copy, not counting the copy's own reference.
@@ -721,6 +763,13 @@ private:
     // a per-component master can alias the bag's Weights rather than copying
     // multi-GiB tensors to own them.
     std::shared_ptr<const Weights> master_;
+    // Guards master_ itself (short, never held across I/O). Mutable so the const
+    // readers -- master(), host_bytes(), for_each_host_alloc() -- can take it.
+    mutable std::mutex master_mu_;
+    // Held across the multi-GiB build in install_master_once so exactly one card
+    // builds. Separate from master_mu_ so admission-path readers never wait on a
+    // file read. Order: master_build_mu_ -> master_mu_.
+    std::mutex master_build_mu_;
 
     mutable std::mutex copies_mu_;
     std::unordered_map<int, DeviceCopy> copies_;

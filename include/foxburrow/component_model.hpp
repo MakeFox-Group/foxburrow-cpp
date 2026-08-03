@@ -212,13 +212,27 @@ protected:
         // eviction costs an H2D, not a re-read plus a re-parse plus a re-convert.
         // HOST MASTER for a streamed component: built from the file ONCE, before
         // the loader runs, so the loader can point its block source at RAM.
-        if (host_fn_ && !this->master()) {
-            this->set_master(std::make_shared<const Weights>(host_fn_(device, dtype_)));
-            spdlog::info("component-model: {} '{}' host master built from source — "
-                         "{:.0f} MiB, streaming will read RAM not disk",
-                         subkind_, label_, this->master()->bytes() / (1024.0 * 1024.0));
+        //
+        // install_master_once() is single-flight across ALL CARDS. The plain
+        // check-then-set this replaced was guarded only by ensure_locked_'s
+        // PER-CARD latch, so two cards both saw no master, both built one, and
+        // both assigned -- freeing the loser's Weights while `master().get()`
+        // below had already handed the raw pointer to the family loader.
+        if (host_fn_) {
+            const bool had = static_cast<bool>(this->master());
+            const auto installed = this->install_master_once(
+                [&] { return host_fn_(device, dtype_); });
+            if (!had && installed)
+                spdlog::info("component-model: {} '{}' host master built from source — "
+                             "{:.0f} MiB, streaming will read RAM not disk",
+                             subkind_, label_, installed->bytes() / (1024.0 * 1024.0));
         }
-        const bool restored = builder_ && this->master();
+        // ONE refcounted handle for the whole of materialise(). Every use below
+        // was an independent master() call, so each re-read the member and the
+        // raw pointer passed to the loader belonged to a temporary. Holding it
+        // here is what keeps the pointee alive for the loader's lifetime.
+        const std::shared_ptr<const Weights> master_pin = this->master();
+        const bool restored = builder_ && master_pin;
         if (restored) {
             // OBSERVABILITY, and it is load-bearing rather than decorative. A
             // restore does NOT run the family's loader, so it emits none of the
@@ -229,7 +243,7 @@ protected:
             // actually ran needs the pipeline to say so.
             const auto t0 = std::chrono::steady_clock::now();
             builder_(*model, device, dtype_);
-            restore_module_from_host(**model, *this->master(), device, dtype_);
+            restore_module_from_host(**model, *master_pin, device, dtype_);
             if (device.is_cuda()) {
                 c10::cuda::CUDAGuard guard(device);
                 torch::cuda::synchronize(device.index());
@@ -240,10 +254,10 @@ protected:
                          "{:.1f} MiB H2D in {:.0f} ms (no disk read, no re-parse, "
                          "no re-convert)",
                          subkind_, label_, device.str(),
-                         this->master()->bytes() / (1024.0 * 1024.0), ms);
+                         master_pin->bytes() / (1024.0 * 1024.0), ms);
         } else {
             auto gate_token = model_loader_gate().acquire();
-            loader(*model, device, dtype_, this->master().get());
+            loader(*model, device, dtype_, master_pin.get());
         }
         if (device.is_cuda()) {
             c10::cuda::CUDAGuard guard(device);

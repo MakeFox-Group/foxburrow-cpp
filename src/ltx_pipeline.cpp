@@ -1800,7 +1800,30 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // working set; when tiling is off we ask AGAIN and harder, taking anything
     // not pinned, because one reload on the NEXT job is a better trade than a
     // permanently softer clip on this one.
-    const bool may_tile = ltx_tiled_decode_allowed(device_.index());
+    // TILING IS THE FALLBACK WHEN UNTILED IS PHYSICALLY IMPOSSIBLE.
+    //
+    // ltx_tiled_decode=false means "prefer eviction over tiling", NOT "never
+    // tile" — eviction cannot conjure memory the card does not have. Measured:
+    // `untiled decode needs 49.1 GiB, 24.7 GiB free` on a 31.3 GiB card. The
+    // stage dutifully evicted 24.5 GiB, still could not allocate 4.7 GiB, OOMed,
+    // and — because ltx_dit_sample is retriable — requeued and did it again.
+    // Four attempts at ~73 s each on job 30895624, holding the ltx:1 slot the
+    // whole time so every later video (30895943) queued behind a job that could
+    // never finish.
+    //
+    // So: honour the preference only when the decode can actually fit the
+    // card's BUDGET once everything else is gone. Past that it is tile or fail,
+    // and a tiled clip beats an infinite retry loop.
+    const std::size_t decode_ceiling = vcard.budget_bytes();
+    const bool untiled_impossible = decode_ceiling > 0 && full_cost > decode_ceiling;
+    if (untiled_impossible && !ltx_tiled_decode_allowed(device_.index())) {
+        spdlog::warn("[ltx] untiled decode needs {:.1f} GiB but cuda:{} tops out at "
+                     "{:.1f} GiB — TILING anyway (ltx_tiled_decode=false cannot be "
+                     "honoured; eviction does not create VRAM)",
+                     full_cost / 1073741824.0, device_.index(),
+                     decode_ceiling / 1073741824.0);
+    }
+    const bool may_tile = ltx_tiled_decode_allowed(device_.index()) || untiled_impossible;
     if (vreg && full_cost > avail && !may_tile) {
         const std::size_t deficit = full_cost - avail;
         spdlog::info("[ltx] untiled decode needs {:.1f} GiB, {:.1f} GiB free — "

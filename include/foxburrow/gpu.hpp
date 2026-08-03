@@ -217,8 +217,19 @@ public:
     // Idempotent per job id: re-committing a job already holding a commitment
     // REPLACES its figure rather than stacking, so a re-admission after a
     // requeue cannot leak budget.
-    bool        commit_job(const std::string& job, std::size_t bytes);
+    // `family` is the ModelFamily name this job belongs to (""=unknown). A
+    // family's SHARED components (LTX's Gemma + connectors + TAE, ~14 GiB) are
+    // resident once no matter how many of its jobs run, so the admission model
+    // must charge them ONCE per family present — not per job, and not never.
+    // Charging per job refuses work that fits; charging never is what let a
+    // 31.1 GiB card report "committed 18.9 GiB" with 0.5 GiB actually free.
+    bool        commit_job(const std::string& job, std::size_t bytes,
+                           const std::string& family = {});
     void        release_job(const std::string& job);
+    // Is any OTHER job of this family already holding the card? If so its shared
+    // working set is already paid for and must not be charged again.
+    [[nodiscard]] bool family_committed(const std::string& family,
+                                        std::string_view except_job = {}) const;
     // Sum of live commitments, optionally excluding one job -- the caller's own,
     // so a job re-asking about a card it already holds is not charged twice.
     std::size_t committed_bytes(std::string_view except_job = {}) const;
@@ -487,7 +498,8 @@ private:
     // admission path reads it while holding nothing else, and it must not
     // serialise against the residency lock.
     mutable std::mutex                             commit_mu_;
-    std::unordered_map<std::string, std::size_t>   commits_;
+    struct JobCommit { std::size_t bytes = 0; std::string family; };
+    std::unordered_map<std::string, JobCommit>     commits_;
     std::string         uuid_;
     std::string         name_;
     cudaDeviceProp      props_{};

@@ -1564,8 +1564,16 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // EXCLUSIVE for the whole sampling block, covering both forward() and
         // forward_av_graphed(). Taken AFTER load_dit so its eviction and
         // ltx_ensure_vram work is not serialised under the lock.
-        std::unique_lock<std::shared_mutex> dit_stream_lk;
-        if (dit_mu_) dit_stream_lk = std::unique_lock<std::shared_mutex>(*dit_mu_);
+        // The DiT copy is SHARED by every lane on this card (see
+        // ModelBase::needs_private_copy), so the guard has to order the GPU too,
+        // not just the host enqueue: forward_av writes frame_rate_ and
+        // blocks_[i]->cond_tokens_ on the module, and a streaming DiT re-seats
+        // block parameters in place. A bare unique_lock released while this
+        // lane's kernels were still running would let the next lane enqueue on
+        // top of them. SharedModuleGuard blocks the incoming stream on the
+        // previous holder's completion event and records its own on release.
+        const SharedModuleGuard dit_stream_lk(dit_mu_, device_);
+        ltx_record_module_stream(*dit, device_);
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they
         // reach LTX regardless and a bare randn dropped them silently. At

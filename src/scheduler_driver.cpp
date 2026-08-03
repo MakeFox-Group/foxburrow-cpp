@@ -18,6 +18,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include "foxburrow/family_traits.hpp"   // keep_estimate: the family working set
+#include "foxburrow/gpu_class.hpp"       // GpuClass::of — quantisation is per-card
+
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -115,18 +118,44 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         if (st) peak = std::max(peak, st->expected_vram_cost(card));
     if (peak == 0) return true;
 
+    // ...PLUS THE FAMILY'S SHARED RESIDENT WORKING SET.
+    //
+    // expected_vram_cost is the peak of ONE STAGE. It is not what a job leaves
+    // on the card. An LTX job's dit_sample peak is ~13.6 GiB, but while it runs
+    // the store is ALSO still holding that job's Gemma (8.9), connectors (3.8)
+    // and TAE (1.4) — the pipeline drops its handles, the ledger keeps them warm
+    // until something evicts them. Roughly 14 GiB the model never counted, which
+    // is how a 31.1 GiB card reported "committed 18.9 GiB" with 494 MB actually
+    // free and then OOMed (job 30894236).
+    //
+    // Charged ONCE PER FAMILY, not per job: those components are shared, so a
+    // second LTX job costs its own stage peak and nothing more. Charging it per
+    // job would refuse work that genuinely fits; charging it never is the bug.
+    std::string fam;
+    std::size_t shared = 0;
+    if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(pj.get())) {
+        if (const auto* ft = foxburrow::FamilyRegistry::instance().find(gj->family())) {
+            fam = std::string(foxburrow::family_to_string(gj->family()));
+            if (!card.family_committed(fam, pj->id()) && ft->keep_estimate)
+                shared = ft->keep_estimate(foxburrow::GpuClass::of(card));
+        }
+    }
+
     // Exclude our own prior commitment: a job re-admitted onto the card it
     // already holds must not be charged twice and refused by itself.
     const std::size_t others = card.committed_bytes(pj->id());
-    if (peak + others > cap) {
-        spdlog::info("[co-residency] defer job {} on cuda:{} — peak {:.1f} GiB + "
-                     "committed {:.1f} GiB > budget {:.1f} GiB ({} other job(s) hold this card)",
+    if (peak + shared + others > cap) {
+        spdlog::info("[co-residency] defer job {} on cuda:{} — stage peak {:.1f} GiB "
+                     "+ family working set {:.1f} GiB + committed {:.1f} GiB "
+                     "> budget {:.1f} GiB",
                      pj->id(), card.cuda_index(), peak / 1073741824.0,
-                     others / 1073741824.0, cap / 1073741824.0,
-                     others > 0 ? "some" : "no");
+                     shared / 1073741824.0, others / 1073741824.0, cap / 1073741824.0);
         return false;
     }
-    card.commit_job(pj->id(), peak);
+    // Commit the job's own peak AND the family working set it just paid for, so
+    // the next job of a DIFFERENT family sees the true occupancy — while the
+    // next job of the SAME family is only charged its own stage peak.
+    card.commit_job(pj->id(), peak + shared, fam);
     return true;
 }
 }  // namespace

@@ -267,6 +267,31 @@ public:
     // it yields rather than under-stating what holding it costs).
     [[nodiscard]] virtual bool streamed() const noexcept { return false; }
 
+    // DOES THIS MODEL NEED ONE DEVICE COPY PER LANE?
+    //
+    // Default NO, and that is the answer for everything today. A device copy is
+    // expensive — a 5 GiB UNet or a 10 GiB resident DiT — and duplicating it per
+    // lane is only ever justified if two lanes CANNOT share the module safely.
+    //
+    // This was briefly keyed off streamed(), which conflated two unrelated
+    // things: stream_total_bytes exists for ACCOUNTING (so a streamed copy can
+    // report a working set for bytes() and a full size for
+    // total_weight_bytes()), not to describe thread-safety. Keying the slot off
+    // it gave the LTX DiT one copy PER LANE — and on a 32 GiB card that DiT
+    // loads RESIDENT, never streaming, so the duplication bought nothing and
+    // cost ~10 GiB per extra lane. Measured: four copies of one payload and a
+    // ledger reporting 37984.7 MiB resident on a 31855 MiB card.
+    //
+    // Sharing is safe because the forwards that mutate module state are
+    // serialised AND stream-ordered by the family's own guard (see
+    // LtxPipeline::SharedModuleGuard): the mutex orders the host-side enqueue
+    // and an event orders the GPU work, so one lane's kernels complete before
+    // the next lane's begin.
+    //
+    // A model that genuinely cannot be shared under that guard — one mutating
+    // state OUTSIDE its guarded forward — overrides this and pays for the copy.
+    [[nodiscard]] virtual bool needs_private_copy() const noexcept { return false; }
+
     // Enumerate the host ALLOCATIONS this master keeps alive, by identity, so a
     // pool can sum DISTINCT ones rather than trusting each entry's own view.
     //
@@ -570,7 +595,8 @@ public:
 
     // Slot granularity for THIS model. streamed() is the whole decision.
     [[nodiscard]] ResidencySlot slot_of(const Gpu& g, int lane_slot) const noexcept {
-        return ResidencySlot{model_card_index(g), this->streamed() ? lane_slot : 0};
+        return ResidencySlot{model_card_index(g),
+                             this->needs_private_copy() ? lane_slot : 0};
     }
 
     // ---- Plan §2: the materialised host master ----

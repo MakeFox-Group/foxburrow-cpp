@@ -252,6 +252,39 @@ private:
     // sampling; reset in unload_dit() so a later load of a different payload
     // cannot lock the copy this pipeline no longer holds.
     std::shared_ptr<std::shared_mutex> dit_mu_;
+
+    // A MUTEX ALONE DOES NOT SERIALISE THE GPU.
+    //
+    // The guards below stop two lanes ENQUEUEING against one shared module at
+    // the same time. They do not stop the resulting KERNELS from overlapping:
+    // lane A takes the lock, enqueues its forward on stream A, releases the lock
+    // and returns while those kernels are still running; lane B then enqueues on
+    // stream B and the two execute concurrently on one module.
+    //
+    // That is harmless for a pure-read forward and silent corruption for
+    // anything that writes module-owned tensors — and "does this forward write
+    // module state" is not a property any caller can check, nor one that stays
+    // true as the model code changes. So make the lock mean what it looks like
+    // it means: close the stream before handing the module to the next lane.
+    //
+    // Ordering is done with an EVENT, not cudaStreamSynchronize: the next holder
+    // makes its stream wait on the previous holder's completion, so the GPU stays
+    // busy and only the host-side handoff is ordered. A blocking sync here would
+    // stall the whole lane on every shared-component stage.
+    struct SharedModuleGuard {
+        SharedModuleGuard() = default;
+        SharedModuleGuard(const std::shared_ptr<std::shared_mutex>& mu,
+                          torch::Device dev);
+        ~SharedModuleGuard();
+        SharedModuleGuard(SharedModuleGuard&&) = delete;
+        SharedModuleGuard& operator=(SharedModuleGuard&&) = delete;
+    private:
+        std::unique_lock<std::shared_mutex> lk_;
+        torch::Device dev_{torch::kCPU};
+        void* key_   = nullptr;   // the guarded mutex, identifying the module
+        bool  armed_ = false;
+    };
+
     // SHARED-COPY GUARDS for the components that are NOT block-streamed.
     //
     // ResidencySlot gives per-lane copies only to models reporting streamed(),

@@ -17,6 +17,7 @@
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
 
@@ -530,6 +531,59 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
 }
 
 // ---- component residency -------------------------------------------------
+
+// Guard a SHARED per-card module across a forward, on the GPU as well as the
+// host. See the declaration for why the mutex alone is not enough.
+//
+// The event is recorded on the holder's stream at release and stored ON the
+// mutex's owner side via a static map keyed by the mutex pointer: the next
+// holder blocks its own stream on it before running. Keyed by the guard object
+// so a module with no guard (single-lane, or a component that never got one)
+// costs nothing.
+namespace {
+std::mutex& shared_ev_mu() { static std::mutex m; return m; }
+std::unordered_map<void*, std::shared_ptr<c10::cuda::CUDAEvent>>& shared_ev_map() {
+    static std::unordered_map<void*, std::shared_ptr<c10::cuda::CUDAEvent>> m;
+    return m;
+}
+}  // namespace
+
+LtxPipeline::SharedModuleGuard::SharedModuleGuard(
+        const std::shared_ptr<std::shared_mutex>& mu, torch::Device dev)
+    : dev_(dev)
+{
+    if (!mu) return;                       // no guard for this component
+    lk_ = std::unique_lock<std::shared_mutex>(*mu);
+    armed_ = true;
+    key_ = mu.get();
+    if (!dev_.is_cuda()) return;
+    // Wait for the PREVIOUS holder's kernels before touching the module.
+    std::shared_ptr<c10::cuda::CUDAEvent> prev;
+    {
+        std::lock_guard lk(shared_ev_mu());
+        auto it = shared_ev_map().find(key_);
+        if (it != shared_ev_map().end()) prev = it->second;
+    }
+    if (prev) {
+        c10::cuda::CUDAGuard g(dev_);
+        prev->block(c10::cuda::getCurrentCUDAStream(dev_.index()));
+    }
+}
+
+LtxPipeline::SharedModuleGuard::~SharedModuleGuard() {
+    if (!armed_) return;
+    if (dev_.is_cuda()) {
+        // Publish OUR completion so the next holder can order against it. Recording
+        // an event is an async enqueue — no host stall.
+        auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
+        {
+            c10::cuda::CUDAGuard g(dev_);
+            ev->record(c10::cuda::getCurrentCUDAStream(dev_.index()));
+        }
+        std::lock_guard lk(shared_ev_mu());
+        shared_ev_map()[key_] = std::move(ev);
+    }
+}
 
 LtxTextEncoder& LtxPipeline::load_text() {
     // Cached handles: opening these per job re-read ~14 GiB from disk on
@@ -1189,8 +1243,7 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // audio head consumes it, exactly as the old member reset did.
     // EXCLUSIVE across the encode: Gemma is a shared per-card copy (not
     // streamed, so slot 0 for every lane) and its forward is not a pure read.
-    std::unique_lock<std::shared_mutex> _te_lk;
-    if (text_mu_) _te_lk = std::unique_lock<std::shared_mutex>(*text_mu_);
+    const SharedModuleGuard _te_lk(text_mu_, device_);
 
     torch::Tensor v, a;
     {
@@ -1246,9 +1299,10 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     const auto _pin = Gpus::instance().card(device_.index())
                           .pin_hold(ltx_active({conn_token_, aconn_token_}));
     // EXCLUSIVE across both connector forwards — shared per-card copies.
-    std::unique_lock<std::shared_mutex> _c_lk, _ac_lk;
-    if (conn_mu_)  _c_lk  = std::unique_lock<std::shared_mutex>(*conn_mu_);
-    if (aconn_mu_) _ac_lk = std::unique_lock<std::shared_mutex>(*aconn_mu_);
+    // Always conn THEN aconn, on every path, so two lanes cannot deadlock by
+    // taking the pair in opposite orders.
+    const SharedModuleGuard _c_lk(conn_mu_,  device_);
+    const SharedModuleGuard _ac_lk(aconn_mu_, device_);
     v = conn->forward(v);
     a = aconn->forward(a);
     return torch::cat({v, a}, 2).contiguous();
@@ -1340,8 +1394,7 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     auto simg = small.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);
     // EXCLUSIVE across the guide encode. Job 30890519's VAE_ENCODE overlapped
     // job 30890498's VAE_DECODE by 8 seconds on this one shared TAE.
-    std::unique_lock<std::shared_mutex> _tae_lk;
-    if (tae_mu_) _tae_lk = std::unique_lock<std::shared_mutex>(*tae_mu_);
+    const SharedModuleGuard _tae_lk(tae_mu_, device_);
     auto base = tae->encode(simg.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_))
                     .narrow(1, 0, 1).contiguous();                   // [1,1,128,blh,blw]
 
@@ -1591,8 +1644,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     // OOM-retry loop below, which re-runs the forward at a smaller tile).
     const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
         ltx_active({tae_token_}));
-    std::unique_lock<std::shared_mutex> _tae_lk;
-    if (tae_mu_) _tae_lk = std::unique_lock<std::shared_mutex>(*tae_mu_);
+    const SharedModuleGuard _tae_lk(tae_mu_, device_);
 
     const std::size_t avail = vreg ? vcard.available_bytes() : 0;
 

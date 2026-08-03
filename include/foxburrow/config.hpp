@@ -219,6 +219,24 @@ struct DefaultsConfig {
     // benchmarking).
     int vae_tile_batch        = 2;   // bench: tb=2 optimal on both 4070S+5080;
                                      // tb=4 ~3x slower @2048 tiling, tb=8 OOMs.
+    // MAY THE LTX VIDEO DECODE TILE? Default NO — evict until it fits instead.
+    //
+    // Tiling the LTX VAE is not free quality. The decoder's convs use
+    // padding({0,1,1}), i.e. ZERO spatial padding, so every tile computes its
+    // border against zeros rather than its neighbour's content; the feather
+    // hides the seam but not the border error, and the damage grows as the tile
+    // shrinks. Observed directly: a 20-latent tile looked fine and a 14-latent
+    // tile (same clip, less free VRAM) was visibly softer.
+    //
+    // The decode is also the LAST stage of the job — the DiT, connectors and
+    // text encoder are all finished by then, so there is 15+ GiB of dead weight
+    // on the card that can simply be evicted. Preferring eviction over tiling
+    // costs one reload on the NEXT job and buys a full-quality decode on this
+    // one, which is the right trade for video.
+    //
+    // Set true per card to restore the old behaviour on a card too small to
+    // ever hold an untiled decode, where tiling is the only way to finish.
+    bool ltx_tiled_decode     = false;
     // Tile-batched RealESRGAN upscaler (rrdbnet_tiled_forward). Same idea
     // as vae_tile_batch — pack N tiles into one net->forward(). Cards with
     // small L2 / few SMs benefit most because per-launch overhead dominates.
@@ -571,6 +589,7 @@ struct GpuConfig {
     std::optional<int> batch_window_ms;
     std::optional<int> batch_max;
     std::optional<int> vae_tile_batch;
+    std::optional<bool> ltx_tiled_decode;   // see DefaultsConfig::ltx_tiled_decode
     std::optional<int> upscale_tile_batch;
     std::optional<int> cudnn_workspace_mib;
     std::optional<int> max_input_edge;
@@ -741,6 +760,9 @@ inline int eff_batch_max(const GpuConfig& g, const DefaultsConfig& d) {
 }
 inline int eff_vae_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
     return g.vae_tile_batch.value_or(d.vae_tile_batch);
+}
+inline bool eff_ltx_tiled_decode(const GpuConfig& g, const DefaultsConfig& d) {
+    return g.ltx_tiled_decode.value_or(d.ltx_tiled_decode);
 }
 inline int eff_upscale_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
     return g.upscale_tile_batch.value_or(d.upscale_tile_batch);

@@ -1198,6 +1198,13 @@ int main(int argc, char** argv) {
         for (const auto& c : ini.gpus) {
             if (c.uuid == g_uuid) { gcfg = &c; break; }
         }
+        // Per-card LTX tiled-decode permission. Resolved once here so the
+        // decode stage asks a cheap map instead of reaching into Config on
+        // the hot path. Default false: evict rather than tile.
+        foxburrow::ltx_set_tiled_decode_allowed(
+            enabled_cuda_index[i],
+            gcfg ? foxburrow::eff_ltx_tiled_decode(*gcfg, ini.defaults)
+                 : ini.defaults.ltx_tiled_decode);
         const int ws_mib = gcfg ? foxburrow::eff_cudnn_workspace_mib(*gcfg, ini.defaults)
                                 : ini.defaults.cudnn_workspace_mib;
         const std::size_t cudnn_ws_bytes =

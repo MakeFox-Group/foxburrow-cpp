@@ -673,6 +673,12 @@ std::optional<int> get_opt_int(const Section& s, const std::string& key) {
     return parse_int(it->second);
 }
 
+std::optional<bool> get_opt_bool(const Section& s, const std::string& key) {
+    auto it = s.find(key);
+    if (it == s.end()) return std::nullopt;
+    return parse_bool(it->second);
+}
+
 }  // namespace
 
 Config load_config_from_ini(const std::filesystem::path& path) {
@@ -947,6 +953,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.batch_window_ms       = get_or<int>(*s, "batch_window_ms",       c.defaults.batch_window_ms);
         c.defaults.batch_max             = get_or<int>(*s, "batch_max",             c.defaults.batch_max);
         c.defaults.vae_tile_batch        = get_or<int>(*s, "vae_tile_batch",        c.defaults.vae_tile_batch);
+        c.defaults.ltx_tiled_decode      = get_or<bool>(*s, "ltx_tiled_decode",  c.defaults.ltx_tiled_decode);
         c.defaults.upscale_tile_batch    = get_or<int>(*s, "upscale_tile_batch",    c.defaults.upscale_tile_batch);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
         c.defaults.vram_safety_margin_mib = get_or<int>(*s, "vram_safety_margin_mib", c.defaults.vram_safety_margin_mib);
@@ -1121,6 +1128,9 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         g.batch_window_ms       = get_opt_int(s, "batch_window_ms");
         g.batch_max             = get_opt_int(s, "batch_max");
         g.vae_tile_batch        = get_opt_int(s, "vae_tile_batch");
+        // Per-card: may the LTX video decode TILE, or must it evict until an
+        // untiled decode fits? Default (from [defaults]) is evict.
+        g.ltx_tiled_decode      = get_opt_bool(s, "ltx_tiled_decode");
         g.upscale_tile_batch    = get_opt_int(s, "upscale_tile_batch");
         g.cudnn_workspace_mib   = get_opt_int(s, "cudnn_workspace_mib");
         g.prefetch_depth        = get_opt_int(s, "prefetch_depth");

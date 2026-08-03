@@ -471,6 +471,31 @@ static bool g_ltx_cuda_graph = false;
 void ltx_set_cuda_graph(bool on) { g_ltx_cuda_graph = on; }
 bool ltx_cuda_graph_enabled() { return g_ltx_cuda_graph; }
 
+// Per-CARD tiling permission, resolved from [GPU-...] ltx_tiled_decode with the
+// [defaults] value behind it. Set once at startup by main(), keyed by cuda index
+// so the decode stage can ask without reaching into Config from the hot path.
+namespace {
+std::mutex& ltx_tile_mu() { static std::mutex m; return m; }
+std::unordered_map<int, bool>& ltx_tile_map() {
+    static std::unordered_map<int, bool> m; return m;
+}
+}  // namespace
+
+void ltx_set_tiled_decode_allowed(int cuda_index, bool allowed) {
+    std::lock_guard lk(ltx_tile_mu());
+    ltx_tile_map()[cuda_index] = allowed;
+    spdlog::info("[ltx] cuda:{} tiled VAE decode {} (ltx_tiled_decode)",
+                 cuda_index, allowed ? "ALLOWED" : "DISABLED — will evict to fit");
+}
+
+bool ltx_tiled_decode_allowed(int cuda_index) {
+    std::lock_guard lk(ltx_tile_mu());
+    auto it = ltx_tile_map().find(cuda_index);
+    // Default FALSE: prefer eviction over a softer clip. A card that genuinely
+    // cannot hold an untiled decode sets ltx_tiled_decode = true.
+    return it != ltx_tile_map().end() ? it->second : false;
+}
+
 LtxPipeline::LtxPipeline(torch::Device device, c10::ScalarType inference_dtype)
     : device_(device), dtype_(inference_dtype) {}
 
@@ -1741,8 +1766,36 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
 
     const std::size_t avail = vreg ? vcard.available_bytes() : 0;
 
+    // TILING IS OPT-IN PER CARD ([GPU-...] ltx_tiled_decode, default false).
+    //
+    // Tiling is not free quality: the decoder's convs use padding({0,1,1}) —
+    // ZERO spatial padding — so every tile computes its border against zeros
+    // instead of its neighbour's content, and the damage grows as the tile
+    // shrinks. Measured on one clip: a 20-latent tile looked right, a 14-latent
+    // tile (same job, less free VRAM) was visibly softer.
+    //
+    // The decode is the LAST stage of the job — DiT, connectors and text encoder
+    // are all finished — so there is 15+ GiB of dead weight on the card that can
+    // simply be evicted. load_tae(full_cost) above already asked for the untiled
+    // working set; when tiling is off we ask AGAIN and harder, taking anything
+    // not pinned, because one reload on the NEXT job is a better trade than a
+    // permanently softer clip on this one.
+    const bool may_tile = ltx_tiled_decode_allowed(device_.index());
+    if (vreg && full_cost > avail && !may_tile) {
+        const std::size_t deficit = full_cost - avail;
+        spdlog::info("[ltx] untiled decode needs {:.1f} GiB, {:.1f} GiB free — "
+                     "evicting {:.1f} GiB (tiling disabled for cuda:{})",
+                     full_cost / 1073741824.0, avail / 1073741824.0,
+                     deficit / 1073741824.0, device_.index());
+        // Keep ONLY the VAE we are about to decode with; everything else on this
+        // card is fair game.
+        vcard.evict_for(deficit, ltx_active({tae_token_}));
+        vcard.reclaim_pool_if_tight(full_cost);
+    }
+    const std::size_t avail_after = (vreg && !may_tile) ? vcard.available_bytes() : avail;
+
     torch::Tensor px;
-    if (vreg && full_cost > avail) {
+    if (vreg && full_cost > avail_after && may_tile) {
         // Report VAE_DECODE_TILED (not VAE_DECODE) when the decode actually tiled —
         // VRAM-driven, matching how SDXL distinguishes the two in queue_stages.
         // (This comment used to name Anima as well; Anima did NOT do this until

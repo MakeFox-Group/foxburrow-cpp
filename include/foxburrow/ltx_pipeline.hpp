@@ -135,6 +135,13 @@ std::filesystem::path ltx_dir();
 void ltx_set_cuda_graph(bool on);
 bool ltx_cuda_graph_enabled();
 
+// Per-CARD: may the LTX video decode tile, or must it evict until an untiled
+// decode fits? [GPU-...] ltx_tiled_decode, defaulting to [defaults]. Set at
+// startup; default false (evict rather than tile — tiling costs real quality
+// because the decoder's convs zero-pad at every tile border).
+void ltx_set_tiled_decode_allowed(int cuda_index, bool allowed);
+bool ltx_tiled_decode_allowed(int cuda_index);
+
 // ---------------------------------------------------------------------------
 // LtxPipeline — the staged (production) LTX-2.3 path.
 //

@@ -529,6 +529,34 @@ bool Gpu::family_committed(const std::string& family,
     return false;
 }
 
+std::size_t Gpu::family_job_count(const std::string& family,
+                                  std::string_view except_job) const {
+    if (family.empty()) return 0;
+    std::lock_guard lk(commit_mu_);
+    std::size_t n = 0;
+    for (const auto& [id, c] : commits_)
+        if (id != except_job && c.family == family) ++n;
+    return n;
+}
+
+void Gpu::set_max_parallel(std::map<std::string, int> caps) {
+    std::lock_guard lk(commit_mu_);
+    max_parallel_ = std::move(caps);
+    for (const auto& [k, v] : max_parallel_) {
+        spdlog::info("[cuda:{}] max_parallel {} = {}{}", cuda_index_, k, v,
+                     v == 0 ? " (disabled on this card)" : "");
+    }
+}
+
+int Gpu::max_parallel_for(const std::string& type) const {
+    if (type.empty()) return -1;
+    std::lock_guard lk(commit_mu_);
+    auto it = max_parallel_.find(type);
+    // NO ENTRY = UNCAPPED. The type inherits parallel_stages, which is what
+    // makes "cap only ltx" leave bgremove free to use every lane.
+    return it == max_parallel_.end() ? -1 : it->second;
+}
+
 void Gpu::release_job(const std::string& job) {
     std::lock_guard lk(commit_mu_);
     commits_.erase(job);

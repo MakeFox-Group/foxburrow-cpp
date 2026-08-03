@@ -141,6 +141,27 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         }
     }
 
+    // PER-JOB-TYPE LANE CAP ([GPU-...] max_parallel), checked BEFORE the byte
+    // arithmetic: it is a hard operator policy, not a VRAM estimate. `ltx:1`
+    // means never two LTX jobs on this card even if the bytes would fit, which
+    // is the point — a second resident LTX working set does not co-exist with
+    // the first no matter how many lanes are idle.
+    //
+    // A type with no entry is UNCAPPED and inherits parallel_stages, so capping
+    // only ltx still lets four bgremove jobs share the card.
+    if (!fam.empty()) {
+        const int lim = card.max_parallel_for(fam);
+        if (lim >= 0) {
+            const std::size_t running = card.family_job_count(fam, pj->id());
+            if (running >= static_cast<std::size_t>(lim)) {
+                spdlog::info("[co-residency] defer job {} on cuda:{} — {} at its "
+                             "per-type limit ({} running, max_parallel {})",
+                             pj->id(), card.cuda_index(), fam, running, lim);
+                return false;
+            }
+        }
+    }
+
     // Exclude our own prior commitment: a job re-admitted onto the card it
     // already holds must not be charged twice and refused by itself.
     const std::size_t others = card.committed_bytes(pj->id());

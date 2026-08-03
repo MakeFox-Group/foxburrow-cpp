@@ -237,6 +237,25 @@ struct DefaultsConfig {
     // Set true per card to restore the old behaviour on a card too small to
     // ever hold an untiled decode, where tiling is the only way to finish.
     bool ltx_tiled_decode     = false;
+    // PER-JOB-TYPE PARALLELISM CAP, on top of parallel_stages.
+    //
+    //   [GPU-<uuid>]
+    //   parallel_stages = 4
+    //   max_parallel    = ltx:1, anima:2
+    //
+    // parallel_stages is the card's TOTAL lane count; this caps how many of
+    // those lanes one job type may occupy at once. The example allows any mix
+    // up to 4 — SDXL×4, or SDXL×3 + LTX, or ANIMA×2 + SDXL + LTX — but never
+    // two LTX, because a second resident LTX working set does not fit next to
+    // the first no matter how many lanes are free.
+    //
+    // A TYPE THAT IS NOT LISTED IS NOT CAPPED: it inherits parallel_stages, so
+    // with the config above four bgremove jobs may run in parallel. Absence
+    // means "no opinion", never "one".
+    //
+    // Keys are family names as they appear in a job: sdxl, anima, ltx, wan,
+    // zimage, flux2 — plus the standalone kinds upscale, bgremove, vlm, tag.
+    std::map<std::string, int> max_parallel;
     // Tile-batched RealESRGAN upscaler (rrdbnet_tiled_forward). Same idea
     // as vae_tile_batch — pack N tiles into one net->forward(). Cards with
     // small L2 / few SMs benefit most because per-launch overhead dominates.
@@ -590,6 +609,10 @@ struct GpuConfig {
     std::optional<int> batch_max;
     std::optional<int> vae_tile_batch;
     std::optional<bool> ltx_tiled_decode;   // see DefaultsConfig::ltx_tiled_decode
+    // Per-card `max_parallel = ltx:1, anima:2`. MERGED over [defaults] rather
+    // than replacing it, so a card can cap one extra type without restating the
+    // fleet-wide ones. An unlisted type stays uncapped (= parallel_stages).
+    std::map<std::string, int> max_parallel;
     std::optional<int> upscale_tile_batch;
     std::optional<int> cudnn_workspace_mib;
     std::optional<int> max_input_edge;
@@ -763,6 +786,15 @@ inline int eff_vae_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
 }
 inline bool eff_ltx_tiled_decode(const GpuConfig& g, const DefaultsConfig& d) {
     return g.ltx_tiled_decode.value_or(d.ltx_tiled_decode);
+}
+// MERGE, not replace: [defaults] supplies the fleet-wide caps and the card adds
+// or overrides individual types. A type absent from BOTH is uncapped and simply
+// inherits parallel_stages.
+inline std::map<std::string, int>
+eff_max_parallel(const GpuConfig& g, const DefaultsConfig& d) {
+    std::map<std::string, int> out = d.max_parallel;
+    for (const auto& [k, v] : g.max_parallel) out[k] = v;
+    return out;
 }
 inline int eff_upscale_tile_batch(const GpuConfig& g, const DefaultsConfig& d) {
     return g.upscale_tile_batch.value_or(d.upscale_tile_batch);

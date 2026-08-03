@@ -1205,6 +1205,10 @@ int main(int argc, char** argv) {
             enabled_cuda_index[i],
             gcfg ? foxburrow::eff_ltx_tiled_decode(*gcfg, ini.defaults)
                  : ini.defaults.ltx_tiled_decode);
+        // Per-job-type lane caps, [defaults] merged under [GPU-...]. A type with
+        // no entry stays uncapped and inherits parallel_stages.
+        g.set_max_parallel(gcfg ? foxburrow::eff_max_parallel(*gcfg, ini.defaults)
+                                : ini.defaults.max_parallel);
         const int ws_mib = gcfg ? foxburrow::eff_cudnn_workspace_mib(*gcfg, ini.defaults)
                                 : ini.defaults.cudnn_workspace_mib;
         const std::size_t cudnn_ws_bytes =

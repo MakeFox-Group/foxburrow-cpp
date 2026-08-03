@@ -230,6 +230,22 @@ public:
     // working set is already paid for and must not be charged again.
     [[nodiscard]] bool family_committed(const std::string& family,
                                         std::string_view except_job = {}) const;
+    // How many OTHER jobs of this family hold the card right now.
+    [[nodiscard]] std::size_t family_job_count(const std::string& family,
+                                               std::string_view except_job = {}) const;
+
+    // ---- PER-JOB-TYPE PARALLELISM CAP ([GPU-...] max_parallel) -------------
+    //
+    // parallel_stages is the card's total lane count; this caps how many of
+    // those lanes ONE job type may occupy. Set once at startup from the merged
+    // [defaults] + [GPU-...] maps.
+    //
+    // A type with NO entry is UNCAPPED — it inherits parallel_stages. Absence
+    // means "no opinion", never "one at a time", so a card that caps only ltx
+    // still runs four bgremove jobs in parallel.
+    void set_max_parallel(std::map<std::string, int> caps);
+    // 0 = this type is disabled here; <0 = uncapped (no entry).
+    [[nodiscard]] int max_parallel_for(const std::string& type) const;
     // Sum of live commitments, optionally excluding one job -- the caller's own,
     // so a job re-asking about a card it already holds is not charged twice.
     std::size_t committed_bytes(std::string_view except_job = {}) const;
@@ -500,6 +516,9 @@ private:
     mutable std::mutex                             commit_mu_;
     struct JobCommit { std::size_t bytes = 0; std::string family; };
     std::unordered_map<std::string, JobCommit>     commits_;
+    // Per-job-type lane caps (see set_max_parallel). Written once at startup,
+    // read under commit_mu_ alongside the commitments it is compared against.
+    std::map<std::string, int>                     max_parallel_;
     std::string         uuid_;
     std::string         name_;
     cudaDeviceProp      props_{};

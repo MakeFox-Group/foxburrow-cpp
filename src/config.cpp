@@ -679,6 +679,38 @@ std::optional<bool> get_opt_bool(const Section& s, const std::string& key) {
     return parse_bool(it->second);
 }
 
+// `max_parallel = ltx:1, anima:2` -> {{"ltx",1},{"anima",2}}.
+//
+// An absent key yields an EMPTY map, which means "no type is capped" — every
+// type then inherits parallel_stages. That is deliberately different from a
+// cap of 1: absence is "no opinion", not "one at a time".
+std::map<std::string, int> parse_max_parallel(const Section& s,
+                                              const std::string& where) {
+    std::map<std::string, int> out;
+    auto it = s.find("max_parallel");
+    if (it == s.end()) return out;
+    for (const auto& tok : split_csv(it->second)) {
+        const auto colon = tok.find(':');
+        if (colon == std::string::npos) {
+            throw std::runtime_error(
+                "config: [" + where + "] max_parallel entry '" + tok +
+                "' is not <type>:<n> — e.g. max_parallel = ltx:1, anima:2");
+        }
+        std::string key = tok.substr(0, colon);
+        const std::string val = tok.substr(colon + 1);
+        // Trim; split_csv already strips the outer whitespace of each token.
+        while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back()))) key.pop_back();
+        const int n = parse_int(val);
+        if (n < 0) {
+            throw std::runtime_error(
+                "config: [" + where + "] max_parallel " + key +
+                " must be >= 0 (0 disables the type on this card)");
+        }
+        out[key] = n;
+    }
+    return out;
+}
+
 }  // namespace
 
 Config load_config_from_ini(const std::filesystem::path& path) {
@@ -954,6 +986,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.batch_max             = get_or<int>(*s, "batch_max",             c.defaults.batch_max);
         c.defaults.vae_tile_batch        = get_or<int>(*s, "vae_tile_batch",        c.defaults.vae_tile_batch);
         c.defaults.ltx_tiled_decode      = get_or<bool>(*s, "ltx_tiled_decode",  c.defaults.ltx_tiled_decode);
+        c.defaults.max_parallel          = parse_max_parallel(*s, "defaults");
         c.defaults.upscale_tile_batch    = get_or<int>(*s, "upscale_tile_batch",    c.defaults.upscale_tile_batch);
         c.defaults.cudnn_workspace_mib   = get_or<int>(*s, "cudnn_workspace_mib",   c.defaults.cudnn_workspace_mib);
         c.defaults.vram_safety_margin_mib = get_or<int>(*s, "vram_safety_margin_mib", c.defaults.vram_safety_margin_mib);
@@ -1131,6 +1164,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         // Per-card: may the LTX video decode TILE, or must it evict until an
         // untiled decode fits? Default (from [defaults]) is evict.
         g.ltx_tiled_decode      = get_opt_bool(s, "ltx_tiled_decode");
+        g.max_parallel          = parse_max_parallel(s, name);
         g.upscale_tile_batch    = get_opt_int(s, "upscale_tile_batch");
         g.cudnn_workspace_mib   = get_opt_int(s, "cudnn_workspace_mib");
         g.prefetch_depth        = get_opt_int(s, "prefetch_depth");

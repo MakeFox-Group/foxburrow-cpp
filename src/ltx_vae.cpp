@@ -258,6 +258,36 @@ LtxVideoVAEImpl::LtxVideoVAEImpl() {
     }
     // 129 = 128 latent means + 1 uniform log-variance.
     enc_conv_out = register_module("enc_conv_out", conv3d_k3(1024, kLatentChannels + 1));
+
+    // THE LATENT WHITENING STATS MUST BE REGISTERED BUFFERS.
+    //
+    // These were plain torch::Tensor members, assigned in load(). That works
+    // only while every materialisation runs load() — and the LTX VAE passes a
+    // BUILDER, so after its first eviction it comes back through the
+    // host-master RESTORE path instead: builder() constructs a fresh module and
+    // restore_module_from_host() pours it. Both capture_module_to_host and
+    // restore walk named_parameters()/named_buffers(), so an unregistered member
+    // is captured by neither. The restored VAE therefore had
+    // mean_of_means_.defined() == FALSE and decode() silently skipped
+    // un-normalisation altogether — `x * std + mean` never ran, the decoder got
+    // latents in the wrong space, and the clip came out with blown-out colour.
+    //
+    // Silent by construction: the "no per_channel_statistics" warning lives in
+    // load(), which the restore path does not call, so nothing said a word.
+    // Measured: the FIRST decode after a cold load was fine and every decode
+    // after an evict+restore was not, which is why it tracked memory pressure
+    // (i.e. sharing the card) rather than anything about lanes.
+    //
+    // Defaults are the IDENTITY transform (mean 0, std 1), so a checkpoint
+    // genuinely lacking the stats behaves as it did before rather than scaling
+    // by garbage. fp32 deliberately: rounding a whitening transform into bf16
+    // shifts the decoded range.
+    mean_of_means_ = register_buffer(
+        "per_channel_statistics_mean_of_means",
+        torch::zeros({kLatentChannels}, torch::kFloat32));
+    std_of_means_ = register_buffer(
+        "per_channel_statistics_std_of_means",
+        torch::ones({kLatentChannels}, torch::kFloat32));
 }
 
 // Linear 0..1 ramp of `n` values, used to feather a tile edge.
@@ -406,10 +436,12 @@ void LtxVideoVAEImpl::load(SafetensorsFile& f, torch::Device device, c10::Scalar
     // Per-channel latent statistics. Kept in fp32: they are a whitening
     // transform, and rounding them into bf16 shifts the decoded range.
     if (f.get("per_channel_statistics.mean-of-means")) {
-        mean_of_means_ = f.materialize("per_channel_statistics.mean-of-means")
-                             .to(torch::kFloat32).to(device);
-        std_of_means_  = f.materialize("per_channel_statistics.std-of-means")
-                             .to(torch::kFloat32).to(device);
+        // set_data, NOT assignment — these are REGISTERED BUFFERS and the module
+        // must keep owning them (see the constructor for why).
+        mean_of_means_.set_data(f.materialize("per_channel_statistics.mean-of-means")
+                                    .to(torch::kFloat32).to(device));
+        std_of_means_.set_data(f.materialize("per_channel_statistics.std-of-means")
+                                   .to(torch::kFloat32).to(device));
         loaded += 2;
     } else {
         spdlog::warn("[ltx-vae] no per_channel_statistics — latents will NOT be "

@@ -1771,6 +1771,15 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
             // Overlap tracks the tile (never >= it, or decode_tiled's guard trips):
             // a quarter keeps the feather ratio the 32 case was tuned at; the 2-latent
             // floor uses overlap 1 (step 1).
+            // (Overlap left at tile/4. A wider feather was tried when the tiled
+            // clip showed tile-aligned artefacts, on the theory that it was a
+            // receptive-field seam — but the artefacts were SHIFTS IN THE
+            // CORRUPTION per tile, not hard borders at the joins. That is what
+            // ONE broken decode looks like applied N times: decode_tiled calls
+            // decode() per tile, so a decode that skipped un-normalisation
+            // corrupts each tile independently and the variation lands on tile
+            // boundaries. Tiling was never the fault; widening the feather would
+            // have cost VRAM and hidden nothing.)
             const int64_t overlap = std::max<int64_t>(1, tile / 4);
             spdlog::info("[ltx] tiled VAE decode: {} latent tile, {} overlap "
                          "(untiled needs {:.1f} GiB, {:.1f} GiB free)",

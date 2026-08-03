@@ -22,6 +22,7 @@
 #include "foxburrow/gpu_class.hpp"       // GpuClass::of — quantisation is per-card
 
 #include <algorithm>
+#include <limits>
 #include <chrono>
 #include <thread>
 #include <unordered_map>
@@ -136,10 +137,34 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
                                 ? raw_cap - trapped
                                 : raw_cap / 3;
 
-    std::size_t peak = 0;
-    for (const auto& st : foxburrow::WorkQueue::instance().stages_of(pj->id()))
-        if (st) peak = std::max(peak, st->expected_vram_cost(card));
+    // PEAK for the commitment, ENTRY for the decision.
+    //
+    // A job's stages run SEQUENTIALLY and each has its own reserve
+    // (reserve_stage_run / ltx_ensure_vram) that gates it at the moment it runs.
+    // Refusing the whole DAG because its eventual peak does not fit RIGHT NOW is
+    // both redundant and harmful: a second video was blocked outright because
+    // its 12 GiB denoise would not fit, when its next actual step was a ~1 GiB
+    // text encode that fits trivially. The card ran strictly one video at a time
+    // with a lane idle, and the queued job did nothing at all until the first
+    // finished — no text encode, no image encode, no pipelining.
+    //
+    // So decide on what the job needs to START. If the cheap head stages fit, it
+    // gets in and makes progress; when it reaches its heavy stage, THAT stage's
+    // own reserve decides whether it runs now or waits, which is the mechanism
+    // built for exactly this question and the only one with live numbers.
+    //
+    // The COMMITMENT stays the peak (clamped below), so it still throttles what
+    // is admitted after it — this loosens the entry test, not the accounting.
+    std::size_t peak  = 0;
+    std::size_t entry = std::numeric_limits<std::size_t>::max();
+    for (const auto& st : foxburrow::WorkQueue::instance().stages_of(pj->id())) {
+        if (!st) continue;
+        const std::size_t c = st->expected_vram_cost(card);
+        peak = std::max(peak, c);
+        if (c > 0) entry = std::min(entry, c);
+    }
     if (peak == 0) return true;
+    if (entry == std::numeric_limits<std::size_t>::max()) entry = peak;
 
     // ...PLUS THE FAMILY'S SHARED RESIDENT WORKING SET.
     //

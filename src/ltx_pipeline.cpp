@@ -532,15 +532,18 @@ LtxPipeline::Geometry LtxPipeline::geometry_for(const GenerateParams& req) {
 // ---- component residency -------------------------------------------------
 
 LtxTextEncoder& LtxPipeline::load_text() {
+    // Cached handles: opening these per job re-read ~14 GiB from disk on
+    // the critical path. The cache keeps the parsed file (and its host
+    // buffer) alive across jobs, so a warm load is a header lookup.
+    auto gf = bundle_.text_encoder ? bundle_.text_encoder
+                                   : SafetensorsFile::open(ltx_gemma_path());
+    auto pf = bundle_.text_projection ? bundle_.text_projection
+                                      : SafetensorsFile::open(ltx_proj_path());
+    const auto payload = payload_hash_of(content_tag(gf->path()) + ":ltx_text");
+    // Store, not handle — see load_conn().
+    if (text_ && !ltx_text_cache().resident_copy(payload, device_, dtype_).valid())
+        unload_text();
     if (!text_) {
-        // Cached handles: opening these per job re-read ~14 GiB from disk on
-        // the critical path. The cache keeps the parsed file (and its host
-        // buffer) alive across jobs, so a warm load is a header lookup.
-        auto gf = bundle_.text_encoder ? bundle_.text_encoder
-                                       : SafetensorsFile::open(ltx_gemma_path());
-        auto pf = bundle_.text_projection ? bundle_.text_projection
-                                          : SafetensorsFile::open(ltx_proj_path());
-        const auto payload = payload_hash_of(content_tag(gf->path()) + ":ltx_text");
         auto loaded = ltx_text_cache().get(
             payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
             /*evict_priority=*/1.0, gf,
@@ -604,14 +607,33 @@ LtxConnector& LtxPipeline::load_conn() {
     // untracked memory it has no handle on (that is exactly what
     // "tracked=0 | UNTRACKED-live=14719 MiB" in the OOM diagnostic meant).
     // Releasing explicitly, in stage order, is what makes the DAG fit.
+    auto df = bundle_.primary ? bundle_.primary
+                              : SafetensorsFile::open(ltx_dit_path());
+    const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_conn");
+    // THE PIPELINE HANDLE IS NOT A RESIDENCY ANSWER.
+    //
+    // `if (!conn_)` trusted this lane's local holder. The STORE owns residency,
+    // and it can evict this copy between jobs -- so a pipeline that loaded the
+    // connector on a previous job keeps a non-null handle to a module whose
+    // device storage has been freed, and load_conn() returns it without
+    // reloading. The forward then runs on dead weights.
+    //
+    // Measured, prod job 30890266: EVICT ltx:ltx_connector and
+    // ltx:ltx_audio_connector at 01:41:17.869 (making room for this very job),
+    // then CONNECT at 01:41:21.057 completing in 19 ms with NO LOAD_CONNECTOR
+    // row at all -- against 2451 ms and two real LOAD_CONNECTORs on the good job
+    // 30890242 one minute earlier. The context it produced was garbage, the DiT
+    // sampled from it, and the video came out as noise. No error, no crash.
+    //
+    // Ask the store. resident_copy() never materialises, so this is a lookup on
+    // the warm path and a correct reload on the cold one.
+    if (conn_ && !ltx_conn_cache().resident_copy(payload, device_, dtype_).valid())
+        unload_conn();
     if (!conn_) {
         unload_text();
         ltx_ensure_vram(device_, vram_coeff::kLtxConnBytes + vram_coeff::kLtxAudioConnBytes +
                             vram_coeff::kLtxTextActBytes,
                         {}, "connect");
-        auto df = bundle_.primary ? bundle_.primary
-                                  : SafetensorsFile::open(ltx_dit_path());
-        const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_conn");
         auto loaded = ltx_conn_cache().get(
             payload, device_, dtype_, "ltx_connector", "LTX-Connector",
             // Lowest retention of the four: 1.9 GiB that runs ONCE per job, so
@@ -646,10 +668,16 @@ void LtxPipeline::unload_conn() {
 // The audio connector is the 2048-wide twin of load_conn(). It is a quarter the
 // size and runs in the same stage, so it shares the connector's retention.
 LtxConnector& LtxPipeline::load_audio_conn() {
+    auto df = bundle_.primary ? bundle_.primary
+                              : SafetensorsFile::open(ltx_dit_path());
+    const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_aconn");
+    // Store, not handle — see load_conn(). This one was evicted in the same
+    // sweep as the video connector on job 30890266.
+    if (aconn_ && !ltx_audio_conn_cache().resident_copy(payload, device_, dtype_).valid()) {
+        aconn_token_ = ledger::kInvalidToken;
+        aconn_ = LtxConnector{nullptr};
+    }
     if (!aconn_) {
-        auto df = bundle_.primary ? bundle_.primary
-                                  : SafetensorsFile::open(ltx_dit_path());
-        const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_aconn");
         auto loaded = ltx_audio_conn_cache().get(
             payload, device_, dtype_, "ltx_audio_connector", "LTX-AudioConnector",
             /*evict_priority=*/0.25, df,
@@ -958,11 +986,14 @@ void LtxPipeline::unload_dit() {
 bool LtxPipeline::dit_loaded() const { return static_cast<bool>(dit_); }
 
 LtxLatentUpsampler& LtxPipeline::load_ups() {
+    auto uf = SafetensorsFile::open(g_ltx_dir / kUpsFile);
+    const auto payload = payload_hash_of(content_tag(uf->path()) + ":ltx_ups");
+    // Store, not handle — see load_conn().
+    if (ups_ && !ltx_ups_cache().resident_copy(payload, device_, dtype_).valid())
+        unload_ups();
     if (!ups_) {
         unload_text(); unload_conn(); unload_dit();
         ltx_ensure_vram(device_, 1200ull * 1024 * 1024, {}, "upsample");
-        auto uf = SafetensorsFile::open(g_ltx_dir / kUpsFile);
-        const auto payload = payload_hash_of(content_tag(uf->path()) + ":ltx_ups");
         auto loaded = ltx_ups_cache().get(
             payload, device_, dtype_, "ltx_ups", "LTX-Upsampler",
             /*evict_priority=*/0.3, uf,
@@ -994,10 +1025,16 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     // no-op, but the caller's working set still has to be made room for.
     unload_text(); unload_conn(); unload_dit(); unload_ups();
 
+    auto tf = bundle_.vae ? bundle_.vae : SafetensorsFile::open(ltx_vae_path());
+    const auto payload = payload_hash_of(content_tag(tf->path()) + ":ltx_vae");
+    // Store, not handle — see load_conn(). This is the same defect that made a
+    // VAE_DECODE complete in 35 ms with no reload on job 30886666.
+    if (tae_ && !ltx_vae_cache().resident_copy(payload, device_, dtype_).valid()) {
+        tae_token_ = ledger::kInvalidToken;
+        tae_ = LtxVideoVAE{nullptr};
+    }
     if (!tae_) {
         ltx_ensure_vram(device_, vram_coeff::kLtxTaeBytes, {}, "vae");
-        auto tf = bundle_.vae ? bundle_.vae : SafetensorsFile::open(ltx_vae_path());
-        const auto payload = payload_hash_of(content_tag(tf->path()) + ":ltx_vae");
         auto loaded = ltx_vae_cache().get(
             payload, device_, dtype_, "ltx_tae", "LTX-VAE",
             /*evict_priority=*/0.5, tf,

@@ -105,7 +105,21 @@ sdxl_keep_keys(const foxburrow::ModelRef& m, std::initializer_list<SdxlComp> com
     std::vector<foxburrow::ContentKey> out;
     auto* disp = dispatcher_for_generate();
     if (!disp || m.label.empty()) return out;
-    const auto p = disp->sdxl_payloads_for(m.label);
+    // STRIP THE BAKE SUFFIX BEFORE THE REGISTRY LOOKUP.
+    //
+    // A LoRA'd job's stage label is "<stem>#bake=<hex>" (baked_label), but
+    // find_checkpoint keys on the BARE STEM -- so the lookup missed for every
+    // baked job and sdxl_keep_keys returned {}. An empty keep set does not fail
+    // loudly; it just means the UNet/CLIP a LoRA'd denoise is about to run on
+    // are unpinned and can be evicted mid-forward.
+    //
+    // The payloads we want are the CLEAN checkpoint's regardless: the ledger
+    // entries for a baked variant carry the same component payloads (the bake
+    // sig lives in the key and the label, not in the per-component hashes).
+    std::string stem = m.label;
+    if (const auto hash = stem.find("#bake="); hash != std::string::npos)
+        stem.resize(hash);
+    const auto p = disp->sdxl_payloads_for(stem);
     auto add = [&](const foxburrow::ComponentPayloadHash& h, foxburrow::ModelSubkind sk) {
         if (!h.valid()) return;             // never loaded → cannot be resident
         foxburrow::ContentKey k;

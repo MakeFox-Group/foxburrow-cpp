@@ -775,11 +775,18 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
         if (pj->home_gpu() < 0) {                       // §S.2.2 ACCEPT whole DAG -> one home GPU
             auto dec = accept_gate_->try_accept(pj->id(), /*demotion_D=*/0);
             if (dec.accepted && !co_resident_admit(pj, dec.home_gpu)) {
-                // Over-committed card: leave the stage Ready and re-offer next
-                // tick. NOT on_stage_failed -- this is "not right now", the same
-                // transient the pooled path already models, and failing the job
-                // would turn a scheduling decision into a user-visible error.
-                prep_pending_.store(true, std::memory_order_release);
+                // Over-committed card: leave the stage Ready and re-offer on the
+                // NORMAL tick. NOT on_stage_failed -- this is "not right now",
+                // the same transient the pooled path already models.
+                //
+                // DO NOT arm the short tick here. prep_pending_ schedules a 20ms
+                // re-tick, and a deferral is not something 20ms can change: the
+                // card frees when a RUNNING job finishes, which is orders of
+                // magnitude slower. Arming it produced a livelock -- defer, wake
+                // in 20ms, defer again -- that spun the log at ~50 lines/second
+                // and starved every queued job on the card. The condition that
+                // clears this is a job going terminal, and that path already
+                // wakes the driver.
                 continue;
             }
             if (dec.accepted) {

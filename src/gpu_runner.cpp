@@ -396,7 +396,52 @@ void GpuRunner::loop() {
                     // is the footprint. Derive the current model's tokens from
                     // the registry snapshot by label and keep them; evict
                     // everything else non-pinned + emptyCache.
+                    //
+                    // KEEP BY DECLARATION, NOT BY LABEL EQUALITY.
+                    //
+                    // This matched `s.label == stage->model_ref().label`, which
+                    // is the REQUEST model name ("sulphur-2-ltx-2.3-distill-
+                    // nvfp4"). LTX registers its ledger entries under LITERAL
+                    // component labels -- "LTX-DiT", "LTX-Gemma3", "LTX-VAE",
+                    // "LTX-Connector" -- so the comparison matched NOTHING and
+                    // `keep` came out EMPTY for every LTX stage. The teardown
+                    // then freed the running stage's own components: measured at
+                    // 01:21:48 mid ltx_dit_sample, "hard_teardown freed 13845.2
+                    // MiB across 4/6 entries (declined 2, PINNED 0)". The stage
+                    // carried on against what was left and returned rainbow
+                    // noise -- no error, no crash.
+                    //
+                    // Exactly the label-vs-content mismatch 8fad16d fixed for
+                    // keep_tokens(); this call site was missed because it lives
+                    // in the OOM handler and only runs when a card is already in
+                    // trouble, which is the least-exercised path there is.
+                    //
+                    // Stage::keep_set() + tokens_for() is the answer the plan
+                    // built for precisely this question: it matches by CONTENT
+                    // when the key carries a payload and by REFERENCE (family,
+                    // subkind, label) when it does not, so it cannot be defeated
+                    // by a family that names its components differently from the
+                    // model the request asked for.
                     std::unordered_set<ledger::Token> keep;
+                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                        for (auto t : lane_.card().tokens_for((*sp)->keep_set(lane_.card())))
+                            if (t != ledger::kInvalidToken) keep.insert(t);
+                    }
+                    // UNION with the label sweep, never a replacement.
+                    //
+                    // Replacing it would NARROW the keep set for every engine
+                    // whose declaration is tighter than "everything registered
+                    // under this checkpoint label" -- sdxl_denoise declares
+                    // {UNet} where the sweep kept CLIP-L + CLIP-G + UNet + VAE.
+                    // Narrower is not merely slower here: if any stage
+                    // under-declares a component it is actually using, the
+                    // teardown frees it mid-forward and that engine gets the
+                    // exact corruption this change exists to remove.
+                    //
+                    // A union cannot regress anything: every engine keeps at
+                    // least what it kept before, and LTX gains the components
+                    // its literal labels hid from the sweep. Keeping too much
+                    // only costs a reload the next job would have paid anyway.
                     std::string cur;
                     if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
                         cur = (*sp)->model_ref().label;
@@ -618,17 +663,30 @@ void GpuRunner::loop() {
                     && lane_.card().foreign_aux_inflight() == 0
                     && lane_.card().teardown_interval_elapsed()) {
                     // Keep THIS work's own model resident so the teardown never
-                    // forces a PCIe reload of the in-flight job's weights (the same
-                    // label-derived keep set the never-OOM backstop above uses).
+                    // forces a PCIe reload of the in-flight job's weights.
+                    //
+                    // Declaration first, for the same reason as the OOM backstop
+                    // above: a label sweep compares the REQUEST model name against
+                    // ledger entries a family may register under literal component
+                    // labels, so for LTX it matched nothing and kept nothing.
                     std::unordered_set<ledger::Token> keep;
-                    std::string cur;
-                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
-                        cur = (*sp)->model_ref().label;
-                    else if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
-                        cur = (*jp)->primary_model().label;
-                    if (!cur.empty())
-                        for (const auto& s : lane_.card().residency_snapshot())
-                            if (s.label == cur) keep.insert(s.token);
+                    if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w)) {
+                        for (auto t : lane_.card().tokens_for((*sp)->keep_set(lane_.card())))
+                            if (t != ledger::kInvalidToken) keep.insert(t);
+                    }
+                    // Union, not replacement — see the OOM backstop above for why
+                    // narrowing this set would hand every other engine the bug
+                    // it is fixing for LTX.
+                    {
+                        std::string cur;
+                        if (auto* sp = std::get_if<std::shared_ptr<Stage>>(&w))
+                            cur = (*sp)->model_ref().label;
+                        else if (auto* jp = std::get_if<std::shared_ptr<Job>>(&w))
+                            cur = (*jp)->primary_model().label;
+                        if (!cur.empty())
+                            for (const auto& s : lane_.card().residency_snapshot())
+                                if (s.label == cur) keep.insert(s.token);
+                    }
                     // Take the card OUT of placement for the teardown (healthy
                     // transient — NOT go_offline, which is a fault). The scheduler
                     // routes incoming work to other cards instead of letting a job
@@ -651,9 +709,10 @@ void GpuRunner::loop() {
                     lane_.card().set_defragging(false);
                     spdlog::warn("[gpu-{}] defrag teardown — card was taken offline, "
                                  "returned {:.0f} MiB to the driver, back online; "
-                                 "rebuilds lazily (kept current model '{}')",
+                                 "rebuilds lazily (kept {} component(s) of the "
+                                 "in-flight stage)",
                                  lane_.index(), freed / (1024.0 * 1024.0),
-                                 cur.empty() ? "<none>" : cur.c_str());
+                                 keep.size());
                 }
             }
         }

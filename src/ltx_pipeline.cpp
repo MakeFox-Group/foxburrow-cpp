@@ -739,9 +739,12 @@ static void ltx_publish_writer_fence(const std::shared_ptr<std::shared_mutex>& m
         ev->record(c10::cuda::getCurrentCUDAStream(dev.index()));
     }
     std::lock_guard lk(shared_ev_mu());
-    auto& slot = shared_ev_map()[mu.get()];
-    slot.writer_ev = std::move(ev);
-    slot.reader_evs.clear();   // readers of the PREVIOUS copy are irrelevant now
+    // Only the writer event is replaced. Reader events are deliberately LEFT
+    // alone: get() also returns warm, where nothing was copied and a reader may
+    // still be in flight, and this cannot tell the two apart. Keeping a stale
+    // reader event costs a future writer one block() on an already-complete
+    // event; dropping a live one costs correctness.
+    shared_ev_map()[mu.get()].writer_ev = std::move(ev);
 }
 
 LtxTextEncoder& LtxPipeline::load_text() {

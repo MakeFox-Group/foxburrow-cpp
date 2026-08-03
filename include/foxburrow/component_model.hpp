@@ -85,8 +85,18 @@ public:
     // nullptr when this component has no master (the family opted into neither
     // BuildFn nor HostFn), which is the pre-existing behaviour for everything
     // that has not been converted.
+    // OWNING, not a raw pointer.
+    //
+    // A streaming loader RETAINS this for the life of the device copy (LTX's
+    // set_stream_host, Wan/Z-Image/Flux2's set_host_src) and dereferences it for
+    // every block of every step. As a raw pointer its lifetime was the pool's:
+    // ModelPool::evict_to_fit_ erasing the master destroyed the Weights while a
+    // lane was still reading them -- silent garbage, real stage durations, noise
+    // output. Handing over a shared_ptr makes the master outlive any consumer
+    // that kept it, so host eviction stays free to run and correctness no longer
+    // depends on eviction ORDER.
     using LoadFn = std::function<void(HolderT&, torch::Device, c10::ScalarType,
-                                      const Weights*)>;
+                                      const std::shared_ptr<const Weights>&)>;
 
     // Build the master FROM THE SOURCE FILE rather than by capturing a module.
     //
@@ -270,7 +280,7 @@ protected:
                          master_pin->bytes() / (1024.0 * 1024.0), ms);
         } else {
             auto gate_token = model_loader_gate().acquire();
-            loader(*model, device, dtype_, master_pin.get());
+            loader(*model, device, dtype_, master_pin);
         }
         if (device.is_cuda()) {
             c10::cuda::CUDAGuard guard(device);

@@ -167,8 +167,9 @@ class WanDiTImpl : public torch::nn::Module {
     // Wan does a full resident load rather than block-streaming, so without this
     // every reload re-reads multi-GiB weights from DISK.
 public:
-    const foxburrow::Weights* host_src_ = nullptr;
-    void set_host_src(const foxburrow::Weights* w) { host_src_ = w; }
+    // OWNING — see ComponentModel::LoadFn.
+    std::shared_ptr<const foxburrow::Weights> host_src_;
+    void set_host_src(std::shared_ptr<const foxburrow::Weights> w) { host_src_ = std::move(w); }
 private:
 
 public:

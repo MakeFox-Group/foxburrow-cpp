@@ -111,9 +111,6 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
     // pending_ counts masters other threads are mid-produce on. Including it is
     // what makes the pre-commit mean anything: without it every concurrent
     // producer measures a budget none of them has spent yet.
-    // Masters this pass refused to erase because a device copy survived the
-    // unload attempt (i.e. the ledger DECLINED -- something is using it).
-    std::unordered_set<ContentKey, ContentKeyHash> undroppable;
     while (resident_bytes_locked_() + pending_ + incoming > max_bytes_ && !lru_.empty()) {
         auto victim = lru_.end();
         double worst = 1e18;
@@ -136,42 +133,6 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // be used, and dropping it here would guarantee an immediate
             // re-produce of the same model.
             if (keep && *it == *keep) continue;
-            // A MASTER WITH A LIVE DEVICE COPY IS IN USE. NEVER ERASE IT.
-            //
-            // This is the LTX video corruption. The DiT block-streams its
-            // weights out of the master's host Weights through a RAW pointer:
-            // ltx_pipeline.cpp does `m->set_stream_host(host_w)` and
-            // ltx_dit.cpp builds its per-block source as `S{&f, stream_host_}`,
-            // dereferencing it for EVERY block of EVERY step. That pointer is
-            // master_pin.get() from ComponentModel::materialise, and master_pin
-            // dies when materialise returns -- after which the ONLY owner of the
-            // Weights is this pool. A DeviceCopy holds the module and nothing
-            // else, so erasing the master here frees the 18.6 GiB Weights (and
-            // live_pins_, the SafetensorsFile) out from under a sampler that is
-            // still reading them. It returns garbage, no throw, no log: every
-            // stage reports a real duration and the clip is noise.
-            //
-            // The pin_hold / mutation-guard / keep-set fixes are all orthogonal
-            // -- they protect the VRAM ledger, and this is the HOST tier.
-            //
-            // reap_dead() already refuses exactly this ("A resident copy is the
-            // master's whole reason to exist"); evict_to_fit_ never got the
-            // guard. The unload attempt below is allowed to DECLINE (pinned, or
-            // holders_on() > 0) and its return value is discarded, so the erase
-            // ran regardless of whether the copy actually went away.
-            //
-            // Worse, victim scoring is `prio * distance(it, lru_.end())` and the
-            // LRU is only touched on a get_or_produce HIT -- so a long sample
-            // ages its own master to the back of the list while streaming from
-            // it, making the in-flight DiT the PREFERRED victim.
-            // An IDLE master whose copy merely happens to be resident is still a
-            // legitimate victim -- the unload below drops the copy and then the
-            // master goes. So this does not refuse residency outright; it
-            // refuses to erase when the unload was DECLINED, which is precisely
-            // the ledger's "someone is holding this" answer. Refused keys go in
-            // `undroppable` so the loop picks a different victim instead of
-            // spinning on this one.
-            if (undroppable.count(*it)) continue;
             const double prio = priority_of_ ? priority_of_(m->second.model->type()) : 1.0;
             // Position from the back is the recency term; priority scales it, so
             // a low-priority entry needs far less idleness to be chosen.
@@ -196,24 +157,6 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
                     if (const auto tok = m->second.model->device_token_on(*g))
                         g->unload_model(tok);
                 }
-            }
-            // DID THE COPY ACTUALLY GO? unload_model returns 0 when the Entry is
-            // PINNED or still has holders, and that answer was discarded -- the
-            // erase ran either way, destroying the master (and its host Weights)
-            // while a lane was still streaming blocks out of it. Re-ask, and if
-            // anything survived, leave the master alone and pick another victim.
-            //
-            // use_count() != 1 is the same story from the other side: someone
-            // outside this pool holds the master, so the unload loop above was
-            // skipped entirely and erasing would drop it under them.
-            bool still_live = m->second.model.use_count() != 1;
-            if (!still_live && Gpus::initialised()) {
-                for (Gpu* g : Gpus::instance().all())
-                    if (g && m->second.model->device_token_on(*g)) { still_live = true; break; }
-            }
-            if (still_live) {
-                undroppable.insert(k);
-                continue;   // victim stays in lru_ — it is in use, not cold
             }
             map_.erase(m);
         }

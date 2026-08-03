@@ -501,7 +501,7 @@ UmT5Encoder& WanPipeline::load_umt5() {
             payload, impl_->device, torch::kBFloat16, "wan_umt5",
             stage_model_or("Wan-umT5"), /*evict_priority=*/1.0,
             impl_->bundle.text_encoder,
-            [src = impl_->bundle.text_encoder](UmT5Encoder& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [src = impl_->bundle.text_encoder](UmT5Encoder& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 m = UmT5Encoder(UmT5Config{});
                 ComponentLoadScope load_scope(StageKind::LOAD_TEXT_ENCODER,
                                               stage_model_or("Wan-umT5"));
@@ -584,7 +584,8 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
         /*evict_priority=*/sig.empty() ? 1.0 : 0.10,
         impl_->bundle.primary,
         [src = impl_->bundle.primary, fp8, loras]
-        (WanDiT& m, torch::Device dev, c10::ScalarType ldt, const Weights* host_w) {
+        (WanDiT& m, torch::Device dev, c10::ScalarType ldt,
+         const std::shared_ptr<const Weights>& host_w) {
             m = WanDiT();
             m->set_host_src(host_w);   // read RAM, not the mmap
             {
@@ -687,7 +688,7 @@ WanVAE& WanPipeline::load_vae() {
             payload, impl_->device, torch::kBFloat16, "wan_vae",
             stage_model_or("Wan-VAE"), /*evict_priority=*/1.0,
             impl_->bundle.vae,
-            [src = impl_->bundle.vae](WanVAE& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [src = impl_->bundle.vae](WanVAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 m = WanVAE();
                 ComponentLoadScope load_scope(StageKind::LOAD_VAE,
                                               stage_model_or("Wan-VAE"));

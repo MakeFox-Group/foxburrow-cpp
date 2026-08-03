@@ -547,7 +547,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
         auto loaded = ltx_text_cache().get(
             payload, device_, dtype_, "ltx_gemma", "LTX-Gemma3",
             /*evict_priority=*/1.0, gf,
-            [gf, pf](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
+            [gf, pf](LtxTextEncoder& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 // Cold disk read + H2D of the Gemma text encoder — its own timed
                 // LOAD_TEXT_ENCODER row, named by the actual file so the queue log
                 // shows which encoder (nvfp4 vs fp8) this job used.
@@ -640,7 +640,7 @@ LtxConnector& LtxPipeline::load_conn() {
             // Lowest retention of the four: 1.9 GiB that runs ONCE per job, so
             // it is the cheapest thing on the card to give up.
             /*evict_priority=*/0.25, df,
-            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
+            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 ComponentLoadScope _ls(StageKind::LOAD_CONNECTOR, "LTX-Connector");
                 m = LtxConnector(LtxDiTImpl::config_from(*df));
                 m->load(*df, dev, dt);
@@ -683,7 +683,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
         auto loaded = ltx_audio_conn_cache().get(
             payload, device_, dtype_, "ltx_audio_connector", "LTX-AudioConnector",
             /*evict_priority=*/0.25, df,
-            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
+            [df](LtxConnector& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 ComponentLoadScope _ls(StageKind::LOAD_CONNECTOR, "LTX-AudioConnector");
                 m = LtxConnector(LtxDiTImpl::config_from(*df), kLtxAudioDim, /*audio=*/true);
                 m->load(*df, dev, dt);
@@ -845,7 +845,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         auto loaded = ltx_dit_cache().get(
             payload, device_, dtype_, "ltx_dit", "LTX-DiT" + key,
             /*evict_priority=*/1.0, df,
-            [df, loras, keep_vae, job_act_bytes, resident_floor](LtxDiT& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [df, loras, keep_vae, job_act_bytes, resident_floor](LtxDiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 auto cfg = LtxDiTImpl::config_from(*df);
                 // Prefer RESIDENT — load all blocks on-card and skip per-step
                 // streaming (and its per-block pinned-copy churn) — but ONLY
@@ -1000,7 +1000,7 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
         auto loaded = ltx_ups_cache().get(
             payload, device_, dtype_, "ltx_ups", "LTX-Upsampler",
             /*evict_priority=*/0.3, uf,
-            [uf](LtxLatentUpsampler& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
+            [uf](LtxLatentUpsampler& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 m = LtxLatentUpsampler();
                 m->load(*uf, dev, dt);
             },
@@ -1041,7 +1041,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
         auto loaded = ltx_vae_cache().get(
             payload, device_, dtype_, "ltx_tae", "LTX-VAE",
             /*evict_priority=*/0.5, tf,
-            [tf](LtxVideoVAE& m, torch::Device dev, c10::ScalarType dt, const Weights* /*host_w*/) {
+            [tf](LtxVideoVAE& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& /*host_w*/) {
                 // Cold VAE disk read + H2D — its own LOAD_VAE row named by the file.
                 ComponentLoadScope _ls(StageKind::LOAD_VAE,
                                        tf->path().filename().string());

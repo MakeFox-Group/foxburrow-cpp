@@ -483,7 +483,7 @@ struct ZImagePipeline::Impl {
             payload, device, inference_dtype, "qwen3",
             stage_model_or("Qwen3-4B"), /*evict_priority=*/1.0,
             bundle.text_encoder,   // src_pin (type-erased; lifetime only)
-            [src = bundle.text_encoder, is_fp8_mixed, prefetch_depth](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [src = bundle.text_encoder, is_fp8_mixed, prefetch_depth](Qwen3Model& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 m = Qwen3Model();
 
                 // Resident-load embeddings + final norm only. The 36 decoder layers
@@ -623,7 +623,7 @@ struct ZImagePipeline::Impl {
             payload, device, inference_dtype, "s3_dit",
             stage_model_or("S3-DiT"), /*evict_priority=*/1.0,
             bundle.primary,   // src_pin (type-erased; lifetime only)
-            [src = bundle.primary, file_prefix, prefetch_depth](S3DiT& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [src = bundle.primary, file_prefix, prefetch_depth](S3DiT& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 m = S3DiT();
                 auto base_mapper = make_dit_key_mapper();
                 auto mapper = [file_prefix, base_mapper](const std::string& name)
@@ -711,7 +711,7 @@ struct ZImagePipeline::Impl {
             payload, device, c10::kFloat, "vae",
             stage_model_or("Z-Image VAE"), /*evict_priority=*/1.0,
             bundle.vae,   // src_pin (type-erased; lifetime only)
-            [src = bundle.vae](FluxAutoencoderKL& m, torch::Device dev, c10::ScalarType dt, const Weights* host_w) {
+            [src = bundle.vae](FluxAutoencoderKL& m, torch::Device dev, c10::ScalarType dt, const std::shared_ptr<const Weights>& host_w) {
                 m = FluxAutoencoderKL();
                 // No prefix — Flux VAE keys are bare `decoder.*` etc.
                 auto mapper = [](const std::string& name)

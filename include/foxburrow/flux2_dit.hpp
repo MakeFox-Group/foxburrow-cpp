@@ -52,7 +52,9 @@ struct Flux2DiTStreamingSource {
     SafetensorsFile* file = nullptr;
     // HOST MASTER: every streamed block at the ready dtype. Set => blocks come
     // from RAM and the mmap is never touched on the hot path.
-    const Weights*   host = nullptr;
+    // OWNING — see ComponentModel::LoadFn. Read per block per step, so its
+    // lifetime must not be the host pool's eviction order.
+    std::shared_ptr<const Weights> host;
     torch::Device    device{torch::kCPU};
     c10::ScalarType  dtype = c10::kBFloat16;
     bool enabled() const { return file != nullptr; }

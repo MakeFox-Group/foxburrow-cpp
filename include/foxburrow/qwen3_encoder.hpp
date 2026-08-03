@@ -92,7 +92,10 @@ struct Qwen3StreamingSource {
     // fetched from RAM and the mmap is never touched on the hot path -- which is
     // the whole point: these are the largest models on the box and they were
     // re-reading from DISK on every load.
-    const Weights*   host = nullptr;
+    // OWNING — the streaming source outlives the loader call and is read per
+    // block per step. As a raw pointer the pool could erase the master while a
+    // forward was still reading it (see ComponentModel::LoadFn).
+    std::shared_ptr<const Weights> host;
     bool is_fp8_mixed = false;        // true for ComfyUI's fp8_mixed Qwen3
     torch::Device device{torch::kCPU};
     c10::ScalarType dtype = c10::kBFloat16;

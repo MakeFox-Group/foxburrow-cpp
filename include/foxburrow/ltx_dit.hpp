@@ -395,9 +395,12 @@ private:
     // u8). When set, load_block reads RAM and never touches the mmap -- the DiT
     // is the largest model in the fleet and was re-reading it from DISK on every
     // load, which is the churn the host tier exists to remove.
-    const Weights*   stream_host_ = nullptr;
+    // OWNING. Held for the life of this module because load_block dereferences
+    // it per block per step; as a raw pointer the pool could erase the master
+    // out from under a running sample (see ComponentModel::LoadFn).
+    std::shared_ptr<const Weights> stream_host_;
 public:
-    void set_stream_host(const Weights* w) { stream_host_ = w; }
+    void set_stream_host(std::shared_ptr<const Weights> w) { stream_host_ = std::move(w); }
 private:
     torch::Device    stream_device_{torch::kCPU};
     c10::ScalarType  stream_dtype_ = torch::kBFloat16;

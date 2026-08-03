@@ -859,7 +859,7 @@ void LtxDiTImpl::load_block(SafetensorsFile& f, int idx, torch::Device device,
             const torch::Tensor* t = h->get(k);
             return t ? t->to(dt) : torch::Tensor{};
         }
-    } S{&f, stream_host_};
+    } S{&f, stream_host_.get()};
 
     torch::NoGradGuard ng;
     const std::string P = "model.diffusion_model.";

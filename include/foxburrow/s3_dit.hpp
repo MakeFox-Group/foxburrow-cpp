@@ -35,7 +35,9 @@ struct DiTStreamingSource {
     // prefetcher reads RAM and never touches the mmap -- see BlockPrefetcher::
     // configure_host. Without it these multi-GiB DiTs re-read from DISK on every
     // load, which is exactly the churn the host tier exists to remove.
-    const Weights*   host = nullptr;
+    // OWNING — see ComponentModel::LoadFn. Read per block per step, so its
+    // lifetime must not be the host pool's eviction order.
+    std::shared_ptr<const Weights> host;
     std::function<std::optional<std::string>(const std::string&)> mapper;
     torch::Device device{torch::kCPU};
     c10::ScalarType dtype = c10::kBFloat16;

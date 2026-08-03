@@ -198,12 +198,27 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // already holds must not be charged twice and refused by itself.
     const std::size_t others = card.committed_bytes(pj->id());
     if (priv + shared + others > cap) {
-        spdlog::info("[co-residency] defer job {} on cuda:{} — activations {:.1f} GiB "
-                     "+ weights {:.1f} GiB ({}) + committed {:.1f} GiB > budget {:.1f} GiB",
-                     pj->id(), card.cuda_index(), priv / 1073741824.0,
-                     shared / 1073741824.0,
-                     shared ? "first job on this model" : "model already resident",
-                     others / 1073741824.0, cap / 1073741824.0);
+        // ONCE PER JOB, not once per tick. A deferral is re-evaluated on every
+        // scheduler tick for as long as the card is busy, and a job can wait out
+        // several minutes of queue: one measured job logged this 280 times,
+        // which buried the fact that it DID eventually run. The first line is
+        // the diagnosis; the repeats are just the card still being full.
+        static std::mutex mu;
+        static std::unordered_set<std::string> announced;
+        bool first = false;
+        {
+            std::lock_guard lk(mu);
+            first = announced.insert(pj->id()).second;
+        }
+        if (first) {
+            spdlog::info("[co-residency] defer job {} on cuda:{} — activations {:.1f} GiB "
+                         "+ weights {:.1f} GiB ({}) + committed {:.1f} GiB > budget {:.1f} GiB "
+                         "(will retry until the card frees; logged once)",
+                         pj->id(), card.cuda_index(), priv / 1073741824.0,
+                         shared / 1073741824.0,
+                         shared ? "first job on this model" : "model already resident",
+                         others / 1073741824.0, cap / 1073741824.0);
+        }
         return false;
     }
     // Commit activations ALWAYS, weights only if this job is the one bringing

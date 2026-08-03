@@ -262,7 +262,17 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
     // that model in. A second job on the SAME model then costs its activations
     // and nothing more; a second job on a DIFFERENT checkpoint — or the same
     // checkpoint with a different baked LoRA stack — pays for its own weights.
-    card.commit_job(pj->id(), priv + shared, fam, model);
+    // CLAMP TO THE CARD. A commitment larger than the budget can never be
+    // satisfied by anything else, so it wedges the card into strict serial
+    // execution: the holder runs, every peer is refused against a number the
+    // card cannot express, and idle lanes stay idle. Measured on a 2-lane LTX
+    // burrow — one job committed 36.2 GiB of a 31.1 GiB card and the second lane
+    // never received work.
+    //
+    // A job that genuinely needs more than the card has is the runtime's problem
+    // (tiling, eviction, the OOM backstop), not something admission can fix by
+    // reserving memory that does not exist.
+    card.commit_job(pj->id(), std::min(priv + shared, cap), fam, model);
     return true;
 }
 }  // namespace

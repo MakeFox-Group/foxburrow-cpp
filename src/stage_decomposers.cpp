@@ -2813,8 +2813,30 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
     }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        return vram_coeff::kLtxTaeBytes + ltx_clip_bytes(geo_) * 3;
+    std::size_t expected_vram_cost(const Gpu& g) const override {
+        const std::size_t untiled = vram_coeff::kLtxTaeBytes + ltx_clip_bytes(geo_) * 3;
+        // COST WHAT THE STAGE WILL DO, NOT ITS UPPER BOUND.
+        //
+        // This declared the UNTILED decode unconditionally — up to 49 GiB on the
+        // largest clips. But the stage TILES when untiled does not fit, so that
+        // figure is a bound the job never actually demands in one piece, and
+        // admission is the wrong place to pay for it.
+        //
+        // It is the max over a job's stages, so it became the job's whole PEAK:
+        // one video committed `activations 12.3 + weights 24.0 = 36.2 GiB` on a
+        // 31.1 GiB card. The empty-card guard let it in, and then every later
+        // job was refused against a commitment larger than the card — so a
+        // 2-lane LTX burrow ran STRICTLY SEQUENTIALLY, one video at a time,
+        // with the second lane permanently idle.
+        //
+        // Cap at what this card can actually give the decode: past that it
+        // tiles, and the tiled working set is bounded by the tile, not the clip.
+        const std::size_t ceiling = g.budget_bytes();
+        if (ceiling == 0 || untiled <= ceiling) return untiled;
+        // Tiled: the TAE plus a bounded per-tile working set. Two thirds of the
+        // card is a deliberate over-estimate of the tile peak — admission should
+        // still be conservative, just not by a factor the card cannot express.
+        return std::min(untiled, vram_coeff::kLtxTaeBytes + (ceiling / 3) * 2);
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);

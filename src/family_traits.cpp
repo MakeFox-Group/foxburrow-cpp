@@ -1,6 +1,7 @@
 #include "foxburrow/family_traits.hpp"
 
 #include "foxburrow/cost_model.hpp"
+#include "foxburrow/ltx_pipeline.hpp"   // ltx_measured_keep_bytes: real shapes, not constants
 
 #include <algorithm>
 #include <stdexcept>
@@ -74,6 +75,18 @@ void register_builtin_families(FamilyRegistry& r) {
         ModelFamily::LTX, "ltx_dit_sample", {"ltx"},
         {S::LtxGemma, S::LtxConnector, S::LtxDit, S::LtxTae},
         [](const GpuClass& gc) {
+            // MEASURED FIRST. Sum the installed checkpoint's real tensor shapes
+            // rather than trusting hand-written constants — NVFP4 packs at
+            // ~4.25 bits/param, so any figure carried over from a bf16 or fp8
+            // build is wrong by 3-4x, and the same file dequantises to something
+            // else again on a card without fp4 tensor cores. Returns 0 when the
+            // files are not installed, in which case the constants below are the
+            // only answer available.
+            if (const std::size_t measured =
+                    ltx_measured_keep_bytes(gc.fp4_tensorcores);
+                measured > 0) {
+                return measured;
+            }
             const std::size_t gemma = gc.fp4_tensorcores
                 ? vram_coeff::kLtxGemmaBytesNvfp4
                 : vram_coeff::kLtxGemmaBytesNvfp4OnAda;

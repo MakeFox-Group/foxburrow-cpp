@@ -877,6 +877,81 @@ bool LtxPipeline::conn_loaded() const { return static_cast<bool>(conn_); }
 // (packed NVFP4 U8, fp8, or bf16) — what load_block allocates when not
 // streaming. Summed from the file header, so it reflects the real on-card cost
 // whichever quantisation the checkpoint uses.
+// MEASURED resident working set for the whole LTX family, from the INSTALLED
+// files' real tensor shapes — not from hand-written constants.
+//
+// Every vram_coeff figure for this family is a number somebody wrote down once,
+// and NVFP4 is exactly the case where that fails: the packed weights are
+// ~4.25 bits/param, so a constant carried over from a bf16 or fp8 build is off
+// by 3-4x, and the SAME file dequantises to something completely different on a
+// card with no fp4 tensor cores. kLtxDitResidentBytes in particular was 10240
+// MiB because someone (me) rounded a log line up.
+//
+// The safetensors headers are already parsed and cached, so summing the real
+// byte counts costs nothing. Measured once per (arch) and memoised — the
+// installed checkpoint does not change under a running daemon, and a fresh
+// install goes through inventory + restart.
+//
+// Returns 0 if the files are not present or not yet configured, so the caller
+// can fall back rather than declaring a bogus zero-footprint family.
+static std::size_t ltx_block_resident_bytes(SafetensorsFile& f);
+
+std::size_t ltx_measured_keep_bytes(bool fp4_cores) {
+    static std::mutex mu;
+    static std::map<bool, std::size_t> memo;
+    {
+        std::lock_guard lk(mu);
+        auto it = memo.find(fp4_cores);
+        if (it != memo.end()) return it->second;
+    }
+    std::size_t total = 0;
+    try {
+        // DiT: the resident set is the transformer blocks plus the head/tail.
+        // Summing the WHOLE file would overstate — an NVFP4 checkpoint carries
+        // more than one quantisation of some tensors and the loader picks per
+        // tensor, so only the blocks are a sound measured floor. The ~2% head
+        // allowance is what the registry consistently records above the block
+        // total (9.8 GiB blocks -> 10011 MiB resident).
+        auto df = SafetensorsFile::open(ltx_dit_path());
+        const std::size_t blocks = ltx_block_resident_bytes(*df);
+        if (blocks == 0) return 0;
+        total += blocks + blocks / 50;
+
+        // Gemma: packed NVFP4 stays packed where there are fp4 tensor cores and
+        // is dequantised at load where there are not. Measure the packed file
+        // and scale by the ratio the existing calibrated constants encode, so
+        // the arch fork keeps its measured basis instead of being re-guessed.
+        auto gf = SafetensorsFile::open(ltx_gemma_path());
+        const std::size_t gemma_packed = gf->sum_bytes_with_prefix("");
+        if (gemma_packed == 0) return 0;
+        total += fp4_cores
+            ? gemma_packed
+            : static_cast<std::size_t>(
+                  static_cast<double>(gemma_packed)
+                  * (static_cast<double>(vram_coeff::kLtxGemmaBytesNvfp4OnAda)
+                     / static_cast<double>(vram_coeff::kLtxGemmaBytesNvfp4)));
+
+        // VAE: loaded wholesale, so the file total IS the resident total.
+        auto tf = SafetensorsFile::open(ltx_vae_path());
+        total += tf->sum_bytes_with_prefix("");
+
+        // Connectors live inside the DiT file under their own prefixes and are
+        // loaded wholesale. Measured the same way rather than assumed.
+        total += df->sum_bytes_with_prefix("connector.")
+               + df->sum_bytes_with_prefix("audio_connector.");
+    } catch (const std::exception& e) {
+        spdlog::warn("[ltx] measured keep-estimate unavailable ({}) — falling back "
+                     "to the vram_coeff constants", e.what());
+        return 0;
+    }
+    std::lock_guard lk(mu);
+    memo[fp4_cores] = total;
+    spdlog::info("[ltx] MEASURED family working set (fp4_cores={}): {:.2f} GiB "
+                 "— from the installed files' real shapes, not constants",
+                 fp4_cores, total / 1073741824.0);
+    return total;
+}
+
 static std::size_t ltx_block_resident_bytes(SafetensorsFile& f) {
     std::size_t total = 0;
     for (const auto& k : f.keys())

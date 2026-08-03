@@ -66,6 +66,11 @@ std::size_t ModelPool::resident_bytes_locked_() const {
     return n;
 }
 
+void ModelPool::trim_to_budget(const ContentKey* keep) {
+    std::unique_lock lk(mu_);
+    evict_to_fit_(0, lk, keep);
+}
+
 std::size_t ModelPool::resident_bytes() const {
     std::lock_guard lk(mu_);
     return resident_bytes_locked_();
@@ -96,7 +101,8 @@ void ModelPool::touch_lru_(const ContentKey& k) {
     it->second.lru = lru_.begin();
 }
 
-void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&) {
+void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&,
+                              const ContentKey* keep) {
     if (max_bytes_ == 0 || forever_) return;
     // Coldest first, but a type whose evict_priority is below 1 goes ahead of
     // its neighbours even when recency would tie -- that is how "baked variants
@@ -123,6 +129,10 @@ void ModelPool::evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>
             // property the opt-in builder was designed for. reap_dead() is what
             // gives the zero-byte ones a finite lifetime.
             if (m->second.model->host_bytes() == 0) continue;
+            // Never evict the entry the caller just produced -- it is about to
+            // be used, and dropping it here would guarantee an immediate
+            // re-produce of the same model.
+            if (keep && *it == *keep) continue;
             const double prio = priority_of_ ? priority_of_(m->second.model->type()) : 1.0;
             // Position from the back is the recency term; priority scales it, so
             // a low-priority entry needs far less idleness to be chosen.

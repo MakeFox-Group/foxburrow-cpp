@@ -113,10 +113,20 @@ public:
     [[nodiscard]] HostReservation reserve_host(std::size_t bytes);
 
     void erase(const ContentKey&);
-    // (`trim_to_budget()` DELETED — zero callers, and nothing could ever need
-    //  it: evict_to_fit_ already runs on every insert and max_bytes_ is fixed at
-    //  construction, so there is no moment when the pool is over budget and not
-    //  already trimming. It was a manual lever for a state that cannot occur.)
+    // Trim to budget NOW, optionally protecting one key.
+    //
+    // RESTORED (it was deleted as "nothing could ever need it"). That was true
+    // only while every master's host_bytes() was known at INSERT. It is not true
+    // for ComponentModel: its master is built inside materialise(), which runs
+    // AFTER get_or_produce has already inserted and charged the entry -- so
+    // evict_to_fit_ sees 0 bytes and does nothing. The pool then discovers the
+    // real size on the NEXT cold produce into that pool, and in steady state
+    // (fixed model set, no new produces) it never discovers it at all and sits
+    // over budget for the life of the process.
+    //
+    // `keep` protects the entry the caller just built, so trimming cannot evict
+    // the very thing that triggered it.
+    void trim_to_budget(const ContentKey* keep = nullptr);
     void set_on_evict(OnEvict cb);
 
     // Drop masters that are DEAD: no host bytes, no device copy left on any
@@ -168,7 +178,8 @@ public:
     void set_priority_lookup(std::function<double(ModelType)> f);
 
 private:
-    void evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&);
+    void evict_to_fit_(std::size_t incoming, std::unique_lock<std::mutex>&,
+                       const ContentKey* keep = nullptr);
     void touch_lru_(const ContentKey&);
 
     PoolId      id_;

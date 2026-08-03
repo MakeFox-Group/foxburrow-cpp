@@ -641,7 +641,20 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
                         : ComponentStore<WanDiT>::BuildFn{
                               [](WanDiT& m, torch::Device, c10::ScalarType) {
                                   m = WanDiT();
-                              }});
+                              }},
+        /*finish=*/{}, /*stream_total_bytes=*/0,
+        // HOST MASTER from the FILE, for BOTH the fp8 and fp16 variants.
+        //
+        // The loader above already calls set_host_src(host_w) -- without this it
+        // was always null and the DiT kept reading from DISK, which is the gap
+        // this whole change exists to close. Capturing from the FILE also works
+        // for the fp8 variant, where capturing from the MODULE cannot:
+        // quantize_to_fp8 empties `weight` into plain members, so a module
+        // capture yields a master holding nothing. That is exactly why HostFn
+        // takes the file rather than the module.
+        /*host_fn=*/[f = impl_->bundle.primary](torch::Device, c10::ScalarType dt) {
+            return capture_file_to_host(*f, "", "wan:dit", dt);
+        });
     impl_->dit          = loaded.model;
     impl_->dit_token    = loaded.token;
     impl_->dit_lora_sig = sig;

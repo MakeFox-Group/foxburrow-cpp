@@ -271,8 +271,11 @@ private:
     // lane and ledger token. Corruption is never subtle at this level, so the
     // FIRST bad line names the stage that broke — which is the diagnostic every
     // hunt so far has had to do without, inferring from stage durations instead.
+    // `sharing` = concurrent holders of the shared module this stage ran
+    // against (SharedModuleGuard::concurrent()); <0 omits the field.
     void fingerprint(const char* stage, const torch::Tensor& t,
-                     ledger::Token tok = ledger::kInvalidToken) const;
+                     ledger::Token tok = ledger::kInvalidToken,
+                     int sharing = -1) const;
 
     // A MUTEX ALONE DOES NOT SERIALISE THE GPU.
     //
@@ -321,13 +324,23 @@ private:
         ~SharedModuleGuard();
         SharedModuleGuard(SharedModuleGuard&&) = delete;
         SharedModuleGuard& operator=(SharedModuleGuard&&) = delete;
+        // How many holders this module had at the moment WE acquired it,
+        // ourselves included. 1 means we had it to ourselves.
+        //
+        // Worth carrying because reconstructing it after the fact is the
+        // expensive part of every cross-lane investigation: proving the
+        // corruption tracked concurrency meant pairing each fingerprint with a
+        // "done in Nms" line, subtracting to get a start time, and sweeping for
+        // overlaps. Emitting it on the fingerprint turns that into a grep.
+        [[nodiscard]] int concurrent() const noexcept { return observed_; }
     private:
         std::unique_lock<std::shared_mutex> wlk_;
         std::shared_lock<std::shared_mutex> rlk_;
         torch::Device dev_{torch::kCPU};
-        void* key_   = nullptr;   // the guarded mutex, identifying the module
-        bool  armed_ = false;
-        Mode  mode_  = Mode::Exclusive;
+        void* key_     = nullptr; // the guarded mutex, identifying the module
+        bool  armed_   = false;
+        Mode  mode_    = Mode::Exclusive;
+        int   observed_ = 0;      // holders at acquisition, us included
     };
 
     // SHARED-COPY GUARDS for the components that are NOT block-streamed.

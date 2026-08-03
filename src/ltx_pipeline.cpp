@@ -580,6 +580,7 @@ std::mutex& shared_ev_mu() { static std::mutex m; return m; }
 struct SharedModuleEvents {
     std::shared_ptr<c10::cuda::CUDAEvent> writer_ev;
     std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> reader_evs;
+    int active = 0;   // holders right now — reported on the stage fingerprint
 };
 std::unordered_map<void*, SharedModuleEvents>& shared_ev_map() {
     static std::unordered_map<void*, SharedModuleEvents> m;
@@ -642,7 +643,7 @@ static std::string shape_str(const torch::Tensor& t) {
 // seconds against multi-second stages — and it forces a sync-free .item() only
 // on already-computed values.
 void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
-                              ledger::Token tok) const {
+                              ledger::Token tok, int sharing) const {
     if (!t.defined() || t.numel() == 0) {
         spdlog::info("[ltx-fp] lane={} {}: <empty>", lane_slot(), stage);
         return;
@@ -658,9 +659,11 @@ void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
     const double hi   = g.numel() ? g.max().item<double>() : 0.0;
     spdlog::log(bad ? spdlog::level::warn : spdlog::level::info,
                 "[ltx-fp] lane={} {}: shape={} mean={:.4f} std={:.4f} "
-                "min={:.4f} max={:.4f}{} tok={}",
+                "min={:.4f} max={:.4f}{}{} tok={}",
                 lane_slot(), stage, shape_str(t), mean, sd, lo, hi,
-                bad ? fmt::format(" NON-FINITE={}", bad) : std::string{}, tok);
+                bad ? fmt::format(" NON-FINITE={}", bad) : std::string{},
+                sharing >= 0 ? fmt::format(" sharing={}", sharing) : std::string{},
+                tok);
 }
 
 LtxPipeline::SharedModuleGuard::SharedModuleGuard(
@@ -672,6 +675,10 @@ LtxPipeline::SharedModuleGuard::SharedModuleGuard(
     else                          rlk_ = std::shared_lock<std::shared_mutex>(*mu);
     armed_ = true;
     key_ = mu.get();
+    {
+        std::lock_guard lk(shared_ev_mu());
+        observed_ = ++shared_ev_map()[key_].active;
+    }
     if (!dev_.is_cuda()) return;
     // Collect what WE have to wait for. A reader waits for the last writer only
     // — two readers cannot corrupt each other. A writer additionally waits for
@@ -707,6 +714,7 @@ LtxPipeline::SharedModuleGuard::~SharedModuleGuard() {
         }
         std::lock_guard lk(shared_ev_mu());
         auto& slot = shared_ev_map()[key_];
+        --slot.active;
         if (mode_ == Mode::Exclusive) {
             // A completed write supersedes every reader that preceded it: they
             // were already waited on when this guard was acquired.
@@ -715,7 +723,10 @@ LtxPipeline::SharedModuleGuard::~SharedModuleGuard() {
         } else {
             slot.reader_evs.push_back(std::move(ev));
         }
+        return;
     }
+    std::lock_guard lk(shared_ev_mu());
+    --shared_ev_map()[key_].active;
 }
 
 // PUBLISH THE FENCE FOR A FRESHLY LOADED / RESTORED SHARED MODULE.
@@ -1691,6 +1702,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     const bool  do_cfg    = (c.size(0) > 1);
     const double cfg_scale = static_cast<double>(req.cfg_scale);
     torch::Tensor latent;
+    int dit_sharing = -1;
 
     // Single pass at the target resolution.
     {
@@ -1736,6 +1748,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             dit_mu_, device_,
             dit_needs_exclusive ? SharedModuleGuard::Mode::Exclusive
                                 : SharedModuleGuard::Mode::Shared);
+        dit_sharing = dit_stream_lk.concurrent();   // guard dies before the fingerprint
         ltx_record_module_stream(*dit, device_);
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they
@@ -1850,7 +1863,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         latent = ltx_unpatchify(x.to(dtype_), geo.lt, geo.blh, geo.blw);
     }
 
-    fingerprint("dit_sample/latent", latent, dit_token_);
+    fingerprint("dit_sample/latent", latent, dit_token_, dit_sharing);
     return latent;
 }
 

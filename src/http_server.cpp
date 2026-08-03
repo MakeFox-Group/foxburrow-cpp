@@ -244,8 +244,22 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
         // everything else reads live stage truth.
         const std::size_t busy = (key == "tag") ? stats.lane_occupancy(key)
                                                 : occupancy(key);
-        const std::size_t occ_free = (total > busy) ? (total - busy)
-                                                    : std::size_t{0};
+        // QUEUED OCCUPIES THE LANE TOO. `busy` counts jobs that reached
+        // placement; a job the burrow just ACCEPTED sits in JobState::Queued
+        // until it places, and live_lane_counts deliberately books that as
+        // `queued`, not `busy`. Subtracting only `busy` therefore advertised the
+        // slot a second time during that window: on Glucose the ltx lane
+        // (total=1, one card can run it) kept reporting free=1 with a video job
+        // already accepted, so the bot polled and sent a SECOND one.
+        //
+        // This does not fight the over-provision design -- ovp is reported
+        // separately as ovp_resident/ovp_cold for the bot to add ON TOP of
+        // `free`, so `free` is supposed to be the honest already-committed-aware
+        // number. The accept gate enforces the same sum as a hard cap; this just
+        // stops the bot spending a round trip to be told no.
+        const std::size_t committed = busy + queued;
+        const std::size_t occ_free = (total > committed) ? (total - committed)
+                                                         : std::size_t{0};
         nlohmann::json e;
         e["total"]        = total;
         e["busy"]         = busy;

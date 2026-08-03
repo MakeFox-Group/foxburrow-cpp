@@ -680,6 +680,25 @@ static std::size_t ltx_block_resident_bytes(SafetensorsFile& f) {
     return total;
 }
 
+// Bytes of ONE transformer block — the unit the prefetch window is counted in.
+//
+// Needed because a STREAMING DiT is not weightless: it holds `lookahead` blocks
+// resident at a time, and that window is the whole of its block-side footprint.
+// Counting distinct `transformer_blocks.<N>.` indices rather than assuming a
+// count keeps this honest if the architecture changes.
+static std::size_t ltx_block_unit_bytes(SafetensorsFile& f) {
+    std::set<std::string> idx;
+    for (const auto& k : f.keys()) {
+        const auto p = k.find("transformer_blocks.");
+        if (p == std::string::npos) continue;
+        const auto s = p + std::strlen("transformer_blocks.");
+        const auto e = k.find('.', s);
+        if (e != std::string::npos) idx.insert(k.substr(s, e - s));
+    }
+    if (idx.empty()) return 0;
+    return ltx_block_resident_bytes(f) / idx.size();
+}
+
 LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
     // A LoRA'd DiT is a DIFFERENT residency identity: the deltas are attached
     // at-output on the module, so reusing a resident DiT across different LoRA
@@ -837,11 +856,31 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
                 // registered at the stale resident floor. evictable_bytes_on sums
                 // Entry.bytes into the can-host feasibility view, so the card
                 // advertised ~9 GiB of headroom it did not have.
-                *resident_floor = resident ? block_bytes : 0;
-                spdlog::info("[ltx-dit] {} load: blocks {:.1f} GiB + {:.1f} GiB "
+                //
+                // STREAMING IS NOT WEIGHTLESS. This wrote 0 for the streaming
+                // case, which declared a block-streamed DiT as having no
+                // block-side residency at all -- but it holds `prefetch_depth`
+                // blocks resident at any moment (BlockPrefetcher's lookahead
+                // window), and that window is real VRAM the eviction planner was
+                // never told about. Plan §3: "bytes() means resident, everywhere",
+                // and set_working_set exists precisely because "BlockPrefetcher
+                // window moves bytes()".
+                //
+                // Under-declaring is the same class of error as the over-declaring
+                // the plan calls the LTX-declares-25-GiB failure, just inverted:
+                // the card advertises headroom it does not have, admits a sibling
+                // that cannot fit, and the collision surfaces as an allocator OOM
+                // mid-sample instead of a clean placement refusal.
+                const std::size_t window_bytes =
+                    static_cast<std::size_t>(std::max(1, cfg.prefetch_depth))
+                    * ltx_block_unit_bytes(*df);
+                *resident_floor = resident ? block_bytes : window_bytes;
+                spdlog::info("[ltx-dit] {} load: blocks {:.1f} GiB "
+                             "(declared resident {:.2f} GiB) + {:.1f} GiB "
                              "job act reserve vs need {:.1f} GiB",
                              resident ? "RESIDENT" : "STREAMING",
                              block_bytes / 1073741824.0,
+                             *resident_floor / 1073741824.0,
                              job_act_bytes / 1073741824.0,
                              need / 1073741824.0);
                 m = LtxDiT(cfg);

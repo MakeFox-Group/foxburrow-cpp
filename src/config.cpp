@@ -794,7 +794,31 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         tp.evict_priority = get_or<double>(*sptr, "evict_priority", tp.evict_priority);
         c.caches.type_policy[tname] = tp;
     }
-    if (!c.caches.pools.empty()) {
+    // NO POOLS IS FATAL, HERE, AT PARSE.
+    //
+    // Every validation below sits behind `!pools.empty()`, so an INI with no
+    // [cache-N] section skipped all of it and booted perfectly clean: ModelCache
+    // initialised, the daemon advertised its capabilities, the bot handed it
+    // work, and then EVERY load threw out of pool_for() ("no pool claims type
+    // ...") because no pool claims anything. A burrow that reports healthy and
+    // fails 100% of pulled jobs is the worst possible failure shape, and it is
+    // exactly the deferred-failure class plan §6 requires to be rejected at
+    // parse.
+    //
+    // This was survivable only while the legacy Cache<T> stores still carried
+    // the load; they are deleted (cache.hpp, -428 lines), so there is no longer
+    // any fallback for the empty case to fall back TO.
+    if (c.caches.pools.empty()) {
+        throw std::runtime_error(
+            "config: no [cache-N] sections — the daemon would start, advertise, "
+            "and then fail every single load with 'no pool claims type ...'. "
+            "Define at least one host cache pool, e.g.:\n"
+            "  [cache-1]\n"
+            "  size_gib = 32\n"
+            "  types    = sdxl\n"
+            "  default  = true");
+    }
+    {
         // A type in two pools has two budgets and two LRUs, so which one owns a
         // model would depend on load order. Reject rather than pick.
         std::map<std::string, std::string> owner;

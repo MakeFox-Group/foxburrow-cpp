@@ -68,6 +68,7 @@ public:
 private:
     std::unique_lock<std::shared_mutex> wlk_;
     std::shared_lock<std::shared_mutex> rlk_;
+    std::shared_ptr<std::shared_mutex> mu_;   // keeps the key alive while held
     torch::Device dev_{torch::kCPU};
     void* key_      = nullptr;   // the guarded mutex, identifying the module
     bool  armed_    = false;
@@ -85,5 +86,28 @@ void publish_writer_fence(const std::shared_ptr<std::shared_mutex>& mu,
 // free on another lane's stream cannot hand the storage out from under it.
 // Complements the guard -- it covers lifetime, the guard covers ordering.
 void record_module_stream(const torch::nn::Module& m, torch::Device dev);
+
+// THE FENCE, WITHOUT THE LOCK.
+//
+// For code that already does its own shared/exclusive locking and only needs
+// the CUDA ordering bolted on -- LoraScope is the case: it correctly takes a
+// shared_lock when the LoRA stack already matches and an exclusive one when it
+// must re-apply, but a std::shared_mutex orders the host and nothing else.
+//
+// Call fence_acquire() after taking the lock and fence_release() before
+// dropping it, with the same `exclusive` flag both times. Keyed on the same
+// mutex pointer as SharedModuleGuard, so the two interoperate: a guard and a
+// LoraScope on one module order against each other correctly.
+//
+// `dev` may be CPU, in which case both are no-ops.
+void fence_acquire(const std::shared_ptr<std::shared_mutex>& mu,
+                   torch::Device dev, bool exclusive);
+void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
+                   torch::Device dev, bool exclusive);
+
+// The device the calling stage is running on, or CPU when there is no CUDA
+// context. Stages run under CUDAStreamGuard(lane.stream()), which also sets the
+// current device, so this is the lane's device without threading it through.
+torch::Device current_stage_device();
 
 }  // namespace foxburrow

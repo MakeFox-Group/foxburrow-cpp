@@ -21,6 +21,7 @@
 
 #include "foxburrow/content_key.hpp"
 #include "foxburrow/model_type.hpp"
+#include "foxburrow/shared_module_guard.hpp"   // fence_acquire/fence_release
 #include "foxburrow/weights.hpp"       // §2 Model<Module>::master_
 
 #include <atomic>
@@ -448,13 +449,18 @@ public:
         // same stack -- and skip the re-apply work entirely.
         {
             std::shared_lock<std::shared_mutex> sh(*mu_);
-            if (*applied_ == want_) { sh_ = std::move(sh); return; }
+            if (*applied_ == want_) {
+                sh_ = std::move(sh);
+                arm_fence_(/*exclusive=*/false);
+                return;
+            }
         }
         // MUTATING PATH: this request changes the stack, so it holds EXCLUSIVE
         // for its whole forward. The factors live in the weights until they are
         // replaced, so releasing after the apply would let another lane read
         // them mid-forward.
         ex_ = std::unique_lock<std::shared_mutex>(*mu_);
+        arm_fence_(/*exclusive=*/true);
         // Re-check under exclusive: another lane may have installed our stack
         // while we were between locks, in which case there is nothing to apply.
         needs_apply_ = (*applied_ != want_);
@@ -489,6 +495,7 @@ public:
     // forced to re-apply. Worst case that costs one redundant re-apply.
     ~LoraScope() {
         if (needs_apply_ && applied_) applied_->assign("\xffunknown");
+        release_fence_();
     }
 
     // Move must DISARM the source, or the moved-from husk poisons the sig its
@@ -497,15 +504,18 @@ public:
     LoraScope(LoraScope&& o) noexcept
         : mu_(std::move(o.mu_)), applied_(std::move(o.applied_)),
           want_(std::move(o.want_)), needs_apply_(o.needs_apply_),
-          sh_(std::move(o.sh_)), ex_(std::move(o.ex_)) {
+          sh_(std::move(o.sh_)), ex_(std::move(o.ex_)),
+          fenced_(o.fenced_), fence_ex_(o.fence_ex_), fence_dev_(o.fence_dev_) {
         o.needs_apply_ = false;
         o.applied_.reset();
+        o.fenced_ = false;   // the fence moves with the lock; release it ONCE
     }
     LoraScope& operator=(LoraScope&& o) noexcept {
         if (this != &o) {
             // Release what we hold first, poisoning if our own apply never
             // completed — reassignment is a scope end for the old contents.
             if (needs_apply_ && applied_) applied_->assign("\xffunknown");
+            release_fence_();   // our own scope is ending; publish before we drop it
             // Move-assigning an empty lock releases whichever we currently hold.
             ex_ = std::unique_lock<std::shared_mutex>{};
             sh_ = std::shared_lock<std::shared_mutex>{};
@@ -515,8 +525,12 @@ public:
             needs_apply_ = o.needs_apply_;
             sh_ = std::move(o.sh_);
             ex_ = std::move(o.ex_);
+            fenced_    = o.fenced_;
+            fence_ex_  = o.fence_ex_;
+            fence_dev_ = o.fence_dev_;
             o.needs_apply_ = false;
             o.applied_.reset();
+            o.fenced_ = false;
         }
         return *this;
     }
@@ -530,6 +544,26 @@ private:
     bool                               needs_apply_ = false;
     std::shared_lock<std::shared_mutex> sh_;
     std::unique_lock<std::shared_mutex> ex_;
+    // CUDA ordering, on top of the host locking above. The shared/exclusive
+    // DECISION is unchanged — the fast path stays shared and lanes on a matching
+    // LoRA stack still run in parallel. This only makes the GPU respect the
+    // ordering the mutex already implies on the host.
+    bool          fenced_    = false;
+    bool          fence_ex_  = false;
+    torch::Device fence_dev_{torch::kCPU};
+
+    void arm_fence_(bool exclusive) {
+        fence_dev_ = current_stage_device();
+        if (!fence_dev_.is_cuda()) return;
+        fence_ex_ = exclusive;
+        fenced_   = true;
+        fence_acquire(mu_, fence_dev_, fence_ex_);
+    }
+    void release_fence_() {
+        if (!fenced_) return;
+        fenced_ = false;
+        fence_release(mu_, fence_dev_, fence_ex_);
+    }
 };
 
 // RRDBNet, BiRefNet, SDXLUNet, LtxDiT, ...

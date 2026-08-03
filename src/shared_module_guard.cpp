@@ -4,6 +4,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -32,6 +33,69 @@ std::unordered_map<void*, SharedModuleEvents>& shared_ev_map() {
 }
 }  // namespace
 
+void fence_acquire(const std::shared_ptr<std::shared_mutex>& mu,
+                   torch::Device dev, bool exclusive) {
+    if (!mu || !dev.is_cuda()) return;
+    // Collect what WE have to wait for. A reader waits for the last writer only
+    // — two readers cannot corrupt each other. A writer additionally waits for
+    // every reader still in flight, since it is about to overwrite or free the
+    // storage they are reading.
+    std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> wait_on;
+    {
+        std::lock_guard lk(shared_ev_mu());
+        auto it = shared_ev_map().find(mu.get());
+        if (it != shared_ev_map().end()) {
+            if (it->second.writer_ev) wait_on.push_back(it->second.writer_ev);
+            if (exclusive) {
+                for (auto& e : it->second.reader_evs) wait_on.push_back(e);
+                it->second.reader_evs.clear();   // consumed by this fence
+            }
+        }
+    }
+    if (wait_on.empty()) return;
+    c10::cuda::CUDAGuard g(dev);
+    auto s = c10::cuda::getCurrentCUDAStream(dev.index());
+    for (auto& e : wait_on) e->block(s);
+}
+
+void fence_release(const std::shared_ptr<std::shared_mutex>& mu,
+                   torch::Device dev, bool exclusive) {
+    if (!mu || !dev.is_cuda()) return;
+    // Publish OUR completion so the next holder can order against it. Recording
+    // an event is an async enqueue — no host stall.
+    auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
+    {
+        c10::cuda::CUDAGuard g(dev);
+        ev->record(c10::cuda::getCurrentCUDAStream(dev.index()));
+    }
+    std::lock_guard lk(shared_ev_mu());
+    auto& slot = shared_ev_map()[mu.get()];
+    if (exclusive) {
+        // A completed write supersedes every reader that preceded it: they were
+        // already waited on when the fence was acquired.
+        slot.writer_ev = std::move(ev);
+        slot.reader_evs.clear();
+        return;
+    }
+    // Readers are only ever drained by an exclusive acquire. A component that
+    // stays warm and is never re-loaded would therefore accumulate one event per
+    // decode forever — an unbounded leak, and a writer that eventually does come
+    // along would block on thousands of them. Drop the ones the GPU has already
+    // finished; query() does not synchronise.
+    auto& evs = slot.reader_evs;
+    evs.erase(std::remove_if(evs.begin(), evs.end(),
+                             [](const std::shared_ptr<c10::cuda::CUDAEvent>& e) {
+                                 return !e || e->query();
+                             }),
+              evs.end());
+    evs.push_back(std::move(ev));
+}
+
+torch::Device current_stage_device() {
+    if (!torch::cuda::is_available()) return torch::Device(torch::kCPU);
+    return torch::Device(torch::kCUDA, c10::cuda::current_device());
+}
+
 SharedModuleGuard::SharedModuleGuard(const std::shared_ptr<std::shared_mutex>& mu,
                                      torch::Device dev, Mode mode)
     : dev_(dev), mode_(mode)
@@ -40,57 +104,18 @@ SharedModuleGuard::SharedModuleGuard(const std::shared_ptr<std::shared_mutex>& m
     if (mode_ == Mode::Exclusive) wlk_ = std::unique_lock<std::shared_mutex>(*mu);
     else                          rlk_ = std::shared_lock<std::shared_mutex>(*mu);
     armed_ = true;
-    key_ = mu.get();
+    mu_    = mu;
+    key_   = mu.get();
     {
         std::lock_guard lk(shared_ev_mu());
         observed_ = ++shared_ev_map()[key_].active;
     }
-    if (!dev_.is_cuda()) return;
-    // Collect what WE have to wait for. A reader waits for the last writer only
-    // — two readers cannot corrupt each other. A writer additionally waits for
-    // every reader still in flight, since it is about to overwrite or free the
-    // storage they are reading.
-    std::vector<std::shared_ptr<c10::cuda::CUDAEvent>> wait_on;
-    {
-        std::lock_guard lk(shared_ev_mu());
-        auto it = shared_ev_map().find(key_);
-        if (it != shared_ev_map().end()) {
-            if (it->second.writer_ev) wait_on.push_back(it->second.writer_ev);
-            if (mode_ == Mode::Exclusive) {
-                for (auto& e : it->second.reader_evs) wait_on.push_back(e);
-                it->second.reader_evs.clear();   // consumed by this fence
-            }
-        }
-    }
-    if (wait_on.empty()) return;
-    c10::cuda::CUDAGuard g(dev_);
-    auto s = c10::cuda::getCurrentCUDAStream(dev_.index());
-    for (auto& e : wait_on) e->block(s);
+    fence_acquire(mu_, dev_, mode_ == Mode::Exclusive);
 }
 
 SharedModuleGuard::~SharedModuleGuard() {
     if (!armed_) return;
-    if (dev_.is_cuda()) {
-        // Publish OUR completion so the next holder can order against it. Recording
-        // an event is an async enqueue — no host stall.
-        auto ev = std::make_shared<c10::cuda::CUDAEvent>(cudaEventDisableTiming);
-        {
-            c10::cuda::CUDAGuard g(dev_);
-            ev->record(c10::cuda::getCurrentCUDAStream(dev_.index()));
-        }
-        std::lock_guard lk(shared_ev_mu());
-        auto& slot = shared_ev_map()[key_];
-        --slot.active;
-        if (mode_ == Mode::Exclusive) {
-            // A completed write supersedes every reader that preceded it: they
-            // were already waited on when this guard was acquired.
-            slot.writer_ev = std::move(ev);
-            slot.reader_evs.clear();
-        } else {
-            slot.reader_evs.push_back(std::move(ev));
-        }
-        return;
-    }
+    fence_release(mu_, dev_, mode_ == Mode::Exclusive);
     std::lock_guard lk(shared_ev_mu());
     --shared_ev_map()[key_].active;
 }

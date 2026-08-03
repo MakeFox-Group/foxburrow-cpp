@@ -594,6 +594,11 @@ std::size_t Gpu::reclaimable_bytes() const {
     return reg ? reg->reclaimable_bytes() : 0;
 }
 
+std::size_t Gpu::trapped_bytes() const {
+    auto* reg = ledger();
+    return reg ? reg->trapped_bytes() : 0;
+}
+
 std::size_t Gpu::reserved_bytes() const {
     auto* reg = ledger();
     return reg ? reg->reserved_bytes() : 0;

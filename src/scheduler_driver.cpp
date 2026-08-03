@@ -110,8 +110,31 @@ static bool co_resident_admit(const std::shared_ptr<foxburrow::Job>& pj, int lan
         || lane >= static_cast<int>(foxburrow::Gpus::instance().lane_count())) return true;
     auto& card = foxburrow::Gpus::instance().lane(lane).card();
     if (!card.has_ledger()) return true;
-    const std::size_t cap = card.budget_bytes();
-    if (cap == 0) return true;   // no ceiling configured -> nothing to over-commit
+    const std::size_t raw_cap = card.budget_bytes();
+    if (raw_cap == 0) return true;   // no ceiling configured -> nothing to over-commit
+    // NET OUT FRAGMENTATION. budget_bytes() is a STATIC ceiling; it does not know
+    // that the caching allocator is sitting on segments it cannot hand back
+    // because each still holds one live block. emptyCache only returns FULLY-FREE
+    // segments, so with several lanes interleaving different-sized activations
+    // that trapped figure grows over a run — which is why a card that was fine
+    // for an hour starts thrashing.
+    //
+    // Measured on the 47.5 s DENOISE_BASE (job 30895713):
+    //   phys_used=25711 reserved=24644 live=10510 tracked=10603
+    // The ledger was ACCURATE (untracked -94 MiB) and 14 GiB was simply trapped
+    // in partially-used segments. Admission, planning against the static 31.1
+    // GiB, had admitted 4 same-model SDXL jobs at 6.9 + 4x6.0 = 30.9 GiB — a
+    // 200 MiB margin against 14 GiB of fragmentation. The allocator then spent
+    // the whole denoise failing, emptying and retrying.
+    //
+    // Netting it out makes the cap SELF-CORRECTING: as the card fragments,
+    // admission tightens and jobs queue instead of piling on. The floor stops a
+    // pathological reading from wedging the card entirely — one job must always
+    // be admissible, or nothing ever runs to free the fragmentation.
+    const std::size_t trapped = card.trapped_bytes();
+    const std::size_t cap = (raw_cap > trapped && raw_cap - trapped > raw_cap / 3)
+                                ? raw_cap - trapped
+                                : raw_cap / 3;
 
     std::size_t peak = 0;
     for (const auto& st : foxburrow::WorkQueue::instance().stages_of(pj->id()))

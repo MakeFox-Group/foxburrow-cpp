@@ -168,6 +168,10 @@ std::atomic<double> g_defrag_frag_threshold{0.6};
 std::atomic<bool>        g_frag_enabled{true};
 std::atomic<std::size_t> g_frag_min_inactive{std::size_t{512} << 20};
 std::atomic<double>      g_frag_min_teardown_interval_s{90.0};
+// C3: escalate when trapped free reaches this FRACTION OF THE CARD, regardless
+// of the inactive/reserved ratio. See sample_fragmentation for why the ratio
+// alone let a 14 GiB trap sit under the gate at 0.57. 0 disables C3.
+std::atomic<double>      g_frag_card_fraction{0.30};
 
 // STEP-1 self-reclaim gate (admission ladder). Skip emptyCache when reclaimable
 // cached-free is below this. Default 64 MiB; overridden from [defaults]
@@ -1016,11 +1020,42 @@ GpuLedger::FragSample GpuLedger::sample_fragmentation() {
     }
 
     // C1 (ratio) ∧ C2 (absolute inactive floor) ∧ master-enable — escalation candidate.
+    //
+    // ...OR C3: the trapped free is a large fraction of the CARD, whatever
+    // fraction of `reserved` it happens to be.
+    //
+    // Ratio alone is the wrong sole predicate. Measured during a 47.5 s
+    // DENOISE_BASE (job 30895713) on a 31.3 GiB card:
+    //
+    //     reserved 24644  live 10510  ->  inactive 14134  ->  ratio 0.57
+    //
+    // 14 GiB trapped, the allocator failing 595 MiB and 1.1 GiB requests over
+    // and over — and defrag declined to escalate because 0.57 missed the 0.60
+    // threshold. The ratio says "how much of what we reserved is idle"; what
+    // actually hurts is "how much of the CARD is unusable", and at 45% of the
+    // card that is pathological no matter what the denominator is.
+    //
+    // Scaled to card size rather than a constant so it means the same thing on
+    // a 16 GiB card as on a 32 GiB one.
     const bool enabled = g_frag_enabled.load(std::memory_order_relaxed);
     const std::size_t min_inactive = g_frag_min_inactive.load(std::memory_order_relaxed);
-    if (!(enabled && thr > 0.0 && fs.ratio_default >= thr
-          && fs.inactive_default >= min_inactive))
-        return fs;
+    const double card_frac = g_frag_card_fraction.load(std::memory_order_relaxed);
+    const std::size_t card_floor =
+        card_frac > 0.0 && fs.reserved_default > 0
+            ? static_cast<std::size_t>(static_cast<double>(card_total_bytes()) * card_frac)
+            : std::numeric_limits<std::size_t>::max();
+    const bool by_ratio = thr > 0.0 && fs.ratio_default >= thr
+                          && fs.inactive_default >= min_inactive;
+    const bool by_card  = fs.inactive_default >= card_floor;
+    if (!(enabled && (by_ratio || by_card))) return fs;
+    if (by_card && !by_ratio) {
+        spdlog::info("[{}] fragmentation: {:.0f} MiB trapped = {:.0f}% of the card "
+                     "(ratio {:.2f} under the {:.2f} gate) — escalating anyway",
+                     device_.str(), fs.inactive_default / (1024.0 * 1024.0),
+                     100.0 * static_cast<double>(fs.inactive_default)
+                           / static_cast<double>(std::max<std::size_t>(1, card_total_bytes())),
+                     fs.ratio_default, thr);
+    }
 
     // Contiguity wall — the REAL OOM predicate is "largest contiguous free run <
     // the next big contiguous demand". Proxy that demand with the largest single

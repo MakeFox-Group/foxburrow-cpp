@@ -393,6 +393,10 @@ public:
     // place, and with CLI entrypoints gone the only one there is.
     std::size_t   reclaimable_bytes() const;
     std::size_t   reserved_bytes()    const;
+    // Reserved-but-unallocatable: segments the allocator cannot return because
+    // each still holds a live block. Admission must net this out of the budget,
+    // or it plans against memory the card cannot actually hand out.
+    std::size_t   trapped_bytes()     const;
     std::size_t   offpool_bytes()     const;
     std::size_t   card_total_bytes()  const;
     double        fence_fraction()    const;

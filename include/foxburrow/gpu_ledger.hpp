@@ -279,6 +279,14 @@ public:
     // than zeroing: emptyCache returns only FULLY-free segments, so the remainder
     // inside segments that still hold live blocks is genuinely still trapped.
     void refresh_trapped_bytes();
+    // Reserved-but-UNALLOCATABLE bytes: cache the allocator holds in segments it
+    // cannot hand back because each still has a live block in it. Already netted
+    // out of available_bytes(); exposed so ADMISSION can net it out of the
+    // budget too — a static ceiling that ignores fragmentation over-admits
+    // exactly as this member's own comment describes.
+    [[nodiscard]] std::size_t trapped_bytes() const {
+        return trapped_bytes_.load(std::memory_order_relaxed);
+    }
 
     // --- Fragmentation-teardown quiescence -----------------------------------
     // A full-card teardown frees modules; if a foreign thread (the WS tagger on

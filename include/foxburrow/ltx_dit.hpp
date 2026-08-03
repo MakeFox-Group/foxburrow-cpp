@@ -144,7 +144,8 @@ struct LtxBlockImpl : torch::nn::Cloneable<LtxBlockImpl> {
     // prompt_ts [B, 1, 2*dim]  the global prompt modulation (see the header note)
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& context,
                           const torch::Tensor& ts, const torch::Tensor& prompt_ts,
-                          const std::vector<torch::Tensor>& pe);
+                          const std::vector<torch::Tensor>& pe,
+                          int64_t cond_tokens);
 
     // Joint audio+video step. Returns {vx, ax}. `av` carries the cross-modal
     // adaLN vectors and rotaries.
@@ -159,7 +160,8 @@ struct LtxBlockImpl : torch::nn::Cloneable<LtxBlockImpl> {
     forward_av(const torch::Tensor& vx, const torch::Tensor& ax,
                const torch::Tensor& v_context, const torch::Tensor& a_context,
                const torch::Tensor& ts, const torch::Tensor& prompt_ts,
-               const std::vector<torch::Tensor>& pe, const AVArgs& av);
+               const std::vector<torch::Tensor>& pe, const AVArgs& av,
+               int64_t cond_tokens);
 
     LtxAttention attn1{nullptr}, attn2{nullptr};
     nn::Linear   ff_in{nullptr}, ff_out{nullptr};
@@ -177,9 +179,11 @@ struct LtxBlockImpl : torch::nn::Cloneable<LtxBlockImpl> {
     torch::Tensor sst_a2v_ca_video;   // [5, 4096] rows 0-1 scale/shift, row 4 gate
     torch::Tensor sst_a2v_ca_audio;   // [5, 2048]
     LtxDiTConfig cfg_;
-    // I2V: number of LEADING tokens carrying the conditioning timestep (row 0
-    // of `ts`). 0 = every token shares one timestep.
-    int64_t cond_tokens_ = 0;
+    // (cond_tokens_ DELETED — it is a PER-CALL argument now, not module state.
+    //  Stashing it here made the block un-shareable: two lanes denoising from
+    //  one DiT copy would overwrite each other's value between enqueue and use.
+    //  Passing it makes the forward a pure function of its arguments and the
+    //  read-only weights, which is what lets N lanes denoise concurrently.)
 };
 TORCH_MODULE(LtxBlock);
 
@@ -362,7 +366,10 @@ private:
     torch::Tensor scale_shift_table;   // [2, dim] final output modulation
     std::vector<LtxBlock> blocks_;
 
-    double frame_rate_ = 25.0;           // set per forward; read by build_rope
+    // (frame_rate_ DELETED — a PER-CALL argument now, threaded into build_rope.
+    //  As a member it made the DiT un-shareable: two lanes denoising from one
+    //  copy would overwrite each other's fps between enqueue and use, silently
+    //  giving one job the other's RoPE time base.)
 
     // ---- CUDA-graph capture state for forward_av_graphed (opt-in, self-verifying) ----
     std::unique_ptr<at::cuda::CUDAGraph> graph_;
@@ -427,7 +434,7 @@ private:
     c10::ScalarType  stream_dtype_ = torch::kBFloat16;
 
     std::vector<torch::Tensor> build_rope(const torch::Tensor& pos, torch::Device dev,
-                                          c10::ScalarType dt);
+                                          c10::ScalarType dt, double frame_rate);
 };
 TORCH_MODULE(LtxDiT);
 

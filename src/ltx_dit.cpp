@@ -181,7 +181,8 @@ void LtxBlockImpl::reset() {
 
 torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
                                     const torch::Tensor& ts, const torch::Tensor& prompt_ts,
-                                    const std::vector<torch::Tensor>& pe) {
+                                    const std::vector<torch::Tensor>& pe,
+                                    int64_t cond_tokens) {
     auto x = x_in;
     const int64_t B = x.size(0), D = cfg_.dim;
     const auto dt = x.scalar_type();
@@ -199,7 +200,7 @@ torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tens
     auto sst = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);   // [1,1,9,D]
     auto m   = (sst + tsr.to(dt));
     const int64_t Tt = m.size(1);
-    const int64_t n0 = std::min<int64_t>(cond_tokens_, x.size(1));
+    const int64_t n0 = std::min<int64_t>(cond_tokens, x.size(1));
     const bool split = (Tt > 1 && n0 > 0 && n0 < x.size(1));
 
     // param k for row r, shaped [B,1,D] so it broadcasts over a token slice.
@@ -244,7 +245,8 @@ std::pair<torch::Tensor, torch::Tensor>
 LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
                          const torch::Tensor& v_context, const torch::Tensor& a_context,
                          const torch::Tensor& ts, const torch::Tensor& prompt_ts,
-                         const std::vector<torch::Tensor>& pe, const AVArgs& av) {
+                         const std::vector<torch::Tensor>& pe, const AVArgs& av,
+                         int64_t cond_tokens) {
     auto vx = vx_in, ax = ax_in;
     const int64_t B = vx.size(0), D = cfg_.dim, AD = cfg_.audio_dim;
     const auto dt = vx.scalar_type();
@@ -258,7 +260,7 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     auto m = scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0)
            + ts.view({B, ts.size(1), 9, D}).to(dt);
     const int64_t Tt = m.size(1);
-    const int64_t n0 = std::min<int64_t>(cond_tokens_, vx.size(1));
+    const int64_t n0 = std::min<int64_t>(cond_tokens, vx.size(1));
     const bool split = (Tt > 1 && n0 > 0 && n0 < vx.size(1));
     auto P = [&](int k, int64_t r) { return m.select(2, k).narrow(1, std::min(r, Tt - 1), 1); };
     auto affine = [&](const torch::Tensor& y, int kscale, int kshift) {
@@ -704,8 +706,13 @@ torch::Tensor ltx_fractional_coords(const torch::Tensor& pos, double frame_rate,
 }
 
 std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
-                                                  torch::Device dev, c10::ScalarType dt) {
-    return ltx_split_rope(ltx_fractional_coords(pos, frame_rate_, dev),
+                                                  torch::Device dev, c10::ScalarType dt,
+                                                  double frame_rate) {
+    // frame_rate is a PER-CALL argument, not a member. It is the RoPE time base,
+    // and reading it off the module made the DiT un-shareable: two lanes
+    // denoising from one copy would overwrite each other's fps between enqueue
+    // and use, silently giving one job the other's temporal coordinates.
+    return ltx_split_rope(ltx_fractional_coords(pos, frame_rate, dev),
                           cfg_.dim, cfg_.num_heads, 10000.0, dev, dt);
 }
 
@@ -722,7 +729,6 @@ static int ltx_prefetch_depth(int cfg) {
 torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor& context,
                                   double sigma, const torch::Tensor& pos, double frame_rate,
                                   int64_t cond_tokens, double cond_sigma) {
-    frame_rate_ = frame_rate;
     const auto dt = x_in.scalar_type();
     const int64_t B = x_in.size(0);
 
@@ -759,11 +765,10 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
                     sinusoidal_timestep_embedding(tmax, 256).to(dt))));
     auto prompt_ts = prompt_adaln_lin->forward(torch::silu(pemb)).unsqueeze(1);
 
-    auto pe = build_rope(pos, x.device(), dt);
+    auto pe = build_rope(pos, x.device(), dt, frame_rate);
     if (!cfg_.stream_blocks) {
         for (auto& b : blocks_) {
-            b->cond_tokens_ = cond_tokens;
-            x = b->forward(x, context, ts, prompt_ts, pe);
+            x = b->forward(x, context, ts, prompt_ts, pe, cond_tokens);
         }
     } else {
         // Stream with lookahead: block i+depth is pulled over PCIe on a copy
@@ -775,8 +780,7 @@ torch::Tensor LtxDiTImpl::forward(const torch::Tensor& x_in, const torch::Tensor
             auto& b = blocks_[static_cast<std::size_t>(i)];
             if (depth > 0) { prefetcher_->wait_for_next(); issue_prefetch_(i + depth); }
             else load_block(*stream_src_, i, stream_device_, stream_dtype_);
-            b->cond_tokens_ = cond_tokens;
-            x = b->forward(x, context, ts, prompt_ts, pe);
+            x = b->forward(x, context, ts, prompt_ts, pe, cond_tokens);
             free_block(i);
         }
     }
@@ -1262,16 +1266,14 @@ std::optional<std::string> find_up(SafetensorsFile& f, const std::string& base) 
 torch::Tensor LtxDiTImpl::block0_forward(const torch::Tensor& x, const torch::Tensor& ctx,
                                          const torch::Tensor& ts, const torch::Tensor& pts,
                                          const std::vector<torch::Tensor>& pe) {
-    blocks_[0]->cond_tokens_ = 0;
-    return blocks_[0]->forward(x, ctx, ts, pts, pe);
+    return blocks_[0]->forward(x, ctx, ts, pts, pe, /*cond_tokens=*/0);
 }
 
 torch::Tensor LtxDiTImpl::block0_forward_cond(const torch::Tensor& x, const torch::Tensor& ctx,
                                               const torch::Tensor& ts, const torch::Tensor& pts,
                                               const std::vector<torch::Tensor>& pe,
                                               int64_t cond_tokens) {
-    blocks_[0]->cond_tokens_ = cond_tokens;
-    return blocks_[0]->forward(x, ctx, ts, pts, pe);
+    return blocks_[0]->forward(x, ctx, ts, pts, pe, cond_tokens);
 }
 
 
@@ -1284,7 +1286,6 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
                        double sigma, const torch::Tensor& pos, double frame_rate,
                        int64_t cond_tokens, double cond_sigma,
                        const torch::Tensor& sigma_override) {
-    frame_rate_ = frame_rate;
     const auto dt = x_in.scalar_type();
     const int64_t B = x_in.size(0);
 
@@ -1343,7 +1344,7 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
     av.v_cross_gate = mk(a2vg1, a2vg2, a2vg);
     av.a_cross_gate = mk(v2ag1, v2ag2, v2ag);
 
-    auto pe = build_rope(pos, x.device(), dt);
+    auto pe = build_rope(pos, x.device(), dt, frame_rate);
 
     // Audio rotary: 1D over latent index, max_pos 20 like the video time axis,
     // expressed in SECONDS (index / latents_per_second).
@@ -1367,8 +1368,8 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
         else if (cfg_.stream_blocks) {
             load_block(*stream_src_, i, stream_device_, stream_dtype_);
         }
-        b->cond_tokens_ = cond_tokens;
-        auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av);
+        auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av,
+                                 cond_tokens);
         x = out.first; ax = out.second;
         if (cfg_.stream_blocks) free_block(i);
     }

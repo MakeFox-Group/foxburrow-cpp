@@ -1561,18 +1561,30 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // a pin window at all.
         const auto _pin = Gpus::instance().card(device_.index())
                               .pin_hold(ltx_active({dit_token_}));
-        // EXCLUSIVE for the whole sampling block, covering both forward() and
-        // forward_av_graphed(). Taken AFTER load_dit so its eviction and
-        // ltx_ensure_vram work is not serialised under the lock.
-        // The DiT copy is SHARED by every lane on this card (see
-        // ModelBase::needs_private_copy), so the guard has to order the GPU too,
-        // not just the host enqueue: forward_av writes frame_rate_ and
-        // blocks_[i]->cond_tokens_ on the module, and a streaming DiT re-seats
-        // block parameters in place. A bare unique_lock released while this
-        // lane's kernels were still running would let the next lane enqueue on
-        // top of them. SharedModuleGuard blocks the incoming stream on the
-        // previous holder's completion event and records its own on release.
-        const SharedModuleGuard dit_stream_lk(dit_mu_, device_);
+        // NO LOCK ON THE ORDINARY PATH — THIS IS WHY LANES DENOISE CONCURRENTLY.
+        //
+        // The DiT copy is SHARED by every lane on this card, and a resident
+        // forward is now a PURE FUNCTION of its arguments and the (read-only)
+        // weights: frame_rate and cond_tokens used to be stashed on the module
+        // (frame_rate_, blocks_[i]->cond_tokens_) and are threaded through as
+        // arguments instead. Concurrent reads of the same weights are safe, so N
+        // lanes can sample at once out of ONE ~10 GiB copy.
+        //
+        // Two paths still carry mutable module state and MUST serialise:
+        //
+        //   stream_blocks — load_block/free_block re-seat block parameters in
+        //                   place and drive a module-member BlockPrefetcher.
+        //   cuda_graph    — the capture owns g_x_/g_ctx_/g_pos_ static I/O
+        //                   buffers that every replay overwrites.
+        //
+        // Neither is active on a card that holds the DiT resident with graphs
+        // off, which is the configuration this is tuned for; when either IS
+        // active the guard orders both the host enqueue and the GPU work.
+        const bool dit_needs_exclusive =
+            dit->config().stream_blocks || ltx_cuda_graph_enabled();
+        std::optional<SharedModuleGuard> dit_stream_lk;
+        if (dit_needs_exclusive) dit_stream_lk.emplace(dit_mu_, device_);
+        ltx_record_module_stream(*dit, device_);
         ltx_record_module_stream(*dit, device_);
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they

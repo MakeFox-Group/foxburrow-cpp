@@ -158,6 +158,10 @@ struct Flux2Pipeline::Impl {
     // copy, in-place block streaming, module-resident RoPE cache. Missed when
     // the DiT got its lock.
     std::shared_ptr<std::shared_mutex> qwen_mu;
+    // Same gap Z-Image had: the VAE is a shared per-card copy whose mutex was
+    // never captured, so decode ran with no ordering against a peer lane's
+    // load. Decode is a pure read, so the guard is taken SHARED.
+    std::shared_ptr<std::shared_mutex> vae_mu;
     Flux2VAE         vae{nullptr};
     bool             vae_loaded = false;
     ledger::Token tok_vae = ledger::kInvalidToken;
@@ -493,6 +497,8 @@ struct Flux2Pipeline::Impl {
             });
         vae        = loaded.model;
         tok_vae    = loaded.token;
+        vae_mu     = loaded.mu;
+        publish_writer_fence(vae_mu, device);   // peer lanes must wait out this H2D
         vae_loaded = true;
         return vae;
     }
@@ -618,6 +624,8 @@ struct Flux2Pipeline::Impl {
         auto z = img_lat.transpose(1, 2).contiguous()
                  .reshape({1, kInChannels, Hlat, Wlat})
                  .to(torch::kFloat32);
+        SharedModuleGuard vae_lk(vae_mu, device, SharedModuleGuard::Mode::Shared);
+        record_module_stream(*vae, device);
         auto img_out = vae->decode(z);
 
         // ---- Convert to GeneratedImage ----
@@ -852,6 +860,8 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
     }
     std::optional<StagePeakMeter::Probe> probe;
     if (pk) probe.emplace(*pk, vae_key);
+    SharedModuleGuard vae_lk(impl_->vae_mu, device, SharedModuleGuard::Mode::Shared);
+    record_module_stream(*impl_->vae, device);
     auto img = impl_->vae->decode(z);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard sg(device);

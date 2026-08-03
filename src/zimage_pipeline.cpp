@@ -233,6 +233,13 @@ struct ZImagePipeline::Impl {
     // cos/sin cache is written on the module during forward. It was overlooked
     // when the DiT got its lock because the DiT is the obvious streamer.
     std::shared_ptr<std::shared_mutex> qwen_mu;
+    // The VAE is shared per card exactly like the other two, and was the one
+    // component that never captured its mutex at all — so its decode ran with
+    // neither exclusion nor stream ordering against a peer lane's load.
+    // FluxAutoencoderKL carries no per-forward member state, so decode is a
+    // pure read and takes the guard SHARED: two lanes may decode at once, but
+    // both are fenced behind whichever lane last restored the weights.
+    std::shared_ptr<std::shared_mutex> vae_mu;
     FluxAutoencoderKL vae{nullptr};
     bool             vae_loaded = false;
     ledger::Token tok_vae = ledger::kInvalidToken;
@@ -731,6 +738,8 @@ struct ZImagePipeline::Impl {
             });
         vae        = loaded.model;
         tok_vae    = loaded.token;
+        vae_mu     = loaded.mu;
+        publish_writer_fence(vae_mu, device);   // peer lanes must wait out this H2D
         vae_loaded = true;
         return vae;
     }
@@ -1276,6 +1285,11 @@ torch::Tensor ZImagePipeline::stage_vae_decode(const GenerateParams& req,
     // as a plain VAE_DECODE.
     foxburrow::set_stage_kind(will_tile ? foxburrow::StageKind::VAE_DECODE_TILED
                                         : foxburrow::StageKind::VAE_DECODE);
+    // SHARED: the decode only reads the weights, so peer lanes may decode
+    // concurrently — but both are ordered behind the last lane to load them.
+    SharedModuleGuard vae_lk(impl_->vae_mu, device,
+                             SharedModuleGuard::Mode::Shared);
+    record_module_stream(*vae, device);
     if (will_tile) {
         spdlog::info("[{}] Flux VAE: tiled decode tile={} (overlap={}) latent={}x{}",
                      device.str(), tile_lat, tile_overlap, Hl, Wl);

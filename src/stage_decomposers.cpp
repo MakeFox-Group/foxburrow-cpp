@@ -2750,10 +2750,31 @@ public:
     std::size_t footprint_edge() const override {
         return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
     }
-    std::size_t expected_vram_cost(const Gpu&) const override {
-        // The stage now runs base + upsample + refine internally; the refine
-        // pass at FULL resolution is the peak.
-        return vram_coeff::kLtxDitBytes + ltx_dit_activation_bytes(geo_);
+    std::size_t expected_vram_cost(const Gpu& g) const override {
+        // COST WHAT THIS CARD WILL ACTUALLY DO, not the cheapest thing the DiT
+        // is capable of.
+        //
+        // load_dit() prefers a RESIDENT load and streams only when the blocks do
+        // not fit; this signature has always taken the Gpu and always ignored
+        // it, so every card was costed as if it were streaming. On a 32 GiB card
+        // that under-declares by 10x (1 GiB declared, 10011 MiB measured), and
+        // the co-residency gate then admitted four concurrent LTX jobs onto a
+        // card that holds two — 37984.7 MiB "resident" on 31855 MiB of silicon,
+        // followed by the OOM cascade and the evict/reload thrash.
+        //
+        // Mirror the loader's own rule against the card's BUDGET (its steady
+        // ceiling) rather than available_bytes(): admission is asking "will this
+        // card run it this way once it has room", which is the same question
+        // stage_feasible_at_D asks, and available_bytes() at accept time is a
+        // transient that would flap the declared cost job to job.
+        const std::size_t act = ltx_dit_activation_bytes(geo_);
+        const std::size_t resident_total = vram_coeff::kLtxDitResidentBytes + act;
+        const std::size_t budget = g.budget_bytes();
+        if (budget == 0 || resident_total <= budget) return resident_total;
+        // Too small to hold the blocks — it really will stream, and declaring
+        // the resident figure here would make every LTX DAG cold_infeasible on a
+        // 16 GiB card, which is the regression kLtxDitBytes exists to avoid.
+        return vram_coeff::kLtxDitBytes + act;
     }
     void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
         auto gj = generate_job_for(*this);

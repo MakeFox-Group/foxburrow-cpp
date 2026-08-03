@@ -304,7 +304,37 @@ protected:
         const auto after = allocated_bytes_on(device);
         const std::size_t delta_bytes  = (after > before) ? (after - before) : 0;
         const std::size_t module_bytes = resident_module_bytes(**model, device);
-        std::size_t measured           = std::max(delta_bytes, module_bytes);
+        // THE ALLOCATOR DELTA IS DEVICE-WIDE, AND SO IS EVERY SIBLING LANE.
+        //
+        // `before`/`after` come from allocated_bytes_on(device), which counts the
+        // WHOLE CARD. With parallel_stages > 1 several runner threads allocate
+        // concurrently on one device, so this lane's "delta" absorbs whatever its
+        // siblings allocated during the same window. Measured on Glucose at 4
+        // lanes: ONE payload (db98d4266835, the LTX DiT) recorded 10011.0,
+        // 14427.4, 10643.8 and 11637.1 MiB across four loads of byte-identical
+        // weights, and the ledger went on to report 37984.7 MiB resident on a
+        // 31855 MiB card.
+        //
+        // Everything downstream is fed that number: admission, the eviction
+        // planner's victim scoring, the co-residency commitment. A predictive
+        // admission scheme cannot be built on a footprint that depends on what
+        // OTHER lanes happened to be doing while this one loaded.
+        //
+        // resident_module_bytes() walks THIS module's own tensors, so it is
+        // lane-local and reproducible. Prefer it, and fall back to the delta only
+        // when the walk sees nothing (an unconverted component whose bytes live
+        // somewhere named_parameters() cannot reach) — where a polluted number is
+        // still better than zero, and where min_bytes below is the real answer.
+        std::size_t measured = module_bytes > 0 ? module_bytes : delta_bytes;
+        if (module_bytes > 0 && delta_bytes > module_bytes) {
+            // Not an error — activations, workspaces and sibling lanes all land
+            // in the delta. Logged because a persistent large gap on an IDLE card
+            // is the signal that the module walk is blind to part of a component.
+            spdlog::debug("component-model: {} '{}' module walk {:.1f} MiB, device delta "
+                          "{:.1f} MiB (delta is card-wide; siblings included)",
+                          subkind_, label_, module_bytes / (1024.0 * 1024.0),
+                          delta_bytes / (1024.0 * 1024.0));
+        }
         if (min_bytes && *min_bytes > measured) {
             // Caller-known footprint wins. Log it: a large gap means an
             // automatic measure is blind to part of this component, which is

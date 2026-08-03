@@ -195,6 +195,26 @@ inline constexpr std::size_t kLtxAudioConnBytes   =  820ull * 1024 * 1024;
 // 16 GiB card: 13.9 GiB of weights that are not there, plus real activations,
 // does not fit under the budget.
 inline constexpr std::size_t kLtxDitBytes         =  1024ull * 1024 * 1024;
+// ...BUT STREAMING IS THE FALLBACK, NOT THE PLAN.
+//
+// load_dit() prefers a RESIDENT load and only streams when the blocks do not
+// fit what eviction left (`resident = card.available_bytes() >= need`). On a
+// 32 GiB card they nearly always fit, so the figure above under-declares the
+// real footprint by 10x: measured `[ltx-dit] RESIDENT load: blocks 9.8 GiB` and
+// `component-model: loaded ltx_dit ... 10011.0 MiB` on Glucose.
+//
+// Everything that plans ahead reads expected_vram_cost — placement feasibility,
+// the eviction planner, and the co-residency commitment that decides whether a
+// SECOND LTX job may be accepted. Feeding all of them 1 GiB for a 10 GiB
+// component is why a 31.8 GiB card admitted four concurrent LTX jobs and the
+// ledger reported 37984.7 MiB resident: the admission arithmetic was never
+// wrong about the budget, it was lied to about the shape.
+//
+// Kept as a SEPARATE constant rather than raising kLtxDitBytes, because the
+// streaming figure is still the honest answer on a card too small to hold the
+// blocks — which is exactly the 16 GiB case the comment above records. The
+// stage picks between them from the Gpu it is being costed against.
+inline constexpr std::size_t kLtxDitResidentBytes = 10240ull * 1024 * 1024;
 // The FULL CausalVideoAutoencoder decoder, not the 23 MB TAE. Measured
 // 7.04 GiB peak decoding 25 frames at 1280x704.
 inline constexpr std::size_t kLtxTaeBytes         = 1440ull * 1024 * 1024;   // registry-measured 1395.4 MiB

@@ -720,7 +720,10 @@ WanPipeline::TextCond WanPipeline::stage_text_encode(const GenerateParams& req) 
                           vram_coeff::kWanUmT5Bytes + 512ull * kWanMiB,
                           stage_keep(), kWanChurnFloorBytes);
     auto& enc = load_umt5();
-    const std::unordered_set<ledger::Token>& active = stage_keep();
+    // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
+    // for this family (shared master, label frozen at first requester), which
+    // leaves the component unpinned mid-forward. See stage_keep_with.
+    const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->umt5_token});
     stage_hold = reserve_stage_run(impl_->device, "wan", "text_encode", 512ull * kWanMiB, active, kWanChurnFloorBytes);
 
     const int64_t text_len = UmT5Config{}.text_len;
@@ -764,7 +767,10 @@ torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
                           impl_->device, "wan", "image_encode", vram_coeff::kWanVaeBytes + act,
                           stage_keep(), kWanChurnFloorBytes);
     auto& vae = load_vae();
-    const std::unordered_set<ledger::Token>& active = stage_keep();
+    // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
+    // for this family (shared master, label frozen at first requester), which
+    // leaves the component unpinned mid-forward. See stage_keep_with.
+    const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->vae_token});
     stage_hold = reserve_stage_run(impl_->device, "wan", "image_encode", act, active, kWanChurnFloorBytes);
 
     auto img = wan_decode_init_image(req.init_image, g.width, g.height);
@@ -843,7 +849,10 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     VRAMReservation stage_hold =
         reserve_stage_run(impl_->device, "wan", "dit_sample", weights + act, stage_keep(), kWanChurnFloorBytes);
     auto& dit = load_dit(req);
-    const std::unordered_set<ledger::Token>& active = stage_keep();
+    // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
+    // for this family (shared master, label frozen at first requester), which
+    // leaves the component unpinned mid-forward. See stage_keep_with.
+    const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->dit_token});
     stage_hold = reserve_stage_run(impl_->device, "wan", "dit_sample", act, active, kWanChurnFloorBytes);
 
     // THE DiT IS THE SOLE AUTHORITY ON DTYPE, and it must cast everything it is
@@ -972,7 +981,10 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
                           impl_->device, "wan", "vae_decode", vram_coeff::kWanVaeBytes + floor_act,
                           stage_keep(), kWanChurnFloorBytes);
     auto& vae = load_vae();
-    const std::unordered_set<ledger::Token>& active = stage_keep();
+    // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
+    // for this family (shared master, label frozen at first requester), which
+    // leaves the component unpinned mid-forward. See stage_keep_with.
+    const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->vae_token});
 
     // Now pick the tiling against the VRAM that is genuinely free with the VAE
     // resident, and reserve exactly that. choose_tiling PREDICTS; it never

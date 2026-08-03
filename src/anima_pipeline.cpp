@@ -844,7 +844,10 @@ AnimaPipeline::TextCond AnimaPipeline::stage_text_encode(const GenerateParams& r
     // Held to the end of the stage: the pins die with it, not with the block.
     VRAMReservation stage_hold;
     {
-        const std::unordered_set<ledger::Token>& active = stage_keep();
+        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
+        // master across checkpoints, so its ledger label is frozen at the FIRST
+        // requester and keep_set() resolves EMPTY for every later one.
+        const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->qwen_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         stage_hold = reserve_stage_run(impl_->device, "anima", "text_encode", 512ull * 1024 * 1024, active, kStageChurnFloorBytes);
@@ -1304,7 +1307,10 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
         unload_qwen();
         unload_vae();
 
-        const std::unordered_set<ledger::Token>& active = stage_keep();
+        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
+        // master across checkpoints, so its ledger label is frozen at the FIRST
+        // requester and keep_set() resolves EMPTY for every later one.
+        const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->dit_token});
 
         // The STAGE declares what it keeps; this used to be rebuilt here from
 
@@ -1705,7 +1711,10 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_ledger()) {
         card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
                                          // free_vram() reflects what a fresh alloc can actually get
-        const std::unordered_set<ledger::Token>& active_sel = stage_keep();
+        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
+        // master across checkpoints, so its ledger label is frozen at the FIRST
+        // requester and keep_set() resolves EMPTY for every later one.
+        const std::unordered_set<ledger::Token> active_sel = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         auto choice = pick_vae_tile_encode(card, card.ledger_free_vram(), Himg, Wimg,
@@ -1716,7 +1725,10 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     }
     VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled encode below)
     {   // reserve the per-TILE encode activation + the latent blend accumulator only.
-        const std::unordered_set<ledger::Token>& active = stage_keep();
+        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
+        // master across checkpoints, so its ledger label is frozen at the FIRST
+        // requester and keep_set() resolves EMPTY for every later one.
+        const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         const double full_px = static_cast<double>(Himg) * static_cast<double>(Wimg);
@@ -1747,7 +1759,10 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_ledger()) {
         card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
                                          // free_vram() reflects what a fresh alloc can actually get
-        const std::unordered_set<ledger::Token>& active_sel = stage_keep();
+        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
+        // master across checkpoints, so its ledger label is frozen at the FIRST
+        // requester and keep_set() resolves EMPTY for every later one.
+        const std::unordered_set<ledger::Token> active_sel = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         // Pass Anima's OWN per-tile-pixel cost. The selector defaulted to the
@@ -1765,7 +1780,10 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     VRAMReservation stage_hold;   // VAE pin must outlive this block (tiled decode below)
     {   // Reserve the per-TILE decode activation + the full-frame fp32 blend accumulator ONLY —
         // not the whole-frame decode, so a 2048² decode admits on a card a full-frame decode wouldn't.
-        const std::unordered_set<ledger::Token>& active = stage_keep();
+        // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
+        // master across checkpoints, so its ledger label is frozen at the FIRST
+        // requester and keep_set() resolves EMPTY for every later one.
+        const std::unordered_set<ledger::Token> active = stage_keep_with({impl_->vae_token});
         // The STAGE declares what it keeps; this used to be rebuilt here from
         // impl_->*_token, one of six per-family re-inventions of one idea.
         const double full_px = static_cast<double>(Hlat) * 8.0 * static_cast<double>(Wlat) * 8.0;

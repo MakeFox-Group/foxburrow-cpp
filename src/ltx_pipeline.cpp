@@ -731,6 +731,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // takes a cache hit that never re-runs the resident-vs-stream decision.
         const DeviceCopy warm_dit =
             ltx_dit_cache().resident_copy(payload, device_, dtype_);
+        const auto warm_dit_token = warm_dit.token();
         const bool cached_resident =
             warm_dit.valid() && !warm_dit.as<LtxDiT>()->config().stream_blocks;
         const std::size_t dit_need =
@@ -748,7 +749,20 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // "fix" was inert for months. A declared keep set cannot go inert that
         // way -- it does not depend on which handle happens to be non-null at
         // this point in the function.
-        ltx_ensure_vram(device_, dit_need, stage_keep(),
+        // THE WARM DiT MUST BE HARD-ACTIVE HERE.
+        //
+        // This briefly passed stage_keep() alone. LTX registers its ledger
+        // entries under LITERAL labels ("LTX-DiT<key>", "LTX-Gemma3") while the
+        // stage's model_ref().label is the REQUEST model name, so keep_set()
+        // matches nothing and resolves to an EMPTY set -- leaving the DiT
+        // evictable during its own sampling. That does not fail loudly: the
+        // sampler runs against weights that were dropped under it and the job
+        // returns RAINBOW NOISE. Pressure-dependent, so it looked intermittent
+        // until the box got busy (enabling SDXL alongside LTX made it constant).
+        //
+        // Unioned rather than reverted, so the declaration still contributes for
+        // whatever it does resolve.
+        ltx_ensure_vram(device_, dit_need, stage_keep_with({warm_dit_token}),
                         "dit_sample", ltx_active({keep_vae}));
 
         // TRUE-FOOTPRINT floor for the ledger. The automatic measures under-count this

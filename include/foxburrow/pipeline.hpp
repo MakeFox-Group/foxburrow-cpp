@@ -306,6 +306,29 @@ public:
         return stage_keep_;
     }
 
+    // stage_keep() UNIONED with tokens the pipeline holds directly.
+    //
+    // REQUIRED wherever a family registers its ledger entries under a LITERAL
+    // label ("LTX-DiT", "LTX-Gemma3") or shares one master across checkpoints
+    // (Anima/Wan Qwen3, umT5, VAE). Stage::keep_set() names components by
+    // (family, subkind, LABEL), and the stage's label is the REQUEST model name
+    // -- so for those families it matches nothing and resolves to an EMPTY set.
+    //
+    // An empty keep set does not fail loudly. It means the component a stage is
+    // about to run is UNPINNED and can be evicted mid-forward, which surfaces as
+    // rainbow/noise video output rather than an error. Pressure-dependent, so it
+    // looks intermittent until the box gets busy.
+    //
+    // Invalid tokens are dropped: a component still loading has kInvalidToken,
+    // and inserting 0 into the active set would be a silent wildcard.
+    [[nodiscard]] std::unordered_set<ledger::Token> stage_keep_with(
+        std::initializer_list<ledger::Token> extra) const {
+        std::unordered_set<ledger::Token> out = stage_keep_;
+        for (ledger::Token t : extra)
+            if (t != ledger::kInvalidToken) out.insert(t);
+        return out;
+    }
+
     // Bind the pipeline to a specific checkpoint. For multi-file families
     // (Z-Image) the dispatcher resolves and passes all relevant SafetensorsFile
     // handles; the pipeline picks what it needs from the bundle.

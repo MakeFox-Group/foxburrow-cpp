@@ -761,12 +761,24 @@ public:
     // that point (load_tae unconditionally unload_dit()s it) even though the
     // device copy is still there, so asking the local handle answered "cold" on
     // every warm job.
-    [[nodiscard]] DeviceCopy try_copy_on(const Gpu& g) const {
+    // THE CALLER'S OWN SLOT, never "the first one on this card".
+    //
+    // This scanned for the first valid slot on the card, which is correct only
+    // while every lane shares one copy. For a STREAMED model each lane has its
+    // own, so lane 1 asking "is my copy warm?" was handed LANE 0's copy — and
+    // with it lane 0's ledger token and mutation guard.
+    //
+    // That is the sharing-dependent corruption: LtxPipeline::load_dit takes the
+    // warm copy's token and passes it to ltx_ensure_vram as the thing to KEEP,
+    // so lane 1's reserve protected lane 0's DiT and left its own evictable for
+    // the whole sample. It can only bite when another lane holds a copy — i.e.
+    // exactly when the card is shared with other work.
+    //
+    // slot_of() collapses to lane 0 for anything not streamed, so a shared
+    // component still resolves to the one copy every lane uses.
+    [[nodiscard]] DeviceCopy try_copy_on(const Gpu& g, int lane_slot = 0) const {
         std::lock_guard<std::mutex> lk(copies_mu_);
-        const int card = model_card_index(g);
-        auto it = copies_.end();
-        for (auto i = copies_.begin(); i != copies_.end(); ++i)
-            if (i->first.card == card && i->second.valid()) { it = i; break; }
+        auto it = copies_.find(slot_of(g, lane_slot));
         if (it == copies_.end() || !it->second.valid()) return {};
         return it->second;
     }

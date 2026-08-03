@@ -541,7 +541,7 @@ LtxTextEncoder& LtxPipeline::load_text() {
                                       : SafetensorsFile::open(ltx_proj_path());
     const auto payload = payload_hash_of(content_tag(gf->path()) + ":ltx_text");
     // Store, not handle — see load_conn().
-    if (const auto warm = ltx_text_cache().resident_copy(payload, device_, dtype_);
+    if (const auto warm = ltx_text_cache().resident_copy(payload, device_, dtype_, lane_slot());
         text_ && warm.valid()) {
         text_token_ = warm.token();
         text_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
@@ -635,7 +635,7 @@ LtxConnector& LtxPipeline::load_conn() {
     // the warm path and a correct reload on the cold one.
     // Token refreshed from the copy, not just residency-checked — see load_tae()
     // for why a stale token makes pin_hold a no-op.
-    if (const auto warm = ltx_conn_cache().resident_copy(payload, device_, dtype_);
+    if (const auto warm = ltx_conn_cache().resident_copy(payload, device_, dtype_, lane_slot());
         conn_ && warm.valid()) {
         conn_token_ = warm.token();
         conn_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
@@ -687,7 +687,7 @@ LtxConnector& LtxPipeline::load_audio_conn() {
     const auto payload = payload_hash_of(content_tag(df->path()) + ":ltx_aconn");
     // Store, not handle — see load_conn(). This one was evicted in the same
     // sweep as the video connector on job 30890266.
-    if (const auto warm = ltx_audio_conn_cache().resident_copy(payload, device_, dtype_);
+    if (const auto warm = ltx_audio_conn_cache().resident_copy(payload, device_, dtype_, lane_slot());
         aconn_ && warm.valid()) {
         aconn_token_ = warm.token();
         aconn_mu_    = warm.mutation_mu_ptr();   // guard must track the live copy
@@ -807,7 +807,7 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         // every subsequent job re-enters this block with dit_ == nullptr and then
         // takes a cache hit that never re-runs the resident-vs-stream decision.
         const DeviceCopy warm_dit =
-            ltx_dit_cache().resident_copy(payload, device_, dtype_);
+            ltx_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
         const auto warm_dit_token = warm_dit.token();
         const bool cached_resident =
             warm_dit.valid() && !warm_dit.as<LtxDiT>()->config().stream_blocks;
@@ -1008,7 +1008,7 @@ LtxLatentUpsampler& LtxPipeline::load_ups() {
     auto uf = SafetensorsFile::open(g_ltx_dir / kUpsFile);
     const auto payload = payload_hash_of(content_tag(uf->path()) + ":ltx_ups");
     // Store, not handle — see load_conn().
-    if (const auto warm = ltx_ups_cache().resident_copy(payload, device_, dtype_);
+    if (const auto warm = ltx_ups_cache().resident_copy(payload, device_, dtype_, lane_slot());
         ups_ && warm.valid()) {
         ups_token_ = warm.token();
     } else if (ups_) {
@@ -1076,7 +1076,7 @@ LtxVideoVAE& LtxPipeline::load_tae(std::size_t activation_bytes) {
     // lane locks its own dead mutex, and 587bd2f's serialisation silently does
     // NOTHING. Job 30893000 decoded with a warm TAE and no LOAD_VAE row at all,
     // so it ran entirely on this path.
-    if (const auto warm = ltx_vae_cache().resident_copy(payload, device_, dtype_);
+    if (const auto warm = ltx_vae_cache().resident_copy(payload, device_, dtype_, lane_slot());
         tae_ && warm.valid()) {
         tae_token_ = warm.token();          // authoritative, per re-materialise
         tae_mu_    = warm.mutation_mu_ptr();
@@ -1157,7 +1157,8 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     auto gf_adm = bundle_.text_encoder ? bundle_.text_encoder
                                        : SafetensorsFile::open(ltx_gemma_path());
     const DeviceCopy warm_text = ltx_text_cache().resident_copy(
-        payload_hash_of(content_tag(gf_adm->path()) + ":ltx_text"), device_, dtype_);
+        payload_hash_of(content_tag(gf_adm->path()) + ":ltx_text"), device_, dtype_,
+        lane_slot());
     ltx_ensure_vram(device_,
                     warm_text.valid()
                         ? vram_coeff::kLtxTextActBytes

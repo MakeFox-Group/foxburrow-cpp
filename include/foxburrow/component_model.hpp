@@ -647,13 +647,18 @@ public:
     // its handle (LTX's load_tae unconditionally unload_dit()s) still has a warm
     // copy on the card. Reading the local handle instead reported cold on every
     // warm job, which is exactly what made LTX's sticky-residency reserve dead.
+    // `lane_slot` MUST be the caller's own lane (Pipeline::lane_slot()). A
+    // streamed component has one copy per lane, and answering with a peer's
+    // copy hands back a token and guard belonging to a module this caller will
+    // never touch — see Model::try_copy_on.
     [[nodiscard]] DeviceCopy resident_copy(const ComponentPayloadHash& payload,
                                            torch::Device device,
-                                           c10::ScalarType dtype) const
+                                           c10::ScalarType dtype,
+                                           int lane_slot = 0) const
     {
         auto master = find_master(payload, dtype);
         if (!master) return {};
-        return master->try_copy_on(Gpus::instance().card(device.index()));
+        return master->try_copy_on(Gpus::instance().card(device.index()), lane_slot);
     }
 
     void drop(const ComponentPayloadHash& payload, torch::Device device,

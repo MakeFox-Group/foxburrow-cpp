@@ -1720,6 +1720,48 @@ void ws_handle_claim(WSSession& session,
             return err("wont_fit",
                 "burrow at capacity (" + std::to_string(inflight) + " main-lane jobs in flight, cap "
                 + std::to_string(cap) + ")");
+
+        // PER-FAMILY CEILING, on top of the flat one above.
+        //
+        // total_main_lane() counts every healthy card with ANY main-lane
+        // capability, so the flat cap says "2 slots" on a 2-GPU burrow even when
+        // only ONE of those cards can run the family being offered. Measured on
+        // Glucose (4070S + 5090): every LTX stage places with cands=1 because the
+        // 4070S cannot hold Gemma, yet the burrow advertised 2 and accepted TWO
+        // video jobs. The second could only ever run on the same 5090, so it
+        // serialised behind the first while holding a main-lane slot the whole
+        // time -- and, sharing one card, gave the eviction planner a second
+        // family's worth of pressure against the first job's resident set.
+        //
+        // total_for_capability() is the honest number: it already requires both
+        // the capability AND that the card can run the family's DEFINING stage.
+        // Applied per advertised capability because a family spells its lane more
+        // than one way ("anima" / "anima_hires") and both name one physical slot.
+        //
+        // fam_total == 0 is left alone rather than refused -- a family no card can
+        // serve is a config/advertisement problem that placement already reports,
+        // and turning it into an accept-time reject here would change behaviour
+        // for a reason unrelated to over-admission.
+        if (const auto* gj = dynamic_cast<const foxburrow::GenerateJob*>(job.get())) {
+            if (const auto* ft = foxburrow::FamilyRegistry::instance().find(gj->family())) {
+                const auto lanes = foxburrow::WorkQueue::instance().live_lane_counts();
+                for (const auto& fcap : ft->capabilities) {
+                    const std::size_t fam_total = dispatcher.total_for_capability(fcap);
+                    if (fam_total == 0) continue;
+                    const std::size_t fam_cap = fam_total
+                        + static_cast<std::size_t>(ovp > 0 ? ovp : 0);
+                    auto it = lanes.find(fcap);
+                    const std::size_t fam_inflight =
+                        (it == lanes.end()) ? 0 : it->second.busy + it->second.queued;
+                    if (fam_inflight >= fam_cap)
+                        return err("wont_fit",
+                            "burrow at capacity for '" + fcap + "' ("
+                            + std::to_string(fam_inflight) + " in flight, cap "
+                            + std::to_string(fam_cap) + " — "
+                            + std::to_string(fam_total) + " card(s) can run it)");
+                }
+            }
+        }
     }
 
     // §U.7 service tier (premium/free) from the bot's claim frame — drives the urgency

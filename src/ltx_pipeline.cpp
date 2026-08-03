@@ -387,6 +387,14 @@ ComponentStore<LtxLatentUpsampler>& ltx_ups_cache() {
 //                  RESIDENCY ANSWER: load_tae() unconditionally unload_dit()s
 //                  while the store keeps the DeviceCopy alive, so warm-with-null-
 //                  handle is the normal state on every job after the first.
+//   text_encode  — WAS ABSENT FROM THIS FILE ENTIRELY, and absent from this very
+//                  list, which is how it stayed missing: the enumeration read as
+//                  exhaustive, so every later pass "verified" the call sites it
+//                  named and never asked which stage was not named. The largest
+//                  component in the pipeline loaded with no admission at all and
+//                  OOMed the moment SDXL shared the card. It now reserves like
+//                  dit_sample, with the same store-asked warm-token protection.
+//                  A LIST OF CHECKED SITES IS NOT A LIST OF ALL SITES.
 //   connect      — inside `if (!conn_)`; the connector is not loaded yet.
 //   upsample     — inside `if (!ups_)`;  the upsampler is not loaded yet.
 //   vae (load)   — inside `if (!tae_)`;  the VAE is not loaded yet. When the
@@ -974,6 +982,37 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // Report the ACTUAL text encoder (the Gemma file) on this TEXT_ENCODE row, not
     // the DiT name the stage's ModelRef label carries for scheduling identity.
     set_stage_model(ltx_gemma_path().filename().string());
+
+    // ADMISSION FOR THE TEXT ENCODER. This site was MISSING ENTIRELY -- the audit
+    // block above ltx_ensure_vram enumerates dit_sample / connect / upsample / vae
+    // and simply does not mention text_encode, so the single LARGEST LTX component
+    // (Gemma3-12B: ~8.9 GiB packed NVFP4, ~24.5 GiB dequantised on Ada) loaded with
+    // no reserve, no eviction pass, and no protection at all.
+    //
+    // On a card LTX owned alone that was survivable; sharing with SDXL it is not.
+    // Measured on Glucose (cuda:1, 31855 MiB) at 23:54:42 -- placement put
+    // ltx_text_encode on a card holding 24502 MiB of SDXL residency, the family
+    // switch released the pipeline OBJECTS but left sdxl:unet (5001 MiB) and its
+    // CLIPs REGISTERED and resident, and load_text() then walked straight into
+    // "allocate 20 MiB, free 16 MiB" -> ALLOCATOR OOM. Only the post-mortem hard
+    // teardown actually freed them (23138 MiB across 9 entries), by which point the
+    // stage had already failed non-retriably ("inputs consumed") and the job died.
+    // Two such failures in a 12-minute window.
+    //
+    // Warm handling mirrors dit_sample exactly, and for the same reason: ask the
+    // STORE whether we are resident, never the pipeline handle. If Gemma is already
+    // warm we must declare it HARD-ACTIVE, or the planner is free to evict the very
+    // encoder it is making room for -- a ~9 GiB cold reload to satisfy itself.
+    auto gf_adm = bundle_.text_encoder ? bundle_.text_encoder
+                                       : SafetensorsFile::open(ltx_gemma_path());
+    const DeviceCopy warm_text = ltx_text_cache().resident_copy(
+        payload_hash_of(content_tag(gf_adm->path()) + ":ltx_text"), device_, dtype_);
+    ltx_ensure_vram(device_,
+                    warm_text.valid()
+                        ? vram_coeff::kLtxTextActBytes
+                        : ltx_gemma_resident_bytes(device_) + vram_coeff::kLtxTextActBytes,
+                    stage_keep_with({warm_text.token()}), "text_encode");
+
     auto& te = load_text();
     // PIN THIS STAGE'S COMPONENTS FOR THE WHOLE STAGE.
     //

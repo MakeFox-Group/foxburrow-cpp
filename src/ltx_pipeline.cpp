@@ -548,6 +548,82 @@ std::unordered_map<void*, std::shared_ptr<c10::cuda::CUDAEvent>>& shared_ev_map(
 }
 }  // namespace
 
+// TELL THE ALLOCATOR THIS STREAM IS READING THESE WEIGHTS.
+//
+// A shared module's tensors were allocated on whichever lane's stream first
+// loaded it. When the ledger later evicts it, the caching allocator observes the
+// free on the FREEING thread's stream and is free to hand that memory to a new
+// allocation as soon as THAT stream is done — while another lane's forward
+// kernels, enqueued earlier and still executing, are reading it.
+//
+// The window is real and routine: a stage ENQUEUES its work and returns, its
+// pin_hold destructs at scope exit, and the GPU is still running. A peer lane's
+// admission then evicts the component legitimately (nothing is pinned any more)
+// and the reuse lands under the in-flight kernels. No error, no crash — the
+// decode simply reads someone else's bytes. It cannot happen with one lane,
+// because there is no peer to trigger the eviction inside that window.
+//
+// This is the same medicine LtxDiTImpl::free_block already applies to its
+// block-streamed weights, for exactly the same reason; it was never applied to
+// the components every lane SHARES.
+static void ltx_record_module_stream(torch::nn::Module& m, torch::Device dev) {
+    if (!dev.is_cuda()) return;
+    c10::cuda::CUDAGuard g(dev);
+    const auto s = at::cuda::getCurrentCUDAStream(dev.index());
+    auto rec = [&](const torch::Tensor& t) {
+        if (t.defined() && t.is_cuda() && t.numel() > 0)
+            c10::cuda::CUDACachingAllocator::recordStream(t.storage().data_ptr(), s);
+    };
+    for (const auto& p : m.parameters(/*recurse=*/true)) rec(p);
+    for (const auto& b : m.buffers(/*recurse=*/true))    rec(b);
+}
+
+static std::string shape_str(const torch::Tensor& t) {
+    std::string s = "[";
+    for (int64_t i = 0; i < t.dim(); ++i)
+        s += (i ? "," : "") + std::to_string(t.size(i));
+    return s + "]";
+}
+
+// STAGE FINGERPRINT — the diagnostic this pipeline did not have.
+//
+// Every corruption hunt so far has been run off stage DURATIONS, which is
+// guessing: a warm forward is legitimately fast, so "19 ms CONNECT" looks
+// identical whether it reused a warm module or ran against freed storage. What
+// actually distinguishes them is the VALUES, and nothing logged them.
+//
+// One line per stage boundary with mean/std/min/max and a non-finite count.
+// Corrupt output is never subtle at this level: a stage reading freed or
+// reused memory produces NaN/Inf or a std orders of magnitude off, so the FIRST
+// bad line names the stage that broke and everything downstream is just
+// carrying it. Lane and token are included because the failures that survived
+// longest were cross-lane ones.
+//
+// Cost is a handful of reductions on tensors the stage just produced — micro-
+// seconds against multi-second stages — and it forces a sync-free .item() only
+// on already-computed values.
+void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
+                              ledger::Token tok) const {
+    if (!t.defined() || t.numel() == 0) {
+        spdlog::info("[ltx-fp] lane={} {}: <empty>", lane_slot(), stage);
+        return;
+    }
+    auto f = t.detach().to(torch::kFloat32);
+    const auto finite = torch::isfinite(f);
+    const int64_t bad = f.numel() - finite.sum().item<int64_t>();
+    // Reduce over the finite subset so one NaN cannot mask the rest.
+    auto g = bad ? f.masked_select(finite) : f.reshape({-1});
+    const double mean = g.numel() ? g.mean().item<double>() : 0.0;
+    const double sd   = g.numel() > 1 ? g.std().item<double>() : 0.0;
+    const double lo   = g.numel() ? g.min().item<double>() : 0.0;
+    const double hi   = g.numel() ? g.max().item<double>() : 0.0;
+    spdlog::log(bad ? spdlog::level::warn : spdlog::level::info,
+                "[ltx-fp] lane={} {}: shape={} mean={:.4f} std={:.4f} "
+                "min={:.4f} max={:.4f}{} tok={}",
+                lane_slot(), stage, shape_str(t), mean, sd, lo, hi,
+                bad ? fmt::format(" NON-FINITE={}", bad) : std::string{}, tok);
+}
+
 LtxPipeline::SharedModuleGuard::SharedModuleGuard(
         const std::shared_ptr<std::shared_mutex>& mu, torch::Device dev)
     : dev_(dev)
@@ -1244,6 +1320,7 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // EXCLUSIVE across the encode: Gemma is a shared per-card copy (not
     // streamed, so slot 0 for every lane) and its forward is not a pure read.
     const SharedModuleGuard _te_lk(text_mu_, device_);
+    ltx_record_module_stream(*te, device_);
 
     torch::Tensor v, a;
     {
@@ -1281,7 +1358,10 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
     // Packed as one tensor so the stage IO contract stays a single handle:
     // [1,T,6144] = video context ++ audio context, split again in stage_connect.
     // Both heads come from the same Gemma pass, so this costs nothing extra.
-    return torch::cat({v, a}, 2).contiguous();
+    {   auto _fp = torch::cat({v, a}, 2).contiguous();
+        fingerprint("text_encode/ctx", _fp, text_token_);
+        return _fp;
+    }
 }
 
 torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Tensor& ctx) {
@@ -1303,9 +1383,14 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     // taking the pair in opposite orders.
     const SharedModuleGuard _c_lk(conn_mu_,  device_);
     const SharedModuleGuard _ac_lk(aconn_mu_, device_);
+    ltx_record_module_stream(*conn,  device_);
+    ltx_record_module_stream(*aconn, device_);
     v = conn->forward(v);
     a = aconn->forward(a);
-    return torch::cat({v, a}, 2).contiguous();
+    {   auto _fp = torch::cat({v, a}, 2).contiguous();
+        fingerprint("connect/ctx", _fp, conn_token_);
+        return _fp;
+    }
 }
 
 
@@ -1395,11 +1480,17 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     // EXCLUSIVE across the guide encode. Job 30890519's VAE_ENCODE overlapped
     // job 30890498's VAE_DECODE by 8 seconds on this one shared TAE.
     const SharedModuleGuard _tae_lk(tae_mu_, device_);
+    ltx_record_module_stream(*tae, device_);
     auto base = tae->encode(simg.unsqueeze(0).unsqueeze(0).to(device_).to(dtype_))
                     .narrow(1, 0, 1).contiguous();                   // [1,1,128,blh,blw]
 
     // Flattened into the single StageBus slot the sampler unpacks by element count.
-    return base.flatten();
+    {   // i2v guide latent — the DiT samples against this; garbage here is
+        // the whole clip.
+        auto _fp = base.flatten();
+        fingerprint("image_encode/guide", _fp, tae_token_);
+        return _fp;
+    }
 }
 
 torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geometry& geo,
@@ -1563,6 +1654,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         latent = ltx_unpatchify(x.to(dtype_), geo.lt, geo.blh, geo.blw);
     }
 
+    fingerprint("dit_sample/latent", latent, dit_token_);
     return latent;
 }
 
@@ -1645,6 +1737,7 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
         ltx_active({tae_token_}));
     const SharedModuleGuard _tae_lk(tae_mu_, device_);
+    ltx_record_module_stream(*vae, device_);
 
     const std::size_t avail = vreg ? vcard.available_bytes() : 0;
 
@@ -1708,7 +1801,10 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
                           StagePeakMeter::Key{"ltx:vae_decode", hash_shape({px_frames, lh, lw})});
         px = vae->decode(z);                             // [1, 8T-7, 3, H, W] in [0,1]
     }
-    return px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
+    {   auto _fp = px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
+        fingerprint("vae_decode/pixels", _fp, tae_token_);
+        return _fp;
+    }
 }
 
 std::vector<std::uint8_t> LtxPipeline::stage_encode_video(const GenerateParams& req,

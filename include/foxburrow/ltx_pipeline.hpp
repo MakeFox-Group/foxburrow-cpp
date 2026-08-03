@@ -253,6 +253,13 @@ private:
     // cannot lock the copy this pipeline no longer holds.
     std::shared_ptr<std::shared_mutex> dit_mu_;
 
+    // One line per stage boundary: mean/std/min/max + non-finite count, with the
+    // lane and ledger token. Corruption is never subtle at this level, so the
+    // FIRST bad line names the stage that broke — which is the diagnostic every
+    // hunt so far has had to do without, inferring from stage durations instead.
+    void fingerprint(const char* stage, const torch::Tensor& t,
+                     ledger::Token tok = ledger::kInvalidToken) const;
+
     // A MUTEX ALONE DOES NOT SERIALISE THE GPU.
     //
     // The guards below stop two lanes ENQUEUEING against one shared module at

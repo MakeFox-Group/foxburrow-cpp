@@ -534,7 +534,10 @@ UmT5Encoder& WanPipeline::load_umt5() {
             // from DISK on every load -- the largest single cold cost in a Wan job.
             /*host_fn=*/[f = impl_->bundle.text_encoder](torch::Device, c10::ScalarType dt) {
                 return capture_file_to_host(*f, "", "wan:umt5", dt);
-            });
+            },
+            // Lane identity for the device-copy slot. Streamed components get
+            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
+            /*lane_slot=*/lane_slot());
         impl_->umt5       = loaded.model;
         impl_->umt5_token = loaded.token;
         impl_->umt5_ready = true;
@@ -654,7 +657,10 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
         // takes the file rather than the module.
         /*host_fn=*/[f = impl_->bundle.primary](torch::Device, c10::ScalarType dt) {
             return capture_file_to_host(*f, "", "wan:dit", dt);
-        });
+        },
+            // Lane identity for the device-copy slot. Streamed components get
+            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
+            /*lane_slot=*/lane_slot());
     impl_->dit          = loaded.model;
     impl_->dit_token    = loaded.token;
     impl_->dit_lora_sig = sig;

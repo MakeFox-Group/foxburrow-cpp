@@ -548,7 +548,21 @@ public:
                // 0 (default) = fully resident, unchanged.
                std::size_t stream_total_bytes = 0,
                // Streamed components: build the master from the file (see HostFn).
-               HostFn host_fn = {})
+               HostFn host_fn = {},
+               // WHICH LANE of the card is asking (Pipeline::lane_slot).
+               //
+               // A STREAMED component gets one device copy PER LANE, because
+               // stream_unload_block re-seats block parameters in place and
+               // drives a module-member prefetcher -- two lanes on one module
+               // corrupt each other mid-forward. A fully-resident component
+               // ignores this entirely: Model::slot_of() collapses it to 0
+               // unless the model reports streamed(), so every lane keeps
+               // sharing one 5 GiB UNet as before.
+               //
+               // Passed by EVERY caller rather than only the streamed ones, so
+               // the decision lives in one place (slot_of) instead of being
+               // re-made, and mis-made, at each call site.
+               int lane_slot = 0)
     {
         remember_slot(subkind);
         const ContentKey key = key_for(payload, dtype, subkind, family, label, src_pin.get());
@@ -593,7 +607,7 @@ public:
         // lock, so the module stays alive for the rest of this function and the
         // unload hook's use_count() test sees a real holder instead of deciding
         // nobody has adopted it yet.
-        const DeviceCopy copy = master->copy_on(card);
+        const DeviceCopy copy = master->copy_on(card, lane_slot);
 
         // TRIM NOW -- this is the only moment the pool can learn this entry's
         // real size. get_or_produce inserted and charged it while its master did

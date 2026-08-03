@@ -222,6 +222,10 @@ struct ZImagePipeline::Impl {
     // per LANE (Lane::busy_, per-lane active_job_) while the copy is per CARD, so
     // the premise is false — as this file already knows: the RoPE table cache was
     // fixed for exactly this configuration.
+    // Lane identity, mirrored from the owning Pipeline so the component
+    // loads below can key their device copy per lane. Streamed components
+    // need one copy per lane; resident ones collapse to slot 0.
+    int lane_slot = 0;
     std::shared_ptr<std::shared_mutex> dit_mu;
     // The Qwen3 text encoder needs the SAME guard and for the same reasons: it
     // is a shared per-card copy, it streams its blocks in place, and its RoPE
@@ -561,7 +565,10 @@ struct ZImagePipeline::Impl {
             // stay packed and the GPU-side dequant is untouched.
             /*host_fn=*/[src = bundle.text_encoder](torch::Device, c10::ScalarType dt) {
                 return capture_file_to_host(*src, "model.layers.", "zimage:qwen3", dt);
-            });
+            },
+            // Lane identity for the device-copy slot. Streamed components get
+            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
+            /*lane_slot=*/lane_slot);
         qwen        = loaded.model;
         tok_qwen    = loaded.token;
         // Same reason the DiT keeps its guard: this Qwen3 copy is shared per
@@ -677,7 +684,10 @@ struct ZImagePipeline::Impl {
             // the DiT.
             /*host_fn=*/[f = bundle.primary](torch::Device, c10::ScalarType dt) {
                 return capture_file_to_host(*f, "", "zimage:s3_dit", dt, /*ready=*/true);
-            });
+            },
+            // Lane identity for the device-copy slot. Streamed components get
+            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
+            /*lane_slot=*/lane_slot);
         dit        = loaded.model;
         tok_dit    = loaded.token;
         dit_mu     = loaded.mu;   // shared-copy guard for the streamed forward
@@ -727,6 +737,11 @@ ZImagePipeline::ZImagePipeline(torch::Device device,
                                c10::ScalarType inference_dtype,
                                const Qwen3Tokenizer& tokenizer)
     : impl_(std::make_unique<Impl>(device, inference_dtype, tokenizer)) {}
+
+void ZImagePipeline::set_lane_slot(int s) noexcept {
+    Pipeline::set_lane_slot(s);
+    if (impl_) impl_->lane_slot = s;
+}
 
 ZImagePipeline::~ZImagePipeline() = default;
 

@@ -83,6 +83,10 @@ ensure_zimage_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
         throw std::runtime_error(
             "Z-Image stage: prepared pipeline is not a ZImageStageDecomposer");
     }
+    // STAMP THE LANE. Streamed components key their device copy by it, so a
+    // pipeline that never learned its lane would silently share one module
+    // across every lane of the card -- the corruption this exists to stop.
+    if (zi) zi->set_lane_slot(lane.split_slot());
     return zi;
 }
 
@@ -179,6 +183,10 @@ ensure_sdxl_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
         throw std::runtime_error(
             "SDXL stage: prepared pipeline is not a SDXLPipeline");
     }
+    // STAMP THE LANE. Streamed components key their device copy by it, so a
+    // pipeline that never learned its lane would silently share one module
+    // across every lane of the card -- the corruption this exists to stop.
+    if (sx) sx->set_lane_slot(lane.split_slot());
     return sx;
 }
 
@@ -197,6 +205,10 @@ ensure_flux2_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
         throw std::runtime_error(
             "Flux2 stage: prepared pipeline is not a Flux2StageDecomposer");
     }
+    // STAMP THE LANE. Streamed components key their device copy by it, so a
+    // pipeline that never learned its lane would silently share one module
+    // across every lane of the card -- the corruption this exists to stop.
+    if (f2) f2->set_lane_slot(lane.split_slot());
     return f2;
 }
 
@@ -215,6 +227,10 @@ ensure_anima_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
         throw std::runtime_error(
             "Anima stage: prepared pipeline is not an AnimaPipeline");
     }
+    // STAMP THE LANE. Streamed components key their device copy by it, so a
+    // pipeline that never learned its lane would silently share one module
+    // across every lane of the card -- the corruption this exists to stop.
+    if (an) an->set_lane_slot(lane.split_slot());
     return an;
 }
 
@@ -233,6 +249,10 @@ ensure_wan_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
         throw std::runtime_error(
             "Wan stage: prepared pipeline is not a WanPipeline");
     }
+    // STAMP THE LANE. Streamed components key their device copy by it, so a
+    // pipeline that never learned its lane would silently share one module
+    // across every lane of the card -- the corruption this exists to stop.
+    if (wp) wp->set_lane_slot(lane.split_slot());
     return wp;
 }
 
@@ -2595,6 +2615,10 @@ ensure_ltx_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
     if (!lp) {
         throw std::runtime_error("LTX stage: prepared pipeline is not an LtxPipeline");
     }
+    // STAMP THE LANE. Streamed components key their device copy by it, so a
+    // pipeline that never learned its lane would silently share one module
+    // across every lane of the card -- the corruption this exists to stop.
+    if (lp) lp->set_lane_slot(lane.split_slot());
     return lp;
 }
 

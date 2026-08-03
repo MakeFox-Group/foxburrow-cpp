@@ -44,10 +44,49 @@ class Gpu;
 // so this header stays independent of gpu.hpp -- the master/copy vocabulary
 // should not drag in the device layer.
 //
-// A device copy is keyed by this and never by a scheduler lane: split lanes
-// share one card and must share its copy, or the card ends up holding the same
-// weights twice with the allocator fenced against itself.
+// A device copy is keyed by this PLUS a residency lane -- see ResidencySlot.
+// The rule used to be "never by a scheduler lane: split lanes share one card
+// and must share its copy, or the card holds the same weights twice". That is
+// correct for a FULLY-RESIDENT model and corrupting for a STREAMED one.
 [[nodiscard]] int model_card_index(const Gpu&) noexcept;
+
+// WHERE a device copy may be used from.
+//
+// Keying copies by CUDA ordinal alone silently asserted "every lane on this
+// card may share this module". For a fully-resident model that holds: a forward
+// only READS its weights, so N lanes on one copy is safe and sharing is the
+// whole point -- duplicating a 5 GiB UNet per lane would be absurd.
+//
+// For a STREAMED model it is false, and the failure is silent data corruption:
+// stream_unload_block re-seats a block's parameters onto CPU tensors via
+// set_data() mid-forward, and one module-member BlockPrefetcher is driven from
+// whichever thread is forwarding. Two lanes on one copy means lane B rewrites
+// block i's parameters while lane A computes on them, with two threads mutating
+// one prefetcher deque. Measured: LTX jobs 30889148/30889166/30889179, the last
+// decoding in 41 ms against 7714 ms for a real decode -- rainbow noise, no error.
+//
+// Z-Image and Flux2 survived this only by taking a unique_lock across the whole
+// streamed forward, i.e. by giving up the parallelism the split exists for. A
+// per-lane copy buys the same safety and KEEPS the parallelism, because for a
+// streamed model the device-side cost is the PREFETCH WINDOW (one or two
+// blocks), not the weights -- the host master is shared across every slot.
+//
+// The model answers which granularity it needs (see ModelBase::streamed), so a
+// new streamed family cannot inherit the wrong one by omission. That is also
+// what finally makes streamed() load-bearing rather than declared-and-unread.
+struct ResidencySlot {
+    int card = -1;   // physical CUDA ordinal — the ledger's axis, always
+    int lane = 0;    // 0 = shared by every lane on the card (fully resident);
+                     // otherwise the owning lane's split slot (streamed)
+    [[nodiscard]] bool operator==(const ResidencySlot&) const noexcept = default;
+};
+
+struct ResidencySlotHash {
+    [[nodiscard]] std::size_t operator()(const ResidencySlot& s) const noexcept {
+        return (static_cast<std::size_t>(static_cast<unsigned>(s.card)) << 8)
+             ^ static_cast<std::size_t>(static_cast<unsigned>(s.lane));
+    }
+};
 
 // One card's copy of a model.
 //
@@ -247,12 +286,12 @@ public:
         const std::function<void(const void*, std::size_t)>&) const {}
 
     // ---- Device residency ----
-    virtual DeviceCopy& on(Gpu&)               = 0;   // materialise if absent
+    virtual DeviceCopy& on(Gpu&, int lane_slot = 0)       = 0;   // materialise if absent
     // OWNING form of on(): the returned copy is taken under the model's own lock,
     // so it cannot be dangled by a concurrent eviction erasing the map node.
     // PREFER THIS at any call site that dereferences the module or reads the
     // token after on() has returned -- which is all of them that do real work.
-    virtual DeviceCopy  copy_on(Gpu&)          = 0;
+    virtual DeviceCopy  copy_on(Gpu&, int lane_slot = 0)  = 0;
     virtual void        drop_from(Gpu&)        = 0;   // free THIS card's copy only
     [[nodiscard]] virtual bool resident_on(const Gpu&) const noexcept = 0;
     [[nodiscard]] virtual std::size_t device_bytes_on(const Gpu&) const noexcept = 0;
@@ -326,10 +365,10 @@ class HostOnlyModel : public ModelBase {
 public:
     using ModelBase::ModelBase;
 
-    DeviceCopy& on(Gpu&) override {
+    DeviceCopy& on(Gpu&, int) override {
         throw std::logic_error("host-only master has no device copy: " + key().describe());
     }
-    DeviceCopy copy_on(Gpu&) override {
+    DeviceCopy copy_on(Gpu&, int) override {
         throw std::logic_error("host-only master has no device copy: " + key().describe());
     }
     void drop_from(Gpu&) override {}
@@ -475,40 +514,64 @@ public:
     using ModelBase::ModelBase;
 
     // The point of the template: callers get a Module&, not a void handle.
-    [[nodiscard]] Module& module_on(Gpu& g) { return on(g).template as<Module>(); }
+    [[nodiscard]] Module& module_on(Gpu& g, int lane_slot = 0) {
+        return on(g, lane_slot).template as<Module>();
+    }
 
     // The mutation guard for THIS card's copy. A caller that mutates the
     // resident weights (at-output LoRA) must hold it exclusively across the
     // whole apply/forward/clear window — see DeviceCopy::mutation_mu.
-    [[nodiscard]] std::shared_ptr<std::shared_mutex> mutation_mu_on(Gpu& g) {
-        return on(g).mutation_mu_ptr();
+    [[nodiscard]] std::shared_ptr<std::shared_mutex> mutation_mu_on(Gpu& g, int lane_slot = 0) {
+        return on(g, lane_slot).mutation_mu_ptr();
     }
     // Paired with the above — the applied at-output stack for this card's copy.
-    [[nodiscard]] std::shared_ptr<std::string> applied_lora_sig_on(Gpu& g) {
-        return on(g).applied_lora_sig_ptr();
+    [[nodiscard]] std::shared_ptr<std::string> applied_lora_sig_on(Gpu& g, int lane_slot = 0) {
+        return on(g, lane_slot).applied_lora_sig_ptr();
     }
 
+    // ANY slot on this card. A streamed model with per-lane copies is resident
+    // on the card if any lane holds one -- "is it warm here" is a card question,
+    // and answering it per-lane would report cold for a card that is holding the
+    // weights on a sibling lane.
     [[nodiscard]] bool resident_on(const Gpu& g) const noexcept override {
         std::lock_guard<std::mutex> lk(copies_mu_);
-        auto it = copies_.find(model_card_index(g));
-        return it != copies_.end() && it->second.valid();
+        const int card = model_card_index(g);
+        for (const auto& [slot, copy] : copies_)
+            if (slot.card == card && copy.valid()) return true;
+        return false;
     }
 
+    // SUM across slots: N per-lane streamed copies each hold their own prefetch
+    // window, and all of it is really resident on this card. Reporting one
+    // slot's bytes would under-declare the card by a factor of the split.
     [[nodiscard]] std::size_t device_bytes_on(const Gpu& g) const noexcept override {
         std::lock_guard<std::mutex> lk(copies_mu_);
-        auto it = copies_.find(model_card_index(g));
-        return it == copies_.end() ? 0 : it->second.bytes();
+        const int card = model_card_index(g);
+        std::size_t n = 0;
+        for (const auto& [slot, copy] : copies_)
+            if (slot.card == card) n += copy.bytes();
+        return n;
     }
 
+    // FIRST valid slot on the card. Callers use this for "keep this alive"
+    // pins; with per-lane streamed copies each slot carries its own token, so a
+    // caller that needs ITS lane's token must ask through on(g, lane_slot).
     [[nodiscard]] std::uint64_t device_token_on(const Gpu& g) const noexcept override {
         std::lock_guard<std::mutex> lk(copies_mu_);
-        auto it = copies_.find(model_card_index(g));
-        return it == copies_.end() ? 0 : it->second.token();
+        const int card = model_card_index(g);
+        for (const auto& [slot, copy] : copies_)
+            if (slot.card == card && copy.valid()) return copy.token();
+        return 0;
     }
 
     void drop_from(Gpu& g) override { drop_copy(model_card_index(g)); }
 
     bool drop_copy_idx(int cuda_index) override { return drop_copy(cuda_index); }
+
+    // Slot granularity for THIS model. streamed() is the whole decision.
+    [[nodiscard]] ResidencySlot slot_of(const Gpu& g, int lane_slot) const noexcept {
+        return ResidencySlot{model_card_index(g), this->streamed() ? lane_slot : 0};
+    }
 
     // ---- Plan §2: the materialised host master ----
     //
@@ -602,7 +665,10 @@ public:
     // unique and this would report 0 while a forward is running on the weights.
     [[nodiscard]] std::size_t holders_on(const Gpu& g) const noexcept override {
         std::lock_guard<std::mutex> lk(copies_mu_);
-        auto it = copies_.find(model_card_index(g));
+        const int card = model_card_index(g);
+        auto it = copies_.end();
+        for (auto i = copies_.begin(); i != copies_.end(); ++i)
+            if (i->first.card == card && i->second.valid()) { it = i; break; }
         if (it == copies_.end() || !it->second.valid()) return 0;
         const long uc = it->second.module_use_count();
         return uc > 1 ? static_cast<std::size_t>(uc - 1) : 0;
@@ -632,7 +698,12 @@ public:
         bool erased = false;
         {
             std::lock_guard<std::mutex> lk(copies_mu_);
-            erased = copies_.erase(cuda_index) > 0;
+            // EVERY slot on the card. With per-lane streamed copies a card-level
+            // eviction that erased one slot would leave the siblings resident
+            // while the ledger believed the whole model gone.
+            for (auto i = copies_.begin(); i != copies_.end(); )
+                if (i->first.card == cuda_index) { i = copies_.erase(i); erased = true; }
+                else ++i;
         }
         // Outside copies_mu_: a subclass may take its own lock here, and this
         // runs inside an eviction hook where lock order matters.
@@ -652,9 +723,9 @@ protected:
     // racing for the same model on the same card produce one copy, not N.
     virtual DeviceCopy materialise(Gpu&) = 0;
 
-    DeviceCopy& on(Gpu& g) override {
+    DeviceCopy& on(Gpu& g, int lane_slot = 0) override {
         std::unique_lock lk(copies_mu_);
-        return ensure_locked_(g, lk);
+        return ensure_locked_(g, lane_slot, lk);
     }
 
     // OWNING form of on(). Materialises identically, but hands back a COPY of the
@@ -676,9 +747,9 @@ protected:
     // reach for, including those holding the derived type rather than a
     // ModelBase&.
 public:
-    DeviceCopy copy_on(Gpu& g) override {
+    DeviceCopy copy_on(Gpu& g, int lane_slot = 0) override {
         std::unique_lock lk(copies_mu_);
-        return ensure_locked_(g, lk);   // copied out before lk is released
+        return ensure_locked_(g, lane_slot, lk);   // copied out before lk released
     }
 
     // The copy already on `g`, or an INVALID DeviceCopy if there is none.
@@ -692,7 +763,10 @@ public:
     // every warm job.
     [[nodiscard]] DeviceCopy try_copy_on(const Gpu& g) const {
         std::lock_guard<std::mutex> lk(copies_mu_);
-        auto it = copies_.find(model_card_index(g));
+        const int card = model_card_index(g);
+        auto it = copies_.end();
+        for (auto i = copies_.begin(); i != copies_.end(); ++i)
+            if (i->first.card == card && i->second.valid()) { it = i; break; }
         if (it == copies_.end() || !it->second.valid()) return {};
         return it->second;
     }
@@ -700,8 +774,13 @@ public:
 private:
     // Shared body of on()/copy_on(). Enters with `lk` held on copies_mu_ and
     // returns with it held; may release it across materialise().
-    DeviceCopy& ensure_locked_(Gpu& g, std::unique_lock<std::mutex>& lk) {
-        const int idx = model_card_index(g);
+    DeviceCopy& ensure_locked_(Gpu& g, int lane_slot, std::unique_lock<std::mutex>& lk) {
+        // PER-SLOT, not per-card. For a fully-resident model slot_of() collapses
+        // every lane onto lane 0, so this is byte-for-byte the old behaviour. For
+        // a streamed model each lane gets its own slot -- which is the point:
+        // two lanes must NOT share one module, and they must not serialise on
+        // each other's load either.
+        const ResidencySlot idx = slot_of(g, lane_slot);
 
         // PER-CARD SINGLE-FLIGHT. materialise() runs out of the map lock -- it
         // reads from host memory and copies over PCIe, and holding the lock
@@ -772,8 +851,12 @@ private:
     std::mutex master_build_mu_;
 
     mutable std::mutex copies_mu_;
-    std::unordered_map<int, DeviceCopy> copies_;
-    std::unordered_set<int>             loading_;     // cards with a materialise in flight
+    std::unordered_map<ResidencySlot, DeviceCopy, ResidencySlotHash> copies_;
+    // Slots with a materialise in flight. Keyed by SLOT so two lanes of a
+    // streamed model load concurrently instead of queueing behind one another —
+    // a per-card latch would have reintroduced the serialisation this whole
+    // change exists to remove.
+    std::unordered_set<ResidencySlot, ResidencySlotHash> loading_;
     std::condition_variable             loading_cv_;
 };
 

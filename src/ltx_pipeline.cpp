@@ -566,7 +566,10 @@ LtxTextEncoder& LtxPipeline::load_text() {
             // That is still the point: 11.6 GiB re-read from disk on every load.
             /*host_fn=*/[f = gf](torch::Device, c10::ScalarType dt) {
                 return capture_file_to_host(*f, "", "ltx:gemma", dt);
-            });
+            },
+            // Lane identity for the device-copy slot. Streamed components get
+            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
+            /*lane_slot=*/lane_slot());
         // NO HOST MASTER, and unlike the streamed families this one is not
         // structurally impossible -- it is blocked on a fork that lives in the
         // wrong place, which is worth stating precisely so it is not mistaken
@@ -930,7 +933,10 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             // (empty prefix) -- it holds only the DiT.
             /*host_fn=*/[f = df](torch::Device, c10::ScalarType dt) {
                 return capture_file_to_host(*f, "", "ltx:dit", dt);
-            });
+            },
+            // Lane identity for the device-copy slot. Streamed components get
+            // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
+            /*lane_slot=*/lane_slot());
         dit_ = loaded.model;
         dit_token_ = loaded.token;
         // Shared-copy guard for the streamed forward, exactly as Z-Image and

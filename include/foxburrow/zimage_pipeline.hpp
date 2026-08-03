@@ -32,6 +32,13 @@ public:
                    const Qwen3Tokenizer& tokenizer);
     ~ZImagePipeline() override;
 
+    // Keep the Impl's copy of the lane in sync. The component loads live on the
+    // Impl, not on the Pipeline, so without this the slot would stay 0 and every
+    // lane would share one streamed module again -- the exact corruption this
+    // change removes. Overriding rather than duplicating the field keeps one
+    // source of truth (Pipeline::lane_slot_).
+    void set_lane_slot(int s) noexcept;
+
     ModelFamily family() const override { return ModelFamily::ZImage; }
     void set_bundle(Bundle bundle) override;
     void invalidate_loaded() override;

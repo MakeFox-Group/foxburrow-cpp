@@ -287,6 +287,21 @@ public:
 
     virtual ModelFamily family() const = 0;
 
+    // WHICH LANE OF ITS CARD this pipeline instance runs on (Lane::split_slot).
+    //
+    // Streamed components need a device copy PER LANE -- stream_unload_block
+    // re-seats block parameters in place and drives a module-member prefetcher,
+    // so two lanes sharing one module corrupt each other's forward. This is how
+    // that identity reaches ComponentStore::get.
+    //
+    // Every component request passes it, streamed or not: Model::slot_of()
+    // collapses it to 0 unless the model reports streamed(), so a fully-resident
+    // UNet is still shared by every lane and no call site has to decide. Getting
+    // that decision wrong is precisely how a streamed family would inherit
+    // shared-copy corruption by omission.
+    [[nodiscard]] int  lane_slot() const noexcept { return lane_slot_; }
+    void set_lane_slot(int s) noexcept { lane_slot_ = s; }
+
     // THE KEEP SET, PRODUCED BY THE STAGE (plan §9).
     //
     // Every family used to answer "what must survive the eviction I am about to
@@ -380,6 +395,9 @@ private:
     // Resolved keep tokens for the stage currently running against this
     // pipeline. Empty between stages, which is correct: nothing is mid-forward.
     std::unordered_set<ledger::Token> stage_keep_;
+    // 0 until a Lane claims this pipeline (ensure_*_pipeline_for). 0 is also the
+    // correct value for an unsplit card, so the default is never wrong.
+    int lane_slot_ = 0;
 };
 
 // Forge-style auto-detection on a SDXL checkpoint state_dict.

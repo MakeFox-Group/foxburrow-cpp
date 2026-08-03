@@ -220,8 +220,21 @@ protected:
         // below had already handed the raw pointer to the family loader.
         if (host_fn_) {
             const bool had = static_cast<bool>(this->master());
-            const auto installed = this->install_master_once(
-                [&] { return host_fn_(device, dtype_); });
+            const auto installed = this->install_master_once([&] {
+                // GATE THE FILE READ. The permit used to be taken only in the
+                // `else` branch below, around the family loader -- but when
+                // host_fn_ is set this multi-GiB capture_file_to_host IS the cold
+                // path, and for families that also pass a builder (Wan) `restored`
+                // then becomes true and that else branch never runs at all. So the
+                // single largest read in the daemon was the one read nothing
+                // bounded: N cards cold-loading Gemma/Qwen3 issued N unbounded
+                // concurrent reads.
+                //
+                // install_master_once already serialises the SAME component across
+                // cards; this bounds DIFFERENT components against each other.
+                auto gate_token = model_loader_gate().acquire();
+                return host_fn_(device, dtype_);
+            });
             if (!had && installed)
                 spdlog::info("component-model: {} '{}' host master built from source — "
                              "{:.0f} MiB, streaming will read RAM not disk",
@@ -571,6 +584,21 @@ public:
         // unload hook's use_count() test sees a real holder instead of deciding
         // nobody has adopted it yet.
         const DeviceCopy copy = master->copy_on(card);
+
+        // TRIM NOW -- this is the only moment the pool can learn this entry's
+        // real size. get_or_produce inserted and charged it while its master did
+        // not exist yet (host_bytes() == 0), and the master is built inside
+        // materialise(), which runs inside copy_on() immediately above. So the
+        // insert-time evict_to_fit_ measured nothing and the pool has been over
+        // budget ever since; in steady state (fixed model set, no new cold
+        // produces) there is no later insert to discover it, and it stays over
+        // for the life of the process. reap_dead cannot help -- it deliberately
+        // skips host_bytes()==0 entries.
+        //
+        // `key` is protected so the trim cannot evict the very master this call
+        // just built.
+        pool.trim_to_budget(&key);
+
         const auto token = copy.token();
         if (token) card.touch_model(token);
         return {copy.template as<HolderT>(), token,

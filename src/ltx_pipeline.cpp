@@ -628,6 +628,17 @@ void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
     const double sd   = g.numel() > 1 ? g.std().item<double>() : 0.0;
     const double lo   = g.numel() ? g.min().item<double>() : 0.0;
     const double hi   = g.numel() ? g.max().item<double>() : 0.0;
+    // WHOSE STORAGE IS THIS?
+    //
+    // Two jobs submitted with the same prompt and the same init image produce
+    // byte-identical intermediates, so equal mean/std/l1 proves nothing about
+    // whether they are the SAME tensor or two copies that merely agree. The data
+    // pointer separates those outright: identical ptr across two lanes means one
+    // buffer serving two jobs, which is a lifetime bug; distinct ptrs mean the
+    // values genuinely coincide and the fault is elsewhere.
+    const void* ptr = t.defined() && t.has_storage()
+                    ? t.storage().data() : nullptr;
+
     // A SHAPE-SENSITIVE QUANTITY THAT NORMALISATION CANNOT FLATTEN.
     //
     // connect/ctx reported std=1.0000 on all 179 lines of the last run, because
@@ -639,8 +650,8 @@ void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
     const double l1 = g.numel() ? g.abs().sum().item<double>() : 0.0;
     spdlog::log(bad ? spdlog::level::warn : spdlog::level::info,
                 "[ltx-fp] lane={} {}: shape={} mean={:.4f} std={:.4f} "
-                "min={:.4f} max={:.4f} l1={:.4e}{}{} tok={}",
-                lane_slot(), stage, shape_str(t), mean, sd, lo, hi, l1,
+                "min={:.4f} max={:.4f} l1={:.4e} ptr={}{}{} tok={}",
+                lane_slot(), stage, shape_str(t), mean, sd, lo, hi, l1, ptr,
                 bad ? fmt::format(" NON-FINITE={}", bad) : std::string{},
                 sharing >= 0 ? fmt::format(" sharing={}", sharing) : std::string{},
                 tok);

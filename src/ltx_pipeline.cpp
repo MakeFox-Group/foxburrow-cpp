@@ -1764,6 +1764,13 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         if (cond.defined() && cond.numel() > 0)
             fingerprint("dit_sample/IN.guide", cond, dit_token_);
         fingerprint("dit_sample/IN.ctx", ctx, dit_token_);
+        // The two SLICES the DiT actually cross-attends to. `ctx` above is the
+        // packed tensor; c and ac are narrow()+contiguous() views of it, and the
+        // audio half has never been measured at all despite audio being on by
+        // default and the audio connector being the most-evicted component on
+        // the card (818 restores in one 3-hour run).
+        fingerprint("dit_sample/IN.c",  c,  dit_token_);
+        fingerprint("dit_sample/IN.ac", ac, dit_token_);
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they
         // reach LTX regardless and a bare randn dropped them silently. At
@@ -1830,6 +1837,35 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                                              g_base.defined() ? n_base : 0,
                                              (1.0 - kGuideStrength) * s_i);
             auto v = r.first.to(torch::kFloat32);
+            // IS THE FORWARD ITSELF REPRODUCIBLE RIGHT NOW?
+            //
+            // This is the branch that actually runs — ltx_audio_enabled()
+            // defaults TRUE, so the video-only path above is dead code on every
+            // prod job, and instrumenting it (as the first attempt did) measures
+            // nothing.
+            //
+            // Everything upstream is provably clean: inputs byte-identical with
+            // distinct storage, weights bit-identical and never written, every
+            // bus hop matching on l1 and ptr. Yet the latent halves in energy
+            // whenever a peer runs. That leaves the compute itself. Repeat step 0
+            // with the SAME inputs and the SAME weights — a deterministic forward
+            // must return the same tensor. If it does not, the corruption is a
+            // race inside the forward and nothing upstream matters.
+            //
+            // Step 0 only: one extra forward out of req.steps.
+            if (i == 0) {
+                auto rb = dit->forward_av_graphed(xb.to(dtype_), axb.to(dtype_), c, ac,
+                                                  s_i, tok.pos,
+                                                  static_cast<double>(geo.fps),
+                                                  g_base.defined() ? n_base : 0,
+                                                  (1.0 - kGuideStrength) * s_i);
+                const double d = (r.first.to(torch::kFloat32)
+                                  - rb.first.to(torch::kFloat32)).abs().max().item<double>();
+                spdlog::log(d > 0.0 ? spdlog::level::warn : spdlog::level::info,
+                            "[ltx-det] lane={} step0 forward repeat: maxabsdiff={:.6e} "
+                            "sharing={} {}", lane_slot(), d, dit_sharing,
+                            d > 0.0 ? "NON-DETERMINISTIC" : "reproducible");
+            }
             if (do_cfg) {
                 // Row 0 conditioned, row 1 unconditioned.
                 // MultiModalGuider.calculate (ltx_core/components/guiders.py):

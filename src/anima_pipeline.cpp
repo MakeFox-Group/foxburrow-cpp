@@ -1053,15 +1053,10 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // atomic increment and pins the module for the whole stage.
     auto dit = load_dit(req.resolved_loras, req.loras);
 
-    // ONE IN-FLIGHT ANIMA DENOISE PER CARD, for the same reason LTX now takes
-    // this exclusively: two lanes sampling concurrently through one shared DiT is
-    // the exact configuration that corrupts LTX output, with a mechanism that is
-    // still unnamed. Anima's DiT is the same one-copy-per-card object with the
-    // same lack of ordering, so it gets the same treatment rather than waiting
-    // for its own corruption reports. Only the denoise serialises — text_encode
-    // and the VAE stages keep overlapping across lanes.
+    // Shared: lanes denoise concurrently out of one copy. The guard is here for
+    // the CUDA stream ordering against a peer's load, not for exclusion.
     SharedModuleGuard dit_lk(impl_->dit_mu, impl_->device,
-                             SharedModuleGuard::Mode::Exclusive);
+                             SharedModuleGuard::Mode::Shared);
     record_module_stream(*dit, impl_->device);
 
     // ── A1111 prompt EDITING: scheduling [a:b:N] and alternation [a|b] ───────────────

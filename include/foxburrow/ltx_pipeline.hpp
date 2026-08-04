@@ -334,6 +334,10 @@ private:
     // the [ltx-id] line. Diagnostic only — never dereferenced.
     const void* dit_mod_id_ = nullptr;
     const void* dit_mu_id_  = nullptr;
+    // Weight checksum either side of the sampling loop. Equal = the shared
+    // module was not written during this denoise.
+    double dit_w_before_ = 0.0;
+    double dit_w_after_  = 0.0;
 };
 
 }  // namespace foxburrow

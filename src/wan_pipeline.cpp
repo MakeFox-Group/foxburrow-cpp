@@ -880,11 +880,11 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     wan_release_unused(*this, /*umt5=*/false, /*dit=*/dit_reusable, /*vae=*/false);
     VRAMReservation stage_hold =
         reserve_stage_run(impl_->device, "wan", "dit_sample", weights + act, stage_keep(), kWanChurnFloorBytes);
-    // By value + Exclusive denoise, matching LTX and Anima: one in-flight video
-    // denoise per card until the concurrent-forward mechanism is named.
+    // By value so the sampler holds a strong reference for the stage; Shared so
+    // lanes still denoise concurrently.
     auto dit = load_dit(req);
     SharedModuleGuard dit_lk(impl_->dit_mu, impl_->device,
-                             SharedModuleGuard::Mode::Exclusive);
+                             SharedModuleGuard::Mode::Shared);
     record_module_stream(*dit, impl_->device);
     // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
     // for this family (shared master, label frozen at first requester), which

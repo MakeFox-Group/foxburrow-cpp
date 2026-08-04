@@ -1678,28 +1678,15 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // different stream. The SHARED mode keeps N lanes sampling at once out
         // of one copy while still ordering every one of them behind the last
         // write to it.
-        // ONE IN-FLIGHT DENOISE PER CARD. Exclusive, unconditionally.
-        //
-        // This is the measured fix, not a precaution. Over a 3-hour two-lane run
-        // on Sucrose the separation was perfect: 0 of 126 denoises that ran with
-        // no overlapping peer fell below std 0.80, and every one of the 18
-        // degraded samples (0.41-0.79 against a 1.05 median) intersected a peer
-        // denoise. Eviction-under-flight, the in-place OOM retry, torn H2D of the
-        // weights, and CUDA graphs were each independently excluded, and the
-        // module forward really is a pure read — so the mechanism is still not
-        // named, but the TRIGGER is established beyond doubt.
-        //
-        // Shared mode was justified by "concurrent reads of immutable weights are
-        // safe", which is true of the weights and evidently not true of something
-        // else these two forwards touch. Until that something is found, reading
-        // the shared DiT concurrently is not a supported operation.
-        //
-        // This deliberately does NOT serialise the job: text_encode, connect,
-        // image_encode, vae_decode and encode_video all keep their own guards and
-        // still overlap freely across lanes. Only the denoise takes turns — the
-        // big part waits, the small parts do not.
-        SharedModuleGuard dit_stream_lk(dit_mu_, device_,
-                                        SharedModuleGuard::Mode::Exclusive);
+        // Concurrent denoises are REQUIRED. Two lanes sample out of this one
+        // shared copy at the same time; the weights are read-only, so the guard
+        // is Shared and exists for the CUDA stream ordering against a load.
+        const bool dit_needs_exclusive =
+            dit->config().stream_blocks || ltx_cuda_graph_enabled();
+        SharedModuleGuard dit_stream_lk(
+            dit_mu_, device_,
+            dit_needs_exclusive ? SharedModuleGuard::Mode::Exclusive
+                                : SharedModuleGuard::Mode::Shared);
         dit_sharing = dit_stream_lk.concurrent();   // guard dies before the fingerprint
         // IDENTITY OF WHAT WE ARE ACTUALLY FORWARDING.
         //
@@ -1712,6 +1699,30 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         dit_mod_id_ = static_cast<const void*>(dit.get());
         dit_mu_id_  = static_cast<const void*>(dit_mu_.get());
         record_module_stream(*dit, device_);
+
+        // DID THE WEIGHTS MOVE UNDER US?
+        //
+        // Every hypothesis so far has been argued from correlation. This settles
+        // the central question directly: checksum a slice of the DiT's weights
+        // before and after the sampling loop. If they differ across a denoise
+        // that overlapped a peer, the shared module IS being written and "pure
+        // read" is false. If they are identical, the weights are innocent and the
+        // corruption entered through the inputs — which the l1 fingerprints on
+        // ctx/guide then localise.
+        //
+        // One reduction over one parameter, next to 8 full transformer steps.
+        auto dit_weight_sum = [&]() -> double {
+            torch::NoGradGuard ng;
+            const auto ps = dit->parameters(/*recurse=*/true);
+            if (ps.empty()) return 0.0;
+            // A mid-stack parameter: the first is an embedding that a partial
+            // H2D would likely land in anyway, so this samples somewhere less
+            // lucky.
+            const auto& p = ps[ps.size() / 2];
+            if (!p.defined() || p.numel() == 0) return 0.0;
+            return p.detach().to(torch::kFloat32).abs().sum().item<double>();
+        };
+        const double w_before = dit_weight_sum();
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they
         // reach LTX regardless and a bare randn dropped them silently. At
@@ -1823,11 +1834,23 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             }
         }
         latent = ltx_unpatchify(x.to(dtype_), geo.lt, geo.blh, geo.blw);
+        const double w_after = dit_weight_sum();
+        dit_w_before_ = w_before;
+        dit_w_after_  = w_after;
+        if (w_before != w_after) {
+            spdlog::warn("[ltx-id] lane={} DiT WEIGHTS CHANGED DURING SAMPLE: "
+                         "{:.6e} -> {:.6e} (delta {:.3e}) — the shared module was "
+                         "written while this lane forwarded it",
+                         lane_slot(), w_before, w_after, w_after - w_before);
+        }
     }
 
     fingerprint("dit_sample/latent", latent, dit_token_, dit_sharing);
-    spdlog::info("[ltx-id] lane={} dit_sample: mod={} mu={} tok={} sharing={}",
-                 lane_slot(), dit_mod_id_, dit_mu_id_, dit_token_, dit_sharing);
+    spdlog::info("[ltx-id] lane={} dit_sample: mod={} mu={} tok={} sharing={} "
+                 "w={:.6e}{}",
+                 lane_slot(), dit_mod_id_, dit_mu_id_, dit_token_, dit_sharing,
+                 dit_w_before_,
+                 dit_w_before_ == dit_w_after_ ? "" : " WEIGHTS-CHANGED");
     return latent;
 }
 

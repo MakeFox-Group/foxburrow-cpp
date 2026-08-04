@@ -1720,15 +1720,31 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // different stream. The SHARED mode keeps N lanes sampling at once out
         // of one copy while still ordering every one of them behind the last
         // write to it.
-        // Concurrent denoises are REQUIRED. Two lanes sample out of this one
-        // shared copy at the same time; the weights are read-only, so the guard
-        // is Shared and exists for the CUDA stream ordering against a load.
-        const bool dit_needs_exclusive =
-            dit->config().stream_blocks || ltx_cuda_graph_enabled();
-        SharedModuleGuard dit_stream_lk(
-            dit_mu_, device_,
-            dit_needs_exclusive ? SharedModuleGuard::Mode::Exclusive
-                                : SharedModuleGuard::Mode::Shared);
+        // ONE DENOISE AT A TIME PER CARD.
+        //
+        // Exclusive unconditionally. The DiT is a single per-card copy, so this
+        // mutex is per-GPU by construction: whichever lane holds it, the other
+        // waits, and the CUDA event in the guard orders their kernels too.
+        //
+        // This is a containment decision, not a diagnosis. Two identical
+        // forwards of this module — same weights, same inputs, with the
+        // activation quantiser proven bit-identical at the GEMM boundary — still
+        // return different results whenever a peer lane is running, and are
+        // bit-exact when one runs alone. Everything reachable from here has been
+        // measured and cleared: every individual op (mm, sdpa, element-wise,
+        // rms_norm, the affine modulation, attn1, attn2, v2a, the audio norm,
+        // ff_in) reproduces at the real shapes; the connector and the VAE
+        // reproduce under the same load; no bus tensor changes between producer
+        // and consumer; no DiT load overlaps a peer's sampling window. What is
+        // left sits inside _scaled_mm_v2, and this stops shipping broken video
+        // while that is pursued upstream.
+        //
+        // The cost is real and bounded: only the denoise serialises. text_encode,
+        // connect, image_encode, vae_decode and encode_video keep their own
+        // guards and still overlap across lanes, so a queued job's cheap stages
+        // continue to fill the other lane.
+        SharedModuleGuard dit_stream_lk(dit_mu_, device_,
+                                        SharedModuleGuard::Mode::Exclusive);
         dit_sharing = dit_stream_lk.concurrent();   // guard dies before the fingerprint
         // IDENTITY OF WHAT WE ARE ACTUALLY FORWARDING.
         //

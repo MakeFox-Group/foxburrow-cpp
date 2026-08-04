@@ -202,6 +202,12 @@ void verify_native_once(const at::Tensor& w_fp4, const at::Tensor& w_block_scale
 
 bool native_gemm_trusted() { return g_native_ok; }
 
+// One-shot latch so a caller can ask the NEXT nvfp4 GEMM on this thread to
+// self-check its quantiser. thread_local: each lane probes its own call.
+namespace { thread_local bool t_nvfp4_probe = false; }
+void nvfp4_probe_arm()  { t_nvfp4_probe = true; }
+bool nvfp4_probe_take() { const bool v = t_nvfp4_probe; t_nvfp4_probe = false; return v; }
+
 // The raw hardware path. Called directly by the verifier: routing it through
 // nvfp4_linear() would re-enter std::call_once from inside its own callback,
 // which deadlocks -- the text encode hung on its first Linear and the job sat
@@ -223,6 +229,41 @@ at::Tensor nvfp4_linear_native(const at::Tensor& x_bf16,
                 " != input last dim ", K);
 
     auto q = dynamic_quant_bf16_to_nvfp4(x_bf16);
+
+    // SPLIT QUANT FROM GEMM.
+    //
+    // Two identical forwards diverge at block 0, and inside it only ff_out
+    // (K=16384) and a2v's to_out0 (K=2048) move — attn1/attn2 to_out0 (K=4096)
+    // are bit-exact, as are rms_norm, the affine modulation, v2a and ff_in. All
+    // of them go through THIS function, so the difference is shape-dependent and
+    // sits either in the dynamic activation quantiser or in _scaled_mm_v2.
+    //
+    // The quantiser is the one with a per-tensor scale: a single float derived
+    // from an atomicMax over the whole activation, which every element is then
+    // divided by. If it differs between two calls on identical input, every
+    // output shifts together — which is what a max-abs-diff of 0.719 against a
+    // mean element magnitude of ~0.55 looks like, and is far too large to be
+    // GEMM accumulation-order noise.
+    if (nvfp4_probe_take()) {
+        auto q2 = dynamic_quant_bf16_to_nvfp4(x_bf16);
+        const double dg = (q.global_scale.to(torch::kFloat32)
+                           - q2.global_scale.to(torch::kFloat32))
+                              .abs().max().item<double>();
+        const double db = (q.block_scale.to(torch::kFloat32)
+                           - q2.block_scale.to(torch::kFloat32))
+                              .abs().max().item<double>();
+        const double dp = (q.packed.to(torch::kInt32)
+                           - q2.packed.to(torch::kInt32))
+                              .abs().max().item<double>();
+        const double gs = q.global_scale.to(torch::kFloat32).item<double>();
+        spdlog::log((dg > 0.0 || db > 0.0 || dp > 0.0) ? spdlog::level::warn
+                                                       : spdlog::level::info,
+                    "[nvfp4-det] M={} K={} global_scale={:.9e} | dglobal={:.3e} "
+                    "dblock={:.3e} dpacked={:.3e} {}",
+                    x_bf16.numel() / K, K, gs, dg, db, dp,
+                    (dg > 0.0 || db > 0.0 || dp > 0.0) ? "QUANT NON-DETERMINISTIC"
+                                                       : "quant reproducible");
+    }
 
     // Both operands are reinterpreted as the packed fp4 type. The bytes are
     // unchanged -- this only tells the GEMM how to read them.

@@ -429,6 +429,12 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     {
         auto y = affine(rms_norm_plain(vx, cfg_.eps), 4, 3);
         if (diag) {
+            // Arm the quantiser self-check so the very next nvfp4 GEMM — ff_in
+            // inside this first call — reports. ff_out reports on the second.
+            auto g0 = torch::gelu(ff_in->forward(y), "tanh");
+            foxburrow::nvfp4::nvfp4_probe_arm();
+            auto probe_out = ff_out->forward(g0);
+            (void)probe_out;
             auto f1 = ff_out->forward(torch::gelu(ff_in->forward(y), "tanh"));
             auto f2 = ff_out->forward(torch::gelu(ff_in->forward(y), "tanh"));
             auto i1 = ff_in->forward(y);

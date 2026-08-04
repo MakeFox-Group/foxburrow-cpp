@@ -48,6 +48,12 @@ at::Tensor nvfp4_linear(const at::Tensor& x_bf16,
                         const at::Tensor& w_global_scale,
                         const at::Tensor& bias);
 
+// Diagnostic: arm to make the NEXT nvfp4 GEMM on this thread quantise its
+// activation twice and report whether the packed bytes and the block/global
+// scales reproduce. Splits the dynamic quantiser from the GEMM itself.
+void nvfp4_probe_arm();
+bool nvfp4_probe_take();
+
 // Fused activation quantisation (nvfp4_quant.cu). Returns
 //   {packed [M,K/2] u8, block_scale [M,NB] e4m3 UNswizzled, global_scale [1] f32}
 // -- the block scale is NOT yet in the hardware's blocked layout; the caller

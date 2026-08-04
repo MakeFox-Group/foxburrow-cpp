@@ -1723,6 +1723,27 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             return p.detach().to(torch::kFloat32).abs().sum().item<double>();
         };
         const double w_before = dit_weight_sum();
+
+        // FINGERPRINT THE INPUTS AT CONSUMPTION, NOT AT PRODUCTION.
+        //
+        // Every existing fingerprint measures a tensor as its producing stage
+        // emits it. Nothing has ever measured what dit_sample actually READS.
+        // That gap matters here: job 30925451's guide was fingerprinted at
+        // image_encode (l1=5.2612e+04) and not consumed until 13 s later, after
+        // its lane sat blocked on the VRAM reserve while the peer lane's
+        // evictions ran. The denoise then produced std=0.507 against 0.916 for a
+        // job with a byte-identical guide, identical weights and the same shape.
+        //
+        // If these l1s differ from the producing stage's, the tensor was altered
+        // in transit through the StageBus and the corruption is a lifetime bug,
+        // not a compute bug. If they match, the inputs are clean and the fault
+        // is inside the sampling loop itself.
+        // `cond` is the PACKED guide exactly as image_encode emitted it, so its
+        // l1 is directly comparable to that stage's own line; `ctx` likewise
+        // against connect/ctx.
+        if (cond.defined() && cond.numel() > 0)
+            fingerprint("dit_sample/IN.guide", cond, dit_token_);
+        fingerprint("dit_sample/IN.ctx", ctx, dit_token_);
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they
         // reach LTX regardless and a bare randn dropped them silently. At

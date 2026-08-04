@@ -242,9 +242,22 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         auto w32 = weight.to(torch::kFloat32);
         const double absmax = w32.abs().max().item<double>();
         const double scale  = (absmax > 0.0) ? absmax / foxburrow::fp8::kE4M3Max : 1.0;
-        weight_fp8   = (w32 / scale).clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
-                           .to(torch::kFloat8_e4m3fn).contiguous();
-        weight_scale = torch::full({1}, scale, torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        // Registered, for the same reason as use_nvfp4's three: line 251 empties
+        // the registered `weight`, so without this the fp8 weights are invisible
+        // to every generic walk of the module — including record_module_stream,
+        // which is what tells the allocator a peer lane's stream is reading them.
+        auto w8 = (w32 / scale).clamp(-foxburrow::fp8::kE4M3Max, foxburrow::fp8::kE4M3Max)
+                      .to(torch::kFloat8_e4m3fn).contiguous();
+        auto ws = torch::full({1}, scale,
+                              torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        if (!fp8_registered_) {
+            weight_fp8   = register_buffer("weight_fp8",   w8);
+            weight_scale = register_buffer("weight_scale", ws);
+            fp8_registered_ = true;
+        } else {
+            weight_fp8.set_data(w8);
+            weight_scale.set_data(ws);
+        }
         weight_scale_host = static_cast<float>(scale);
         fp8_gemm_ = true;
         set_calibrating_(load_act_scale_() <= 0.0f);
@@ -290,14 +303,45 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
     /// `block_scale` must be passed in the layout it was STORED in (swizzled);
     /// do NOT un-swizzle it here -- that is only for the dequant path.
     void use_nvfp4(torch::Tensor packed, torch::Tensor block_scale, torch::Tensor global_scale) {
-        weight_fp4           = std::move(packed);
-        weight_scale_blocked = std::move(block_scale);
-        weight_scale_2       = std::move(global_scale);
-        nvfp4_gemm_          = true;
+        // REGISTERED AS BUFFERS, not held as loose members.
+        //
+        // These three ARE the weights on this path — use_nvfp4 immediately
+        // follows them with weight.set_data(at::empty({0})), so the registered
+        // `weight` becomes a zero-element placeholder and every generic
+        // traversal of the module sees nothing of the ~9.8 GiB the GEMM
+        // actually reads. Two things silently depended on that traversal:
+        //
+        //   record_module_stream() walks parameters() and buffers() to
+        //   recordStream the weights against the CONSUMING lane's stream. It
+        //   never saw these, so the caching allocator had no record that lane
+        //   B's stream was reading them and was free to hand that memory to the
+        //   next allocation while lane B's GEMM was still running. That is a
+        //   cross-lane use-after-free, and it is why two identical forwards
+        //   diverge with a peer running and are bit-exact alone.
+        //
+        //   The weight checksum walked parameters() and summed 4474 zero-element
+        //   placeholders, then reported "no parameter moved" — which is how the
+        //   weights got cleared as a suspect for most of this investigation.
+        //
+        // Registering keeps one TensorImpl shared between the member handle and
+        // the module's buffer map, so a reload through set_data updates both.
+        if (!nvfp4_registered_) {
+            weight_fp4           = register_buffer("weight_fp4",           packed);
+            weight_scale_blocked = register_buffer("weight_scale_blocked", block_scale);
+            weight_scale_2       = register_buffer("weight_scale_2",       global_scale);
+            nvfp4_registered_    = true;
+        } else {
+            weight_fp4.set_data(packed);
+            weight_scale_blocked.set_data(block_scale);
+            weight_scale_2.set_data(global_scale);
+        }
+        nvfp4_gemm_ = true;
     }
 
     bool is_nvfp4() const { return nvfp4_gemm_; }
 
+    bool  nvfp4_registered_ = false;  // buffers registered once; reloads set_data
+    bool  fp8_registered_   = false;  // same, for the fp8 path
     bool  nvfp4_gemm_      = false;   // native NVFP4 GEMM path (set by use_nvfp4)
     bool  fp8_gemm_        = false;   // native fp8 GEMM path (set by quantize_to_fp8)
     // Accessed through std::atomic_ref (see the helpers above), NOT declared

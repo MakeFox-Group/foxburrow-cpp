@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -275,6 +276,38 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
         auto b = y.narrow(1, n0, y.size(1) - n0) * P(kgate, 1);
         return torch::cat({a, b}, 1);
     };
+
+    // ONE-SHOT PER-OP DIVERGENCE PROBE (diagnostic; fires for a single block).
+    //
+    // The stack above this has been eliminated piece by piece: a plain bf16
+    // GEMM, scaled_dot_product_attention and element-wise work are all bit-exact
+    // with a peer lane running, every DiT parameter is unchanged across the
+    // sampling loop, the inputs are byte-identical with distinct storage, and
+    // this code is pure. Yet repeating the whole forward differs by ~4.
+    //
+    // So the divergence is in one of the ops this block runs at ITS shapes —
+    // note the earlier sdpa probe used [1,8,1024,64] while attn1 here runs
+    // ~11.5k tokens over 32 heads, which selects a different backend entirely.
+    // Recompute each stage twice from identical inputs and report which one
+    // fails to reproduce.
+    if (ltx_block_diag_take()) {
+        torch::NoGradGuard ng;
+        auto n_a = rms_norm_plain(vx, cfg_.eps);
+        auto n_b = rms_norm_plain(vx, cfg_.eps);
+        const double d_norm = (n_a - n_b).abs().max().item<double>();
+        auto af_a = affine(n_a, 1, 0);
+        auto af_b = affine(n_a, 1, 0);
+        const double d_aff = (af_a - af_b).abs().max().item<double>();
+        auto o_a = attn1->forward(af_a, torch::Tensor{}, pe);
+        auto o_b = attn1->forward(af_a, torch::Tensor{}, pe);
+        const double d_attn = (o_a - o_b).abs().max().item<double>();
+        const bool bad = (d_norm > 0.0) || (d_aff > 0.0) || (d_attn > 0.0);
+        spdlog::log(bad ? spdlog::level::warn : spdlog::level::info,
+                    "[ltx-blk] shapes vx={}x{}x{} pe={} | rmsnorm={:.3e} "
+                    "affine={:.3e} attn1={:.3e}{}",
+                    vx.size(0), vx.size(1), vx.size(2), pe.size(),
+                    d_norm, d_aff, d_attn, bad ? "  <-- DIVERGES" : "");
+    }
 
     vx = vx + gate(attn1->forward(affine(rms_norm_plain(vx, cfg_.eps), 1, 0),
                                   torch::Tensor{}, pe), 2);
@@ -704,6 +737,15 @@ torch::Tensor ltx_fractional_coords(const torch::Tensor& pos, double frame_rate,
     // Divide by positional_embedding_max_pos = [20, 2048, 2048].
     return torch::stack({t_mid / 20.0, y_mid / 2048.0, x_mid / 2048.0}, 1);   // [L,3]
 }
+
+// One-shot latch for the per-op probe above: the pipeline arms it around step 0
+// and the first block to run consumes it, so exactly one block reports per job
+// rather than 48.
+namespace {
+std::atomic<bool> g_ltx_block_diag{false};
+}
+void ltx_block_diag_arm()  { g_ltx_block_diag.store(true, std::memory_order_release); }
+bool ltx_block_diag_take() { return g_ltx_block_diag.exchange(false, std::memory_order_acq_rel); }
 
 std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
                                                   torch::Device dev, c10::ScalarType dt,

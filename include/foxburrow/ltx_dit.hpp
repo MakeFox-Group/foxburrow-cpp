@@ -52,6 +52,11 @@ namespace at { namespace cuda { struct CUDAGraph; } }
 
 namespace foxburrow {
 
+// Per-op divergence probe (diagnostic). arm() before a forward; the first block
+// to run consumes the latch and logs [ltx-blk].
+void ltx_block_diag_arm();
+bool ltx_block_diag_take();
+
 // Audio latent geometry, read from the dev checkpoint's own audio_vae config:
 //   sampling_rate 16000, stft hop_length 160, mel_bins 64, z_channels 8,
 //   LATENT_DOWNSAMPLE_FACTOR 4

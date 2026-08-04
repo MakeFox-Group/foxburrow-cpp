@@ -1869,6 +1869,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             //
             // Step 0 only: one extra forward out of req.steps.
             if (i == 0) {
+                ltx_block_diag_arm();   // first block of the repeat reports [ltx-blk]
                 auto rb = dit->forward_av_graphed(xb.to(dtype_), axb.to(dtype_), c, ac,
                                                   s_i, tok.pos,
                                                   static_cast<double>(geo.fps),

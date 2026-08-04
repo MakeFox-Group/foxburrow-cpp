@@ -1506,8 +1506,23 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     const SharedModuleGuard _ac_lk(aconn_mu_, device_);
     record_module_stream(*conn,  device_);
     record_module_stream(*aconn, device_);
+    auto v_in = v, a_in = a;
     v = conn->forward(v);
     a = aconn->forward(a);
+    // Determinism probe, same shape as dit_sample's. The connector and the VAE
+    // were fingerprinted at both ends but never checked for REPRODUCIBILITY —
+    // a stage can hand on a tensor that matches hop-to-hop and still have
+    // computed the wrong thing under a peer lane.
+    {
+        auto v2 = conn->forward(v_in);
+        auto a2 = aconn->forward(a_in);
+        const double dv = (v - v2).abs().max().item<double>();
+        const double da = (a - a2).abs().max().item<double>();
+        spdlog::log((dv > 0.0 || da > 0.0) ? spdlog::level::warn : spdlog::level::info,
+                    "[ltx-det] lane={} connect repeat: v={:.3e} a={:.3e} {}",
+                    lane_slot(), dv, da,
+                    (dv > 0.0 || da > 0.0) ? "NON-DETERMINISTIC" : "reproducible");
+    }
     {   auto _fp = torch::cat({v, a}, 2).contiguous();
         fingerprint("connect/ctx", _fp, conn_token_);
         return _fp;
@@ -2215,6 +2230,18 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
             probe.emplace(*vreg,
                           StagePeakMeter::Key{"ltx:vae_decode", hash_shape({px_frames, lh, lw})});
         px = vae->decode(z);                             // [1, 8T-7, 3, H, W] in [0,1]
+        // Determinism probe on the stage that actually makes the pixels. If the
+        // decode does not reproduce under a peer lane, the video is corrupt no
+        // matter how clean the latent is — and the latent's low std would have
+        // been a symptom I misread as the cause.
+        {
+            auto px2 = vae->decode(z);
+            const double d = (px - px2).abs().max().item<double>();
+            spdlog::log(d > 0.0 ? spdlog::level::warn : spdlog::level::info,
+                        "[ltx-det] lane={} vae_decode repeat: maxabsdiff={:.3e} {}",
+                        lane_slot(), d,
+                        d > 0.0 ? "NON-DETERMINISTIC" : "reproducible");
+        }
     }
     {   auto _fp = px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
         fingerprint("vae_decode/pixels", _fp, tae_token_);

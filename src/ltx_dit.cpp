@@ -290,7 +290,8 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     // ~11.5k tokens over 32 heads, which selects a different backend entirely.
     // Recompute each stage twice from identical inputs and report which one
     // fails to reproduce.
-    if (ltx_block_diag_take()) {
+    const bool diag = ltx_block_diag_take();
+    if (diag) {
         torch::NoGradGuard ng;
         auto n_a = rms_norm_plain(vx, cfg_.eps);
         auto n_b = rms_norm_plain(vx, cfg_.eps);

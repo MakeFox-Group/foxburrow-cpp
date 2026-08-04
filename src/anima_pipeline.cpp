@@ -24,6 +24,7 @@
 #include "foxburrow/esrgan_common.hpp"
 
 #include "foxburrow/component_id.hpp"           // payload_hash_of / content_tag
+#include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/component_model.hpp"       // ComponentStore / ComponentModel masters
 #include "foxburrow/sdxl_components.hpp"       // pooled checkpoint host tier (baked DiT bags)
 #include <c10/cuda/CUDAGuard.h>
@@ -409,6 +410,15 @@ struct AnimaPipeline::Impl {
     // copy at load time, exactly as SdxlComponentOwner does for SDXL's CLIPs.
     std::shared_ptr<std::shared_mutex> qwen_mu;
     std::shared_ptr<std::string>       qwen_sig;
+    // The DiT and VAE are the SAME kind of shared per-card copy as the Qwen3
+    // above, and captured no mutex at all — so with parallel_stages > 1 two
+    // Anima jobs denoised through one module with neither exclusion nor CUDA
+    // stream ordering. That is the configuration that produced LTX's corruption
+    // (see the note on the Exclusive guard in anima_denoise below); Anima only
+    // escaped it because anima:2 has seen less traffic than LTX, not because it
+    // is structurally safer.
+    std::shared_ptr<std::shared_mutex> dit_mu;
+    std::shared_ptr<std::shared_mutex> vae_mu;
     // LoRA signature of the currently-held DiT ("" = clean, no LoRA baked). load_dit
     // re-resolves from the cache when the requested stack's signature differs.
     std::string dit_lora_sig;
@@ -656,8 +666,18 @@ AnimaDiT& AnimaPipeline::load_dit(
             }
             m->quantize_fp8(payload.digest.hex(), arch);
         });
-    impl_->dit          = loaded.model;
-    impl_->dit_token    = loaded.token;
+    {
+        // Publish under the writer guard so the load waits on in-flight readers,
+        // and re-adopt the live copy's mutex — a lane holding a handle from an
+        // earlier job would otherwise keep a mutex the store has replaced, and
+        // two lanes locking different mutexes serialise nothing at all.
+        SharedModuleGuard _pub(loaded.mu, impl_->device,
+                               SharedModuleGuard::Mode::Exclusive);
+        impl_->dit       = loaded.model;
+        impl_->dit_token = loaded.token;
+        impl_->dit_mu    = loaded.mu;
+    }
+    publish_writer_fence(impl_->dit_mu, impl_->device);
     impl_->dit_lora_sig = lora_sig;
     impl_->dit_loaded   = true;
     return impl_->dit;
@@ -723,6 +743,8 @@ QwenImageVAE& AnimaPipeline::load_vae() {
             });
         impl_->vae        = loaded.model;
         impl_->vae_token  = loaded.token;
+        impl_->vae_mu     = loaded.mu;
+        publish_writer_fence(impl_->vae_mu, impl_->device);
         impl_->vae_loaded = true;
     }
     return impl_->vae;
@@ -1026,7 +1048,21 @@ torch::Tensor AnimaPipeline::run_dit_sampler(const GenerateParams& req,
     // LoRA is BAKED into a per-stack DiT variant (W+=Δ merged once), so the sampling forwards
     // below run at base speed — no per-step at-output fold. load_dit returns the clean DiT when
     // the stack is empty, else the cached baked variant (built + BAKE_LORA-staged on first use).
-    auto& dit = load_dit(req.resolved_loras, req.loras);
+    // BY VALUE: load_dit returns a reference to impl_->dit, and this sampler
+    // dereferences it for every step of the schedule. A ModuleHolder copy is one
+    // atomic increment and pins the module for the whole stage.
+    auto dit = load_dit(req.resolved_loras, req.loras);
+
+    // ONE IN-FLIGHT ANIMA DENOISE PER CARD, for the same reason LTX now takes
+    // this exclusively: two lanes sampling concurrently through one shared DiT is
+    // the exact configuration that corrupts LTX output, with a mechanism that is
+    // still unnamed. Anima's DiT is the same one-copy-per-card object with the
+    // same lack of ordering, so it gets the same treatment rather than waiting
+    // for its own corruption reports. Only the denoise serialises — text_encode
+    // and the VAE stages keep overlapping across lanes.
+    SharedModuleGuard dit_lk(impl_->dit_mu, impl_->device,
+                             SharedModuleGuard::Mode::Exclusive);
+    record_module_stream(*dit, impl_->device);
 
     // ── A1111 prompt EDITING: scheduling [a:b:N] and alternation [a|b] ───────────────
     // Resolve per-step conditioning NOW, before the VRAM reserve below evicts Qwen: parse
@@ -1699,7 +1735,12 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     // INIT_LATENT stage (there is no separate encode stage), so without this the encode would be
     // invisible; hires_encode / enhance_encode already map to VAE_ENCODE, so this just confirms it.
     foxburrow::set_stage_kind(foxburrow::StageKind::VAE_ENCODE);
-    auto& vae = load_vae();
+    auto vae = load_vae();
+    // SHARED: the encode only reads the weights, so lanes may still run it at
+    // once — the guard is here for the stream ordering against a peer's load.
+    SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device,
+                             SharedModuleGuard::Mode::Shared);
+    record_module_stream(*vae, impl_->device);
     const int Himg = static_cast<int>(img_pm1.size(2));
     const int Wimg = static_cast<int>(img_pm1.size(3));
     // Smart tile selection (SDXL's cost-scored selector, now shared): pick the fastest tile that
@@ -1748,7 +1789,10 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
 torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
                                               const torch::Tensor& x_final) {
     torch::NoGradGuard ng;
-    auto& vae = load_vae();
+    auto vae = load_vae();
+    SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device,
+                             SharedModuleGuard::Mode::Shared);
+    record_module_stream(*vae, impl_->device);
     const int Hlat = static_cast<int>(x_final.size(2));
     const int Wlat = static_cast<int>(x_final.size(3));
     // Smart tile selection (shared SDXL selector): fastest tile that fits free_vram (DRIVER truth).

@@ -2,6 +2,7 @@
 #include "foxburrow/noise_blend.hpp"   // build_init_noise_for (variation seed)
 
 #include "foxburrow/component_id.hpp"            // payload_hash_of / content_tag
+#include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/component_model.hpp"         // ComponentStore (ledger-visible loads)
 #include "foxburrow/cost_model.hpp"              // vram_coeff::kWan*
 #include "foxburrow/fp8_native.hpp"              // has_fp8_tensorcores (sm_89+ gate)
@@ -355,6 +356,10 @@ struct WanPipeline::Impl {
     ledger::Token dit_token = ledger::kInvalidToken;
     std::string         dit_lora_sig;
     bool                dit_ready = false;
+    // Wan captured no mutex for any component — the last family with none. Same
+    // one-copy-per-card sharing as everyone else, so same guard.
+    std::shared_ptr<std::shared_mutex> dit_mu;
+    std::shared_ptr<std::shared_mutex> vae_mu;
 
     WanVAE              vae{nullptr};
     ledger::Token vae_token = ledger::kInvalidToken;
@@ -664,6 +669,8 @@ WanDiT& WanPipeline::load_dit(const GenerateParams& req) {
             /*lane_slot=*/lane_slot());
     impl_->dit          = loaded.model;
     impl_->dit_token    = loaded.token;
+    impl_->dit_mu       = loaded.mu;
+    publish_writer_fence(impl_->dit_mu, impl_->device);
     impl_->dit_lora_sig = sig;
     impl_->dit_ready    = true;
     return impl_->dit;
@@ -710,6 +717,8 @@ WanVAE& WanPipeline::load_vae() {
                 m = WanVAE();
             });
         impl_->vae       = loaded.model;
+        impl_->vae_mu    = loaded.mu;
+        publish_writer_fence(impl_->vae_mu, impl_->device);
         impl_->vae_token = loaded.token;
         impl_->vae_ready = true;
     }
@@ -786,7 +795,10 @@ torch::Tensor WanPipeline::stage_image_encode(const GenerateParams& req) {
     VRAMReservation stage_hold = reserve_stage_run(
                           impl_->device, "wan", "image_encode", vram_coeff::kWanVaeBytes + act,
                           stage_keep(), kWanChurnFloorBytes);
-    auto& vae = load_vae();
+    auto vae = load_vae();
+    SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device,
+                             SharedModuleGuard::Mode::Shared);
+    record_module_stream(*vae, impl_->device);
     // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
     // for this family (shared master, label frozen at first requester), which
     // leaves the component unpinned mid-forward. See stage_keep_with.
@@ -868,7 +880,12 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     wan_release_unused(*this, /*umt5=*/false, /*dit=*/dit_reusable, /*vae=*/false);
     VRAMReservation stage_hold =
         reserve_stage_run(impl_->device, "wan", "dit_sample", weights + act, stage_keep(), kWanChurnFloorBytes);
-    auto& dit = load_dit(req);
+    // By value + Exclusive denoise, matching LTX and Anima: one in-flight video
+    // denoise per card until the concurrent-forward mechanism is named.
+    auto dit = load_dit(req);
+    SharedModuleGuard dit_lk(impl_->dit_mu, impl_->device,
+                             SharedModuleGuard::Mode::Exclusive);
+    record_module_stream(*dit, impl_->device);
     // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
     // for this family (shared master, label frozen at first requester), which
     // leaves the component unpinned mid-forward. See stage_keep_with.
@@ -1000,7 +1017,10 @@ torch::Tensor WanPipeline::stage_vae_decode(const GenerateParams& req,
     VRAMReservation stage_hold = reserve_stage_run(
                           impl_->device, "wan", "vae_decode", vram_coeff::kWanVaeBytes + floor_act,
                           stage_keep(), kWanChurnFloorBytes);
-    auto& vae = load_vae();
+    auto vae = load_vae();
+    SharedModuleGuard vae_lk(impl_->vae_mu, impl_->device,
+                             SharedModuleGuard::Mode::Shared);
+    record_module_stream(*vae, impl_->device);
     // UNION with the pipeline's own token -- keep_set() alone resolves EMPTY
     // for this family (shared master, label frozen at first requester), which
     // leaves the component unpinned mid-forward. See stage_keep_with.

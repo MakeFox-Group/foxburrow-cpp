@@ -301,53 +301,12 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
         return torch::cat({a, b}, 1);
     };
 
-    // ONE-SHOT PER-OP DIVERGENCE PROBE (diagnostic; fires for a single block).
-    //
-    // The stack above this has been eliminated piece by piece: a plain bf16
-    // GEMM, scaled_dot_product_attention and element-wise work are all bit-exact
-    // with a peer lane running, every DiT parameter is unchanged across the
-    // sampling loop, the inputs are byte-identical with distinct storage, and
-    // this code is pure. Yet repeating the whole forward differs by ~4.
-    //
-    // So the divergence is in one of the ops this block runs at ITS shapes —
-    // note the earlier sdpa probe used [1,8,1024,64] while attn1 here runs
-    // ~11.5k tokens over 32 heads, which selects a different backend entirely.
-    // Recompute each stage twice from identical inputs and report which one
-    // fails to reproduce.
-    const bool diag = ltx_block_diag_take();
-    if (diag) {
-        torch::NoGradGuard ng;
-        auto n_a = rms_norm_plain(vx, cfg_.eps);
-        auto n_b = rms_norm_plain(vx, cfg_.eps);
-        const double d_norm = (n_a - n_b).abs().max().item<double>();
-        auto af_a = affine(n_a, 1, 0);
-        auto af_b = affine(n_a, 1, 0);
-        const double d_aff = (af_a - af_b).abs().max().item<double>();
-        auto o_a = attn1->forward(af_a, torch::Tensor{}, pe);
-        auto o_b = attn1->forward(af_a, torch::Tensor{}, pe);
-        const double d_attn = (o_a - o_b).abs().max().item<double>();
-        const bool bad = (d_norm > 0.0) || (d_aff > 0.0) || (d_attn > 0.0);
-        spdlog::log(bad ? spdlog::level::warn : spdlog::level::info,
-                    "[ltx-blk] shapes vx={}x{}x{} pe={} | rmsnorm={:.3e} "
-                    "affine={:.3e} attn1={:.3e}{}",
-                    vx.size(0), vx.size(1), vx.size(2), pe.size(),
-                    d_norm, d_aff, d_attn, bad ? "  <-- DIVERGES" : "");
-    }
-
     vx = vx + gate(attn1->forward(affine(rms_norm_plain(vx, cfg_.eps), 1, 0),
                                   torch::Tensor{}, pe), 2);
     {
         auto pst = prompt_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);
         auto pm  = pst + prompt_ts.view({B, prompt_ts.size(1), 2, D}).to(dt);
         auto ctx_mod = v_context * (1 + pm.select(2,1)) + pm.select(2,0);
-        if (diag) {
-            auto in2 = affine(rms_norm_plain(vx, cfg_.eps), 7, 6);
-            auto o1 = attn2->forward(in2, ctx_mod, {});
-            auto o2 = attn2->forward(in2, ctx_mod, {});
-            spdlog::info("[ltx-blk] attn2={:.3e} (Lq={} Lk={})",
-                         (o1 - o2).abs().max().item<double>(),
-                         in2.size(1), ctx_mod.size(1));
-        }
         vx = vx + gate(attn2->forward(affine(rms_norm_plain(vx, cfg_.eps), 7, 6),
                                       ctx_mod, {}), 8);
     }
@@ -395,21 +354,6 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
             : vn * (1 + Pv(vcs,0,0)) + Pv(vcs,1,0);
         auto a_scaled = an * (1 + acs.select(2,0)) + acs.select(2,1);
 
-        if (diag) {
-            auto p1 = a2v_attn->forward_cross(v_scaled, a_scaled, av.v_cross_pe, av.a_cross_pe);
-            auto p2 = a2v_attn->forward_cross(v_scaled, a_scaled, av.v_cross_pe, av.a_cross_pe);
-            auto q1 = v2a_attn->forward_cross(a_scaled, v_scaled, av.a_cross_pe, av.v_cross_pe);
-            auto q2 = v2a_attn->forward_cross(a_scaled, v_scaled, av.a_cross_pe, av.v_cross_pe);
-            auto n1 = rms_norm_plain(ax, cfg_.eps);
-            auto n2 = rms_norm_plain(ax, cfg_.eps);
-            spdlog::info("[ltx-blk] a2v={:.3e} v2a={:.3e} audio_rms={:.3e} "
-                         "(v_scaled={}x{} a_scaled={}x{})",
-                         (p1 - p2).abs().max().item<double>(),
-                         (q1 - q2).abs().max().item<double>(),
-                         (n1 - n2).abs().max().item<double>(),
-                         v_scaled.size(1), v_scaled.size(2),
-                         a_scaled.size(1), a_scaled.size(2));
-        }
         auto a2v_out = a2v_attn->forward_cross(v_scaled, a_scaled, av.v_cross_pe, av.a_cross_pe);
         auto vgate4 = sst_a2v_ca_video.narrow(0,4,1).to(dt).unsqueeze(0).unsqueeze(0)
                     + av.v_cross_gate.view({B, av.v_cross_gate.size(1), 1, D}).to(dt);
@@ -428,22 +372,6 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     // ---- feed-forwards ------------------------------------------------------
     {
         auto y = affine(rms_norm_plain(vx, cfg_.eps), 4, 3);
-        if (diag) {
-            // Arm the quantiser self-check so the very next nvfp4 GEMM — ff_in
-            // inside this first call — reports. ff_out reports on the second.
-            auto g0 = torch::gelu(ff_in->forward(y), "tanh");
-            foxburrow::nvfp4::nvfp4_probe_arm();
-            auto probe_out = ff_out->forward(g0);
-            (void)probe_out;
-            auto f1 = ff_out->forward(torch::gelu(ff_in->forward(y), "tanh"));
-            auto f2 = ff_out->forward(torch::gelu(ff_in->forward(y), "tanh"));
-            auto i1 = ff_in->forward(y);
-            auto i2 = ff_in->forward(y);
-            spdlog::info("[ltx-blk] ff_full={:.3e} ff_in={:.3e} (y={}x{} inner={})",
-                         (f1 - f2).abs().max().item<double>(),
-                         (i1 - i2).abs().max().item<double>(),
-                         y.size(1), y.size(2), i1.size(2));
-        }
         vx = vx + gate(ff_out->forward(torch::gelu(ff_in->forward(y), "tanh")), 5);
     }
     if (ax.numel() > 0) {
@@ -800,32 +728,6 @@ torch::Tensor ltx_fractional_coords(const torch::Tensor& pos, double frame_rate,
 
     // Divide by positional_embedding_max_pos = [20, 2048, 2048].
     return torch::stack({t_mid / 20.0, y_mid / 2048.0, x_mid / 2048.0}, 1);   // [L,3]
-}
-
-// One-shot latch for the per-op probe above: the pipeline arms it around step 0
-// and the first block to run consumes it, so exactly one block reports per job
-// rather than 48.
-namespace {
-std::atomic<bool> g_ltx_block_diag{false};
-}
-void ltx_block_diag_arm()  { g_ltx_block_diag.store(true, std::memory_order_release); }
-bool ltx_block_diag_take() { return g_ltx_block_diag.exchange(false, std::memory_order_acq_rel); }
-
-// PER-BLOCK TRACE. Records a checksum of the residual stream after every block
-// so two forwards can be compared block by block, which is the one thing that
-// says WHERE they start to differ rather than merely that they do.
-//
-// Thread-local: two lanes trace independently and neither sees the other's
-// vector, so this measures nothing about the peer — only about this forward.
-namespace {
-thread_local std::vector<double>* t_ltx_trace = nullptr;
-}
-void ltx_block_trace_begin(std::vector<double>* sink) { t_ltx_trace = sink; }
-void ltx_block_trace_end()                            { t_ltx_trace = nullptr; }
-void ltx_block_trace_push(const torch::Tensor& x) {
-    if (!t_ltx_trace || !x.defined() || x.numel() == 0) return;
-    t_ltx_trace->push_back(
-        x.detach().to(torch::kFloat32).abs().sum().item<double>());
 }
 
 std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
@@ -1494,7 +1396,6 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
         auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av,
                                  cond_tokens);
         x = out.first; ax = out.second;
-        ltx_block_trace_push(x);   // diagnostic; no-op unless a trace is armed
         if (cfg_.stream_blocks) free_block(i);
     }
 

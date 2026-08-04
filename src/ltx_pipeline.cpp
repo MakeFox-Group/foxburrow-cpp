@@ -614,7 +614,7 @@ static std::string shape_str(const torch::Tensor& t) {
 // seconds against multi-second stages — and it forces a sync-free .item() only
 // on already-computed values.
 void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
-                              ledger::Token tok, int sharing) const {
+                              ledger::Token tok) const {
     if (!t.defined() || t.numel() == 0) {
         spdlog::info("[ltx-fp] lane={} {}: <empty>", lane_slot(), stage);
         return;
@@ -628,17 +628,6 @@ void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
     const double sd   = g.numel() > 1 ? g.std().item<double>() : 0.0;
     const double lo   = g.numel() ? g.min().item<double>() : 0.0;
     const double hi   = g.numel() ? g.max().item<double>() : 0.0;
-    // WHOSE STORAGE IS THIS?
-    //
-    // Two jobs submitted with the same prompt and the same init image produce
-    // byte-identical intermediates, so equal mean/std/l1 proves nothing about
-    // whether they are the SAME tensor or two copies that merely agree. The data
-    // pointer separates those outright: identical ptr across two lanes means one
-    // buffer serving two jobs, which is a lifetime bug; distinct ptrs mean the
-    // values genuinely coincide and the fault is elsewhere.
-    const void* ptr = t.defined() && t.has_storage()
-                    ? t.storage().data() : nullptr;
-
     // A SHAPE-SENSITIVE QUANTITY THAT NORMALISATION CANNOT FLATTEN.
     //
     // connect/ctx reported std=1.0000 on all 179 lines of the last run, because
@@ -650,10 +639,9 @@ void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
     const double l1 = g.numel() ? g.abs().sum().item<double>() : 0.0;
     spdlog::log(bad ? spdlog::level::warn : spdlog::level::info,
                 "[ltx-fp] lane={} {}: shape={} mean={:.4f} std={:.4f} "
-                "min={:.4f} max={:.4f} l1={:.4e} ptr={}{}{} tok={}",
-                lane_slot(), stage, shape_str(t), mean, sd, lo, hi, l1, ptr,
+                "min={:.4f} max={:.4f} l1={:.4e}{} tok={}",
+                lane_slot(), stage, shape_str(t), mean, sd, lo, hi, l1,
                 bad ? fmt::format(" NON-FINITE={}", bad) : std::string{},
-                sharing >= 0 ? fmt::format(" sharing={}", sharing) : std::string{},
                 tok);
 }
 
@@ -1490,10 +1478,6 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
 
 torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Tensor& ctx) {
     torch::NoGradGuard ng;
-    // Consumption-side fingerprint — compare against text_encode/ctx. See the
-    // note in stage_dit_sample: producer-side lines cannot show a tensor that
-    // was altered between stages.
-    fingerprint("connect/IN.text", ctx, conn_token_);
     // Name the CONNECT row after the connector, not the DiT label.
     set_stage_model("LTX-Connector");
     auto packed = ctx.to(device_);
@@ -1513,23 +1497,8 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     const SharedModuleGuard _ac_lk(aconn_mu_, device_);
     record_module_stream(*conn,  device_);
     record_module_stream(*aconn, device_);
-    auto v_in = v, a_in = a;
     v = conn->forward(v);
     a = aconn->forward(a);
-    // Determinism probe, same shape as dit_sample's. The connector and the VAE
-    // were fingerprinted at both ends but never checked for REPRODUCIBILITY —
-    // a stage can hand on a tensor that matches hop-to-hop and still have
-    // computed the wrong thing under a peer lane.
-    {
-        auto v2 = conn->forward(v_in);
-        auto a2 = aconn->forward(a_in);
-        const double dv = (v - v2).abs().max().item<double>();
-        const double da = (a - a2).abs().max().item<double>();
-        spdlog::log((dv > 0.0 || da > 0.0) ? spdlog::level::warn : spdlog::level::info,
-                    "[ltx-det] lane={} connect repeat: v={:.3e} a={:.3e} {}",
-                    lane_slot(), dv, da,
-                    (dv > 0.0 || da > 0.0) ? "NON-DETERMINISTIC" : "reproducible");
-    }
     {   auto _fp = torch::cat({v, a}, 2).contiguous();
         fingerprint("connect/ctx", _fp, conn_token_);
         return _fp;
@@ -1745,85 +1714,8 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // continue to fill the other lane.
         SharedModuleGuard dit_stream_lk(dit_mu_, device_,
                                         SharedModuleGuard::Mode::Exclusive);
-        dit_sharing = dit_stream_lk.concurrent();   // guard dies before the fingerprint
-        // IDENTITY OF WHAT WE ARE ACTUALLY FORWARDING.
-        //
-        // Every cross-lane theory so far has been argued from timing, because
-        // nothing recorded WHICH module object and WHICH mutex each lane held.
-        // Two lanes reporting the same mod= but different mu= means the guard is
-        // a no-op and they are racing; different mod= means they are on separate
-        // copies and the card is carrying two DiTs. Both are one grep away now
-        // instead of being unprovable from logs.
-        dit_mod_id_ = static_cast<const void*>(dit.get());
-        dit_mu_id_  = static_cast<const void*>(dit_mu_.get());
         record_module_stream(*dit, device_);
 
-        // DID THE WEIGHTS MOVE UNDER US?
-        //
-        // Every hypothesis so far has been argued from correlation. This settles
-        // the central question directly: checksum a slice of the DiT's weights
-        // before and after the sampling loop. If they differ across a denoise
-        // that overlapped a peer, the shared module IS being written and "pure
-        // read" is false. If they are identical, the weights are innocent and the
-        // corruption entered through the inputs — which the l1 fingerprints on
-        // ctx/guide then localise.
-        //
-        // One reduction over one parameter, next to 8 full transformer steps.
-        // EVERY parameter, not one.
-        //
-        // The previous version sampled ps[ps.size()/2] alone and reported "w"
-        // unchanged, which was used to clear the weights entirely. That was a
-        // one-in-hundreds sample: a write to any other tensor was invisible to
-        // it. Now that mm/sdpa/ew all measure bit-exact under two lanes while
-        // only the DiT diverges, the shared weights are the last thing left that
-        // the DiT touches and a plain matmul does not — so they get checked
-        // properly.
-        //
-        // Two full passes over ~10 GiB of bf16 is a few ms of bandwidth against
-        // an 8-step denoise, and it names the offending tensor instead of just
-        // flagging that something moved.
-        auto dit_param_sums = [&]() {
-            torch::NoGradGuard ng;
-            std::vector<double> out;
-            for (const auto& p : dit->parameters(/*recurse=*/true)) {
-                out.push_back((p.defined() && p.numel() > 0)
-                    ? p.detach().to(torch::kFloat32).abs().sum().item<double>()
-                    : 0.0);
-            }
-            return out;
-        };
-        const auto w_sums_before = dit_param_sums();
-        const double w_before =
-            w_sums_before.empty() ? 0.0
-                                  : w_sums_before[w_sums_before.size() / 2];
-
-        // FINGERPRINT THE INPUTS AT CONSUMPTION, NOT AT PRODUCTION.
-        //
-        // Every existing fingerprint measures a tensor as its producing stage
-        // emits it. Nothing has ever measured what dit_sample actually READS.
-        // That gap matters here: job 30925451's guide was fingerprinted at
-        // image_encode (l1=5.2612e+04) and not consumed until 13 s later, after
-        // its lane sat blocked on the VRAM reserve while the peer lane's
-        // evictions ran. The denoise then produced std=0.507 against 0.916 for a
-        // job with a byte-identical guide, identical weights and the same shape.
-        //
-        // If these l1s differ from the producing stage's, the tensor was altered
-        // in transit through the StageBus and the corruption is a lifetime bug,
-        // not a compute bug. If they match, the inputs are clean and the fault
-        // is inside the sampling loop itself.
-        // `cond` is the PACKED guide exactly as image_encode emitted it, so its
-        // l1 is directly comparable to that stage's own line; `ctx` likewise
-        // against connect/ctx.
-        if (cond.defined() && cond.numel() > 0)
-            fingerprint("dit_sample/IN.guide", cond, dit_token_);
-        fingerprint("dit_sample/IN.ctx", ctx, dit_token_);
-        // The two SLICES the DiT actually cross-attends to. `ctx` above is the
-        // packed tensor; c and ac are narrow()+contiguous() views of it, and the
-        // audio half has never been measured at all despite audio being on by
-        // default and the audio connector being the most-evicted component on
-        // the card (818 restores in one 3-hour run).
-        fingerprint("dit_sample/IN.c",  c,  dit_token_);
-        fingerprint("dit_sample/IN.ac", ac, dit_token_);
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they
         // reach LTX regardless and a bare randn dropped them silently. At
@@ -1890,104 +1782,6 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                                              g_base.defined() ? n_base : 0,
                                              (1.0 - kGuideStrength) * s_i);
             auto v = r.first.to(torch::kFloat32);
-            // IS THE FORWARD ITSELF REPRODUCIBLE RIGHT NOW?
-            //
-            // This is the branch that actually runs — ltx_audio_enabled()
-            // defaults TRUE, so the video-only path above is dead code on every
-            // prod job, and instrumenting it (as the first attempt did) measures
-            // nothing.
-            //
-            // Everything upstream is provably clean: inputs byte-identical with
-            // distinct storage, weights bit-identical and never written, every
-            // bus hop matching on l1 and ptr. Yet the latent halves in energy
-            // whenever a peer runs. That leaves the compute itself. Repeat step 0
-            // with the SAME inputs and the SAME weights — a deterministic forward
-            // must return the same tensor. If it does not, the corruption is a
-            // race inside the forward and nothing upstream matters.
-            //
-            // Step 0 only: one extra forward out of req.steps.
-            if (i == 0) {
-                // Re-run step 0 with a per-block trace on BOTH forwards so the
-                // first diverging block is named. `r` above ran untraced, so
-                // trace a fresh pair here rather than reusing it.
-                std::vector<double> ta, tb;
-                ltx_block_trace_begin(&ta);
-                auto ra2 = dit->forward_av_graphed(xb.to(dtype_), axb.to(dtype_), c, ac,
-                                                   s_i, tok.pos,
-                                                   static_cast<double>(geo.fps),
-                                                   g_base.defined() ? n_base : 0,
-                                                   (1.0 - kGuideStrength) * s_i);
-                ltx_block_trace_end();
-                ltx_block_trace_begin(&tb);
-                auto rb2 = dit->forward_av_graphed(xb.to(dtype_), axb.to(dtype_), c, ac,
-                                                   s_i, tok.pos,
-                                                   static_cast<double>(geo.fps),
-                                                   g_base.defined() ? n_base : 0,
-                                                   (1.0 - kGuideStrength) * s_i);
-                ltx_block_trace_end();
-                int first_bad = -1;
-                for (std::size_t bi = 0; bi < std::min(ta.size(), tb.size()); ++bi) {
-                    if (ta[bi] != tb[bi]) { first_bad = static_cast<int>(bi); break; }
-                }
-                spdlog::log(first_bad >= 0 ? spdlog::level::warn : spdlog::level::info,
-                            "[ltx-trace] lane={} blocks={} first_divergent_block={} "
-                            "{}", lane_slot(), ta.size(), first_bad,
-                            first_bad >= 0
-                                ? fmt::format("a={:.9e} b={:.9e}",
-                                              ta[static_cast<std::size_t>(first_bad)],
-                                              tb[static_cast<std::size_t>(first_bad)])
-                                : "identical through all blocks");
-                ltx_block_diag_arm();   // first block of the repeat reports [ltx-blk]
-                auto rb = dit->forward_av_graphed(xb.to(dtype_), axb.to(dtype_), c, ac,
-                                                  s_i, tok.pos,
-                                                  static_cast<double>(geo.fps),
-                                                  g_base.defined() ? n_base : 0,
-                                                  (1.0 - kGuideStrength) * s_i);
-                const double d = (r.first.to(torch::kFloat32)
-                                  - rb.first.to(torch::kFloat32)).abs().max().item<double>();
-
-                // WHICH LAYER OF THE STACK IS UNSAFE?
-                //
-                // The forward diverging tells us the compute races, not where.
-                // These three probes bracket it, all on this lane's stream with
-                // the peer running:
-                //
-                //   mm  — a plain bf16 GEMM through cuBLAS. Non-zero here means
-                //         no matmul on this box is safe under two lanes and the
-                //         DiT is merely the biggest victim.
-                //   sdpa— scaled_dot_product_attention, the other heavy kernel
-                //         family in the block, with its own workspace/backend
-                //         selection.
-                //   ew  — pure element-wise. Non-zero even here would mean
-                //         memory itself is aliasing, not any one library.
-                double d_mm = -1.0, d_sdpa = -1.0, d_ew = -1.0;
-                try {
-                    auto o = torch::TensorOptions().dtype(dtype_).device(device_);
-                    auto A = torch::randn({1024, 1024}, o);
-                    auto B2 = torch::randn({1024, 1024}, o);
-                    d_mm = (A.matmul(B2) - A.matmul(B2)).abs().max().item<double>();
-
-                    auto q = torch::randn({1, 8, 1024, 64}, o);
-                    auto k = torch::randn({1, 8, 1024, 64}, o);
-                    auto vv = torch::randn({1, 8, 1024, 64}, o);
-                    d_sdpa = (at::scaled_dot_product_attention(q, k, vv)
-                              - at::scaled_dot_product_attention(q, k, vv))
-                                 .abs().max().item<double>();
-
-                    auto E = torch::randn({4096, 1024}, o);
-                    d_ew = ((E * 1.5 + 0.25).sigmoid() - (E * 1.5 + 0.25).sigmoid())
-                               .abs().max().item<double>();
-                } catch (const std::exception& e) {
-                    spdlog::warn("[ltx-det] probe alloc failed: {}", e.what());
-                }
-
-                spdlog::log(d > 0.0 ? spdlog::level::warn : spdlog::level::info,
-                            "[ltx-det] lane={} step0 forward repeat: maxabsdiff={:.6e} "
-                            "sharing={} {} | mm={:.3e} sdpa={:.3e} ew={:.3e}",
-                            lane_slot(), d, dit_sharing,
-                            d > 0.0 ? "NON-DETERMINISTIC" : "reproducible",
-                            d_mm, d_sdpa, d_ew);
-            }
             if (do_cfg) {
                 // Row 0 conditioned, row 1 unconditioned.
                 // MultiModalGuider.calculate (ltx_core/components/guiders.py):
@@ -2033,46 +1827,9 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             }
         }
         latent = ltx_unpatchify(x.to(dtype_), geo.lt, geo.blh, geo.blw);
-        const auto w_sums_after = dit_param_sums();
-        dit_w_before_ = w_before;
-        dit_w_after_  = w_sums_after.empty()
-                          ? 0.0 : w_sums_after[w_sums_after.size() / 2];
-        int changed = 0, first_idx = -1;
-        double first_delta = 0.0;
-        if (w_sums_after.size() == w_sums_before.size()) {
-            for (std::size_t i = 0; i < w_sums_after.size(); ++i) {
-                if (w_sums_after[i] != w_sums_before[i]) {
-                    ++changed;
-                    if (first_idx < 0) {
-                        first_idx = static_cast<int>(i);
-                        first_delta = w_sums_after[i] - w_sums_before[i];
-                    }
-                }
-            }
-        }
-        if (changed > 0) {
-            // Name the tensor: parameters() and named_parameters() enumerate in
-            // the same order, so the index maps straight to a key.
-            std::string nm = "?";
-            {
-                const auto named = dit->named_parameters(/*recurse=*/true);
-                if (first_idx >= 0 && first_idx < static_cast<int>(named.size()))
-                    nm = named[static_cast<std::size_t>(first_idx)].key();
-            }
-            spdlog::warn("[ltx-id] lane={} DiT WEIGHTS CHANGED DURING SAMPLE: "
-                         "{} of {} params moved; first='{}' (idx {}) delta={:.3e} "
-                         "— the shared module was written while this lane forwarded it",
-                         lane_slot(), changed, w_sums_after.size(), nm, first_idx,
-                         first_delta);
-        }
     }
 
-    fingerprint("dit_sample/latent", latent, dit_token_, dit_sharing);
-    spdlog::info("[ltx-id] lane={} dit_sample: mod={} mu={} tok={} sharing={} "
-                 "w={:.6e}{}",
-                 lane_slot(), dit_mod_id_, dit_mu_id_, dit_token_, dit_sharing,
-                 dit_w_before_,
-                 dit_w_before_ == dit_w_after_ ? "" : " WEIGHTS-CHANGED");
+    fingerprint("dit_sample/latent", latent, dit_token_);
     return latent;
 }
 
@@ -2081,11 +1838,6 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     torch::NoGradGuard ng;
     // Name this VAE_DECODE row after the VAE file (not the DiT label).
     set_stage_model(ltx_vae_path().filename().string());
-    // Consumption-side: compare against dit_sample/latent. A mismatch here means
-    // the latent was altered between the denoise and the decode — the hop where
-    // a lane most often sits waiting while a peer evicts, and the one nothing
-    // has ever measured.
-    fingerprint("vae_decode/IN.latent", latent, tae_token_);
     auto z = latent.to(device_);
     // PIN THIS STAGE'S COMPONENTS FOR THE WHOLE STAGE.
     //
@@ -2283,18 +2035,6 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
             probe.emplace(*vreg,
                           StagePeakMeter::Key{"ltx:vae_decode", hash_shape({px_frames, lh, lw})});
         px = vae->decode(z);                             // [1, 8T-7, 3, H, W] in [0,1]
-        // Determinism probe on the stage that actually makes the pixels. If the
-        // decode does not reproduce under a peer lane, the video is corrupt no
-        // matter how clean the latent is — and the latent's low std would have
-        // been a symptom I misread as the cause.
-        {
-            auto px2 = vae->decode(z);
-            const double d = (px - px2).abs().max().item<double>();
-            spdlog::log(d > 0.0 ? spdlog::level::warn : spdlog::level::info,
-                        "[ltx-det] lane={} vae_decode repeat: maxabsdiff={:.3e} {}",
-                        lane_slot(), d,
-                        d > 0.0 ? "NON-DETERMINISTIC" : "reproducible");
-        }
     }
     {   auto _fp = px.squeeze(0).clamp(0.0f, 1.0f).contiguous();
         fingerprint("vae_decode/pixels", _fp, tae_token_);
@@ -2305,10 +2045,6 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
 std::vector<std::uint8_t> LtxPipeline::stage_encode_video(const GenerateParams& req,
                                                           const Geometry& geo,
                                                           const torch::Tensor& clip) {
-    // Consumption-side: compare against vae_decode/pixels. This is the LAST
-    // point the frames are a tensor we can measure — anything wrong past here is
-    // in the encoder, not in the pipeline.
-    fingerprint("encode_video/IN.pixels", clip, tae_token_);
     VideoEncodeParams vp;
     vp.width   = geo.width;
     vp.height  = geo.height;

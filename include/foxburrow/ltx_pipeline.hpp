@@ -272,11 +272,8 @@ private:
     // lane and ledger token. Corruption is never subtle at this level, so the
     // FIRST bad line names the stage that broke — which is the diagnostic every
     // hunt so far has had to do without, inferring from stage durations instead.
-    // `sharing` = concurrent holders of the shared module this stage ran
-    // against (SharedModuleGuard::concurrent()); <0 omits the field.
     void fingerprint(const char* stage, const torch::Tensor& t,
-                     ledger::Token tok = ledger::kInvalidToken,
-                     int sharing = -1) const;
+                     ledger::Token tok = ledger::kInvalidToken) const;
 
     // A MUTEX ALONE DOES NOT SERIALISE THE GPU.
     //
@@ -330,14 +327,6 @@ private:
     ledger::Token dit_token_  = ledger::kInvalidToken;
     ledger::Token tae_token_  = ledger::kInvalidToken;
     ledger::Token ups_token_  = ledger::kInvalidToken;
-    // Identity of the DiT copy and guard this lane last sampled with, logged on
-    // the [ltx-id] line. Diagnostic only — never dereferenced.
-    const void* dit_mod_id_ = nullptr;
-    const void* dit_mu_id_  = nullptr;
-    // Weight checksum either side of the sampling loop. Equal = the shared
-    // module was not written during this denoise.
-    double dit_w_before_ = 0.0;
-    double dit_w_after_  = 0.0;
 };
 
 }  // namespace foxburrow

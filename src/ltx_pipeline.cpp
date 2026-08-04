@@ -1861,10 +1861,48 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                                                   (1.0 - kGuideStrength) * s_i);
                 const double d = (r.first.to(torch::kFloat32)
                                   - rb.first.to(torch::kFloat32)).abs().max().item<double>();
+
+                // WHICH LAYER OF THE STACK IS UNSAFE?
+                //
+                // The forward diverging tells us the compute races, not where.
+                // These three probes bracket it, all on this lane's stream with
+                // the peer running:
+                //
+                //   mm  — a plain bf16 GEMM through cuBLAS. Non-zero here means
+                //         no matmul on this box is safe under two lanes and the
+                //         DiT is merely the biggest victim.
+                //   sdpa— scaled_dot_product_attention, the other heavy kernel
+                //         family in the block, with its own workspace/backend
+                //         selection.
+                //   ew  — pure element-wise. Non-zero even here would mean
+                //         memory itself is aliasing, not any one library.
+                double d_mm = -1.0, d_sdpa = -1.0, d_ew = -1.0;
+                try {
+                    auto o = torch::TensorOptions().dtype(dtype_).device(device_);
+                    auto A = torch::randn({1024, 1024}, o);
+                    auto B2 = torch::randn({1024, 1024}, o);
+                    d_mm = (A.matmul(B2) - A.matmul(B2)).abs().max().item<double>();
+
+                    auto q = torch::randn({1, 8, 1024, 64}, o);
+                    auto k = torch::randn({1, 8, 1024, 64}, o);
+                    auto vv = torch::randn({1, 8, 1024, 64}, o);
+                    d_sdpa = (at::scaled_dot_product_attention(q, k, vv)
+                              - at::scaled_dot_product_attention(q, k, vv))
+                                 .abs().max().item<double>();
+
+                    auto E = torch::randn({4096, 1024}, o);
+                    d_ew = ((E * 1.5 + 0.25).sigmoid() - (E * 1.5 + 0.25).sigmoid())
+                               .abs().max().item<double>();
+                } catch (const std::exception& e) {
+                    spdlog::warn("[ltx-det] probe alloc failed: {}", e.what());
+                }
+
                 spdlog::log(d > 0.0 ? spdlog::level::warn : spdlog::level::info,
                             "[ltx-det] lane={} step0 forward repeat: maxabsdiff={:.6e} "
-                            "sharing={} {}", lane_slot(), d, dit_sharing,
-                            d > 0.0 ? "NON-DETERMINISTIC" : "reproducible");
+                            "sharing={} {} | mm={:.3e} sdpa={:.3e} ew={:.3e}",
+                            lane_slot(), d, dit_sharing,
+                            d > 0.0 ? "NON-DETERMINISTIC" : "reproducible",
+                            d_mm, d_sdpa, d_ew);
             }
             if (do_cfg) {
                 // Row 0 conditioned, row 1 unconditioned.

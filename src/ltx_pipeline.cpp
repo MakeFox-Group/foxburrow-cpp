@@ -1472,6 +1472,10 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
 
 torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Tensor& ctx) {
     torch::NoGradGuard ng;
+    // Consumption-side fingerprint — compare against text_encode/ctx. See the
+    // note in stage_dit_sample: producer-side lines cannot show a tensor that
+    // was altered between stages.
+    fingerprint("connect/IN.text", ctx, conn_token_);
     // Name the CONNECT row after the connector, not the DiT label.
     set_stage_model("LTX-Connector");
     auto packed = ctx.to(device_);
@@ -1880,6 +1884,11 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
     torch::NoGradGuard ng;
     // Name this VAE_DECODE row after the VAE file (not the DiT label).
     set_stage_model(ltx_vae_path().filename().string());
+    // Consumption-side: compare against dit_sample/latent. A mismatch here means
+    // the latent was altered between the denoise and the decode — the hop where
+    // a lane most often sits waiting while a peer evicts, and the one nothing
+    // has ever measured.
+    fingerprint("vae_decode/IN.latent", latent, tae_token_);
     auto z = latent.to(device_);
     // PIN THIS STAGE'S COMPONENTS FOR THE WHOLE STAGE.
     //
@@ -2087,6 +2096,10 @@ torch::Tensor LtxPipeline::stage_vae_decode(const GenerateParams&, const Geometr
 std::vector<std::uint8_t> LtxPipeline::stage_encode_video(const GenerateParams& req,
                                                           const Geometry& geo,
                                                           const torch::Tensor& clip) {
+    // Consumption-side: compare against vae_decode/pixels. This is the LAST
+    // point the frames are a tensor we can measure — anything wrong past here is
+    // in the encoder, not in the pipeline.
+    fingerprint("encode_video/IN.pixels", clip, tae_token_);
     VideoEncodeParams vp;
     vp.width   = geo.width;
     vp.height  = geo.height;

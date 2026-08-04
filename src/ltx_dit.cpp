@@ -171,10 +171,34 @@ void LtxBlockImpl::reset() {
     // a2v: query comes from the VIDEO stream (dim 4096) and the output goes
     // back to it, while keys/values are audio (2048). v2a is the mirror.
     a2v_attn = register_module("a2v_attn", LtxAttention(ad, cfg_.audio_heads, cfg_.eps, ad));
-    a2v_attn->to_q    = register_module("a2v_to_q",   nn::Linear(cfg_.dim, ad, true));
-    a2v_attn->to_out0 = register_module("a2v_to_out", nn::Linear(ad, cfg_.dim, true));
-    a2v_attn->to_gate_logits = register_module("a2v_gate",
-                                   nn::Linear(cfg_.dim, cfg_.audio_heads, true));
+    // REPLACE the three sub-linears, do not shadow them.
+    //
+    // LtxAttention's constructor has already registered to_q, to_out0 and
+    // to_gate_logits INSIDE a2v_attn at the audio width. a2v needs three of them
+    // at video width (query in 4096, output back to 4096, gates off 4096), and
+    // this used to reassign the POINTERS while registering the replacements on
+    // the BLOCK under different names. That left the constructor's originals
+    // still registered inside a2v_attn: never loaded, never forwarded, and still
+    // holding whatever torch::empty handed them.
+    //
+    // Cost: 8,458,272 parameters per block, 16.13 MiB in bf16, 774.4 MiB across
+    // 48 blocks — on a card that has been OOMing at 4 MiB free.
+    //
+    // They also poison diagnostics. The full-parameter checksum reported
+    // "3 of 4474 params moved; first='block0.a2v_attn.to_q.bias' delta=nan"
+    // during a sample, which reads exactly like the shared module being written
+    // mid-forward. It was these three orphans: uninitialised pages whose
+    // contents shift as the allocator reuses the memory underneath them, in a
+    // tensor nothing computes with. Three orphaned modules, three moved params.
+    //
+    // replace_module swaps the child in place under its own name, so there is no
+    // second copy and named_parameters() describes what actually runs.
+    a2v_attn->to_q    = a2v_attn->replace_module("to_q",
+                            nn::Linear(cfg_.dim, ad, true));
+    a2v_attn->to_out0 = a2v_attn->replace_module("to_out0",
+                            nn::Linear(ad, cfg_.dim, true));
+    a2v_attn->to_gate_logits = a2v_attn->replace_module("to_gate_logits",
+                            nn::Linear(cfg_.dim, cfg_.audio_heads, true));
     v2a_attn = register_module("v2a_attn", LtxAttention(ad, cfg_.audio_heads, cfg_.eps, cfg_.dim));
     sst_a2v_ca_video = register_parameter("sst_a2v_ca_video", torch::empty({5, cfg_.dim}));
     sst_a2v_ca_audio = register_parameter("sst_a2v_ca_audio", torch::empty({5, ad}));

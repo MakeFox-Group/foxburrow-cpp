@@ -1209,28 +1209,13 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             // Lane identity for the device-copy slot. Streamed components get
             // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
             /*lane_slot=*/lane_slot(),
-            // ONE DiT PER LANE. Every other LTX component (Gemma, both
-            // connectors, the TAE) is forwarded under an EXCLUSIVE guard, which
-            // is the precondition model_base.hpp attaches to copy sharing:
-            // "sharing is safe because the forwards ... are serialised". The DiT
-            // is the only one held Shared, because two lanes must denoise at
-            // once, so it is the only one that breaks that precondition.
-            //
-            // Measured on jobs 30926705/30926714, same jobs, three probes:
-            //   connect    (Exclusive) repeat -> 0.000e+00  reproducible
-            //   vae_decode (Exclusive) repeat -> 0.000e+00  reproducible
-            //   dit_sample (Shared)    repeat -> 5.7-8.4    NON-DETERMINISTIC
-            // with a plain GEMM, scaled_dot_product_attention, element-wise
-            // work, rms_norm, the affine modulation and attn1 at the real
-            // 1x11520x4096 shapes ALL bit-exact alongside it, and every DiT
-            // parameter unchanged across the loop. The ops are fine and the
-            // weights are fine; concurrent forwards through ONE module object
-            // are not.
-            //
-            // A copy per lane keeps both lanes denoising — the thing serialising
-            // the guard would have cost — at ~10 GiB per extra lane, which is
-            // the price model_base.hpp already names for exactly this case.
-            /*private_copy=*/true);
+            // NOT a private copy. Two 10 GiB DiTs do not fit beside Gemma, the
+            // connectors and two jobs' activations on a 31.1 GiB card: with it
+            // on, the ledger reached "resident now 20022.0 MiB", the allocator
+            // OOMed, and the runner hard-tore-down and retried mid-denoise. The
+            // sharing precondition is real (see model_base.hpp) but buying a
+            // copy per lane is not affordable here.
+            /*private_copy=*/false);
         // WAIT FOR IN-FLIGHT READERS BEFORE PUBLISHING THIS COPY.
         //
         // The guard's contract (shared_module_guard.hpp) says a writer waits on

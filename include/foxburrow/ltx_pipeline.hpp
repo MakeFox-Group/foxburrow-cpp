@@ -330,6 +330,10 @@ private:
     ledger::Token dit_token_  = ledger::kInvalidToken;
     ledger::Token tae_token_  = ledger::kInvalidToken;
     ledger::Token ups_token_  = ledger::kInvalidToken;
+    // Identity of the DiT copy and guard this lane last sampled with, logged on
+    // the [ltx-id] line. Diagnostic only — never dereferenced.
+    const void* dit_mod_id_ = nullptr;
+    const void* dit_mu_id_  = nullptr;
 };
 
 }  // namespace foxburrow

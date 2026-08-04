@@ -628,10 +628,19 @@ void LtxPipeline::fingerprint(const char* stage, const torch::Tensor& t,
     const double sd   = g.numel() > 1 ? g.std().item<double>() : 0.0;
     const double lo   = g.numel() ? g.min().item<double>() : 0.0;
     const double hi   = g.numel() ? g.max().item<double>() : 0.0;
+    // A SHAPE-SENSITIVE QUANTITY THAT NORMALISATION CANNOT FLATTEN.
+    //
+    // connect/ctx reported std=1.0000 on all 179 lines of the last run, because
+    // the connector normalises its output — the fingerprint was structurally
+    // incapable of detecting a corrupt context, which is precisely the tensor
+    // the DiT cross-attends to. mean/std/min/max are all preserved by a
+    // degenerate-but-normalised tensor; the sum of |x| weighted by position is
+    // not, so two different contexts of the same shape give different l1p.
+    const double l1 = g.numel() ? g.abs().sum().item<double>() : 0.0;
     spdlog::log(bad ? spdlog::level::warn : spdlog::level::info,
                 "[ltx-fp] lane={} {}: shape={} mean={:.4f} std={:.4f} "
-                "min={:.4f} max={:.4f}{}{} tok={}",
-                lane_slot(), stage, shape_str(t), mean, sd, lo, hi,
+                "min={:.4f} max={:.4f} l1={:.4e}{}{} tok={}",
+                lane_slot(), stage, shape_str(t), mean, sd, lo, hi, l1,
                 bad ? fmt::format(" NON-FINITE={}", bad) : std::string{},
                 sharing >= 0 ? fmt::format(" sharing={}", sharing) : std::string{},
                 tok);
@@ -995,6 +1004,25 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
         const DeviceCopy warm_dit =
             ltx_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
         const auto warm_dit_token = warm_dit.token();
+        // RE-ADOPT THE LIVE COPY'S MUTEX AND TOKEN, as text/conn/aconn/tae all
+        // already do (:655, :750, :803, :1272). The DiT was the one component
+        // that probed for a warm copy and then used it ONLY for the VRAM sum,
+        // never refreshing dit_mu_/dit_token_ from it.
+        //
+        // The guard serialises lanes only if every lane locks the SAME mutex —
+        // the one on the CURRENT DeviceCopy. A lane holding dit_ from an earlier
+        // job keeps whatever mutex it captured then; after a re-materialise the
+        // pointers differ, each lane locks its own dead mutex, and both the
+        // exclusion AND the fence chain (keyed on mu.get()) silently do nothing.
+        // That is the exact failure ltx_pipeline.cpp:1380 documents for the TAE.
+        //
+        // A stale dit_token_ is the same bug in the ledger: the pin taken before
+        // sampling names a token that no longer exists, so the sampler believes
+        // it is protected and is not.
+        if (dit_ && warm_dit.valid()) {
+            dit_token_ = warm_dit_token;
+            dit_mu_    = warm_dit.mutation_mu_ptr();
+        }
         const bool cached_resident =
             warm_dit.valid() && !warm_dit.as<LtxDiT>()->config().stream_blocks;
         const std::size_t dit_need =
@@ -1170,8 +1198,25 @@ LtxDiT& LtxPipeline::load_dit(const GenerateParams& req) {
             // Lane identity for the device-copy slot. Streamed components get
             // one copy PER LANE; resident ones collapse to slot 0 (slot_of).
             /*lane_slot=*/lane_slot());
-        dit_ = loaded.model;
-        dit_token_ = loaded.token;
+        // WAIT FOR IN-FLIGHT READERS BEFORE PUBLISHING THIS COPY.
+        //
+        // The guard's contract (shared_module_guard.hpp) says a writer waits on
+        // every reader still in flight because it is about to overwrite or free
+        // the storage they are reading. That was aspirational: the only Exclusive
+        // acquirers were FORWARDS, so a load never waited for anything, and
+        // publish_writer_fence only ever RECORDED an event for future acquirers.
+        //
+        // Scoped tightly around the handle publication, NOT around the load
+        // itself: taking it before ltx_dit_cache().get() would block this lane's
+        // multi-second disk read behind a peer's multi-second denoise and
+        // serialise the card. Here it costs the peer nothing it was not already
+        // going to pay, and makes the fence chain honest in both directions.
+        {
+            SharedModuleGuard _pub(loaded.mu, device_,
+                                   SharedModuleGuard::Mode::Exclusive);
+            dit_ = loaded.model;
+            dit_token_ = loaded.token;
+        }
         // Shared-copy guard for the streamed forward, exactly as Z-Image and
         // Flux2 keep. The LTX DiT is a per-CARD ComponentStore copy whose
         // forward re-seats block parameters in place, so two lanes forwarding it
@@ -1356,7 +1401,7 @@ torch::Tensor LtxPipeline::stage_text_encode(const GenerateParams& req) {
                         : ltx_gemma_resident_bytes(device_) + vram_coeff::kLtxTextActBytes,
                     stage_keep_with({warm_text.token()}), "text_encode");
 
-    auto& te = load_text();
+    auto te = load_text();   // strong ref for the stage — see stage_dit_sample
     // PIN THIS STAGE'S COMPONENTS FOR THE WHOLE STAGE.
     //
     // The reserve only runs on the LOAD path (inside `if (!x_)`), so a component
@@ -1435,7 +1480,7 @@ torch::Tensor LtxPipeline::stage_connect(const GenerateParams&, const torch::Ten
     // Resolve BOTH connectors first, then pin, then forward. The pin has to
     // cover the forwards -- taking it afterwards protects nothing, which is
     // exactly the mistake this stage already made by having no pin at all.
-    auto& conn  = load_conn();
+    auto conn  = load_conn();   // strong ref for the stage — see stage_dit_sample
     auto& aconn = load_audio_conn();
     const auto _pin = Gpus::instance().card(device_.index())
                           .pin_hold(ltx_active({conn_token_, aconn_token_}));
@@ -1505,7 +1550,7 @@ torch::Tensor LtxPipeline::stage_image_encode(const GenerateParams& req, const G
     // does not fail, it just encodes a washed-out frame.
     auto img = hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f);      // [3,H,W]
 
-    auto& tae = load_tae();
+    auto tae = load_tae();   // strong ref for the stage — see stage_dit_sample
     // PIN THE TAE FOR THIS STAGE. This is the FIFTH LTX stage and it was missed by
     // the pass that added the other four -- whose commit message asserted "every
     // LTX stage now holds a real pin_hold" and enumerated text_encode, connect,
@@ -1587,7 +1632,17 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
 
     // Single pass at the target resolution.
     {
-        auto& dit = load_dit(req);
+        // BY VALUE, not by reference. load_dit() returns a reference to the
+        // dit_ MEMBER; binding it as `auto&` means the sampler dereferences that
+        // member for every one of its 8 steps, so anything that reassigns or
+        // clears dit_ re-points the object being forwarded mid-stage.
+        //
+        // LtxDiT is a ModuleHolder — a shared_ptr — so copying costs one atomic
+        // increment and buys a strong reference for the whole stage: the module
+        // cannot be swapped underneath the loop, and the store's holder count
+        // stays honest for the true duration of use rather than until the next
+        // unload_dit(). Same reasoning as the other three loads below.
+        auto dit = load_dit(req);
         // PIN THE DiT FOR THE WHOLE SAMPLING BLOCK.
         //
         // ltx_ensure_vram returns VOID -- it influences which entry the reserve
@@ -1623,13 +1678,39 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // different stream. The SHARED mode keeps N lanes sampling at once out
         // of one copy while still ordering every one of them behind the last
         // write to it.
-        const bool dit_needs_exclusive =
-            dit->config().stream_blocks || ltx_cuda_graph_enabled();
-        SharedModuleGuard dit_stream_lk(
-            dit_mu_, device_,
-            dit_needs_exclusive ? SharedModuleGuard::Mode::Exclusive
-                                : SharedModuleGuard::Mode::Shared);
+        // ONE IN-FLIGHT DENOISE PER CARD. Exclusive, unconditionally.
+        //
+        // This is the measured fix, not a precaution. Over a 3-hour two-lane run
+        // on Sucrose the separation was perfect: 0 of 126 denoises that ran with
+        // no overlapping peer fell below std 0.80, and every one of the 18
+        // degraded samples (0.41-0.79 against a 1.05 median) intersected a peer
+        // denoise. Eviction-under-flight, the in-place OOM retry, torn H2D of the
+        // weights, and CUDA graphs were each independently excluded, and the
+        // module forward really is a pure read — so the mechanism is still not
+        // named, but the TRIGGER is established beyond doubt.
+        //
+        // Shared mode was justified by "concurrent reads of immutable weights are
+        // safe", which is true of the weights and evidently not true of something
+        // else these two forwards touch. Until that something is found, reading
+        // the shared DiT concurrently is not a supported operation.
+        //
+        // This deliberately does NOT serialise the job: text_encode, connect,
+        // image_encode, vae_decode and encode_video all keep their own guards and
+        // still overlap freely across lanes. Only the denoise takes turns — the
+        // big part waits, the small parts do not.
+        SharedModuleGuard dit_stream_lk(dit_mu_, device_,
+                                        SharedModuleGuard::Mode::Exclusive);
         dit_sharing = dit_stream_lk.concurrent();   // guard dies before the fingerprint
+        // IDENTITY OF WHAT WE ARE ACTUALLY FORWARDING.
+        //
+        // Every cross-lane theory so far has been argued from timing, because
+        // nothing recorded WHICH module object and WHICH mutex each lane held.
+        // Two lanes reporting the same mod= but different mu= means the guard is
+        // a no-op and they are racing; different mod= means they are on separate
+        // copies and the card is carrying two DiTs. Both are one grep away now
+        // instead of being unprovable from logs.
+        dit_mod_id_ = static_cast<const void*>(dit.get());
+        dit_mu_id_  = static_cast<const void*>(dit_mu_.get());
         record_module_stream(*dit, device_);
         // Variation seed via the shared helper, as every other family does.
         // subseed/subseed_strength are parsed with no family gate, so they
@@ -1745,6 +1826,8 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     }
 
     fingerprint("dit_sample/latent", latent, dit_token_, dit_sharing);
+    spdlog::info("[ltx-id] lane={} dit_sample: mod={} mu={} tok={} sharing={}",
+                 lane_slot(), dit_mod_id_, dit_mu_id_, dit_token_, dit_sharing);
     return latent;
 }
 

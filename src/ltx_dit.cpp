@@ -340,6 +340,14 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
         auto pst = prompt_scale_shift_table.to(dt).unsqueeze(0).unsqueeze(0);
         auto pm  = pst + prompt_ts.view({B, prompt_ts.size(1), 2, D}).to(dt);
         auto ctx_mod = v_context * (1 + pm.select(2,1)) + pm.select(2,0);
+        if (diag) {
+            auto in2 = affine(rms_norm_plain(vx, cfg_.eps), 7, 6);
+            auto o1 = attn2->forward(in2, ctx_mod, {});
+            auto o2 = attn2->forward(in2, ctx_mod, {});
+            spdlog::info("[ltx-blk] attn2={:.3e} (Lq={} Lk={})",
+                         (o1 - o2).abs().max().item<double>(),
+                         in2.size(1), ctx_mod.size(1));
+        }
         vx = vx + gate(attn2->forward(affine(rms_norm_plain(vx, cfg_.eps), 7, 6),
                                       ctx_mod, {}), 8);
     }
@@ -387,6 +395,21 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
             : vn * (1 + Pv(vcs,0,0)) + Pv(vcs,1,0);
         auto a_scaled = an * (1 + acs.select(2,0)) + acs.select(2,1);
 
+        if (diag) {
+            auto p1 = a2v_attn->forward_cross(v_scaled, a_scaled, av.v_cross_pe, av.a_cross_pe);
+            auto p2 = a2v_attn->forward_cross(v_scaled, a_scaled, av.v_cross_pe, av.a_cross_pe);
+            auto q1 = v2a_attn->forward_cross(a_scaled, v_scaled, av.a_cross_pe, av.v_cross_pe);
+            auto q2 = v2a_attn->forward_cross(a_scaled, v_scaled, av.a_cross_pe, av.v_cross_pe);
+            auto n1 = rms_norm_plain(ax, cfg_.eps);
+            auto n2 = rms_norm_plain(ax, cfg_.eps);
+            spdlog::info("[ltx-blk] a2v={:.3e} v2a={:.3e} audio_rms={:.3e} "
+                         "(v_scaled={}x{} a_scaled={}x{})",
+                         (p1 - p2).abs().max().item<double>(),
+                         (q1 - q2).abs().max().item<double>(),
+                         (n1 - n2).abs().max().item<double>(),
+                         v_scaled.size(1), v_scaled.size(2),
+                         a_scaled.size(1), a_scaled.size(2));
+        }
         auto a2v_out = a2v_attn->forward_cross(v_scaled, a_scaled, av.v_cross_pe, av.a_cross_pe);
         auto vgate4 = sst_a2v_ca_video.narrow(0,4,1).to(dt).unsqueeze(0).unsqueeze(0)
                     + av.v_cross_gate.view({B, av.v_cross_gate.size(1), 1, D}).to(dt);
@@ -405,6 +428,16 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     // ---- feed-forwards ------------------------------------------------------
     {
         auto y = affine(rms_norm_plain(vx, cfg_.eps), 4, 3);
+        if (diag) {
+            auto f1 = ff_out->forward(torch::gelu(ff_in->forward(y), "tanh"));
+            auto f2 = ff_out->forward(torch::gelu(ff_in->forward(y), "tanh"));
+            auto i1 = ff_in->forward(y);
+            auto i2 = ff_in->forward(y);
+            spdlog::info("[ltx-blk] ff_full={:.3e} ff_in={:.3e} (y={}x{} inner={})",
+                         (f1 - f2).abs().max().item<double>(),
+                         (i1 - i2).abs().max().item<double>(),
+                         y.size(1), y.size(2), i1.size(2));
+        }
         vx = vx + gate(ff_out->forward(torch::gelu(ff_in->forward(y), "tanh")), 5);
     }
     if (ax.numel() > 0) {

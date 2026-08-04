@@ -1731,18 +1731,33 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         // ctx/guide then localise.
         //
         // One reduction over one parameter, next to 8 full transformer steps.
-        auto dit_weight_sum = [&]() -> double {
+        // EVERY parameter, not one.
+        //
+        // The previous version sampled ps[ps.size()/2] alone and reported "w"
+        // unchanged, which was used to clear the weights entirely. That was a
+        // one-in-hundreds sample: a write to any other tensor was invisible to
+        // it. Now that mm/sdpa/ew all measure bit-exact under two lanes while
+        // only the DiT diverges, the shared weights are the last thing left that
+        // the DiT touches and a plain matmul does not — so they get checked
+        // properly.
+        //
+        // Two full passes over ~10 GiB of bf16 is a few ms of bandwidth against
+        // an 8-step denoise, and it names the offending tensor instead of just
+        // flagging that something moved.
+        auto dit_param_sums = [&]() {
             torch::NoGradGuard ng;
-            const auto ps = dit->parameters(/*recurse=*/true);
-            if (ps.empty()) return 0.0;
-            // A mid-stack parameter: the first is an embedding that a partial
-            // H2D would likely land in anyway, so this samples somewhere less
-            // lucky.
-            const auto& p = ps[ps.size() / 2];
-            if (!p.defined() || p.numel() == 0) return 0.0;
-            return p.detach().to(torch::kFloat32).abs().sum().item<double>();
+            std::vector<double> out;
+            for (const auto& p : dit->parameters(/*recurse=*/true)) {
+                out.push_back((p.defined() && p.numel() > 0)
+                    ? p.detach().to(torch::kFloat32).abs().sum().item<double>()
+                    : 0.0);
+            }
+            return out;
         };
-        const double w_before = dit_weight_sum();
+        const auto w_sums_before = dit_param_sums();
+        const double w_before =
+            w_sums_before.empty() ? 0.0
+                                  : w_sums_before[w_sums_before.size() / 2];
 
         // FINGERPRINT THE INPUTS AT CONSUMPTION, NOT AT PRODUCTION.
         //
@@ -1949,14 +1964,37 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             }
         }
         latent = ltx_unpatchify(x.to(dtype_), geo.lt, geo.blh, geo.blw);
-        const double w_after = dit_weight_sum();
+        const auto w_sums_after = dit_param_sums();
         dit_w_before_ = w_before;
-        dit_w_after_  = w_after;
-        if (w_before != w_after) {
+        dit_w_after_  = w_sums_after.empty()
+                          ? 0.0 : w_sums_after[w_sums_after.size() / 2];
+        int changed = 0, first_idx = -1;
+        double first_delta = 0.0;
+        if (w_sums_after.size() == w_sums_before.size()) {
+            for (std::size_t i = 0; i < w_sums_after.size(); ++i) {
+                if (w_sums_after[i] != w_sums_before[i]) {
+                    ++changed;
+                    if (first_idx < 0) {
+                        first_idx = static_cast<int>(i);
+                        first_delta = w_sums_after[i] - w_sums_before[i];
+                    }
+                }
+            }
+        }
+        if (changed > 0) {
+            // Name the tensor: parameters() and named_parameters() enumerate in
+            // the same order, so the index maps straight to a key.
+            std::string nm = "?";
+            {
+                const auto named = dit->named_parameters(/*recurse=*/true);
+                if (first_idx >= 0 && first_idx < static_cast<int>(named.size()))
+                    nm = named[static_cast<std::size_t>(first_idx)].key();
+            }
             spdlog::warn("[ltx-id] lane={} DiT WEIGHTS CHANGED DURING SAMPLE: "
-                         "{:.6e} -> {:.6e} (delta {:.3e}) — the shared module was "
-                         "written while this lane forwarded it",
-                         lane_slot(), w_before, w_after, w_after - w_before);
+                         "{} of {} params moved; first='{}' (idx {}) delta={:.3e} "
+                         "— the shared module was written while this lane forwarded it",
+                         lane_slot(), changed, w_sums_after.size(), nm, first_idx,
+                         first_delta);
         }
     }
 

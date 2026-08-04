@@ -772,6 +772,23 @@ std::atomic<bool> g_ltx_block_diag{false};
 void ltx_block_diag_arm()  { g_ltx_block_diag.store(true, std::memory_order_release); }
 bool ltx_block_diag_take() { return g_ltx_block_diag.exchange(false, std::memory_order_acq_rel); }
 
+// PER-BLOCK TRACE. Records a checksum of the residual stream after every block
+// so two forwards can be compared block by block, which is the one thing that
+// says WHERE they start to differ rather than merely that they do.
+//
+// Thread-local: two lanes trace independently and neither sees the other's
+// vector, so this measures nothing about the peer — only about this forward.
+namespace {
+thread_local std::vector<double>* t_ltx_trace = nullptr;
+}
+void ltx_block_trace_begin(std::vector<double>* sink) { t_ltx_trace = sink; }
+void ltx_block_trace_end()                            { t_ltx_trace = nullptr; }
+void ltx_block_trace_push(const torch::Tensor& x) {
+    if (!t_ltx_trace || !x.defined() || x.numel() == 0) return;
+    t_ltx_trace->push_back(
+        x.detach().to(torch::kFloat32).abs().sum().item<double>());
+}
+
 std::vector<torch::Tensor> LtxDiTImpl::build_rope(const torch::Tensor& pos,
                                                   torch::Device dev, c10::ScalarType dt,
                                                   double frame_rate) {
@@ -1438,6 +1455,7 @@ LtxDiTImpl::forward_av(const torch::Tensor& x_in, const torch::Tensor& ax_in,
         auto out = b->forward_av(x, ax, v_context, a_context, ts, prompt_ts, pe, av,
                                  cond_tokens);
         x = out.first; ax = out.second;
+        ltx_block_trace_push(x);   // diagnostic; no-op unless a trace is armed
         if (cfg_.stream_blocks) free_block(i);
     }
 

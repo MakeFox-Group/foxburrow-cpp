@@ -1891,6 +1891,36 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
             //
             // Step 0 only: one extra forward out of req.steps.
             if (i == 0) {
+                // Re-run step 0 with a per-block trace on BOTH forwards so the
+                // first diverging block is named. `r` above ran untraced, so
+                // trace a fresh pair here rather than reusing it.
+                std::vector<double> ta, tb;
+                ltx_block_trace_begin(&ta);
+                auto ra2 = dit->forward_av_graphed(xb.to(dtype_), axb.to(dtype_), c, ac,
+                                                   s_i, tok.pos,
+                                                   static_cast<double>(geo.fps),
+                                                   g_base.defined() ? n_base : 0,
+                                                   (1.0 - kGuideStrength) * s_i);
+                ltx_block_trace_end();
+                ltx_block_trace_begin(&tb);
+                auto rb2 = dit->forward_av_graphed(xb.to(dtype_), axb.to(dtype_), c, ac,
+                                                   s_i, tok.pos,
+                                                   static_cast<double>(geo.fps),
+                                                   g_base.defined() ? n_base : 0,
+                                                   (1.0 - kGuideStrength) * s_i);
+                ltx_block_trace_end();
+                int first_bad = -1;
+                for (std::size_t bi = 0; bi < std::min(ta.size(), tb.size()); ++bi) {
+                    if (ta[bi] != tb[bi]) { first_bad = static_cast<int>(bi); break; }
+                }
+                spdlog::log(first_bad >= 0 ? spdlog::level::warn : spdlog::level::info,
+                            "[ltx-trace] lane={} blocks={} first_divergent_block={} "
+                            "{}", lane_slot(), ta.size(), first_bad,
+                            first_bad >= 0
+                                ? fmt::format("a={:.9e} b={:.9e}",
+                                              ta[static_cast<std::size_t>(first_bad)],
+                                              tb[static_cast<std::size_t>(first_bad)])
+                                : "identical through all blocks");
                 ltx_block_diag_arm();   // first block of the repeat reports [ltx-blk]
                 auto rb = dit->forward_av_graphed(xb.to(dtype_), axb.to(dtype_), c, ac,
                                                   s_i, tok.pos,

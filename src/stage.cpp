@@ -456,6 +456,38 @@ torch::Tensor StageBus::take(const std::string& stage_id, int slot,
     // with it. The event outlives the slot through this shared_ptr.
     auto ready = s.ready_event;
     if (s.refcount == 0) { s.tensor.reset(); s.ready_event.reset(); }
+
+    // SAME-DEVICE, CROSS-LANE FENCE.
+    //
+    // publish() records ready_event precisely so "a consumer running on a
+    // different lane's stream blocks on this in take()". It never did: the only
+    // block() lived inside the `t.device() != want_device` branch below, so it
+    // fired for card-to-card handoffs and was skipped entirely for the far more
+    // common case — two lanes of ONE card, where producer and consumer devices
+    // are equal and the branch is not taken.
+    //
+    // With parallel_stages=1 that was harmless: one lane means producer and
+    // consumer share a stream and FIFO ordering fences them implicitly. GPU-split
+    // broke it. Lanes draw distinct NON-BLOCKING pool streams (lane.cpp) and
+    // every stage runs under CUDAStreamGuard on its lane's stream
+    // (gpu_runner.cpp), so a consumer enqueued against a tensor whose producing
+    // kernels were still in flight — reading it half-written.
+    //
+    // Observed on job 30925710: lane 0 produced image_encode/guide
+    // (ptr=0x7f35a41b0000) and lane 1's dit_sample consumed that exact buffer,
+    // with both denoises degraded (std 0.74 and 0.66 against a ~1.05 median).
+    // The fingerprints looked clean because reading them calls .item(), which
+    // synchronises — the probe hid the very race it was measuring.
+    //
+    // This is a STREAM wait, not a host sync: it orders the consumer's kernels
+    // behind the producer's for this one tensor and blocks no thread, so lanes
+    // keep running concurrently.
+    if (ready && t.defined() && t.device().is_cuda() && t.device() == want_device) {
+        c10::cuda::CUDAGuard g(t.device());
+        static_cast<c10::cuda::CUDAEvent*>(ready.get())
+            ->block(c10::cuda::getCurrentCUDAStream(t.device().index()));
+    }
+
     if (t.defined() && t.device() != want_device) {
         const torch::Device source_device = t.device();
         const std::size_t bytes = static_cast<std::size_t>(t.nbytes());

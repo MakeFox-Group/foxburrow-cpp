@@ -1633,8 +1633,13 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
 
     int64_t seed = req.seed;
     if (seed == -1) seed = static_cast<int64_t>(std::random_device{}()) & 0x7fffffff;
-    auto gen = at::cuda::detail::createCUDAGenerator(device_.index());
-    gen.set_current_seed(static_cast<uint64_t>(seed));
+    // The SHARED helper, as SDXL, Z-Image and Flux2 all use. LTX had hand-rolled
+    // the same two lines minus the one thing that matters: make_job_generator
+    // holds gen.mutex() across set_current_seed. Seeding a CUDA generator
+    // unlocked races the lazy initialisation of its philox state, and with
+    // parallel_stages > 1 there is a second runner thread on this device doing
+    // exactly the same thing at the same time.
+    auto gen = foxburrow::make_job_generator(device_, static_cast<uint64_t>(seed));
 
     auto packed = ctx.to(device_).to(dtype_);
     auto c  = packed.narrow(2, 0, LtxTextEncoderImpl::kContextDim).contiguous();

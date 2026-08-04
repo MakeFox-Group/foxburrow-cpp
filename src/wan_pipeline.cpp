@@ -820,7 +820,6 @@ torch::Tensor WanPipeline::stage_init_latent(const GenerateParams& req) {
     const auto g = geometry_for(req);
     const auto dit_dtype = fp8_enabled(g) ? torch::kBFloat16 : torch::kFloat16;
     auto opts = torch::TensorOptions().dtype(dit_dtype).device(impl_->device);
-    auto gen = at::cuda::detail::createCUDAGenerator(impl_->device.index());
     // ONLY -1 means "pick a seed". Every other negative integer is a legitimate
     // seed the caller chose and must reproduce.
     std::uint64_t seed;
@@ -830,7 +829,9 @@ torch::Tensor WanPipeline::stage_init_latent(const GenerateParams& req) {
     } else {
         seed = static_cast<std::uint64_t>(req.seed);
     }
-    gen.set_current_seed(seed);
+    // Shared helper: it seeds under gen.mutex(), which the hand-rolled version
+    // here did not. Same fix as LTX.
+    auto gen = foxburrow::make_job_generator(impl_->device, seed);
     // VARIATION SEED. subseed/subseed_strength are parsed with no family gate,
     // so they reach Wan regardless and a bare randn dropped them silently — a
     // variation re-roll returned a bit-identical video.

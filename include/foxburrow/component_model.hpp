@@ -157,6 +157,14 @@ public:
         return stream_total_bytes_ > 0;
     }
 
+    // Opt out of copy sharing, per model_base.hpp's own terms: sharing is sound
+    // only while the family's guard SERIALISES the forward, so a component whose
+    // forward runs concurrently across lanes has to pay for a copy per lane.
+    [[nodiscard]] bool needs_private_copy() const noexcept override {
+        return private_copy_;
+    }
+    void set_private_copy(bool v) noexcept { private_copy_ = v; }
+
     // host_bytes() DELIBERATELY NOT OVERRIDDEN — it falls through to
     // Model<HolderT>'s default, which reports master_->bytes().
     //
@@ -558,6 +566,9 @@ private:
     // would cost. 0 ⇒ fully resident (Form::Full), which is the default.
     // Declared last to match the constructor's initialiser order.
     std::size_t                  stream_total_bytes_ = 0;
+    // See needs_private_copy(): set when the family forwards this component
+    // concurrently across lanes rather than under an exclusive guard.
+    bool                         private_copy_ = false;
     HostFn                       host_fn_;
     std::shared_ptr<const void>  pending_pin_;  // source for the NEXT materialise
     // Source held per resident copy, released by on_copy_dropped. Bounded by the
@@ -633,7 +644,13 @@ public:
                // Passed by EVERY caller rather than only the streamed ones, so
                // the decision lives in one place (slot_of) instead of being
                // re-made, and mis-made, at each call site.
-               int lane_slot = 0)
+               int lane_slot = 0,
+               // Opt out of copy sharing entirely: one device copy PER LANE even
+               // though this component is fully resident. Only for a component
+               // whose forward runs CONCURRENTLY across lanes — model_base.hpp
+               // makes sharing conditional on the family's guard serialising the
+               // forward, and a Shared-mode guard does not.
+               bool private_copy = false)
     {
         remember_slot(subkind);
         const ContentKey key = key_for(payload, dtype, subkind, family, label, src_pin.get());
@@ -665,6 +682,10 @@ public:
                                      key.describe() + " — a master of another "
                                      "component type already owns this key");
         }
+        // Set on the master (which get_or_produce may have returned from an
+        // earlier call), so the slot decision is consistent for every requester
+        // of this key rather than depending on who created it first.
+        if (private_copy) master->set_private_copy(true);
         // ADOPT THIS CALLER'S loader + floor (see refresh_loader). Unconditional:
         // on a hit this replaces the previous job's captures, and on a miss the
         // producer just installed exactly these, so it is a no-op.

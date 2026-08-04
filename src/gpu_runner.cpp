@@ -99,6 +99,56 @@ void GpuRunner::loop() {
         spdlog::info("[gpu-{}] runner thread bound to NUMA node {}",
                      lane_.index(), node);
     }
+
+    // WARM cuBLAS FOR THIS THREAD+STREAM, SERIALLY, BEFORE ANY WORK.
+    //
+    // getCurrentCUDABlasHandle() takes a THREAD-LOCAL handle, then looks the
+    // (handle, stream) pair up in a PROCESS-GLOBAL std::map of workspaces and
+    // INSERTS on a miss — with no lock. One runner thread per device made that
+    // safe by construction. GPU-split did not: two runner threads share a device
+    // and each brings its own handle, so the first GEMM on each lane races the
+    // other inserting into the same map. Concurrent std::map insertion is
+    // undefined behaviour, and the benign-looking outcome is two streams handed
+    // the SAME workspace pointer — two lanes' GEMMs scribbling on one scratch
+    // buffer.
+    //
+    // Measured, and this is what sent me here: repeating step 0 of the DiT with
+    // identical inputs and bit-identical weights returns a DIFFERENT tensor when
+    // a peer lane is running (maxabsdiff 4.9 and 13.3) and a bit-exact one when
+    // solo (0.0). The forward itself is pure — every tensor in it is local,
+    // build_rope caches nothing, the module has no writable buffers — so the
+    // divergence has to come from state underneath it.
+    //
+    // Doing one tiny matmul per (thread, stream) under a process-wide lock makes
+    // every entry this runner will ever need exist before any lane is running
+    // work. After that the map is only ever read, and concurrent reads of a
+    // std::map are safe. The default stream is warmed too: not every op inside a
+    // stage honours the lane's stream guard.
+    {
+        static std::mutex blas_warm_mu;
+        std::lock_guard<std::mutex> lk(blas_warm_mu);
+        const int dev = lane_.card().cuda_index();
+        try {
+            c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
+            auto opts = torch::TensorOptions()
+                            .dtype(torch::kBFloat16)
+                            .device(torch::Device(torch::kCUDA, dev));
+            auto a = torch::ones({16, 16}, opts);
+            for (int pass = 0; pass < 2; ++pass) {
+                // pass 0: this lane's stream. pass 1: the device default stream.
+                std::optional<c10::cuda::CUDAStreamGuard> sg;
+                if (pass == 0) sg.emplace(lane_.stream());
+                auto c = a.matmul(a);
+                c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev));
+                torch::cuda::synchronize(dev);
+            }
+            spdlog::info("[gpu-{}] cuBLAS workspace warmed for this thread "
+                         "(lane stream + default stream)", lane_.index());
+        } catch (const std::exception& e) {
+            spdlog::warn("[gpu-{}] cuBLAS warm-up failed: {}", lane_.index(), e.what());
+        }
+    }
+
     while (true) {
         Work w;
         {

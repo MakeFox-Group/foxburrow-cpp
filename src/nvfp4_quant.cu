@@ -61,13 +61,40 @@ __global__ void blockamax_kernel(const __nv_bfloat16* __restrict__ x,
                                  int* __restrict__ gmax_bits,
                                  int64_t total_blocks, int64_t K) {
     const int64_t bidx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
-    if (bidx >= total_blocks) return;
-    const int64_t base = bidx * kBlock;
+
+    // NO EARLY RETURN BEFORE THE WARP REDUCTION.
+    //
+    // This used to `return` when bidx >= total_blocks and then reduce with
+    // __shfl_down_sync(0xffffffffu, ...). A full mask names every lane of the
+    // warp, but in the tail warp some of those lanes have already retired, and
+    // shuffling against exited lanes is undefined behaviour — CUDA requires
+    // every non-exited lane named in the mask to reach the same intrinsic. The
+    // undefined result went straight into atomicMax for the PER-TENSOR
+    // activation scale.
+    //
+    // The consequence is not a crash. gmax comes out too large, so
+    // global_scale = gmax/2688 is too large, every activation quantises toward
+    // zero, and the GEMM returns systematically small values — a denoised
+    // latent at std 0.39-0.79 against a healthy ~1.05, finite and plausible and
+    // wrong. It reproduces bit-exactly on an idle card and diverges the moment a
+    // second lane runs, because what an exited lane's shuffle returns depends on
+    // the warp state co-resident kernels leave behind.
+    //
+    // Only the tail warp is affected, which is why it hid for so long: with
+    // K=4096, total_blocks = M*256 is always a multiple of 32 and there is no
+    // partial warp, so attn1 measured clean. It bites at small K / odd M — the
+    // timestep MLPs run K=256, M=1, i.e. 16 live lanes out of 32.
+    //
+    // Inactive lanes now carry 0.0 through the reduction, which is the identity
+    // for a max over non-negative magnitudes, and every lane reaches the shuffle.
     float a = 0.0f;
+    if (bidx < total_blocks) {
+        const int64_t base = bidx * kBlock;
 #pragma unroll
-    for (int i = 0; i < kBlock; ++i)
-        a = fmaxf(a, fabsf(__bfloat162float(x[base + i])));
-    amax[bidx] = a;
+        for (int i = 0; i < kBlock; ++i)
+            a = fmaxf(a, fabsf(__bfloat162float(x[base + i])));
+        amax[bidx] = a;
+    }
     // Warp-reduce before hitting the global atomic to cut contention.
     for (int off = 16; off > 0; off >>= 1)
         a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, off));

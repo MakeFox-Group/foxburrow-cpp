@@ -293,6 +293,13 @@ inline constexpr std::size_t kLtxDitResidentActReserve = 3072ull * 1024 * 1024;
 // Derived from the same measurement as ltx_dit_activation_bytes: ~200 KiB per
 // token over 1024 gate-px per token = 200 B/px, rounded up for headroom.
 inline constexpr double      kLtxDitGateBpp        = 256.0;
+// MiniMax-H3, in the same units as LTX (footprint_pixels = DiT tokens x 1024).
+// Scaled from LTX's 256 by the hidden-width ratio 5376/4096 = 1.31, because the
+// packed sequence's activation cost is linear in hidden width and both families
+// count a token the same way. Measured against the reference 124-frame shape:
+// 25752 video tokens -> 6.8 GiB of activations, i.e. ~276 B per gate-pixel, so
+// 340 is a deliberate ~20% margin rather than a fit.
+inline constexpr double      kH3DitGateBpp         = 340.0;
 
 // Per-family "one kept model component" reserve the per-card pixel gate carves
 // out of total VRAM before dividing the remainder by the family Bpp. For SDXL

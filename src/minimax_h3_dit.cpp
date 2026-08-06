@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <set>
 
 namespace foxburrow {
@@ -372,10 +373,21 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
     torch::NoGradGuard ng;
     int loaded = 0, missing = 0, quantised = 0;
 
-    auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
+    // LOAD AT THE STORED PRECISION unless a caller insists otherwise.
+    //
+    // This checkpoint is deliberately MIXED and the mix is load-bearing: the
+    // patch projections and output heads are fp32 (they read and write latents
+    // directly), the adaLN tables are f16, and the transformer is bf16. Forcing
+    // one dtype everywhere is not a rounding choice — it makes at::linear throw
+    // on the first mismatched pair, and the version that silently "works" is the
+    // one where a bias kept libtorch's default fp32 while its weight became
+    // bf16.
+    auto put = [&](torch::Tensor dst, const std::string& key,
+                   std::optional<c10::ScalarType> dt = std::nullopt) {
         auto e = f.get(key);
         if (!e) { ++missing; return; }
-        dst.set_data(f.materialize(key).to(dt).to(device));
+        auto t = f.materialize(key);
+        dst.set_data((dt ? t.to(*dt) : t).to(device));
         ++loaded;
     };
 
@@ -384,7 +396,8 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
     // weight_scale_2 F32 scalar. Handing the block scale over unswizzled would
     // silently produce plausible-but-wrong numbers, so it is passed through
     // exactly as stored — that is the layout the tensor cores read.
-    auto put_lin = [&](nn::Linear& l, const std::string& base) {
+    auto put_lin = [&](nn::Linear& l, const std::string& base,
+                       std::optional<c10::ScalarType> force = std::nullopt) {
         const std::string wk = base + ".weight";
         auto we  = f.get(wk);
         auto se  = f.get(base + ".weight_scale");
@@ -399,13 +412,18 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;
         } else if (we) {
-            put(l->weight, wk, dtype);
+            put(l->weight, wk, force);
         } else {
             ++missing;
         }
+        // THE BIAS MUST FOLLOW THE WEIGHT. It was loading at
+        // l->bias.scalar_type() -- the dtype of the freshly-constructed empty
+        // tensor, i.e. libtorch's fp32 default -- so every bf16 layer got an
+        // fp32 bias and at::linear threw on the first one it reached.
         if (l->bias.defined()) {
-            auto be = f.get(base + ".bias");
-            if (be) put(l->bias, base + ".bias", l->bias.scalar_type());
+            if (f.get(base + ".bias"))
+                put(l->bias, base + ".bias",
+                    force ? force : std::optional<c10::ScalarType>(l->weight.scalar_type()));
         }
     };
 
@@ -446,12 +464,14 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
         put(b->norm2_w, p + "norm2.weight", dtype);
         // adaLN stays at its stored precision (F16 here) — it is tiny and its
         // error is multiplicative across every block and step.
-        put_lin(b->adaln_proj->linear, p + "adaln_proj.linear");
+        // Stored f16, but its INPUT is the fp32 curve table, so upcast once here
+        // rather than casting on every block of every step.
+        put_lin(b->adaln_proj->linear, p + "adaln_proj.linear", torch::kFloat32);
     }
 
     // ---- final layer
     put(final_norm_w, "final_layer.norm.weight", dtype);
-    put_lin(final_adaln->linear, "final_layer.adaln_proj.linear");
+    put_lin(final_adaln->linear, "final_layer.adaln_proj.linear", torch::kFloat32);
     put_lin(video_out, "final_layer.video_out");
     put_lin(audio_out, "final_layer.audio_out");
 

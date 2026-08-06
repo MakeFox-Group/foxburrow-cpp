@@ -2743,6 +2743,18 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
                 ModelKind::LtxTAE)) {
             add_if_allowed("ltx_components", e.name);
         }
+        // MiniMax-H3. Same DiT-only rule as LTX: the bot names ONE video model
+        // per job with FirstOrDefault() over a SORTED set, so a mixed bag would
+        // hand it the audio VAE.
+        for (const auto& e : registry_->list_checkpoints_of_kind(ModelKind::H3DiT)) {
+            add_if_allowed("h3_checkpoints", e.name);
+            add_if_allowed("h3_components",  e.name);
+        }
+        for (auto k : {ModelKind::H3TextEncoder, ModelKind::H3VideoVAE,
+                       ModelKind::H3AudioVAE}) {
+            for (const auto& e : registry_->list_checkpoints_of_kind(k))
+                add_if_allowed("h3_components", e.name);
+        }
         for (const auto& e : registry_->list_checkpoints_of_kind(
                 ModelKind::LoRA)) {
             add_if_allowed("loras", e.name);
@@ -2814,8 +2826,11 @@ Dispatcher::OpsAdvertisement Dispatcher::build_ops_advertisement() const
         && have_op("video_encode")
         // Either video family satisfies this: a burrow with LTX but no Wan must
         // still advertise job_kind=video, or the bot will not dispatch to it.
+        // ANY video family satisfies this: a burrow with only one of them must
+        // still advertise job_kind=video, or the bot will not dispatch to it.
         && (!ad.models_available["ltx_checkpoints"].empty()
-            || !ad.models_available["wan_components"].empty());
+            || !ad.models_available["wan_components"].empty()
+            || !ad.models_available["h3_checkpoints"].empty());
     return ad;
 }
 

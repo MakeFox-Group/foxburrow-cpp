@@ -494,13 +494,14 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // EFFECTIVE pixels (width × height × latent frames), not image area — see
     // vram_coeff::kWanDitGateBpp. WanDitSampleStage::footprint_pixels() reports
     // in the same unit, so this gate and the stage agree by construction.
-    enum class GateFam { Sdxl, ZImage, Flux2, Anima, Wan, Ltx };
+    enum class GateFam { Sdxl, ZImage, Flux2, Anima, Wan, Ltx, MinimaxH3 };
     const GateFam gate_fam =
         (sch.op_tag.rfind("zimage_", 0) == 0) ? GateFam::ZImage
       : (sch.op_tag.rfind("flux2_", 0)  == 0) ? GateFam::Flux2
       : (sch.op_tag.rfind("anima_", 0)  == 0) ? GateFam::Anima
       : (sch.op_tag.rfind("wan_", 0)    == 0) ? GateFam::Wan
       : (sch.op_tag.rfind("ltx_", 0)    == 0) ? GateFam::Ltx
+      : (sch.op_tag.rfind("h3_", 0)     == 0) ? GateFam::MinimaxH3
                                               : GateFam::Sdxl;
     const char* keep_family =
         (gate_fam == GateFam::ZImage) ? "zimage"
@@ -508,6 +509,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
       : (gate_fam == GateFam::Anima)  ? "anima"
       : (gate_fam == GateFam::Wan)    ? "wan"
       : (gate_fam == GateFam::Ltx)    ? "ltx"
+      : (gate_fam == GateFam::MinimaxH3) ? "h3"
                                       : "sdxl";
     const char* keep_subkind =
         (gate_fam == GateFam::ZImage) ? "s3_dit"
@@ -515,6 +517,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
       : (gate_fam == GateFam::Anima)  ? "anima_dit"
       : (gate_fam == GateFam::Wan)    ? "wan_dit"
       : (gate_fam == GateFam::Ltx)    ? "ltx_dit"
+      : (gate_fam == GateFam::MinimaxH3) ? "h3_dit"
                                       : "unet";
     const std::size_t keep_fallback =
         (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitReserveBytes
@@ -522,6 +525,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
       : (gate_fam == GateFam::Anima)  ? vram_coeff::kAnimaStackReserveBytes
       : (gate_fam == GateFam::Wan)    ? vram_coeff::kWanDitReserveBytes
       : (gate_fam == GateFam::Ltx)    ? vram_coeff::kLtxDitReserveBytes
+      : (gate_fam == GateFam::MinimaxH3) ? vram_coeff::kH3DitBytesNvfp4
                                       : vram_coeff::kSdxlUnetReserveBytes;
     const double gate_bpp =
         (gate_fam == GateFam::ZImage) ? vram_coeff::kZImageDitGateBpp
@@ -529,6 +533,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
       : (gate_fam == GateFam::Anima)  ? vram_coeff::kAnimaDitGateBpp
       : (gate_fam == GateFam::Wan)    ? vram_coeff::kWanDitGateBpp
       : (gate_fam == GateFam::Ltx)    ? vram_coeff::kLtxDitGateBpp
+      : (gate_fam == GateFam::MinimaxH3) ? vram_coeff::kH3DitGateBpp
                                       : vram_coeff::kSdxlUnetGateBpp;
     // `assume_idle` = ignore OTHER jobs' transient stage pins, answering "could this
     // card ever host this stage" rather than "is it free this instant".

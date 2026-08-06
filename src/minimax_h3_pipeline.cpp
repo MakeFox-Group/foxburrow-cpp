@@ -347,11 +347,19 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
         auto loaded = h3_vvae_cache().get(
             payload, device_, dtype_, "h3_video_vae", "H3-VideoVAE",
             /*evict_priority=*/0.5, vf,
-            [vf](MinimaxH3VideoVAE& m, torch::Device dev, c10::ScalarType dt,
+            [vf](MinimaxH3VideoVAE& m, torch::Device dev, c10::ScalarType,
                  const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_VAE, "H3-VideoVAE");
                 m = MinimaxH3VideoVAE(MinimaxH3VideoVAEImpl::config_from_file(*vf));
-                m->load(*vf, dev, dt);
+                // FP16, ITS OWN STORED PRECISION — NOT the pipeline's bf16.
+                //
+                // bf16 buys three fewer mantissa bits, and this decoder is 36
+                // residual blocks deep followed by a PER-TOKEN LayerNorm. That
+                // norm converts whatever error each token accumulated into a DC
+                // offset on its own 16x16 output block, so the loss shows up as
+                // visible tile seams rather than as softness — measured at 1.5x
+                // the surrounding gradient magnitude on every 16-pixel boundary.
+                m->load(*vf, dev, torch::kFloat16);
             },
             /*family=*/"h3", /*min_bytes=*/nullptr,
             /*builder=*/[cfg = MinimaxH3VideoVAEImpl::config_from_file(*vf)](

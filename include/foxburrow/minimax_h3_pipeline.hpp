@@ -1,0 +1,184 @@
+#pragma once
+
+// MiniMax-H3 fl2va — first/last-frame-to-video-and-audio.
+//
+// The engine that makes H3 different from every other family here: video and
+// audio are denoised JOINTLY, in one packed token stream, by one model. There is
+// no separate audio model and no post-hoc soundtrack; lip sync and sound effects
+// land on the right frame because attention crosses the two modalities at every
+// layer.
+//
+// GEOMETRY. Canvas dims are multiples of 32 and the VAE is 16x spatial, so the
+// latent grid is dim/16 and the DiT's 2x2 patching halves it again. Frames snap
+// to the model's 17k+5 grid at 24 fps, and the latent frame count is NOT
+// frames/4: the VAE is causal, so it is 2 for a 5-frame clip and 5 per 17-frame
+// block after that. Audio runs on its own clock — 40 latent frames per second,
+// stereo, so audio_t = round(frames/24 * 40) and the two streams meet only
+// through the shared schedule.
+//
+// COMPONENT RESIDENCY is why this decomposes into stages. The four pieces do not
+// co-exist comfortably even on 32 GiB:
+//
+//   Qwen3-VL-32B text encoder   packed ~15.7 GiB (streams; ~4 GiB resident)
+//   DiT                         packed ~11.9 GiB
+//   video VAE                   ~5.2 GiB, and its decode activations dwarf it
+//   audio VAE                   ~0.6 GiB
+//
+// so each stage names its OWN component as its ModelRef and the VRAM ledger
+// evicts between them, exactly as LTX and Wan do.
+//
+// THE DAG. Audio and video decode are INDEPENDENT of each other — they consume
+// different halves of the sampler's output and different models — so they are
+// siblings, not a chain. On a multi-lane card that is real parallelism; on one
+// lane it costs nothing.
+//
+//   h3_text_encode ─┐
+//   h3_image_encode ┴─> h3_dit_sample ─┬─> h3_vae_decode ──┐
+//                                      └─> h3_audio_decode ┴─> h3_encode_video
+//
+// h3_image_encode is fl2va-only and an INDEPENDENT root: it reads the request's
+// keyframes, not the text, so it runs in parallel with the 32B text encode and
+// happily on a different card (the video VAE is 5 GiB against the encoder's 16).
+
+#include "foxburrow/job_params.hpp"
+#include "foxburrow/minimax_h3_audio_vae.hpp"
+#include "foxburrow/minimax_h3_dit.hpp"
+#include "foxburrow/minimax_h3_text.hpp"
+#include "foxburrow/minimax_h3_vae.hpp"
+#include "foxburrow/model_family.hpp"
+#include "foxburrow/pipeline.hpp"
+#include "foxburrow/shared_module_guard.hpp"
+#include "foxburrow/vram_ledger.hpp"
+
+#include <torch/torch.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <shared_mutex>
+#include <vector>
+
+namespace foxburrow {
+
+// [dirs].h3 — the directory holding all four weight files plus the tokenizer.
+void set_h3_dir(const std::filesystem::path& p);
+std::filesystem::path h3_dir();
+std::filesystem::path h3_dit_path();
+std::filesystem::path h3_text_path();
+std::filesystem::path h3_video_vae_path();
+std::filesystem::path h3_audio_vae_path();
+std::filesystem::path h3_tokenizer_path();
+
+// MEASURED resident working set for the whole family, summed from the installed
+// files' real tensor shapes. Memoised. Returns 0 when the files are absent, so
+// callers fall back to the vram_coeff constants rather than declaring a
+// zero-footprint family. A constant cannot be trusted here for the same reason
+// as LTX: NVFP4 packs at ~4.25 bits/param and dequantises to something else
+// entirely on a card without fp4 tensor cores.
+std::size_t h3_measured_keep_bytes(bool fp4_cores);
+
+// Resident bytes the text encoder will occupy ON `device`. It STREAMS, so this
+// is the prefetch window plus the vision tower and the embedding table — not the
+// whole 15.7 GiB file, and not the ~50 GiB it would be dequantised.
+std::size_t h3_text_resident_bytes(torch::Device device);
+
+class MinimaxH3Pipeline : public Pipeline {
+public:
+    MinimaxH3Pipeline(torch::Device device, c10::ScalarType inference_dtype);
+    ~MinimaxH3Pipeline() override;
+
+    ModelFamily family() const override { return ModelFamily::MinimaxH3; }
+    void set_bundle(Bundle bundle) override;
+    void invalidate_loaded() override;
+    // Produces an MP4, not a GeneratedImage — every path goes through the DAG.
+    GeneratedImage generate(const GenerateParams& req) override;
+
+    torch::Device   device()          const { return device_; }
+    c10::ScalarType inference_dtype() const { return dtype_; }
+
+    // Legal geometry, derived once and re-derived identically (it is pure) by
+    // every stage and every cost formula, so admission and the run can never
+    // disagree about size.
+    struct Geometry {
+        int width = 0, height = 0, frames = 0;
+        int64_t lat_t = 0, lat_h = 0, lat_w = 0;   // video latent [1,24,lat_t,lat_h,lat_w]
+        int64_t audio_t = 0;                       // audio latent [1,32,2,audio_t]
+        int fps = 24;
+        // DiT rows after 2x2 patching, which is what attention actually costs.
+        int64_t video_tokens() const { return lat_t * (lat_h / 2) * (lat_w / 2); }
+        int64_t frame_rows()   const { return (lat_h / 2) * (lat_w / 2); }
+    };
+    static Geometry geometry_for(const GenerateParams& req);
+
+    // Snap a request to the model's canvas rules: 768 short edge, 768*1344 area
+    // cap, both axes to a multiple of 32.
+    static void snap_canvas(int& width, int& height);
+    // Snap up to the 17k+5 frame grid (minimum 5).
+    static int  snap_frames(int frames);
+    // Latent frame count for a pixel frame count. NOT frames/4 — see the header.
+    static int64_t latent_frames(int frames);
+
+    // ──────────────────────── stage entry points ────────────────────────
+    struct TextOut { torch::Tensor states, tags; };
+    TextOut stage_text_encode(const GenerateParams& req);
+
+    // fl2va only. VAE-encodes the keyframes and patchifies them into the DiT's
+    // conditioning rows, returning them already concatenated in presentation
+    // order. Returns an undefined tensor for t2va.
+    torch::Tensor stage_image_encode(const GenerateParams& req, const Geometry& geo);
+
+    struct SampleOut { torch::Tensor video, audio; };
+    SampleOut stage_dit_sample(const GenerateParams& req, const Geometry& geo,
+                               const torch::Tensor& text_states,
+                               const torch::Tensor& text_tags,
+                               const torch::Tensor& cond_rows);
+
+    // -> [T, 3, H, W] in [0, 1]
+    torch::Tensor stage_vae_decode(const GenerateParams& req, const Geometry& geo,
+                                   const torch::Tensor& latent);
+    // -> [2, L] fp32 at 32 kHz
+    torch::Tensor stage_audio_decode(const GenerateParams& req, const Geometry& geo,
+                                     const torch::Tensor& latent);
+    std::vector<std::uint8_t> stage_encode_video(const GenerateParams& req,
+                                                 const Geometry& geo,
+                                                 const torch::Tensor& clip,
+                                                 const torch::Tensor& waveform);
+
+    // Component load/unload, each independently evictable.
+    MinimaxH3TextEncoder& load_text();   void unload_text();
+    MinimaxH3DiT&         load_dit();    void unload_dit();
+    MinimaxH3VideoVAE&    load_vvae(std::size_t activation_bytes = 0);
+    void unload_vvae();
+    MinimaxH3AudioVAE&    load_avae();   void unload_avae();
+
+    void release_free_vram();
+
+private:
+    torch::Device   device_;
+    c10::ScalarType dtype_;
+    Bundle          bundle_;
+
+    MinimaxH3TextEncoder text_{nullptr};
+    MinimaxH3DiT         dit_{nullptr};
+    MinimaxH3VideoVAE    vvae_{nullptr};
+    MinimaxH3AudioVAE    avae_{nullptr};
+
+    // SHARED-COPY GUARDS. ResidencySlot gives per-lane copies only to models
+    // reporting streamed(), which here is nothing — so all four components
+    // collapse to slot 0 and ONE module serves every lane of the card. Their
+    // forwards are not pure reads (the text encoder streams weights INTO its own
+    // layers; the DiT's denoise writes module-owned scratch), so two lanes
+    // enqueueing against one copy is silent corruption, not a race on nothing.
+    //
+    // Held EXCLUSIVELY across each forward, with a CUDA event fence rather than a
+    // stream sync so the GPU stays busy and only the host-side handoff is
+    // ordered. See shared_module_guard.hpp.
+    std::shared_ptr<std::shared_mutex> text_mu_, dit_mu_, vvae_mu_, avae_mu_;
+
+    ledger::Token text_token_ = ledger::kInvalidToken;
+    ledger::Token dit_token_  = ledger::kInvalidToken;
+    ledger::Token vvae_token_ = ledger::kInvalidToken;
+    ledger::Token avae_token_ = ledger::kInvalidToken;
+};
+
+}  // namespace foxburrow

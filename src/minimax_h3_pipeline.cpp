@@ -1,0 +1,618 @@
+#include "foxburrow/minimax_h3_pipeline.hpp"
+
+#include "foxburrow/component_id.hpp"
+#include "foxburrow/component_model.hpp"
+#include "foxburrow/cost_model.hpp"
+#include "foxburrow/gpu.hpp"
+#include "foxburrow/gpus.hpp"
+#include "foxburrow/image_io.hpp"
+#include "foxburrow/image_ops.hpp"
+#include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/progress.hpp"
+#include "foxburrow/stage_bus.hpp"
+#include "foxburrow/video_encoder.hpp"
+
+#include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace foxburrow {
+
+namespace {
+
+constexpr std::size_t MiB = 1024ull * 1024;
+
+std::filesystem::path g_h3_dir = "models/minimax_h3";
+
+// One process-wide cache per component, so the VRAM ledger sees H3 residency and
+// can evict ACROSS families. Holding the modules privately on the pipeline is
+// what made LTX report tracked=0 against 14.7 GiB of untracked memory.
+ComponentStore<MinimaxH3TextEncoder>& h3_text_cache() {
+    static ComponentStore<MinimaxH3TextEncoder> inst; return inst;
+}
+ComponentStore<MinimaxH3DiT>& h3_dit_cache() {
+    static ComponentStore<MinimaxH3DiT> inst; return inst;
+}
+ComponentStore<MinimaxH3VideoVAE>& h3_vvae_cache() {
+    static ComponentStore<MinimaxH3VideoVAE> inst; return inst;
+}
+ComponentStore<MinimaxH3AudioVAE>& h3_avae_cache() {
+    static ComponentStore<MinimaxH3AudioVAE> inst; return inst;
+}
+
+// The tokenizer is a pure CPU table shared by every lane; load it once.
+const Qwen3Tokenizer& h3_tokenizer() {
+    static const Qwen3Tokenizer tok = Qwen3Tokenizer::load(h3_tokenizer_path());
+    return tok;
+}
+
+std::unordered_set<ledger::Token> h3_active(std::initializer_list<ledger::Token> ts) {
+    std::unordered_set<ledger::Token> s;
+    for (auto t : ts) if (t != ledger::kInvalidToken) s.insert(t);
+    return s;
+}
+
+// Ask the ledger to make room, keeping `active` alive. Same shortfall-vs-tight
+// rule as LTX: evicting only the deficit keeps a roomy card warm, but a card
+// whose working set nearly fills it must clear fully or the planner's
+// under-counted entry sizes wedge the stage forever on an idle GPU.
+void h3_ensure_vram(torch::Device dev, std::size_t need,
+                    const std::unordered_set<ledger::Token>& active,
+                    const char* stage,
+                    const std::unordered_set<ledger::Token>& soft_active = {}) {
+    if (need == 0) return;
+    Gpu& card = Gpus::instance().card(dev.index());
+    if (!card.has_ledger()) return;
+    const std::size_t avail0 = card.available_bytes();
+    const std::size_t budget = card.budget_bytes();
+    const bool tight = budget > 0 && need * 10 >= budget * 6;
+    std::size_t freed = 0;
+    if (tight)                 freed = card.evict_for(need, active, soft_active);
+    else if (need > avail0)    freed = card.evict_for(need - avail0, active, soft_active);
+    card.reclaim_pool_if_tight(need);
+    if (card.available_bytes() < need)
+        throw std::runtime_error(
+            std::string("CUDA out of memory: h3 ") + stage + " working set ("
+            + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
+            + ": eviction freed " + std::to_string(freed >> 20) + " MiB, only "
+            + std::to_string(card.available_bytes() >> 20) + " MiB available");
+}
+
+// The reference's ModelSamplingDiscreteFlow ladder: t descends linearly from 1
+// to 0 and each sigma is that t under the video shift. sigma_0 is exactly 1 (the
+// shift cancels there), which is what makes pure noise the correct initial state.
+std::vector<double> h3_sigmas(int steps, double shift) {
+    std::vector<double> out;
+    out.reserve(static_cast<std::size_t>(steps) + 1);
+    for (int i = 0; i <= steps; ++i) {
+        const double t = 1.0 - static_cast<double>(i) / static_cast<double>(steps);
+        out.push_back(shift * t / (1.0 + (shift - 1.0) * t));
+    }
+    return out;
+}
+
+// comfy.utils.common_upscale(..., "center"): centre-CROP to the target aspect,
+// then resize. Deliberately NOT a letterbox — bars are content the model has to
+// reconcile against generated frames that do not have them.
+torch::Tensor h3_center_crop_resize(const torch::Tensor& src_hwc,
+                                    int64_t out_h, int64_t out_w) {
+    const int64_t H = src_hwc.size(0), W = src_hwc.size(1);
+    const double want = static_cast<double>(out_w) / static_cast<double>(out_h);
+    const double have = static_cast<double>(W) / static_cast<double>(H);
+    int64_t ch = H, cw = W, y = 0, x = 0;
+    if (have > want) { cw = static_cast<int64_t>(std::llround(H * want)); x = (W - cw) / 2; }
+    else if (have < want) { ch = static_cast<int64_t>(std::llround(W / want)); y = (H - ch) / 2; }
+    auto crop = src_hwc.narrow(0, y, ch).narrow(1, x, cw).contiguous();
+    return lanczos_resize_u8(crop, out_h, out_w);
+}
+
+torch::Tensor h3_randn(at::IntArrayRef shape, std::int64_t seed, torch::Device dev) {
+    // CPU generator so a given seed reproduces regardless of which card runs it.
+    auto gen = at::detail::createCPUGenerator(static_cast<std::uint64_t>(seed));
+    auto t = torch::randn(shape, gen, torch::TensorOptions().dtype(torch::kFloat32));
+    return t.to(dev);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+void set_h3_dir(const std::filesystem::path& p) { if (!p.empty()) g_h3_dir = p; }
+std::filesystem::path h3_dir() { return g_h3_dir; }
+std::filesystem::path h3_dit_path() {
+    return g_h3_dir / "minimax_h3_fl2va_pruned_nvfp4.safetensors";
+}
+std::filesystem::path h3_text_path() {
+    return g_h3_dir / "text_encoders" / "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+}
+std::filesystem::path h3_video_vae_path() {
+    return g_h3_dir / "vae" / "minimax_h3_video_vae_fp16.safetensors";
+}
+std::filesystem::path h3_audio_vae_path() {
+    return g_h3_dir / "vae" / "minimax_h3_audio_vae_fp32.safetensors";
+}
+std::filesystem::path h3_tokenizer_path() {
+    return g_h3_dir / "tokenizer" / "tokenizer.json";
+}
+
+std::size_t h3_text_resident_bytes(torch::Device /*device*/) {
+    // The 50 decoder layers STREAM, so what stays resident is the embedding
+    // table (int8 + scales), the vision tower, and the prefetch window — not the
+    // 15.7 GiB file. Declaring the file size here would make every H3 DAG
+    // cold_infeasible on the cards that can actually run it.
+    return vram_coeff::kH3TextResidentBytes;
+}
+
+std::size_t h3_measured_keep_bytes(bool fp4_cores) {
+    static std::mutex m;
+    static std::size_t memo[2] = {0, 0};
+    const int idx = fp4_cores ? 1 : 0;
+    std::lock_guard<std::mutex> lk(m);
+    if (memo[idx]) return memo[idx];
+    std::size_t total = 0;
+    try {
+        // The DiT is the one component whose size depends on the card: NVFP4
+        // stays packed only where there are fp4 tensor cores, and dequantising
+        // fp4 makes it BIGGER, not smaller.
+        auto dit = SafetensorsFile::open(h3_dit_path());
+        const std::size_t packed = dit->sum_bytes_with_prefix("");
+        total += fp4_cores ? packed : packed * 4;
+        total += h3_text_resident_bytes(torch::Device(torch::kCUDA, 0));
+        total += SafetensorsFile::open(h3_video_vae_path())->sum_bytes_with_prefix("");
+        total += SafetensorsFile::open(h3_audio_vae_path())->sum_bytes_with_prefix("");
+    } catch (const std::exception& e) {
+        spdlog::debug("[h3] measured keep unavailable ({}); using constants", e.what());
+        return 0;
+    }
+    memo[idx] = total;
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+MinimaxH3Pipeline::MinimaxH3Pipeline(torch::Device device, c10::ScalarType dtype)
+    : device_(device), dtype_(dtype) {}
+MinimaxH3Pipeline::~MinimaxH3Pipeline() = default;
+
+void MinimaxH3Pipeline::set_bundle(Bundle bundle) { bundle_ = std::move(bundle); }
+
+void MinimaxH3Pipeline::invalidate_loaded() {
+    unload_text(); unload_dit(); unload_vvae(); unload_avae();
+}
+
+void MinimaxH3Pipeline::release_free_vram() {
+    c10::cuda::CUDACachingAllocator::emptyCache();
+}
+
+GeneratedImage MinimaxH3Pipeline::generate(const GenerateParams&) {
+    // Every H3 path decomposes; Job::decomposes() returns true for this family,
+    // so nothing should ever reach the atomic entry point.
+    throw std::runtime_error(
+        "MiniMax-H3 has no atomic path — jobs run as the h3 stage DAG");
+}
+
+// ---- geometry -------------------------------------------------------------
+void MinimaxH3Pipeline::snap_canvas(int& width, int& height) {
+    constexpr int    kMul        = 32;
+    constexpr double kShortEdge  = 768.0;
+    constexpr double kMaxPixels  = 768.0 * 1344.0;
+    if (width <= 0 || height <= 0) { width = 1344; height = 768; return; }
+    const double ratio = static_cast<double>(width) / static_cast<double>(height);
+    double w = ratio >= 1.0 ? kShortEdge * ratio : kShortEdge;
+    double h = ratio >= 1.0 ? kShortEdge        : kShortEdge / ratio;
+    if (w * h > kMaxPixels) {
+        const double s = std::sqrt(kMaxPixels / (w * h));
+        w *= s; h *= s;
+    }
+    width  = std::max(kMul, static_cast<int>(std::llround(w / kMul)) * kMul);
+    height = std::max(kMul, static_cast<int>(std::llround(h / kMul)) * kMul);
+}
+
+int MinimaxH3Pipeline::snap_frames(int frames) {
+    int n = std::max(5, frames);
+    while (n % 17 != 5) ++n;
+    return n;
+}
+
+int64_t MinimaxH3Pipeline::latent_frames(int frames) {
+    // NOT frames/4. The VAE is causal: the first latent frame covers one pixel
+    // frame and every 17-frame block after it yields five.
+    return frames <= 5 ? 2 : (static_cast<int64_t>(frames - 5) / 17) * 5 + 2;
+}
+
+MinimaxH3Pipeline::Geometry
+MinimaxH3Pipeline::geometry_for(const GenerateParams& req) {
+    Geometry g;
+    g.width = req.width; g.height = req.height;
+    snap_canvas(g.width, g.height);
+    g.frames = snap_frames(req.frames);
+    g.fps    = static_cast<int>(MinimaxH3Geom::kFps);
+    g.lat_t  = latent_frames(g.frames);
+    g.lat_h  = g.height / 16;
+    g.lat_w  = g.width  / 16;
+    g.audio_t = MinimaxH3Geom::audio_latents(g.frames);
+    return g;
+}
+
+// ---- component loading ----------------------------------------------------
+MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
+    auto tf = bundle_.text_encoder ? bundle_.text_encoder
+                                   : SafetensorsFile::open(h3_text_path());
+    const auto payload = payload_hash_of(content_tag(tf->path()) + ":h3_text");
+    // THE PIPELINE HANDLE IS NOT A RESIDENCY ANSWER — ask the store, and refresh
+    // the token AND the guard from the live copy. A stale token pins something
+    // that no longer identifies the entry, so the pin protects nothing; a stale
+    // mutex means each lane locks its own dead copy and the serialisation that
+    // exists to stop cross-lane corruption silently does nothing.
+    if (const auto warm = h3_text_cache().resident_copy(payload, device_, dtype_, lane_slot());
+        text_ && warm.valid()) {
+        text_token_ = warm.token();
+        text_mu_    = warm.mutation_mu_ptr();
+    } else if (text_) {
+        unload_text();
+    }
+    if (!text_) {
+        unload_dit(); unload_vvae();
+        h3_ensure_vram(device_, h3_text_resident_bytes(device_), {}, "text_encode");
+        const int depth = 2;
+        auto loaded = h3_text_cache().get(
+            payload, device_, dtype_, "h3_text", "H3-Qwen3VL",
+            /*evict_priority=*/0.4, tf,
+            [tf, depth](MinimaxH3TextEncoder& m, torch::Device dev, c10::ScalarType dt,
+                        const std::shared_ptr<const Weights>&) {
+                ComponentLoadScope _ls(StageKind::LOAD_TEXT_ENCODER, "H3-Qwen3VL");
+                m = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(*tf));
+                m->load(*tf, dev, dt, /*stream=*/true, depth);
+            },
+            /*family=*/"h3", /*min_bytes=*/nullptr,
+            /*builder=*/[cfg = MinimaxH3TextEncoderImpl::config_from_file(*tf)](
+                MinimaxH3TextEncoder& m, torch::Device, c10::ScalarType) {
+                m = MinimaxH3TextEncoder(cfg);
+            });
+        text_ = loaded.model;
+        text_mu_ = loaded.mu;
+        publish_writer_fence(text_mu_, device_);
+        text_token_ = loaded.token;
+    }
+    text_->set_tokenizer(std::shared_ptr<const Qwen3Tokenizer>(
+        std::shared_ptr<void>{}, &h3_tokenizer()));
+    return text_;
+}
+void MinimaxH3Pipeline::unload_text() {
+    text_token_ = ledger::kInvalidToken; text_ = MinimaxH3TextEncoder{nullptr};
+}
+
+MinimaxH3DiT& MinimaxH3Pipeline::load_dit() {
+    auto df = bundle_.primary ? bundle_.primary : SafetensorsFile::open(h3_dit_path());
+    const auto payload = payload_hash_of(content_tag(df->path()) + ":h3_dit");
+    if (const auto warm = h3_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
+        dit_ && warm.valid()) {
+        dit_token_ = warm.token();
+        dit_mu_    = warm.mutation_mu_ptr();
+    } else if (dit_) {
+        unload_dit();
+    }
+    if (!dit_) {
+        // The text encoder must be gone: 4 GiB resident + 11.9 packed + the
+        // sampler's activations do not co-fit with room to spare.
+        unload_text();
+        const auto warm_tok = h3_dit_cache()
+            .resident_copy(payload, device_, dtype_, lane_slot()).token();
+        h3_ensure_vram(device_, df->sum_bytes_with_prefix("") + vram_coeff::kH3DitActBytes,
+                       h3_active({warm_tok}), "dit_sample");
+        auto loaded = h3_dit_cache().get(
+            payload, device_, dtype_, "h3_dit", "H3-DiT",
+            // Highest retention: 11.9 GiB that runs every step of every job.
+            /*evict_priority=*/0.9, df,
+            [df](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
+                 const std::shared_ptr<const Weights>&) {
+                ComponentLoadScope _ls(StageKind::LOAD_DIT, "H3-DiT");
+                m = MinimaxH3DiT(MinimaxH3DiTImpl::config_from_file(*df));
+                m->load(*df, dev, dt);
+            },
+            /*family=*/"h3", /*min_bytes=*/nullptr,
+            /*builder=*/[cfg = MinimaxH3DiTImpl::config_from_file(*df)](
+                MinimaxH3DiT& m, torch::Device, c10::ScalarType) {
+                m = MinimaxH3DiT(cfg);
+            });
+        dit_ = loaded.model;
+        dit_mu_ = loaded.mu;
+        publish_writer_fence(dit_mu_, device_);
+        dit_token_ = loaded.token;
+    }
+    return dit_;
+}
+void MinimaxH3Pipeline::unload_dit() {
+    dit_token_ = ledger::kInvalidToken; dit_ = MinimaxH3DiT{nullptr};
+}
+
+MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
+    auto vf = bundle_.vae ? bundle_.vae : SafetensorsFile::open(h3_video_vae_path());
+    const auto payload = payload_hash_of(content_tag(vf->path()) + ":h3_vvae");
+    if (const auto warm = h3_vvae_cache().resident_copy(payload, device_, dtype_, lane_slot());
+        vvae_ && warm.valid()) {
+        vvae_token_ = warm.token();
+        vvae_mu_    = warm.mutation_mu_ptr();
+    } else if (vvae_) {
+        unload_vvae();
+    }
+    if (!vvae_) {
+        unload_text(); unload_dit();
+        h3_ensure_vram(device_, vf->sum_bytes_with_prefix(""), {}, "vae");
+        auto loaded = h3_vvae_cache().get(
+            payload, device_, dtype_, "h3_video_vae", "H3-VideoVAE",
+            /*evict_priority=*/0.5, vf,
+            [vf](MinimaxH3VideoVAE& m, torch::Device dev, c10::ScalarType dt,
+                 const std::shared_ptr<const Weights>&) {
+                ComponentLoadScope _ls(StageKind::LOAD_VAE, "H3-VideoVAE");
+                m = MinimaxH3VideoVAE(MinimaxH3VideoVAEImpl::config_from_file(*vf));
+                m->load(*vf, dev, dt);
+            },
+            /*family=*/"h3", /*min_bytes=*/nullptr,
+            /*builder=*/[cfg = MinimaxH3VideoVAEImpl::config_from_file(*vf)](
+                MinimaxH3VideoVAE& m, torch::Device, c10::ScalarType) {
+                m = MinimaxH3VideoVAE(cfg);
+            });
+        vvae_ = loaded.model;
+        vvae_mu_ = loaded.mu;
+        publish_writer_fence(vvae_mu_, device_);
+        vvae_token_ = loaded.token;
+    }
+    // Room for the stage's own working set, PINNING the weights we just loaded so
+    // they are not evicted to fund their own activations. Best-effort: the ViT
+    // decoder chunks temporally, so a shortfall must not throw the way the
+    // weights do.
+    if (activation_bytes) {
+        if (Gpu& card = Gpus::instance().card(device_.index()); card.has_ledger()) {
+            const std::size_t avail = card.available_bytes();
+            if (activation_bytes > avail)
+                card.evict_for(activation_bytes - avail, h3_active({vvae_token_}));
+            card.reclaim_pool_if_tight(activation_bytes);
+        }
+    }
+    return vvae_;
+}
+void MinimaxH3Pipeline::unload_vvae() {
+    vvae_token_ = ledger::kInvalidToken; vvae_ = MinimaxH3VideoVAE{nullptr};
+}
+
+MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
+    auto af = bundle_.audio_vae ? bundle_.audio_vae
+                                : SafetensorsFile::open(h3_audio_vae_path());
+    const auto payload = payload_hash_of(content_tag(af->path()) + ":h3_avae");
+    if (const auto warm = h3_avae_cache().resident_copy(payload, device_, dtype_, lane_slot());
+        avae_ && warm.valid()) {
+        avae_token_ = warm.token();
+        avae_mu_    = warm.mutation_mu_ptr();
+    } else if (avae_) {
+        unload_avae();
+    }
+    if (!avae_) {
+        h3_ensure_vram(device_, af->sum_bytes_with_prefix(""), {}, "audio_vae");
+        auto loaded = h3_avae_cache().get(
+            payload, device_, dtype_, "h3_audio_vae", "H3-AudioVAE",
+            // 0.6 GiB that runs once per job — but it is also the cheapest thing
+            // on the card to keep, so it sits mid-table rather than lowest.
+            /*evict_priority=*/0.35, af,
+            [af](MinimaxH3AudioVAE& m, torch::Device dev, c10::ScalarType dt,
+                 const std::shared_ptr<const Weights>&) {
+                ComponentLoadScope _ls(StageKind::LOAD_VAE, "H3-AudioVAE");
+                m = MinimaxH3AudioVAE(MinimaxH3AudioVAEImpl::config_from_file(*af));
+                // fp32 on disk and cheap; the vocoder's alias-free filters are
+                // numerically delicate enough that bf16 is a false economy here.
+                m->load(*af, dev, torch::kFloat32);
+            },
+            /*family=*/"h3", /*min_bytes=*/nullptr,
+            /*builder=*/[cfg = MinimaxH3AudioVAEImpl::config_from_file(*af)](
+                MinimaxH3AudioVAE& m, torch::Device, c10::ScalarType) {
+                m = MinimaxH3AudioVAE(cfg);
+            });
+        avae_ = loaded.model;
+        avae_mu_ = loaded.mu;
+        publish_writer_fence(avae_mu_, device_);
+        avae_token_ = loaded.token;
+    }
+    return avae_;
+}
+void MinimaxH3Pipeline::unload_avae() {
+    avae_token_ = ledger::kInvalidToken; avae_ = MinimaxH3AudioVAE{nullptr};
+}
+
+// ---- stages ---------------------------------------------------------------
+MinimaxH3Pipeline::TextOut
+MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
+    torch::NoGradGuard ng;
+    set_stage_model(h3_text_path().filename().string());
+    auto& te = load_text();
+    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+        h3_active({text_token_}));
+
+    // fl2va: the keyframes go THROUGH the text encoder's vision tower as well as
+    // through the VAE. The two roles are different — the VAE gives the DiT a
+    // latent to anchor pixels to, the vision tower gives the LLM something to
+    // describe — and skipping either leaves a model that still renders a video.
+    std::vector<torch::Tensor> images;
+    auto add_image = [&](const std::vector<std::uint8_t>& bytes) {
+        if (bytes.empty()) return;
+        auto hwc = foxburrow::to_rgb_hwc(decode_image_bytes(bytes, /*prefer_rgba=*/false));
+        images.push_back(hwc.to(torch::kFloat32).div(255.0f).to(device_));
+    };
+    add_image(req.init_image);
+    add_image(req.end_image);
+
+    const SharedModuleGuard _lk(text_mu_, device_, SharedModuleGuard::Mode::Exclusive);
+    record_module_stream(*te, device_);
+    auto enc = te->encode(req.positive_prompt, images);
+    return {enc.states, enc.tags};
+}
+
+torch::Tensor MinimaxH3Pipeline::stage_image_encode(const GenerateParams& req,
+                                                    const Geometry& geo) {
+    torch::NoGradGuard ng;
+    set_stage_model(h3_video_vae_path().filename().string());
+    if (req.init_image.empty() && req.end_image.empty()) return {};
+
+    auto& vae = load_vvae();
+    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+        h3_active({vvae_token_}));
+
+    // The FIRST frame is the geometry anchor and is plain-stretched to the
+    // canvas; the LAST frame is a follower and gets an aspect-preserving
+    // cover-crop. That asymmetry is the reference's, and it matters: stretching
+    // the follower too would fight the first frame's framing.
+    auto prep = [&](const std::vector<std::uint8_t>& bytes, bool crop) {
+        auto hwc = foxburrow::to_rgb_hwc(decode_image_bytes(bytes, /*prefer_rgba=*/false));
+        hwc = crop ? h3_center_crop_resize(hwc, geo.height, geo.width)
+                   : lanczos_resize_u8(hwc, geo.height, geo.width);
+        // The VAE works in [-1, 1].
+        return hwc.permute({2, 0, 1}).to(torch::kFloat32).div_(255.0f)
+                  .mul_(2.0f).sub_(1.0f).unsqueeze(0).to(device_);
+    };
+
+    const SharedModuleGuard _lk(vvae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
+    record_module_stream(*vae, device_);
+
+    MinimaxH3Config dcfg;   // patch geometry only — no weights touched
+    std::vector<torch::Tensor> rows;
+    // CONDITION NOISE AUGMENTATION. Keyframe rows are blended toward noise by
+    // (1 - 0.999) and pinned at t=0.999 rather than at 1.0. Pinning them exactly
+    // clean gives the model no freedom to reconcile the keyframe with what it
+    // generates, which reads as the subject snapping rather than moving.
+    const double aug = MinimaxH3Geom::kVisualCondTimestep;
+    auto blend = [&](torch::Tensor r, std::int64_t seed) {
+        if (aug >= 1.0) return r;
+        auto n = h3_randn(r.sizes(), seed, r.device()).to(r.dtype());
+        return r * aug + n * (1.0 - aug);
+    };
+    if (!req.init_image.empty()) {
+        auto z = vae->encode(prep(req.init_image, /*crop=*/false));
+        rows.push_back(blend(minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg), req.seed));
+    }
+    if (!req.end_image.empty()) {
+        auto z = vae->encode(prep(req.end_image, /*crop=*/true));
+        // Every condition intentionally restarts the SAME RNG stream.
+        rows.push_back(blend(minimax_h3_patchify_video(z.to(torch::kFloat32), dcfg), req.seed));
+    }
+    return rows.size() == 1 ? rows[0] : torch::cat(rows, 0);
+}
+
+MinimaxH3Pipeline::SampleOut
+MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& geo,
+                                    const torch::Tensor& text_states,
+                                    const torch::Tensor& text_tags,
+                                    const torch::Tensor& cond_rows) {
+    torch::NoGradGuard ng;
+    set_stage_model(h3_dit_path().filename().string());
+    auto& dit = load_dit();
+    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+        h3_active({dit_token_}));
+
+    const auto& cfg = dit->config();
+    const int64_t frame_rows = geo.frame_rows();
+
+    // Which pixel frame each keyframe anchors. Only the first and the last are
+    // representable — the model's restriction, not ours.
+    std::vector<int64_t> kf;
+    if (!req.init_image.empty()) kf.push_back(0);
+    if (!req.end_image.empty())  kf.push_back(geo.frames - 1);
+    if (cond_rows.defined() && cond_rows.numel() > 0 &&
+        cond_rows.size(0) != static_cast<int64_t>(kf.size()) * frame_rows) {
+        throw std::runtime_error("h3_dit_sample: conditioning rows do not match the "
+                                 "keyframe count implied by the request");
+    }
+
+    const int64_t text_len = text_states.size(1);
+    auto pack = MinimaxH3Pack::build(cfg, text_tags, text_len, geo.lat_t, geo.lat_h,
+                                     geo.lat_w, geo.audio_t, kf, geo.frames, device_);
+    auto rope = minimax_h3_rope(pack.position_ids, dit->rope_inv_freq, device_, dtype_);
+
+    // ONE DENOISE AT A TIME PER CARD. See ltx_pipeline.cpp: two lanes feeding one
+    // shared module concurrently corrupted output even with bit-identical weights
+    // and activations, and the guard's CUDA-event fence is what makes the lock
+    // mean what it looks like it means.
+    const SharedModuleGuard _lk(dit_mu_, device_, SharedModuleGuard::Mode::Exclusive);
+    record_module_stream(*dit, device_);
+
+    auto text = dit->refine_text(text_states[0].to(dtype_));
+
+    const std::int64_t seed = req.seed;
+    auto x_v = h3_randn({1, cfg.latents_dim, geo.lat_t, geo.lat_h, geo.lat_w},
+                        seed, device_);
+    // The audio stream needs its OWN noise: sharing the video generator would
+    // correlate the two modalities' initial states.
+    auto x_a = h3_randn({1, cfg.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t},
+                        seed + 1, device_);
+
+    const double shift_v = req.flow_shift > 0.0f ? static_cast<double>(req.flow_shift)
+                                                 : MinimaxH3Geom::kSigmaShiftVideo;
+    const double shift_a = MinimaxH3Geom::kSigmaShiftAudio;
+    const auto sig = h3_sigmas(std::max(1, req.steps), shift_v);
+
+    for (std::size_t i = 0; i + 1 < sig.size(); ++i) {
+        auto [v_v, v_a] = dit->forward(x_v, x_a, cond_rows, text, pack, rope,
+                                       sig[i], shift_v, shift_a);
+        const double dt = sig[i + 1] - sig[i];
+        x_v = x_v + v_v * dt;
+        x_a = x_a + v_a * dt;
+        report_step(static_cast<int>(i) + 1, static_cast<int>(sig.size()) - 1);
+    }
+    return {x_v, x_a};
+}
+
+torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
+                                                  const Geometry& geo,
+                                                  const torch::Tensor& latent) {
+    torch::NoGradGuard ng;
+    set_stage_model(h3_video_vae_path().filename().string());
+    const std::size_t act = static_cast<std::size_t>(geo.width) *
+                            static_cast<std::size_t>(geo.height) *
+                            static_cast<std::size_t>(geo.frames) * 12ull;
+    auto& vae = load_vvae(act);
+    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+        h3_active({vvae_token_}));
+    const SharedModuleGuard _lk(vvae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
+    record_module_stream(*vae, device_);
+
+    auto pix = vae->decode(latent.to(device_));          // [1,3,T,H,W] in [-1,1]
+    // NVENC wants [T,3,H,W] in [0,1] and takes it straight off the GPU.
+    auto clip = pix.squeeze(0).permute({1, 0, 2, 3}).add_(1.0f).mul_(0.5f).clamp_(0.f, 1.f);
+    if (clip.size(0) > geo.frames) clip = clip.narrow(0, 0, geo.frames);
+    return clip.contiguous();
+}
+
+torch::Tensor MinimaxH3Pipeline::stage_audio_decode(const GenerateParams&,
+                                                    const Geometry&,
+                                                    const torch::Tensor& latent) {
+    torch::NoGradGuard ng;
+    set_stage_model(h3_audio_vae_path().filename().string());
+    auto& vae = load_avae();
+    const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
+        h3_active({avae_token_}));
+    const SharedModuleGuard _lk(avae_mu_, device_, SharedModuleGuard::Mode::Exclusive);
+    record_module_stream(*vae, device_);
+    return vae->decode(latent.to(device_)).squeeze(0);   // [2, L] fp32
+}
+
+std::vector<std::uint8_t>
+MinimaxH3Pipeline::stage_encode_video(const GenerateParams& req, const Geometry& geo,
+                                      const torch::Tensor& clip,
+                                      const torch::Tensor& waveform) {
+    VideoEncodeParams p;
+    p.width   = geo.width;
+    p.height  = geo.height;
+    p.fps_num = geo.fps;
+    p.fps_den = 1;
+    p.cq      = req.video_cq;
+    // NVENC, straight off the GPU: the clip is submitted in chunks from VRAM so
+    // no raw frame ever crosses PCIe. Only the compressed bitstream comes back.
+    return encode_video_h264_with_audio(clip, waveform,
+                                        static_cast<int>(MinimaxH3AudioVaeConfig{}.sample_rate),
+                                        p);
+}
+
+}  // namespace foxburrow

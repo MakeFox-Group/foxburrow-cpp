@@ -77,6 +77,19 @@ public:
         decompose(const Job& job, const StageDecomposerCtx& ctx) override;
 };
 
+// MiniMax-H3 fl2va. Six stages. The two decodes are SIBLINGS, not a chain:
+// video and audio come out of one sampler but go through different models, so on
+// a multi-lane card they genuinely overlap.
+//   h3_text_encode ─┐
+//   h3_image_encode ┴─> h3_dit_sample ─┬─> h3_vae_decode ──┐
+//                                      └─> h3_audio_decode ┴─> h3_encode_video
+class MinimaxH3StageDecomposer : public StageDecomposer {
+public:
+    ModelFamily family() const override { return ModelFamily::MinimaxH3; }
+    std::vector<std::shared_ptr<Stage>>
+        decompose(const Job& job, const StageDecomposerCtx& ctx) override;
+};
+
 void register_all_stage_decomposers();
 
 // Release the per-job SDXL base context (CPU latents + hires host RGB)

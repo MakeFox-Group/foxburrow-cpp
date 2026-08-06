@@ -24,6 +24,7 @@
 #include "foxburrow/gemma3_encoder.hpp"
 #include "foxburrow/ltx_text.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
+#include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
 #include "foxburrow/dispatcher.hpp"
@@ -307,6 +308,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> anima_dirs;
     std::vector<std::string> wan_dirs;
     std::vector<std::string> ltx_dirs;
+    std::vector<std::string> h3_dirs;
     std::string t5_tokenizer_dir;
     std::string umt5_tokenizer_dir;
     std::vector<std::string> upscalers_dirs;
@@ -366,6 +368,7 @@ int main(int argc, char** argv) {
         else if (a == "--anima-dir")       anima_dirs.push_back(need("--anima-dir"));
         else if (a == "--wan-dir")         wan_dirs.push_back(need("--wan-dir"));
         else if (a == "--ltx-dir")         ltx_dirs.push_back(need("--ltx-dir"));
+        else if (a == "--h3-dir")          h3_dirs.push_back(need("--h3-dir"));
         else if (a == "--upscalers-dir")   upscalers_dirs.push_back(need("--upscalers-dir"));
         else if (a == "--taggers-dir")     taggers_dirs.push_back(need("--taggers-dir"));
         else if (a == "--bgremovers-dir")  bgremovers_dirs.push_back(need("--bgremovers-dir"));
@@ -462,6 +465,8 @@ int main(int argc, char** argv) {
         if (!ini.dirs.ltx.empty())       { ltx_dirs.push_back(ini.dirs.ltx.string());
                                            foxburrow::set_ltx_dir(ini.dirs.ltx); }
         foxburrow::ltx_set_cuda_graph(ini.ltx.cuda_graph);
+        if (!ini.dirs.h3.empty())        { h3_dirs.push_back(ini.dirs.h3.string());
+                                           foxburrow::set_h3_dir(ini.dirs.h3); }
         if (!ini.dirs.upscalers.empty())   upscalers_dirs.push_back(ini.dirs.upscalers.string());
         if (!ini.dirs.taggers.empty())     taggers_dirs.push_back(ini.dirs.taggers.string());
         if (!ini.dirs.bgremovers.empty())  bgremovers_dirs.push_back(ini.dirs.bgremovers.string());
@@ -695,6 +700,7 @@ int main(int argc, char** argv) {
     for (const auto& d : anima_dirs)     cfg.anima_dirs.emplace_back(d);
     for (const auto& d : wan_dirs)       cfg.wan_dirs.emplace_back(d);
     for (const auto& d : ltx_dirs)       cfg.ltx_dirs.emplace_back(d);
+    for (const auto& d : h3_dirs)        cfg.h3_dirs.emplace_back(d);
     for (const auto& d : upscalers_dirs) cfg.upscaler_dirs.emplace_back(d);
     for (const auto& d : taggers_dirs)   cfg.tagger_dirs.emplace_back(d);
     for (const auto& d : bgremovers_dirs) cfg.bgremover_dirs.emplace_back(d);

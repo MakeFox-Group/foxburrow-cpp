@@ -134,6 +134,21 @@ endif()
 get_filename_component(NVSHMEM_LIB_DIR "${NVSHMEM_HOST_LIBRARY}" DIRECTORY)
 message(STATUS "NVSHMEM: ${NVSHMEM_HOST_LIBRARY}")
 
+# fdk-aac — the AAC-LC encoder for video soundtracks (MiniMax-H3 generates audio
+# jointly with video, so its MP4s need a real audio track). Runtime library only;
+# the header comes from fdk-aac-free-devel.
+find_library(FDK_AAC_LIBRARY NAMES fdk-aac)
+if(NOT FDK_AAC_LIBRARY)
+    message(FATAL_ERROR
+        "libfdk-aac not found. Install: sudo dnf install fdk-aac-free fdk-aac-free-devel")
+endif()
+find_path(FDK_AAC_INCLUDE_DIR fdk-aac/aacenc_lib.h)
+if(NOT FDK_AAC_INCLUDE_DIR)
+    message(FATAL_ERROR
+        "fdk-aac headers not found. Install: sudo dnf install fdk-aac-free-devel")
+endif()
+message(STATUS "fdk-aac: ${FDK_AAC_LIBRARY}")
+
 find_package(Boost REQUIRED COMPONENTS system)
 find_package(spdlog REQUIRED)
 find_package(nlohmann_json REQUIRED)
@@ -280,6 +295,7 @@ add_library(foxburrow_core STATIC
     src/minimax_h3_vae.cpp
     src/minimax_h3_audio_vae.cpp
     src/minimax_h3_text.cpp
+    src/minimax_h3_pipeline.cpp
     src/ltx_pipeline.cpp
     src/shared_module_guard.cpp
     src/nvfp4.cpp
@@ -294,7 +310,7 @@ target_include_directories(foxburrow_core PUBLIC include)
 # SYSTEM suppresses -Wall/-Wextra diagnostics we cannot fix without diverging from
 # upstream (e.g. stb_image.h's unused `invalid_chunk`), so OUR warnings stay at zero
 # and are never drowned out by vendored noise.
-target_include_directories(foxburrow_core SYSTEM PRIVATE third_party)
+target_include_directories(foxburrow_core SYSTEM PRIVATE third_party ${FDK_AAC_INCLUDE_DIR})
 target_link_libraries(foxburrow_core PUBLIC
     ${TORCH_LIBRARIES}
     ${TORCH_CUPTI_LIBRARY}
@@ -303,6 +319,7 @@ target_link_libraries(foxburrow_core PUBLIC
     nlohmann_json::nlohmann_json
     OpenSSL::Crypto
     PNG::PNG
+    ${FDK_AAC_LIBRARY}
     spdlog::spdlog_header_only
     # NVML — thermal/power throttle probe. Linked dynamically because
     # libnvidia-ml.so ships with the driver, not CUDA. Optional via

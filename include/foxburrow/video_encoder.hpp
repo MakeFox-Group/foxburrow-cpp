@@ -42,6 +42,15 @@ struct VideoEncodeParams {
 std::vector<std::uint8_t> encode_video_h264(const torch::Tensor& frames,
                                             const VideoEncodeParams& p);
 
+// As above, with a soundtrack muxed in as an AAC-LC track. Submits the clip to
+// NVENC in chunks straight from VRAM, so no raw frame crosses PCIe — only the
+// compressed bitstream comes back. `waveform` is [C, L] float in [-1, 1]; an
+// undefined or empty tensor yields a plain video-only MP4.
+std::vector<std::uint8_t> encode_video_h264_with_audio(const torch::Tensor& frames,
+                                                       const torch::Tensor& waveform,
+                                                       int sample_rate,
+                                                       const VideoEncodeParams& p);
+
 // Streaming variant of the above: open one NVENC session, push frames into it as
 // they are produced, and get the finished MP4 back at the end.
 //
@@ -93,6 +102,16 @@ public:
 
     // Frames handed to submit() so far.
     std::int64_t frames_submitted() const noexcept;
+
+    // Attach a soundtrack. `waveform` is [C, L] float in [-1, 1] (or [L] mono).
+    // Must be called before finish(); the samples are AAC-LC encoded and muxed
+    // as a second track there, because the audio track cannot be added to the
+    // MP4 until the encoder has produced its AudioSpecificConfig.
+    //
+    // This is the one CPU-side codec in this file. There is no NVENC equivalent
+    // for audio, and the cost is bounded: a 5-second stereo clip is ~320 KiB of
+    // PCM. The VIDEO still never leaves VRAM until it is already H.264.
+    void set_audio(const torch::Tensor& waveform, int sample_rate);
 
 private:
     struct Impl;

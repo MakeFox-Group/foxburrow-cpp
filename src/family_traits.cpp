@@ -2,6 +2,7 @@
 
 #include "foxburrow/cost_model.hpp"
 #include "foxburrow/ltx_pipeline.hpp"   // ltx_measured_keep_bytes: real shapes, not constants
+#include "foxburrow/minimax_h3_pipeline.hpp"   // h3_measured_keep_bytes
 
 #include <algorithm>
 #include <stdexcept>
@@ -116,6 +117,32 @@ void register_builtin_families(FamilyRegistry& r) {
                                            + vram_coeff::kLtxTaeBytes;
             if (gc.vram_bytes == 0 || resident_set <= gc.vram_bytes) return resident_set;
             return gemma + vram_coeff::kLtxDitBytes;
+        }});
+
+    // ---- MiniMax-H3 ------------------------------------------------------
+    // The DiT dominates and does NOT stream; the TEXT ENCODER does, which is the
+    // inversion of LTX. So the keep estimate counts the text encoder's resident
+    // WINDOW (~4.2 GiB) rather than its 15.7 GiB file — and counts the DiT at
+    // its packed size only where there are fp4 tensor cores, because
+    // dequantising fp4 makes it four times bigger, not smaller.
+    r.register_family({
+        ModelFamily::MinimaxH3, "h3_dit_sample", {"h3"},
+        {S::H3Text, S::H3Dit, S::H3VideoVae, S::H3AudioVae},
+        [](const GpuClass& gc) {
+            // MEASURED FIRST, from the installed files' real tensor shapes —
+            // hand-written constants for an NVFP4 checkpoint are wrong by 3-4x
+            // in whichever direction the author last guessed.
+            if (const std::size_t measured =
+                    h3_measured_keep_bytes(gc.fp4_tensorcores);
+                measured > 0) {
+                return measured;
+            }
+            const std::size_t dit = gc.fp4_tensorcores
+                ? vram_coeff::kH3DitBytesNvfp4
+                : vram_coeff::kH3DitBytesDequant;
+            return dit + vram_coeff::kH3TextResidentBytes
+                       + vram_coeff::kH3VideoVaeBytes
+                       + vram_coeff::kH3AudioVaeBytes;
         }});
 
     // ---- Wan -------------------------------------------------------------

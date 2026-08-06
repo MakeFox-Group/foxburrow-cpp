@@ -118,6 +118,11 @@ enum class ModelKind {
     LtxTAE,            // TAEHV tiny video autoencoder (128 latent ch, encoder.N/decoder.N)
     LtxTextEncoder,    // Gemma 3 12B (48 layers, hidden 3840, embedded spiece_model)
     LtxTextProjection, // 49-state aggregation -> 4096 (text_embedding_projection.*)
+    // MiniMax-H3 fl2va split files.
+    H3DiT,             // packed audio+video DiT (final_layer.audio_out.*)
+    H3TextEncoder,     // Qwen3-VL-32B truncated to 50 layers (visual.deepstack_merger_list.*)
+    H3VideoVAE,        // 3D CNN encoder + ViT3D decoder (decoder.register_tokens)
+    H3AudioVAE,        // BigVGAN 32 kHz stereo vocoder (SnakeBeta alpha/beta)
 };
 
 // Map a ModelKind to its top-level family.
@@ -141,6 +146,10 @@ inline ModelFamily family_of(ModelKind k) {
         case ModelKind::LtxTAE:
         case ModelKind::LtxTextEncoder:
         case ModelKind::LtxTextProjection: return ModelFamily::LTX;
+        case ModelKind::H3DiT:
+        case ModelKind::H3TextEncoder:
+        case ModelKind::H3VideoVAE:
+        case ModelKind::H3AudioVAE:        return ModelFamily::MinimaxH3;
         case ModelKind::LoRA:
         case ModelKind::Unknown:
         default:                            return ModelFamily::Unknown;
@@ -238,6 +247,9 @@ public:
         // and umT5-XXL — auto-classified by header inspection.
         std::vector<std::filesystem::path> wan_dirs;
         std::vector<std::filesystem::path> ltx_dirs;
+        // MiniMax-H3. Scanned RECURSIVELY like the others, which matters here:
+        // the four files live in text_encoders/ and vae/ subdirectories.
+        std::vector<std::filesystem::path> h3_dirs;
         // Number of background hasher threads. CPU-bound (~500 MB/s per core).
         int hasher_threads = 4;
     };

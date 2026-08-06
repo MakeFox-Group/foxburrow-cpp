@@ -136,6 +136,17 @@ model_groups_for(const ModelRegistry& registry) {
     for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::LtxTAE)) {
         out["ltx_components"].insert(e.name);
     }
+    // MiniMax-H3 components. Same DiT-first rule as LTX: the bot takes the first
+    // element of a sorted set as the checkpoint to request, so the DiT gets its
+    // own key or a text-encoder name would win the sort.
+    for (const auto& e : registry.list_checkpoints_of_kind(ModelKind::H3DiT)) {
+        out["h3_components"].insert(e.name);
+        out["h3_checkpoints"].insert(e.name);
+    }
+    for (auto k : {ModelKind::H3TextEncoder, ModelKind::H3VideoVAE, ModelKind::H3AudioVAE}) {
+        for (const auto& e : registry.list_checkpoints_of_kind(k))
+            out["h3_components"].insert(e.name);
+    }
     // LoRAs come from list_loras_of_arch, NOT list_checkpoints_of_kind: the
     // latter walks ckpt_by_lname_, and a LoRA is never in that map (scan_directory
     // routes kind==LoRA to lora_by_lname_, and process_entry erases the checkpoint
@@ -230,7 +241,7 @@ bool gpu_allows_op(const GpuConfig& g, const std::string& op_tag) {
     // ordering safe by construction rather than by that coincidence.
     if (!g.capabilities_derived.empty()) {
         for (const char* fam : {"sdxl_", "sd15_", "zimage_", "flux2_",
-                                "anima_", "wan_", "ltx_"}) {
+                                "anima_", "wan_", "ltx_", "h3_"}) {
             const std::size_t n = std::char_traits<char>::length(fam);
             if (op_tag.size() > n && op_tag.compare(0, n, fam) == 0) {
                 if (!gpu_has_capability(g, std::string(fam, n - 1))) return false;
@@ -377,6 +388,13 @@ void compute_derived_caps(GpuConfig& g) {
     if (allows({"clip_l_encode", "unet_sample", "vae_decode", "video_encode"})) {
         g.capabilities_derived.insert("ltx");
     }
+    // MiniMax-H3. Needs vae_encode as well as the LTX leaf set: fl2va conditions
+    // on PIXEL keyframes, so a card that cannot run the encoder cannot run this
+    // family at all — unlike LTX, which is text-to-video here.
+    if (allows({"clip_l_encode", "unet_sample", "vae_encode", "vae_decode",
+                "video_encode"})) {
+        g.capabilities_derived.insert("h3");
+    }
     // SD15 is a documented PLACEHOLDER — no SD15Pipeline ships (the dispatcher pipeline factory has only
     // SDXL/ZImage/Flux2; model.hpp: SD15 "not hosted on burrows today"). Deriving the sd15 cap from the
     // op-set advertised a family the daemon can't run, so the bot routed SD15 jobs (e.g. EasyFluffV11.2)
@@ -422,7 +440,7 @@ const std::set<std::string>& known_capabilities() {
         "zimage", "zimage_hires",
         "flux2", "flux2_hires",
         "anima", "anima_hires",
-        "wan", "ltx",
+        "wan", "ltx", "h3",
         "upscale", "tag", "tags", "bgremove", "vlm",
     };
     return caps;
@@ -431,7 +449,7 @@ const std::set<std::string>& known_capabilities() {
 const std::set<std::string>& main_lane_generate_families() {
     // Keep in sync with the hires-cleanup family list in finalize_gpu_capabilities.
     static const std::set<std::string> fams = {
-        "sdxl", "sd15", "zimage", "flux2", "anima", "wan", "ltx",
+        "sdxl", "sd15", "zimage", "flux2", "anima", "wan", "ltx", "h3",
     };
     return fams;
 }
@@ -754,6 +772,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         if (auto it = s->find("anima");       it != s->end()) c.dirs.anima       = it->second;
         if (auto it = s->find("wan");         it != s->end()) c.dirs.wan         = it->second;
         if (auto it = s->find("ltx");         it != s->end()) c.dirs.ltx         = it->second;
+        if (auto it = s->find("h3");          it != s->end()) c.dirs.h3          = it->second;
         if (auto it = s->find("upscalers");   it != s->end()) c.dirs.upscalers   = it->second;
         if (auto it = s->find("taggers");     it != s->end()) c.dirs.taggers     = it->second;
         if (auto it = s->find("bgremovers");  it != s->end()) c.dirs.bgremovers  = it->second;

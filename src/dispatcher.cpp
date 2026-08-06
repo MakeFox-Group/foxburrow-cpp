@@ -36,6 +36,7 @@
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/wan_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
+#include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/t5_tokenizer.hpp"
 
 #include <c10/cuda/CUDAGuard.h>
@@ -142,6 +143,7 @@ Dispatcher::Dispatcher(Config config) : config_(std::move(config)) {
     rcfg.anima_dirs      = config_.anima_dirs;
     rcfg.wan_dirs        = config_.wan_dirs;
     rcfg.ltx_dirs        = config_.ltx_dirs;
+    rcfg.h3_dirs         = config_.h3_dirs;
     rcfg.hasher_threads  = config_.hasher_threads;
     registry_ = std::make_unique<ModelRegistry>(std::move(rcfg));
     registry_->start();
@@ -1200,6 +1202,14 @@ Pipeline* ensure_pipeline(WorkerT* w,
                 p = std::make_unique<WanPipeline>(w->device, c10::kBFloat16, *umt5_tok);
                 break;
             }
+            case ModelFamily::MinimaxH3: {
+                // Same resident-one-at-a-time story as LTX, inverted: here the
+                // TEXT ENCODER streams (25B params would be ~50 GiB dequantised)
+                // and the DiT stays packed and resident. Two autoencoders, and
+                // the audio one is small enough to keep alongside the video one.
+                p = std::make_unique<MinimaxH3Pipeline>(w->device, c10::kBFloat16);
+                break;
+            }
             case ModelFamily::LTX: {
                 // Same resident-load-one-at-a-time story as Wan, tighter: Gemma
                 // (10.9 GiB), the connector (1.9) and the DiT (13.9) do NOT
@@ -1671,6 +1681,7 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
       : (family == ModelFamily::Anima)  ? "anima"
       : (family == ModelFamily::Wan)    ? "wan"
       : (family == ModelFamily::LTX)    ? "ltx"
+      : (family == ModelFamily::MinimaxH3) ? "h3"
       : "sdxl";
     {
         std::vector<std::pair<std::shared_ptr<SafetensorsFile>, float>> loras_resolved;
@@ -1751,6 +1762,14 @@ Pipeline* Dispatcher::prepare_pipeline_for_generate(int worker_index,
         if (!te_e)  throw std::runtime_error("Wan: no umT5-XXL text encoder in registry");
         bundle.vae          = SafetensorsFile::open(vae_e->path);
         bundle.text_encoder = SafetensorsFile::open(te_e->path);
+    } else if (family == ModelFamily::MinimaxH3) {
+        // ALL FOUR H3 weight files out of the shared checkpoint cache. Opening
+        // any of them per job puts a cold disk read on the critical path, and
+        // the set is ~34 GiB — the video VAE alone is 5.2.
+        bundle.primary      = SafetensorsFile::open(entry->path);
+        bundle.text_encoder = SafetensorsFile::open(foxburrow::h3_text_path());
+        bundle.vae          = SafetensorsFile::open(foxburrow::h3_video_vae_path());
+        bundle.audio_vae    = SafetensorsFile::open(foxburrow::h3_audio_vae_path());
     } else if (family == ModelFamily::LTX) {
         // ALL FOUR LTX weight files, out of LTX's OWN pool.
         //

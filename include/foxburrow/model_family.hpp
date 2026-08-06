@@ -18,6 +18,7 @@ enum class ModelFamily {
     Anima,        // NVIDIA Cosmos-Predict2-2B DiT + llm_adapter + Qwen3-0.6B + Qwen-Image VAE
     Wan,          // Wan 2.2 TI2V-5B video: umT5-XXL + Wan DiT + Wan 2.2 3D VAE + NVENC
     LTX,          // LTX-2.3 22B video: Gemma 3 12B + connector + LTX DiT + TAEHV + NVENC
+    MinimaxH3,    // MiniMax-H3 fl2va: Qwen3-VL-32B + packed audio+video DiT + two VAEs
 };
 
 inline std::string_view family_to_string(ModelFamily f) {
@@ -29,6 +30,7 @@ inline std::string_view family_to_string(ModelFamily f) {
         case ModelFamily::Anima:  return "anima";
         case ModelFamily::Wan:    return "wan";
         case ModelFamily::LTX:    return "ltx";
+        case ModelFamily::MinimaxH3: return "h3";
         case ModelFamily::Unknown:
         default:                  return "unknown";
     }
@@ -42,6 +44,7 @@ inline ModelFamily family_from_string(std::string_view s) {
     if (s == "anima")  return ModelFamily::Anima;
     if (s == "wan")    return ModelFamily::Wan;
     if (s == "ltx")    return ModelFamily::LTX;
+    if (s == "h3")     return ModelFamily::MinimaxH3;
     return ModelFamily::Unknown;
 }
 

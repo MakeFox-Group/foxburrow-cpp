@@ -75,6 +75,13 @@ enum class ModelSubkind : std::uint8_t {
     LtxConnector   = 54,
     LtxDit         = 55,
     LtxTae         = 56,
+    // MiniMax-H3 fl2va. Four independently-evictable components: the text
+    // encoder streams, the DiT is 11.9 GiB packed, and there are TWO
+    // autoencoders because video and audio are generated jointly.
+    H3Text         = 57,
+    H3Dit          = 58,
+    H3VideoVae     = 59,
+    H3AudioVae     = 63,
     // Auxiliary
     Upscaler       = 60,    // RealESRGAN-family
     Tagger         = 61,    // PILOT2 / JTP-3

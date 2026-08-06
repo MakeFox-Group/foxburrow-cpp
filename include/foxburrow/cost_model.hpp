@@ -218,6 +218,28 @@ inline constexpr std::size_t kLtxDitResidentBytes = 10240ull * 1024 * 1024;
 // The FULL CausalVideoAutoencoder decoder, not the 23 MB TAE. Measured
 // 7.04 GiB peak decoding 25 frames at 1280x704.
 inline constexpr std::size_t kLtxTaeBytes         = 1440ull * 1024 * 1024;   // registry-measured 1395.4 MiB
+
+// ---- MiniMax-H3 -----------------------------------------------------------
+// The text encoder is 15.7 GiB packed on disk and would be ~50 GiB dequantised,
+// but its 50 decoder layers STREAM: what stays resident is the int8 embedding
+// table (~0.8 GiB), the 27-block vision tower (~0.9 GiB) and the two-layer
+// prefetch window (~2 GiB of dequantised bf16). Declaring the file size here
+// would make every H3 DAG cold_infeasible on the very cards that can run it;
+// declaring the dequantised size would refuse every card in the fleet.
+inline constexpr std::size_t kH3TextResidentBytes = 4200ull * 1024 * 1024;
+// Sampler activations at the reference 1344x768x124 shape. The pack is one
+// sequence of ~text + 2*audio_t + video_tokens rows at 5376 wide, and attention
+// over it is what dominates — not the weights.
+inline constexpr std::size_t kH3DitActBytes       = 3600ull * 1024 * 1024;
+// The ViT decoder's working set per temporal chunk, plus the pixel clip. Scaled
+// per-pixel at the call site; this is the floor.
+inline constexpr std::size_t kH3VideoVaeBytes     = 5300ull * 1024 * 1024;
+inline constexpr std::size_t kH3AudioVaeBytes     = 700ull  * 1024 * 1024;
+// The DiT stays PACKED at ~4 bits only where there are fp4 tensor cores.
+// Elsewhere it must dequantise on load, which COSTS VRAM rather than saving it —
+// the same trap as LTX's Gemma, in the same dangerous direction.
+inline constexpr std::size_t kH3DitBytesNvfp4     = 12200ull * 1024 * 1024;
+inline constexpr std::size_t kH3DitBytesDequant   = 48800ull * 1024 * 1024;
 // Per OUTPUT pixel (frames x H x W) for the video decode. Calibrated against
 // behaviour, not against the two older comments in this file and in
 // ltx_pipeline.cpp, which claim 335 B/px (7.04 GiB at 25x1280x704) and

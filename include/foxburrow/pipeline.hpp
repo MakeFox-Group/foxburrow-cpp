@@ -145,6 +145,12 @@ struct GenerateParams {
     // denoising_strength = 1.0  → equivalent to t2i (full noise)
     // Typical values 0.3–0.75. Default mirrors A1111.
     std::vector<std::uint8_t> init_image;
+    // LAST-frame keyframe. MiniMax-H3's fl2va accepts a first AND a last frame,
+    // and they are not interchangeable: the first anchors the canvas geometry
+    // (plain stretch) while the last follows it (aspect-preserving crop). Empty
+    // on every other family and on first-frame-only fl2va, which is the common
+    // case — the model treats a lone first frame as a complete conditioning.
+    std::vector<std::uint8_t> end_image;
     float                     denoising_strength = 0.75f;
 
     // ---- Inpainting (SDXL only, requires init_image too) ----
@@ -358,6 +364,10 @@ public:
         // opening any of them per job costs a cold disk read on the critical
         // path (the video VAE alone measured 10.8s of a 64s job).
         std::shared_ptr<SafetensorsFile>        text_projection;
+        // MiniMax-H3 only: the audio autoencoder. It gets its own slot rather
+        // than sharing `vae` because H3 has TWO autoencoders and they are
+        // separately evictable components with different sizes and lifetimes.
+        std::shared_ptr<SafetensorsFile>        audio_vae;
         std::shared_ptr<const SDXLCheckpoint>   sdxl_ckpt;     // SDXL only; const is load-bearing
         // GPU-RESIDENT bake (bake_backend=gpu): the LoRA stack (+ canonical sig) to merge W+=Δ straight
         // into the resident device UNet in get_unet, on the denoise card — no host bag, no D2H/H2D

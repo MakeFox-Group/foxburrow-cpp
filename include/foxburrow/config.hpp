@@ -83,6 +83,10 @@ struct DirsConfig {
     // text projection and the TAE. Four files rather than a bundle because the
     // Pipeline::Bundle struct carries only three handles.
     std::filesystem::path ltx;
+    // MiniMax-H3: one directory holding the DiT, the Qwen3-VL text encoder, the
+    // video and audio VAEs, and the tokenizer. Laid out as the upstream repo
+    // ships it (text_encoders/, vae/, tokenizer/) so a fresh download drops in.
+    std::filesystem::path h3;
     std::filesystem::path upscalers;
     std::filesystem::path taggers;
     std::filesystem::path bgremovers;

@@ -54,6 +54,7 @@
 // nothing below should reuse those names.
 #define MINIMP4_IMPLEMENTATION
 #include "minimp4.h"
+#include <fdk-aac/aacenc_lib.h>
 #include "nvEncodeAPI.h"
 
 namespace foxburrow {
@@ -577,6 +578,42 @@ public:
         }
     }
 
+    // Add an AAC-LC audio track alongside the video one.
+    //
+    // `dsi` is the AudioSpecificConfig the encoder hands back — 2 bytes for
+    // plain AAC-LC. It is NOT optional decoration: without it a player has no
+    // sample rate or channel configuration and the track is silent or refused.
+    //
+    // The timescale is the SAMPLE RATE, so a sample's duration is its frame
+    // length in samples (1024 for AAC-LC) rather than anything in 90 kHz units.
+    // Mixing the video track's 90 kHz clock in here drifts audio against video
+    // by a factor of ~2.8 at 32 kHz.
+    void add_audio_aac(int sample_rate, int channels, const std::uint8_t* dsi,
+                       int dsi_bytes) {
+        MP4E_track_t t{};
+        t.object_type_indication = MP4_OBJECT_TYPE_AUDIO_ISO_IEC_14496_3;
+        t.track_media_kind       = e_audio;
+        t.language[0] = 'u'; t.language[1] = 'n'; t.language[2] = 'd';
+        t.time_scale             = static_cast<unsigned>(sample_rate);
+        t.u.a.channelcount       = static_cast<unsigned>(channels);
+        audio_track_ = MP4E_add_track(mux_, &t);
+        if (audio_track_ < 0)
+            throw std::runtime_error("video_encoder: MP4E_add_track(audio) failed");
+        if (MP4E_set_dsi(mux_, audio_track_, dsi, dsi_bytes) != MP4E_STATUS_OK)
+            throw std::runtime_error("video_encoder: MP4E_set_dsi(audio) failed");
+    }
+
+    void write_audio(const std::uint8_t* data, int len, unsigned duration_samples) {
+        if (audio_track_ < 0) return;
+        const int rc = MP4E_put_sample(mux_, audio_track_, data, len, duration_samples,
+                                       MP4E_SAMPLE_RANDOM_ACCESS);
+        if (rc != MP4E_STATUS_OK)
+            throw std::runtime_error("video_encoder: MP4E_put_sample(audio) failed (" +
+                                     std::to_string(rc) + ")");
+    }
+
+    bool has_audio() const { return audio_track_ >= 0; }
+
     std::vector<std::uint8_t> finish() {
         mp4_h26x_write_close(&writer_);
         writer_open_ = false;
@@ -593,6 +630,7 @@ private:
     MP4E_mux_t* mux_ = nullptr;
     mp4_h26x_writer_t writer_{};
     bool writer_open_ = false;
+    int  audio_track_ = -1;
 };
 
 // --- faststart -------------------------------------------------------------
@@ -840,6 +878,14 @@ struct VideoEncoderSession::Impl {
     std::unique_ptr<RegisteredResource> registered;
     std::vector<BitstreamBuffer> bitstreams;
     std::unique_ptr<Muxer> muxer;
+    // Interleaved int16 PCM waiting to be AAC-encoded at finish(). Held rather
+    // than encoded on arrival because the audio track cannot be added to the
+    // muxer until its AudioSpecificConfig exists, and that comes out of the
+    // encoder's own initialisation.
+    std::vector<std::int16_t> audio_pcm;
+    int audio_rate = 0;
+    int audio_channels = 0;
+    void mux_audio();
 
     std::deque<int> pending;  // bitstream buffer indices submitted but not yet locked
     int next_buffer = 0;
@@ -1226,6 +1272,106 @@ void VideoEncoderSession::Impl::submit(const torch::Tensor& frames) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// AAC-LC audio track (fdk-aac)
+//
+// THE ONLY PART OF THIS FILE THAT RUNS ON THE CPU, and unavoidably so: there is
+// no NVENC-equivalent for audio. The cost is bounded and tiny next to the video
+// path — a 5-second stereo clip is ~320 KiB of PCM and encodes in single-digit
+// milliseconds — whereas the video never leaves VRAM until it is already H.264.
+// ---------------------------------------------------------------------------
+void VideoEncoderSession::Impl::mux_audio() {
+    HANDLE_AACENCODER enc = nullptr;
+    if (aacEncOpen(&enc, 0, static_cast<unsigned>(audio_channels)) != AACENC_OK)
+        throw std::runtime_error("video_encoder: aacEncOpen failed");
+    struct EncGuard {
+        HANDLE_AACENCODER h;
+        ~EncGuard() { if (h) aacEncClose(&h); }
+    } guard{enc};
+
+    auto setp = [&](AACENC_PARAM p, unsigned v) {
+        if (aacEncoder_SetParam(enc, p, v) != AACENC_OK)
+            throw std::runtime_error("video_encoder: aacEncoder_SetParam failed");
+    };
+    setp(AACENC_AOT, 2);                                  // AAC-LC
+    setp(AACENC_SAMPLERATE, static_cast<unsigned>(audio_rate));
+    setp(AACENC_CHANNELMODE, static_cast<unsigned>(audio_channels));   // 1 = mono, 2 = stereo
+    setp(AACENC_CHANNELORDER, 1);                         // WAVE order (L, R)
+    setp(AACENC_BITRATE, static_cast<unsigned>(96000 * audio_channels));
+    // RAW: the samples go into MP4 as-is, with the config carried in the esds
+    // box. An ADTS header per frame here would make every sample start with 7
+    // bytes of garbage as far as the MP4 demuxer is concerned.
+    setp(AACENC_TRANSMUX, 0);
+    setp(AACENC_AFTERBURNER, 1);
+
+    if (aacEncEncode(enc, nullptr, nullptr, nullptr, nullptr) != AACENC_OK)
+        throw std::runtime_error("video_encoder: aacEncEncode(init) failed");
+
+    AACENC_InfoStruct info{};
+    if (aacEncInfo(enc, &info) != AACENC_OK)
+        throw std::runtime_error("video_encoder: aacEncInfo failed");
+
+    muxer->add_audio_aac(audio_rate, audio_channels, info.confBuf,
+                         static_cast<int>(info.confSize));
+
+    const int frame_samples = static_cast<int>(info.frameLength);   // per channel
+    const int chunk = frame_samples * audio_channels;
+    std::vector<std::uint8_t> out(std::max<std::size_t>(1024, info.maxOutBufBytes));
+
+    std::size_t pos = 0;
+    const std::size_t total = audio_pcm.size();
+    // Feed one AAC frame at a time, zero-padding the tail so the last partial
+    // frame is still emitted rather than swallowed by the encoder's lookahead.
+    while (pos < total) {
+        std::vector<std::int16_t> in(static_cast<std::size_t>(chunk), 0);
+        const std::size_t n = std::min<std::size_t>(chunk, total - pos);
+        std::memcpy(in.data(), audio_pcm.data() + pos, n * sizeof(std::int16_t));
+        pos += n;
+
+        void* in_bufs[1] = { in.data() };
+        INT in_ids[1] = { IN_AUDIO_DATA };
+        INT in_sizes[1] = { static_cast<INT>(in.size() * sizeof(std::int16_t)) };
+        INT in_el[1] = { static_cast<INT>(sizeof(std::int16_t)) };
+        AACENC_BufDesc in_desc{1, in_bufs, in_ids, in_sizes, in_el};
+
+        void* out_bufs[1] = { out.data() };
+        INT out_ids[1] = { OUT_BITSTREAM_DATA };
+        INT out_sizes[1] = { static_cast<INT>(out.size()) };
+        INT out_el[1] = { 1 };
+        AACENC_BufDesc out_desc{1, out_bufs, out_ids, out_sizes, out_el};
+
+        AACENC_InArgs in_args{};
+        in_args.numInSamples = static_cast<INT>(in.size());
+        AACENC_OutArgs out_args{};
+
+        const AACENC_ERROR rc = aacEncEncode(enc, &in_desc, &out_desc, &in_args, &out_args);
+        if (rc != AACENC_OK && rc != AACENC_ENCODE_EOF)
+            throw std::runtime_error("video_encoder: aacEncEncode failed (" +
+                                     std::to_string(static_cast<int>(rc)) + ")");
+        if (out_args.numOutBytes > 0)
+            muxer->write_audio(out.data(), out_args.numOutBytes,
+                               static_cast<unsigned>(frame_samples));
+    }
+    // Drain the encoder's internal delay.
+    for (;;) {
+        void* out_bufs[1] = { out.data() };
+        INT out_ids[1] = { OUT_BITSTREAM_DATA };
+        INT out_sizes[1] = { static_cast<INT>(out.size()) };
+        INT out_el[1] = { 1 };
+        AACENC_BufDesc out_desc{1, out_bufs, out_ids, out_sizes, out_el};
+        AACENC_BufDesc in_desc{0, nullptr, nullptr, nullptr, nullptr};
+        AACENC_InArgs in_args{};
+        in_args.numInSamples = -1;      // flush
+        AACENC_OutArgs out_args{};
+        const AACENC_ERROR rc = aacEncEncode(enc, &in_desc, &out_desc, &in_args, &out_args);
+        if (rc == AACENC_ENCODE_EOF || out_args.numOutBytes <= 0) break;
+        if (rc != AACENC_OK)
+            throw std::runtime_error("video_encoder: aacEncEncode(flush) failed");
+        muxer->write_audio(out.data(), out_args.numOutBytes,
+                           static_cast<unsigned>(frame_samples));
+    }
+}
+
 std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
     if (finished) throw std::runtime_error("video_encoder: finish() called twice on the same session");
     if (!encoder || !muxer) throw std::runtime_error("video_encoder: finish() on a torn-down session");
@@ -1238,6 +1384,12 @@ std::vector<std::uint8_t> VideoEncoderSession::Impl::finish() {
 
         send_eos();
         while (!pending.empty()) collect_one();
+
+        // Audio last, on the SAME muxer. minimp4 is in non-sequential mode, so
+        // it records each sample's offset as it goes and writes moov at close —
+        // the two tracks do not have to be interleaved in submission order for
+        // the file to play interleaved.
+        if (!audio_pcm.empty()) mux_audio();
 
         mp4 = muxer->finish();
         finished = true;
@@ -1316,6 +1468,44 @@ std::vector<std::uint8_t> VideoEncoderSession::finish() {
 
 std::int64_t VideoEncoderSession::frames_submitted() const noexcept {
     return impl_ ? impl_->frame_index : 0;
+}
+
+void VideoEncoderSession::set_audio(const torch::Tensor& waveform, int sample_rate) {
+    if (!impl_) throw std::runtime_error("video_encoder: set_audio() on a moved-from session");
+    if (!waveform.defined() || waveform.numel() == 0) return;
+    // [C, L] float in [-1, 1] -> interleaved int16, on the host. The waveform is
+    // ~1 MiB for a 5-second stereo clip, so the D2H is noise next to the video.
+    auto w = waveform.dim() == 1 ? waveform.unsqueeze(0) : waveform;
+    const int64_t C = w.size(0);
+    auto pcm = (w.to(torch::kCPU).to(torch::kFloat32).clamp(-1.0, 1.0) * 32767.0)
+                   .round().to(torch::kInt16)
+                   .transpose(0, 1).contiguous();          // [L, C] interleaved
+    impl_->audio_pcm.assign(pcm.data_ptr<std::int16_t>(),
+                            pcm.data_ptr<std::int16_t>() + pcm.numel());
+    impl_->audio_rate = sample_rate;
+    impl_->audio_channels = static_cast<int>(C);
+}
+
+std::vector<std::uint8_t> encode_video_h264_with_audio(const torch::Tensor& frames,
+                                                       const torch::Tensor& waveform,
+                                                       int sample_rate,
+                                                       const VideoEncodeParams& p) {
+    int layout = kLayoutNHWC;
+    int64_t height = 0, width = 0;
+    inspect_frames(frames, layout, height, width);
+
+    VideoEncodeParams q = p;
+    q.width  = static_cast<int>(width);
+    q.height = static_cast<int>(height);
+
+    VideoEncoderSession enc(q, static_cast<int>(frames.device().index()));
+    // Chunked submission, so the whole clip is never duplicated in VRAM — the
+    // frames are already there and NVENC reads them in place.
+    constexpr int64_t kChunk = 16;
+    for (int64_t i = 0; i < frames.size(0); i += kChunk)
+        enc.submit(frames.narrow(0, i, std::min(kChunk, frames.size(0) - i)));
+    enc.set_audio(waveform, sample_rate);
+    return enc.finish();
 }
 
 // ---------------------------------------------------------------------------

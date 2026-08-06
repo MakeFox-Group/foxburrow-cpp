@@ -205,6 +205,12 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     bool ltx_gemma_spiece  = false;   // the embedded SentencePiece model
     bool ltx_gemma_embed   = false;   // model.embed_tokens.weight [262208, 3840] — Gemma 3 12B
     bool ltx_text_proj     = false;   // text_embedding_projection.video_aggregate_embed.*
+    // MiniMax-H3. Each of the four files has ONE key that no other checkpoint in
+    // the tree carries, which is what makes the classification safe to run early.
+    bool h3_dit_audio_out  = false;   // final_layer.audio_out.weight (packed AV DiT)
+    bool h3_te_deepstack   = false;   // visual.deepstack_merger_list.* (Qwen3-VL)
+    bool h3_vvae_registers = false;   // decoder.register_tokens (ViT3D decoder)
+    bool h3_avae_snake     = false;   // decoder.resblocks.*.activations.*.act.beta
     bool wan_vae_z48         = false;      // bare conv2.weight with 48 out-channels (Wan 2.2 z_dim)
     bool umt5_shared_vocab   = false;      // shared.weight [256384, 4096] — umT5-XXL, unique vocab
     bool wan_lora_keys       = false;      // diffusion_model.blocks.N.{self_attn,cross_attn,ffn}.<bare>.lora_*
@@ -340,6 +346,12 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
         if (k.rfind("model.diffusion_model.video_embeddings_connector.", 0) == 0)
             ltx_dit_connector = true;
         if (k == "spiece_model") ltx_gemma_spiece = true;
+        if (k == "final_layer.audio_out.weight")   h3_dit_audio_out  = true;
+        if (k.rfind("visual.deepstack_merger_list.", 0) == 0) h3_te_deepstack = true;
+        if (k == "decoder.register_tokens")        h3_vvae_registers = true;
+        if (k.rfind("decoder.resblocks.", 0) == 0 &&
+            k.size() > 9 && k.compare(k.size() - 9, 9, ".act.beta") == 0)
+            h3_avae_snake = true;
         // spiece_model ALONE is not enough: umT5-XXL embeds one too, and the LTX
         // branch runs before Wan, so keying on it stole Wan's text encoder and
         // broke every Wan job with "no umT5-XXL text encoder in registry". Pair
@@ -484,6 +496,14 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
         out.kind = ModelKind::Flux2TextEncoder;
         return;
     }
+
+    // ---- MiniMax-H3 classification. Each test keys on a tensor unique to that
+    // file, so ordering against the other families is not load-bearing — but it
+    // sits before LTX because H3's video VAE also has bare decoder.* roots. ----
+    if (h3_dit_audio_out)  { out.kind = ModelKind::H3DiT;         return; }
+    if (h3_te_deepstack)   { out.kind = ModelKind::H3TextEncoder; return; }
+    if (h3_vvae_registers) { out.kind = ModelKind::H3VideoVAE;    return; }
+    if (h3_avae_snake)     { out.kind = ModelKind::H3AudioVAE;    return; }
 
     // ---- LTX-2.3 classification. BEFORE Wan: the LTX text encoder is a Gemma
     // checkpoint that would otherwise fall through to generic sniffing, and the
@@ -674,6 +694,7 @@ void ModelRegistry::start() {
     for (const auto& d : cfg_.anima_dirs)      scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.wan_dirs)        scan_directory(d, ModelKind::Unknown);
     for (const auto& d : cfg_.ltx_dirs)        scan_directory(d, ModelKind::Unknown);
+    for (const auto& d : cfg_.h3_dirs)         scan_directory(d, ModelKind::Unknown);
     auto t1 = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
 
@@ -735,6 +756,7 @@ void ModelRegistry::start() {
         seed(cfg_.anima_dirs);
         seed(cfg_.wan_dirs);
         seed(cfg_.ltx_dirs);
+        seed(cfg_.h3_dirs);
         watch_thread_ = std::thread(&ModelRegistry::watch_loop, this);
     } else {
         spdlog::warn("registry: inotify_init1 failed; live model discovery disabled");
@@ -1078,6 +1100,10 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                         else if (kk->second == "lt_tae") e->kind = ModelKind::LtxTAE;
                         else if (kk->second == "lt_te")  e->kind = ModelKind::LtxTextEncoder;
                         else if (kk->second == "lt_proj") e->kind = ModelKind::LtxTextProjection;
+                        else if (kk->second == "h3_dit")  e->kind = ModelKind::H3DiT;
+                        else if (kk->second == "h3_te")   e->kind = ModelKind::H3TextEncoder;
+                        else if (kk->second == "h3_vvae") e->kind = ModelKind::H3VideoVAE;
+                        else if (kk->second == "h3_avae") e->kind = ModelKind::H3AudioVAE;
                         else if (kk->second == "wn_vae") e->kind = ModelKind::WanVAE;
                         else if (kk->second == "wn_te")  e->kind = ModelKind::WanTextEncoder;
                     }
@@ -1102,7 +1128,8 @@ void ModelRegistry::scan_directory(const std::filesystem::path& dir, ModelKind h
                        e->kind == ModelKind::Flux2DiT ||
                        e->kind == ModelKind::AnimaDiT ||
                        e->kind == ModelKind::WanDiT ||
-                       e->kind == ModelKind::LtxDiT) {
+                       e->kind == ModelKind::LtxDiT ||
+                       e->kind == ModelKind::H3DiT) {
                 // The DiT is the user-visible "checkpoint" for Z-Image / Flux2 / Anima / Wan;
                 // VAE/text_encoder are auto-discovered separately.
                 ckpt_by_lname_[lname] = e;
@@ -1385,6 +1412,10 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         else if (e->kind == ModelKind::LtxTAE)            r.extras["kind"] = "lt_tae";
         else if (e->kind == ModelKind::LtxTextEncoder)    r.extras["kind"] = "lt_te";
         else if (e->kind == ModelKind::LtxTextProjection) r.extras["kind"] = "lt_proj";
+        else if (e->kind == ModelKind::H3DiT)             r.extras["kind"] = "h3_dit";
+        else if (e->kind == ModelKind::H3TextEncoder)     r.extras["kind"] = "h3_te";
+        else if (e->kind == ModelKind::H3VideoVAE)        r.extras["kind"] = "h3_vvae";
+        else if (e->kind == ModelKind::H3AudioVAE)        r.extras["kind"] = "h3_avae";
         if (e->sdxl_v_pred) r.extras["v_pred"] = "1";
         if (e->sdxl_ztsnr)  r.extras["ztsnr"]  = "1";
         if (!e->lora_arch.empty()) r.extras["lora_arch"] = e->lora_arch;
@@ -1435,7 +1466,8 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
             e->kind == ModelKind::Flux2DiT ||
             e->kind == ModelKind::AnimaDiT ||
             e->kind == ModelKind::WanDiT ||
-            e->kind == ModelKind::LtxDiT) {
+            e->kind == ModelKind::LtxDiT ||
+            e->kind == ModelKind::H3DiT) {
             ckpt_by_lname_[lname] = e;
             lora_by_lname_.erase(lname);
         } else if (e->kind == ModelKind::LoRA) {
@@ -1478,6 +1510,10 @@ void ModelRegistry::process_entry(std::shared_ptr<ModelEntry> e) {
         case ModelKind::LtxTAE:            kind_str = "ltx/tae"; break;
         case ModelKind::LtxTextEncoder:    kind_str = "ltx/gemma3-12b"; break;
         case ModelKind::LtxTextProjection: kind_str = "ltx/text-proj"; break;
+        case ModelKind::H3DiT:             kind_str = "h3/dit"; break;
+        case ModelKind::H3TextEncoder:     kind_str = "h3/qwen3vl-32b"; break;
+        case ModelKind::H3VideoVAE:        kind_str = "h3/video-vae"; break;
+        case ModelKind::H3AudioVAE:        kind_str = "h3/audio-vae"; break;
         case ModelKind::LoRA:
             kind_str = e->lora_arch.empty() ? "lora" : "lora/" + e->lora_arch;
             break;

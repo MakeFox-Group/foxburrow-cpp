@@ -15,6 +15,8 @@
 #include "foxburrow/anima_pipeline.hpp"
 #include "foxburrow/wan_pipeline.hpp"
 #include "foxburrow/ltx_pipeline.hpp"
+#include "foxburrow/minimax_h3_pipeline.hpp"
+#include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/wan_vae.hpp"     // WanVAEImpl::predict_decode_bytes (decode cost truth)
 
 #include <spdlog/spdlog.h>
@@ -3030,6 +3032,354 @@ WanStageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
 // Registration
 // ============================================================================
 
+
+// ============================================================================
+// MiniMax-H3 fl2va (video + audio)
+// ============================================================================
+
+namespace {
+
+constexpr int kSlotH3States  = 0;   // h3_text_encode: Qwen3-VL layer-50 states
+constexpr int kSlotH3Tags    = 1;   // h3_text_encode: per-token modality tags
+constexpr int kSlotH3Cond    = 0;   // h3_image_encode: keyframe conditioning rows
+constexpr int kSlotH3Video   = 0;   // h3_dit_sample: video latent
+constexpr int kSlotH3Audio   = 1;   // h3_dit_sample: audio latent
+constexpr int kSlotH3Clip    = 0;   // h3_vae_decode: [T,3,H,W] in [0,1]
+constexpr int kSlotH3Wave    = 0;   // h3_audio_decode: [2,L] fp32
+
+foxburrow::MinimaxH3Pipeline*
+ensure_h3_pipeline_for(Lane& lane, foxburrow::GenerateParams& req)
+{
+    auto* disp = dispatcher_for_generate();
+    if (!disp)
+        throw std::runtime_error("H3 stage: no Dispatcher set "
+                                 "(set_dispatcher_for_generate not called from main)");
+    auto* hp = dynamic_cast<foxburrow::MinimaxH3Pipeline*>(
+        disp->prepare_pipeline_for_generate(lane.index(), req));
+    if (!hp) throw std::runtime_error("H3 stage: prepared pipeline is not a MinimaxH3Pipeline");
+    // STAMP THE LANE, so a streamed component keys its device copy correctly
+    // rather than silently sharing one module across every lane of the card.
+    hp->set_lane_slot(lane.split_slot());
+    return hp;
+}
+
+// Bytes the decoded clip occupies as fp32 RGB.
+std::size_t h3_clip_bytes(const foxburrow::MinimaxH3Pipeline::Geometry& g) {
+    return static_cast<std::size_t>(g.frames) * static_cast<std::size_t>(g.width) *
+           static_cast<std::size_t>(g.height) * 3ull * 4ull;
+}
+
+// Qwen3-VL-32B -> [1, L, 5120] plus the token tags. The 50 decoder layers stream,
+// so what this stage actually holds is the prefetch window, not the file.
+class H3TextEncodeStage : public Stage {
+public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3Text});
+    }
+    H3TextEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m, int consumers)
+        : Stage(jid, std::move(op), sc, std::move(m))
+    {
+        declare_output({kSlotH3States, consumers});
+        declare_output({kSlotH3Tags, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    bool retriable() const override { return true; }
+    std::size_t expected_vram_cost(const Gpu& g) const override {
+        return foxburrow::h3_text_resident_bytes(g.device());
+    }
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_h3_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
+        auto out = pipe->stage_text_encode(req);
+        bus.publish(id(), kSlotH3States, out.states, g.device());
+        bus.publish(id(), kSlotH3Tags,   out.tags,   g.device());
+        set_state(StageState::Done);
+    }
+};
+
+// fl2va ONLY. An INDEPENDENT DAG root: it reads the request's keyframes, not the
+// text context, so it runs in PARALLEL with the 32B text encode — and, being
+// video-VAE-resident (5.2 GiB) rather than encoder-resident, happily on a
+// DIFFERENT card.
+class H3ImageEncodeStage : public Stage {
+public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3VideoVae});
+    }
+    H3ImageEncodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                       int consumers, foxburrow::MinimaxH3Pipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_output({kSlotH3Cond, consumers});
+    }
+    StageRole role() const override { return StageRole::Head; }
+    bool retriable() const override { return true; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // One or two still frames through the encoder: scales with AREA alone,
+        // unlike every other H3 stage, which scale with area x frames.
+        return vram_coeff::kH3VideoVaeBytes
+             + static_cast<std::size_t>(geo_.width) *
+               static_cast<std::size_t>(geo_.height) * 96ull;
+    }
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_h3_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
+        bus.publish(id(), kSlotH3Cond, pipe->stage_image_encode(req, geo_), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::MinimaxH3Pipeline::Geometry geo_;
+};
+
+// The joint denoise — the stage the per-card ceiling is really gating on.
+class H3DitSampleStage : public Stage {
+public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3Dit});
+    }
+    H3DitSampleStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                     OutputRef states, OutputRef tags, std::optional<OutputRef> cond,
+                     int consumers, foxburrow::MinimaxH3Pipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo),
+          has_cond_(cond.has_value())
+    {
+        declare_input(states);
+        declare_input(tags);
+        if (cond) declare_input(*cond);          // input 2, fl2va only
+        declare_output({kSlotH3Video, consumers});
+        declare_output({kSlotH3Audio, consumers});
+    }
+    StageRole role() const override { return StageRole::Denoise; }
+    bool retriable() const override { return true; }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(geo_.video_tokens()) * 1024ull;
+    }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
+    }
+    std::size_t expected_vram_cost(const Gpu& g) const override {
+        // COST WHAT THIS CARD WILL ACTUALLY DO. The DiT stays PACKED at ~4 bits
+        // only where there are fp4 tensor cores; elsewhere it dequantises on
+        // load, which COSTS four times the VRAM rather than saving any.
+        const bool fp4 = foxburrow::nvfp4::has_nvfp4_tensorcores(g.device());
+        const std::size_t weights = fp4 ? vram_coeff::kH3DitBytesNvfp4
+                                        : vram_coeff::kH3DitBytesDequant;
+        // Attention over the packed sequence dominates, and the pack is one
+        // sequence: text + 2*audio_t + video_tokens rows at hidden 5376.
+        const std::size_t rows = static_cast<std::size_t>(geo_.video_tokens())
+                               + static_cast<std::size_t>(geo_.audio_t) * 2ull + 2048ull;
+        return weights + rows * 5376ull * 2ull * 24ull;
+    }
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_h3_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
+        auto states = take_or_cached(bus, 0, g.device());
+        auto tags   = take_or_cached(bus, 1, g.device());
+        auto cond   = has_cond_ ? take_or_cached(bus, 2, g.device()) : torch::Tensor();
+        auto out = pipe->stage_dit_sample(req, geo_, states, tags, cond);
+        bus.publish(id(), kSlotH3Video, out.video, g.device());
+        bus.publish(id(), kSlotH3Audio, out.audio, g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::MinimaxH3Pipeline::Geometry geo_;
+    bool has_cond_ = false;
+};
+
+class H3VaeDecodeStage : public Stage {
+public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3VideoVae});
+    }
+    H3VaeDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                     OutputRef latent, int consumers,
+                     foxburrow::MinimaxH3Pipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_input(latent);
+        declare_output({kSlotH3Clip, consumers});
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    bool retriable() const override { return true; }
+    std::size_t footprint_pixels() const override {
+        return static_cast<std::size_t>(geo_.video_tokens()) * 1024ull;
+    }
+    std::size_t footprint_edge() const override {
+        return static_cast<std::size_t>(std::max({0, geo_.width, geo_.height}));
+    }
+    std::size_t expected_vram_cost(const Gpu& g) const override {
+        // COST WHAT THE STAGE WILL DO, NOT ITS UPPER BOUND. The ViT decoder runs
+        // in overlapping temporal WINDOWS, so its working set is bounded by the
+        // window rather than by the clip; only the output buffer scales with the
+        // whole thing. Declaring the untiled peak here would make it the job's
+        // whole admission cost and serialise a multi-lane card for nothing.
+        const std::size_t window = vram_coeff::kH3VideoVaeBytes
+            + static_cast<std::size_t>(geo_.width) *
+              static_cast<std::size_t>(geo_.height) * 20ull * 6ull;
+        const std::size_t total = window + h3_clip_bytes(geo_);
+        const std::size_t ceiling = g.budget_bytes();
+        if (ceiling == 0 || total <= ceiling) return total;
+        return std::min(total, vram_coeff::kH3VideoVaeBytes + (ceiling / 3) * 2);
+    }
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_h3_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
+        auto latent = take_or_cached(bus, 0, g.device());
+        bus.publish(id(), kSlotH3Clip,
+                    pipe->stage_vae_decode(req, geo_, latent), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::MinimaxH3Pipeline::Geometry geo_;
+};
+
+// The vocoder. A SIBLING of the video decode, not a link in a chain — it reads
+// the sampler's other output and a different model, so nothing orders them.
+class H3AudioDecodeStage : public Stage {
+public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override {
+        return ref_keep_keys(model_ref(), {foxburrow::ModelSubkind::H3AudioVae});
+    }
+    H3AudioDecodeStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                       OutputRef latent, int consumers,
+                       foxburrow::MinimaxH3Pipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_input(latent);
+        declare_output({kSlotH3Wave, consumers});
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    bool retriable() const override { return true; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // BigVGAN upsamples 800x, so the widest intermediate is ~1024 channels
+        // at the latent rate and the final one is 8 channels at 32 kHz. Both are
+        // small; the vocoder's cost is its weights plus a few seconds of audio.
+        const std::size_t samples =
+            static_cast<std::size_t>(geo_.audio_t) * 800ull * 2ull;
+        return vram_coeff::kH3AudioVaeBytes + samples * 4ull * 40ull;
+    }
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_h3_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
+        auto latent = take_or_cached(bus, 0, g.device());
+        bus.publish(id(), kSlotH3Wave,
+                    pipe->stage_audio_decode(req, geo_, latent), g.device());
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::MinimaxH3Pipeline::Geometry geo_;
+};
+
+// NVENC -> MP4 with an AAC soundtrack, and the job's finalize. Only the
+// compressed bitstream crosses PCIe; the raw frames never leave VRAM.
+class H3EncodeVideoStage : public Stage {
+public:
+    std::vector<ContentKey> keep_set(const Gpu&) const override { return {}; }
+    H3EncodeVideoStage(JobId jid, OpTag op, SchedulingClass sc, ModelRef m,
+                       OutputRef clip, OutputRef wave,
+                       foxburrow::MinimaxH3Pipeline::Geometry geo)
+        : Stage(jid, std::move(op), sc, std::move(m)), geo_(geo)
+    {
+        declare_input(clip);
+        declare_input(wave);
+    }
+    StageRole role() const override { return StageRole::TailDrain; }
+    std::size_t expected_vram_cost(const Gpu&) const override {
+        // NVENC ALLOCATES OUTSIDE THE TORCH CACHING ALLOCATOR, so none of this is
+        // visible to the ledger unless the stage declares it: the NV12 input
+        // surface, the decoded-picture buffer, and the driver-side session.
+        // Under-declaring costs the whole job after minutes of sampling; over-
+        // declaring costs one eviction.
+        constexpr std::size_t kNvencBppFloor     = 16ull;
+        constexpr std::size_t kNvencSessionFloor = 320ull * 1024 * 1024;
+        return h3_clip_bytes(geo_)
+             + static_cast<std::size_t>(geo_.width) *
+               static_cast<std::size_t>(geo_.height) * kNvencBppFloor
+             + kNvencSessionFloor;
+    }
+    void run(Lane& lane, foxburrow::StageBus& bus) override { Gpu& g = lane.card();
+        auto gj = generate_job_for(*this);
+        auto req = params_copy_for(*gj);
+        auto* pipe = ensure_h3_pipeline_for(lane, req);
+        pipe->set_stage_keep(keep_tokens(lane.card()));
+        // ADMISSION, like every other stage: NVENC allocates outside the torch
+        // allocator, so without a reservation here nothing evicts the DiT/VAE
+        // still resident from sampling and the session opens against scraps.
+        // keep_set() is empty BY DESIGN — the encode needs no model weights.
+        VRAMReservation enc_hold = reserve_stage_run(
+            g.device(), "h3", "encode_video", expected_vram_cost(g),
+            pipe->stage_keep(), /*churn_floor=*/0);
+
+        auto clip = bus.take(inputs()[0].producer_stage_id, inputs()[0].slot, g.device());
+        auto wave = bus.take(inputs()[1].producer_stage_id, inputs()[1].slot, g.device());
+        JobResult r;
+        r.content_type = "video/mp4";
+        r.bytes = pipe->stage_encode_video(req, geo_, clip, wave);
+        WorkQueue::instance().on_job_complete(gj->id(), std::move(r));
+        set_state(StageState::Done);
+    }
+private:
+    foxburrow::MinimaxH3Pipeline::Geometry geo_;
+};
+
+}  // namespace
+
+std::vector<std::shared_ptr<Stage>>
+MinimaxH3StageDecomposer::decompose(const Job& job, const StageDecomposerCtx& ctx) {
+    const auto& g   = as_generate(job);
+    const auto& jid = ctx.job_id;
+    const auto& label = g.params().model;
+    auto mk = [&](ModelSubkind sk) {
+        return ModelRef{ModelFamily::MinimaxH3, sk, label};
+    };
+
+    // Snap ONCE so every cost formula and the run itself see the same legal
+    // geometry (canvas /32 under the area cap, frames on the 17k+5 grid).
+    const auto geo = MinimaxH3Pipeline::geometry_for(g.params());
+
+    std::vector<std::shared_ptr<Stage>> stages;
+    auto push = [&](std::shared_ptr<Stage> s) {
+        stages.push_back(std::move(s));
+        return static_cast<int>(stages.size()) - 1;
+    };
+
+    const bool fl2va = !g.params().init_image.empty() || !g.params().end_image.empty();
+
+    const int te = push(std::make_shared<H3TextEncodeStage>(
+        jid, "h3_text_encode", g.sched_class(), mk(ModelSubkind::H3Text), 1));
+
+    std::optional<OutputRef> cond_ref;
+    if (fl2va) {
+        const int ie = push(std::make_shared<H3ImageEncodeStage>(
+            jid, "h3_image_encode", g.sched_class(),
+            mk(ModelSubkind::H3VideoVae), 1, geo));
+        cond_ref = OutputRef{ie, kSlotH3Cond};
+    }
+    const int dit = push(std::make_shared<H3DitSampleStage>(
+        jid, "h3_dit_sample", g.sched_class(), mk(ModelSubkind::H3Dit),
+        OutputRef{te, kSlotH3States}, OutputRef{te, kSlotH3Tags}, cond_ref, 1, geo));
+    const int vae = push(std::make_shared<H3VaeDecodeStage>(
+        jid, "h3_vae_decode", g.sched_class(), mk(ModelSubkind::H3VideoVae),
+        OutputRef{dit, kSlotH3Video}, 1, geo));
+    const int aud = push(std::make_shared<H3AudioDecodeStage>(
+        jid, "h3_audio_decode", g.sched_class(), mk(ModelSubkind::H3AudioVae),
+        OutputRef{dit, kSlotH3Audio}, 1, geo));
+    push(std::make_shared<H3EncodeVideoStage>(
+        jid, "h3_encode_video", g.sched_class(), mk(ModelSubkind::H3VideoVae),
+        OutputRef{vae, kSlotH3Clip}, OutputRef{aud, kSlotH3Wave}, geo));
+    return stages;
+}
+
 void register_all_stage_decomposers() {
     auto& reg = StageDecomposerRegistry::instance();
     reg.register_pipeline(std::make_shared<SdxlStageDecomposer>());
@@ -3038,6 +3388,7 @@ void register_all_stage_decomposers() {
     reg.register_pipeline(std::make_shared<AnimaStageDecomposer>());
     reg.register_pipeline(std::make_shared<WanStageDecomposer>());
     reg.register_pipeline(std::make_shared<LtxStageDecomposer>());
+    reg.register_pipeline(std::make_shared<MinimaxH3StageDecomposer>());
 }
 
 void sdxl_release_base_context(const JobId& jid) {

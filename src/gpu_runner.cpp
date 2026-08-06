@@ -334,7 +334,20 @@ void GpuRunner::loop() {
                 // counter is the time two or more reservations were ACTUALLY
                 // live together, which is what "not this stage's work" means.
                 const std::int64_t contended_ms0 = occupancy_card.contended_ms();
-                if (others_before > 0) {
+                // Only a violation on a card that promised one task at a time.
+                //
+                // The message predates GPU-split, when a second live reservation
+                // meant something had escaped the one-task-per-GPU rule. With
+                // parallel_stages > 1 the card is DECLARED to run several stages
+                // at once, so co-residency is the configuration working, not a
+                // fault — and warning per stage buried the real warnings under
+                // noise on every multi-lane box.
+                //
+                // The contention CLOCK below is unaffected: overlap is still
+                // measured and still billed out of this stage's compute, because
+                // sharing the hardware costs latency whether or not it was asked
+                // for. Only the per-stage warn is conditional.
+                if (others_before > 0 && lane_.split_count() <= 1) {
                     spdlog::warn("[gpu-{}] CONTENTION: stage {} (job {}) started while {} other "
                                  "stage(s) already running on this card — one-task-per-GPU violated; "
                                  "both will serialise on the hardware",

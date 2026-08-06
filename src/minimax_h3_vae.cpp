@@ -149,6 +149,137 @@ torch::Tensor H3VaeBlockImpl::forward(const torch::Tensor& x_in,
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// 3D causal CNN encoder
+// ---------------------------------------------------------------------------
+H3CausalConv3dImpl::H3CausalConv3dImpl(int64_t in_ch, int64_t out_ch, int64_t kernel,
+                                       int64_t stride_t, int64_t stride_s,
+                                       int64_t pad_t, int64_t pad_s)
+    : in_ch_(in_ch), out_ch_(out_ch), kernel_(kernel),
+      stride_t_(stride_t), stride_s_(stride_s), pad_t_(pad_t), pad_s_(pad_s) {
+    H3CausalConv3dImpl::reset();
+}
+
+void H3CausalConv3dImpl::reset() {
+    weight = register_parameter("weight",
+        torch::empty({out_ch_, in_ch_, kernel_, kernel_, kernel_}));
+    bias = register_parameter("bias", torch::empty({out_ch_}));
+}
+
+torch::Tensor H3CausalConv3dImpl::forward(const torch::Tensor& x_in) {
+    const std::vector<int64_t> s{stride_t_, stride_s_, stride_s_};
+    if (pad_t_ == 0 && pad_s_ == 0) return at::conv3d(x_in, weight, bias, s);
+
+    // Spatial reflect first: it is a property of the frame, not of time.
+    auto x = at::pad(x_in, {pad_s_, pad_s_, pad_s_, pad_s_, 0, 0}, "reflect");
+    if (x.size(2) == 1) {
+        // Single frame: every causal tap but the last would read zeros, so drop
+        // them rather than convolving padding.
+        return at::conv3d(x, weight.narrow(2, weight.size(2) - 1, 1), bias, s);
+    }
+    x = at::pad(x, {0, 0, 0, 0, pad_t_ * 2, 0}, "constant", 0);
+    return at::conv3d(x, weight, bias, s);
+}
+
+torch::Tensor h3_temporal_isolated_group_norm(const torch::Tensor& x,
+                                              const torch::Tensor& w,
+                                              const torch::Tensor& b,
+                                              int64_t groups, double eps) {
+    if (x.dim() != 5) return at::group_norm(x, groups, w, b, eps);
+    const int64_t B = x.size(0), C = x.size(1), T = x.size(2),
+                  H = x.size(3), W = x.size(4);
+    auto f = x.permute({0, 2, 1, 3, 4}).contiguous().view({B * T, C, 1, H, W});
+    f = at::group_norm(f, groups, w, b, eps);
+    return f.view({B, T, C, H, W}).permute({0, 2, 1, 3, 4}).contiguous();
+}
+
+H3VaeResnetBlockImpl::H3VaeResnetBlockImpl(int64_t in_ch, int64_t out_ch)
+    : in_ch_(in_ch), out_ch_(out_ch) {
+    H3VaeResnetBlockImpl::reset();
+}
+
+void H3VaeResnetBlockImpl::reset() {
+    conv1 = register_module("conv1", H3CausalConv3d(in_ch_,  out_ch_, 3, 1, 1, 1, 1));
+    conv2 = register_module("conv2", H3CausalConv3d(out_ch_, out_ch_, 3, 1, 1, 1, 1));
+    norm1_w = register_parameter("norm1_w", torch::empty({in_ch_}));
+    norm1_b = register_parameter("norm1_b", torch::empty({in_ch_}));
+    norm2_w = register_parameter("norm2_w", torch::empty({out_ch_}));
+    norm2_b = register_parameter("norm2_b", torch::empty({out_ch_}));
+    if (in_ch_ != out_ch_)
+        nin_shortcut = register_module("nin_shortcut",
+            H3CausalConv3d(in_ch_, out_ch_, 1, 1, 1, 0, 0));
+}
+
+torch::Tensor H3VaeResnetBlockImpl::forward(const torch::Tensor& x_in) {
+    constexpr int64_t kGroups = 32;
+    constexpr double  kEps    = 1e-6;
+    auto h = conv1->forward(
+        torch::silu(h3_temporal_isolated_group_norm(x_in, norm1_w, norm1_b, kGroups, kEps)));
+    h = conv2->forward(
+        torch::silu(h3_temporal_isolated_group_norm(h, norm2_w, norm2_b, kGroups, kEps)));
+    auto skip = (in_ch_ != out_ch_) ? nin_shortcut->forward(x_in) : x_in;
+    return h + skip;
+}
+
+H3VaeDownLevelImpl::H3VaeDownLevelImpl(int64_t in_ch, int64_t mid_ch, int n_blocks,
+                                       int64_t time_stride, int64_t space_stride)
+    : in_ch_(in_ch), mid_ch_(mid_ch), time_stride_(time_stride),
+      space_stride_(space_stride), n_blocks_(n_blocks) {
+    H3VaeDownLevelImpl::reset();
+}
+
+void H3VaeDownLevelImpl::reset() {
+    blocks_.clear();
+    for (int i = 0; i < n_blocks_; ++i)
+        blocks_.push_back(register_module("block" + std::to_string(i),
+            H3VaeResnetBlock(i == 0 ? in_ch_ : mid_ch_, mid_ch_)));
+    if (time_stride_ * space_stride_ > 1)
+        downsample = register_module("downsample",
+            H3CausalConv3d(mid_ch_, mid_ch_, 3, time_stride_, space_stride_, 1, 0));
+}
+
+torch::Tensor H3VaeDownLevelImpl::forward(const torch::Tensor& x_in) {
+    auto x = x_in;
+    for (auto& b : blocks_) x = b->forward(x);
+    if (!downsample) return x;
+    // The strided conv has NO spatial padding, so an odd-sized bottom/right edge
+    // would be dropped; the reference reflect-pads one row and column first.
+    if (space_stride_ == 2) x = at::pad(x, {0, 1, 0, 1, 0, 0}, "reflect");
+    return downsample->forward(x);
+}
+
+H3VaeEncoderImpl::H3VaeEncoderImpl(const MinimaxH3VaeConfig& cfg) : cfg_(cfg) {
+    H3VaeEncoderImpl::reset();
+}
+
+void H3VaeEncoderImpl::reset() {
+    const std::size_t n = cfg_.ch_mult.size();
+    std::vector<int64_t> mid(n);
+    for (std::size_t i = 0; i < n; ++i) mid[i] = cfg_.ch * cfg_.ch_mult[i];
+    // block_in[0] is the stem width; every later level enters at the previous
+    // level's width.
+    conv_in = register_module("conv_in",
+        H3CausalConv3d(cfg_.in_ch, mid[0], 3, 1, 1, 1, 1));
+    levels_.clear();
+    for (std::size_t i = 0; i < n; ++i)
+        levels_.push_back(register_module("level" + std::to_string(i),
+            H3VaeDownLevel(i == 0 ? mid[0] : mid[i - 1], mid[i], cfg_.num_res_blocks,
+                           cfg_.time_down[i], cfg_.space_down[i])));
+    norm_out_w = register_parameter("norm_out_w", torch::empty({mid[n - 1]}));
+    norm_out_b = register_parameter("norm_out_b", torch::empty({mid[n - 1]}));
+    // double_z: the head emits mean and logvar interleaved on the channel axis.
+    conv_out = register_module("conv_out",
+        H3CausalConv3d(mid[n - 1], 2 * cfg_.latent_ch, 3, 1, 1, 1, 1));
+}
+
+torch::Tensor H3VaeEncoderImpl::forward(const torch::Tensor& x) {
+    auto h = conv_in->forward(x);
+    for (auto& l : levels_) h = l->forward(h);
+    h = torch::silu(h3_temporal_isolated_group_norm(h, norm_out_w, norm_out_b, 32, 1e-6));
+    return conv_out->forward(h);
+}
+
+// ---------------------------------------------------------------------------
 MinimaxH3VideoVAEImpl::MinimaxH3VideoVAEImpl(const MinimaxH3VaeConfig& cfg) : cfg_(cfg) {
     MinimaxH3VideoVAEImpl::reset();
 }
@@ -164,13 +295,21 @@ void MinimaxH3VideoVAEImpl::reset() {
     blocks_.clear();
     for (int i = 0; i < cfg_.num_layers; ++i)
         blocks_.push_back(register_module("block" + std::to_string(i), H3VaeBlock(cfg_)));
+    encoder = register_module("encoder", H3VaeEncoder(cfg_));
+    quant_conv = register_module("quant_conv",
+        H3CausalConv3d(cfg_.latent_ch * 2, cfg_.latent_ch * 2, 1, 1, 1, 0, 0));
+    post_quant_conv = register_module("post_quant_conv",
+        H3CausalConv3d(cfg_.latent_ch, cfg_.latent_ch, 1, 1, 1, 0, 0));
     latents_mean = register_buffer("latents_mean", torch::zeros({cfg_.latent_ch}));
     latents_std  = register_buffer("latents_std",  torch::ones({cfg_.latent_ch}));
-    // Pixel de-normalisation. The reference keeps these as plain constants
-    // rather than checkpoint tensors, so they default here and are overwritten
-    // if the file happens to carry them.
-    pixel_mean = register_buffer("pixel_mean", torch::full({1}, 0.5));
-    pixel_std  = register_buffer("pixel_std",  torch::full({1}, 0.5));
+    // PIXEL NORMALISATION IS IMAGENET, NOT [-1,1]. These are plain constants in
+    // the reference rather than checkpoint tensors, so they must be right here —
+    // nothing in the file will correct them, and a symmetric 0.5/0.5 pair
+    // decodes to a colour-cast video that still looks like a video.
+    pixel_mean = register_buffer("pixel_mean",
+        torch::tensor({0.485, 0.456, 0.406}, torch::kFloat32).view({1, 3, 1, 1, 1}));
+    pixel_std = register_buffer("pixel_std",
+        torch::tensor({0.229, 0.224, 0.225}, torch::kFloat32).view({1, 3, 1, 1, 1}));
 }
 
 MinimaxH3VaeConfig MinimaxH3VideoVAEImpl::config_from_file(SafetensorsFile& f) {
@@ -220,6 +359,36 @@ void MinimaxH3VideoVAEImpl::load(SafetensorsFile& f, torch::Device device,
         if (l->bias.defined()) put(l->bias, base + ".bias", dtype);
     };
 
+    auto put_conv = [&](H3CausalConv3d& c, const std::string& base) {
+        put(c->weight, base + ".weight", dtype);
+        put(c->bias,   base + ".bias",   dtype);
+    };
+    auto put_gn = [&](torch::Tensor w, torch::Tensor b, const std::string& base) {
+        put(w, base + ".weight", dtype);
+        put(b, base + ".bias",   dtype);
+    };
+
+    // ---- 3D CNN encoder --------------------------------------------------
+    put_conv(encoder->conv_in,  "encoder.conv_in");
+    put_conv(encoder->conv_out, "encoder.conv_out");
+    put_gn(encoder->norm_out_w, encoder->norm_out_b, "encoder.norm_out");
+    for (std::size_t i = 0; i < encoder->levels_.size(); ++i) {
+        const std::string lp = "encoder.down." + std::to_string(i) + ".";
+        auto& lv = encoder->levels_[i];
+        for (std::size_t j = 0; j < lv->blocks_.size(); ++j) {
+            const std::string bp = lp + "block." + std::to_string(j) + ".";
+            auto& b = lv->blocks_[j];
+            put_conv(b->conv1, bp + "conv1");
+            put_conv(b->conv2, bp + "conv2");
+            put_gn(b->norm1_w, b->norm1_b, bp + "norm1");
+            put_gn(b->norm2_w, b->norm2_b, bp + "norm2");
+            if (b->nin_shortcut) put_conv(b->nin_shortcut, bp + "nin_shortcut");
+        }
+        if (lv->downsample) put_conv(lv->downsample, lp + "downsample.conv");
+    }
+    put_conv(quant_conv,      "quant_conv");
+    put_conv(post_quant_conv, "post_quant_conv");
+
     put_lin(x_embedder, "decoder.x_embedder");
     put_lin(proj_out,   "decoder.proj_out");
     put(register_tokens, "decoder.register_tokens", dtype);
@@ -250,8 +419,9 @@ void MinimaxH3VideoVAEImpl::load(SafetensorsFile& f, torch::Device device,
                                  " tensors missing from the checkpoint");
 }
 
-torch::Tensor MinimaxH3VideoVAEImpl::decode_chunk(const torch::Tensor& z) {
+torch::Tensor MinimaxH3VideoVAEImpl::decode_chunk(const torch::Tensor& z_raw) {
     torch::NoGradGuard ng;
+    auto z = post_quant_conv->forward(z_raw.to(post_quant_conv->weight.scalar_type()));
     const int64_t B = z.size(0), T = z.size(2), H = z.size(3), W = z.size(4);
     const int64_t patches = T * H * W;
     const int64_t suffix = cfg_.register_tokens + 1;   // registers + one zero sink
@@ -289,21 +459,7 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in) {
     if (z.size(2) == 1) {
         dec = decode_chunk(z).narrow(2, -1, 1);
     } else {
-        // Chunked temporal decode with overlap, so a long clip does not need one
-        // allocation the size of the whole video.
-        const int64_t chunk = cfg_.tokens_chunk();
-        const int64_t ov    = cfg_.token_overlap();
-        const int64_t T     = z.size(2);
-        std::vector<torch::Tensor> parts;
-        for (int64_t s = 0; s < T; s += chunk) {
-            const int64_t e = std::min(T, s + chunk + ov);
-            auto part = decode_chunk(z.narrow(2, s, e - s));
-            // Drop the overlap tail so consecutive chunks abut exactly.
-            const int64_t keep = std::min<int64_t>(part.size(2), chunk * cfg_.vae_ratio_t);
-            parts.push_back(part.narrow(2, 0, keep));
-            if (e >= T) break;
-        }
-        dec = parts.size() == 1 ? parts[0] : torch::cat(parts, 2);
+        dec = decode_temporal(z);
     }
 
     dec = dec.to(torch::kFloat32)
@@ -313,6 +469,169 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in) {
               .mul(2.0)
               .sub(1.0);
     return dec;
+}
+
+// Linear cross-fade of `extent` rows along `dim`: the tail of `a` into the head
+// of `b`, returning the blended head followed by the rest of `b`.
+static torch::Tensor h3_blend(const torch::Tensor& a, const torch::Tensor& b,
+                              int64_t extent, int64_t dim) {
+    extent = std::min({a.size(dim), b.size(dim), extent});
+    if (extent <= 0) return b;
+    auto pos = torch::arange(extent, b.options().dtype(b.scalar_type()));
+    std::vector<int64_t> shape(static_cast<std::size_t>(a.dim()), 1);
+    shape[static_cast<std::size_t>(dim < 0 ? a.dim() + dim : dim)] = extent;
+    auto wa = (1.0 - pos / static_cast<double>(extent)).view(shape);
+    auto wb = (pos / static_cast<double>(extent)).view(shape);
+    auto blended = a.narrow(dim, a.size(dim) - extent, extent) * wa
+                 + b.narrow(dim, 0, extent) * wb;
+    if (extent < b.size(dim))
+        return torch::cat({blended, b.narrow(dim, extent, b.size(dim) - extent)}, dim);
+    return blended;
+}
+
+int64_t MinimaxH3VideoVAEImpl::temporal_pad_frames(int64_t z_len, int64_t pad_tokens) const {
+    if (pad_tokens <= 0) return 0;
+    const int64_t intra_tail = cfg_.clip_length % cfg_.vae_ratio_t;
+    if (intra_tail == 0) return pad_tokens * cfg_.vae_ratio_t;
+    const int64_t before = z_len - pad_tokens;
+    const int64_t chunk  = cfg_.tokens_chunk();
+    int64_t total = 0;
+    for (int64_t k = 0; k < pad_tokens; ++k)
+        total += ((before + k) % chunk == 0) ? intra_tail : cfg_.vae_ratio_t;
+    return total;
+}
+
+int64_t MinimaxH3VideoVAEImpl::temporal_frame_plan(int64_t z_len, int64_t num_chunks,
+                                                  int64_t pad_tokens) const {
+    const int64_t chunk    = cfg_.tokens_chunk();
+    const int64_t ov       = cfg_.token_overlap();
+    const int64_t pre      = cfg_.frame_pre_padding();
+    const int64_t chunk_dec = chunk * cfg_.vae_ratio_t;
+    const int64_t splits   = (cfg_.token_drop > 0) ? 2 : 1;
+    int64_t total = 0, final_overlap = 0;
+    for (int64_t i = 0; i < num_chunks; ++i) {
+        const int64_t t0 = i * chunk;
+        const int64_t t1 = t0 + chunk + ov;
+        const int64_t clip_tokens = std::max<int64_t>(
+            0, std::min(t1, z_len) - std::min(t0, z_len));
+        const int64_t clip_frames = clip_tokens * cfg_.vae_ratio_t;
+        for (int64_t j = 0; j < splits; ++j) {
+            const int64_t f0 = j * chunk_dec;
+            const int64_t f1 = std::min(f0 + chunk_dec, clip_frames);
+            const int64_t n  = std::max<int64_t>(0, f1 - f0 - pre);
+            if (j == 0) total += n; else final_overlap = n;
+        }
+    }
+    return total + final_overlap - temporal_pad_frames(z_len, pad_tokens);
+}
+
+torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in) {
+    torch::NoGradGuard ng;
+    const int64_t chunk     = cfg_.tokens_chunk();
+    const int64_t ov        = cfg_.token_overlap();
+    const int64_t pre       = cfg_.frame_pre_padding();
+    const int64_t chunk_dec = chunk * cfg_.vae_ratio_t;
+    const int64_t splits    = (cfg_.token_drop > 0) ? 2 : 1;
+
+    // The encoder dropped `token_drop` tokens off the tail, so the chunk grid is
+    // aligned against the PRE-drop length; ignoring that shifts every boundary.
+    int64_t pseudo = z_in.size(2) + cfg_.token_drop;
+    int64_t pad_tokens = 0;
+    if (const int64_t rem = pseudo % chunk; rem != 0) {
+        pad_tokens = chunk - rem;
+        pseudo += pad_tokens;
+    }
+    int64_t num_chunks = pseudo / chunk - (cfg_.token_drop > 0 ? 1 : 0);
+    if (num_chunks < 1) {          // too few tokens for one chunk (T_lat == 2)
+        pad_tokens += chunk;
+        num_chunks += 1;
+    }
+    auto z = z_in;
+    if (pad_tokens > 0)
+        z = torch::cat({z, z.narrow(2, z.size(2) - 1, 1).repeat({1, 1, pad_tokens, 1, 1})}, 2);
+
+    const int64_t out_frames = temporal_frame_plan(z.size(2), num_chunks, pad_tokens);
+
+    torch::Tensor dec, dec_overlap;
+    int64_t write_pos = 0;
+    auto write_part = [&](const torch::Tensor& part) {
+        if (part.size(2) <= 0) return;
+        if (!dec.defined()) {
+            auto shape = part.sizes().vec();
+            shape[2] = out_frames;
+            dec = torch::empty(shape, part.options());
+        }
+        const int64_t n = std::min(part.size(2), std::max<int64_t>(0, out_frames - write_pos));
+        if (n <= 0) return;
+        dec.narrow(2, write_pos, n).copy_(part.narrow(2, 0, n));
+        write_pos += n;
+    };
+
+    for (int64_t i = 0; i < num_chunks; ++i) {
+        const int64_t t0 = std::min(i * chunk, z.size(2));
+        const int64_t t1 = std::min(t0 + chunk + ov, z.size(2));
+        auto clip_dec = decode_chunk(z.narrow(2, t0, t1 - t0));
+        for (int64_t j = 0; j < splits; ++j) {
+            const int64_t f0 = j * chunk_dec;
+            const int64_t f1 = std::min(f0 + chunk_dec, clip_dec.size(2));
+            if (f1 - f0 <= pre) continue;
+            auto part = clip_dec.narrow(2, f0 + pre, f1 - f0 - pre);
+            if (j == 0) {
+                if (dec_overlap.defined()) {
+                    part = h3_blend(dec_overlap, part, cfg_.frame_overlap(), 2);
+                    dec_overlap = torch::Tensor();
+                }
+                write_part(part);
+            } else {
+                dec_overlap = part.contiguous();
+            }
+        }
+        if (i == num_chunks - 1 && dec_overlap.defined()) {
+            write_part(dec_overlap);
+            dec_overlap = torch::Tensor();
+        }
+    }
+    return dec;
+}
+
+torch::Tensor MinimaxH3VideoVAEImpl::encode(const torch::Tensor& x_in) {
+    torch::NoGradGuard ng;
+    auto x = x_in.dim() == 4 ? x_in.unsqueeze(2) : x_in;
+    const auto wdt = encoder->conv_in->weight.scalar_type();
+    // [-1,1] -> [0,1] -> ImageNet-normalised, in the encoder's own dtype.
+    x = ((x.to(torch::kFloat32) + 1.0) * 0.5 - pixel_mean.to(x.device()))
+            / pixel_std.to(x.device());
+    x = x.to(wdt);
+
+    torch::Tensor moments;
+    if (x.size(2) == 1) {
+        // Single frame — the keyframe path. Taking the LAST temporal row is not
+        // cosmetic: the causal stack emits one row here and the reference reads
+        // it from the end, which is what makes a keyframe latent line up with
+        // the same frame seen inside a clip.
+        moments = quant_conv->forward(encoder->forward(x));
+        moments = moments.narrow(2, moments.size(2) - 1, 1);
+    } else {
+        // Whole clips encode in clip_length windows, repeat-padded to a multiple.
+        auto xs = x;
+        if (const int64_t rem = xs.size(2) % cfg_.clip_length; rem != 0) {
+            const int64_t pad = cfg_.clip_length - rem;
+            xs = torch::cat({xs, xs.narrow(2, xs.size(2) - 1, 1).repeat({1, 1, pad, 1, 1})}, 2);
+        }
+        std::vector<torch::Tensor> zs;
+        for (int64_t s = 0; s < xs.size(2); s += cfg_.clip_length)
+            zs.push_back(quant_conv->forward(
+                encoder->forward(xs.narrow(2, s, cfg_.clip_length))));
+        moments = zs.size() == 1 ? zs[0] : torch::cat(zs, 2);
+        if (cfg_.token_drop > 0)
+            moments = moments.narrow(2, 0, moments.size(2) - cfg_.token_drop);
+    }
+
+    // Posterior MEAN only — the first half of the doubled channel axis.
+    auto mean = moments.to(torch::kFloat32).narrow(1, 0, cfg_.latent_ch);
+    auto lm = latents_mean.view({1, -1, 1, 1, 1}).to(mean.options());
+    auto ls = latents_std.view({1, -1, 1, 1, 1}).to(mean.options());
+    return (mean - lm) / ls;
 }
 
 }  // namespace foxburrow

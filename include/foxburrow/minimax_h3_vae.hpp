@@ -42,6 +42,7 @@
 
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -51,6 +52,15 @@ namespace foxburrow {
 struct MinimaxH3VaeConfig {
     int64_t latent_ch   = 24;
     int64_t out_ch      = 3;
+    int64_t in_ch       = 3;
+    // 3D CNN encoder. The two ladders are NOT the same shape: space halves four
+    // times (16x) and time halves twice (4x), and they halve at DIFFERENT levels,
+    // so one combined "downsample" list would be wrong at every level.
+    int64_t ch          = 128;
+    int     num_res_blocks = 2;
+    std::vector<int64_t> ch_mult    {1, 2, 2, 4, 4, 8};
+    std::vector<int64_t> space_down {2, 2, 2, 2, 1, 1};
+    std::vector<int64_t> time_down  {1, 2, 2, 1, 1, 1};
     int64_t dim         = 2048;
     int     heads       = 32;
     int64_t dim_head    = 64;
@@ -72,7 +82,87 @@ struct MinimaxH3VaeConfig {
         const int64_t c = tokens_chunk();
         return ((-token_drop) % c + c) % c;
     }
+    // clip_length is 17 and the temporal ratio is 4, so a clip does not divide
+    // evenly: the decoder emits 20 frames per chunk and the first 3 are warm-up
+    // that must be dropped. Getting this wrong shifts every frame boundary.
+    int64_t frame_pre_padding() const {
+        return ((-clip_length) % vae_ratio_t + vae_ratio_t) % vae_ratio_t;
+    }
+    int64_t frame_overlap() const {
+        return std::max<int64_t>(token_overlap() * vae_ratio_t - frame_pre_padding(), 0);
+    }
 };
+
+// Conv3d with REFLECT spatial padding and CAUSAL (front-only, zero) temporal
+// padding — the encoder's only convolution type.
+//
+// The single-frame case is not a degenerate version of the general one. With
+// T=1 the causal front padding is entirely zeros, so the reference truncates
+// the kernel's temporal taps instead of convolving them: weight[:, :, -T:].
+// Convolving the zeros instead is not equivalent — it applies the whole kernel
+// to a frame that has no history, and every keyframe encode goes through this
+// path.
+struct H3CausalConv3dImpl : torch::nn::Cloneable<H3CausalConv3dImpl> {
+    // Strides and paddings are (temporal, spatial) PAIRS rather than triples:
+    // the two spatial axes are always treated alike here, and the temporal one
+    // never is.
+    H3CausalConv3dImpl(int64_t in_ch, int64_t out_ch, int64_t kernel,
+                       int64_t stride_t = 1, int64_t stride_s = 1,
+                       int64_t pad_t = 0, int64_t pad_s = 0);
+    void reset() override;
+    torch::Tensor forward(const torch::Tensor& x);
+
+    torch::Tensor weight, bias;
+    int64_t in_ch_, out_ch_, kernel_;
+    int64_t stride_t_, stride_s_, pad_t_, pad_s_;
+};
+TORCH_MODULE(H3CausalConv3d);
+
+// GroupNorm with per-FRAME statistics: time is folded into the batch so no
+// frame's normalisation depends on its neighbours. Plain 3D GroupNorm would
+// couple them and make a single-frame encode disagree with the same frame
+// inside a clip.
+torch::Tensor h3_temporal_isolated_group_norm(const torch::Tensor& x,
+                                              const torch::Tensor& w,
+                                              const torch::Tensor& b,
+                                              int64_t groups, double eps);
+
+struct H3VaeResnetBlockImpl : torch::nn::Cloneable<H3VaeResnetBlockImpl> {
+    H3VaeResnetBlockImpl(int64_t in_ch, int64_t out_ch);
+    void reset() override;
+    torch::Tensor forward(const torch::Tensor& x);
+    H3CausalConv3d conv1{nullptr}, conv2{nullptr}, nin_shortcut{nullptr};
+    torch::Tensor norm1_w, norm1_b, norm2_w, norm2_b;
+    int64_t in_ch_, out_ch_;
+};
+TORCH_MODULE(H3VaeResnetBlock);
+
+// One resolution level: N residual blocks, then an optional strided conv.
+struct H3VaeDownLevelImpl : torch::nn::Cloneable<H3VaeDownLevelImpl> {
+    H3VaeDownLevelImpl(int64_t in_ch, int64_t mid_ch, int n_blocks,
+                       int64_t time_stride, int64_t space_stride);
+    void reset() override;
+    torch::Tensor forward(const torch::Tensor& x);
+    std::vector<H3VaeResnetBlock> blocks_;
+    H3CausalConv3d downsample{nullptr};   // null when this level does not shrink
+    int64_t in_ch_, mid_ch_, time_stride_, space_stride_;
+    int     n_blocks_;
+};
+TORCH_MODULE(H3VaeDownLevel);
+
+// The 3D CNN encoder. fl2va needs it: keyframes arrive as PIXELS and the DiT
+// conditions on latents, so without this half the model has nothing to anchor
+// the first and last frame to.
+struct H3VaeEncoderImpl : torch::nn::Cloneable<H3VaeEncoderImpl> {
+    explicit H3VaeEncoderImpl(const MinimaxH3VaeConfig& cfg);
+    void reset() override;
+    torch::Tensor forward(const torch::Tensor& x);   // -> [B, 2*z, T', H/16, W/16]
+    H3CausalConv3d conv_in{nullptr}, conv_out{nullptr};
+    std::vector<H3VaeDownLevel> levels_;
+    torch::Tensor norm_out_w, norm_out_b;
+    MinimaxH3VaeConfig cfg_;
+};
+TORCH_MODULE(H3VaeEncoder);
 
 // Gated-SiLU FFN: w1 emits 2*inner, split into gate and value.
 struct H3VaeFeedForwardImpl : torch::nn::Cloneable<H3VaeFeedForwardImpl> {
@@ -124,8 +214,26 @@ public:
     // One ViT pass over a latent chunk -> [B, 3, T*4, H*16, W*16].
     torch::Tensor decode_chunk(const torch::Tensor& z);
 
+    // Overlapping-window decode for multi-frame latents. The window bookkeeping
+    // is the reference's exactly, because it is not a smoothing heuristic: the
+    // encoder DROPS 3 tokens off the tail and clip_length (17) does not divide
+    // the temporal ratio (4), so a plainer scheme lands the frame boundaries in
+    // the wrong places and the clip stutters rather than failing.
+    torch::Tensor decode_temporal(const torch::Tensor& z);
+
+    // pixels [B, 3, T, H, W] (or [B,3,H,W] for a single frame) in [-1, 1] ->
+    // NORMALISED latents [B, 24, T_lat, H/16, W/16]. Only the posterior MEAN is
+    // kept: conditioning on a sample would make the same keyframe give a
+    // different clip every run for no gain.
+    torch::Tensor encode(const torch::Tensor& x);
+
     const MinimaxH3VaeConfig& config() const { return cfg_; }
 
+    H3VaeEncoder encoder{nullptr};
+    // 1x1x1 convs either side of the latent space. post_quant_conv is easy to
+    // skip because the decoder "works" without it — it just decodes the wrong
+    // basis, which reads as washed-out colour rather than as an error.
+    H3CausalConv3d quant_conv{nullptr}, post_quant_conv{nullptr};
     nn::Linear x_embedder{nullptr}, proj_out{nullptr};
     torch::Tensor register_tokens;          // [1, 4, dim]
     torch::Tensor norm_out_w, norm_out_b;   // LayerNorm, affine
@@ -135,6 +243,11 @@ public:
     torch::Tensor pixel_mean, pixel_std;
 
 private:
+    // Frame-count bookkeeping for decode_temporal. Split out because the output
+    // buffer must be sized BEFORE the first chunk is decoded.
+    int64_t temporal_pad_frames(int64_t z_len, int64_t pad_tokens) const;
+    int64_t temporal_frame_plan(int64_t z_len, int64_t num_chunks, int64_t pad_tokens) const;
+
     MinimaxH3VaeConfig cfg_;
 };
 TORCH_MODULE(MinimaxH3VideoVAE);

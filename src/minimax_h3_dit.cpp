@@ -464,10 +464,12 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
                                  " tensors missing from the checkpoint");
 }
 
-MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg, int64_t text_len,
+MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
+                                   const torch::Tensor& text_tags, int64_t text_len,
                                    int64_t lat_t, int64_t lat_h, int64_t lat_w,
-                                   int64_t audio_t, int64_t keyframes,
-                                   torch::Device device) {
+                                   int64_t audio_t,
+                                   const std::vector<int64_t>& keyframe_frames,
+                                   int64_t frame_count, torch::Device device) {
     MinimaxH3Pack p;
     auto [frame, w_axis] = frame_grid(lat_h, lat_w, cfg.patch_h, cfg.patch_w);
     const int64_t frame_rows = frame.size(0);
@@ -475,53 +477,219 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg, int64_t text_len,
     const double w_high = w_axis[w_axis.size(0) - 1].item<double>();
 
     std::vector<torch::Tensor> pos;
-    std::vector<int64_t> kinds;   // per row: 0 text, 1 audio, 2 video
-    auto add_kind = [&](int64_t k, int64_t n) { kinds.insert(kinds.end(), n, k); };
+    std::vector<int64_t> tags, tcls;
+    auto add_rows = [&](int64_t tag, int64_t tc, int64_t n) {
+        tags.insert(tags.end(), static_cast<std::size_t>(n), tag);
+        tcls.insert(tcls.end(), static_cast<std::size_t>(n), tc);
+    };
 
     // --- text ---
     auto g = torch::zeros({text_len, 3}, torch::TensorOptions().dtype(torch::kFloat64));
     g.index_put_({torch::indexing::Slice(), 0},
                  torch::arange(text_len, torch::TensorOptions().dtype(torch::kFloat64)));
     pos.push_back(g);
-    add_kind(0, text_len);
+    // Text rows run the VIDEO timestep but carry per-token modality tags: a
+    // vision block's pad rows are tagged video, everything else text.
+    add_rows(kTagText, kTVideo, text_len);
+    if (text_tags.defined() && text_tags.numel() == text_len) {
+        auto host = text_tags.to(torch::kCPU).contiguous().to(torch::kLong);
+        const auto* t = host.data_ptr<int64_t>();
+        for (int64_t i = 0; i < text_len; ++i)
+            tags[static_cast<std::size_t>(i)] = (t[i] == 0) ? kTagVideo : kTagText;
+    }
     p.text_len = text_len;
 
     // --- fl2va keyframe conditioning rows ---
-    // First frame anchors at t = text_len; last frame anchors at the END of the
-    // video span minus one rescale step, so the model sees it as temporally
-    // coincident with the final latent frame rather than after it.
+    // The first frame anchors at t = text_len; the last anchors at the END of
+    // the video span minus one rescale step, so the model reads it as temporally
+    // coincident with the final latent frame rather than as one frame past it.
     auto spans = video_t_spans(lat_t);
     double span_sum = 0.0;
     for (double s : spans) span_sum += s;
-    for (int64_t i = 0; i < keyframes; ++i) {
-        const double cond_t = (i == 0)
-            ? static_cast<double>(text_len)
-            : static_cast<double>(text_len) + span_sum - kFrameRescale;
+    for (int64_t pixel_index : keyframe_frames) {
+        double cond_t;
+        if (pixel_index == 0) {
+            cond_t = static_cast<double>(text_len);
+        } else if (frame_count > 0 && pixel_index == frame_count - 1) {
+            cond_t = static_cast<double>(text_len) + span_sum - kFrameRescale;
+        } else {
+            throw std::runtime_error(
+                "minimax-h3: only the first and last frame can anchor a keyframe "
+                "(asked for pixel index " + std::to_string(pixel_index) + " of " +
+                std::to_string(frame_count) + ")");
+        }
         auto kg = torch::empty({frame_rows, 3}, torch::TensorOptions().dtype(torch::kFloat64));
         kg.index_put_({torch::indexing::Slice(), 0}, cond_t);
         kg.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, 3)}, frame);
         pos.push_back(kg);
-        add_kind(2, frame_rows);       // cond rows are the VIDEO modality
+        add_rows(kTagVideo, kTVisualCond, frame_rows);
         p.cond_rows += frame_rows;
     }
+    p.has_visual_cond = !keyframe_frames.empty();
 
     const double cursor = static_cast<double>(text_len);
 
     // --- target audio, then target video: always the last two segments ---
     p.audio_start = text_len + p.cond_rows;
     pos.push_back(audio_grid(cursor, audio_t, w_low, w_high));
-    add_kind(1, audio_t * 2);
+    add_rows(kTagAudio, kTAudio, audio_t * 2);
     p.audio_rows = audio_t * 2;
 
     p.video_start = p.audio_start + p.audio_rows;
     pos.push_back(video_grid(lat_t, frame, cursor));
     p.video_rows = lat_t * frame_rows;
-    add_kind(2, p.video_rows);
+    add_rows(kTagVideo, kTVideo, p.video_rows);
 
-    p.total = p.text_len + p.cond_rows + p.audio_rows + p.video_rows;
-    p.position_ids = torch::cat(pos).to(device);
-    p.mod_kind = torch::tensor(kinds, torch::TensorOptions().dtype(torch::kLong)).to(device);
+    p.total   = p.text_len + p.cond_rows + p.audio_rows + p.video_rows;
+    p.lat_t   = lat_t;
+    p.lat_h   = lat_h;
+    p.lat_w   = lat_w;
+    p.audio_t = audio_t;
+    p.position_ids = torch::cat(pos);   // stays on the host; rope moves it once
+    const auto lo = torch::TensorOptions().dtype(torch::kLong);
+    p.mod_tag = torch::tensor(tags, lo).to(device);
+    p.t_class = torch::tensor(tcls, lo).to(device);
     return p;
+}
+
+// ---------------------------------------------------------------------------
+torch::Tensor minimax_h3_patchify_video(const torch::Tensor& latent,
+                                        const MinimaxH3Config& cfg) {
+    const int64_t b = latent.size(0), c = latent.size(1);
+    const int64_t pt = cfg.patch_t, ph = cfg.patch_h, pw = cfg.patch_w;
+    const int64_t t = latent.size(2) / pt, h = latent.size(3) / ph, w = latent.size(4) / pw;
+    auto x = latent.reshape({b, c, t, pt, h, ph, w, pw});
+    x = x.permute({0, 2, 4, 6, 1, 3, 5, 7});          // nctrhpwq -> nthwcrpq
+    return x.reshape({b * t * h * w, c * pt * ph * pw});
+}
+
+torch::Tensor minimax_h3_unpatchify_video(const torch::Tensor& rows,
+                                          int64_t t, int64_t h, int64_t w,
+                                          const MinimaxH3Config& cfg) {
+    const int64_t c = cfg.latents_dim;
+    const int64_t pt = cfg.patch_t, ph = cfg.patch_h, pw = cfg.patch_w;
+    auto x = rows.reshape({-1, t, h, w, c, pt, ph, pw});
+    x = x.permute({0, 4, 1, 5, 2, 6, 3, 7});          // nthwcrpq -> nctrhpwq
+    return x.reshape({-1, c, t * pt, h * ph, w * pw});
+}
+
+torch::Tensor minimax_h3_pack_audio(const torch::Tensor& latent) {
+    // [1, C, ch, T] -> [ch*T, C], channel-major (ch0 t0..T-1, then ch1).
+    const int64_t c = latent.size(1), ch = latent.size(2), t = latent.size(3);
+    return latent[0].permute({1, 2, 0}).reshape({ch * t, c});
+}
+
+torch::Tensor minimax_h3_unpack_audio(const torch::Tensor& rows) {
+    constexpr int64_t ch = MinimaxH3Geom::kAudioChannels;
+    const int64_t t = rows.size(0) / ch;
+    return rows.reshape({ch, t, rows.size(-1)}).permute({2, 0, 1}).unsqueeze(0);
+}
+
+// ---------------------------------------------------------------------------
+std::pair<torch::Tensor, torch::Tensor>
+MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
+                          const torch::Tensor& audio_latent,
+                          const torch::Tensor& cond_rows,
+                          const torch::Tensor& text_states,
+                          const MinimaxH3Pack& pack,
+                          const std::vector<torch::Tensor>& rope,
+                          double sigma_v, double shift_v, double shift_a) {
+    const auto device = video_latent.device();
+    const auto dtype  = text_states.scalar_type();
+
+    // ---- timesteps -------------------------------------------------------
+    // The sampler hands over the VIDEO sigma; audio's own schedule is derived
+    // in closed form. Both conditioning classes pin near t=1 so their rows are
+    // read as clean rather than denoised.
+    const double t_v = 1.0 - sigma_v;
+    const double t_a = 1.0 - time_shift_sigma(sigma_v, shift_v, shift_a);
+    double t_by_class[4] = {
+        t_v, t_a,
+        std::max(t_v, MinimaxH3Geom::kVisualCondTimestep),
+        std::max(t_a, MinimaxH3Geom::kAudioCondTimestep),
+    };
+    // Only the classes actually present get a row, and they are SORTED: the row
+    // index is the position in the sorted distinct set, exactly as the reference
+    // builds it. Two classes that coincide numerically share one row, which is
+    // what makes t=1 conditioning free when the sampler is already there.
+    const bool present[4] = {true, true, pack.has_visual_cond, pack.has_audio_cond};
+    std::vector<double> unique_t;
+    for (int i = 0; i < 4; ++i)
+        if (present[i]) unique_t.push_back(t_by_class[i]);
+    std::sort(unique_t.begin(), unique_t.end());
+    unique_t.erase(std::unique(unique_t.begin(), unique_t.end()), unique_t.end());
+    std::vector<int64_t> row_of(4, 0);
+    for (int i = 0; i < 4; ++i) {
+        if (!present[i]) continue;
+        row_of[static_cast<std::size_t>(i)] = static_cast<int64_t>(
+            std::lower_bound(unique_t.begin(), unique_t.end(), t_by_class[i]) -
+            unique_t.begin());
+    }
+    const int64_t n_t = static_cast<int64_t>(unique_t.size());
+
+    auto t_vals = torch::tensor(unique_t,
+                                torch::TensorOptions().dtype(torch::kFloat32)).to(device);
+    auto t_emb = t_embed(t_vals);                       // [M, t_dim]
+
+    // Per-token modulation row: the adaLN output is laid out
+    // [timestep_row * modalities + modality], so one gather serves every token
+    // and the segment loop the reference writes disappears.
+    auto lut = torch::tensor(row_of, torch::TensorOptions().dtype(torch::kLong)).to(device);
+    auto mod_row = lut.index_select(0, pack.t_class) * 3 + pack.mod_tag;
+
+    // ---- embed -----------------------------------------------------------
+    auto video_rows = minimax_h3_patchify_video(video_latent.to(torch::kFloat32), cfg_);
+    auto audio_rows = minimax_h3_pack_audio(audio_latent.to(torch::kFloat32));
+    auto all_video_rows = cond_rows.defined() && cond_rows.numel() > 0
+        ? torch::cat({cond_rows.to(torch::kFloat32), video_rows}, 0)
+        : video_rows;
+
+    auto video_embed = video_patch_proj->forward(all_video_rows).to(dtype);
+    auto audio_embed = audio_patch_proj->forward(audio_rows).to(dtype);
+
+    auto h = torch::empty({pack.total, cfg_.hidden},
+                          torch::TensorOptions().dtype(dtype).device(device));
+    using torch::indexing::Slice;
+    h.index_put_({Slice(0, pack.text_len)}, text_states);
+    if (pack.cond_rows > 0)
+        h.index_put_({Slice(pack.text_len, pack.text_len + pack.cond_rows)},
+                     video_embed.narrow(0, 0, pack.cond_rows));
+    h.index_put_({Slice(pack.audio_start, pack.audio_start + pack.audio_rows)}, audio_embed);
+    h.index_put_({Slice(pack.video_start, pack.video_start + pack.video_rows)},
+                 video_embed.narrow(0, pack.cond_rows, pack.video_rows));
+
+    // ---- blocks ----------------------------------------------------------
+    for (auto& b : blocks_)
+        h = b->forward(h, t_emb, mod_row, pack.mod_tag, rope);
+
+    // ---- final layer -----------------------------------------------------
+    // modalities = 1 here, so the row index is the timestep row alone.
+    auto m = final_adaln->forward(t_emb);
+    auto shift = m[0], scale = m[1];
+    const int64_t vrow = row_of[MinimaxH3Pack::kTVideo];
+    const int64_t arow = row_of[MinimaxH3Pack::kTAudio];
+    (void)n_t;
+
+    auto normed = rms_norm_w(h, final_norm_w, cfg_.final_norm_eps);
+    auto hv = normed.narrow(0, pack.video_start, pack.video_rows)
+                    * (1.0 + scale[vrow].to(dtype)) + shift[vrow].to(dtype);
+    auto ha = normed.narrow(0, pack.audio_start, pack.audio_rows)
+                    * (1.0 + scale[arow].to(dtype)) + shift[arow].to(dtype);
+    auto v = video_out->forward(hv.to(torch::kFloat32));
+    auto a = audio_out->forward(ha.to(torch::kFloat32));
+
+    auto video_o = minimax_h3_unpatchify_video(v, pack.lat_t,
+                                               pack.lat_h / cfg_.patch_h,
+                                               pack.lat_w / cfg_.patch_w, cfg_);
+    auto audio_o = minimax_h3_unpack_audio(a);
+
+    // The sampler integrates dX/d(sigma_v) = (X - denoised)/sigma_v. Scaling the
+    // audio velocity by d(sigma_a)/d(sigma_v) makes that same ODE correct for
+    // the audio stream on ITS schedule — without it audio drifts out of sync
+    // progressively rather than failing outright.
+    const double slope_a = time_shift_slope(sigma_v, shift_v, shift_a);
+    return { -video_o.to(video_latent.scalar_type()),
+             (-slope_a) * audio_o.to(audio_latent.scalar_type()) };
 }
 
 }  // namespace foxburrow

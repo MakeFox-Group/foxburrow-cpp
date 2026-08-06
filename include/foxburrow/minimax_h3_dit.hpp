@@ -195,19 +195,20 @@ public:
     const MinimaxH3Config& config() const { return cfg_; }
 
     // One denoise step over the packed sequence.
-    //   x_video : [Bv, video_patch_dim] patchified video rows
-    //   x_audio : [Ba, audio_dim]       packed audio rows
-    //   text    : [L, hidden]           refined text embeds (see refine_text)
-    //   rope    : {cos, sin} for the whole pack
-    //   sigma_v : the sampler's video sigma
+    //   video_latent : [1, 24, T, H, W] fp32, the stream being denoised
+    //   audio_latent : [1, 32, 2, Ta]   fp32, ditto
+    //   cond_rows    : [Nc, video_patch_dim] fp32 keyframe rows, or undefined
+    //   text_states  : [L, hidden] refined text embeds (see refine_text)
+    //   rope         : {cos, sin} over the whole pack
+    //   sigma_v      : the sampler's VIDEO sigma; audio's is derived here
     // Returns {video_velocity, audio_velocity}, audio already rescaled by
-    // d(sigma_a)/d(sigma_v) so one integration serves both streams.
+    // d(sigma_a)/d(sigma_v) so ONE integration serves both streams.
     std::pair<torch::Tensor, torch::Tensor>
-    forward(const torch::Tensor& x_video, const torch::Tensor& x_audio,
-            const torch::Tensor& text, const torch::Tensor& cond_rows,
+    forward(const torch::Tensor& video_latent, const torch::Tensor& audio_latent,
+            const torch::Tensor& cond_rows, const torch::Tensor& text_states,
+            const struct MinimaxH3Pack& pack,
             const std::vector<torch::Tensor>& rope,
-            const torch::Tensor& mod_row, const torch::Tensor& mod_kind,
-            int64_t video_start, int64_t audio_start, double sigma_v);
+            double sigma_v, double shift_v, double shift_a);
 
     // Qwen3-VL states [L, text_dim] -> refined [L, hidden].
     torch::Tensor refine_text(const torch::Tensor& text_states);
@@ -237,21 +238,61 @@ TORCH_MODULE(MinimaxH3DiT);
 
 // Packed-sequence geometry for one shape. Built once per job and reused across
 // steps: the rope table and modality maps depend only on shape, not timestep.
+//
+// THE TWO PER-TOKEN MAPS ARE DELIBERATELY SEPARATE. `mod_tag` is which of the
+// adaLN projection's three modality slots a row reads, and its values are the
+// CHECKPOINT's ordering (video 0 / text 1 / audio 2) — not a local convention,
+// because they index a learned dimension. `t_class` is which timestep the row
+// runs at, and that cannot be resolved here: the set of distinct timesteps, and
+// therefore each one's row in the adaLN table, is a function of sigma and so
+// changes every step. Folding them into one index at build time would pin the
+// whole job to step 0's schedule.
 struct MinimaxH3Pack {
+    // Timestep classes. Video and audio run the two shifted schedules; the two
+    // conditioning classes pin near t=1 so keyframes are never denoised.
+    enum TClass : int64_t { kTVideo = 0, kTAudio = 1, kTVisualCond = 2, kTAudioCond = 3 };
+    // Modality slots, in the CHECKPOINT's order.
+    enum Tag : int64_t { kTagVideo = 0, kTagText = 1, kTagAudio = 2 };
+
     int64_t text_len   = 0;
     int64_t cond_rows  = 0;
     int64_t audio_rows = 0;
     int64_t video_rows = 0;
     int64_t audio_start = 0, video_start = 0, total = 0;
+    int64_t lat_t = 0, lat_h = 0, lat_w = 0, audio_t = 0;
+    bool    has_visual_cond = false;
+    bool    has_audio_cond  = false;
     torch::Tensor position_ids;   // [S, 3] fp64 -> rope
-    torch::Tensor mod_row;        // [S] int64, which timestep row each token uses
-    torch::Tensor mod_kind;       // [S] int64, 0 text / 1 audio / 2 video
+    torch::Tensor mod_tag;        // [S] int64, Tag
+    torch::Tensor t_class;        // [S] int64, TClass
 
-    static MinimaxH3Pack build(const MinimaxH3Config& cfg, int64_t text_len,
+    // `text_tags` is the presentation's per-token modality tag from the text
+    // encoder ([L] int64, 1 for prose and 0 for the vision block INCLUDING its
+    // flanking start/end tokens). Undefined means all-prose. Passing it is not
+    // optional for fl2va: an image's pad tokens modulated as text produce a
+    // clip that ignores the keyframe rather than failing.
+    //
+    // `keyframe_frames` holds each keyframe's PIXEL frame index; only 0 (first)
+    // and frame_count-1 (last) are representable, which is the model's own
+    // restriction rather than ours.
+    static MinimaxH3Pack build(const MinimaxH3Config& cfg,
+                               const torch::Tensor& text_tags, int64_t text_len,
                                int64_t lat_t, int64_t lat_h, int64_t lat_w,
-                               int64_t audio_t, int64_t keyframes,
-                               torch::Device device);
+                               int64_t audio_t,
+                               const std::vector<int64_t>& keyframe_frames,
+                               int64_t frame_count, torch::Device device);
 };
+
+// Latent <-> packed-row conversions. Public because the pipeline patchifies the
+// keyframe conditioning latents with the same routine the forward uses on the
+// denoised stream — two spellings of this would drift.
+torch::Tensor minimax_h3_patchify_video(const torch::Tensor& latent,
+                                        const MinimaxH3Config& cfg);
+torch::Tensor minimax_h3_unpatchify_video(const torch::Tensor& rows,
+                                          int64_t t, int64_t h, int64_t w,
+                                          const MinimaxH3Config& cfg);
+torch::Tensor minimax_h3_pack_audio(const torch::Tensor& latent);
+torch::Tensor minimax_h3_unpack_audio(const torch::Tensor& rows);
 
 // Rope tables from position ids, matching model.rope_freqs: [S,3] -> [S,96].
 std::vector<torch::Tensor> minimax_h3_rope(const torch::Tensor& position_ids,

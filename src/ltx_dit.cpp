@@ -1112,11 +1112,27 @@ void LtxDiTImpl::free_block(int idx) {
         ltx_record_compute_stream(l->weight_fp4);
         ltx_record_compute_stream(l->weight_scale_blocked);
         ltx_record_compute_stream(l->weight_scale_2);
-        l->weight_fp8 = torch::Tensor();
-        l->weight_scale = torch::Tensor();
-        l->weight_fp4 = torch::Tensor();
-        l->weight_scale_blocked = torch::Tensor();
-        l->weight_scale_2 = torch::Tensor();
+        // RELEASE THE STORAGE, KEEP THE REGISTRATION.
+        //
+        // These are registered buffers now (see LinearNoInit::use_nvfp4), so
+        // assigning an undefined Tensor here severs the member from the module's
+        // buffer map — and the next load_block's set_data() then lands on an
+        // undefined variable and throws "incompatible tensor type". That is
+        // exactly what broke streaming: resident cards never call free_block, so
+        // it only fired where blocks stream.
+        //
+        // set_data(empty) is what the surrounding code already does for the
+        // registered `weight` and `bias` two lines down, for the same reason. It
+        // drops the storage (0 elements) while leaving dtype, device and
+        // registration intact.
+        auto release = [](torch::Tensor& t) {
+            if (t.defined()) t.set_data(torch::empty({0}, t.options()));
+        };
+        release(l->weight_fp8);
+        release(l->weight_scale);
+        release(l->weight_fp4);
+        release(l->weight_scale_blocked);
+        release(l->weight_scale_2);
         l->fp8_gemm_ = false;
         l->nvfp4_gemm_ = false;
         l->weight.set_data(torch::empty({0}, l->weight.options()));

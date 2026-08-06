@@ -250,13 +250,22 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                       .to(torch::kFloat8_e4m3fn).contiguous();
         auto ws = torch::full({1}, scale,
                               torch::TensorOptions().dtype(torch::kFloat32).device(dev));
+        auto adopt8 = [](torch::Tensor& dst, const torch::Tensor& src) {
+            if (dst.defined() && src.defined()
+                && dst.scalar_type() == src.scalar_type()
+                && dst.device() == src.device()) {
+                dst.set_data(src);
+            } else {
+                dst = src;
+            }
+        };
         if (!fp8_registered_) {
             weight_fp8   = register_buffer("weight_fp8",   w8);
             weight_scale = register_buffer("weight_scale", ws);
             fp8_registered_ = true;
         } else {
-            weight_fp8.set_data(w8);
-            weight_scale.set_data(ws);
+            adopt8(weight_fp8,   w8);
+            adopt8(weight_scale, ws);
         }
         weight_scale_host = static_cast<float>(scale);
         fp8_gemm_ = true;
@@ -325,15 +334,29 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         //
         // Registering keeps one TensorImpl shared between the member handle and
         // the module's buffer map, so a reload through set_data updates both.
+        // set_data only when the destination is a live variable of the SAME
+        // type. A caller that cleared the member to an undefined Tensor (or a
+        // reload at a different dtype) would otherwise throw "incompatible
+        // tensor type" from set_data — which is precisely how the streaming path
+        // broke: free_block used to null these out between blocks.
+        auto adopt = [](torch::Tensor& dst, const torch::Tensor& src) {
+            if (dst.defined() && src.defined()
+                && dst.scalar_type() == src.scalar_type()
+                && dst.device() == src.device()) {
+                dst.set_data(src);
+            } else {
+                dst = src;   // first adoption, or a genuine type change
+            }
+        };
         if (!nvfp4_registered_) {
             weight_fp4           = register_buffer("weight_fp4",           packed);
             weight_scale_blocked = register_buffer("weight_scale_blocked", block_scale);
             weight_scale_2       = register_buffer("weight_scale_2",       global_scale);
             nvfp4_registered_    = true;
         } else {
-            weight_fp4.set_data(packed);
-            weight_scale_blocked.set_data(block_scale);
-            weight_scale_2.set_data(global_scale);
+            adopt(weight_fp4,           packed);
+            adopt(weight_scale_blocked, block_scale);
+            adopt(weight_scale_2,       global_scale);
         }
         nvfp4_gemm_ = true;
     }

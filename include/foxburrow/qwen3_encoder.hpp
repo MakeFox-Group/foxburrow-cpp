@@ -144,6 +144,30 @@ struct Qwen3ModelImpl : torch::nn::Module {
         const torch::Tensor& input_ids,
         const std::vector<int>& layer_idxs);
 
+    // VLM-conditioned encode: PRE-BUILT input embeddings and EXTERNAL rope
+    // tables, returning the LAST layer's output with no final norm.
+    //
+    // Three things this exists for, none of which encode_penultimate can express:
+    //
+    //   * The embeddings are not embed_tokens(ids). A vision block splices the
+    //     projected image patches into the middle of the sequence, so the caller
+    //     assembles them.
+    //   * Rope is 3D (MRoPE) and interleaved across the head dim, because an
+    //     image occupies a rectangle of positions rather than a run of them.
+    //     build_freqs_ can only make the 1D table.
+    //   * DeepStack: the vision tower's intermediate features are ADDED into the
+    //     hidden state at image positions after each of the first N layers.
+    //     `deepstack` is one [n_image_tokens, hidden] tensor per such layer and
+    //     `visual_mask` is the [T] bool selecting those positions.
+    //
+    // Streams layers exactly as the other entry points do, which is what makes a
+    // 32B encoder run on a 32 GiB card at all.
+    torch::Tensor encode_embeds_mrope(
+        const torch::Tensor& embeds,
+        const torch::Tensor& cos, const torch::Tensor& sin,
+        const std::vector<torch::Tensor>& deepstack,
+        const torch::Tensor& visual_mask);
+
     foxburrow::nn::Embedding embed_tokens{nullptr};
     torch::nn::ModuleList layers{nullptr};
     RMSNorm norm{nullptr};   // final norm (not applied in encode_penultimate, but loaded for completeness)

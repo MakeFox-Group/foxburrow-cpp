@@ -159,6 +159,21 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         }
     }
 
+    // ---- AWQ pre-quant scales, BEFORE the parameter walk.
+    //
+    // These are not parameters of any module (see LinearImpl::pre_quant_scale
+    // for why), so the loop below never sees them. Without this pass an AWQ
+    // checkpoint loads without complaint and then computes every GEMM against a
+    // weight whose per-input-channel scaling was never undone — a model that
+    // half-works, which is worse than one that fails.
+    for (auto& [lin_name, lin] : linears) {
+        const std::string pqs_key = prefix + lin_name + ".pre_quant_scale";
+        auto pqs = src_fetch(src, pqs_key);
+        if (!pqs) continue;
+        auto cpu = src_cpu(src, pqs_key);
+        lin->pre_quant_scale = cpu.to(src.dtype).to(src.device, /*non_blocking=*/true);
+    }
+
     for (auto& kv : layer.named_parameters(/*recurse=*/true)) {
         auto& dst = kv.value();
         if (!dst.defined() || dst.numel() == 0) continue;
@@ -386,8 +401,10 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
         if (auto* lin = mk.value()->as<foxburrow::nn::LinearImpl>()) {
             record_compute_stream_(lin->weight_fp8);
             record_compute_stream_(lin->weight_scale);
+            record_compute_stream_(lin->pre_quant_scale);
             lin->weight_fp8         = torch::Tensor{};
             lin->weight_scale       = torch::Tensor{};
+            lin->pre_quant_scale    = torch::Tensor{};
             lin->loras.clear();
         }
     }
@@ -748,6 +765,74 @@ torch::Tensor Qwen3ModelImpl::encode_concat_layers(
             "encode_concat_layers: layer ", wanted[j], " not captured");
     }
     return torch::cat(captures, /*dim=*/-1);
+}
+
+// ---------------------------------------------------------------------------
+// encode_embeds_mrope — VLM-conditioned encode. See the header for why the
+// embeddings, the rope tables and the deepstack features all come from outside.
+// ---------------------------------------------------------------------------
+torch::Tensor Qwen3ModelImpl::encode_embeds_mrope(
+    const torch::Tensor& embeds,
+    const torch::Tensor& cos, const torch::Tensor& sin,
+    const std::vector<torch::Tensor>& deepstack,
+    const torch::Tensor& visual_mask)
+{
+    torch::NoGradGuard ng;
+    TORCH_CHECK(embeds.dim() == 3, "encode_embeds_mrope: embeds must be [B, T, H]");
+
+    auto h = embeds;
+    const auto N = layers->size();
+
+    // DeepStack injection: after layer i, add feature set i at the image rows.
+    // It is an in-place scatter on a masked view rather than a full-tensor add
+    // because the features cover only the image tokens.
+    auto inject = [&](std::size_t i) {
+        if (i >= deepstack.size() || !deepstack[i].defined()) return;
+        TORCH_CHECK(visual_mask.defined(),
+                    "encode_embeds_mrope: deepstack features without a visual mask");
+        auto rows = h.index({visual_mask});
+        h.index_put_({visual_mask}, rows + deepstack[i].to(rows.options()));
+    };
+
+    if (streamer_.enabled() && !prefetcher_ && N > 0) {
+        prefetcher_ = std::make_unique<BlockPrefetcher>(streamer_.device, streamer_.dtype);
+        prefetcher_->configure(streamer_.file, /*mapper=*/{});
+        prefetcher_->configure_lookahead(*layers[0], streamer_.prefetch_depth);
+    }
+
+    if (!streamer_.enabled() || !prefetcher_) {
+        for (std::size_t i = 0; i < N; ++i) {
+            h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
+            inject(i);
+        }
+        return h;
+    }
+
+    prefetcher_->reset();
+    const int D = std::min(prefetcher_->lookahead(), static_cast<int>(N));
+    for (int j = 0; j < D; ++j) {
+        auto& block = *layers[j];
+        const int layer_idx = j;
+        prefetcher_->prefetch_via_loader([&block, layer_idx, this]() {
+            stream_load_qwen_layer(block, layer_idx, streamer_, /*sync_at_end=*/false);
+        });
+    }
+    for (std::size_t i = 0; i < N; ++i) {
+        prefetcher_->wait_for_next();
+        h = layers[i]->as<Qwen3DecoderLayerImpl>()->forward(h, cos, sin);
+        inject(i);
+        const int next = static_cast<int>(i) + D;
+        if (next < static_cast<int>(N)) {
+            auto& nblock = *layers[next];
+            const int nidx = next;
+            prefetcher_->prefetch_via_loader([&nblock, nidx, this]() {
+                stream_load_qwen_layer(nblock, nidx, streamer_, /*sync_at_end=*/false);
+            });
+        }
+        stream_unload_qwen_layer(*layers[i]);
+    }
+    prefetcher_->synchronize();
+    return h;
 }
 
 }  // namespace foxburrow

@@ -98,7 +98,24 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         int row_size   = 0;         // 0 = full out; else this many rows
     };
 
-    torch::Tensor forward(const torch::Tensor& input) {
+    // AWQ PRE-QUANT SCALE. Activation-aware quantisation moves per-input-channel
+    // scale OUT of the weight and into the activation: the checkpoint stores
+    // W' = W * s and expects x' = x / s, so the product is unchanged while the
+    // weight's dynamic range is flattened enough to survive 4 bits.
+    //
+    // It is stored as the RECIPROCAL already (the reference multiplies), so this
+    // multiplies too. Dropping it entirely still produces output — just output
+    // computed with a systematically mis-scaled weight, which reads as a model
+    // that "sort of works", which is the worst failure mode to debug.
+    //
+    // Deliberately NOT a registered parameter: same reason as weight_fp8 below.
+    // Empty on every layer that does not carry one.
+    torch::Tensor pre_quant_scale;   // [in_features]
+
+    torch::Tensor forward(const torch::Tensor& input_raw) {
+        const torch::Tensor input = pre_quant_scale.defined()
+            ? input_raw * pre_quant_scale.to(input_raw.scalar_type())
+            : input_raw;
         torch::Tensor out;
         if (nvfp4_gemm_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
             // Native NVFP4 GEMM. Weights stay PACKED at 4 bits, so a 12B encoder

@@ -101,6 +101,10 @@ struct MinimaxH3Config {
     bool    stream_blocks   = false;
     int     prefetch_depth  = 2;
 
+    // Set by config_from_file from the qkv width; head_dim is fixed at 128 so
+    // num_heads follows from it rather than being assumed.
+    int64_t inner_from_qkv  = 7168;
+
     int64_t inner()           const { return num_heads * head_dim; }
     int64_t video_patch_dim() const { return latents_dim * patch_t * patch_h * patch_w; }
 };

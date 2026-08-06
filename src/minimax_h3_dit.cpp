@@ -328,6 +328,142 @@ std::vector<torch::Tensor> minimax_h3_rope(const torch::Tensor& position_ids,
     return {half.cos().to(dt), half.sin().to(dt)};
 }
 
+MinimaxH3Config MinimaxH3DiTImpl::config_from_file(SafetensorsFile& f) {
+    MinimaxH3Config c;
+    auto dim = [&](const std::string& k, int axis) -> int64_t {
+        auto e = f.get(k);
+        if (!e) throw std::runtime_error("minimax-h3: checkpoint missing '" + k + "'");
+        return static_cast<int64_t>(e->shape.at(static_cast<std::size_t>(axis)));
+    };
+    // Read the shapes rather than trusting defaults — the pruned/curve form
+    // differs from the reference in time_embed_dim, and a silent mismatch there
+    // produces a model that loads and generates noise.
+    c.hidden   = dim("condition_proj.weight", 0);
+    c.text_dim = dim("condition_proj.weight", 1);
+    // qkv/mlp weights are NVFP4-PACKED: the stored in-dim is half the real one.
+    c.inner_from_qkv = dim("blocks.0.attn.qkv_proj.weight", 0) / 3;
+    c.num_heads      = static_cast<int>(c.inner_from_qkv / c.head_dim);
+    c.ffn            = dim("blocks.0.mlp.fc2.weight", 1) * 2;
+    c.time_embed_dim = dim("adaln_t_table", 1);
+    c.adaln_grid     = dim("adaln_t_table", 0);
+    c.rope_inv_len   = dim("rope.inv_freq", 0);
+    c.audio_dim      = dim("final_layer.audio_out.weight", 0);
+
+    int layers = 0, refiners = 0;
+    for (const auto& k : f.keys()) {
+        if (k.rfind("blocks.", 0) == 0) {
+            const auto rest = k.substr(7);
+            const auto dot = rest.find('.');
+            if (dot != std::string::npos)
+                layers = std::max(layers, std::stoi(rest.substr(0, dot)) + 1);
+        } else if (k.rfind("token_refiner.blocks.", 0) == 0) {
+            const auto rest = k.substr(21);
+            const auto dot = rest.find('.');
+            if (dot != std::string::npos)
+                refiners = std::max(refiners, std::stoi(rest.substr(0, dot)) + 1);
+        }
+    }
+    c.num_layers     = layers;
+    c.refiner_layers = refiners;
+    return c;
+}
+
+void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype) {
+    torch::NoGradGuard ng;
+    int loaded = 0, missing = 0, quantised = 0;
+
+    auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
+        auto e = f.get(key);
+        if (!e) { ++missing; return; }
+        dst.set_data(f.materialize(key).to(dt).to(device));
+        ++loaded;
+    };
+
+    // A Linear whose weight may be NVFP4-packed. Identical triple to LTX:
+    // weight U8 [out, in/2] + weight_scale F8_E4M3 (blocked, as stored) +
+    // weight_scale_2 F32 scalar. Handing the block scale over unswizzled would
+    // silently produce plausible-but-wrong numbers, so it is passed through
+    // exactly as stored — that is the layout the tensor cores read.
+    auto put_lin = [&](nn::Linear& l, const std::string& base) {
+        const std::string wk = base + ".weight";
+        auto we  = f.get(wk);
+        auto se  = f.get(base + ".weight_scale");
+        auto se2 = f.get(base + ".weight_scale_2");
+        if (we && se && se2 && we->dtype == "U8"
+            && foxburrow::nvfp4::has_nvfp4_tensorcores(device)) {
+            auto packed = f.materialize(wk).to(device);
+            auto sc     = f.materialize(base + ".weight_scale").to(device);
+            auto g2     = f.materialize(base + ".weight_scale_2").to(torch::kFloat32).to(device);
+            l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++quantised;
+        } else if (we) {
+            put(l->weight, wk, dtype);
+        } else {
+            ++missing;
+        }
+        if (l->bias.defined()) {
+            auto be = f.get(base + ".bias");
+            if (be) put(l->bias, base + ".bias", l->bias.scalar_type());
+        }
+    };
+
+    // ---- embedders. video/audio patch projections and the output heads are
+    // the checkpoint's fp32 island; they decode straight to/from latents.
+    put_lin(video_patch_proj, "video_patch_proj");
+    put_lin(audio_patch_proj, "audio_patch_proj");
+    put_lin(condition_proj,   "condition_proj");
+    put(adaln_t_table, "adaln_t_table", torch::kFloat32);
+    put(rope_inv_freq, "rope.inv_freq", torch::kFloat32);
+
+    // ---- token refiner (BF16 throughout; not part of the quantised 200)
+    for (int i = 0; i < cfg_.refiner_layers; ++i) {
+        const std::string p = "token_refiner.blocks." + std::to_string(i) + ".";
+        auto& b = refiner_[static_cast<std::size_t>(i)];
+        put_lin(b->attn->qkv_proj, p + "attn.qkv_proj");
+        put_lin(b->attn->out_proj, p + "attn.out_proj");
+        put(b->attn->q_norm_w, p + "attn.q_norm.weight", dtype);
+        put(b->attn->k_norm_w, p + "attn.k_norm.weight", dtype);
+        put_lin(b->mlp->fc1, p + "mlp.fc1");
+        put_lin(b->mlp->fc2, p + "mlp.fc2");
+        put(b->norm1_w, p + "norm1.weight", dtype);
+        put(b->norm2_w, p + "norm2.weight", dtype);
+    }
+    put(refiner_final_norm_w, "token_refiner.final_norm.weight", dtype);
+
+    // ---- 50 DiT blocks
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        const std::string p = "blocks." + std::to_string(i) + ".";
+        auto& b = blocks_[static_cast<std::size_t>(i)];
+        put_lin(b->attn->qkv_proj, p + "attn.qkv_proj");
+        put_lin(b->attn->out_proj, p + "attn.out_proj");
+        put(b->attn->q_norm_w, p + "attn.q_norm.weight", dtype);
+        put(b->attn->k_norm_w, p + "attn.k_norm.weight", dtype);
+        put_lin(b->mlp->fc1, p + "mlp.fc1");
+        put_lin(b->mlp->fc2, p + "mlp.fc2");
+        put(b->norm1_w, p + "norm1.weight", dtype);
+        put(b->norm2_w, p + "norm2.weight", dtype);
+        // adaLN stays at its stored precision (F16 here) — it is tiny and its
+        // error is multiplicative across every block and step.
+        put_lin(b->adaln_proj->linear, p + "adaln_proj.linear");
+    }
+
+    // ---- final layer
+    put(final_norm_w, "final_layer.norm.weight", dtype);
+    put_lin(final_adaln->linear, "final_layer.adaln_proj.linear");
+    put_lin(video_out, "final_layer.video_out");
+    put_lin(audio_out, "final_layer.audio_out");
+
+    spdlog::info("[minimax-h3] loaded {} tensors ({} NVFP4 layers, {} missing) "
+                 "onto {} — {} blocks, hidden {}, ffn {}",
+                 loaded, quantised, missing, device.str(), cfg_.num_layers,
+                 cfg_.hidden, cfg_.ffn);
+    if (missing > 0)
+        throw std::runtime_error("minimax-h3: " + std::to_string(missing) +
+                                 " tensors missing from the checkpoint");
+}
+
 MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg, int64_t text_len,
                                    int64_t lat_t, int64_t lat_h, int64_t lat_w,
                                    int64_t audio_t, int64_t keyframes,

@@ -277,6 +277,7 @@ add_library(foxburrow_core STATIC
     src/ltx_upsampler.cpp
     src/ltx_dit.cpp
     src/minimax_h3_dit.cpp
+    src/minimax_h3_vae.cpp
     src/ltx_pipeline.cpp
     src/shared_module_guard.cpp
     src/nvfp4.cpp

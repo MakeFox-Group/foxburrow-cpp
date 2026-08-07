@@ -326,6 +326,12 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         // a plain velocity Euler step — no ancestral / SDE variant is validated
         // against the turbo LoRA, so only Euler is offered.
         m["wan"]    = flow;
+        // MiniMax-H3. res_multistep, and ONLY res_multistep: ComfyUI's official
+        // H3 templates and the NVFP4 release both specify it, and the pipeline
+        // implements exactly that integrator. Advertising it explicitly (rather
+        // than leaving the family absent, which reads as "not sampler-gated")
+        // is what makes the bot's /sampler list honest for this family.
+        m["h3"]     = { {"res_multistep", "", "RES Multistep", false} };
         return m;
     }();
     return kMenu;

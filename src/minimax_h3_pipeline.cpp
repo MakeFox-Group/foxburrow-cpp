@@ -458,6 +458,21 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     const SharedModuleGuard _lk(text_mu_, device_, SharedModuleGuard::Mode::Exclusive);
     record_module_stream(*te, device_);
     auto enc = te->encode(req.positive_prompt, images);
+
+    // ONE LINE PER TEXT ENCODE, permanently. Conditioning failure is never
+    // visible downstream — the DiT happily samples its unconditional prior from
+    // garbage context and returns a clean, coherent video of the wrong thing,
+    // which is indistinguishable from "the prompt was weak" unless something
+    // states what the encoder actually produced.
+    {
+        auto f = enc.states.to(torch::kFloat32);
+        const auto nonfinite = (~torch::isfinite(f)).sum().item<int64_t>();
+        spdlog::info("[h3-text] {} tokens x {} dim — mean {:.4f} std {:.4f} "
+                     "min {:.3f} max {:.3f} non-finite {}",
+                     enc.states.size(1), enc.states.size(2),
+                     f.mean().item<float>(), f.std().item<float>(),
+                     f.min().item<float>(), f.max().item<float>(), nonfinite);
+    }
     return {enc.states, enc.tags};
 }
 

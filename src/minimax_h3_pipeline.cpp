@@ -422,11 +422,19 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // from stealing each other's module.
     std::string lkey;
     for (const auto& lr : req.loras) lkey += "#" + lr.name + "@" + std::to_string(lr.scale);
-    const auto payload = payload_hash_of(content_tag(df->path()) + ":h3_dit" + lkey);
-
-    // Held copy built with a different stack: drop it before anything else looks
-    // at dit_, or the warm-path branch below would adopt it.
-    if (dit_ && lkey != dit_lora_key_) unload_dit();
+    // PAYLOAD IS THE WEIGHTS, NOT THE LORA STACK.
+    //
+    // Folding the stack in meant a LoRA'd job resolved to a DIFFERENT store
+    // entry and so REBUILT the DiT through the BuildFn -- a path no reference
+    // takes. ComfyUI patches the already-loaded model (add_object_patch /
+    // bypass hooks); it never reconstructs it to attach a LoRA. Rebuilding an
+    // in-place-quantised module through the store is exactly what the cache
+    // warns against: its host master cannot capture the NVFP4 install, so the
+    // entry is only correct on the build that made it.
+    //
+    // The LoRA is applied to the loaded module below instead, and cleared when
+    // the stack changes -- which is what clear_loras() exists for.
+    const auto payload = payload_hash_of(content_tag(df->path()) + ":h3_dit");
 
     if (const auto warm = h3_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
         dit_ && warm.valid()) {
@@ -450,9 +458,8 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
             payload, device_, dtype_, "h3_dit", "H3-DiT",
             // Highest retention: 11.9 GiB that runs every step of every job.
             /*evict_priority=*/0.9, df,
-            [df, loras = req.resolved_loras](MinimaxH3DiT& m, torch::Device dev,
-                                             c10::ScalarType dt,
-                                             const std::shared_ptr<const Weights>&) {
+            [df](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
+                 const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_DIT, "H3-DiT");
                 m = MinimaxH3DiT(MinimaxH3DiTImpl::config_from_file(*df));
                 m->load(*df, dev, dt);
@@ -460,35 +467,38 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // so the bf16 `weight` the baking path writes into is empty and
                 // never read. One APPLY_LORA row per file so the queue log shows
                 // which LoRA cost what.
-                // Loaded ONCE for the whole stack and only if a LoRA actually
-                // needs it: 5.5 MiB, but pointless work for a LoRA with no adaLN
-                // adapters, which is the common case.
-                torch::Tensor curve_grid;
-                if (!loras.empty() && std::filesystem::exists(h3_adaln_curve_grid_path())) {
-                    try {
-                        auto gf = SafetensorsFile::open(h3_adaln_curve_grid_path());
-                        for (const auto& k : gf->keys()) {
-                            curve_grid = gf->materialize(k).to(dev).to(torch::kFloat32);
-                            break;
-                        }
-                    } catch (const std::exception& e) {
-                        spdlog::warn("[minimax-h3] adaLN curve grid unreadable ({}); "
-                                     "adaLN adapters will be skipped", e.what());
-                    }
-                }
-                for (const auto& [file, scale] : loras) {
-                    ComponentLoadScope _lr(StageKind::APPLY_LORA,
-                                           file->path().filename().string());
-                    m->apply_lora(*file, scale, dev, dt, curve_grid);
-                }
             },
             /*family=*/"h3", /*min_bytes=*/nullptr);
         dit_ = loaded.model;
         dit_payload_ = payload;
-        dit_lora_key_ = lkey;
         dit_mu_ = loaded.mu;
         publish_writer_fence(dit_mu_, device_);
         dit_token_ = loaded.token;
+    }
+    // Apply the stack to the LOADED module, the way ComfyUI patches a live
+    // model. Re-applied only when the stack actually changes; clear_loras()
+    // first so deltas can never accumulate across jobs on a shared module.
+    if (lkey != dit_lora_key_) {
+        dit_->clear_loras();
+        torch::Tensor curve_grid;
+        if (!req.resolved_loras.empty()
+            && std::filesystem::exists(h3_adaln_curve_grid_path())) {
+            try {
+                auto gf = SafetensorsFile::open(h3_adaln_curve_grid_path());
+                for (const auto& k : gf->keys()) {
+                    curve_grid = gf->materialize(k).to(device_).to(torch::kFloat32);
+                    break;
+                }
+            } catch (const std::exception& e) {
+                spdlog::warn("[minimax-h3] adaLN curve grid unreadable ({})", e.what());
+            }
+        }
+        for (const auto& [file, scale] : req.resolved_loras) {
+            ComponentLoadScope _lr(StageKind::APPLY_LORA,
+                                   file->path().filename().string());
+            dit_->apply_lora(*file, scale, device_, dtype_, curve_grid);
+        }
+        dit_lora_key_ = lkey;
     }
     return dit_;
 }

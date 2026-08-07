@@ -76,7 +76,13 @@ torch::Tensor H3VaeFeedForwardImpl::forward(const torch::Tensor& x) {
     auto h = w1->forward(x);
     auto gate = h.narrow(-1, 0, inner_);
     auto val  = h.narrow(-1, inner_, inner_);
-    return w2->forward(torch::silu(gate) * val);
+    // Same fix as the DiT MLP: silu(gate) * val allocated twice, once for the
+    // activation and once for the product. `val` is a disjoint slice of w1's
+    // output, so the product can be written back over the activation. 36 blocks
+    // per chunk, every chunk, at ff inner 8192.
+    auto act = torch::silu(gate);
+    act.mul_(val);
+    return w2->forward(act);
 }
 
 // ---------------------------------------------------------------------------
@@ -105,14 +111,28 @@ torch::Tensor H3VaeAttentionImpl::forward(const torch::Tensor& x,
 
     if (rope.size() == 2 && rope[0].defined()) {
         const int64_t half = rope[0].size(-1);      // rope covers 2*half channels
-        auto apply = [&](torch::Tensor t) {
-            auto rot  = t.narrow(-1, 0, half * 2);
-            auto pass = t.narrow(-1, half * 2, dim_head_ - half * 2);
-            auto a = rot.narrow(-1, 0, half);
-            auto bb = rot.narrow(-1, half, half);
-            auto c  = rope[0].view({1, s, 1, half});
-            auto sn = rope[1].view({1, s, 1, half});
-            return torch::cat({a * c - bb * sn, a * sn + bb * c, pass}, -1);
+        auto c  = rope[0].view({1, s, 1, half});
+        auto sn = rope[1].view({1, s, 1, half});
+        // Same fix as the DiT's RoPE: write the rotation straight into the
+        // destination with fused multiply-adds rather than building both halves
+        // and cat()ing them with the tail. Four half-width temporaries plus a
+        // full-width result, per tensor, per block, 36 blocks per chunk.
+        // Identical ops in identical order -- bit-identical output.
+        auto apply = [&](const torch::Tensor& t) {
+            auto out  = torch::empty_like(t);
+            auto a    = t.narrow(-1, 0, half);
+            auto bb   = t.narrow(-1, half, half);
+            auto o_ra = out.narrow(-1, 0, half);
+            auto o_rb = out.narrow(-1, half, half);
+            torch::mul_out(o_ra, a, c);
+            o_ra.addcmul_(bb, sn, -1.0);          // a*c - bb*sn
+            torch::mul_out(o_rb, a, sn);
+            o_rb.addcmul_(bb, c, 1.0);            // a*sn + bb*c
+            if (dim_head_ > half * 2) {
+                out.narrow(-1, half * 2, dim_head_ - half * 2)
+                   .copy_(t.narrow(-1, half * 2, dim_head_ - half * 2));
+            }
+            return out;
         };
         q = apply(q);
         k = apply(k);

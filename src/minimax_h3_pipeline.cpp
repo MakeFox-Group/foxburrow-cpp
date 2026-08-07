@@ -911,9 +911,16 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     }();
     const auto sig = use_beta ? h3_sigmas_beta(std::max(1, req.steps), shift_v)
                               : h3_sigmas(std::max(1, req.steps), shift_v);
-    spdlog::info("[minimax-h3] sampler={} scheduler={} steps={} sigmas={}",
-                 req.sampler.empty() ? "euler" : req.sampler,
-                 use_beta ? "beta" : "simple", req.steps, sig.size() - 1);
+    {
+        std::string lad;
+        for (double s : sig) {
+            if (!lad.empty()) lad += ", ";
+            char b[16]; std::snprintf(b, sizeof(b), "%.4f", s); lad += b;
+        }
+        spdlog::info("[minimax-h3] sampler={} scheduler={} steps={} ladder=[{}]",
+                     req.sampler.empty() ? "euler" : req.sampler,
+                     use_beta ? "beta" : "simple", req.steps, lad);
+    }
 
     // RES_MULTISTEP (eta = 0) is what H3 is meant to be sampled with: ComfyUI's
     // official templates and the NVFP4 release both specify it, and it is
@@ -1024,9 +1031,16 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         report_step(static_cast<int>(i) + 1, static_cast<int>(sig.size()) - 1);
     }
 
-    // NOTHING TO UNDO. x_a is the audio latent itself throughout -- it was
-    // stepped on its own sigma rather than carried onto the video schedule, so
-    // it goes to the audio VAE exactly as it stands.
+    // UNDO THE CARRY. x_a is the carried variable throughout:
+    //   X_a = (1 + (scale-1)*(1-sigma_v)) * x_a,  scale = shift_v/shift_a
+    // At sigma_v = 0 that factor is exactly `scale`, so the audio VAE must be
+    // handed X_a / scale.
+    //
+    // This was deleted when audio briefly moved to its own clock, and NOT
+    // restored when the carry came back for er_sde -- so the VAE was fed a
+    // latent 4x too large. That is the blown-out audio.
+    const double a_scale = shift_v / shift_a;
+    if (a_scale != 1.0) x_a = x_a / a_scale;
     return {x_v, x_a};
 }
 

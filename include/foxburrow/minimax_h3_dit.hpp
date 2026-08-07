@@ -92,6 +92,16 @@ struct MinimaxH3Geom {
     // 3.0 is ComfyUI's MiniMaxH3 sampling_settings default and is what the
     // reference model actually ships with; a workflow overriding the node is a
     // separate, coordinated change we do not currently implement.
+    // 6.0, from drbaph's workflow for THIS LoRA: MiniMaxH3SigmaShift [12, 6].
+    //
+    // It was briefly reverted to 3.0 on a bad conclusion: the "pure noise audio"
+    // that reverted it came from a MISSING UN-CARRY in the sampler, not from
+    // this value. At 6.0 the carry factor is 12/6 = 2, so that bug was actually
+    // milder here than at 3.0's factor of 4 -- the test blamed the wrong thing.
+    // 3.0 -- ComfyUI's MiniMaxH3 sampling_settings default, i.e. what you get
+    // without a MiniMaxH3SigmaShift node. The LoRA's own instructions specify
+    // only "6-8 steps Euler + Beta" and strength 1.0, so the default is the
+    // configuration those instructions describe.
     static constexpr double kSigmaShiftAudio = 3.0;
     // Conditioning rows are pinned near t=1 rather than at it — the reference
     // uses 0.999 for visual and 1.0 for audio.

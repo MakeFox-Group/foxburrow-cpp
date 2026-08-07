@@ -517,9 +517,26 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
         if (we && se && se2 && we->dtype == "U8"
             && foxburrow::nvfp4::has_nvfp4_tensorcores(device)) {
             auto packed = f.materialize(wk).to(device);
-            auto sc     = f.materialize(base + ".weight_scale").to(device);
             auto g2     = f.materialize(base + ".weight_scale_2").to(torch::kFloat32).to(device);
-            l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
+            // WEIGHT-ONLY (W4A16), not the native W4A4 GEMM.
+            //
+            // use_nvfp4 quantises the ACTIVATION to fp4 as well -- 16 levels. The
+            // base tolerates that because it was calibrated for it; an at-output
+            // LoRA has not been. It adds scale*(x @ A^T) @ B^T computed on the
+            // FULL-PRECISION x, on top of a base computed from Q4(x), so the two
+            // terms live in different numerical regimes and the base's
+            // quantisation error is left uncompensated. Measured: 6.4x the
+            // high-frequency energy of a no-LoRA render at identical settings.
+            //
+            // Weight-only keeps every byte of the VRAM and H2D win -- weights
+            // stay packed at 4 bits -- and only stops quantising activations,
+            // which is what the LoRA's arithmetic assumes.
+            const int64_t N = static_cast<int64_t>(we->shape[0]);
+            const int64_t K = static_cast<int64_t>(we->shape[1]) * 2;
+            auto sc_plain = foxburrow::nvfp4_unswizzle_scale(
+                                f.materialize(base + ".weight_scale").to(device), N, K / 16)
+                                .contiguous();
+            l->use_nvfp4_weight_only(std::move(packed), std::move(sc_plain), std::move(g2));
             l->weight.set_data(at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;

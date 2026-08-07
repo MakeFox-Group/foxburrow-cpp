@@ -252,7 +252,17 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 // being corrupted rather than a value added -- an aliased or
                 // workspace-backed output that is not safe to mutate -- the
                 // measurement reads x1.0000 while the contents are wrecked.
-                constexpr bool kFusedLoraAddmm = false;
+                // RE-ENABLED. Both this and the out-of-place accumulate below
+                // were disabled while hunting a corruption that turned out to be
+                // the LoRA FILE (the non-EMA ckpt850, which its author documents
+                // as over-sharpened). Neither was ever implicated.
+                //
+                // Leaving them off is not free: the general path materialises a
+                // [tokens, out_features] delta AND, out-of-place, a second
+                // full-size out -- ~2.6 GiB of transients per module on H3's
+                // mlp.fc1, which OOM-looped the card at 8 steps. addmm_
+                // accumulates inside cuBLAS with no temporary at all.
+                constexpr bool kFusedLoraAddmm = true;
                 const int64_t nout = out.size(-1);
                 bool fused = false;
                 if (kFusedLoraAddmm
@@ -314,7 +324,13 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 // bad module among 259 would almost never be sampled. This runs
                 // on EVERY module for the first forward only (259 reductions,
                 // once) and reports the worst ratio seen.
-                {
+                // Disabled: it allocated two full-size abs() copies per module
+                // for its first 259 calls, which is real VRAM pressure on a card
+                // that is already tight. It did its job -- it proved the delta
+                // was inert on every module -- and can be switched back on if a
+                // LoRA is ever suspected again.
+                constexpr bool kLoraFullSweep = false;
+                if (kLoraFullSweep) {
                     static std::atomic<int> s_full_sweep{0};
                     if (s_full_sweep.load(std::memory_order_relaxed) < 259
                         && delta.defined()) {

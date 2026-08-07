@@ -582,6 +582,25 @@ struct LtxConfig {
     // Requires sm_89+; sage_attn_fp8 falls back to SDPA internally on older
     // cards rather than faulting the context.
     bool sage = true;
+
+    // [ltx] LTXVScheduler parameters — the ladder is generated from these, and
+    // the right values depend on WHICH checkpoint is loaded:
+    //
+    //   distilled 1.1  base_shift 0.95  max_shift 2.05  terminal 0.10
+    //   Sulphur-2 dev  base_shift 0.80  max_shift 2.72  terminal 0.00
+    //     (from workflows/"ltx23_i2v base.json": LTXVScheduler [50, 2.72, 0.8,
+    //      True, 0], where the widget order is steps, max_shift, base_shift,
+    //      stretch, terminal)
+    //
+    // These were hardcoded to the distilled values, which silently gave the
+    // dev checkpoint the wrong ladder. There is no per-model config for LTX
+    // yet, so a burrow running the dev model sets these in its own INI and
+    // reverts them to switch back. The 8-step manual distilled ladder is
+    // unaffected: it bypasses this formula entirely.
+    double sched_base_shift = 0.95;
+    double sched_max_shift  = 2.05;
+    double sched_terminal   = 0.10;
+    bool   sched_stretch    = true;
 };
 
 // Scheduler weights — INI knobs surfacing the Scheduler scoring

@@ -56,6 +56,12 @@ struct RuntimeTuning {
     bool h3_sage = true;
     // [ltx] sage — SageAttention2++ for the LTX DiT's video self-attention only.
     bool ltx_sage = true;
+    // [ltx] LTXVScheduler ladder parameters — distilled and dev checkpoints want
+    // different values; see config.hpp.
+    double ltx_sched_base_shift = 0.95;
+    double ltx_sched_max_shift  = 2.05;
+    double ltx_sched_terminal   = 0.10;
+    bool   ltx_sched_stretch    = true;
     // [minimax_h3] fbcache* — First-Block-Cache step skipping. Default OFF; this
     // is the one H3 knob that trades accuracy for speed. See config.hpp.
     // [minimax_h3] stream_text_encoder — stream the 50 decoder layers so the DiT

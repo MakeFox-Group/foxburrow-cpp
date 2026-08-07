@@ -11,6 +11,7 @@
 #include "foxburrow/nvfp4_native.hpp"   // has_nvfp4_tensorcores — packed-vs-dequant residency
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / LoraBakeScope — per-component LOAD_* timing rows
 #include "foxburrow/vram_ledger.hpp"
+#include "foxburrow/runtime_tuning.hpp"   // [ltx] scheduler ladder parameters
 
 #include <unordered_set>
 #include "foxburrow/component_model.hpp"
@@ -1744,9 +1745,27 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
         spdlog::info("[ltx] schedule: {} ({} steps, scheduler='{}')",
                      use_ltxv ? "ltxv-formula" : "distilled-manual",
                      req.steps, req.scheduler);
+        // Ladder parameters come from [ltx] now rather than being hardcoded to
+        // the distilled checkpoint's values -- the Sulphur-2 dev model wants
+        // base_shift 0.8 / max_shift 2.72 / terminal 0.0 against the distill's
+        // 0.95 / 2.05 / 0.1, and using one set for the other is a real quality
+        // change, not a rounding difference. See config.hpp.
+        const auto& lt = runtime_tuning();
         const auto sig = ltx_sigmas(req.steps, geo.base_tokens(),
-                                    0.95, 2.05, true, 0.1,
+                                    lt.ltx_sched_base_shift, lt.ltx_sched_max_shift,
+                                    lt.ltx_sched_stretch, lt.ltx_sched_terminal,
                                     /*manual_8step_ladder=*/!use_ltxv);
+        {
+            std::string lad;
+            for (double v : sig) {
+                if (!lad.empty()) lad += ", ";
+                char b[16]; std::snprintf(b, sizeof(b), "%.4f", v); lad += b;
+            }
+            spdlog::info("[ltx] ladder base_shift={} max_shift={} terminal={} "
+                         "stretch={} -> [{}]",
+                         lt.ltx_sched_base_shift, lt.ltx_sched_max_shift,
+                         lt.ltx_sched_terminal, lt.ltx_sched_stretch, lad);
+        }
         for (int i = 0; i < req.steps; ++i) {
             // Per-step progress AND the cancellation poll (report_step does both
             // -- see progress.cpp). Without this a cancelled LTX job kept its GPU

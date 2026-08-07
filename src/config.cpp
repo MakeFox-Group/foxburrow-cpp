@@ -1185,6 +1185,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     if (auto* s = find_section(ini, "ltx")) {
         c.ltx.cuda_graph = get_or<bool>(*s, "cuda_graph", c.ltx.cuda_graph);
         c.ltx.sage       = get_or<bool>(*s, "sage", c.ltx.sage);
+        c.ltx.sched_base_shift = get_or<double>(*s, "sched_base_shift", c.ltx.sched_base_shift);
+        c.ltx.sched_max_shift  = get_or<double>(*s, "sched_max_shift",  c.ltx.sched_max_shift);
+        c.ltx.sched_terminal   = get_or<double>(*s, "sched_terminal",   c.ltx.sched_terminal);
+        c.ltx.sched_stretch    = get_or<bool>(*s, "sched_stretch",      c.ltx.sched_stretch);
     }
 
     if (auto* s = find_section(ini, "scheduler")) {

@@ -645,10 +645,20 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     const std::size_t act_rows =
         static_cast<std::size_t>(geo_for_fit.video_tokens())
         + static_cast<std::size_t>(geo_for_fit.audio_t) * 2ull + 2048ull;
+    // COMPUTED from this checkpoint's own widths at this job's token count --
+    // see MinimaxH3Config::activation_bytes. Replaces both the per-token
+    // constant (a calibration taken at 25752 tokens, which under-predicted by
+    // enough at 41472 to turn a ~50 s denoise into 93 s of OOM-retry grinding)
+    // and the peak-meter EWMA that briefly replaced it. The meter was the wrong
+    // instrument: allocated_bytes.peak counts blocks the CACHING ALLOCATOR is
+    // holding, not bytes the forward needs -- reserved 12724 MiB against live
+    // 6340 MiB on this very card -- so sizing from it reserves the bloat as if
+    // it were data, and that is what pushed 10 s clips into streaming.
+    const std::size_t elem_b = c10::elementSize(dtype_);
+    const auto cfg_for_fit = MinimaxH3DiTImpl::config_from_file(*df);
     const std::size_t act_seed =
-        static_cast<std::size_t>(static_cast<double>(act_rows)
-                                 * vram_coeff::kH3DitGateBpp * 1024.0)
-        + (64ull << 20);
+        cfg_for_fit.activation_bytes(static_cast<std::int64_t>(act_rows), elem_b,
+                                     runtime_tuning().h3_sage);
 
     // MEASURED, NOT COMPILED IN. The constant above is a per-token calibration
     // taken at 25752 tokens, and it does NOT hold as tokens grow: a 241-frame
@@ -665,20 +675,12 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // the FIRST run at an unseen geometry -- unavoidable, since nothing has
     // measured it yet -- but it self-corrects from then on instead of trusting
     // a constant forever.
-    std::size_t job_act_bytes = act_seed;
-    bool have_measured_act = false;
-    if (device_.is_cuda()) {
-        if (auto* pk = Gpus::instance().card(device_.index()).peaks()) {
-            const auto key = h3_dit_peak_key(geo_for_fit);
-            job_act_bytes = vram_cost::resolve(*pk, key, act_seed, 0).transient_bytes;
-            if (const std::size_t seen = pk->predicted_max(key); seen > 0) {
-                have_measured_act = true;
-                spdlog::info("[minimax-h3] DiT activation: measured {} MiB "
-                             "(seed said {} MiB) for {} tokens",
-                             seen >> 20, act_seed >> 20, act_rows);
-            }
-        }
-    }
+    const std::size_t job_act_bytes = act_seed;
+    spdlog::info("[minimax-h3] DiT activation: {} MiB computed for {} tokens "
+                 "(hidden {} inner {} ffn {} @ {}B, sage={})",
+                 job_act_bytes >> 20, act_rows, cfg_for_fit.hidden,
+                 cfg_for_fit.inner(), cfg_for_fit.ffn, elem_b,
+                 runtime_tuning().h3_sage);
 
     if (const auto warm = h3_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
         dit_ && warm.valid()) {
@@ -747,8 +749,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
             payload, device_, dtype_, "h3_dit", "H3-DiT",
             // Highest retention: 11.9 GiB that runs every step of every job.
             /*evict_priority=*/0.9, df,
-            [df, job_act_bytes, have_measured_act](
-                 MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
+            [df, job_act_bytes](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
                  const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_DIT, "H3-DiT");
                 auto dcfg = MinimaxH3DiTImpl::config_from_file(*df);
@@ -834,9 +835,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // streamed 10 s clips that fit with room to spare. It applies
                 // only on the first sight of a shape, and disappears the moment
                 // that shape has been measured once.
-                const bool measured = have_measured_act;
-                const std::size_t fit_need = file_b + job_act_bytes
-                    + (measured ? 0ull : job_act_bytes / 5ull);   // +20% unmeasured
+                const std::size_t fit_need = file_b + job_act_bytes;
                 std::size_t avail = budget;
                 if (dev.is_cuda()) {
                     Gpu& c = Gpus::instance().card(dev.index());
@@ -848,11 +847,9 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                     && (fit_need > avail
                         || runtime_tuning().stream_always("h3_dit"));
                 spdlog::info("[minimax-h3] DiT fit: weights {} MiB + activation {} MiB "
-                             "({}) = {} MiB vs {} MiB free -> {}",
-                             file_b >> 20, job_act_bytes >> 20,
-                             measured ? "measured" : "seed +20% unmeasured",
-                             fit_need >> 20, avail >> 20,
-                             dcfg.stream_blocks ? "STREAM" : "RESIDENT");
+                             "(computed) = {} MiB vs {} MiB free -> {}",
+                             file_b >> 20, job_act_bytes >> 20, fit_need >> 20,
+                             avail >> 20, dcfg.stream_blocks ? "STREAM" : "RESIDENT");
                 // DEFRAGMENT BEFORE THE BIG ALLOCATION, not after it faults.
                 //
                 // Everything above is about how many bytes are needed; this is

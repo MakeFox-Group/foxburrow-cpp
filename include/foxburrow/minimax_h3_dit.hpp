@@ -158,6 +158,13 @@ struct MinimaxH3Config {
     int64_t inner_from_qkv  = 7168;
 
     int64_t inner()           const { return num_heads * head_dim; }
+
+    // EXACT transient activation for a forward over `tokens` rows, in bytes,
+    // derived from THIS checkpoint's own widths and dtype -- not calibrated, not
+    // observed. Every term below is a tensor the forward demonstrably allocates;
+    // see the definition for the accounting.
+    std::size_t activation_bytes(std::int64_t tokens, std::size_t elem_bytes,
+                                 bool sage) const;
     int64_t video_patch_dim() const { return latents_dim * patch_t * patch_h * patch_w; }
 };
 

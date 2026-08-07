@@ -503,6 +503,64 @@ std::vector<torch::Tensor> minimax_h3_rope(const torch::Tensor& position_ids,
     return {half.cos().to(dt), half.sin().to(dt)};
 }
 
+std::size_t MinimaxH3Config::activation_bytes(std::int64_t tokens,
+                                              std::size_t elem_bytes,
+                                              bool sage) const {
+    // COMPUTED FROM THE MODEL'S OWN SHAPES. A bytes-per-token constant cannot be
+    // right at every geometry, and an EWMA of observed peaks is worse still: the
+    // allocator's peak counts blocks it is HOLDING, not bytes the forward needs
+    // (measured on this card: reserved 12724 MiB against live 6340 MiB), so
+    // sizing from it reserves the bloat as if it were data.
+    //
+    // The block forward is a fixed sequence of allocations at known widths, so
+    // the live set is arithmetic. Per block, with S = tokens and E = elem_bytes:
+    //
+    //   x, x_in           2 x S*hidden*E    running state + the clone
+    //   h (norm1/norm2)       S*hidden*E
+    //   qkv                 3*S*inner*E     one fused projection
+    //   q,k after qk-norm   2*S*inner*E
+    //   q,k after rope      2*S*inner*E     fused now, one output each
+    //   attention out         S*inner*E
+    //   out_proj out          S*hidden*E
+    //   fc1 out             2*S*ffn*E       SwiGLU emits gate+value
+    //   fc2 out               S*hidden*E
+    //
+    // Attention and MLP peaks do NOT coincide -- the attention temporaries are
+    // dead before fc1 allocates -- so the block peak is the larger of the two
+    // arms plus the state that spans both, which is what this takes.
+    const std::size_t E = elem_bytes;
+    const std::size_t S = static_cast<std::size_t>(tokens);
+    const std::size_t H = static_cast<std::size_t>(hidden);
+    const std::size_t I = static_cast<std::size_t>(inner());
+    const std::size_t F = static_cast<std::size_t>(ffn);
+
+    const std::size_t state = 3 * S * H * E;             // x_in, x, h
+    const std::size_t attn_arm = 3 * S * I * E           // qkv
+                               + 2 * S * I * E           // qk-norm outputs
+                               + 2 * S * I * E           // rope outputs
+                               + 1 * S * I * E           // attention output
+                               + 1 * S * H * E;          // out_proj
+    // SageAttention2++ quantises q,k to INT8 and v to FP8 and keeps per-warp
+    // scales -- three S*inner byte-wide buffers, not E-wide, plus slack for the
+    // scales. Dense SDPA's flash path keeps no S^2 workspace either way.
+    const std::size_t attn_ws = sage ? (3 * S * I + (S * I) / 8) : (S * I * E) / 2;
+    const std::size_t mlp_arm = 2 * S * F * E            // fc1 (gate|value)
+                              + 1 * S * H * E;           // fc2
+    const std::size_t block_peak = state + std::max(attn_arm + attn_ws, mlp_arm);
+
+    // Blocks run strictly one at a time and each block's temporaries die at its
+    // return, so the stack does not accumulate -- one block's peak is the DiT's.
+    // The residual `h` carried between blocks is already counted in `state`.
+    //
+    // FBCache holds two extra full-width tensors when it is on (the previous
+    // block-0 residual and the cached rest-of-stack contribution, plus up to
+    // three for the Taylor history); it is the caller's business whether that is
+    // live, so the fixed term below covers it along with rope tables, the adaLN
+    // rows and packing scratch, none of which scale with tokens.
+    const std::size_t fbcache_hist = 4 * S * H * E;
+    return block_peak + fbcache_hist + (256ull << 20);
+}
+
 MinimaxH3Config MinimaxH3DiTImpl::config_from_file(SafetensorsFile& f) {
     MinimaxH3Config c;
     auto dim = [&](const std::string& k, int axis) -> int64_t {

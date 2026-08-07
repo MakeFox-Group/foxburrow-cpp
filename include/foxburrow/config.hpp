@@ -433,13 +433,27 @@ struct DefaultsConfig {
     //
     // NEVER put expandable_segments:True here — it backs allocations with the
     // CUDA VMM API and corrupts the pinned-host load path.
-    // Default carries NO max_split_size_mb. Capping splits at 512 MiB was chosen
-    // for tiled VAE (many blocks of one size) and actively fragments the H3 DiT,
-    // which allocates several DISTINCT large sizes per block: measured reserved
-    // 30528 MiB against live 12174, driver-free 806 MiB, and a 10 s clip taking
-    // 99 s instead of 87. Removing it recovered ~12 s per clip and cost the VAE
-    // path nothing (241-frame decode 13964 -> 13888 ms, i.e. unchanged).
-    std::string cuda_alloc_conf = "expandable_segments:False";
+    // THE DEFAULT KEEPS THE SPLIT CAP, and that is deliberate — the two settings
+    // are right for opposite allocation patterns, and the default has to suit
+    // the fleet rather than one dev box:
+    //
+    //   many blocks of ONE size  -> cap ON. A freed block is never carved up, so
+    //     the next same-sized request reuses it WHOLE. This is a production
+    //     burrow: 12 GiB cards cycling 30+ SDXL UNets of similar size, plus tile
+    //     loops. Without the cap an activation-sized allocation can split a
+    //     freed ~2.5 GiB UNet block, and the next UNet load then cannot find
+    //     2.5 GiB contiguous — an OOM with memory nominally free, on cards with
+    //     no slack to absorb it.
+    //
+    //   a few DISTINCT large sizes -> cap OFF. The H3 DiT allocates fc1 ~2.5
+    //     GiB, qkv ~1.9 GiB, rope 635 MiB and hidden 476 MiB per block, and with
+    //     the cap none can reuse another's segment: measured reserved 30528 MiB
+    //     against live 12174, driver-free down to 806 MiB, a 10 s clip at 99 s
+    //     instead of 87.
+    //
+    // So the cap stays default-ON and a burrow that actually runs H3 turns it
+    // off in its own INI. Do not "fix" this by flipping the default.
+    std::string cuda_alloc_conf = "max_split_size_mb:512,expandable_segments:False";
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

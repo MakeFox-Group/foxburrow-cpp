@@ -161,15 +161,13 @@ int main(int argc, char** argv) {
     //   above; it backs allocations with the CUDA VMM API and corrupts the
     //   pinned-host load path. The setter below is given the INI string as-is,
     //   so that is a rule about what to put in the INI, not one this enforces.
+    // The FLEET-SAFE default, applied before the config exists. A burrow that
+    // wants something else sets [defaults] cuda_alloc_conf and the re-apply
+    // after the INI load overrides this. See config.hpp for why the cap is the
+    // default rather than the H3-friendly value.
     if (!std::getenv("PYTORCH_CUDA_ALLOC_CONF")) {
-        // TEST VALUE: max_split_size_mb REMOVED. See the note above -- capping
-        // splits at 512 MiB suits the tiled-VAE pattern (many blocks of one
-        // size) and works against the H3 DiT (a few DISTINCT large sizes per
-        // block, where a freed block of one size then cannot serve another).
         c10::cuda::CUDACachingAllocator::setAllocatorSettings(
-            "expandable_segments:False");
-        spdlog::info("[alloc] CUDA caching allocator: expandable_segments:False "
-                     "(max_split_size_mb removed — H3 fragmentation test)");
+            "max_split_size_mb:512,expandable_segments:False");
     }
 
     // Materialise ATen's intra-op thread pool NOW, while num_threads is still the full

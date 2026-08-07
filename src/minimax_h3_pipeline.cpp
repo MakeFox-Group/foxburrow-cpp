@@ -396,6 +396,15 @@ void h3_text_emb_store(const std::string& key, const torch::Tensor& states,
     while (static_cast<int>(g_h3_emb.size()) > cap) g_h3_emb.pop_back();
 }
 
+// Peak-meter identity for the denoise. Keyed on the geometry that actually
+// drives the activation -- latent time/height/width -- so two clips of the same
+// shape share a measurement and a different shape gets its own.
+StagePeakMeter::Key h3_dit_peak_key(const MinimaxH3Pipeline::Geometry& geo) {
+    return StagePeakMeter::Key{
+        "h3:dit_sample",
+        hash_shape({geo.lat_t, geo.lat_h, geo.lat_w, geo.audio_t})};
+}
+
 std::size_t h3_measured_keep_bytes(bool fp4_cores) {
     static std::mutex m;
     static std::size_t memo[2] = {0, 0};
@@ -636,10 +645,40 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     const std::size_t act_rows =
         static_cast<std::size_t>(geo_for_fit.video_tokens())
         + static_cast<std::size_t>(geo_for_fit.audio_t) * 2ull + 2048ull;
-    const std::size_t job_act_bytes =
+    const std::size_t act_seed =
         static_cast<std::size_t>(static_cast<double>(act_rows)
                                  * vram_coeff::kH3DitGateBpp * 1024.0)
         + (64ull << 20);
+
+    // MEASURED, NOT COMPILED IN. The constant above is a per-token calibration
+    // taken at 25752 tokens, and it does NOT hold as tokens grow: a 241-frame
+    // 768x768 clip is 41472 tokens, where the formula predicted 14782 MiB, the
+    // fit cleared 30400 MiB free by 3.7 GiB, and the real peak still overshot --
+    // leaving the card at 30.8 of 32.6 GiB and every large allocation grinding
+    // through the OOM-retry ladder. That job produced correct output in 93 s
+    // instead of ~50 s. Attention workspace does not scale linearly in tokens,
+    // so no single bytes-per-token figure can be right at every geometry.
+    //
+    // StagePeakMeter records the real allocated_bytes.peak for this exact
+    // geometry (see the probe in stage_dit_sample), and resolve() takes the
+    // worst observed peak over the seed once one exists. The seed still governs
+    // the FIRST run at an unseen geometry -- unavoidable, since nothing has
+    // measured it yet -- but it self-corrects from then on instead of trusting
+    // a constant forever.
+    std::size_t job_act_bytes = act_seed;
+    bool have_measured_act = false;
+    if (device_.is_cuda()) {
+        if (auto* pk = Gpus::instance().card(device_.index()).peaks()) {
+            const auto key = h3_dit_peak_key(geo_for_fit);
+            job_act_bytes = vram_cost::resolve(*pk, key, act_seed, 0).transient_bytes;
+            if (const std::size_t seen = pk->predicted_max(key); seen > 0) {
+                have_measured_act = true;
+                spdlog::info("[minimax-h3] DiT activation: measured {} MiB "
+                             "(seed said {} MiB) for {} tokens",
+                             seen >> 20, act_seed >> 20, act_rows);
+            }
+        }
+    }
 
     if (const auto warm = h3_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
         dit_ && warm.valid()) {
@@ -708,7 +747,8 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
             payload, device_, dtype_, "h3_dit", "H3-DiT",
             // Highest retention: 11.9 GiB that runs every step of every job.
             /*evict_priority=*/0.9, df,
-            [df, job_act_bytes](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
+            [df, job_act_bytes, have_measured_act](
+                 MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
                  const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_DIT, "H3-DiT");
                 auto dcfg = MinimaxH3DiTImpl::config_from_file(*df);
@@ -776,7 +816,27 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // The activation term already carries its own margin
                 // (kH3DitGateBpp is 340 against ~276 measured, ~20%), so
                 // discounting the budget on top double-counts it.
-                const std::size_t fit_need = file_b + job_act_bytes;
+                // TRUST A MEASUREMENT EXACTLY; DISTRUST AN EXTRAPOLATED CONSTANT.
+                //
+                // Where this geometry has been run before, job_act_bytes is the
+                // worst peak actually observed for it and the comparison is
+                // exact -- no discount, because a measured number needs none.
+                //
+                // Where it has NOT, the figure is kH3DitGateBpp extrapolated from
+                // a calibration taken at 25752 tokens, and that is precisely what
+                // failed: at 41472 tokens it cleared 30400 MiB free by 3.7 GiB,
+                // went RESIDENT, overshot anyway, and turned a ~50 s denoise into
+                // 93 s of OOM-retry grinding. So an UNMEASURED geometry must also
+                // clear a margin before it may claim the card.
+                //
+                // This is deliberately NOT the old three-quarters-of-budget rule,
+                // which reserved ~8 GiB on a 32 GiB card unconditionally and
+                // streamed 10 s clips that fit with room to spare. It applies
+                // only on the first sight of a shape, and disappears the moment
+                // that shape has been measured once.
+                const bool measured = have_measured_act;
+                const std::size_t fit_need = file_b + job_act_bytes
+                    + (measured ? 0ull : job_act_bytes / 5ull);   // +20% unmeasured
                 std::size_t avail = budget;
                 if (dev.is_cuda()) {
                     Gpu& c = Gpus::instance().card(dev.index());
@@ -788,9 +848,11 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                     && (fit_need > avail
                         || runtime_tuning().stream_always("h3_dit"));
                 spdlog::info("[minimax-h3] DiT fit: weights {} MiB + activation {} MiB "
-                             "= {} MiB vs {} MiB free -> {}",
-                             file_b >> 20, job_act_bytes >> 20, fit_need >> 20,
-                             avail >> 20, dcfg.stream_blocks ? "STREAM" : "RESIDENT");
+                             "({}) = {} MiB vs {} MiB free -> {}",
+                             file_b >> 20, job_act_bytes >> 20,
+                             measured ? "measured" : "seed +20% unmeasured",
+                             fit_need >> 20, avail >> 20,
+                             dcfg.stream_blocks ? "STREAM" : "RESIDENT");
                 // DEFRAGMENT BEFORE THE BIG ALLOCATION, not after it faults.
                 //
                 // Everything above is about how many bytes are needed; this is
@@ -1114,6 +1176,16 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     auto& dit = load_dit(req);
     const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
         h3_active({dit_token_}));
+
+    // MEASURE the real activation peak for this geometry. The probe resets the
+    // allocator's peak counter now and commits the delta on scope exit, which is
+    // what lets load_dit's fit test stop trusting a compiled constant. Without
+    // this the meter never learns and resolve() falls back to the seed forever.
+    std::optional<StagePeakMeter::Probe> peak_probe;
+    if (device_.is_cuda()) {
+        if (auto* pk = Gpus::instance().card(device_.index()).peaks())
+            peak_probe.emplace(*pk, h3_dit_peak_key(geo));
+    }
 
     const auto& cfg = dit->config();
     const int64_t frame_rows = geo.frame_rows();

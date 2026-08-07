@@ -531,6 +531,12 @@ void GpuRunner::loop() {
             // untracked, so the retry fits. Only if the retry ALSO fails do we
             // surface the failure.
             bool recovered = false;
+            // A cancel that lands during an OOM RETRY. The retries below catch
+            // std::exception, which CancelledSignal is, so it cannot escape --
+            // but without this it would be logged as "work failed even after
+            // hard evict + retry" and terminalised as a FAILURE, turning a user
+            // pressing cancel into a spurious job error.
+            bool cancelled_in_retry = false;
             if (is_oom(e)) {
                 std::size_t freed = 0;
                 if (lane_.card().has_ledger()) {
@@ -640,6 +646,10 @@ void GpuRunner::loop() {
                     try {
                         run_and_finish();
                         recovered = true;
+                    } catch (const foxburrow::CancelledSignal&) {
+                        cancelled_in_retry = true;
+                        spdlog::info("[gpu-{}] cancelled during OOM retry — unwinding",
+                                     lane_.index());
                     } catch (const std::exception& e2) {
                         spdlog::error("[gpu-{}] runner: work failed even after hard "
                                       "evict + retry: {}", lane_.index(), e2.what());
@@ -655,6 +665,10 @@ void GpuRunner::loop() {
                     try {
                         run_and_finish();
                         recovered = true;
+                    } catch (const foxburrow::CancelledSignal&) {
+                        cancelled_in_retry = true;
+                        spdlog::info("[gpu-{}] stage {} cancelled during OOM retry — "
+                                     "unwinding", lane_.index(), (*sp)->op_tag());
                     } catch (const std::exception& e2) {
                         spdlog::warn("[gpu-{}] stage {} retry attempt {} failed: {} — "
                                      "failing so the job re-runs fresh",
@@ -670,7 +684,10 @@ void GpuRunner::loop() {
                                  sp && (*sp)->retriable(), sp ? (*sp)->oom_attempts() : -1);
                 }
             }
-            if (!recovered) {
+            // A cancel is not a failure: WorkQueue::cancel already marked the
+            // work Cancelled, so terminalising it here would overwrite that with
+            // an error the user did not cause.
+            if (!recovered && !cancelled_in_retry) {
                 if (!is_oom(e)) {
                     spdlog::error("[gpu-{}] runner: work failed: {}",
                                   lane_.index(), e.what());

@@ -198,14 +198,20 @@ GeneratedImage MinimaxH3Pipeline::generate(const GenerateParams&) {
 
 // ---- geometry -------------------------------------------------------------
 void MinimaxH3Pipeline::snap_canvas(int& width, int& height) {
-    constexpr int    kMul        = 32;
-    constexpr double kShortEdge  = 768.0;
-    constexpr double kMaxPixels  = 768.0 * 1344.0;
+    constexpr int    kMul       = 32;
+    constexpr double kMaxPixels = 768.0 * 1344.0;
+    // HONOUR THE REQUESTED SIZE. The reference's 768-short-edge rule
+    // (adapt_canvas) is for REFERENCE VIDEOS in ref2va, not for the output
+    // canvas — that comes straight from the node's width/height in steps of 32.
+    //
+    // Forcing a 768 short edge here would silently discard the caller's size:
+    // the bot caps a free user at a 512 long edge and resizes the guide image to
+    // match, and this would have quietly rendered every one of those at 768 —
+    // more than double the pixels it budgeted for, on a request it was told
+    // would be smaller.
     if (width <= 0 || height <= 0) { width = 1344; height = 768; return; }
-    const double ratio = static_cast<double>(width) / static_cast<double>(height);
-    double w = ratio >= 1.0 ? kShortEdge * ratio : kShortEdge;
-    double h = ratio >= 1.0 ? kShortEdge        : kShortEdge / ratio;
-    if (w * h > kMaxPixels) {
+    double w = width, h = height;
+    if (w * h > kMaxPixels) {          // area cap, preserving aspect
         const double s = std::sqrt(kMaxPixels / (w * h));
         w *= s; h *= s;
     }

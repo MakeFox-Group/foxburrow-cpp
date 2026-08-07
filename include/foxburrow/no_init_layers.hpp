@@ -158,6 +158,38 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // Only fires when the loader chose at-output mode (the bf16
         // path bakes LoRAs into `weight` and leaves this empty).
         if (!loras.empty()) {
+            // WHAT IS THE DELTA ACTUALLY WORTH, AGAINST THE ACTUAL OUTPUT?
+            //
+            // Every argument about whether a LoRA can corrupt an image has been
+            // made from STATIC weight norms, and they have all been wrong in both
+            // directions: a rank-64 adapter has a small Frobenius norm relative to
+            // W by construction, yet is aligned with the directions that matter,
+            // so ||dW||/||W|| says nothing useful. This is the number that does --
+            // ||delta|| / ||out|| on real activations, at the layer, in the run.
+            //
+            // <1% means the LoRA is a gentle nudge and the corruption is
+            // elsewhere. Order 1 or more means the application is wrong, and the
+            // ratio itself says by how much: ~N for an N-fold double-apply.
+            //
+            // Rate-limited to once every 10s so it costs two reductions, not a
+            // per-call tax on 259 modules x 50 blocks x 8 steps.
+            static std::atomic<std::int64_t> s_next_lora_probe_ms{0};
+            bool lora_probe = false;
+            {
+                const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                auto due = s_next_lora_probe_ms.load(std::memory_order_relaxed);
+                if (now_ms >= due && s_next_lora_probe_ms.compare_exchange_strong(
+                        due, now_ms + 10000, std::memory_order_relaxed)) {
+                    lora_probe = true;
+                }
+            }
+            double probe_base_rms = 0.0;
+            if (lora_probe) {
+                probe_base_rms = std::sqrt(
+                    out.detach().to(torch::kFloat32).pow(2).mean().item<double>());
+            }
+
             for (const auto& l : loras) {
                 // FUSED PATH: accumulate straight into `out` with one GEMM.
                 //
@@ -241,6 +273,17 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     else
                         out.add_(delta, l.scale);
                 }
+                if (lora_probe) {
+                    const double after = std::sqrt(
+                        out.detach().to(torch::kFloat32).pow(2).mean().item<double>());
+                    spdlog::info("[lora-probe] out_rms {:.5f} -> {:.5f}  (ratio {:.4f}, "
+                                 "n_records={}, scale={:.3f}, rank={}, fused={})",
+                                 probe_base_rms, after,
+                                 probe_base_rms > 0 ? after / probe_base_rms : 0.0,
+                                 loras.size(), l.scale,
+                                 l.A.defined() ? l.A.size(0) : 0, fused);
+                }
+
                 // Additive bias delta (broadcast over the leading dims).
                 if (l.bias_delta.defined()) {
                     auto bd = l.bias_delta;

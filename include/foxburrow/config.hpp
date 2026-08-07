@@ -509,6 +509,13 @@ struct MinimaxH3Config_ {
     bool   stream_text_encoder      = false;
     int    text_prefetch_depth      = 2;
 
+    // [minimax_h3] attn_profile — measure how much attention mass SVG-style
+    // spatial/temporal masks would capture, per head. Diagnostic only; changes
+    // no arithmetic. Profiles one block per step (attn_profile_block) because
+    // it computes real softmax weights, which is not free.
+    bool   attn_profile             = false;
+    int    attn_profile_block       = 25;   // mid-stack: not the outlier ends
+
     bool   fbcache                  = false;
     double fbcache_threshold        = 0.15;
     int    fbcache_warmup           = 4;

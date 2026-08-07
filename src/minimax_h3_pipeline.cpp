@@ -11,6 +11,7 @@
 #include "foxburrow/progress.hpp"
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] always_stream (INI, never env)
 #include "foxburrow/fbcache.hpp"          // First-Block-Cache step skipping
+#include "foxburrow/h3_attn_profile.hpp"  // sparse-attention feasibility probe
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/video_encoder.hpp"
@@ -1225,6 +1226,17 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     fb.total_steps      = static_cast<int>(sig.size()) - 1;
     fb.reset();
     foxburrow::FBCacheScope _fbscope(&fb);
+
+    // Sparse-attention feasibility probe. Measurement only -- it changes no
+    // arithmetic, and profiles ONE block per step so the cost stays bounded.
+    foxburrow::H3AttnProfileCtx apf;
+    apf.active       = runtime_tuning().h3_attn_profile;
+    apf.report_block = runtime_tuning().h3_attn_profile_block;
+    apf.video_start  = pack.video_start;
+    apf.video_rows   = pack.video_rows;
+    apf.frame_rows   = geo.lat_h * geo.lat_w
+                     / (cfg.patch_h * cfg.patch_w);   // tokens per frame (L)
+    foxburrow::H3AttnProfileScope _apfscope(&apf);
     if (fb.active)
         spdlog::info("[minimax-h3] fbcache ON (thr={:.3f} warmup={} maxskip={} taylor={})",
                      fb.threshold, fb.warmup_steps, fb.max_consec_skips, fb.taylor_order);
@@ -1277,6 +1289,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     h3_probe("sampler.x_audio.init", x_a);
     for (std::size_t i = 0; i + 1 < sig.size(); ++i) {
         fb.step = static_cast<int>(i);
+        apf.step = static_cast<int>(i);
         auto [v_v, v_a] = dit->forward(x_v, x_a, cond_rows, text, pack, rope,
                                        sig[i], shift_v, shift_a);
         // Per step: the velocity the net returned, and the state it produced.

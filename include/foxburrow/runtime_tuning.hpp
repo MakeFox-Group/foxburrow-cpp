@@ -63,6 +63,9 @@ struct RuntimeTuning {
     int    h3_text_cache_entries       = 16;
     bool   h3_stream_text_encoder      = false;
     int    h3_text_prefetch_depth      = 2;
+    // [minimax_h3] attn_profile — SVG sparse-attention feasibility probe.
+    bool   h3_attn_profile             = false;
+    int    h3_attn_profile_block       = 25;
     bool   h3_fbcache                  = false;
     double h3_fbcache_threshold        = 0.15;
     int    h3_fbcache_warmup           = 4;

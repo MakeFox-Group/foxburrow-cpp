@@ -455,6 +455,8 @@ int main(int argc, char** argv) {
             rt.h3_text_cache_entries        = ini.minimax_h3.text_cache_entries;
             rt.h3_stream_text_encoder       = ini.minimax_h3.stream_text_encoder;
             rt.h3_text_prefetch_depth       = ini.minimax_h3.text_prefetch_depth;
+            rt.h3_attn_profile              = ini.minimax_h3.attn_profile;
+            rt.h3_attn_profile_block        = ini.minimax_h3.attn_profile_block;
             rt.h3_fbcache                   = ini.minimax_h3.fbcache;
             rt.h3_fbcache_threshold         = ini.minimax_h3.fbcache_threshold;
             rt.h3_fbcache_warmup            = ini.minimax_h3.fbcache_warmup;

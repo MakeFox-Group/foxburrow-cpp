@@ -1153,6 +1153,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<int>(*s, "text_prefetch_depth", c.minimax_h3.text_prefetch_depth);
         if (c.minimax_h3.text_prefetch_depth < 1)
             throw std::runtime_error("minimax_h3.text_prefetch_depth must be >= 1");
+        c.minimax_h3.attn_profile =
+            get_or<bool>(*s, "attn_profile", c.minimax_h3.attn_profile);
+        c.minimax_h3.attn_profile_block =
+            get_or<int>(*s, "attn_profile_block", c.minimax_h3.attn_profile_block);
         c.minimax_h3.fbcache = get_or<bool>(*s, "fbcache", c.minimax_h3.fbcache);
         c.minimax_h3.fbcache_threshold =
             get_or<double>(*s, "fbcache_threshold", c.minimax_h3.fbcache_threshold);

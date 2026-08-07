@@ -292,6 +292,7 @@ add_library(foxburrow_core STATIC
     src/ltx_upsampler.cpp
     src/ltx_dit.cpp
     src/minimax_h3_dit.cpp
+    src/h3_attn_profile.cpp
     src/minimax_h3_vae.cpp
     src/nvfp4_w4a16.cu
     src/int8_convrot.cu

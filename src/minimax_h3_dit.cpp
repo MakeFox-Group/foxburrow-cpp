@@ -5,6 +5,7 @@
 #include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn
 #include "foxburrow/runtime_tuning.hpp"  // [minimax_h3] sage / fbcache toggles
 #include "foxburrow/fbcache.hpp"         // First-Block-Cache step skipping
+#include "foxburrow/h3_attn_profile.hpp" // sparse-attention feasibility probe
 #include "foxburrow/nvfp4_native.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
@@ -210,6 +211,13 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     //
     // sage_attn_fp8 falls back to SDPA internally on cards without fp8 tensor
     // cores; the predicate is still checked so the fast path is deliberate.
+    // Sparsity profiling, when armed. Measures only — q/k here are exactly what
+    // a sparse kernel would consume, so the numbers describe the real thing.
+    if (auto* pf = foxburrow::current_h3_attn_profile();
+        pf && pf->active && pf->block == pf->report_block) {
+        foxburrow::h3_profile_attention(q, k, *pf);
+    }
+
     torch::Tensor o;
     const bool want_sage = runtime_tuning().h3_sage;
     static std::once_flag sage_log;
@@ -1008,10 +1016,12 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         // which saves the compute but not the PCIe transfer -- a separate change,
         // and not one to make blind while every live job runs RESIDENT.
         auto* fb = foxburrow::current_fbcache();
+        auto* pf0 = foxburrow::current_h3_attn_profile();
         const int64_t n_blocks = static_cast<int64_t>(blocks_.size());
         if (fb && fb->active && n_blocks > 1) {
             auto in0 = h;
             foxburrow::throw_if_cancelled();
+            if (pf0) pf0->block = 0;
             h = blocks_[0]->forward(h, t_emb, segs, rope, silu_temb);
             auto first_residual = h - in0;
             auto after0 = h;
@@ -1020,15 +1030,20 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             } else {
                 for (int64_t i = 1; i < n_blocks; ++i) {
                     foxburrow::throw_if_cancelled();
+                    if (pf0) pf0->block = static_cast<int>(i);
                     h = blocks_[static_cast<std::size_t>(i)]
                             ->forward(h, t_emb, segs, rope, silu_temb);
                 }
                 fb->cur().push_computed(h - after0, fb->step);
             }
         } else {
+            auto* pf = foxburrow::current_h3_attn_profile();
+            int bi = 0;
             for (auto& b : blocks_) {
                 foxburrow::throw_if_cancelled();   // ~95 ms granularity — see below
+                if (pf) pf->block = bi;
                 h = b->forward(h, t_emb, segs, rope, silu_temb);
+                ++bi;
             }
         }
     } else {

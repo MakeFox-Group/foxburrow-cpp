@@ -58,6 +58,7 @@ struct RuntimeTuning {
     bool ltx_sage = true;
     // [ltx] LTXVScheduler ladder parameters — distilled and dev checkpoints want
     // different values; see config.hpp.
+    double ltx_eta              = 0.0;
     double ltx_sched_base_shift = 0.95;
     double ltx_sched_max_shift  = 2.05;
     double ltx_sched_terminal   = 0.10;

@@ -241,7 +241,11 @@ namespace {
 // checkpoint sets SamplerEulerAncestral [eta=0, s_noise=1] — deterministic
 // Euler, no ancestral noise re-injected each step. With eta=0 the step reduces
 // algebraically to x + v*(s_next - s).
-constexpr double kLtxEta = 0.0;
+// ...which is why this is a SETTING now, not a constant: the dev checkpoint's
+// own workflow uses plain euler_ancestral at ComfyUI's default eta=1, and
+// running it at eta=0 silently removes the ancestral noise the model expects.
+// [ltx] eta; default 0.0 keeps the distilled behaviour unchanged.
+inline double ltx_eta() { return runtime_tuning().ltx_eta; }
 
 // Set once from main() out of [dirs].ltx. A process-wide value rather than a
 // constructor argument because pipelines are built per-GPU by the dispatcher,
@@ -1791,7 +1795,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                     den0.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
                 if (s_n <= 0.0) { x = den0; }
                 else {
-                    const auto a0 = ltx_ancestral_step(s_i, s_n, kLtxEta);
+                    const auto a0 = ltx_ancestral_step(s_i, s_n, ltx_eta());
                     auto d0 = (x - den0 * a0.alpha_s) / s_i;
                     x = den0 * a0.alpha_t + d0 * a0.sigma_down;
                     if (a0.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a0.alpha_t * a0.sigma_up);
@@ -1834,7 +1838,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 auto a_den = ax - av_out * s_i;
                 if (s_n <= 0.0) ax = a_den;
                 else {
-                    const auto aa = ltx_ancestral_step(s_i, s_n, kLtxEta);
+                    const auto aa = ltx_ancestral_step(s_i, s_n, ltx_eta());
                     auto ad = (ax - a_den * aa.alpha_s) / s_i;
                     ax = a_den * aa.alpha_t + ad * aa.sigma_down;
                 }
@@ -1844,7 +1848,7 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                 den.narrow(1, 0, n_base).mul_(gm).add_(g_base * (1.0 - gm));
             if (s_n <= 0.0) { x = den; }
             else {
-                const auto a = ltx_ancestral_step(s_i, s_n, kLtxEta);
+                const auto a = ltx_ancestral_step(s_i, s_n, ltx_eta());
                 auto d = (x - den * a.alpha_s) / s_i;
                 x = den * a.alpha_t + d * a.sigma_down;
                 if (a.sigma_up > 0.0) x = x + torch::randn_like(x, gen) * (a.alpha_t * a.sigma_up);

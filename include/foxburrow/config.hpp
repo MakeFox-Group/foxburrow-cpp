@@ -597,6 +597,12 @@ struct LtxConfig {
     // yet, so a burrow running the dev model sets these in its own INI and
     // reverts them to switch back. The 8-step manual distilled ladder is
     // unaffected: it bypasses this formula entirely.
+    // [ltx] eta — ancestral noise re-injected per step. 0.0 is the distilled
+    // checkpoint's workflow (SamplerEulerAncestral [eta=0], deterministic Euler);
+    // the dev checkpoint uses plain euler_ancestral at ComfyUI's default eta=1,
+    // and running it at 0 silently removes noise the model was trained to expect.
+    double eta = 0.0;
+
     double sched_base_shift = 0.95;
     double sched_max_shift  = 2.05;
     double sched_terminal   = 0.10;

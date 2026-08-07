@@ -488,6 +488,7 @@ int main(int argc, char** argv) {
             rt.h3_text_encoder              = ini.minimax_h3.text_encoder;
             rt.h3_sage                      = ini.minimax_h3.sage;
             rt.ltx_sage                     = ini.ltx.sage;
+            rt.ltx_eta                      = ini.ltx.eta;
             rt.ltx_sched_base_shift         = ini.ltx.sched_base_shift;
             rt.ltx_sched_max_shift          = ini.ltx.sched_max_shift;
             rt.ltx_sched_terminal           = ini.ltx.sched_terminal;

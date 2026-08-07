@@ -252,6 +252,15 @@ ComponentLoadScope::~ComponentLoadScope() {
         if (!active_) return;
         const std::int64_t end_ms = now_utc_ms();
         t_load_total_ms += (end_ms - start_ms_);
+        // LOG IT. This scope published a StageTimingRecord to the EventBus and
+        // nothing else, so component loads were invisible in the daemon log --
+        // only the `stage X done in Nms` lines showed, and those cover COMPUTE.
+        // A 768x768 H3 job spent ~25 s outside every logged stage with no way to
+        // see where, which is exactly the load time these scopes measure (the
+        // 15 GB text encoder alone reloads per job). Inside the existing try, so
+        // a throwing logger is caught like everything else here.
+        spdlog::info("[load] {} '{}' in {}ms",
+                     to_string(kind_), model_, end_ms - start_ms_);
         if (EventBus* bus = current_event_bus()) {
             bus->publish(StageTimingRecord{t_load_stage_id, t_load_job_id, t_load_gpu_index,
                                            kind_, model_, start_ms_, end_ms});

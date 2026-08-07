@@ -342,13 +342,6 @@ double MinimaxH3DiTImpl::time_shift_sigma(double sigma, double from_shift, doubl
     return to_shift * base / (1.0 + (to_shift - 1.0) * base);
 }
 
-double MinimaxH3DiTImpl::time_shift_slope(double sigma, double from_shift, double to_shift) {
-    const double base = sigma / (from_shift + sigma * (1.0 - from_shift));
-    const double num = to_shift * std::pow(1.0 + (from_shift - 1.0) * base, 2.0);
-    const double den = from_shift * std::pow(1.0 + (to_shift - 1.0) * base, 2.0);
-    return num / den;
-}
-
 torch::Tensor MinimaxH3DiTImpl::t_embed(const torch::Tensor& t_norm) {
     // Fractional-index lerp into the curve table. Clamping i0 to grid-2 keeps
     // t=1.0 on the last interval rather than reading past the end.
@@ -702,7 +695,27 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // in closed form. Both conditioning classes pin near t=1 so their rows are
     // read as clean rather than denoised.
     const double t_v = 1.0 - sigma_v;
-    const double t_a = 1.0 - time_shift_sigma(sigma_v, shift_v, shift_a);
+    const double sig_a = time_shift_sigma(sigma_v, shift_v, shift_a);
+    const double t_a = 1.0 - sig_a;
+
+    // CARRIED AUDIO. The sampler holds the audio stream scaled onto the VIDEO
+    // schedule, so the pack integrates as one ordinary single-schedule flow
+    // latent. Undo that scale here, before anything reads it: the network only
+    // ever sees the stream's own latent.
+    //
+    // This replaced the previous formulation, where the network returned the
+    // audio velocity pre-multiplied by d(sigma_a)/d(sigma_v) and the sampler
+    // integrated the audio directly. The two are identical in exact arithmetic
+    // -- (1 + (scale-1)*sigma_a) == (4 - 3*sigma_v) * d(sigma_a)/d(sigma_v) for
+    // shifts 12/3 -- but the slope form is badly conditioned at LOW STEP COUNTS,
+    // where the slope changes sharply across a single Euler step. That is the
+    // audio breakage a turbo/step-distilled LoRA runs straight into at 4-8
+    // steps, and because the streams share one attention pack, a diverging audio
+    // stream takes the video with it.
+    const double a_scale = shift_v / shift_a;
+    auto audio_in = (a_scale != 1.0 && sigma_v > 0.0)
+        ? audio_latent * (sig_a / sigma_v)
+        : audio_latent;
     double t_by_class[4] = {
         t_v, t_a,
         std::max(t_v, MinimaxH3Geom::kVisualCondTimestep),
@@ -743,7 +756,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
 
     // ---- embed -----------------------------------------------------------
     auto video_rows = minimax_h3_patchify_video(video_latent.to(torch::kFloat32), cfg_);
-    auto audio_rows = minimax_h3_pack_audio(audio_latent.to(torch::kFloat32));
+    auto audio_rows = minimax_h3_pack_audio(audio_in.to(torch::kFloat32));
     auto all_video_rows = cond_rows.defined() && cond_rows.numel() > 0
         ? torch::cat({cond_rows.to(torch::kFloat32), video_rows}, 0)
         : video_rows;
@@ -787,13 +800,18 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                                                pack.lat_w / cfg_.patch_w, cfg_);
     auto audio_o = minimax_h3_unpack_audio(a);
 
-    // The sampler integrates dX/d(sigma_v) = (X - denoised)/sigma_v. Scaling the
-    // audio velocity by d(sigma_a)/d(sigma_v) makes that same ODE correct for
-    // the audio stream on ITS schedule — without it audio drifts out of sync
-    // progressively rather than failing outright.
-    const double slope_a = time_shift_slope(sigma_v, shift_v, shift_a);
-    return { -video_o.to(video_latent.scalar_type()),
-             (-slope_a) * audio_o.to(audio_latent.scalar_type()) };
+    // Convert the audio velocity back to the CARRIED variable the sampler
+    // integrates: d(X_a)/d(sigma_v) where X_a = (1 + (scale-1)*(1-sigma_v)) * x_a.
+    //
+    //     dX_a/dsigma_v = (1 - scale) * x_a + (1 + (scale-1)*sigma_a) * v_a
+    //
+    // The network's own velocity is -audio_o, on the audio stream's schedule.
+    auto v_audio = -audio_o.to(audio_latent.scalar_type());
+    if (a_scale != 1.0) {
+        v_audio = (1.0 - a_scale) * audio_in.to(audio_latent.scalar_type())
+                + (1.0 + (a_scale - 1.0) * sig_a) * v_audio;
+    }
+    return { -video_o.to(video_latent.scalar_type()), v_audio };
 }
 
 // ---------------------------------------------------------------------------

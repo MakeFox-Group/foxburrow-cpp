@@ -238,8 +238,13 @@ public:
     torch::Tensor t_embed(const torch::Tensor& t_norm);
 
     // Schedule mapping, exposed for the sampler.
+    //
+    // There is deliberately no time_shift_slope companion any more. Scaling the
+    // audio velocity by d(sigma_a)/d(sigma_v) was the old way to make one
+    // integration serve both streams; it is mathematically equivalent to the
+    // carried-variable form now used in forward(), but ill-conditioned at low
+    // step counts. Reintroducing it would silently undo that fix.
     static double time_shift_sigma(double sigma, double from_shift, double to_shift);
-    static double time_shift_slope(double sigma, double from_shift, double to_shift);
 
     nn::Linear video_patch_proj{nullptr}, audio_patch_proj{nullptr}, condition_proj{nullptr};
     torch::Tensor adaln_t_table;     // [grid, t_dim] fp32

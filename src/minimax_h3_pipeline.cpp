@@ -759,6 +759,18 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         old_sigma_down = s_dn;
         report_step(static_cast<int>(i) + 1, static_cast<int>(sig.size()) - 1);
     }
+
+    // UNDO THE AUDIO CARRY. Throughout sampling x_a is the carried variable
+    // X_a = (1 + (scale-1)*(1-sigma_v)) * x_a, which the DiT converts velocities
+    // for. At sigma_v = 0 that factor is exactly `scale`, so the audio VAE must
+    // be handed X_a / scale or every sample comes out `scale` times too large.
+    //
+    // At the START of sampling the factor is 1 (sigma_v = 1), which is why the
+    // initial noise needs no matching scale-in: pure noise IS the carried
+    // variable there.
+    const double a_scale = shift_v / shift_a;
+    if (a_scale != 1.0) x_a = x_a / a_scale;
+
     return {x_v, x_a};
 }
 

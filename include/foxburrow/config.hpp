@@ -457,6 +457,19 @@ struct MinimaxH3Config_ {
     // mis-scaling. A TAIL-ONLY file (layers 50-63) is NOT a valid encoder here --
     // it has no tokenizer, embedding or vision tower.
     std::string text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+
+    // [minimax_h3] sage — SageAttention2++ (INT8-QK/FP8-PV) for the DiT's packed
+    // self-attention. This is the single largest lever in the H3 denoise: the
+    // stream is ONE unmasked block of ~42k tokens ([text|cond|audio|video]), so
+    // attention is quadratic and dominates. At 768²/3s the attn core is ~5.2e13
+    // FLOP/block against ~3.3e13 for every linear in that block combined -- and
+    // the linears already run NVFP4 W4A4 tensor cores while attention was left on
+    // bf16 SDPA, so its share of WALL CLOCK is larger still than its share of
+    // FLOPs. head_dim is 128, which is exactly what the kernel wants.
+    //
+    // Requires sm_89+ (see sage_fp8_supported); on older cards the call falls
+    // back to SDPA rather than faulting the context.
+    bool sage = true;
 };
 
 // [ltx] — LTX-2.3 (video) family tunables.

@@ -451,6 +451,7 @@ int main(int argc, char** argv) {
             rt.thermal_trace_path           = ini.defaults.thermal_trace;
             rt.always_stream                = ini.defaults.always_stream;
             rt.h3_text_encoder              = ini.minimax_h3.text_encoder;
+            rt.h3_sage                      = ini.minimax_h3.sage;
             spdlog::info("[anima] sage={} fp8={} cfg_interval={} fbcache={} (thr={:.3f} warmup={} "
                          "maxskip={} taylor={})",
                          rt.anima.sage_enabled, rt.anima.fp8_enabled, rt.anima.cfg_interval_enabled,

@@ -2,6 +2,8 @@
 
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/progress.hpp"   // throw_if_cancelled: per-block cancel poll
+#include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn
+#include "foxburrow/runtime_tuning.hpp"  // [minimax_h3] sage toggle
 #include "foxburrow/nvfp4_native.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
@@ -17,6 +19,7 @@
 #include <array>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -179,7 +182,30 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
     q = q.transpose(0, 1).unsqueeze(0);
     k = k.transpose(0, 1).unsqueeze(0);
     v = v.transpose(0, 1).unsqueeze(0);
-    auto o = at::scaled_dot_product_attention(q, k, v);
+    // SageAttention2++ (INT8-QK / FP8-PV) over the packed stream. H3's attention
+    // is a single unmasked self-attention over [text|cond|audio|video] with no
+    // cross-attn variant and no mask, which is precisely the kernel's domain --
+    // and at ~42k tokens it is the largest single cost in the denoise. RoPE and
+    // QK-RMSNorm are already applied above, so the kernel sees final q/k/v.
+    //
+    // sage_attn_fp8 falls back to SDPA internally on cards without fp8 tensor
+    // cores; the predicate is still checked so the fast path is deliberate.
+    torch::Tensor o;
+    const bool want_sage = runtime_tuning().h3_sage;
+    static std::once_flag sage_log;
+    std::call_once(sage_log, [&] {
+        spdlog::info("[minimax-h3] attention: sage={} (supported={}, dtype={}, head_dim={}, S={})",
+                     want_sage, foxburrow::sage_fp8_supported(q.device()),
+                     c10::toString(q.scalar_type()), head_dim_, s);
+    });
+    if (want_sage
+        && foxburrow::sage_fp8_supported(q.device())
+        && (q.scalar_type() == torch::kBFloat16 || q.scalar_type() == torch::kHalf)
+        && (head_dim_ == 64 || head_dim_ == 128)) {
+        o = foxburrow::sage_attn_fp8(q, k, v, /*is_causal=*/false);
+    } else {
+        o = at::scaled_dot_product_attention(q, k, v);
+    }
     o = o.squeeze(0).transpose(0, 1).reshape({s, inner});
     return out_proj->forward(o);
 }

@@ -432,6 +432,23 @@ int main(int argc, char** argv) {
             spdlog::error("config: {}", e.what());
             return 2;
         }
+        // Re-apply the caching-allocator settings now that the INI has been
+        // read. The early call above runs before the config exists, so it can
+        // only use the built-in default; this second call is what makes the
+        // setting operator-changeable without a rebuild. Safe to call twice --
+        // setAllocatorSettings re-parses and overwrites live with no once-guard
+        // (see the note at the first call), and this still precedes every model
+        // load and CUDA tensor allocation.
+        //
+        // Skipped when PYTORCH_CUDA_ALLOC_CONF is set, same as the early call:
+        // an operator who set the env var meant it to win.
+        if (!std::getenv("PYTORCH_CUDA_ALLOC_CONF")
+            && !ini.defaults.cuda_alloc_conf.empty()) {
+            c10::cuda::CUDACachingAllocator::setAllocatorSettings(
+                ini.defaults.cuda_alloc_conf);
+            spdlog::info("[alloc] CUDA caching allocator (from INI): {}",
+                         ini.defaults.cuda_alloc_conf);
+        }
         if (!ini.server.enabled) {
             spdlog::error("{}: [server] enabled=false — refusing to start. Set "
                           "`enabled = true` once you've reviewed the file.", config_path);

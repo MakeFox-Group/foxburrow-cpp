@@ -433,7 +433,13 @@ struct DefaultsConfig {
     //
     // NEVER put expandable_segments:True here — it backs allocations with the
     // CUDA VMM API and corrupts the pinned-host load path.
-    std::string cuda_alloc_conf = "max_split_size_mb:512,expandable_segments:False";
+    // Default carries NO max_split_size_mb. Capping splits at 512 MiB was chosen
+    // for tiled VAE (many blocks of one size) and actively fragments the H3 DiT,
+    // which allocates several DISTINCT large sizes per block: measured reserved
+    // 30528 MiB against live 12174, driver-free 806 MiB, and a 10 s clip taking
+    // 99 s instead of 87. Removing it recovered ~12 s per clip and cost the VAE
+    // path nothing (241-frame decode 13964 -> 13888 ms, i.e. unchanged).
+    std::string cuda_alloc_conf = "expandable_segments:False";
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

@@ -516,6 +516,15 @@ struct MinimaxH3Config_ {
     bool   attn_profile             = false;
     int    attn_profile_block       = 25;   // mid-stack: not the outlier ends
 
+    // [minimax_h3] attn_window — SIMULATE sliding-window sparse attention with a
+    // half-width of this many frames. 0 = off (dense, normal operation).
+    //
+    // Exact, and SLOWER than dense: it walks query frames and slices K/V rather
+    // than skipping tiles in registers. Its purpose is to answer whether the
+    // sparsity a block-sparse kernel would exploit costs visible quality, BEFORE
+    // that kernel is written. Judge a real clip at the window you would ship.
+    int    attn_window              = 0;
+
     bool   fbcache                  = false;
     double fbcache_threshold        = 0.15;
     int    fbcache_warmup           = 4;

@@ -109,4 +109,57 @@ void h3_profile_attention(const torch::Tensor& q, const torch::Tensor& k,
                  dens_t, mt.mean().item<double>(), temporal_pref, curve);
 }
 
+torch::Tensor h3_windowed_attention(const torch::Tensor& q, const torch::Tensor& k,
+                                    const torch::Tensor& v,
+                                    const H3AttnProfileCtx& ctx) {
+    const int64_t S = q.size(2);
+    const int64_t L = ctx.frame_rows, cs = ctx.sim_window;
+    if (L <= 0 || ctx.video_rows <= 0 || cs <= 0) return {};
+    const int64_t frames = ctx.video_rows / L;
+    if (frames < 2 || ctx.video_rows != frames * L) return {};   // ragged: bail
+
+    const int64_t vs = ctx.video_start;
+    auto out = torch::empty_like(q);
+
+    // Rows BEFORE the video span -- text, cond, audio -- keep full attention.
+    // They are ~2% of the sequence and are what conditions the whole clip; the
+    // saving is in the video rows and the risk is not worth the rounding error.
+    if (vs > 0) {
+        out.narrow(2, 0, vs) = at::scaled_dot_product_attention(
+            q.narrow(2, 0, vs), k, v);
+    }
+    const int64_t tail = S - (vs + ctx.video_rows);
+    if (tail > 0) {
+        out.narrow(2, vs + ctx.video_rows, tail) = at::scaled_dot_product_attention(
+            q.narrow(2, vs + ctx.video_rows, tail), k, v);
+    }
+
+    // One attention per query FRAME: every query in a frame shares a window, so
+    // the retained keys are two contiguous runs -- the non-video prefix plus
+    // frame 0, and the frame window itself -- which slice without a gather.
+    for (int64_t f = 0; f < frames; ++f) {
+        const int64_t lo = std::max<int64_t>(0, f - cs);
+        const int64_t hi = std::min<int64_t>(frames - 1, f + cs);
+        // Prefix run: everything up to the end of frame 0 (kept unconditionally,
+        // as in SVG), extended if the window already reaches back that far.
+        const int64_t pre_end = vs + L;
+        const int64_t win_lo  = vs + lo * L;
+        const int64_t win_hi  = vs + (hi + 1) * L;
+
+        torch::Tensor kk, vv;
+        if (win_lo <= pre_end) {                      // runs touch: one slice
+            kk = k.narrow(2, 0, win_hi);
+            vv = v.narrow(2, 0, win_hi);
+        } else {                                      // disjoint: concatenate
+            kk = torch::cat({k.narrow(2, 0, pre_end),
+                             k.narrow(2, win_lo, win_hi - win_lo)}, 2);
+            vv = torch::cat({v.narrow(2, 0, pre_end),
+                             v.narrow(2, win_lo, win_hi - win_lo)}, 2);
+        }
+        out.narrow(2, vs + f * L, L) = at::scaled_dot_product_attention(
+            q.narrow(2, vs + f * L, L), kk, vv);
+    }
+    return out;
+}
+
 }  // namespace foxburrow

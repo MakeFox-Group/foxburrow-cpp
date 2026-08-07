@@ -42,6 +42,16 @@ GpuRunner::GpuRunner(Lane& lane, foxburrow::StageBus& bus)
     : lane_(lane), bus_(bus), thread_([this] {
           try {
               loop();
+          } catch (const foxburrow::CancelledSignal&) {
+              // A cancel is a USER ACTION, never a card fault. This net exists for
+              // faults, and it responds by taking the GPU offline until a daemon
+              // restart -- so letting a cancel reach it costs the card and strands
+              // every queued job behind it. loop() absorbs cancels per work item
+              // now; this is the belt to that braces, so a future path that throws
+              // one from somewhere unguarded degrades into an ended runner rather
+              // than a dead GPU.
+              spdlog::warn("[gpu-{}] runner: cancel escaped to the thread entry — "
+                           "card stays ONLINE", lane_.index());
           } catch (const std::exception& e) {
               spdlog::critical("[gpu-{}] runner thread died with an unhandled "
                                "exception (card going offline, daemon survives): {}",
@@ -494,7 +504,22 @@ void GpuRunner::loop() {
             // work nobody wants.
             spdlog::info("[gpu-{}] stage CANCELLED mid-run — unwinding, lane released",
                          lane_.index());
-            throw;   // the outer frame does the lane/bookkeeping teardown
+            // FALL THROUGH -- do NOT rethrow.
+            //
+            // There is no outer frame to catch this. The sibling catch(...) below
+            // cannot see a throw from a catch block (the ctor comment says so
+            // itself), so a rethrow escaped the try, escaped the while loop,
+            // escaped loop(), and hit the thread-entry net -- which cannot tell a
+            // user pressing cancel from a card fault and took the GPU OFFLINE.
+            // Every subsequent job then sat PENDING with nothing to run it, and
+            // the card only came back on a daemon restart.
+            //
+            // Falling through instead runs the per-iteration teardown after this
+            // try -- crash::clear, the fragmentation sample, set_ready -- which is
+            // exactly the "lane/bookkeeping teardown" the rethrow was reaching
+            // for, and then continues to the next work item. Nothing needs to be
+            // terminalised here: WorkQueue::cancel already marked the job
+            // Cancelled, and that is what the stage's poll observed.
         } catch (const std::exception& e) {
             // NEVER-OOM BACKSTOP. The ledger admitted this work but the card
             // couldn't physically hold it — caching-pool churn across many

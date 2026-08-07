@@ -218,6 +218,16 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
         foxburrow::h3_profile_attention(q, k, *pf);
     }
 
+    // Sliding-window sparse attention, when armed. Exact but slower than dense --
+    // this is the quality experiment that decides whether the block-sparse
+    // kernel is worth writing, not a speedup in itself.
+    if (auto* wf = foxburrow::current_h3_attn_profile(); wf && wf->sim_window > 0) {
+        if (auto wo = foxburrow::h3_windowed_attention(q, k, v, *wf); wo.defined()) {
+            auto ow = wo.squeeze(0).transpose(0, 1).reshape({s, inner});
+            return out_proj->forward(ow);
+        }
+    }
+
     torch::Tensor o;
     const bool want_sage = runtime_tuning().h3_sage;
     static std::once_flag sage_log;

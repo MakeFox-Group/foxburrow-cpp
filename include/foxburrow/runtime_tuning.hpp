@@ -66,6 +66,8 @@ struct RuntimeTuning {
     // [minimax_h3] attn_profile — SVG sparse-attention feasibility probe.
     bool   h3_attn_profile             = false;
     int    h3_attn_profile_block       = 25;
+    // [minimax_h3] attn_window — sliding-window sparse-attention SIMULATION.
+    int    h3_attn_window              = 0;
     bool   h3_fbcache                  = false;
     double h3_fbcache_threshold        = 0.15;
     int    h3_fbcache_warmup           = 4;

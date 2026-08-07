@@ -1157,6 +1157,10 @@ Config load_config_from_ini(const std::filesystem::path& path) {
             get_or<bool>(*s, "attn_profile", c.minimax_h3.attn_profile);
         c.minimax_h3.attn_profile_block =
             get_or<int>(*s, "attn_profile_block", c.minimax_h3.attn_profile_block);
+        c.minimax_h3.attn_window =
+            get_or<int>(*s, "attn_window", c.minimax_h3.attn_window);
+        if (c.minimax_h3.attn_window < 0)
+            throw std::runtime_error("minimax_h3.attn_window must be >= 0");
         c.minimax_h3.fbcache = get_or<bool>(*s, "fbcache", c.minimax_h3.fbcache);
         c.minimax_h3.fbcache_threshold =
             get_or<double>(*s, "fbcache_threshold", c.minimax_h3.fbcache_threshold);

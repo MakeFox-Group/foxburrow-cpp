@@ -1236,6 +1236,11 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     apf.video_rows   = pack.video_rows;
     apf.frame_rows   = geo.lat_h * geo.lat_w
                      / (cfg.patch_h * cfg.patch_w);   // tokens per frame (L)
+    apf.sim_window   = runtime_tuning().h3_attn_window;
+    if (apf.sim_window > 0)
+        spdlog::info("[minimax-h3] SPARSE-ATTENTION SIMULATION active — window +/-{} "
+                     "frames. Exact but SLOWER than dense; this measures quality, "
+                     "not speed.", apf.sim_window);
     foxburrow::H3AttnProfileScope _apfscope(&apf);
     if (fb.active)
         spdlog::info("[minimax-h3] fbcache ON (thr={:.3f} warmup={} maxskip={} taylor={})",

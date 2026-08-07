@@ -43,6 +43,17 @@ struct H3AttnProfileCtx {
     int64_t frame_rows  = 0;    // tokens per frame (L) = lat_h*lat_w / patch
     int64_t spatial_win = 4;    // SVG `cs`: frames each side counted as spatial
     int     sample_rows = 64;   // query rows sampled per head
+
+    // SIMULATION of the sliding-window sparse attention, for judging quality
+    // BEFORE committing to a block-sparse kernel. 0 = off (dense).
+    //
+    // This is numerically exact -- it computes the same softmax over the same
+    // retained keys the kernel would -- but it is SLOWER than dense, because it
+    // walks query frames in a loop and slices K/V per group instead of skipping
+    // tiles in registers. It exists to answer "does this wreck the video?", not
+    // to be fast. A materialised [S,S] mask was not an option: at S=29615 that
+    // is 877 MiB per head as bool, and SDPA cannot broadcast a PER-HEAD mask.
+    int64_t sim_window  = 0;
 };
 
 H3AttnProfileCtx* current_h3_attn_profile();
@@ -63,5 +74,12 @@ private:
 // would see. Logs one line per profiled block with per-head mass fractions.
 void h3_profile_attention(const torch::Tensor& q, const torch::Tensor& k,
                           const H3AttnProfileCtx& ctx);
+
+// Sliding-window attention over the packed stream, computed exactly. Returns
+// [1,H,S,D], or an undefined tensor if the geometry does not permit windowing
+// (in which case the caller must fall back to dense).
+torch::Tensor h3_windowed_attention(const torch::Tensor& q, const torch::Tensor& k,
+                                    const torch::Tensor& v,
+                                    const H3AttnProfileCtx& ctx);
 
 }  // namespace foxburrow

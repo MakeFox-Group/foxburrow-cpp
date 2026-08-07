@@ -15,6 +15,8 @@
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -104,6 +106,26 @@ void h3_ensure_vram(torch::Device dev, std::size_t need,
     std::size_t freed = 0;
     if (tight)                 freed = card.evict_for(need, active, soft_active);
     else if (need > avail0)    freed = card.evict_for(need - avail0, active, soft_active);
+
+    // SYNCHRONISE BEFORE RECLAIMING, or the freed blocks are not yet reusable.
+    //
+    // Every H3 stage calls record_module_stream() on its weights, which is
+    // recordStream() on each tensor — necessary, because a peer lane's GEMM may
+    // still be reading them. The cost is that when those blocks are freed the
+    // caching allocator CANNOT hand them out again until the recorded events
+    // retire; they sit on the deferred list.
+    //
+    // So eviction "succeeds", the ledger correctly reports ~30 GiB available,
+    // and the very next allocation fails with the driver at 190 MiB free —
+    // 21 ms after the evict, with nothing having synchronised in between. The
+    // blocks were free in the ledger's sense and unusable in the allocator's.
+    //
+    // One sync per big eviction is nothing next to reloading a 12 GiB DiT, and
+    // this only runs when something large is actually being made room for.
+    if (freed > 0 && dev.is_cuda()) {
+        const c10::cuda::CUDAGuard g(dev);
+        c10::cuda::getCurrentCUDAStream(dev.index()).synchronize();
+    }
     card.reclaim_pool_if_tight(need);
     if (card.available_bytes() < need)
         throw std::runtime_error(
@@ -304,11 +326,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
                 m = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(*tf));
                 m->load(*tf, dev, dt, /*stream=*/true, depth);
             },
-            /*family=*/"h3", /*min_bytes=*/nullptr,
-            /*builder=*/[cfg = MinimaxH3TextEncoderImpl::config_from_file(*tf)](
-                MinimaxH3TextEncoder& m, torch::Device, c10::ScalarType) {
-                m = MinimaxH3TextEncoder(cfg);
-            });
+            /*family=*/"h3", /*min_bytes=*/nullptr);
         text_ = loaded.model;
         text_payload_ = payload;
         text_mu_ = loaded.mu;
@@ -334,10 +352,26 @@ void MinimaxH3Pipeline::unload_text() {
     //
     // Handle first, then the store — drop() rechecks the refcount under the
     // registry lock and DECLINES while any holder remains.
+    const bool had = static_cast<bool>(text_);
     text_token_ = ledger::kInvalidToken;
     text_ = MinimaxH3TextEncoder{nullptr};
     if (text_payload_ != ComponentPayloadHash{})
         h3_text_cache().drop(text_payload_, device_, dtype_);
+
+    // PROVE IT CAME BACK. The ledger's available_bytes() is budget minus
+    // REGISTERED bytes, so it happily reports 30 GiB free on a card the driver
+    // says has 190 MiB — which is exactly how a component that is un-registered
+    // but still referenced hides. Only the driver's own figure settles it.
+    if (had && device_.is_cuda()) {
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        std::size_t free_b = 0, total_b = 0;
+        {
+            const c10::cuda::CUDAGuard g(device_);
+            cudaMemGetInfo(&free_b, &total_b);
+        }
+        spdlog::info("[h3-text] released — driver free {} MiB of {} MiB",
+                     free_b >> 20, total_b >> 20);
+    }
 }
 
 MinimaxH3DiT& MinimaxH3Pipeline::load_dit() {
@@ -346,6 +380,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit() {
     if (const auto warm = h3_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
         dit_ && warm.valid()) {
         dit_token_ = warm.token();
+        dit_payload_ = payload;
         dit_mu_    = warm.mutation_mu_ptr();
     } else if (dit_) {
         unload_dit();
@@ -370,12 +405,9 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit() {
                 m = MinimaxH3DiT(MinimaxH3DiTImpl::config_from_file(*df));
                 m->load(*df, dev, dt);
             },
-            /*family=*/"h3", /*min_bytes=*/nullptr,
-            /*builder=*/[cfg = MinimaxH3DiTImpl::config_from_file(*df)](
-                MinimaxH3DiT& m, torch::Device, c10::ScalarType) {
-                m = MinimaxH3DiT(cfg);
-            });
+            /*family=*/"h3", /*min_bytes=*/nullptr);
         dit_ = loaded.model;
+        dit_payload_ = payload;
         dit_mu_ = loaded.mu;
         publish_writer_fence(dit_mu_, device_);
         dit_token_ = loaded.token;
@@ -383,7 +415,13 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit() {
     return dit_;
 }
 void MinimaxH3Pipeline::unload_dit() {
-    dit_token_ = ledger::kInvalidToken; dit_ = MinimaxH3DiT{nullptr};
+    // Handle AND store entry — see unload_text(). Dropping only the handle
+    // leaves the module alive in the store, which the ledger then reports as
+    // evicted while the driver still holds every byte.
+    dit_token_ = ledger::kInvalidToken;
+    dit_ = MinimaxH3DiT{nullptr};
+    if (dit_payload_ != ComponentPayloadHash{})
+        h3_dit_cache().drop(dit_payload_, device_, dtype_);
 }
 
 MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
@@ -392,6 +430,7 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
     if (const auto warm = h3_vvae_cache().resident_copy(payload, device_, dtype_, lane_slot());
         vvae_ && warm.valid()) {
         vvae_token_ = warm.token();
+        vvae_payload_ = payload;
         vvae_mu_    = warm.mutation_mu_ptr();
     } else if (vvae_) {
         unload_vvae();
@@ -412,12 +451,9 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
                 // fp32 for the norms, which this decoder already does.
                 m->load(*vf, dev, torch::kFloat16);
             },
-            /*family=*/"h3", /*min_bytes=*/nullptr,
-            /*builder=*/[cfg = MinimaxH3VideoVAEImpl::config_from_file(*vf)](
-                MinimaxH3VideoVAE& m, torch::Device, c10::ScalarType) {
-                m = MinimaxH3VideoVAE(cfg);
-            });
+            /*family=*/"h3", /*min_bytes=*/nullptr);
         vvae_ = loaded.model;
+        vvae_payload_ = payload;
         vvae_mu_ = loaded.mu;
         publish_writer_fence(vvae_mu_, device_);
         vvae_token_ = loaded.token;
@@ -437,7 +473,13 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
     return vvae_;
 }
 void MinimaxH3Pipeline::unload_vvae() {
-    vvae_token_ = ledger::kInvalidToken; vvae_ = MinimaxH3VideoVAE{nullptr};
+    // Handle AND store entry — see unload_text(). Dropping only the handle
+    // leaves the module alive in the store, which the ledger then reports as
+    // evicted while the driver still holds every byte.
+    vvae_token_ = ledger::kInvalidToken;
+    vvae_ = MinimaxH3VideoVAE{nullptr};
+    if (vvae_payload_ != ComponentPayloadHash{})
+        h3_vvae_cache().drop(vvae_payload_, device_, dtype_);
 }
 
 MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
@@ -447,6 +489,7 @@ MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
     if (const auto warm = h3_avae_cache().resident_copy(payload, device_, dtype_, lane_slot());
         avae_ && warm.valid()) {
         avae_token_ = warm.token();
+        avae_payload_ = payload;
         avae_mu_    = warm.mutation_mu_ptr();
     } else if (avae_) {
         unload_avae();
@@ -466,12 +509,9 @@ MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
                 // numerically delicate enough that bf16 is a false economy here.
                 m->load(*af, dev, torch::kFloat32);
             },
-            /*family=*/"h3", /*min_bytes=*/nullptr,
-            /*builder=*/[cfg = MinimaxH3AudioVAEImpl::config_from_file(*af)](
-                MinimaxH3AudioVAE& m, torch::Device, c10::ScalarType) {
-                m = MinimaxH3AudioVAE(cfg);
-            });
+            /*family=*/"h3", /*min_bytes=*/nullptr);
         avae_ = loaded.model;
+        avae_payload_ = payload;
         avae_mu_ = loaded.mu;
         publish_writer_fence(avae_mu_, device_);
         avae_token_ = loaded.token;
@@ -479,7 +519,13 @@ MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
     return avae_;
 }
 void MinimaxH3Pipeline::unload_avae() {
-    avae_token_ = ledger::kInvalidToken; avae_ = MinimaxH3AudioVAE{nullptr};
+    // Handle AND store entry — see unload_text(). Dropping only the handle
+    // leaves the module alive in the store, which the ledger then reports as
+    // evicted while the driver still holds every byte.
+    avae_token_ = ledger::kInvalidToken;
+    avae_ = MinimaxH3AudioVAE{nullptr};
+    if (avae_payload_ != ComponentPayloadHash{})
+        h3_avae_cache().drop(avae_payload_, device_, dtype_);
 }
 
 // ---- stages ---------------------------------------------------------------

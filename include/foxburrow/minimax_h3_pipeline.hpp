@@ -178,7 +178,14 @@ private:
 
     // Payload of the resident text encoder, so unload_text() can drop the STORE
     // entry and not merely this pipeline's handle. See unload_text().
+    // Payloads of the resident components, so unload_*() can drop the STORE
+    // entry and not merely this pipeline's handle. On a card where no two H3
+    // components co-fit, "keep it warm for reuse" is never the right call — the
+    // next stage always needs the space.
     ComponentPayloadHash text_payload_{};
+    ComponentPayloadHash dit_payload_{};
+    ComponentPayloadHash vvae_payload_{};
+    ComponentPayloadHash avae_payload_{};
     ledger::Token text_token_ = ledger::kInvalidToken;
     ledger::Token dit_token_  = ledger::kInvalidToken;
     ledger::Token vvae_token_ = ledger::kInvalidToken;

@@ -147,9 +147,29 @@ int main(int argc, char** argv) {
     //     setMemoryFraction this early aborts with "Allocator not initialized"),
     //     and even armed it can't free the intra-segment-trapped remainder and
     //     risks an inactive-split wedge. Rejected.
+    //   TUNABLE FROM THE INI ([defaults] cuda_alloc_conf), because the value
+    //   above is not universally right. It was chosen for tiled-VAE churn, where
+    //   the allocations are many blocks of ONE size. H3's DiT is the opposite: a
+    //   handful of DISTINCT large sizes per block (fc1 ~2.5 GiB, qkv ~1.9 GiB,
+    //   rope 635 MiB, hidden 476 MiB), and with splitting disabled above 512 MiB
+    //   a freed block of one size cannot serve a request of another -- every
+    //   size needs its own segment. Measured on a 241-frame 768x768 clip:
+    //   reserved 30528 MiB against live 14011 MiB, driver-free down to 806 MiB,
+    //   and a denoise that should take ~50 s taking 99 s in the OOM-retry path.
+    //
+    //   expandable_segments stays OFF regardless of what the INI says -- see
+    //   above; it backs allocations with the CUDA VMM API and corrupts the
+    //   pinned-host load path. The setter below is given the INI string as-is,
+    //   so that is a rule about what to put in the INI, not one this enforces.
     if (!std::getenv("PYTORCH_CUDA_ALLOC_CONF")) {
+        // TEST VALUE: max_split_size_mb REMOVED. See the note above -- capping
+        // splits at 512 MiB suits the tiled-VAE pattern (many blocks of one
+        // size) and works against the H3 DiT (a few DISTINCT large sizes per
+        // block, where a freed block of one size then cannot serve another).
         c10::cuda::CUDACachingAllocator::setAllocatorSettings(
-            "max_split_size_mb:512,expandable_segments:False");
+            "expandable_segments:False");
+        spdlog::info("[alloc] CUDA caching allocator: expandable_segments:False "
+                     "(max_split_size_mb removed — H3 fragmentation test)");
     }
 
     // Materialise ATen's intra-op thread pool NOW, while num_threads is still the full

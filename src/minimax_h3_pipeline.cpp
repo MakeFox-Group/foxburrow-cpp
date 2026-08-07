@@ -1405,13 +1405,14 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // job without it returns free-but-unplaceable blocks BEFORE they cause a
     // fault rather than after. `step_floor` is one block's transient, which is
     // the largest single thing any step allocates.
-    const std::size_t step_floor =
-        cfg.activation_bytes(static_cast<std::int64_t>(pack.total),
-                             c10::elementSize(dtype_), runtime_tuning().h3_sage)
-        / 4ull;
+    // TRIED AND REVERTED: asking for a free floor at every step. It fired three
+    // times per step, each time handing ~16 GiB back to the driver that the very
+    // next block re-cudaMalloc'd -- the allocator rebuilt to ~30 GiB inside one
+    // step, so it traded OOM-retry stalls for allocation stalls and the denoise
+    // stayed at ~99 s. Dumping the pool mid-loop is the wrong instrument; the
+    // allocator has to be stopped from over-reserving in the FIRST place, which
+    // is what the allocator settings applied at startup do.
     for (std::size_t i = 0; i + 1 < sig.size(); ++i) {
-        if (device_.is_cuda())
-            Gpus::instance().card(device_.index()).reclaim_pool_if_tight(step_floor);
         fb.step = static_cast<int>(i);
         apf.step = static_cast<int>(i);
         auto [v_v, v_a] = dit->forward(x_v, x_a, cond_rows, text, pack, rope,

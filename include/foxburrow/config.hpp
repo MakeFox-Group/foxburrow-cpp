@@ -422,6 +422,18 @@ struct DefaultsConfig {
     // [defaults] thermal_trace: path for the per-GPU thermal/power CSV trace.
     // Empty = disabled. Must be on disk: an Xid 79 node-condemn destroys RAM state.
     std::string thermal_trace;
+
+    // [defaults] cuda_alloc_conf — settings string for libtorch's caching
+    // allocator, applied once at startup via setAllocatorSettings (NOT an env
+    // var; the env var is only honoured if the operator sets one, in which case
+    // this is skipped). Tunable because the right value is workload-dependent:
+    // max_split_size_mb suits many-blocks-of-one-size churn like tiled VAE, and
+    // hurts the H3 DiT, which allocates several DISTINCT large sizes per block
+    // and then cannot reuse a freed block of one size for another.
+    //
+    // NEVER put expandable_segments:True here — it backs allocations with the
+    // CUDA VMM API and corrupts the pinned-host load path.
+    std::string cuda_alloc_conf = "max_split_size_mb:512,expandable_segments:False";
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

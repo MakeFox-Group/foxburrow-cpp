@@ -66,6 +66,32 @@ struct MinimaxH3Geom {
     static constexpr int    kAudioChannels = 2;      // stereo
     // Video sigma shift the sampler integrates on; audio has its own.
     static constexpr double kSigmaShiftVideo = 12.0;
+    // 6.0, from drbaph's workflow for THIS LoRA: MiniMaxH3SigmaShift [12, 6],
+    // res_multistep + simple at 10 steps, strength 1.0. drbaph made the pruned
+    // conversion we load, so that workflow is the one that matches our exact
+    // combination. Comfy's own H3 template says 5.5; ComfyUI's model default
+    // says 3.0. All three disagree, and 3.0 -- what we had -- is the only value
+    // no published workflow uses.
+    //
+    // This constant is not just an audio detail. It sets the per-token timestep
+    // t_a that the DiT feeds adaLN for the audio rows, and video and audio share
+    // ONE attention pack -- so a wrong audio clock perturbs the video through
+    // cross-attention, with the error compounding per step. That is exactly the
+    // signature chased all night: clean at 4 steps, wrecked at 8, indifferent to
+    // geometry and to which LoRA, and maskable only by weakening the LoRA.
+    // 3.0. REVERTED from 6.0 -- that produced pure NOISE audio.
+    //
+    // The workflows' MiniMaxH3SigmaShift [12, 5.5] / [12, 6] are NOT this
+    // constant. In ComfyUI that node feeds ModelSamplingAV, where the audio
+    // shift sets audio_scale = shift_v / shift_a and rescales the carried latent
+    // BEFORE and AFTER sampling (process_latent_in/out). Changing our constant
+    // alone moves the DiT's internal audio timestep and the carry factor without
+    // the matching latent rescale, so the audio VAE is handed a latent at the
+    // wrong magnitude entirely.
+    //
+    // 3.0 is ComfyUI's MiniMaxH3 sampling_settings default and is what the
+    // reference model actually ships with; a workflow overriding the node is a
+    // separate, coordinated change we do not currently implement.
     static constexpr double kSigmaShiftAudio = 3.0;
     // Conditioning rows are pinned near t=1 rather than at it — the reference
     // uses 0.999 for visual and 1.0 for audio.

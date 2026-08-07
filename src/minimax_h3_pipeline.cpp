@@ -166,6 +166,88 @@ void h3_probe(const char* what, const torch::Tensor& t, int step = -1) {
 // The reference's ModelSamplingDiscreteFlow ladder: t descends linearly from 1
 // to 0 and each sigma is that t under the video shift. sigma_0 is exactly 1 (the
 // shift cancels there), which is what makes pure noise the correct initial state.
+// Regularized incomplete beta I_x(a,b), via the Numerical Recipes continued
+// fraction. Needed because the reference scheduler is scipy.stats.beta.ppf and
+// there is no scipy here.
+double h3_betacf(double a, double b, double x) {
+    constexpr int kMaxIt = 200;
+    constexpr double kEps = 3.0e-14, kFpMin = 1.0e-300;
+    const double qab = a + b, qap = a + 1.0, qam = a - 1.0;
+    double c = 1.0, d = 1.0 - qab * x / qap;
+    if (std::fabs(d) < kFpMin) d = kFpMin;
+    d = 1.0 / d;
+    double h = d;
+    for (int m = 1; m <= kMaxIt; ++m) {
+        const double m2 = 2.0 * m;
+        double aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d; if (std::fabs(d) < kFpMin) d = kFpMin;
+        c = 1.0 + aa / c; if (std::fabs(c) < kFpMin) c = kFpMin;
+        d = 1.0 / d; h *= d * c;
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d; if (std::fabs(d) < kFpMin) d = kFpMin;
+        c = 1.0 + aa / c; if (std::fabs(c) < kFpMin) c = kFpMin;
+        d = 1.0 / d;
+        const double del = d * c;
+        h *= del;
+        if (std::fabs(del - 1.0) < kEps) break;
+    }
+    return h;
+}
+
+double h3_betai(double a, double b, double x) {
+    if (x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+    const double bt = std::exp(std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b)
+                               + a * std::log(x) + b * std::log1p(-x));
+    return (x < (a + 1.0) / (a + b + 2.0)) ? bt * h3_betacf(a, b, x) / a
+                                           : 1.0 - bt * h3_betacf(b, a, 1.0 - x) / b;
+}
+
+// scipy.stats.beta.ppf by bisection. I_x is monotone in x, so 80 halvings pin it
+// to ~1e-24 -- far past what rint() to a 1000-entry table can resolve.
+double h3_beta_ppf(double p, double a, double b) {
+    if (p <= 0.0) return 0.0;
+    if (p >= 1.0) return 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 80; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        if (h3_betai(a, b, mid) < p) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+// ComfyUI's beta_scheduler, 1:1. The turbo LoRA's release notes specify
+// "6-8 steps Euler + Beta"; `simple` spaces its samples uniformly in t, Beta
+// concentrates them toward both ends, which is what a step-distilled model was
+// trained against. At 8 steps the two ladders differ substantially in the tail
+// -- simple's last step falls 0.632 -> 0 where Beta's falls 0.425 -> 0.
+//
+// Duplicate indices are DROPPED, exactly as the reference does, so a low step
+// count can yield fewer sigmas than requested rather than repeating one.
+std::vector<double> h3_sigmas_beta(int steps, double shift,
+                                   double alpha = 0.6, double beta = 0.6) {
+    // The reference indexes model_sampling.sigmas, a 1000-entry table of
+    // time_snr_shift(shift, (i+1)/1000).
+    constexpr int kTable = 1000;
+    auto table = [&](int i) {
+        const double t = static_cast<double>(i + 1) / kTable;
+        return shift * t / (1.0 + (shift - 1.0) * t);
+    };
+    std::vector<double> out;
+    const int total = kTable - 1;
+    int last = -1;
+    for (int x = 0; x < steps; ++x) {
+        // 1 - linspace(0, 1, steps, endpoint=False)
+        const double p = 1.0 - static_cast<double>(x) / static_cast<double>(steps);
+        const int idx = static_cast<int>(std::nearbyint(h3_beta_ppf(p, alpha, beta) * total));
+        if (idx == last) continue;
+        last = idx;
+        out.push_back(table(std::clamp(idx, 0, kTable - 1)));
+    }
+    out.push_back(0.0);
+    return out;
+}
+
 std::vector<double> h3_sigmas(int steps, double shift) {
     std::vector<double> out;
     out.reserve(static_cast<std::size_t>(steps) + 1);
@@ -816,7 +898,22 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     const double shift_v = req.flow_shift > 0.0f ? static_cast<double>(req.flow_shift)
                                                  : MinimaxH3Geom::kSigmaShiftVideo;
     const double shift_a = MinimaxH3Geom::kSigmaShiftAudio;
-    const auto sig = h3_sigmas(std::max(1, req.steps), shift_v);
+    // SCHEDULER. `simple` (the uniform-in-t ladder) is the default and is what
+    // both ComfyUI workflows select; `beta` is what the LoRA's own CivitAI notes
+    // specify ("6-8 steps Euler + Beta"), and it concentrates samples toward
+    // both ends of the trajectory rather than spacing them evenly. At 8 steps
+    // the tails differ substantially -- simple falls 0.632 -> 0 on its last
+    // step, beta 0.425 -> 0.
+    const bool use_beta = [&] {
+        auto s = req.scheduler;
+        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s.rfind("beta", 0) == 0;
+    }();
+    const auto sig = use_beta ? h3_sigmas_beta(std::max(1, req.steps), shift_v)
+                              : h3_sigmas(std::max(1, req.steps), shift_v);
+    spdlog::info("[minimax-h3] sampler={} scheduler={} steps={} sigmas={}",
+                 req.sampler.empty() ? "euler" : req.sampler,
+                 use_beta ? "beta" : "simple", req.steps, sig.size() - 1);
 
     // RES_MULTISTEP (eta = 0) is what H3 is meant to be sampled with: ComfyUI's
     // official templates and the NVFP4 release both specify it, and it is
@@ -824,8 +921,43 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     //
     // Euler is selectable as the control. Both are ONE model eval per step, so
     // the choice does not affect timing — only the integrator.
-    const bool use_euler =
-        normalize_sampler_key(req.sampler) == "euler";
+    const std::string samp_key = normalize_sampler_key(req.sampler);
+    const bool use_euler  = samp_key == "euler";
+    const bool use_ersde  = samp_key == "ersde";
+
+    // ER SDE, the reference workflow's choice. It is a single-tensor sampler, so
+    // the pack is flattened to [video | audio] and handed over as one state --
+    // which is precisely what the carried audio exists to make valid, since the
+    // whole pack then lives on the video schedule.
+    if (use_ersde) {
+        const auto vshape = x_v.sizes().vec();
+        const auto ashape = x_a.sizes().vec();
+        const int64_t vn = x_v.numel();
+        auto packed = torch::cat({x_v.reshape({1, -1}), x_a.reshape({1, -1})}, 1);
+        auto sig_t = torch::tensor(sig, torch::TensorOptions()
+                                            .dtype(torch::kFloat32).device(x_v.device()));
+        int step_i = 0;
+        DenoiseFn den = [&](const torch::Tensor& xin, double sigma) {
+            auto v_flat = xin.narrow(1, 0, vn).reshape(vshape);
+            auto a_flat = xin.narrow(1, vn, xin.size(1) - vn).reshape(ashape);
+            auto [vv, va] = dit->forward(v_flat, a_flat, cond_rows, text, pack, rope,
+                                         sigma, shift_v, shift_a);
+            h3_probe("v_video", vv, step_i);
+            ++step_i;
+            // The sampler works in DENOISED space; for CONST flow-matching the
+            // model output is the velocity, so denoised = x - v * sigma.
+            auto dv = (v_flat - vv * sigma).reshape({1, -1});
+            auto da = (a_flat - va * sigma).reshape({1, -1});
+            return torch::cat({dv, da}, 1);
+        };
+        auto out = sample_er_sde_rf(packed, sig_t, den, /*generator=*/nullptr,
+                                    /*s_noise=*/1.0, /*max_stage=*/3);
+        x_v = out.narrow(1, 0, vn).reshape(vshape);
+        x_a = out.narrow(1, vn, out.size(1) - vn).reshape(ashape);
+        const double a_sc = shift_v / shift_a;
+        if (a_sc != 1.0) x_a = x_a / a_sc;
+        return {x_v, x_a};
+    }
     //
     // Both streams are integrated identically, on the VIDEO sigma. That is not
     // an approximation: the DiT already returns the audio velocity scaled by
@@ -861,6 +993,9 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         if (use_euler || s_dn == 0.0 || !old_den_v.defined()) {
             // First step has no history, and the final step lands exactly on the
             // denoised estimate — both are plain Euler.
+            // ONE schedule for both streams: the DiT hands back the audio
+            // velocity already converted to the carried variable, so the video
+            // sigma drives the pack.
             const double dt = s_dn - s_i;
             x_v = x_v + v_v * dt;
             x_a = x_a + v_a * dt;
@@ -889,17 +1024,9 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         report_step(static_cast<int>(i) + 1, static_cast<int>(sig.size()) - 1);
     }
 
-    // UNDO THE AUDIO CARRY. Throughout sampling x_a is the carried variable
-    // X_a = (1 + (scale-1)*(1-sigma_v)) * x_a, which the DiT converts velocities
-    // for. At sigma_v = 0 that factor is exactly `scale`, so the audio VAE must
-    // be handed X_a / scale or every sample comes out `scale` times too large.
-    //
-    // At the START of sampling the factor is 1 (sigma_v = 1), which is why the
-    // initial noise needs no matching scale-in: pure noise IS the carried
-    // variable there.
-    const double a_scale = shift_v / shift_a;
-    if (a_scale != 1.0) x_a = x_a / a_scale;
-
+    // NOTHING TO UNDO. x_a is the audio latent itself throughout -- it was
+    // stepped on its own sigma rather than carried onto the video schedule, so
+    // it goes to the audio VAE exactly as it stands.
     return {x_v, x_a};
 }
 

@@ -237,7 +237,17 @@ std::vector<torch::Tensor> H3AdalnProjImpl::forward(const torch::Tensor& t_emb,
     // The math still needs auditing against _make_adaln_forward before this
     // comes back: most likely the 2688-space delta is wildly out of scale for a
     // curve-form projection whose own output is calibrated for t_dim=8.
-    constexpr bool kAdalnCurveLora = false;
+    // RE-ENABLED. Disabling this was decided on a run that predates the
+    // payload-hash fix, so like every other conclusion from that period it was
+    // confounded by a rebuilt DiT and never actually cleared.
+    //
+    // A step distillation co-trains the backbone and the modulation. Applying
+    // only the backbone drives the model without the adaLN half compensating --
+    // over-sharpening that compounds with step count, which is exactly the
+    // observed signature: clean at 4 steps, wrecked at 8, and "fixable" by
+    // dropping strength to ~0.35, i.e. by weakening a push that has nothing
+    // balancing it. The reference applies both halves and works at 1.0.
+    constexpr bool kAdalnCurveLora = true;
     if (kAdalnCurveLora && lora_a.defined() && lora_b.defined() && silu_temb.defined()) {
         auto a = lora_a.to(x.device(), x.scalar_type());
         auto b = lora_b.to(x.device(), x.scalar_type());
@@ -774,6 +784,14 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // audio breakage a turbo/step-distilled LoRA runs straight into at 4-8
     // steps, and because the streams share one attention pack, a diverging audio
     // stream takes the video with it.
+    // CARRIED AUDIO (upstream bdcb886 / ModelSamplingAV). The sampler holds the
+    // audio stream scaled onto the VIDEO schedule, so the pack is one ordinary
+    // single-schedule flow latent. Undo that here: the network only ever sees
+    // the stream's own latent.
+    //
+    // This is what lets a STOCK single-stream sampler run the packed latent --
+    // er_sde, which the reference workflow selects, operates on one tensor and
+    // cannot step two clocks. Removing the carry made er_sde impossible.
     const double a_scale = shift_v / shift_a;
     auto audio_in = (a_scale != 1.0 && sigma_v > 0.0)
         ? audio_latent * (sig_a / sigma_v)
@@ -919,6 +937,10 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     //     dX_a/dsigma_v = (1 - scale) * x_a + (1 + (scale-1)*sigma_a) * v_a
     //
     // The network's own velocity is -audio_o, on the audio stream's schedule.
+    // Convert back to the CARRIED variable the sampler integrates:
+    //   dX_a/dsigma_v = (1 - scale) * x_a + (1 + (scale-1)*sigma_a) * v_a
+    // so one integration on the video schedule is correct for both streams and
+    // a stock single-tensor sampler can drive the pack.
     auto v_audio = -audio_o.to(audio_latent.scalar_type());
     if (a_scale != 1.0) {
         v_audio = (1.0 - a_scale) * audio_in.to(audio_latent.scalar_type())

@@ -331,8 +331,15 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         // integrator — but Euler is offered alongside it so the integrator can be
         // isolated when output quality is in question. Both are one eval per step,
         // so the choice costs nothing in time; see stage_dit_sample.
-        m["h3"]     = { {"euler",          "", "Euler",         false},
-                        {"res_multistep",  "", "RES Multistep", false} };
+        // er_sde is what the reference workflow selects (KSamplerSelect
+        // ['er_sde'] with BasicScheduler ['simple', 8]); euler and res_multistep
+        // are kept because the LoRA's own release notes name them instead. The
+        // sources genuinely disagree, so all three are offered.
+        m["h3"]     = { {"euler",         "beta", "Euler (Beta)",         false},
+                        {"euler",         "",     "Euler",                false},
+                        {"res_multistep", "beta", "RES Multistep (Beta)", false},
+                        {"res_multistep", "",     "RES Multistep",        false},
+                        {"er_sde",        "",     "ER SDE",               false} };
         return m;
     }();
     return kMenu;

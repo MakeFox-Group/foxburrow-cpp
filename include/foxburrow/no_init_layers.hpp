@@ -308,6 +308,30 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                         out = at::add(out, delta, l.scale);
                     }
                 }
+                // COMPLETE COVERAGE, ONE PASS. The rate-limited probe above
+                // sampled ~7 modules out of ~100,000 invocations and reported
+                // x1.0000 every time -- which proved nothing, because a single
+                // bad module among 259 would almost never be sampled. This runs
+                // on EVERY module for the first forward only (259 reductions,
+                // once) and reports the worst ratio seen.
+                {
+                    static std::atomic<int> s_full_sweep{0};
+                    if (s_full_sweep.load(std::memory_order_relaxed) < 259
+                        && delta.defined()) {
+                        s_full_sweep.fetch_add(1, std::memory_order_relaxed);
+                        auto d = delta.detach().to(torch::kFloat32);
+                        auto o = out.detach().to(torch::kFloat32);
+                        const double dmax = d.abs().max().item<double>() * std::abs(l.scale);
+                        const double omax = o.abs().max().item<double>();
+                        if (omax > 0 && dmax / omax > 0.02) {
+                            spdlog::warn("[lora-sweep] out[{}x{}] delta_absmax={:.5f} "
+                                         "out_absmax={:.4f} ratio={:.4f} scale={:.3f}",
+                                         in_features_, out_features_, dmax, omax,
+                                         dmax / omax, l.scale);
+                        }
+                    }
+                }
+
                 if (lora_probe) {
                     auto f = out.detach().to(torch::kFloat32);
                     const double a_rms = std::sqrt(f.pow(2).mean().item<double>());

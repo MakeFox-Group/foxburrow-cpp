@@ -78,6 +78,12 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu();
 // Unknown family → true (no gate; legacy-safe).
 bool sampler_supported(const std::string& family, const std::string& sampler);
 
+// Canonical form of a sampler name: lowercased, with spaces/dashes/underscores
+// dropped and '+' folded to 'p'. Compare against this rather than the raw string
+// when a pipeline needs to branch on which integrator was requested, so that
+// "Euler", "euler" and "eu-ler" all agree with the menu's canonical name.
+std::string normalize_sampler_key(const std::string& s);
+
 // Build a sigma trajectory of length `steps + 1` (with sigma=0 sentinel
 // appended). The DDPMSchedule provides the underlying sigma table; any
 // zSNR rescaling should already be applied to it. Lives on `device`.

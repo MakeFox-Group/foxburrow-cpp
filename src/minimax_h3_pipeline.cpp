@@ -9,6 +9,7 @@
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/progress.hpp"
+#include "foxburrow/sampler.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/video_encoder.hpp"
 
@@ -501,7 +502,8 @@ MinimaxH3AudioVAE& MinimaxH3Pipeline::load_avae() {
             // 0.6 GiB that runs once per job — but it is also the cheapest thing
             // on the card to keep, so it sits mid-table rather than lowest.
             /*evict_priority=*/0.35, af,
-            [af](MinimaxH3AudioVAE& m, torch::Device dev, c10::ScalarType dt,
+            // The pipeline dtype is deliberately ignored: see the fp32 note below.
+            [af](MinimaxH3AudioVAE& m, torch::Device dev, c10::ScalarType,
                  const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_VAE, "H3-AudioVAE");
                 m = MinimaxH3AudioVAE(MinimaxH3AudioVAEImpl::config_from_file(*af));
@@ -673,14 +675,14 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     const double shift_a = MinimaxH3Geom::kSigmaShiftAudio;
     const auto sig = h3_sigmas(std::max(1, req.steps), shift_v);
 
-    // RES_MULTISTEP (eta = 0), which is what H3 is meant to be sampled with —
-    // ComfyUI's official templates and the NVFP4 release both specify it.
+    // RES_MULTISTEP (eta = 0) is what H3 is meant to be sampled with: ComfyUI's
+    // official templates and the NVFP4 release both specify it, and it is
+    // second-order, so it resolves more per step than Euler.
     //
-    // PLAIN EULER IS NOT MERELY LOWER-QUALITY HERE, IT LEAVES A STRUCTURED
-    // ARTEFACT. At 20-30 steps its first-order truncation error shows up as a
-    // fixed high-frequency hatch on every edge that no extra step count removes,
-    // because the error is coherent across steps rather than noise-like. The
-    // second-order exponential update below cancels it.
+    // Euler is selectable as the control. Both are ONE model eval per step, so
+    // the choice does not affect timing — only the integrator.
+    const bool use_euler =
+        normalize_sampler_key(req.sampler) == "euler";
     //
     // Both streams are integrated identically, on the VIDEO sigma. That is not
     // an approximation: the DiT already returns the audio velocity scaled by
@@ -695,11 +697,16 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         const double s_i  = sig[i];
         const double s_dn = sig[i + 1];          // eta = 0 => sigma_down == sigma_next
         // The sampler works in DENOISED space; for CONST flow-matching the model
-        // output is the velocity, so denoised = x - v * sigma.
-        auto den_v = x_v - v_v * s_i;
-        auto den_a = x_a - v_a * s_i;
+        // output is the velocity, so denoised = x - v * sigma. Euler steps from
+        // the velocity directly and never reads the history, so skip the two
+        // full-size latent allocations it would not use.
+        torch::Tensor den_v, den_a;
+        if (!use_euler) {
+            den_v = x_v - v_v * s_i;
+            den_a = x_a - v_a * s_i;
+        }
 
-        if (s_dn == 0.0 || !old_den_v.defined()) {
+        if (use_euler || s_dn == 0.0 || !old_den_v.defined()) {
             // First step has no history, and the final step lands exactly on the
             // denoised estimate — both are plain Euler.
             const double dt = s_dn - s_i;

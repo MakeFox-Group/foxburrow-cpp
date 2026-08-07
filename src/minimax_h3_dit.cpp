@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <map>
 #include <optional>
+#include <array>
 #include <set>
 
 namespace foxburrow {
@@ -226,24 +227,51 @@ void H3DiTBlockImpl::reset() {
 }
 
 torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& t_emb,
-                                      const torch::Tensor& mod_row, const torch::Tensor& mod_kind,
+                                      const std::vector<std::array<int64_t, 3>>& segs,
                                       const std::vector<torch::Tensor>& rope) {
-    auto m = adaln_proj->forward(t_emb);   // 6 x [M*3, hidden]
-    // Row selection: adaln output is [timestep_row * modalities + modality].
-    // mod_row already carries that combined index per token, so a single
-    // index_select gathers per-token modulation without a loop over segments.
-    auto pick = [&](const torch::Tensor& t) { return t.index_select(0, mod_row); };
-    auto shift_msa = pick(m[0]), scale_msa = pick(m[1]), gate_msa = pick(m[2]);
-    auto shift_mlp = pick(m[3]), scale_mlp = pick(m[4]), gate_mlp = pick(m[5]);
-    (void)mod_kind;
+    auto m = adaln_proj->forward(t_emb);   // 6 x [M*3, hidden], fp32
+    const auto dt = x_in.scalar_type();
+
+    // Cast only the ROWS this pack actually uses — 3 or 4 of them, [hidden]
+    // each. The per-token gather this replaces built six [S, hidden] fp32
+    // tensors per block instead; see MinimaxH3Pack::segments.
+    std::vector<std::array<torch::Tensor, 6>> row_cache(
+        static_cast<std::size_t>(m[0].size(0)));
+    std::vector<char> have(static_cast<std::size_t>(m[0].size(0)), 0);
+    auto rows_for = [&](int64_t r) -> const std::array<torch::Tensor, 6>& {
+        auto& slot = row_cache[static_cast<std::size_t>(r)];
+        if (!have[static_cast<std::size_t>(r)]) {
+            for (int i = 0; i < 6; ++i) slot[static_cast<std::size_t>(i)] = m[i][r].to(dt);
+            have[static_cast<std::size_t>(r)] = 1;
+        }
+        return slot;
+    };
 
     auto h = rms_norm_w(x_in, norm1_w, cfg_.norm_eps);
-    h = h * (1.0 + scale_msa.to(h.dtype())) + shift_msa.to(h.dtype());
-    auto x = x_in + attn->forward(h, rope) * gate_msa.to(x_in.dtype());
+    for (const auto& s : segs) {
+        const auto& R = rows_for(s[2]);
+        h.narrow(0, s[0], s[1] - s[0]).mul_(1.0 + R[1]).add_(R[0]);   // scale, shift
+    }
+    auto attn_out = attn->forward(h, rope);
+    auto x = x_in.clone();
+    for (const auto& s : segs) {
+        const auto& R = rows_for(s[2]);
+        x.narrow(0, s[0], s[1] - s[0])
+         .addcmul_(attn_out.narrow(0, s[0], s[1] - s[0]), R[2]);      // gate
+    }
 
     h = rms_norm_w(x, norm2_w, cfg_.norm_eps);
-    h = h * (1.0 + scale_mlp.to(h.dtype())) + shift_mlp.to(h.dtype());
-    return x + mlp->forward(h) * gate_mlp.to(x.dtype());
+    for (const auto& s : segs) {
+        const auto& R = rows_for(s[2]);
+        h.narrow(0, s[0], s[1] - s[0]).mul_(1.0 + R[4]).add_(R[3]);
+    }
+    auto ff = mlp->forward(h);
+    for (const auto& s : segs) {
+        const auto& R = rows_for(s[2]);
+        x.narrow(0, s[0], s[1] - s[0])
+         .addcmul_(ff.narrow(0, s[0], s[1] - s[0]), R[5]);
+    }
+    return x;
 }
 
 // ---------------------------------------------------------------------------
@@ -560,6 +588,16 @@ MinimaxH3Pack MinimaxH3Pack::build(const MinimaxH3Config& cfg,
     p.video_rows = lat_t * frame_rows;
     add_rows(kTagVideo, kTVideo, p.video_rows);
 
+    // Contiguous runs of uniform (t_class, tag). The text span is the only one
+    // that can split, and only where a vision block's pad tokens change the tag.
+    for (std::size_t i = 0; i < tags.size();) {
+        std::size_t j = i + 1;
+        while (j < tags.size() && tags[j] == tags[i] && tcls[j] == tcls[i]) ++j;
+        p.segments.push_back({static_cast<int64_t>(i), static_cast<int64_t>(j),
+                              tcls[i], tags[i]});
+        i = j;
+    }
+
     p.total   = p.text_len + p.cond_rows + p.audio_rows + p.video_rows;
     p.lat_t   = lat_t;
     p.lat_h   = lat_h;
@@ -651,11 +689,15 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                                 torch::TensorOptions().dtype(torch::kFloat32)).to(device);
     auto t_emb = t_embed(t_vals);                       // [M, t_dim]
 
-    // Per-token modulation row: the adaLN output is laid out
-    // [timestep_row * modalities + modality], so one gather serves every token
-    // and the segment loop the reference writes disappears.
-    auto lut = torch::tensor(row_of, torch::TensorOptions().dtype(torch::kLong)).to(device);
-    auto mod_row = lut.index_select(0, pack.t_class) * 3 + pack.mod_tag;
+    // Per-SEGMENT modulation row. The adaLN output is laid out
+    // [timestep_row * modalities + modality], and every row of a segment shares
+    // both — so one index per run, resolved on the host, replaces a per-token
+    // gather of six [S, hidden] tensors per block.
+    std::vector<std::array<int64_t, 3>> segs;
+    segs.reserve(pack.segments.size());
+    for (const auto& sg : pack.segments)
+        segs.push_back({sg[0], sg[1],
+                        row_of[static_cast<std::size_t>(sg[2])] * 3 + sg[3]});
 
     // ---- embed -----------------------------------------------------------
     auto video_rows = minimax_h3_patchify_video(video_latent.to(torch::kFloat32), cfg_);
@@ -680,7 +722,7 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
 
     // ---- blocks ----------------------------------------------------------
     for (auto& b : blocks_)
-        h = b->forward(h, t_emb, mod_row, pack.mod_tag, rope);
+        h = b->forward(h, t_emb, segs, rope);
 
     // ---- final layer -----------------------------------------------------
     // modalities = 1 here, so the row index is the timestep row alone.

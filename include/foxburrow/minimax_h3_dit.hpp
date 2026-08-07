@@ -166,10 +166,11 @@ TORCH_MODULE(H3RefinerBlock);
 struct H3DiTBlockImpl : torch::nn::Cloneable<H3DiTBlockImpl> {
     H3DiTBlockImpl(const MinimaxH3Config& cfg);
     void reset() override;
-    // `mod_seg` maps each packed row to a modality index (0 text, 1 audio,
-    // 2 video) AND to its timestep row; see MinimaxH3DiTImpl::ModSegments.
+    // `segs` is {start, stop, adaln_row} per contiguous run; modulation is
+    // broadcast over each run rather than gathered per token. See
+    // MinimaxH3Pack::segments for why that distinction is worth the loop.
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& t_emb,
-                          const torch::Tensor& mod_row, const torch::Tensor& mod_kind,
+                          const std::vector<std::array<int64_t, 3>>& segs,
                           const std::vector<torch::Tensor>& rope);
 
     H3Attention   attn{nullptr};
@@ -265,6 +266,16 @@ struct MinimaxH3Pack {
     torch::Tensor position_ids;   // [S, 3] fp64 -> rope
     torch::Tensor mod_tag;        // [S] int64, Tag
     torch::Tensor t_class;        // [S] int64, TClass
+
+    // CONTIGUOUS RUNS of uniform (t_class, tag): {start, stop, t_class, tag}.
+    //
+    // Modulation is applied PER SEGMENT, by broadcasting the 3-4 distinct
+    // [hidden] adaLN rows over each run — never by gathering a per-token
+    // [S, hidden] tensor. That gather is the obvious-looking implementation and
+    // it is ruinous: at 22600 rows it materialises SIX 486 MiB fp32 tensors per
+    // block, 50 blocks x 20 steps, which is 12000 half-gigabyte allocations a
+    // job and several TB of memory traffic that the broadcast form never moves.
+    std::vector<std::array<int64_t, 4>> segments;
 
     // `text_tags` is the presentation's per-token modality tag from the text
     // encoder ([L] int64, 1 for prose and 0 for the vision block INCLUDING its

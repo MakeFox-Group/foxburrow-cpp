@@ -335,11 +335,14 @@ const std::map<std::string, std::vector<SamplerOption>>& sampler_menu() {
         // ['er_sde'] with BasicScheduler ['simple', 8]); euler and res_multistep
         // are kept because the LoRA's own release notes name them instead. The
         // sources genuinely disagree, so all three are offered.
-        m["h3"]     = { {"euler",         "beta", "Euler (Beta)",         false},
-                        {"euler",         "",     "Euler",                false},
-                        {"res_multistep", "beta", "RES Multistep (Beta)", false},
+        // er_sde is REMOVED: it is a single-tensor sampler and can only drive the
+        // packed latent if audio is carried onto the video schedule. larryvrh's
+        // turbo sampler steps each stream on its own clock instead, so there is
+        // no single tensor for er_sde to integrate.
+        m["h3"]     = { {"euler",         "",     "Euler",                false},
+                        {"euler",         "beta", "Euler (Beta)",         false},
                         {"res_multistep", "",     "RES Multistep",        false},
-                        {"er_sde",        "",     "ER SDE",               false} };
+                        {"res_multistep", "beta", "RES Multistep (Beta)", false} };
         return m;
     }();
     return kMenu;

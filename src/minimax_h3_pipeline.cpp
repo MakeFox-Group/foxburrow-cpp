@@ -991,6 +991,10 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         // output is the velocity, so denoised = x - v * sigma. Euler steps from
         // the velocity directly and never reads the history, so skip the two
         // full-size latent allocations it would not use.
+        // ONE schedule for both streams (bdcb886): x_a is the CARRIED variable,
+        // already scaled onto the video clock, and the DiT returns its derivative
+        // w.r.t. sigma_v -- so every quantity the sampler forms is built on
+        // sigma_v for both streams.
         torch::Tensor den_v, den_a;
         if (!use_euler) {
             den_v = x_v - v_v * s_i;
@@ -1000,14 +1004,13 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         if (use_euler || s_dn == 0.0 || !old_den_v.defined()) {
             // First step has no history, and the final step lands exactly on the
             // denoised estimate — both are plain Euler.
-            // ONE schedule for both streams: the DiT hands back the audio
-            // velocity already converted to the carried variable, so the video
-            // sigma drives the pack.
             const double dt = s_dn - s_i;
             x_v = x_v + v_v * dt;
             x_a = x_a + v_a * dt;
         } else {
             // Second-order multistep, arXiv 2308.02157, in log-sigma time.
+            // ONE recurrence, on the video sigma ladder, for both streams -- the
+            // carried variable is what makes that correct (bdcb886).
             const double t      = -std::log(s_i);
             const double t_old  = -std::log(old_sigma_down);
             const double t_next = -std::log(s_dn);
@@ -1031,14 +1034,10 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         report_step(static_cast<int>(i) + 1, static_cast<int>(sig.size()) - 1);
     }
 
-    // UNDO THE CARRY. x_a is the carried variable throughout:
-    //   X_a = (1 + (scale-1)*(1-sigma_v)) * x_a,  scale = shift_v/shift_a
-    // At sigma_v = 0 that factor is exactly `scale`, so the audio VAE must be
-    // handed X_a / scale.
-    //
-    // This was deleted when audio briefly moved to its own clock, and NOT
-    // restored when the carry came back for er_sde -- so the VAE was fed a
-    // latent 4x too large. That is the blown-out audio.
+    // UNDO THE CARRY. x_a is the carried variable throughout; as sigma_v -> 0,
+    // sigma_a/sigma_v -> shift_a/shift_v, so the carried latent is exactly
+    // `a_scale` times the true one and the audio VAE must be handed X_a/a_scale.
+    // Dropping this is what blew the audio out last time.
     const double a_scale = shift_v / shift_a;
     if (a_scale != 1.0) x_a = x_a / a_scale;
     return {x_v, x_a};

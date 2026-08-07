@@ -557,6 +557,33 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
             l->weight.set_data(at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;
+        } else if (we && se && we->dtype == "F8_E4M3") {
+            // FP8 E4M3 + ONE per-tensor F32 scale, comfy_quant
+            // {"format":"float8_e4m3fn"} -- no rotation, unlike the int8 form.
+            //
+            // Distinguished from NVFP4 by dtype AND by the absence of
+            // weight_scale_2, so it cannot be reached by the branch above: NVFP4
+            // stores U8 nibble pairs with a BLOCKED e4m3 scale, this stores real
+            // e4m3 values with a scalar scale.
+            //
+            // A bf16-sourced build is MIXED per block -- mlp.fc1/fc2 are NVFP4
+            // while attn.qkv_proj beside them is FP8, and blocks 0-1/47-49 stay
+            // bf16. Without this branch the 135 FP8 tensors fall through to the
+            // plain loader, which reinterprets E4M3 bytes as bf16 and yields
+            // noise rather than a load error.
+            auto packed8 = f.materialize(wk).to(device);
+            const float sc8 = f.materialize(base + ".weight_scale")
+                                  .to(torch::kFloat32).item<float>();
+            l->weight_fp8        = std::move(packed8);
+            l->weight_scale      = torch::full({1}, sc8,
+                at::TensorOptions().device(device).dtype(torch::kFloat32));
+            l->weight_scale_host = sc8;
+            // Dynamic (device-side) activation scale: the calibration pass that
+            // would otherwise establish it never runs for a pre-quantised weight.
+            l->use_prequantized_fp8();
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++quantised;
         } else if (we) {
             put(l->weight, wk, force);
         } else {
@@ -801,14 +828,17 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     // audio breakage a turbo/step-distilled LoRA runs straight into at 4-8
     // steps, and because the streams share one attention pack, a diverging audio
     // stream takes the video with it.
-    // CARRIED AUDIO (upstream bdcb886 / ModelSamplingAV). The sampler holds the
-    // audio stream scaled onto the VIDEO schedule, so the pack is one ordinary
-    // single-schedule flow latent. Undo that here: the network only ever sees
-    // the stream's own latent.
+    // CARRIED AUDIO -- ComfyUI bdcb886 (kijai, 2026-08-06), "Fix sampler issues
+    // for audio with minimax". That commit DELETED time_shift_slope and moved to
+    // ModelSamplingAV: the sampler holds the audio stream scaled onto the VIDEO
+    // schedule, so the pack integrates as one ordinary single-schedule flow
+    // latent. Undo the scale here, before anything reads it -- the network only
+    // ever sees the stream's own latent.
     //
-    // This is what lets a STOCK single-stream sampler run the packed latent --
-    // er_sde, which the reference workflow selects, operates on one tensor and
-    // cannot step two clocks. Removing the carry made er_sde impossible.
+    // TESTED BOTH WAYS, repeatedly, at 4 and 8 steps: this and larryvrh's
+    // own-clock turbo sampler produce no visible difference. They are the same
+    // ODE under a reparameterisation, and at these step counts the discretisation
+    // gap is not what is wrong. Do not spend another cycle flipping this.
     const double a_scale = shift_v / shift_a;
     auto audio_in = (a_scale != 1.0 && sigma_v > 0.0)
         ? audio_latent * (sig_a / sigma_v)
@@ -954,10 +984,9 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     //     dX_a/dsigma_v = (1 - scale) * x_a + (1 + (scale-1)*sigma_a) * v_a
     //
     // The network's own velocity is -audio_o, on the audio stream's schedule.
-    // Convert back to the CARRIED variable the sampler integrates:
+    // Convert back to the CARRIED variable the sampler integrates (bdcb886):
     //   dX_a/dsigma_v = (1 - scale) * x_a + (1 + (scale-1)*sigma_a) * v_a
-    // so one integration on the video schedule is correct for both streams and
-    // a stock single-tensor sampler can drive the pack.
+    // so ONE integration on the video schedule is correct for both streams.
     auto v_audio = -audio_o.to(audio_latent.scalar_type());
     if (a_scale != 1.0) {
         v_audio = (1.0 - a_scale) * audio_in.to(audio_latent.scalar_type())
@@ -1034,6 +1063,18 @@ void MinimaxH3DiTImpl::load_block(int i) {
                                 f.materialize(base + ".weight_scale")
                                     .to(torch::kFloat32).to(device_),
                                 convrot_group_of(f, base));
+        } else if (we && se && we->dtype == "F8_E4M3") {
+            // MUST mirror put_lin's FP8 branch. This dispatch is separate, and a
+            // checkpoint that mixes NVFP4 and FP8 within one block streams through
+            // HERE -- the plain fallback below would reinterpret E4M3 bytes as
+            // bf16, which loads without error and renders noise.
+            const float sc8 = f.materialize(base + ".weight_scale")
+                                  .to(torch::kFloat32).item<float>();
+            l->weight_fp8        = f.materialize(base + ".weight").to(device_);
+            l->weight_scale      = torch::full({1}, sc8,
+                at::TensorOptions().device(device_).dtype(torch::kFloat32));
+            l->weight_scale_host = sc8;
+            l->use_prequantized_fp8();
         } else if (we) {
             l->weight.set_data(f.materialize(base + ".weight").to(dtype_).to(device_));
         }

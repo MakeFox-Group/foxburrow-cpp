@@ -149,15 +149,15 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        kept its pre-LTX kind (Unknown) forever: the daemon advertised no ltx_checkpoints, the bot
 //        found none, PickWanModel() fell back to a Wan DiT, and every /video silently ran WAN. The
 //        LTX pipeline was never reached at all.
-//   "7"  MiniMax-H3 LoRA: accept the un-prefixed spelling (larryvrh's originals
-//        carry bare `blocks.N....` keys, not `diffusion_model.blocks.N....`) and
-//        the adaln_proj module, so the FULL turbo LoRA -- the one that still has
-//        its adaLN adapters -- classifies instead of landing on Unknown.
-//   "6"  MiniMax-H3 DiT LoRA detection. The turbo LoRAs are PEFT-spelled
-//        (diffusion_model.blocks.N.attn.qkv_proj.lora_A.weight), which sets
-//        neither has_lora_keys nor has_unet_keys, so any that had already been
-//        scanned were stamped Unknown and never advertised.
-static constexpr const char* kClassifierVersion = "7";
+// H3 detection (DiT/TE/VAE kinds and the LoRA arch) was added WITHOUT bumping
+// this, deliberately. A bump invalidates every cached classification in the
+// fleet and forces a full re-scan on the next start of every burrow -- and on a
+// production box that is thousands of LoRAs re-read at once, for a family none
+// of them had ever classified before. H3 is brand new: nothing in any existing
+// fpcache was ever stamped with an H3 kind, so there is no stale entry to
+// correct. The one box that had already scanned H3 files had its H3 cache
+// entries removed by hand instead.
+static constexpr const char* kClassifierVersion = "5";
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
 // extract any per-kind markers. Forge's classification heuristics:

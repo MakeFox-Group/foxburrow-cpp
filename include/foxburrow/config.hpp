@@ -613,6 +613,22 @@ struct GpuConfig {
     // immediately after expand_op_gates(). Will go away when every
     // call site has moved to gpu_allows_op() directly.
     std::set<std::string> capabilities_derived;
+
+    // The OP-DERIVED capability set, captured before finalize_gpu_model_gates
+    // starts subtracting model-availability from it.
+    //
+    // That subtraction is destructive and finalize runs REPEATEDLY -- once at
+    // startup and again on every registry settle. Without a pristine copy the
+    // first call decides forever: a finalize that lands while the registry is
+    // still scanning sees no H3 DiT, erases "h3", and the later call that could
+    // put it back has nothing left to restore from. On a card whose
+    // deny_capabilities removes everything else that leaves caps={} and the
+    // burrow silently advertises no lanes at all.
+    //
+    // Same shape, and same reason, as models_raw_captured above.
+    std::set<std::string> capabilities_op_derived;
+    bool                  caps_raw_captured = false;
+
     // Per-card overrides — std::nullopt = inherit from [defaults]
     std::optional<int> batch_window_ms;
     std::optional<int> batch_max;

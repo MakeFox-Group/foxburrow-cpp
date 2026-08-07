@@ -532,6 +532,23 @@ void finalize_gpu_model_gates(
     // retro-fitting it to them is a behavioural change to families that are
     // serving traffic right now, and it belongs in its own change with its own
     // verification rather than riding along with a new engine.
+    // RESTORE FROM THE OP-DERIVED CAPTURE FIRST. This function runs repeatedly —
+    // at startup and again on every registry settle — and the subtraction below
+    // is destructive. Recomputing from a pristine copy is what makes it
+    // idempotent, and is the only reason a capability erased during the initial
+    // scan can come back once the registry has actually classified its files.
+    //
+    // Without it the first call decided permanently: a finalize landing mid-scan
+    // saw no H3 DiT, erased "h3", and left a card whose deny_capabilities removes
+    // everything else advertising caps={} — no lanes, and the bot terminalizing
+    // every H3 job with "no available worker can run h3 generation".
+    if (!g.caps_raw_captured) {
+        g.capabilities_op_derived = g.capabilities_derived;
+        g.caps_raw_captured = true;
+    } else {
+        g.capabilities_derived = g.capabilities_op_derived;
+    }
+
     if (g.capabilities_derived.count("h3")
         && registry.list_checkpoints_of_kind(ModelKind::H3DiT).empty()) {
         g.capabilities_derived.erase("h3");

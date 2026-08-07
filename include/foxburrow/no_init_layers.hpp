@@ -175,9 +175,29 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 // Conditions are exactly what makes the rewrite safe: full-width
                 // (a sliced destination is strided, and addmm_ wants its output
                 // contiguous), 2-D-viewable, and dtypes already matching.
+                // DISABLED PENDING VERIFICATION AGAINST A REAL QUANTISED GEMM.
+                //
+                // This path has never once produced a correct frame: it landed
+                // before the LoRA actually reached the DiT (the prompt-rewrite
+                // ordering bug meant the tag was being discarded), so every
+                // LoRA render to date ran through code that was never observed
+                // working. It was validated only against a standalone contiguous
+                // tensor, NOT against nvfp4_linear's output, which is what H3
+                // actually feeds it.
+                //
+                // The measured LoRA delta is tiny -- absmax 7e-4 against base
+                // weights around 1e-3..1e-2 -- so it cannot corrupt an image by
+                // magnitude. That the picture changes drastically when a LoRA is
+                // attached therefore indicts the APPLICATION, and this is the
+                // only part of it that is new and unproven.
+                //
+                // Re-enable only with a numeric check against the quantised
+                // path's real output, not a synthetic tensor.
+                constexpr bool kFusedLoraAddmm = false;
                 const int64_t nout = out.size(-1);
                 bool fused = false;
-                if (l.row_size == 0 && l.A.defined() && l.B.defined()
+                if (kFusedLoraAddmm
+                    && l.row_size == 0 && l.A.defined() && l.B.defined()
                     && !l.D.defined()
                     && out.is_contiguous() && input.is_contiguous()
                     && l.A.scalar_type() == input.scalar_type()

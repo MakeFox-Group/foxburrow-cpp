@@ -331,6 +331,70 @@ std::size_t h3_text_resident_bytes(torch::Device /*device*/) {
     return vram_coeff::kH3TextResidentBytes;
 }
 
+// ---------------------------------------------------------------------------
+// Text-embedding cache. Entries live in HOST memory (a 393-token conditioning
+// tensor is ~4 MiB at 5120 wide), so this never competes with the DiT for VRAM.
+namespace {
+
+struct H3TextEmb {
+    std::string   key;
+    torch::Tensor states;   // CPU
+    torch::Tensor tags;     // CPU
+};
+std::mutex            g_h3_emb_mu;
+std::deque<H3TextEmb> g_h3_emb;   // most-recently-used at the front
+
+// 64-bit FNV-1a. Used only to keep image BYTES out of the key string; the
+// prompt itself is compared verbatim, so a hash collision cannot swap two
+// different prompts' conditioning.
+std::uint64_t h3_fnv1a(const std::vector<std::uint8_t>& b) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (const auto c : b) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+
+}  // namespace
+
+std::string h3_text_cache_key(const GenerateParams& req) {
+    // content_tag is size+mtime of the encoder file, so replacing or editing the
+    // encoder invalidates every entry.
+    std::string k = content_tag(h3_text_path());
+    k += '\x1f';
+    k += req.positive_prompt;
+    k += '\x1f';
+    k += std::to_string(req.init_image.size()) + ":" + std::to_string(h3_fnv1a(req.init_image));
+    k += '\x1f';
+    k += std::to_string(req.end_image.size()) + ":" + std::to_string(h3_fnv1a(req.end_image));
+    return k;
+}
+
+std::optional<H3TextEmb> h3_text_emb_lookup(const std::string& key) {
+    if (runtime_tuning().h3_text_cache_entries <= 0) return std::nullopt;
+    std::lock_guard<std::mutex> lk(g_h3_emb_mu);
+    for (auto it = g_h3_emb.begin(); it != g_h3_emb.end(); ++it) {
+        if (it->key != key) continue;
+        H3TextEmb hit = *it;                  // copy before reordering
+        g_h3_emb.erase(it);
+        g_h3_emb.push_front(hit);
+        return hit;
+    }
+    return std::nullopt;
+}
+
+void h3_text_emb_store(const std::string& key, const torch::Tensor& states,
+                       const torch::Tensor& tags) {
+    const int cap = runtime_tuning().h3_text_cache_entries;
+    if (cap <= 0 || !states.defined()) return;
+    std::lock_guard<std::mutex> lk(g_h3_emb_mu);
+    for (auto it = g_h3_emb.begin(); it != g_h3_emb.end(); ++it)
+        if (it->key == key) { g_h3_emb.erase(it); break; }
+    // .cpu() detaches from the card, so an entry never pins VRAM or keeps a
+    // dead device alive.
+    g_h3_emb.push_front({key, states.detach().to(torch::kCPU),
+                         tags.defined() ? tags.detach().to(torch::kCPU) : torch::Tensor{}});
+    while (static_cast<int>(g_h3_emb.size()) > cap) g_h3_emb.pop_back();
+}
+
 std::size_t h3_measured_keep_bytes(bool fp4_cores) {
     static std::mutex m;
     static std::size_t memo[2] = {0, 0};
@@ -930,6 +994,26 @@ MinimaxH3Pipeline::TextOut
 MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
     torch::NoGradGuard ng;
     set_stage_model(h3_text_path().filename().string());
+
+    // EXACT-MATCH EMBEDDING CACHE. Re-rolling a prompt at a new seed, or
+    // comparing two sampler settings, re-encodes conditioning that cannot have
+    // changed -- and for H3 that is not just the 0.64 s encode but the 3.9 s
+    // load in front of it, because the 15.5 GiB encoder is hard-released after
+    // every job to make room for the DiT. A hit skips both.
+    //
+    // EXACT match only, never semantic. Approximate/similarity caching would
+    // silently hand one prompt another prompt's conditioning, which is precisely
+    // the failure the probe below exists to catch: the DiT renders a clean,
+    // coherent video of the wrong thing and nothing downstream notices.
+    //
+    // Keyed on the encoder's own content tag as well, so swapping text_encoder
+    // invalidates every entry rather than serving embeddings from the old model.
+    const std::string cache_key = h3_text_cache_key(req);
+    if (const auto hit = h3_text_emb_lookup(cache_key); hit) {
+        spdlog::info("[h3-text] embedding cache HIT — skipped encoder load + encode");
+        return {hit->states.to(device_), hit->tags.to(device_)};
+    }
+
     auto& te = load_text();
     const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
         h3_active({text_token_}));
@@ -965,6 +1049,7 @@ MinimaxH3Pipeline::stage_text_encode(const GenerateParams& req) {
                      f.mean().item<float>(), f.std().item<float>(),
                      f.min().item<float>(), f.max().item<float>(), nonfinite);
     }
+    h3_text_emb_store(cache_key, enc.states, enc.tags);
     return {enc.states, enc.tags};
 }
 

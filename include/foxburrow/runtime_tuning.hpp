@@ -58,6 +58,9 @@ struct RuntimeTuning {
     // is the one H3 knob that trades accuracy for speed. See config.hpp.
     // [minimax_h3] stream_text_encoder — stream the 50 decoder layers so the DiT
     // and VAEs no longer have to be evicted to make room. See config.hpp.
+    // [minimax_h3] text_cache_entries — exact-match prompt-embedding cache size.
+    // 0 disables. Entries are host-side and ~4 MiB each.
+    int    h3_text_cache_entries       = 16;
     bool   h3_stream_text_encoder      = false;
     int    h3_text_prefetch_depth      = 2;
     bool   h3_fbcache                  = false;

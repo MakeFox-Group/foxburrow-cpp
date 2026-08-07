@@ -499,6 +499,13 @@ struct MinimaxH3Config_ {
     // again afterwards. Streamed, the DiT and VAEs stay resident across jobs --
     // 11.9 + 5.2 GiB of weights plus ~8 GiB of denoise activations sits inside a
     // 31 GiB card with room to spare.
+    // [minimax_h3] text_cache_entries — exact-match prompt-embedding cache.
+    // Re-rolling a seed or comparing sampler settings re-encodes conditioning
+    // that cannot have changed; for H3 that costs the 0.64 s encode AND the
+    // 3.9 s encoder load in front of it, since the encoder is hard-released
+    // after every job. Entries are host-side (~4 MiB each) and keyed on the
+    // encoder's content tag, so swapping text_encoder invalidates them. 0 off.
+    int    text_cache_entries       = 16;
     bool   stream_text_encoder      = false;
     int    text_prefetch_depth      = 2;
 

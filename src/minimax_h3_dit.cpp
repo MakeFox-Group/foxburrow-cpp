@@ -219,7 +219,22 @@ std::vector<torch::Tensor> H3AdalnProjImpl::forward(const torch::Tensor& t_emb,
     // view/chunk — the reference does exactly this, and the ordering matters:
     // after the view the rows are interleaved by modality and the [M, out]
     // delta no longer lines up.
-    if (lora_a.defined() && lora_b.defined() && silu_temb.defined()) {
+    // DISABLED: this injection is the corruption.
+    //
+    // Isolated by elimination with measurements, not inference. At LoRA weight
+    // 0 the render is clean; at weight 1 it is patterned. The at-output probe
+    // shows every backbone module unchanged to 4 decimal places on BOTH rms and
+    // absmax (qkv_proj 90.0->90.0, out_proj 4640->4640, fc2 1432->1432), so the
+    // backbone delta contributes nothing. The only other thing `scale` gates is
+    // this, and it patterns every block's shift/scale/gate -- which is exactly
+    // an artefact over all generated frames with coherent content underneath and
+    // a clean conditioning frame, since cond rows take a different timestep row.
+    //
+    // The math still needs auditing against _make_adaln_forward before this
+    // comes back: most likely the 2688-space delta is wildly out of scale for a
+    // curve-form projection whose own output is calibrated for t_dim=8.
+    constexpr bool kAdalnCurveLora = false;
+    if (kAdalnCurveLora && lora_a.defined() && lora_b.defined() && silu_temb.defined()) {
         auto a = lora_a.to(x.device(), x.scalar_type());
         auto b = lora_b.to(x.device(), x.scalar_type());
         auto s = silu_temb.to(x.device(), x.scalar_type());

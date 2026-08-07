@@ -79,7 +79,17 @@ public:
     // May be called more than once with different sample blocks; the
     // largest seen block_bytes wins (covers the worst-case slot size).
     // Pure read; no GPU allocation.
-    void configure_lookahead(torch::nn::Module& sample_block, int requested = 0);
+    // `block_bytes` is the EXACT resident size of one loaded block — ask the
+    // model for it (e.g. H3DiTBlockImpl::vram_bytes()), which measures its own
+    // tensors at their own dtypes. The prefetcher does not inspect modules: it
+    // used to walk one and project every float parameter onto an inference
+    // dtype, which for a quantised block described a layout that never runs.
+    void configure_lookahead(std::size_t block_bytes, int requested = 0);
+
+    // Convenience for callers whose block is already loaded: measures the
+    // module's own tensors at their own dtypes. Same rule as the byte overload
+    // -- only meaningful once the weights are actually there.
+    void configure_lookahead(torch::nn::Module& loaded_block, int requested = 0);
 
     int  lookahead() const { return lookahead_; }
     void set_lookahead(int n);   // manual override (mostly for benching)

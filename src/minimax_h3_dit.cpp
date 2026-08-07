@@ -295,6 +295,18 @@ void H3DiTBlockImpl::reset() {
     norm2_w = register_parameter("norm2_w", torch::empty({cfg_.hidden}));
 }
 
+std::size_t H3DiTBlockImpl::vram_bytes() const {
+    std::size_t total = 0;
+    auto* self = const_cast<H3DiTBlockImpl*>(this);
+    for (const auto& kv : self->named_parameters(/*recurse=*/true))
+        if (kv.value().defined())
+            total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
+    for (const auto& kv : self->named_buffers(/*recurse=*/true))
+        if (kv.value().defined())
+            total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
+    return total;
+}
+
 torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& t_emb,
                                       const std::vector<std::array<int64_t, 3>>& segs,
                                       const std::vector<torch::Tensor>& rope,
@@ -938,7 +950,20 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
         if (!prefetch_) {
             prefetch_ = std::make_shared<BlockPrefetcher>(device_, dtype_);
             prefetch_->configure(stream_src_, /*mapper=*/{});
-            prefetch_->configure_lookahead(*blocks_[0], cfg_.prefetch_depth);
+            // SIZE THE LOOKAHEAD FROM A REAL BLOCK, once per pipeline. Load
+            // block 0 synchronously and ask it how big it is: vram_bytes()
+            // measures its own tensors at their own dtypes, so a packed NVFP4
+            // block reports its packed bytes. Sizing from an UNLOADED block
+            // measured full-shape dense weights that the loader replaces --
+            // 734 MiB against a real ~205 MiB -- and picked the depth against a
+            // footprint 3.6x too large.
+            //
+            // The schedule below still prefetches from j=0, so block 0 is loaded
+            // once more and the one-event-per-block invariant that
+            // wait_for_next() relies on is untouched. That costs a single extra
+            // ~205 MiB transfer for the LIFE of the pipeline, not per step.
+            load_block(0);
+            prefetch_->configure_lookahead(blocks_[0]->vram_bytes(), cfg_.prefetch_depth);
         }
         prefetch_->reset();
         const int D = std::min(prefetch_->lookahead(), N);

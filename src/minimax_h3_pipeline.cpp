@@ -516,6 +516,25 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // the stack changes -- which is what clear_loras() exists for.
     const auto payload = payload_hash_of(content_tag(df->path()) + ":h3_dit");
 
+    // ACTIVATION THIS JOB WILL ACTUALLY NEED, from its own geometry. Same rule
+    // and same reason as LTX's job_act_bytes (ltx_pipeline.cpp): whether the
+    // weights can sit resident depends on the CLIP, not on the checkpoint, so a
+    // constant cannot decide it.
+    //
+    // kH3DitGateBpp is bytes per gate-pixel and a gate-pixel is 1/1024 of a DiT
+    // token, so tokens x bpp x 1024 is the calibrated figure -- measured at
+    // 25752 tokens -> 6.8 GiB, i.e. ~276 B/gate-px, with 340 carrying ~20%
+    // margin. The +64 MiB covers rope, the modulation rows and the packing
+    // scratch, which do not scale with tokens.
+    const auto  geo_for_fit = MinimaxH3Pipeline::geometry_for(req);
+    const std::size_t act_rows =
+        static_cast<std::size_t>(geo_for_fit.video_tokens())
+        + static_cast<std::size_t>(geo_for_fit.audio_t) * 2ull + 2048ull;
+    const std::size_t job_act_bytes =
+        static_cast<std::size_t>(static_cast<double>(act_rows)
+                                 * vram_coeff::kH3DitGateBpp * 1024.0)
+        + (64ull << 20);
+
     if (const auto warm = h3_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
         dit_ && warm.valid()) {
         dit_token_ = warm.token();
@@ -583,7 +602,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
             payload, device_, dtype_, "h3_dit", "H3-DiT",
             // Highest retention: 11.9 GiB that runs every step of every job.
             /*evict_priority=*/0.9, df,
-            [df](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
+            [df, job_act_bytes](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
                  const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_DIT, "H3-DiT");
                 auto dcfg = MinimaxH3DiTImpl::config_from_file(*df);
@@ -625,13 +644,51 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 //     encoder and the 12 GB DiT cannot both be resident and so
                 //     evict each other job after job.
                 //
-                // Not the default: the margin is only ~1.7x here and it narrows
-                // with shorter clips (less compute per block, same bytes), so on
-                // a short enough job streaming becomes the bottleneck. Left to
-                // the operator, per card.
+                //  3. IT DOES NOT FIT AT THIS JOB'S GEOMETRY -- the real test,
+                //     and the one LTX already uses. `file_b * 2 > budget` is a
+                //     property of the CHECKPOINT, so it answered the same way
+                //     for a 3 s 512x512 clip and a 10 s 768x768 one. Those are
+                //     not the same question: 12.0 GiB of weights + ~2.4 GiB of
+                //     activation fits a 31.8 GiB card with room to spare, while
+                //     12.0 + 11.8 leaves ~8 GiB of margin that allocator
+                //     fragmentation then eats -- which is how a job that fits on
+                //     paper produced four `pool reclaim (bloat)` events and a
+                //     3.76 GiB OOM mid-denoise.
+                //
+                // So: stream when the weights plus THIS job's activation do not
+                // comfortably fit, and stay resident when they do. A short clip
+                // now keeps its weights on the card (no per-step PCIe traffic at
+                // all), and a long one streams (1.7 GiB resident, ~30 GiB of
+                // headroom). Reserve a quarter of the budget as the "comfortably"
+                // margin, because the activation figure is a calibration and the
+                // caching allocator needs room to place it without thrashing.
+                const std::size_t fit_need = file_b + job_act_bytes;
+                const std::size_t comfortable = budget - (budget / 4);
                 dcfg.stream_blocks = budget > 0
-                    && (file_b * 2 > budget
+                    && (fit_need > comfortable
                         || runtime_tuning().stream_always("h3_dit"));
+                // DEFRAGMENT BEFORE THE BIG ALLOCATION, not after it faults.
+                //
+                // Everything above is about how many bytes are needed; this is
+                // about whether they can be PLACED. The H3 DAG loads and drops
+                // three large, differently-shaped components per job (15 GiB text
+                // encoder -> DiT -> 5 GiB VAE), and each release hands its blocks
+                // to the caching allocator, not to the driver. The next component
+                // wants different sizes, cannot reuse them, and the pool ends up
+                // holding 12.8 GiB against 325 MiB live -- memory that is free
+                // but unplaceable. The allocator only returns it once an
+                // allocation has already failed, which is the reactive
+                // `pool reclaim (bloat)` storm in the log.
+                //
+                // Hand the free segments back HERE, while we know a multi-GiB
+                // load is next and before anything has faulted. emptyCache()
+                // returns only fully-free segments, so this never touches live
+                // tensors -- it converts trapped cache into driver-allocatable
+                // memory, which is exactly the margin the fit test above assumes
+                // exists.
+                if (dev.is_cuda()) {
+                    Gpus::instance().card(dev.index()).reclaim_pool_if_tight(fit_need);
+                }
                 if (dcfg.stream_blocks) {
                     // SAY WHICH REASON FIRED. Reporting "does not fit" for a
                     // checkpoint that fits perfectly well -- because the operator

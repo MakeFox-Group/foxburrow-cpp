@@ -248,6 +248,19 @@ struct H3DiTBlockImpl : torch::nn::Cloneable<H3DiTBlockImpl> {
                           const std::vector<torch::Tensor>& rope,
                           const torch::Tensor& silu_temb = {});
 
+    // EXACT bytes this block occupies right now, measured from its own tensors.
+    //
+    // Every parameter and buffer at ITS OWN dtype and numel, so it is right for
+    // any format without knowing the format: an NVFP4 linear reports its packed
+    // U8 weight plus e4m3 block scales plus the fp32 global scale, a bf16 one
+    // reports 2 B/param, an int8 one 1 B/param. A quantised linear's dense
+    // `weight` was emptied to [0] by the loader, so it contributes nothing.
+    //
+    // Only meaningful AFTER the block is loaded. On a freshly-constructed block
+    // the dense weights still have full shape and the packed buffers do not
+    // exist, which reports a layout that never runs.
+    std::size_t vram_bytes() const;
+
     H3Attention   attn{nullptr};
     H3MLP         mlp{nullptr};
     H3AdalnProj   adaln_proj{nullptr};

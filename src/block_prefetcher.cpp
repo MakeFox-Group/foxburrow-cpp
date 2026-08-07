@@ -19,31 +19,6 @@ namespace foxburrow {
 
 namespace {
 
-// Bytes a block would occupy on GPU at the target inference dtype. Walks
-// the module's params + buffers (non-recursive vs recursive doesn't matter
-// here, named_parameters with recurse=true covers everything).
-std::size_t module_bytes_at_dtype(torch::nn::Module& m, c10::ScalarType dtype) {
-    std::size_t total = 0;
-    const auto fp_elem = c10::elementSize(dtype);
-    for (auto& kv : m.named_parameters(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined()) continue;
-        std::size_t numel = 1;
-        for (auto d : t.sizes()) numel *= static_cast<std::size_t>(d);
-        const auto elem = at::isFloatingType(t.scalar_type()) ? fp_elem
-                                                              : c10::elementSize(t.scalar_type());
-        total += numel * elem;
-    }
-    for (auto& kv : m.named_buffers(/*recurse=*/true)) {
-        auto& t = kv.value();
-        if (!t.defined()) continue;
-        std::size_t numel = 1;
-        for (auto d : t.sizes()) numel *= static_cast<std::size_t>(d);
-        total += numel * c10::elementSize(t.scalar_type());
-    }
-    return total;
-}
-
 }  // namespace
 
 BlockPrefetcher::BlockPrefetcher(torch::Device device, c10::ScalarType inference_dtype)
@@ -113,11 +88,26 @@ double estimated_pipeline_gain_ms(int D) {
 
 }  // namespace
 
-void BlockPrefetcher::configure_lookahead(torch::nn::Module& sample_block,
-                                          int requested)
+void BlockPrefetcher::configure_lookahead(torch::nn::Module& loaded_block, int requested)
 {
-    const std::size_t b = module_bytes_at_dtype(sample_block, dtype_);
-    largest_block_bytes_ = std::max(largest_block_bytes_, b);
+    // EXACT bytes, measured from the tensors that are actually there: every
+    // parameter and buffer at ITS OWN dtype and numel. Correct for any format
+    // without knowing the format -- a packed NVFP4 linear contributes its U8
+    // weight + e4m3 scales + fp32 global scale, and its dense `weight`, emptied
+    // to [0] by the loader, contributes nothing.
+    std::size_t total = 0;
+    for (auto& kv : loaded_block.named_parameters(/*recurse=*/true))
+        if (kv.value().defined())
+            total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
+    for (auto& kv : loaded_block.named_buffers(/*recurse=*/true))
+        if (kv.value().defined())
+            total += static_cast<std::size_t>(kv.value().numel()) * kv.value().element_size();
+    configure_lookahead(total, requested);
+}
+
+void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested)
+{
+    largest_block_bytes_ = std::max(largest_block_bytes_, block_bytes);
 
     // Resolution order: INI override ([defaults] prefetch_depth_override) > net-benefit formula.
     if (const int n = runtime_tuning().prefetch_depth_override; n >= 1 && n <= 32) {

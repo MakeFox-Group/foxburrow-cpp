@@ -163,16 +163,35 @@ torch::Tensor H3AttentionImpl::forward(const torch::Tensor& x,
         // Split-half rope over the FIRST rot_dim channels only; the tail is
         // passed through. rope[] are [S, rot/2] cos/sin.
         const int64_t half = rope[0].size(-1);
-        auto apply = [&](torch::Tensor t) {
-            auto rot = t.narrow(-1, 0, half * 2);
-            auto pass = t.narrow(-1, half * 2, head_dim_ - half * 2);
-            auto a = rot.narrow(-1, 0, half);
-            auto b = rot.narrow(-1, half, half);
-            auto c = rope[0].unsqueeze(1);   // [S,1,half]
-            auto sn = rope[1].unsqueeze(1);
-            auto ra = a * c - b * sn;
-            auto rb = a * sn + b * c;
-            return torch::cat({ra, rb, pass}, -1);
+        auto c  = rope[0].unsqueeze(1);   // [S,1,half]
+        auto sn = rope[1].unsqueeze(1);
+        // Write the rotation STRAIGHT into the output with fused multiply-adds
+        // instead of building `ra`/`rb` and cat()ing them. q/k here are
+        // [S, heads, 128] -- 611 MiB each at 768²/3s -- and the naive form
+        // allocated four half-width temporaries plus a full-width cat result,
+        // per tensor, per block, per step: ~7 TB of memory traffic over a
+        // 20-step run for what is fundamentally one read and one write.
+        //
+        // mul_out then addcmul_ keeps every intermediate inside the destination
+        // slice, so this is 4 kernels and 0 temporaries. Arithmetic is identical
+        // (same ops, same order, same dtype) -- this is a traffic fix, not an
+        // approximation.
+        auto apply = [&](const torch::Tensor& t) {
+            auto out  = torch::empty_like(t);
+            auto a    = t.narrow(-1, 0, half);
+            auto b    = t.narrow(-1, half, half);
+            auto o_ra = out.narrow(-1, 0, half);
+            auto o_rb = out.narrow(-1, half, half);
+            torch::mul_out(o_ra, a, c);
+            o_ra.addcmul_(b, sn, -1.0);          // a*c - b*sn
+            torch::mul_out(o_rb, a, sn);
+            o_rb.addcmul_(b, c, 1.0);            // a*sn + b*c
+            // Pass-through tail: only exists when rope covers < head_dim.
+            if (head_dim_ > half * 2) {
+                out.narrow(-1, half * 2, head_dim_ - half * 2)
+                   .copy_(t.narrow(-1, half * 2, head_dim_ - half * 2));
+            }
+            return out;
         };
         q = apply(q);
         k = apply(k);

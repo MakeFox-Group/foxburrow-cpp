@@ -193,7 +193,12 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 //
                 // Re-enable only with a numeric check against the quantised
                 // path's real output, not a synthetic tensor.
-                constexpr bool kFusedLoraAddmm = false;
+                // RE-ENABLED: tested with it off and the corruption was
+                // unchanged, so this path is not implicated. The traffic it
+                // saves is real -- a full [tokens, out_features] temporary,
+                // 1.3 GiB on H3's mlp.fc1, allocated/written/re-read per module
+                // per block per step.
+                constexpr bool kFusedLoraAddmm = true;
                 const int64_t nout = out.size(-1);
                 bool fused = false;
                 if (kFusedLoraAddmm

@@ -2158,6 +2158,33 @@ bool Dispatcher::capability_enabled_anywhere(const std::string& cap) const {
         std::shared_lock lk(w->gpu_mu);
         if (w->gpu.capabilities_derived.count(cap)) return true;
     }
+    // A conditional capability that resolves to false is INVISIBLE downstream:
+    // it is dropped from slots/max_concurrent_caps, so the bot sees no lane and
+    // reports "no available worker can run <family>" with nothing in either log
+    // explaining why. Say it once per cap so the next occurrence is diagnosable
+    // from the daemon log instead of by inspection.
+    static std::mutex mu;
+    static std::set<std::string> said;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!said.insert(cap).second) return false;
+    }
+    std::string detail;
+    for (const auto& w : workers_) {
+        std::shared_lock lk(w->gpu_mu);
+        detail += "\n    worker[" + std::to_string(w->index) + "] health="
+                + (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined
+                     ? "QUARANTINED" : "ok")
+                + " caps={";
+        bool first = true;
+        for (const auto& c : w->gpu.capabilities_derived) {
+            if (!first) detail += ",";
+            detail += c; first = false;
+        }
+        detail += "}";
+    }
+    spdlog::warn("capability '{}' is enabled on NO worker ({} worker(s)):{}",
+                 cap, workers_.size(), detail);
     return false;
 }
 

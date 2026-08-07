@@ -235,7 +235,24 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                 // saves is real -- a full [tokens, out_features] temporary,
                 // 1.3 GiB on H3's mlp.fc1, allocated/written/re-read per module
                 // per block per step.
-                constexpr bool kFusedLoraAddmm = true;
+                // OFF. With the payload-hash bug fixed, weight 0.0 renders clean
+                // and weight 1.0 renders corrupted on an IDENTICAL cached DiT --
+                // so the delta is the cause, and this is the only part of
+                // applying it that is new.
+                //
+                // The earlier "fused off, still corrupted" test was INVALID: it
+                // ran before the payload fix, so the LoRA'd job was still being
+                // handed a rebuilt DiT, which corrupts on its own. Both suspects
+                // were confounded by the same bug and neither was ever actually
+                // cleared.
+                //
+                // Note the probe cannot see this class of failure: addmm_ writes
+                // IN PLACE into the tensor nvfp4_linear returned, and the probe
+                // measures that same tensor before and after. If the buffer is
+                // being corrupted rather than a value added -- an aliased or
+                // workspace-backed output that is not safe to mutate -- the
+                // measurement reads x1.0000 while the contents are wrecked.
+                constexpr bool kFusedLoraAddmm = false;
                 const int64_t nout = out.size(-1);
                 bool fused = false;
                 if (kFusedLoraAddmm

@@ -1113,6 +1113,8 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.test_fault_inject     = get_or<int>(*s, "test_fault_inject",     c.defaults.test_fault_inject);
         c.defaults.nvenc_max_sessions    = get_or<int>(*s, "nvenc_max_sessions",    c.defaults.nvenc_max_sessions);
         c.defaults.thermal_trace         = get_or<std::string>(*s, "thermal_trace", c.defaults.thermal_trace);
+        for (const auto& m : split_csv(get_or<std::string>(*s, "always_stream", "")))
+            c.defaults.always_stream.insert(m);
     }
 
     // [anima] — Cosmos DiT family tunables (all formerly env vars).

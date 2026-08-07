@@ -1,5 +1,6 @@
 #pragma once
 
+#include <set>
 #include <string>
 
 // Process-global runtime tuning — populated ONCE by main() from the INI, read by deep modules
@@ -43,6 +44,16 @@ struct RuntimeTuning {
     int test_fault_inject       = 0;   // [defaults] test_fault_inject: FOX_DEBUG-only fault injection (0 = off)
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions: concurrent NVENC encode sessions
     std::string thermal_trace_path;    // [defaults] thermal_trace: per-GPU thermal CSV ('' = off)
+    // [defaults] always_stream: vram-registry labels that stream their blocks
+    // regardless of whether the checkpoint would fit resident, e.g. `h3_dit`.
+    // Streaming is not only a fallback for oversized models: when a block's H2D
+    // transfer is shorter than its compute the prefetcher hides it entirely, so
+    // it removes the upfront weight load AND drops resident VRAM to a couple of
+    // blocks, which can stop two components evicting each other every job.
+    std::set<std::string> always_stream;
+    bool stream_always(const std::string& label) const {
+        return always_stream.count(label) != 0;
+    }
 };
 
 // The one process-global instance. main() writes it at startup from the parsed INI; everything

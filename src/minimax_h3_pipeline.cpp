@@ -9,6 +9,7 @@
 #include "foxburrow/image_ops.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/progress.hpp"
+#include "foxburrow/runtime_tuning.hpp"   // [defaults] always_stream (INI, never env)
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/video_encoder.hpp"
@@ -529,6 +530,25 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         // Dropping the handle only releases a refcount — the ledger evicts it,
         // which is why kH3TextResidentBytes has to be honest.
         unload_text();
+        // LET GO OF THE VAEs so the ladder can reclaim them IF it needs to.
+        //
+        // Neither is used by the denoise: the video VAE belongs to the image
+        // encode that already ran and to the decode that comes after, and the
+        // audio VAE is decode-only. But holding the handles makes the eviction
+        // ladder DECLINE them -- observed as
+        //   "reserve_for partial -- needed 15548.1 MiB, attempted 2 victim(s),
+        //    actually freed 0.0 MiB ... DECLINED eviction because a live holder
+        //    still references them: h3:h3_audio_vae, h3:h3_video_vae"
+        // which left 5214 MiB pinned through the sample and put a 10s clip into
+        // an allocator OOM-retry loop (3.76 GiB wanted, 3.63 GiB free) that
+        // showed up as a generation crawling rather than failing.
+        //
+        // This is a RELEASE, not an unload: the store still owns both, so a job
+        // with room keeps them warm and pays nothing, and only a genuinely tight
+        // one pays the reload (~510 ms video, ~49 ms audio) at decode. Same
+        // reasoning and same fix as AnimaPipeline's hires path.
+        release_vvae();
+        release_avae();
         const auto warm_tok = h3_dit_cache()
             .resident_copy(payload, device_, dtype_, lane_slot()).token();
         // RESERVE WHAT WILL ACTUALLY BE RESIDENT, not the file size.
@@ -592,10 +612,37 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // are already half the card, that never fits.
                 //   int8  21.0 GiB of 31.8 -> streams
                 //   nvfp4 12.5 GiB of 31.8 -> stays resident
-                dcfg.stream_blocks = budget > 0 && file_b * 2 > budget;
+                // Two independent reasons to stream, either sufficient:
+                //
+                //  1. IT DOES NOT FIT. The size test below.
+                //  2. IT IS FASTER ANYWAY -- [defaults] always_stream = h3_dit.
+                //     When a block's H2D transfer is shorter than its compute the
+                //     prefetcher hides it completely, so streaming costs nothing
+                //     and buys back the upfront weight load. Measured on a 5090
+                //     (4 steps, 73 frames): 240 MiB/block at ~4.4 GB/s = ~55 ms
+                //     against ~95 ms of compute. The resident path instead pays
+                //     3793 ms of load EVERY generation, because the 15 GB text
+                //     encoder and the 12 GB DiT cannot both be resident and so
+                //     evict each other job after job.
+                //
+                // Not the default: the margin is only ~1.7x here and it narrows
+                // with shorter clips (less compute per block, same bytes), so on
+                // a short enough job streaming becomes the bottleneck. Left to
+                // the operator, per card.
+                dcfg.stream_blocks = budget > 0
+                    && (file_b * 2 > budget
+                        || runtime_tuning().stream_always("h3_dit"));
                 if (dcfg.stream_blocks) {
-                    spdlog::info("[minimax-h3] streaming DiT blocks: checkpoint {} MiB "
-                                 "+ activations does not fit {} MiB budget",
+                    // SAY WHICH REASON FIRED. Reporting "does not fit" for a
+                    // checkpoint that fits perfectly well -- because the operator
+                    // asked for streaming -- is the kind of confidently wrong log
+                    // line that sends someone hunting a VRAM problem that is not
+                    // there.
+                    const bool too_big = file_b * 2 > budget;
+                    spdlog::info("[minimax-h3] streaming DiT blocks ({}): "
+                                 "checkpoint {} MiB, budget {} MiB",
+                                 too_big ? "checkpoint + activations do not fit"
+                                         : "[defaults] always_stream = h3_dit",
                                  file_b >> 20, budget >> 20);
                 }
                 m = MinimaxH3DiT(dcfg);
@@ -698,6 +745,19 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
     }
     return vvae_;
 }
+void MinimaxH3Pipeline::release_vvae() {
+    // Handle only -- see the header. The store keeps the module resident and
+    // warm; this merely stops US from being the live holder that makes the
+    // eviction ladder decline.
+    vvae_ = MinimaxH3VideoVAE{nullptr};
+    vvae_token_ = ledger::kInvalidToken;
+}
+
+void MinimaxH3Pipeline::release_avae() {
+    avae_ = MinimaxH3AudioVAE{nullptr};
+    avae_token_ = ledger::kInvalidToken;
+}
+
 void MinimaxH3Pipeline::unload_vvae() {
     // Handle AND store entry — see unload_text(). Dropping only the handle
     // leaves the module alive in the store, which the ledger then reports as
@@ -895,9 +955,29 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     auto x_a = h3_randn({1, cfg.audio_dim, MinimaxH3Geom::kAudioChannels, geo.audio_t},
                         seed + 1, device_);
 
-    const double shift_v = req.flow_shift > 0.0f ? static_cast<double>(req.flow_shift)
-                                                 : MinimaxH3Geom::kSigmaShiftVideo;
-    const double shift_a = MinimaxH3Geom::kSigmaShiftAudio;
+    // STEP-SCALED SHIFT. The turbo LoRA is distilled on the 4-step ladder, whose
+    // FINAL step is 0.8 -> 0. A fixed shift of 12 only produces that at 4 steps:
+    // at 8 the last step becomes 0.632 -> 0 with an extra 0.8 -> 0.632 hop before
+    // it, so a model trained to take one big jump takes two and over-denoises --
+    // which is why more steps looked WORSE, not better.
+    //
+    // Solving sigma(1/N) = 0.8 for the shift gives s = 4(N-1), and at N = 4 that
+    // is exactly the reference's 12 -- the published constant is this rule, never
+    // generalised. Larger N then spends its extra steps at high sigma (finer
+    // early refinement) while the final jump stays where the distillation put it:
+    //   N=8, s=28 -> [1.0, .995, .988, .979, .966, .944, .903, .800, 0]
+    //
+    // The audio shift tracks it so audio_scale = shift_v/shift_a stays 4 (3 at
+    // N=4, 7 at N=8); decoupling them would re-scale the carried audio variable.
+    //
+    // Only for the step-distilled path: an undistilled 30-step render wants the
+    // plain shift, not s = 116. An explicit request flow_shift always wins.
+    const int    n_steps  = std::max(1, req.steps);
+    const bool   turbo    = !req.loras.empty() && n_steps <= 12;
+    const double shift_v = req.flow_shift > 0.0f
+        ? static_cast<double>(req.flow_shift)
+        : (turbo ? 4.0 * (n_steps - 1) : MinimaxH3Geom::kSigmaShiftVideo);
+    const double shift_a = shift_v / 4.0;
     // SCHEDULER. `simple` (the uniform-in-t ladder) is the default and is what
     // both ComfyUI workflows select; `beta` is what the LoRA's own CivitAI notes
     // specify ("6-8 steps Euler + Beta"), and it concentrates samples toward

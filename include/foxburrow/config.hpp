@@ -401,6 +401,24 @@ struct DefaultsConfig {
     // Concurrent NVENC encode sessions. GeForce caps at 8; default 6 leaves room for
     // other processes. Runtime-configurable via the INI (never an env var).
     int nvenc_max_sessions      = 6;   // [defaults] nvenc_max_sessions
+    // [defaults] always_stream: components that stream their blocks REGARDLESS
+    // of whether the checkpoint would fit resident. Names are the vram-registry
+    // labels, e.g. `always_stream = h3_dit`.
+    //
+    // Streaming is not only a fallback for models too big to fit. When a block's
+    // H2D transfer is shorter than its compute, the prefetcher hides it
+    // completely and streaming is strictly better: it removes the upfront weight
+    // load and drops resident VRAM to a couple of blocks, which can let two
+    // components coexist that would otherwise evict each other every generation.
+    //
+    // Measured for H3 on a 5090 (4 steps, 73 frames): 240 MiB/block at ~4.4 GB/s
+    // = ~55 ms against ~95 ms of compute -- comfortably hidden -- while the
+    // resident path pays 3793 ms of load per generation because the 15 GB text
+    // encoder and the 12 GB DiT cannot both fit.
+    //
+    // The size heuristic still applies on top: a component listed here streams,
+    // and one that is too big to fit streams anyway.
+    std::set<std::string> always_stream;
     // [defaults] thermal_trace: path for the per-GPU thermal/power CSV trace.
     // Empty = disabled. Must be on disk: an Xid 79 node-condemn destroys RAM state.
     std::string thermal_trace;

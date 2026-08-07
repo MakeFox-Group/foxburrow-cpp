@@ -157,6 +157,20 @@ public:
     void unload_vvae();
     MinimaxH3AudioVAE&    load_avae();   void unload_avae();
 
+    // RELEASE THIS PIPELINE'S REFERENCE ONLY -- do not drop the store entry.
+    //
+    // unload_vvae()/unload_avae() force the module out of the content-addressed
+    // store, which costs a reload on the next job whether or not the room was
+    // needed. These instead just let go: the cache still owns the module, so it
+    // stays resident and is still a HIT next time, but the eviction ladder can
+    // now reclaim it IF a stage actually needs the space. Without this the
+    // ladder picks the VAEs as victims, frees nothing, and reports the card
+    // full -- the ComponentModuleCache unload hook declines while any other
+    // holder references the module (use_count > 1), and these handles are
+    // exactly such holders. Same fix as AnimaPipeline::unload_vae/unload_qwen.
+    void release_vvae();
+    void release_avae();
+
     void release_free_vram();
 
 private:

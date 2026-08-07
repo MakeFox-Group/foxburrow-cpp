@@ -449,8 +449,34 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         unload_text();
         const auto warm_tok = h3_dit_cache()
             .resident_copy(payload, device_, dtype_, lane_slot()).token();
-        h3_ensure_vram(device_, df->sum_bytes_with_prefix("") + vram_coeff::kH3DitActBytes,
-                       h3_active({warm_tok}), "dit_sample");
+        // RESERVE WHAT WILL ACTUALLY BE RESIDENT, not the file size.
+        //
+        // A streamed DiT never holds all 50 blocks: the four quantised linears
+        // per block -- which are ~95% of the file -- arrive a few at a time and
+        // are dropped again. Reserving the whole 21 GiB for a checkpoint that
+        // will hold ~2 GiB of it makes the ledger evict everything in sight and
+        // still refuse the stage, which is the OOM loop, not a protection
+        // against it.
+        //
+        // The resident remainder is the file minus the streamed span, plus the
+        // prefetch window. Estimated rather than measured because the module
+        // does not exist yet; it only has to be closer than "all of it".
+        const std::size_t file_bytes = df->sum_bytes_with_prefix("");
+        const std::size_t blocks_bytes = df->sum_bytes_with_prefix("blocks.");
+        std::size_t dit_need = file_bytes + vram_coeff::kH3DitActBytes;
+        {
+            const std::size_t bud = device_.is_cuda()
+                ? Gpus::instance().card(device_.index()).budget_bytes() : 0;
+            if (bud > 0 && file_bytes * 2 > bud && blocks_bytes > 0) {
+                const std::size_t per_block =
+                    blocks_bytes / static_cast<std::size_t>(
+                        std::max(1, MinimaxH3DiTImpl::config_from_file(*df).num_layers));
+                dit_need = (file_bytes - blocks_bytes)      // resident remainder
+                         + per_block * 17                   // prefetch window + 1
+                         + vram_coeff::kH3DitActBytes;
+            }
+        }
+        h3_ensure_vram(device_, dit_need, h3_active({warm_tok}), "dit_sample");
         auto loaded = h3_dit_cache().get(
             payload, device_, dtype_, "h3_dit", "H3-DiT",
             // Highest retention: 11.9 GiB that runs every step of every job.
@@ -471,8 +497,20 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 const std::size_t file_b = df->sum_bytes_with_prefix("");
                 const std::size_t budget = dev.is_cuda()
                     ? Gpus::instance().card(dev.index()).budget_bytes() : 0;
-                dcfg.stream_blocks =
-                    budget > 0 && (file_b + vram_coeff::kH3DitActBytes) * 4 > budget * 3;
+                // HALF THE BUDGET, on the weights alone. The first cut used
+                // three quarters and included an activation estimate, and it did
+                // not fire: 21 GiB of int8 weights against a 31.8 GiB budget only
+                // crosses three quarters if the activation term exceeds 2.5 GiB,
+                // so streaming stayed off and the card OOM-looped exactly as
+                // before.
+                //
+                // Weights alone against half the budget is the honest test. The
+                // DiT must coexist with its own activations, the packed
+                // sequence's attention workspace, and any LoRA -- if the weights
+                // are already half the card, that never fits.
+                //   int8  21.0 GiB of 31.8 -> streams
+                //   nvfp4 12.5 GiB of 31.8 -> stays resident
+                dcfg.stream_blocks = budget > 0 && file_b * 2 > budget;
                 if (dcfg.stream_blocks) {
                     spdlog::info("[minimax-h3] streaming DiT blocks: checkpoint {} MiB "
                                  "+ activations does not fit {} MiB budget",

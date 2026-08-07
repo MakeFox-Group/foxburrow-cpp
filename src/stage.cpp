@@ -313,10 +313,16 @@ const char* to_string(StageKind k) {
 }
 
 StageKind stage_kind_from_op_tag(std::string_view op) {
+    // EVERY family prefix must be listed. A missing one is silent: the tag keeps
+    // its prefix, no suffix below matches, and the stage reports UNKNOWN -- which
+    // is exactly what a "where did the time go" analysis has to throw away. `h3_`
+    // was absent, so every MiniMax-H3 stage logged UNKNOWN despite all of its
+    // suffixes (text_encode, dit_sample, vae_decode, image_encode, encode_video)
+    // already being mapped below.
     for (std::string_view p : {std::string_view{"sdxl_"}, std::string_view{"zimage_"},
                                std::string_view{"flux2_"}, std::string_view{"sd15_"},
                                std::string_view{"anima_"}, std::string_view{"wan_"},
-                               std::string_view{"ltx_"}}) {
+                               std::string_view{"ltx_"},  std::string_view{"h3_"}}) {
         if (op.size() >= p.size() && op.substr(0, p.size()) == p) {
             op.remove_prefix(p.size());
             break;
@@ -349,6 +355,12 @@ StageKind stage_kind_from_op_tag(std::string_view op) {
     // set_stage_kind() when it actually tiled (VRAM-driven, not a base-vs-hires property).
     if (op == "vae_decode_final_hires" ||
         op == "vae_decode_final" ||
+        // H3 decodes two streams from one job: the video VAE and, separately,
+        // the audio VAE. Both are VAE decodes, and VAE_DECODE is already in the
+        // bot's queue_stages ENUM -- minting an AUDIO_DECODE kind here would
+        // make the DB reject the row, which is the same lockstep constraint that
+        // makes Wan's NVENC stage report FINALIZE.
+        op == "audio_decode" ||
         op == "vae_decode")              return StageKind::VAE_DECODE;
     // Pipeline-prepare (resolve + materialise the checkpoint bag) and the LoRA
     // bake. BOTH were unmapped, so every SDXL job emitted an UNKNOWN

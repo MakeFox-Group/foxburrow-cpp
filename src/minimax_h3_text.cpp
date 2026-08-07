@@ -411,19 +411,29 @@ torch::Tensor MinimaxH3TextEncoderImpl::embed_ids(const torch::Tensor& ids) cons
     if (!embed_scale.defined() || embed_scale.numel() == 0)
         return embed_weight_i8.index_select(0, ids).to(dtype_);
 
-    // TENSOR-WIDE: one number for the whole table, so there is nothing to look
-    // up. index_select on a 0-dim scale is what threw
-    //   "index_select(): Index to scalar can have only 1 value, got 11"
-    // and it fails on the FIRST prompt, so it can never reach the model.
-    if (embed_scale.numel() == 1) {
-        auto rows = embed_weight_i8.index_select(0, ids).to(torch::kFloat32);
-        return (rows * embed_scale.to(torch::kFloat32).item<double>()).to(dtype_);
-    }
+    auto rows = embed_weight_i8.index_select(0, ids).to(torch::kFloat32);
+
+    // PER-ROW only if the scale ACTUALLY HAS A ROW PER TOKEN. Testing that
+    // directly, rather than testing for the scalar case and letting everything
+    // else fall through, is deliberate: index_select on a scale that is not
+    // row-shaped throws
+    //   "index_select(): Index to scalar can have only 1 value, got N value(s)"
+    // which kills the job on its first prompt, and the shape is not guaranteed
+    // to survive the trip -- reset() registers a {vocab, 1} placeholder that a
+    // cloned or cache-restored module re-runs, so what arrives here is whatever
+    // the last set_data left behind.
+    //
+    // Anything that is not row-per-token is treated as ONE NUMBER for the whole
+    // table, which covers the 0-dim form (the Heretic NVFP4 build) and any
+    // [1]/[1,1] spelling of it.
+    const bool per_row = embed_scale.dim() >= 1
+                      && embed_scale.size(0) == embed_weight_i8.size(0);
+    if (!per_row)
+        return (rows * embed_scale.reshape({-1})[0].item<double>()).to(dtype_);
 
     // Per-ROW int8 scale: the dequantisation depends on which token was looked
     // up, so it cannot be folded into a single tensor-wide factor.
-    auto rows = embed_weight_i8.index_select(0, ids).to(torch::kFloat32);
-    auto sc   = embed_scale.index_select(0, ids);
+    auto sc = embed_scale.index_select(0, ids);
     return (rows * sc).to(dtype_);
 }
 

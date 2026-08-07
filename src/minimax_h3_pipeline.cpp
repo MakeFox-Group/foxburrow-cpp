@@ -657,18 +657,36 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 //     paper produced four `pool reclaim (bloat)` events and a
                 //     3.76 GiB OOM mid-denoise.
                 //
-                // So: stream when the weights plus THIS job's activation do not
-                // comfortably fit, and stay resident when they do. A short clip
-                // now keeps its weights on the card (no per-step PCIe traffic at
-                // all), and a long one streams (1.7 GiB resident, ~30 GiB of
-                // headroom). Reserve a quarter of the budget as the "comfortably"
-                // margin, because the activation figure is a calibration and the
-                // caching allocator needs room to place it without thrashing.
+                // So: stream only when the weights plus THIS job's activation do
+                // not fit in what the card ACTUALLY HAS FREE -- read, not
+                // guessed. available_bytes() is the ledger's honest figure
+                // (foreign-aware, and it already subtracts any in-flight
+                // reservation), and the defrag below runs first, so by the time
+                // this is evaluated the free pool has been handed back to the
+                // driver and the number means what it says.
+                //
+                // An earlier cut compared against three quarters of the budget.
+                // That reserved ~8 GiB on a 32 GiB card for nothing and pushed
+                // jobs into streaming that fit with room to spare -- a 10 s
+                // 768x768 clip needs ~23.5 GiB of 31.8 and was streamed anyway.
+                // The activation term already carries its own margin
+                // (kH3DitGateBpp is 340 against ~276 measured, ~20%), so
+                // discounting the budget on top double-counts it.
                 const std::size_t fit_need = file_b + job_act_bytes;
-                const std::size_t comfortable = budget - (budget / 4);
+                std::size_t avail = budget;
+                if (dev.is_cuda()) {
+                    Gpu& c = Gpus::instance().card(dev.index());
+                    c.reclaim_pool_if_tight(fit_need);   // defrag BEFORE measuring
+                    const std::size_t a = c.available_bytes();
+                    if (a != SIZE_MAX) avail = a;
+                }
                 dcfg.stream_blocks = budget > 0
-                    && (fit_need > comfortable
+                    && (fit_need > avail
                         || runtime_tuning().stream_always("h3_dit"));
+                spdlog::info("[minimax-h3] DiT fit: weights {} MiB + activation {} MiB "
+                             "= {} MiB vs {} MiB free -> {}",
+                             file_b >> 20, job_act_bytes >> 20, fit_need >> 20,
+                             avail >> 20, dcfg.stream_blocks ? "STREAM" : "RESIDENT");
                 // DEFRAGMENT BEFORE THE BIG ALLOCATION, not after it faults.
                 //
                 // Everything above is about how many bytes are needed; this is
@@ -682,15 +700,9 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // allocation has already failed, which is the reactive
                 // `pool reclaim (bloat)` storm in the log.
                 //
-                // Hand the free segments back HERE, while we know a multi-GiB
-                // load is next and before anything has faulted. emptyCache()
-                // returns only fully-free segments, so this never touches live
-                // tensors -- it converts trapped cache into driver-allocatable
-                // memory, which is exactly the margin the fit test above assumes
-                // exists.
-                if (dev.is_cuda()) {
-                    Gpus::instance().card(dev.index()).reclaim_pool_if_tight(fit_need);
-                }
+                // (The defrag itself now runs ABOVE, before available_bytes() is
+                // read, so the fit test measures a card whose free pool has
+                // already been handed back rather than one that merely could be.)
                 if (dcfg.stream_blocks) {
                     // SAY WHICH REASON FIRED. Reporting "does not fit" for a
                     // checkpoint that fits perfectly well -- because the operator

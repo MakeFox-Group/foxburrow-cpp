@@ -23,6 +23,7 @@
 // GPU via set_data(), then the safetensors loader writes real weights there.
 
 #include "foxburrow/fp8_native.hpp"
+#include "foxburrow/int8_convrot.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
 #include <atomic>
@@ -117,7 +118,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             ? input_raw * pre_quant_scale.to(input_raw.scalar_type())
             : input_raw;
         torch::Tensor out;
-        if (nvfp4_w4a16_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
+        if (int8_convrot_ && weight_int8.defined() && weight_int8.numel() > 0) {
+            // W8A8 with an online group-wise Hadamard on the activation. The
+            // rotation is not optional: the stored weight was rotated offline, so
+            // multiplying an unrotated activation against it computes a different
+            // function. See int8_convrot.hpp.
+            out = foxburrow::int8cr::int8_convrot_linear(
+                input, weight_int8, weight_int8_scale, bias, int8_convrot_group_);
+        } else if (nvfp4_w4a16_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
             // Weight-only: 4-bit weights stay packed and resident, activations
             // stay bf16. See use_nvfp4_weight_only for why this and not the
             // tensor-core path.
@@ -423,7 +431,44 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         nvfp4_w4a16_ = true;
     }
 
+    // INT8 W8A8 + ConvRot (ComfyUI's int8_tensorwise with convrot). `packed` is
+    // the stored I8 [N, K] weight -- ALREADY rotated by the quantiser -- and
+    // `scale` its F32 per-output-channel scale, [N] or [N, 1].
+    //
+    // Registered as buffers for the same reason the NVFP4 pair is: these ARE the
+    // weights, and record_module_stream has to be able to see them or a streamed
+    // layer's storage can be recycled under an in-flight forward.
+    void use_int8_convrot(torch::Tensor packed, torch::Tensor scale,
+                          int64_t group_size) {
+        auto adopt = [](torch::Tensor& dst, const torch::Tensor& src) {
+            if (dst.defined() && src.defined()
+                && dst.scalar_type() == src.scalar_type()
+                && dst.device() == src.device()) {
+                dst.set_data(src);
+            } else {
+                dst = src;
+            }
+        };
+        if (!int8_convrot_registered_) {
+            weight_int8       = register_buffer("weight_int8",       packed);
+            weight_int8_scale = register_buffer("weight_int8_scale", scale);
+            int8_convrot_registered_ = true;
+        } else {
+            adopt(weight_int8,       packed);
+            adopt(weight_int8_scale, scale);
+        }
+        int8_convrot_group_ = group_size;
+        int8_convrot_       = true;
+    }
+
+    bool is_int8_convrot() const { return int8_convrot_; }
     bool is_nvfp4() const { return nvfp4_gemm_ || nvfp4_w4a16_; }
+
+    torch::Tensor weight_int8;             // [N, K] int8, rotated offline
+    torch::Tensor weight_int8_scale;       // [N] or [N, 1] fp32, per-output-channel
+    bool int8_convrot_registered_ = false;
+    bool int8_convrot_ = false;
+    int64_t int8_convrot_group_ = 256;
 
     torch::Tensor weight_scale_plain;      // [N, K/16] e4m3, unswizzled
     bool nvfp4_w4a16_registered_ = false;

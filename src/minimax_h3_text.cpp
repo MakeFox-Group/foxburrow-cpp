@@ -382,7 +382,33 @@ MinimaxH3TextConfig MinimaxH3TextEncoderImpl::config_from_file(SafetensorsFile& 
     return c;
 }
 
+namespace {
+
+// ConvRot group size for one linear, out of its comfy_quant blob. The grammar
+// lives in int8_convrot.hpp so the DiT and the text encoder cannot drift.
+int64_t int8_convrot_group_of(SafetensorsFile& f, const std::string& base) {
+    if (!f.get(base + ".comfy_quant")) {
+        spdlog::warn("[h3-text] {} has no comfy_quant blob; assuming convrot "
+                     "group {}", base, foxburrow::int8cr::kGroupSize);
+        return foxburrow::int8cr::kGroupSize;
+    }
+    auto blob = f.materialize(base + ".comfy_quant").to(torch::kCPU).contiguous();
+    return foxburrow::int8cr::convrot_group_from_json(
+        reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
+        static_cast<std::size_t>(blob.numel()), base);
+}
+
+}  // namespace
+
 torch::Tensor MinimaxH3TextEncoderImpl::embed_ids(const torch::Tensor& ids) const {
+    // The embedding table is quantised in some checkpoints and not others: the
+    // NVFP4 release stores int8 rows with a per-row scale, the int8_convrot
+    // release stores the table at bf16 with no scale at all. Branch on the scale
+    // rather than the file, so a table that needs no dequant is not handed a
+    // meaningless one.
+    if (!embed_scale.defined() || embed_scale.numel() == 0)
+        return embed_weight_i8.index_select(0, ids).to(dtype_);
+
     // Per-ROW int8 scale: the dequantisation depends on which token was looked
     // up, so it cannot be folded into a single tensor-wide factor.
     auto rows = embed_weight_i8.index_select(0, ids).to(torch::kFloat32);
@@ -421,6 +447,20 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(SafetensorsFile& f,
             auto g2 = f.materialize(base + ".weight_scale_2")
                           .to(torch::kFloat32).to(device);
             l->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2));
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++packed;
+        } else if (we && se && we->dtype == "I8"
+                   && foxburrow::int8cr::has_int8_tensorcores(device)) {
+            // INT8 + ConvRot. Told apart from NVFP4 by the I8 dtype and by having
+            // no weight_scale_2 — NVFP4 is two-level, this is one F32 per output
+            // channel. The stored weight is ALREADY rotated; the matching
+            // activation rotation happens in the kernel.
+            const int64_t gs = int8_convrot_group_of(f, base);
+            auto wq = f.materialize(base + ".weight").to(device);
+            auto sc = f.materialize(base + ".weight_scale")
+                          .to(torch::kFloat32).to(device);
+            l->use_int8_convrot(std::move(wq), std::move(sc), gs);
             l->weight.set_data(at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++packed;
@@ -497,12 +537,29 @@ void MinimaxH3TextEncoderImpl::load_llm_streaming(SafetensorsFile& f,
     src.device            = device;
     src.dtype             = dtype;
     src.prefetch_depth    = prefetch_depth;
-    src.nvfp4_weight_only = true;
+
+    // Which quantisation the file actually carries, decided from layer 0 rather
+    // than from the filename. Both releases are Qwen3-VL-32B with identical keys;
+    // only the weight dtype differs (U8 packed fp4 vs I8), so the dtype IS the
+    // discriminator. Guessing wrong does not fail the load — the loader would
+    // simply install nothing and every layer would run against an empty weight.
+    const std::string probe = "model.layers.0.self_attn.q_proj.weight";
+    auto pe = f.get(probe);
+    const std::string fmt = pe ? pe->dtype : std::string("?");
+    src.nvfp4_weight_only = (fmt == "U8");
+    src.int8_convrot      = (fmt == "I8");
+    if (!src.nvfp4_weight_only && !src.int8_convrot) {
+        throw std::runtime_error(
+            "minimax-h3 text: cannot stream a checkpoint whose decoder weights are '"
+            + fmt + "' — expected U8 (NVFP4) or I8 (int8 ConvRot)");
+    }
+    const bool was_nvfp4 = src.nvfp4_weight_only;   // read before the move
     llm->set_streaming_source(std::move(src));
 
-    spdlog::info("[h3-text] LLM streaming armed on {} — {} layers, packed NVFP4 "
-                 "weight-only, prefetch_depth={}",
+    spdlog::info("[h3-text] LLM streaming armed on {} — {} layers, packed {}, "
+                 "prefetch_depth={}",
                  device.str(), cfg_.num_layers,
+                 was_nvfp4 ? "NVFP4 weight-only" : "INT8 ConvRot",
                  prefetch_depth > 0 ? std::to_string(prefetch_depth)
                                     : std::string("auto"));
 }
@@ -514,9 +571,18 @@ void MinimaxH3TextEncoderImpl::load(SafetensorsFile& f, torch::Device device,
     device_ = device;
     dtype_  = dtype;
 
+    // The int8_convrot checkpoint ships the embedding table at bf16 with no
+    // scale; the NVFP4 one ships int8 rows plus a per-row scale. Loading the
+    // absent scale would throw, and defaulting it to 1.0 would be worse — it
+    // would silently treat bf16 rows as if they had been quantised.
     embed_weight_i8.set_data(f.materialize("model.embed_tokens.weight").to(device));
-    embed_scale.set_data(
-        f.materialize("model.embed_tokens.weight_scale").to(torch::kFloat32).to(device));
+    if (f.get("model.embed_tokens.weight_scale")) {
+        embed_scale.set_data(
+            f.materialize("model.embed_tokens.weight_scale").to(torch::kFloat32).to(device));
+    } else {
+        embed_scale.set_data(at::empty({0},
+            at::TensorOptions().device(device).dtype(torch::kFloat32)));
+    }
 
     visual->load(f, device, dtype);
 

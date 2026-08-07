@@ -186,6 +186,37 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
     // Everything here is issued on the caller's stream — inside the prefetcher
     // that is the copy stream — and nothing synchronises, so a layer's H→D and
     // its unswizzle overlap the previous layer's compute.
+    // ---- INT8 + ConvRot, same reasoning as the NVFP4 block below: the weight
+    // Parameter is left empty, so the parameter walk cannot drive this.
+    if (src.int8_convrot) {
+        for (auto& [lin_name, lin] : linears) {
+            const std::string base = prefix + lin_name;
+            const auto we = src_fetch(src, base + ".weight");
+            const auto se = src_fetch(src, base + ".weight_scale");
+            if (!we || !se || we.dtype != "I8" || we.shape.size() != 2) continue;
+
+            auto wq = at::empty(c10::IntArrayRef(we.shape),
+                                at::TensorOptions().device(src.device).dtype(torch::kInt8));
+            if (raw_stream) {
+                async_h2d_pinned(wq.data_ptr(), we.data, we.bytes, raw_stream, dev_idx);
+            } else {
+                wq.copy_(src_cpu(src, base + ".weight"), /*non_blocking=*/true);
+            }
+            // The per-output-channel scale is [N, 1] fp32 — 32 KiB at N=8192,
+            // small enough that staging it through the ring costs more than the
+            // copy saves, but it must land on the device for the epilogue kernel.
+            auto sc = src_cpu(src, base + ".weight_scale")
+                          .to(torch::kFloat32).to(src.device, /*non_blocking=*/true);
+
+            int64_t gs = foxburrow::int8cr::kGroupSize;
+            if (auto cq = src_fetch(src, base + ".comfy_quant")) {
+                gs = foxburrow::int8cr::convrot_group_from_json(
+                    reinterpret_cast<const char*>(cq.data), cq.bytes, base);
+            }
+            lin->use_int8_convrot(std::move(wq), std::move(sc), gs);
+        }
+    }
+
     if (src.nvfp4_weight_only) {
         for (auto& [lin_name, lin] : linears) {
             const std::string base = prefix + lin_name;
@@ -494,6 +525,8 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
             };
             drop_buffer(lin->weight_fp4);
             drop_buffer(lin->weight_scale_plain);
+            drop_buffer(lin->weight_int8);
+            drop_buffer(lin->weight_int8_scale);
             lin->loras.clear();
         }
     }

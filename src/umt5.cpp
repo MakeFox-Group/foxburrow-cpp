@@ -354,17 +354,6 @@ torch::Tensor UmT5EncoderImpl::forward(const torch::Tensor& ids,
 void UmT5EncoderImpl::load(SafetensorsFile& file, torch::Device device,
                            c10::ScalarType dtype)
 {
-    // HOST-MASTER-FIRST source. A miss against a present master is a REAL miss;
-    // falling back to the file would reintroduce the disk read the master exists
-    // to remove and hide a mis-built master.
-    auto MAT = [&](const std::string& k) -> torch::Tensor {
-        if (host_src_) {
-            const torch::Tensor* t = host_src_->get(k);
-            return t ? *t : torch::Tensor{};
-        }
-        return file.materialize(k);
-    };
-
     torch::NoGradGuard ng;
 
     bool want_fp8 = cfg_.prefer_fp8_native && foxburrow::fp8::has_fp8_tensorcores(device);

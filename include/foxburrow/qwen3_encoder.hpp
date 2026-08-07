@@ -108,6 +108,11 @@ struct Qwen3StreamingSource {
     // means the model was not calibrated for 4-bit activations, so the fp4
     // tensor-core path is off the table and weight-only is the only correct GEMM.
     bool nvfp4_weight_only = false;
+    // INT8 W8A8 + ConvRot streaming (ComfyUI's int8_tensorwise). Mutually
+    // exclusive with nvfp4_weight_only in practice — they describe different
+    // checkpoints — but both are checked independently so a mixed file would
+    // install whichever format each layer actually carries.
+    bool int8_convrot = false;
     torch::Device device{torch::kCPU};
     c10::ScalarType dtype = c10::kBFloat16;
     // BlockPrefetcher lookahead depth (0 = auto-tune from VRAM headroom).

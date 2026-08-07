@@ -88,6 +88,29 @@ torch::Tensor video_grid(int64_t vt, const torch::Tensor& frame, double cursor) 
     return g.reshape({-1, 3});
 }
 
+// ConvRot group size for one linear, read from its `comfy_quant` blob — a U8
+// tensor holding JSON, e.g.
+//   {"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}
+//
+// Parsed with a scan rather than a JSON library because that is the entire
+// grammar we accept, and because a malformed blob must fall back to the default
+// loudly rather than throw during a model load.
+//
+// Defaulting silently would be the dangerous failure: the group size decides
+// WHICH 256 channels get mixed together, so a wrong one produces a model that
+// loads, runs, and emits noise.
+int64_t convrot_group_of(SafetensorsFile& f, const std::string& base) {
+    if (!f.get(base + ".comfy_quant")) {
+        spdlog::warn("[minimax-h3] {} has no comfy_quant blob; assuming convrot "
+                     "group {}", base, foxburrow::int8cr::kGroupSize);
+        return foxburrow::int8cr::kGroupSize;
+    }
+    auto blob = f.materialize(base + ".comfy_quant").to(torch::kCPU).contiguous();
+    return foxburrow::int8cr::convrot_group_from_json(
+        reinterpret_cast<const char*>(blob.data_ptr<uint8_t>()),
+        static_cast<std::size_t>(blob.numel()), base);
+}
+
 torch::Tensor rms_norm_w(const torch::Tensor& x, const torch::Tensor& w, double eps) {
     auto f = x.to(torch::kFloat32);
     auto v = f.pow(2).mean(-1, /*keepdim=*/true);
@@ -436,6 +459,23 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
             auto sc     = f.materialize(base + ".weight_scale").to(device);
             auto g2     = f.materialize(base + ".weight_scale_2").to(torch::kFloat32).to(device);
             l->use_nvfp4(std::move(packed), std::move(sc), std::move(g2));
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++quantised;
+        } else if (we && se && we->dtype == "I8"
+                   && foxburrow::int8cr::has_int8_tensorcores(device)) {
+            // INT8 + ConvRot. Distinguished from NVFP4 by dtype and by the ABSENCE
+            // of weight_scale_2: NVFP4 is two-level (per-block fp8 + per-tensor
+            // fp32), int8_tensorwise is one F32 per output channel.
+            //
+            // The rotation group comes from the layer's comfy_quant blob rather
+            // than a constant, because it is per-layer metadata and a wrong group
+            // does not fail -- it silently mixes the wrong channels together.
+            const int64_t gs = convrot_group_of(f, base);
+            auto packed = f.materialize(wk).to(device);
+            auto sc     = f.materialize(base + ".weight_scale")
+                              .to(torch::kFloat32).to(device);
+            l->use_int8_convrot(std::move(packed), std::move(sc), gs);
             l->weight.set_data(at::empty({0},
                 at::TensorOptions().device(device).dtype(dtype)));
             ++quantised;

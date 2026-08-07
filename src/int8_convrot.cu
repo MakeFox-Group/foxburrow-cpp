@@ -1,0 +1,417 @@
+// INT8 W8A8 + ConvRot. See include/foxburrow/int8_convrot.hpp for the format and
+// why the rotation is mathematically free.
+//
+// Two custom kernels, and both exist to avoid materialising a large intermediate:
+//
+//   convrot_quantize_rows_kernel  — fused fast Hadamard transform + per-row int8
+//     quantisation. The rotated activation stays in shared memory and is never
+//     written to global. Composing this out of torch ops instead
+//     (reshape -> matmul by a [256,256] H -> abs -> amax -> div -> round -> to(int8))
+//     would write and re-read a full [tokens, K] tensor three times over.
+//
+//   int8_rescale_kernel — the GEMM epilogue. at::_int_mm returns int32 [M, N] and
+//     the result needs out = acc * row_scale * col_scale + bias. Expressing that
+//     as broadcasting torch ops materialises an fp32 [M, N] temporary; on a packed
+//     H3 sequence (M ~ 22600, N = 14336) that single temporary is 1.3 GB, per
+//     linear, per block, per step. This reads the int32 once and writes the output
+//     dtype once.
+
+#include "foxburrow/int8_convrot.hpp"
+
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <spdlog/spdlog.h>
+
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <tuple>
+
+namespace foxburrow::int8cr {
+
+namespace {
+
+constexpr int kThreads = 256;
+
+// One radix-4 butterfly against the REGULAR Hadamard h4:
+//
+//   n0 =  o0 + o1 + o2 - o3      n0 = S - 2*o3
+//   n1 =  o0 + o1 - o2 + o3  ==  n1 = S - 2*o2      with S = o0+o1+o2+o3
+//   n2 =  o0 - o1 + o2 + o3      n2 = S - 2*o1
+//   n3 = -o0 + o1 + o2 + o3      n3 = S - 2*o0
+//
+// The right-hand form is 3 adds for S plus 4 fma, against 12 adds for the naive
+// form. Note the REVERSAL: output k depends on input 3-k. That is a property of
+// this matrix, not a transcription slip -- h4 has -1 on the anti-diagonal and +1
+// everywhere else, i.e. h4 = J - 2*I_anti.
+__device__ __forceinline__ void butterfly4(float& o0, float& o1, float& o2, float& o3) {
+    const float s = o0 + o1 + o2 + o3;
+    const float n0 = fmaf(-2.0f, o3, s);
+    const float n1 = fmaf(-2.0f, o2, s);
+    const float n2 = fmaf(-2.0f, o1, s);
+    const float n3 = fmaf(-2.0f, o0, s);
+    o0 = n0; o1 = n1; o2 = n2; o3 = n3;
+}
+
+template <typename T>
+__device__ __forceinline__ float to_f(T v);
+template <>
+__device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+template <>
+__device__ __forceinline__ float to_f<__half>(__half v) { return __half2float(v); }
+template <>
+__device__ __forceinline__ float to_f<float>(float v) { return v; }
+
+template <typename T>
+__device__ __forceinline__ T from_f(float v);
+template <>
+__device__ __forceinline__ __nv_bfloat16 from_f<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
+template <>
+__device__ __forceinline__ __half from_f<__half>(float v) { return __float2half(v); }
+template <>
+__device__ __forceinline__ float from_f<float>(float v) { return v; }
+
+// Fused ConvRot + per-row int8 quantisation.
+//
+// One block per row. The whole row lives in shared memory as fp32 for the
+// duration: the four butterfly stages run in place, then the row's absmax is
+// reduced and the scale applied in the same pass. fp32 rather than the input
+// dtype is deliberate -- the eager reference rotates and divides in bf16, and
+// carrying 8 mantissa bits through four accumulate stages before an 8-bit
+// quantisation throws away precision for nothing. The rotation is orthogonal, so
+// this cannot change magnitudes; it only stops rounding from compounding.
+template <typename T>
+__global__ void convrot_quantize_rows_kernel(
+    const T* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ scale,
+    int64_t K, int64_t groups)
+{
+    extern __shared__ float row[];
+    const int64_t m = blockIdx.x;
+    const T* __restrict__ xr = x + m * K;
+
+    for (int64_t i = threadIdx.x; i < K; i += kThreads)
+        row[i] = to_f<T>(xr[i]);
+    __syncthreads();
+
+    // Four radix-4 stages at strides 1, 4, 16, 64 -- the Kronecker factorisation
+    // of the 256-point transform. Every stage touches K/4 quads; with 256 threads
+    // that is K/1024 quads each.
+    const int64_t quads = K >> 2;
+    #pragma unroll
+    for (int stride = 1; stride <= 64; stride <<= 2) {
+        for (int64_t t = threadIdx.x; t < quads; t += kThreads) {
+            // Decompose the quad index into (group, hi, lo) so the four members
+            // sit at lo + {0,1,2,3}*stride inside their 256-wide group.
+            const int64_t per_group = 64;                 // quads per group
+            const int64_t g   = t / per_group;
+            const int64_t r   = t - g * per_group;
+            const int64_t lo  = r % stride;
+            const int64_t hi  = r / stride;
+            const int64_t base = g * kGroupSize + hi * (stride << 2) + lo;
+            float a = row[base];
+            float b = row[base + stride];
+            float c = row[base + 2 * stride];
+            float d = row[base + 3 * stride];
+            butterfly4(a, b, c, d);
+            row[base]              = a;
+            row[base + stride]     = b;
+            row[base + 2 * stride] = c;
+            row[base + 3 * stride] = d;
+        }
+        __syncthreads();
+    }
+
+    // Normalisation: the stages computed the UNSCALED Kronecker product, and the
+    // reference matrix is divided by sqrt(256) = 16.
+    constexpr float kNorm = 1.0f / 16.0f;
+
+    float amax = 0.0f;
+    for (int64_t i = threadIdx.x; i < K; i += kThreads) {
+        const float v = row[i] * kNorm;
+        row[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+
+    // Block reduction over the row.
+    __shared__ float red[kThreads / 32];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, off));
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < kThreads / 32) ? red[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+
+    // Matches the reference: scale = absmax/127, floored so an all-zero row does
+    // not divide by zero.
+    const float s = fmaxf(red[0] / 127.0f, 1e-30f);
+    if (threadIdx.x == 0) scale[m] = s;
+    const float inv = 1.0f / s;
+
+    int8_t* __restrict__ qr = q + m * K;
+    for (int64_t i = threadIdx.x; i < K; i += kThreads) {
+        // rintf is round-half-to-EVEN, which is what torch.round does. roundf
+        // (half away from zero) would disagree with the reference on exact .5.
+        const float v = fminf(fmaxf(rintf(row[i] * inv), -128.0f), 127.0f);
+        qr[i] = static_cast<int8_t>(v);
+    }
+    (void)groups;
+}
+
+// acc[M,N] int32 -> out[M,N] T, applying the rank-1 rescale and bias.
+// Vectorised 4-wide along N; the tail is handled scalar.
+template <typename T>
+__global__ void int8_rescale_kernel(
+    const int32_t* __restrict__ acc, const float* __restrict__ row_scale,
+    const float* __restrict__ col_scale, const float* __restrict__ bias,
+    T* __restrict__ out, int64_t M, int64_t N)
+{
+    const int64_t total = M * N;
+    int64_t i = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x * 4;
+    for (; i < total; i += step) {
+        const int64_t m = i / N;
+        const int64_t n = i - m * N;
+        const float rs = row_scale[m];
+        if (n + 4 <= N && m == (i + 3) / N) {
+            const int4 a = *reinterpret_cast<const int4*>(acc + i);
+            const int32_t* av = reinterpret_cast<const int32_t*>(&a);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float v = static_cast<float>(av[k]) * rs * col_scale[n + k];
+                if (bias) v += bias[n + k];
+                out[i + k] = from_f<T>(v);
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int64_t j = i + k;
+                if (j >= total) break;
+                const int64_t mm = j / N;
+                const int64_t nn = j - mm * N;
+                float v = static_cast<float>(acc[j]) * row_scale[mm] * col_scale[nn];
+                if (bias) v += bias[nn];
+                out[j] = from_f<T>(v);
+            }
+        }
+    }
+}
+
+// Shared-memory opt-in is per (function, device) and sticky, so do it once.
+// Without it a row wider than 48 KiB of fp32 -- i.e. K > 12288, which the H3 MLP
+// hits at K = 14336 -- fails to launch with cudaErrorInvalidValue.
+void ensure_dynamic_smem(const void* fn, int device, std::size_t bytes) {
+    static std::mutex mu;
+    static std::map<std::pair<const void*, int>, std::size_t> done;
+    std::lock_guard<std::mutex> lk(mu);
+    auto key = std::make_pair(fn, device);
+    auto it = done.find(key);
+    if (it != done.end() && it->second >= bytes) return;
+    auto err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(bytes));
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string("int8-convrot: cannot reserve ") +
+                                 std::to_string(bytes) + " bytes of shared memory: " +
+                                 cudaGetErrorString(err));
+    }
+    done[key] = bytes;
+}
+
+}  // namespace
+
+bool has_int8_tensorcores(torch::Device device) {
+    if (!device.is_cuda()) return false;
+    const auto* p = at::cuda::getDeviceProperties(device.index());
+    // int8 tensor cores (mma.s8) land on sm_75; every card in the fleet is well
+    // past that. The check exists so a CPU/older path can be chosen rather than
+    // failing inside cuBLASLt.
+    return p->major > 7 || (p->major == 7 && p->minor >= 5);
+}
+
+std::pair<torch::Tensor, torch::Tensor>
+rotate_and_quantize_rows(const torch::Tensor& x, int64_t group_size) {
+    TORCH_CHECK(x.dim() == 2, "int8-convrot: expected a 2-D activation, got ", x.dim(), "-D");
+    TORCH_CHECK(group_size == kGroupSize,
+                "int8-convrot: only group size ", kGroupSize, " is implemented, got ", group_size);
+    const int64_t M = x.size(0), K = x.size(1);
+    TORCH_CHECK(K % group_size == 0,
+                "int8-convrot: input features ", K, " not divisible by group size ", group_size);
+
+    auto xc = x.contiguous();
+    auto q     = at::empty({M, K}, xc.options().dtype(torch::kInt8));
+    auto scale = at::empty({M, 1}, xc.options().dtype(torch::kFloat32));
+    if (M == 0) return {q, scale};
+
+    const c10::cuda::CUDAGuard guard(xc.device());
+    auto stream = at::cuda::getCurrentCUDAStream(xc.device().index());
+    const std::size_t smem = static_cast<std::size_t>(K) * sizeof(float);
+    const int64_t groups = K / group_size;
+
+    AT_DISPATCH_SWITCH(xc.scalar_type(), "int8_convrot_quantize",
+        AT_DISPATCH_CASE(at::ScalarType::BFloat16, [&] {
+            auto fn = convrot_quantize_rows_kernel<__nv_bfloat16>;
+            ensure_dynamic_smem(reinterpret_cast<const void*>(fn), xc.device().index(), smem);
+            fn<<<M, kThreads, smem, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(xc.data_ptr()),
+                q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
+        })
+        AT_DISPATCH_CASE(at::ScalarType::Half, [&] {
+            auto fn = convrot_quantize_rows_kernel<__half>;
+            ensure_dynamic_smem(reinterpret_cast<const void*>(fn), xc.device().index(), smem);
+            fn<<<M, kThreads, smem, stream>>>(
+                reinterpret_cast<const __half*>(xc.data_ptr()),
+                q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
+        })
+        AT_DISPATCH_CASE(at::ScalarType::Float, [&] {
+            auto fn = convrot_quantize_rows_kernel<float>;
+            ensure_dynamic_smem(reinterpret_cast<const void*>(fn), xc.device().index(), smem);
+            fn<<<M, kThreads, smem, stream>>>(
+                xc.data_ptr<float>(),
+                q.data_ptr<int8_t>(), scale.data_ptr<float>(), K, groups);
+        })
+    );
+    AT_CUDA_CHECK(cudaGetLastError());
+    return {q, scale};
+}
+
+torch::Tensor int8_convrot_linear(const torch::Tensor& input,
+                                  const torch::Tensor& weight,
+                                  const torch::Tensor& weight_scale,
+                                  const torch::Tensor& bias,
+                                  int64_t group_size) {
+    TORCH_CHECK(weight.scalar_type() == torch::kInt8,
+                "int8-convrot: weight must be int8, got ", weight.scalar_type());
+    TORCH_CHECK(weight.dim() == 2, "int8-convrot: weight must be [N, K]");
+
+    const int64_t N = weight.size(0), K = weight.size(1);
+    TORCH_CHECK(input.size(-1) == K,
+                "int8-convrot: input features ", input.size(-1), " != weight K ", K);
+
+    auto shape = input.sizes().vec();
+    auto x2d = input.reshape({-1, K});
+    const int64_t M = x2d.size(0);
+
+    // Named rather than a structured binding: these are captured by the dispatch
+    // lambdas below, which is only legal for structured bindings from C++20.
+    auto qr = rotate_and_quantize_rows(x2d, group_size);
+    auto q  = qr.first;
+    auto rs = qr.second;
+
+    // at::_int_mm is cuBLASLt's int8 GEMM. It is picky about shapes -- M a
+    // multiple of 8, K and N of 8 -- so pad rather than fall off the tensor-core
+    // path. The padding rows/cols are dropped before the epilogue, and zeros
+    // contribute nothing to the dot products that survive.
+    const int64_t Mp = ((M + 31) / 32) * 32;
+    const int64_t Kp = ((K + 7) / 8) * 8;
+    const int64_t Np = ((N + 7) / 8) * 8;
+    auto qa = q;
+    auto wb = weight.t();                    // [K, N]
+    if (Mp != M || Kp != K)
+        qa = at::pad(qa, {0, Kp - K, 0, Mp - M});
+    if (Kp != K || Np != N)
+        wb = at::pad(wb, {0, Np - N, 0, Kp - K});
+    auto acc = at::_int_mm(qa.contiguous(), wb.contiguous());   // int32 [Mp, Np]
+    if (Mp != M || Np != N)
+        acc = acc.narrow(0, 0, M).narrow(1, 0, N);
+    acc = acc.contiguous();
+
+    auto cs = weight_scale.to(torch::kFloat32).reshape({-1}).contiguous();
+    TORCH_CHECK(cs.numel() == N || cs.numel() == 1,
+                "int8-convrot: weight scale must be scalar or per-output-channel, got ",
+                cs.numel(), " for N=", N);
+    if (cs.numel() == 1) cs = cs.expand({N}).contiguous();
+
+    auto out = at::empty({M, N}, input.options());
+    torch::Tensor bf;
+    if (bias.defined() && bias.numel() > 0) bf = bias.to(torch::kFloat32).contiguous();
+
+    const c10::cuda::CUDAGuard guard(input.device());
+    auto stream = at::cuda::getCurrentCUDAStream(input.device().index());
+    const int64_t total = M * N;
+    const int threads = 256;
+    const int64_t want = (total + threads * 4 - 1) / (threads * 4);
+    const int blocks = static_cast<int>(std::min<int64_t>(want, 65535));
+
+    AT_DISPATCH_SWITCH(input.scalar_type(), "int8_convrot_rescale",
+        AT_DISPATCH_CASE(at::ScalarType::BFloat16, [&] {
+            int8_rescale_kernel<__nv_bfloat16><<<blocks, threads, 0, stream>>>(
+                acc.data_ptr<int32_t>(), rs.data_ptr<float>(), cs.data_ptr<float>(),
+                bf.defined() ? bf.data_ptr<float>() : nullptr,
+                reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), M, N);
+        })
+        AT_DISPATCH_CASE(at::ScalarType::Half, [&] {
+            int8_rescale_kernel<__half><<<blocks, threads, 0, stream>>>(
+                acc.data_ptr<int32_t>(), rs.data_ptr<float>(), cs.data_ptr<float>(),
+                bf.defined() ? bf.data_ptr<float>() : nullptr,
+                reinterpret_cast<__half*>(out.data_ptr()), M, N);
+        })
+        AT_DISPATCH_CASE(at::ScalarType::Float, [&] {
+            int8_rescale_kernel<float><<<blocks, threads, 0, stream>>>(
+                acc.data_ptr<int32_t>(), rs.data_ptr<float>(), cs.data_ptr<float>(),
+                bf.defined() ? bf.data_ptr<float>() : nullptr,
+                out.data_ptr<float>(), M, N);
+        })
+    );
+    AT_CUDA_CHECK(cudaGetLastError());
+
+    shape.back() = N;
+    return out.reshape(shape);
+}
+
+const torch::Tensor& hadamard_regular(int64_t size, torch::Device device,
+                                      c10::ScalarType dtype) {
+    static std::mutex mu;
+    static std::map<std::tuple<int64_t, int, int, int>, torch::Tensor> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    auto key = std::make_tuple(size, static_cast<int>(device.type()),
+                               static_cast<int>(device.index()), static_cast<int>(dtype));
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+
+    TORCH_CHECK(size >= 4 && (size & (size - 1)) == 0,
+                "int8-convrot: Hadamard size must be a power of two, got ", size);
+    int64_t n = 4;
+    while (n < size) { n *= 4; }
+    TORCH_CHECK(n == size, "int8-convrot: Hadamard size must be a power of FOUR, got ", size);
+
+    auto opts = at::TensorOptions().dtype(torch::kFloat32).device(device);
+    auto h4 = at::tensor({1.f, 1.f, 1.f, -1.f,
+                          1.f, 1.f, -1.f, 1.f,
+                          1.f, -1.f, 1.f, 1.f,
+                          -1.f, 1.f, 1.f, 1.f}, opts).reshape({4, 4});
+    auto h = h4;
+    for (int64_t cur = 4; cur < size; cur *= 4) h = at::kron(h, h4);
+    h = (h / std::sqrt(static_cast<double>(size))).to(dtype).contiguous();
+    return cache.emplace(key, std::move(h)).first->second;
+}
+
+torch::Tensor dequantize_weight(const torch::Tensor& weight_i8,
+                                const torch::Tensor& weight_scale,
+                                int64_t group_size, c10::ScalarType dtype) {
+    TORCH_CHECK(weight_i8.dim() == 2, "int8-convrot: weight must be [N, K]");
+    const int64_t N = weight_i8.size(0), K = weight_i8.size(1);
+    TORCH_CHECK(K % group_size == 0,
+                "int8-convrot: K ", K, " not divisible by group size ", group_size);
+    auto w = weight_i8.to(torch::kFloat32) *
+             weight_scale.to(torch::kFloat32).reshape({N, 1}).to(weight_i8.device());
+    // R is symmetric, so rotating again returns the original basis.
+    const auto& h = hadamard_regular(group_size, weight_i8.device(), torch::kFloat32);
+    return at::matmul(w.reshape({N, K / group_size, group_size}), h)
+               .reshape({N, K}).to(dtype);
+}
+
+}  // namespace foxburrow::int8cr

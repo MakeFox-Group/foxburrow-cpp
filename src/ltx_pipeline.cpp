@@ -1639,7 +1639,6 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
     const bool  do_cfg    = (c.size(0) > 1);
     const double cfg_scale = static_cast<double>(req.cfg_scale);
     torch::Tensor latent;
-    int dit_sharing = -1;
 
     // Single pass at the target resolution.
     {

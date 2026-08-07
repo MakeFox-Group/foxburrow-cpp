@@ -211,6 +211,10 @@ private:
     ComponentPayloadHash avae_payload_{};
     ledger::Token text_token_ = ledger::kInvalidToken;
     ledger::Token dit_token_  = ledger::kInvalidToken;
+    // What load_dit() decided this job costs, so the denoise can tell whether it
+    // is about to fill the card without recomputing the fit.
+    std::size_t   dit_weight_bytes_     = 0;
+    std::size_t   job_activation_bytes_ = 0;
     ledger::Token vvae_token_ = ledger::kInvalidToken;
     ledger::Token avae_token_ = ledger::kInvalidToken;
 };

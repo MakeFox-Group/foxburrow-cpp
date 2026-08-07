@@ -676,6 +676,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     // measured it yet -- but it self-corrects from then on instead of trusting
     // a constant forever.
     const std::size_t job_act_bytes = act_seed;
+    job_activation_bytes_ = job_act_bytes;
     spdlog::info("[minimax-h3] DiT activation: {} MiB computed for {} tokens "
                  "(hidden {} inner {} ffn {} @ {}B, sage={})",
                  job_act_bytes >> 20, act_rows, cfg_for_fit.hidden,
@@ -730,6 +731,7 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
         // prefetch window. Estimated rather than measured because the module
         // does not exist yet; it only has to be closer than "all of it".
         const std::size_t file_bytes = df->sum_bytes_with_prefix("");
+        dit_weight_bytes_ = file_bytes;
         const std::size_t blocks_bytes = df->sum_bytes_with_prefix("blocks.");
         std::size_t dit_need = file_bytes + vram_coeff::kH3DitActBytes;
         {
@@ -1361,7 +1363,55 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     h3_probe("sampler.cond_rows", cond_rows);
     h3_probe("sampler.x_video.init", x_v);
     h3_probe("sampler.x_audio.init", x_a);
+    // START CLEAN WHEN THIS RUN WILL FILL THE CARD.
+    //
+    // A denoise that will occupy most of the card cannot afford to inherit a
+    // fragmented pool. Measured at 44330 tokens: 21636 MiB admitted against a
+    // 32607 MiB card, the allocator grew to `reserved 30510 / live 12173`, and
+    // driver-free reached 822 MiB -- from which every large allocation crawls
+    // through the OOM-retry ladder, and a ~50 s denoise took 99 s. FBCache was
+    // skipping half the stack the whole time and the clock did not move,
+    // because the run was allocator-bound rather than compute-bound.
+    //
+    // So when weights + computed activation come within 90% of the card, evict
+    // everything that is not this DiT and hand the pool back to the driver
+    // BEFORE step 0, rather than discovering the shortfall at step 14. Below
+    // that threshold there is slack for the allocator to work in and this is
+    // skipped entirely -- a 5 s clip pays nothing.
+    if (device_.is_cuda()) {
+        Gpu& card = Gpus::instance().card(device_.index());
+        const std::size_t total = card.card_total_bytes();
+        const std::size_t need  = dit_weight_bytes_ + job_activation_bytes_;
+        if (total > 0 && need * 10ull >= total * 9ull) {
+            const std::size_t freed = card.hard_teardown(h3_active({dit_token_}));
+            spdlog::info("[minimax-h3] denoise will use {} MiB of a {} MiB card "
+                         "(>=90%) — wiped the card first, freed {} MiB",
+                         need >> 20, total >> 20, freed >> 20);
+        }
+    }
+
+    // KEEP A FLOOR OF FREE VRAM ACROSS THE LOOP.
+    //
+    // The computed activation is what the forward NEEDS; it is not what the
+    // caching allocator HOLDS. Measured on this card at 44330 tokens: 21636 MiB
+    // admitted, and the allocator grew to `reserved 30018 / live 12174` with
+    // driver-free down to 1314 MiB -- every large allocation then crawling
+    // through the OOM-retry ladder and turning a ~50 s denoise into 94 s.
+    //
+    // The pool only hands memory back once an allocation has already failed, so
+    // waiting for that is waiting for the slow path. Asking per step instead
+    // reclaims while the gap is still small: reclaim_pool_if_tight no-ops when
+    // free already exceeds the ask, so a job with headroom pays nothing, and a
+    // job without it returns free-but-unplaceable blocks BEFORE they cause a
+    // fault rather than after. `step_floor` is one block's transient, which is
+    // the largest single thing any step allocates.
+    const std::size_t step_floor =
+        cfg.activation_bytes(static_cast<std::int64_t>(pack.total),
+                             c10::elementSize(dtype_), runtime_tuning().h3_sage)
+        / 4ull;
     for (std::size_t i = 0; i + 1 < sig.size(); ++i) {
+        if (device_.is_cuda())
+            Gpus::instance().card(device_.index()).reclaim_pool_if_tight(step_floor);
         fb.step = static_cast<int>(i);
         apf.step = static_cast<int>(i);
         auto [v_v, v_a] = dit->forward(x_v, x_a, cond_rows, text, pack, rope,

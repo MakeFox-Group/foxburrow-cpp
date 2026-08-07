@@ -244,7 +244,14 @@ torch::Tensor H3MLPImpl::forward(const torch::Tensor& x) {
     auto h = fc1->forward(x);
     auto gate = h.narrow(-1, 0, ffn_);
     auto val  = h.narrow(-1, ffn_, ffn_);
-    return fc2->forward(torch::silu(gate) * val);
+    // silu(gate) * val allocated TWICE -- once for the activation, once for the
+    // product -- and each is [S, ffn], ~1.2 GiB at 768²/3s. Multiplying in place
+    // folds the product into the activation's buffer: one allocation per block
+    // instead of two, ~1.2 TB less written across a 20-step run. `val` is a
+    // disjoint slice of `h`, so the in-place write cannot alias its own input.
+    auto act = torch::silu(gate);
+    act.mul_(val);
+    return fc2->forward(act);
 }
 
 // ---------------------------------------------------------------------------

@@ -54,6 +54,8 @@ struct RuntimeTuning {
     std::string h3_text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
     // [minimax_h3] sage — SageAttention2++ for the H3 DiT's packed self-attention.
     bool h3_sage = true;
+    // [ltx] sage — SageAttention2++ for the LTX DiT's video self-attention only.
+    bool ltx_sage = true;
     // [minimax_h3] fbcache* — First-Block-Cache step skipping. Default OFF; this
     // is the one H3 knob that trades accuracy for speed. See config.hpp.
     // [minimax_h3] stream_text_encoder — stream the 50 decoder layers so the DiT

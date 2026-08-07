@@ -1184,6 +1184,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
     // [ltx] — LTX-2.3 (video) family tunables.
     if (auto* s = find_section(ini, "ltx")) {
         c.ltx.cuda_graph = get_or<bool>(*s, "cuda_graph", c.ltx.cuda_graph);
+        c.ltx.sage       = get_or<bool>(*s, "sage", c.ltx.sage);
     }
 
     if (auto* s = find_section(ini, "scheduler")) {

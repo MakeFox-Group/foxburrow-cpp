@@ -572,6 +572,16 @@ struct LtxConfig {
     // so it is safe to leave on. Applies only to the RESIDENT path (a streaming
     // DiT stays eager). Default off. See LtxDiTImpl::forward_av_graphed.
     bool cuda_graph = false;
+
+    // [ltx] sage — SageAttention2++ (INT8-QK / FP8-PV) for the DiT's video
+    // SELF-attention. head_dim is 128, unmasked, and the video stream against
+    // itself is the long quadratic half of the block, so this is where the
+    // kernel pays. Cross-attention keeps bf16 SDPA: its kv is short text and it
+    // is quality-sensitive, the same split Anima draws.
+    //
+    // Requires sm_89+; sage_attn_fp8 falls back to SDPA internally on older
+    // cards rather than faulting the context.
+    bool sage = true;
 };
 
 // Scheduler weights — INI knobs surfacing the Scheduler scoring

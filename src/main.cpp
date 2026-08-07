@@ -487,6 +487,7 @@ int main(int argc, char** argv) {
             rt.always_stream                = ini.defaults.always_stream;
             rt.h3_text_encoder              = ini.minimax_h3.text_encoder;
             rt.h3_sage                      = ini.minimax_h3.sage;
+            rt.ltx_sage                     = ini.ltx.sage;
             rt.h3_text_cache_entries        = ini.minimax_h3.text_cache_entries;
             rt.h3_stream_text_encoder       = ini.minimax_h3.stream_text_encoder;
             rt.h3_text_prefetch_depth       = ini.minimax_h3.text_prefetch_depth;

@@ -3,6 +3,8 @@
 #include "foxburrow/block_prefetcher.hpp"
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
+#include "foxburrow/sage_attention.hpp"   // SageAttention2++ for video self-attn
+#include "foxburrow/runtime_tuning.hpp"   // [ltx] sage toggle
 #include "foxburrow/pinned_staging.hpp"
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGraph.h>
@@ -103,7 +105,29 @@ torch::Tensor LtxAttentionImpl::forward(const torch::Tensor& x, const torch::Ten
     auto qh = q.view({B, Lq, heads_, hd}).transpose(1, 2);
     auto kh = k.view({B, Lk, heads_, hd}).transpose(1, 2);
     auto vh = v.view({B, Lk, heads_, hd}).transpose(1, 2);
-    auto o  = at::scaled_dot_product_attention(qh, kh, vh);        // [B,H,Lq,hd]
+    // SageAttention2++ (INT8-QK / FP8-PV) for SELF-attention only. That is the
+    // long, unmasked half — the video stream against itself — where attention is
+    // quadratic and dominates. Cross-attention here has a short text kv and is
+    // quality-sensitive, so it stays on bf16 SDPA, the same split Anima uses.
+    //
+    // RoPE and q/k RMSNorm are already applied above, so the kernel sees final
+    // q/k/v. The per-head gating below happens AFTER attention and is untouched.
+    // Long sequences only. This same forward() also serves the AUDIO self-attn,
+    // whose 1D time axis is short, and a short clip's video stream is not much
+    // longer -- there the INT8/FP8 quantisation costs more than the quadratic
+    // term it saves, because that term is small. Sage wins where attention
+    // dominates, which is exactly where the sequence is long.
+    constexpr int64_t kSageMinTokens = 4096;
+    torch::Tensor o;
+    const bool self_attn = !context.defined();
+    if (self_attn && Lq >= kSageMinTokens && runtime_tuning().ltx_sage
+        && foxburrow::sage_fp8_supported(qh.device())
+        && (qh.scalar_type() == torch::kBFloat16 || qh.scalar_type() == torch::kHalf)
+        && (hd == 64 || hd == 128)) {
+        o = foxburrow::sage_attn_fp8(qh, kh, vh, /*is_causal=*/false);
+    } else {
+        o = at::scaled_dot_product_attention(qh, kh, vh);          // [B,H,Lq,hd]
+    }
     o = o.transpose(1, 2);                                          // [B,Lq,H,hd]
 
     // PER-HEAD GATING. 2*sigmoid so a zero-initialised gate is the identity —
@@ -258,7 +282,14 @@ torch::Tensor LtxBlockImpl::forward(const torch::Tensor& x_in, const torch::Tens
 
     // Feed-forward.
     auto y = affine(rms_norm_plain(x, cfg_.eps), 4, 3);
-    y = ff_out->forward(torch::gelu(ff_in->forward(y), "tanh"));
+    // gelu_ IN PLACE on ff_in's output. That output is a fresh tensor nothing
+    // else holds, and it is the widest thing in the block (ff inner 16384
+    // against dim 4096), so the out-of-place form allocated and wrote the
+    // largest buffer here twice per block, 48 blocks per step. Same op, same
+    // values -- bit-identical.
+    auto h = ff_in->forward(y);
+    torch::gelu_(h, "tanh");
+    y = ff_out->forward(h);
     return x + gate(y, 5);
 }
 
@@ -372,12 +403,18 @@ LtxBlockImpl::forward_av(const torch::Tensor& vx_in, const torch::Tensor& ax_in,
     // ---- feed-forwards ------------------------------------------------------
     {
         auto y = affine(rms_norm_plain(vx, cfg_.eps), 4, 3);
-        vx = vx + gate(ff_out->forward(torch::gelu(ff_in->forward(y), "tanh")), 5);
+        // In place on ff_in's output — see the note in forward(). This is the
+        // video FF at ff inner 16384, the widest tensor in the block.
+        auto h = ff_in->forward(y);
+        torch::gelu_(h, "tanh");
+        vx = vx + gate(ff_out->forward(h), 5);
     }
     if (ax.numel() > 0) {
         auto y = rms_norm_plain(ax, cfg_.eps);
         y = y * (1 + a_scale_mlp) + a_shift_mlp;
-        ax = ax + audio_ff_out->forward(torch::gelu(audio_ff_in->forward(y), "tanh")) * a_gate_mlp;
+        auto h = audio_ff_in->forward(y);
+        torch::gelu_(h, "tanh");
+        ax = ax + audio_ff_out->forward(h) * a_gate_mlp;
     }
     return {vx, ax};
 }
@@ -701,9 +738,24 @@ torch::Tensor apply_split_rope(const torch::Tensor& x, const torch::Tensor& cos,
     auto xh = x.view({B, L, heads, hd}).transpose(1, 2);               // [B,H,L,hd]
     auto c = cos.unsqueeze(0), s = sin.unsqueeze(0);                   // [1,H,L,hd/2]
     auto x1 = xh.narrow(-1, 0, hd / 2), x2 = xh.narrow(-1, hd / 2, hd / 2);
-    auto o1 = x1 * c - x2 * s;
-    auto o2 = x2 * c + x1 * s;
-    return torch::cat({o1, o2}, -1).transpose(1, 2).reshape({B, L, dim});
+    // Write both halves straight into the destination with fused multiply-adds.
+    // The naive form built o1 and o2 as separate tensors, cat()ed them, and then
+    // transpose().reshape()ed the result -- which is not free, because the
+    // transpose makes it non-contiguous and reshape therefore copies the whole
+    // thing again. That is four half-width temporaries plus two full-width
+    // buffers, for q AND k, in every attention, across 48 blocks.
+    //
+    // Allocating [B,H,L,hd] here and filling its two halves in place leaves one
+    // buffer and one copy. Same operations in the same order at the same dtype
+    // -- bit-identical output, purely a traffic fix.
+    auto oh   = torch::empty_like(xh);
+    auto o1   = oh.narrow(-1, 0, hd / 2);
+    auto o2   = oh.narrow(-1, hd / 2, hd / 2);
+    torch::mul_out(o1, x1, c);
+    o1.addcmul_(x2, s, -1.0);                                          // x1*c - x2*s
+    torch::mul_out(o2, x2, c);
+    o2.addcmul_(x1, s, 1.0);                                           // x2*c + x1*s
+    return oh.transpose(1, 2).reshape({B, L, dim});
 }
 
 // (t,h,w) latent indices -> the fractional coordinates the rotary consumes.

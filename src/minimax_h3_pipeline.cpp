@@ -452,7 +452,12 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
         // later -- which is the ~4.7 s per job this mode exists to remove.
         const bool stream_te = runtime_tuning().h3_stream_text_encoder;
         const int  te_depth  = runtime_tuning().h3_text_prefetch_depth;
-        if (!stream_te) { unload_dit(); unload_vvae(); }
+        // A streamed DiT is a prefetch window, not 11.9 GiB, so there is nothing
+        // to make room FROM -- evicting it here would only force it to be
+        // re-materialised for the next stage.
+        if (!stream_te && !runtime_tuning().stream_always("h3_dit")) {
+            unload_dit(); unload_vvae();
+        }
         h3_ensure_vram(device_, h3_text_resident_bytes(device_), {}, "text_encode");
         auto loaded = h3_text_cache().get(
             payload, device_, dtype_, "h3_text", "H3-Qwen3VL",
@@ -494,15 +499,23 @@ void MinimaxH3Pipeline::unload_text() {
     //
     // Handle first, then the store — drop() rechecks the refcount under the
     // registry lock and DECLINES while any holder remains.
-    // ...unless it STREAMS, in which case none of the above applies: the layers
-    // were never resident, so the warm copy is the embedding table and vision
-    // tower rather than 16 GiB, and dropping it just makes the next job rebuild
-    // what it could have kept. Release the handle only, like every other
-    // component here.
+    // ...unless nothing is going to need that 16 GiB back, in which case the
+    // hard release is pure waste and the encoder should stay warm exactly as
+    // load()'s own comment intends ("the weights land once and every later job
+    // reuses them"). Two ways that happens:
+    //
+    //   - the encoder STREAMS, so the warm copy is the embedding table and
+    //     vision tower rather than the whole file; or
+    //   - the DiT streams, so the 11.9 GiB this was making room for never has
+    //     to land at once. Streaming the DiT is much the better trade of the
+    //     two: its transfer hides behind ~32 s of denoise, while the encoder's
+    //     has only ~0.6 s of encode to hide behind.
     const bool had = static_cast<bool>(text_);
     text_token_ = ledger::kInvalidToken;
     text_ = MinimaxH3TextEncoder{nullptr};
-    if (runtime_tuning().h3_stream_text_encoder) return;
+    if (runtime_tuning().h3_stream_text_encoder
+        || runtime_tuning().stream_always("h3_dit"))
+        return;
     if (text_payload_ != ComponentPayloadHash{})
         h3_text_cache().drop(text_payload_, device_, dtype_);
 

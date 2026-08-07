@@ -470,6 +470,29 @@ struct MinimaxH3Config_ {
     // Requires sm_89+ (see sage_fp8_supported); on older cards the call falls
     // back to SDPA rather than faulting the context.
     bool sage = true;
+
+    // [minimax_h3] fbcache — First-Block-Cache step skipping for the DiT.
+    //
+    // Worth more here than anywhere else because of the SHAPE of H3's ladder.
+    // At shift 12 the schedule is violently top-heavy: at 20 steps the first ten
+    // move sigma 1.0 -> 0.923, i.e. 7.7% of the trajectory for half the compute,
+    // while the last five cover 0.80 -> 0. Those early steps barely change the
+    // latent, which is exactly the condition block 0's residual detects -- so the
+    // flat region skips itself without anyone hand-tuning a ladder.
+    //
+    // DEFAULT OFF. This is the one knob here that trades accuracy for speed:
+    // skipped steps reuse (or Taylor-extrapolate) the blocks-1..N-1 residual.
+    // Two H3-specific risks, both bounded by warmup/max_consec_skips rather than
+    // eliminated: extrapolation can overshoot on a flow-match velocity field and
+    // push the final latent past the VAE's clamp (the clipping that reads as
+    // noise), and audio rides in the same packed stream -- ~2*audio_t rows
+    // against ~42k video tokens -- so it gets essentially no vote in a skip
+    // decision made on residual norm. Turn it on deliberately and look at a clip.
+    bool   fbcache                  = false;
+    double fbcache_threshold        = 0.15;
+    int    fbcache_warmup           = 4;
+    int    fbcache_max_consec_skips = 2;
+    int    fbcache_taylor_order     = 1;
 };
 
 // [ltx] — LTX-2.3 (video) family tunables.

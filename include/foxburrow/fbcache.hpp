@@ -78,6 +78,11 @@ public:
     int  total_steps = 0;
     int  branch   = 0;               // 0 = cond, 1 = uncond
 
+    // How many steps this run actually skipped. A cache that silently never fires
+    // and one that is working look identical in wall clock unless something
+    // counts, so the caller can report it rather than infer it.
+    int  skipped = 0;
+
     FBCacheBranch& cur() { return branches_[branch & 1]; }
 
     // Decide whether to SKIP blocks 1..N-1 this forward. Compares first_residual_now to the
@@ -86,7 +91,7 @@ public:
     // Returns true ⇒ caller reuses cur().full_residual; false ⇒ caller computes + refreshes it.
     bool decide_skip(const torch::Tensor& first_residual_now);
 
-    void reset() { branches_[0] = {}; branches_[1] = {}; }
+    void reset() { branches_[0] = {}; branches_[1] = {}; skipped = 0; }
 
 private:
     FBCacheBranch branches_[2];

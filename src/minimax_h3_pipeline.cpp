@@ -10,6 +10,7 @@
 #include "foxburrow/nvfp4_native.hpp"
 #include "foxburrow/progress.hpp"
 #include "foxburrow/runtime_tuning.hpp"   // [defaults] always_stream (INI, never env)
+#include "foxburrow/fbcache.hpp"          // First-Block-Cache step skipping
 #include "foxburrow/sampler.hpp"
 #include "foxburrow/stage_bus.hpp"
 #include "foxburrow/video_encoder.hpp"
@@ -1083,6 +1084,28 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     const bool use_euler  = samp_key == "euler";
     const bool use_ersde  = samp_key == "ersde";
 
+    // First-Block-Cache. Off unless [minimax_h3] fbcache is set; when on, the DiT
+    // runs block 0 and decides from its residual whether to compute the other 49.
+    // H3 has no CFG -- one model eval per step -- so branch stays 0 and the
+    // cache's second slot is simply unused.
+    //
+    // Only the RESIDENT block loop honours this (see minimax_h3_dit.cpp); a
+    // streamed DiT computes every block regardless, so enabling this on a job
+    // that streams costs nothing and changes nothing.
+    foxburrow::FBCache fb;
+    fb.active           = runtime_tuning().h3_fbcache;
+    fb.threshold        = static_cast<float>(runtime_tuning().h3_fbcache_threshold);
+    fb.warmup_steps     = runtime_tuning().h3_fbcache_warmup;
+    fb.max_consec_skips = runtime_tuning().h3_fbcache_max_consec_skips;
+    fb.taylor_order     = runtime_tuning().h3_fbcache_taylor_order;
+    fb.branch           = 0;
+    fb.total_steps      = static_cast<int>(sig.size()) - 1;
+    fb.reset();
+    foxburrow::FBCacheScope _fbscope(&fb);
+    if (fb.active)
+        spdlog::info("[minimax-h3] fbcache ON (thr={:.3f} warmup={} maxskip={} taylor={})",
+                     fb.threshold, fb.warmup_steps, fb.max_consec_skips, fb.taylor_order);
+
     // ER SDE, the reference workflow's choice. It is a single-tensor sampler, so
     // the pack is flattened to [video | audio] and handed over as one state --
     // which is precisely what the carried audio exists to make valid, since the
@@ -1098,6 +1121,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         DenoiseFn den = [&](const torch::Tensor& xin, double sigma) {
             auto v_flat = xin.narrow(1, 0, vn).reshape(vshape);
             auto a_flat = xin.narrow(1, vn, xin.size(1) - vn).reshape(ashape);
+            fb.step = step_i;
             auto [vv, va] = dit->forward(v_flat, a_flat, cond_rows, text, pack, rope,
                                          sigma, shift_v, shift_a);
             h3_probe("v_video", vv, step_i);
@@ -1129,6 +1153,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     h3_probe("sampler.x_video.init", x_v);
     h3_probe("sampler.x_audio.init", x_a);
     for (std::size_t i = 0; i + 1 < sig.size(); ++i) {
+        fb.step = static_cast<int>(i);
         auto [v_v, v_a] = dit->forward(x_v, x_a, cond_rows, text, pack, rope,
                                        sig[i], shift_v, shift_a);
         // Per step: the velocity the net returned, and the state it produced.
@@ -1191,6 +1216,10 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // Dropping this is what blew the audio out last time.
     const double a_scale = shift_v / shift_a;
     if (a_scale != 1.0) x_a = x_a / a_scale;
+    if (fb.active)
+        spdlog::info("[minimax-h3] fbcache: skipped {}/{} steps ({:.0f}% of the stack avoided)",
+                     fb.skipped, fb.total_steps,
+                     100.0 * fb.skipped / std::max(1, fb.total_steps));
     return {x_v, x_a};
 }
 

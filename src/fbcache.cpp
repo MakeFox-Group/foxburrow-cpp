@@ -29,6 +29,7 @@ bool FBCache::decide_skip(const torch::Tensor& first_now) {
     // Always track the latest block-0 residual as the next step's comparison baseline.
     b.prev_first_residual = first_now;
     b.consec_skips = skip ? (b.consec_skips + 1) : 0;
+    if (skip) ++skipped;
     return skip;
 }
 

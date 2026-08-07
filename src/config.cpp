@@ -1143,6 +1143,23 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.minimax_h3.text_encoder =
             get_or<std::string>(*s, "text_encoder", c.minimax_h3.text_encoder);
         c.minimax_h3.sage = get_or<bool>(*s, "sage", c.minimax_h3.sage);
+        c.minimax_h3.fbcache = get_or<bool>(*s, "fbcache", c.minimax_h3.fbcache);
+        c.minimax_h3.fbcache_threshold =
+            get_or<double>(*s, "fbcache_threshold", c.minimax_h3.fbcache_threshold);
+        c.minimax_h3.fbcache_warmup =
+            get_or<int>(*s, "fbcache_warmup", c.minimax_h3.fbcache_warmup);
+        c.minimax_h3.fbcache_max_consec_skips =
+            get_or<int>(*s, "fbcache_max_consec_skips", c.minimax_h3.fbcache_max_consec_skips);
+        c.minimax_h3.fbcache_taylor_order =
+            get_or<int>(*s, "fbcache_taylor_order", c.minimax_h3.fbcache_taylor_order);
+        if (c.minimax_h3.fbcache_taylor_order < 0 || c.minimax_h3.fbcache_taylor_order > 2)
+            throw std::runtime_error("minimax_h3.fbcache_taylor_order must be 0, 1, or 2");
+        if (c.minimax_h3.fbcache_threshold < 0.0)
+            throw std::runtime_error("minimax_h3.fbcache_threshold must be >= 0");
+        if (c.minimax_h3.fbcache_warmup < 0)
+            throw std::runtime_error("minimax_h3.fbcache_warmup must be >= 0");
+        if (c.minimax_h3.fbcache_max_consec_skips < 0)
+            throw std::runtime_error("minimax_h3.fbcache_max_consec_skips must be >= 0");
     }
 
     // [ltx] — LTX-2.3 (video) family tunables.

@@ -452,6 +452,11 @@ int main(int argc, char** argv) {
             rt.always_stream                = ini.defaults.always_stream;
             rt.h3_text_encoder              = ini.minimax_h3.text_encoder;
             rt.h3_sage                      = ini.minimax_h3.sage;
+            rt.h3_fbcache                   = ini.minimax_h3.fbcache;
+            rt.h3_fbcache_threshold         = ini.minimax_h3.fbcache_threshold;
+            rt.h3_fbcache_warmup            = ini.minimax_h3.fbcache_warmup;
+            rt.h3_fbcache_max_consec_skips  = ini.minimax_h3.fbcache_max_consec_skips;
+            rt.h3_fbcache_taylor_order      = ini.minimax_h3.fbcache_taylor_order;
             spdlog::info("[anima] sage={} fp8={} cfg_interval={} fbcache={} (thr={:.3f} warmup={} "
                          "maxskip={} taylor={})",
                          rt.anima.sage_enabled, rt.anima.fp8_enabled, rt.anima.cfg_interval_enabled,

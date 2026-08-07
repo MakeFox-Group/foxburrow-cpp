@@ -3,7 +3,8 @@
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/progress.hpp"   // throw_if_cancelled: per-block cancel poll
 #include "foxburrow/sage_attention.hpp"  // SageAttention2++ INT8-QK/FP8-PV self-attn
-#include "foxburrow/runtime_tuning.hpp"  // [minimax_h3] sage toggle
+#include "foxburrow/runtime_tuning.hpp"  // [minimax_h3] sage / fbcache toggles
+#include "foxburrow/fbcache.hpp"         // First-Block-Cache step skipping
 #include "foxburrow/nvfp4_native.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
@@ -996,9 +997,39 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
 
     // ---- blocks ----------------------------------------------------------
     if (!streaming()) {
-        for (auto& b : blocks_) {
-            foxburrow::throw_if_cancelled();   // ~95 ms granularity — see below
-            h = b->forward(h, t_emb, segs, rope, silu_temb);
+        // First-Block-Cache: run block 0, then use its residual to decide whether
+        // the other 49 will change enough to be worth computing. H3's shift-12
+        // ladder is extremely top-heavy, so the flat early region skips itself.
+        //
+        // RESIDENT PATH ONLY. The streamed loop below pairs every
+        // prefetch_via_loader() with exactly one wait_for_next(); jumping over
+        // blocks 1..N-1 would strand those events and desynchronise the
+        // prefetcher. Skipping there needs the queue drained block by block,
+        // which saves the compute but not the PCIe transfer -- a separate change,
+        // and not one to make blind while every live job runs RESIDENT.
+        auto* fb = foxburrow::current_fbcache();
+        const int64_t n_blocks = static_cast<int64_t>(blocks_.size());
+        if (fb && fb->active && n_blocks > 1) {
+            auto in0 = h;
+            foxburrow::throw_if_cancelled();
+            h = blocks_[0]->forward(h, t_emb, segs, rope, silu_temb);
+            auto first_residual = h - in0;
+            auto after0 = h;
+            if (fb->decide_skip(first_residual)) {
+                h = after0 + fb->cur().forecast(fb->step, fb->taylor_order);
+            } else {
+                for (int64_t i = 1; i < n_blocks; ++i) {
+                    foxburrow::throw_if_cancelled();
+                    h = blocks_[static_cast<std::size_t>(i)]
+                            ->forward(h, t_emb, segs, rope, silu_temb);
+                }
+                fb->cur().push_computed(h - after0, fb->step);
+            }
+        } else {
+            for (auto& b : blocks_) {
+                foxburrow::throw_if_cancelled();   // ~95 ms granularity — see below
+                h = b->forward(h, t_emb, segs, rope, silu_temb);
+            }
         }
     } else {
         // Block streaming. Each block's four linears land on a dedicated copy

@@ -54,6 +54,13 @@ struct RuntimeTuning {
     std::string h3_text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
     // [minimax_h3] sage — SageAttention2++ for the H3 DiT's packed self-attention.
     bool h3_sage = true;
+    // [minimax_h3] fbcache* — First-Block-Cache step skipping. Default OFF; this
+    // is the one H3 knob that trades accuracy for speed. See config.hpp.
+    bool   h3_fbcache                  = false;
+    double h3_fbcache_threshold        = 0.15;
+    int    h3_fbcache_warmup           = 4;
+    int    h3_fbcache_max_consec_skips = 2;
+    int    h3_fbcache_taylor_order     = 1;
     std::set<std::string> always_stream;
     bool stream_always(const std::string& label) const {
         return always_stream.count(label) != 0;

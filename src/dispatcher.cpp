@@ -2151,6 +2151,16 @@ const char* family_defining_stage(const std::string& cap) {
 }
 }  // namespace
 
+bool Dispatcher::capability_enabled_anywhere(const std::string& cap) const {
+    if (cap.empty()) return false;
+    for (const auto& w : workers_) {
+        if (w->health.load(std::memory_order_relaxed) == Worker::Health::Quarantined) continue;
+        std::shared_lock lk(w->gpu_mu);
+        if (w->gpu.capabilities_derived.count(cap)) return true;
+    }
+    return false;
+}
+
 std::size_t Dispatcher::max_concurrent_for_capability(const std::string& cap) const {
     if (cap.empty()) return 0;
     std::size_t n = 0;

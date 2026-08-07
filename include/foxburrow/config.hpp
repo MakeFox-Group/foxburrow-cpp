@@ -257,6 +257,11 @@ struct DefaultsConfig {
     // with the config above four bgremove jobs may run in parallel. Absence
     // means "no opinion", never "one".
     //
+    // ONE EXCEPTION, applied in eff_max_parallel(): h3 defaults to 1. Its
+    // working set is too large for two concurrent jobs on any card in the fleet,
+    // so leaving it uncapped by omission is a misconfiguration rather than a
+    // choice. An explicit h3:N still wins.
+    //
     // Keys are family names as they appear in a job: sdxl, anima, ltx, wan,
     // zimage, flux2 — plus the standalone kinds upscale, bgremove, vlm, tag.
     std::map<std::string, int> max_parallel;
@@ -733,6 +738,23 @@ bool gpu_has_capability(const GpuConfig& g, const std::string& cap);
 // pointer to a static set populated lazily on first call.
 const std::set<std::string>& known_capabilities();
 
+// The capabilities whose LANE totals/caps are published in status and the WS
+// handshake. A SUBSET of known_capabilities(): it deliberately omits "tag" /
+// "tags", which run on their own direct path rather than a per-family lane, and
+// whose presence in the slots map would make SupportsLane("tag") newly true on
+// every burrow.
+//
+// It exists so a new family is added ONCE. This list was copy-pasted at five
+// sites in http_server.cpp, and a family missing from any one of them publishes
+// no lane there — which the bot reads as "this burrow cannot run it" and routes
+// around, with no error anywhere.
+const std::set<std::string>& slot_capabilities();
+
+// Subset of slot_capabilities() that must NOT be published unless some card
+// really has it enabled (which, for h3, also means its weights are installed —
+// finalize_gpu_model_gates erases the capability otherwise). See the definition.
+const std::set<std::string>& conditional_capabilities();
+
 // ── main-lane membership — the SINGLE SOURCE for every capacity/ceiling gate ──
 // A generate family that occupies the main GPU lane. Every capacity predicate MUST
 // derive from this set: a family missing from a gate contributes 0 to that ceiling,
@@ -792,11 +814,21 @@ inline bool eff_ltx_tiled_decode(const GpuConfig& g, const DefaultsConfig& d) {
     return g.ltx_tiled_decode.value_or(d.ltx_tiled_decode);
 }
 // MERGE, not replace: [defaults] supplies the fleet-wide caps and the card adds
-// or overrides individual types. A type absent from BOTH is uncapped and simply
-// inherits parallel_stages.
+// or overrides individual types. A type absent from ALL THREE layers is uncapped
+// and simply inherits parallel_stages.
+//
+// H3 DEFAULTS TO 1, IN CODE, rather than relying on every burrow's INI carrying
+// an h3:1 line. A resident H3 working set is DiT 11.9 + text-encoder window 4.2
+// + video VAE 5.2 + audio VAE 0.6 = ~21.9 GiB, against a single lane's ~3.6 GiB
+// of denoise activations and a VAE decode that peaks higher still. Two concurrent
+// jobs do not fit on any card in the fleet, so "no opinion" is the wrong default
+// for this engine specifically — an operator who omits the line gets four lanes
+// of thrash, not a working burrow. Still overridable: an explicit h3:N in
+// [defaults] or the card's own section wins.
 inline std::map<std::string, int>
 eff_max_parallel(const GpuConfig& g, const DefaultsConfig& d) {
-    std::map<std::string, int> out = d.max_parallel;
+    std::map<std::string, int> out = { {"h3", 1} };
+    for (const auto& [k, v] : d.max_parallel) out[k] = v;
     for (const auto& [k, v] : g.max_parallel) out[k] = v;
     return out;
 }

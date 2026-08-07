@@ -433,7 +433,7 @@ void ModelCache::init(const CachesConfig& cfg) {
     //
     // Refuse at parse rather than silently mis-accounting. Nothing on this fleet
     // splits them today; this makes it impossible to start a burrow that would.
-    for (const auto& fam : {"sdxl", "sd15", "zimage", "flux2", "anima", "wan", "ltx"}) {
+    for (const auto& fam : {"sdxl", "sd15", "zimage", "flux2", "anima", "wan", "ltx", "h3"}) {
         const std::string base = fam;
         const std::string bake = base + "-bakes";
         auto b = mc->by_type_.find(base);

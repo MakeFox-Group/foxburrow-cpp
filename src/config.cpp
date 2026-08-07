@@ -446,6 +446,37 @@ const std::set<std::string>& known_capabilities() {
     return caps;
 }
 
+// Capabilities that are published ONLY when a card actually has them, rather
+// than always appearing with a zero lane.
+//
+// The established convention is to publish every family unconditionally: an LTX
+// burrow still emits `sdxl: total=0`, and the bot reads total=0 as "cannot".
+// That is fine for the families every burrow could in principle run, and
+// changing it now would alter what four live families advertise.
+//
+// H3 is different and is deliberately handled differently: it is the ONE engine
+// whose weights are on a single box, so a zero-lane h3 entry on every other
+// burrow is not a harmless "not right now" — it is a standing claim about an
+// engine that box has no files for, published to a bot that is choosing between
+// two engines.
+const std::set<std::string>& conditional_capabilities() {
+    static const std::set<std::string> caps = { "h3" };
+    return caps;
+}
+
+const std::set<std::string>& slot_capabilities() {
+    static const std::set<std::string> caps = {
+        "sdxl", "sdxl_hires",
+        "sd15", "sd15_hires",
+        "zimage", "zimage_hires",
+        "flux2", "flux2_hires",
+        "anima", "anima_hires",
+        "wan", "ltx", "h3",
+        "upscale", "bgremove", "vlm",
+    };
+    return caps;
+}
+
 const std::set<std::string>& main_lane_generate_families() {
     // Keep in sync with the hires-cleanup family list in finalize_gpu_capabilities.
     static const std::set<std::string> fams = {
@@ -483,6 +514,31 @@ void finalize_gpu_model_gates(
     // sources should not drop half its members.
     for (const auto& [name, members] : extra_groups) {
         groups[name].insert(members.begin(), members.end());
+    }
+
+    // DO NOT ADVERTISE AN ENGINE WHOSE WEIGHTS ARE NOT INSTALLED.
+    //
+    // capabilities_derived is built from OPS alone, which is right for families
+    // that share an op-set — but it means any burrow able to run the LTX leaf set
+    // plus vae_encode advertises "h3" whether or not it has a single H3 file. The
+    // bot then routes an H3 job there on the strength of the capability, and the
+    // claim fails with model_not_ready after the job has already been queued,
+    // charged and shown to the user.
+    //
+    // That is not hypothetical: every LTX burrow in the fleet satisfies the H3
+    // op-set, and only one of them has the 34 GiB of H3 weights.
+    //
+    // Scoped to h3 DELIBERATELY. The same argument applies to ltx and wan, but
+    // retro-fitting it to them is a behavioural change to families that are
+    // serving traffic right now, and it belongs in its own change with its own
+    // verification rather than riding along with a new engine.
+    if (g.capabilities_derived.count("h3")
+        && registry.list_checkpoints_of_kind(ModelKind::H3DiT).empty()) {
+        g.capabilities_derived.erase("h3");
+        if (warn) {
+            spdlog::info("gpu '{}': not advertising 'h3' — the op-set allows it but "
+                         "no MiniMax-H3 DiT is installed ([dirs] h3)", g.name);
+        }
     }
     // Expansion is destructive, so it must always run against the ORIGINAL
     // tokens. Capture them once; every later refresh re-expands from the

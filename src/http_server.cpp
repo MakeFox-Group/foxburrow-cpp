@@ -280,11 +280,9 @@ nlohmann::json build_slots_json(foxburrow::Dispatcher& dispatcher) {
                                dispatcher.lane_overprovision_budget("main_lane", false),
                                dispatcher.lane_queued("main_lane"));
     // Same cap set as max_concurrent_caps/total_caps in status_snapshot_json.
-    for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
-                            "zimage", "zimage_hires",
-                            "flux2", "flux2_hires",
-                            "anima", "anima_hires", "wan", "ltx", "upscale",
-                            "bgremove", "vlm"}) {
+    for (const auto& cap : foxburrow::slot_capabilities()) {
+        if (foxburrow::conditional_capabilities().count(cap)
+            && !dispatcher.capability_enabled_anywhere(cap)) continue;
         auto e = entry(cap, dispatcher.total_for_capability(cap),
                        dispatcher.max_concurrent_for_capability(cap),
                        dispatcher.lane_overprovision_budget(cap, true),
@@ -1093,12 +1091,10 @@ void ws_push_inventory(WSSession& session, Dispatcher& dispatcher) {
     // main_lane — e.g. sdxl_hires=1 means at most one hires job can
     // be in flight no matter how many main_lane slots are free,
     // because only one card is big enough to do the hires denoise.
-    for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
-                            "zimage", "zimage_hires",
-                            "flux2", "flux2_hires",
-                            "anima", "anima_hires", "wan", "ltx", "upscale",
-                            "bgremove", "vlm"})
+    for (const auto& cap : foxburrow::slot_capabilities())
     {
+        if (foxburrow::conditional_capabilities().count(cap)
+            && !dispatcher.capability_enabled_anywhere(cap)) continue;
         mc[cap] = dispatcher.max_concurrent_for_capability(cap);
     }
     head["max_concurrent"] = std::move(mc);
@@ -2000,11 +1996,9 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
     // one card has the cap, even if main_lane still has a free slot).
     nlohmann::json cap_caps;
     nlohmann::json cap_totals;
-    for (const auto& cap : {"sdxl", "sdxl_hires", "sd15", "sd15_hires",
-                            "zimage", "zimage_hires",
-                            "flux2", "flux2_hires",
-                            "anima", "anima_hires", "wan", "ltx", "upscale",
-                            "bgremove", "vlm"}) {
+    for (const auto& cap : foxburrow::slot_capabilities()) {
+        if (foxburrow::conditional_capabilities().count(cap)
+            && !dispatcher.capability_enabled_anywhere(cap)) continue;
         cap_caps[cap]   = dispatcher.max_concurrent_for_capability(cap);
         cap_totals[cap] = dispatcher.total_for_capability(cap);
     }
@@ -2489,6 +2483,7 @@ const char* model_kind_wire(ModelKind k) {
         case ModelKind::AnimaDiT:       return "anima";
         case ModelKind::WanDiT:         return "wan";
         case ModelKind::LtxDiT:         return "ltx";
+        case ModelKind::H3DiT:          return "h3";
         case ModelKind::LoRA:           return "lora";
         default:                        return "unknown";
     }
@@ -3744,13 +3739,9 @@ void handle_one_request(
                         }
                         mc["main_lane"]  = dispatcher.max_concurrent_main_lane();
                         tot["main_lane"] = dispatcher.total_main_lane();
-                        for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
-                                                "sd15_hires", "zimage",
-                                                "zimage_hires",
-                                                "flux2", "flux2_hires",
-                                                "anima", "anima_hires", "wan", "ltx",
-                                                "upscale",
-                                                "bgremove", "vlm"}) {
+                        for (const auto& cap : foxburrow::slot_capabilities()) {
+        if (foxburrow::conditional_capabilities().count(cap)
+            && !dispatcher.capability_enabled_anywhere(cap)) continue;
                             mc[cap]  = dispatcher.max_concurrent_for_capability(cap);
                             tot[cap] = dispatcher.total_for_capability(cap);
                         }
@@ -5123,12 +5114,9 @@ void handle_one_request(
                 // sub-cap like sdxl_hires with fewer slots than
                 // main_lane gets its own admission gate.
                 nlohmann::json cap_caps;
-                for (const auto& cap : {"sdxl", "sdxl_hires", "sd15",
-                                        "sd15_hires", "zimage",
-                                        "zimage_hires",
-                                        "flux2", "flux2_hires",
-                                        "anima", "anima_hires", "wan", "ltx", "upscale",
-                                        "bgremove", "vlm"}) {
+                for (const auto& cap : foxburrow::slot_capabilities()) {
+        if (foxburrow::conditional_capabilities().count(cap)
+            && !dispatcher.capability_enabled_anywhere(cap)) continue;
                     cap_caps[cap] = dispatcher.max_concurrent_for_capability(cap);
                 }
                 out["max_concurrent_caps"] = std::move(cap_caps);

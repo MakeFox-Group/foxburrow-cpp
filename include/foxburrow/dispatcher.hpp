@@ -563,6 +563,17 @@ public:
     // first one frees the sdxl_hires-capable worker.
     std::size_t max_concurrent_for_capability(const std::string& cap) const;
 
+    // Is this capability enabled on ANY card of this burrow, ignoring whether
+    // that card is busy right now?
+    //
+    // The counting accessors above answer "how much capacity is available this
+    // instant", which is 0 for a perfectly capable card that happens to be
+    // mid-job. That is the wrong question for deciding whether to ADVERTISE a
+    // capability at all: a burrow that publishes no h3 lane while its only H3
+    // card is busy would read to the bot as a burrow that cannot run H3, and
+    // every queued H3 job would be re-classified as structurally unplaceable.
+    [[nodiscard]] bool capability_enabled_anywhere(const std::string& cap) const;
+
     // (unet_resident_anywhere was removed with the push-model admission gate that
     // was its only caller — see the note in dispatcher.cpp.)
 

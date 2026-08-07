@@ -488,6 +488,20 @@ struct MinimaxH3Config_ {
     // noise), and audio rides in the same packed stream -- ~2*audio_t rows
     // against ~42k video tokens -- so it gets essentially no vote in a skip
     // decision made on residual norm. Turn it on deliberately and look at a clip.
+    // [minimax_h3] stream_text_encoder — stream the 50 decoder layers instead of
+    // landing all ~15.5 GiB at once.
+    //
+    // The win is NOT the encoder's own stage. That is transfer-bound either way
+    // (15.5 GiB at ~4.0 GB/s over this box's Gen3 x16), and streaming only hides
+    // the ~0.64 s of actual encode behind the copy. The win is what the smaller
+    // footprint STOPS: load_text() currently has to unload_dit() + unload_vvae()
+    // to make room, so every job pays LOAD_DIT (~3.4 s) and LOAD_VAE (~1.3 s)
+    // again afterwards. Streamed, the DiT and VAEs stay resident across jobs --
+    // 11.9 + 5.2 GiB of weights plus ~8 GiB of denoise activations sits inside a
+    // 31 GiB card with room to spare.
+    bool   stream_text_encoder      = false;
+    int    text_prefetch_depth      = 2;
+
     bool   fbcache                  = false;
     double fbcache_threshold        = 0.15;
     int    fbcache_warmup           = 4;

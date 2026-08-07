@@ -316,10 +316,18 @@ std::filesystem::path h3_tokenizer_path() {
 }
 
 std::size_t h3_text_resident_bytes(torch::Device /*device*/) {
-    // The 50 decoder layers STREAM, so what stays resident is the embedding
-    // table (int8 + scales), the vision tower, and the prefetch window — not the
-    // 15.7 GiB file. Declaring the file size here would make every H3 DAG
-    // cold_infeasible on the cards that can actually run it.
+    // What the encoder actually occupies, which depends on how it was loaded.
+    //
+    // RESIDENT: the whole ~15.5 GiB file lands at once. kH3TextResidentBytes is
+    // that figure, and reserving anything smaller is what previously let the
+    // registry report 30.5 GiB free on a card the driver said had 226 MiB.
+    //
+    // STREAMED: the 50 decoder layers arrive a few at a time, so what stays is
+    // the embedding table (int8 + scales), the vision tower and the prefetch
+    // window. Reserving the file size in that mode would evict the DiT and VAEs
+    // for space nothing ever occupies -- which is the entire point of streaming.
+    if (runtime_tuning().h3_stream_text_encoder)
+        return vram_coeff::kH3TextStreamedResidentBytes;
     return vram_coeff::kH3TextResidentBytes;
 }
 
@@ -438,16 +446,27 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
         unload_text();
     }
     if (!text_) {
-        unload_dit(); unload_vvae();
+        // Only the RESIDENT encoder needs the card cleared for it. Streamed, it
+        // never holds more than the prefetch window, so evicting the DiT and
+        // video VAE here would just force both to be reloaded a few seconds
+        // later -- which is the ~4.7 s per job this mode exists to remove.
+        const bool stream_te = runtime_tuning().h3_stream_text_encoder;
+        const int  te_depth  = runtime_tuning().h3_text_prefetch_depth;
+        if (!stream_te) { unload_dit(); unload_vvae(); }
         h3_ensure_vram(device_, h3_text_resident_bytes(device_), {}, "text_encode");
         auto loaded = h3_text_cache().get(
             payload, device_, dtype_, "h3_text", "H3-Qwen3VL",
             /*evict_priority=*/0.4, tf,
-            [tf](MinimaxH3TextEncoder& m, torch::Device dev, c10::ScalarType dt,
-                 const std::shared_ptr<const Weights>&) {
+            [tf, stream_te, te_depth](MinimaxH3TextEncoder& m, torch::Device dev,
+                                      c10::ScalarType dt,
+                                      const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_TEXT_ENCODER, "H3-Qwen3VL");
                 m = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(*tf));
-                m->load(*tf, dev, dt);
+                // `tf` is captured here and the store pins the loader (and with
+                // it this shared_ptr) for the life of the entry -- which is what
+                // a streamed encoder needs, since it reads the file on EVERY
+                // forward. See ComponentModel::refresh_loader.
+                m->load(*tf, dev, dt, stream_te, te_depth);
             },
             /*family=*/"h3", /*min_bytes=*/nullptr);
         text_ = loaded.model;
@@ -475,9 +494,15 @@ void MinimaxH3Pipeline::unload_text() {
     //
     // Handle first, then the store — drop() rechecks the refcount under the
     // registry lock and DECLINES while any holder remains.
+    // ...unless it STREAMS, in which case none of the above applies: the layers
+    // were never resident, so the warm copy is the embedding table and vision
+    // tower rather than 16 GiB, and dropping it just makes the next job rebuild
+    // what it could have kept. Release the handle only, like every other
+    // component here.
     const bool had = static_cast<bool>(text_);
     text_token_ = ledger::kInvalidToken;
     text_ = MinimaxH3TextEncoder{nullptr};
+    if (runtime_tuning().h3_stream_text_encoder) return;
     if (text_payload_ != ComponentPayloadHash{})
         h3_text_cache().drop(text_payload_, device_, dtype_);
 

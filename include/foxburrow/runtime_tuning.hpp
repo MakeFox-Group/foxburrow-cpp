@@ -56,6 +56,10 @@ struct RuntimeTuning {
     bool h3_sage = true;
     // [minimax_h3] fbcache* — First-Block-Cache step skipping. Default OFF; this
     // is the one H3 knob that trades accuracy for speed. See config.hpp.
+    // [minimax_h3] stream_text_encoder — stream the 50 decoder layers so the DiT
+    // and VAEs no longer have to be evicted to make room. See config.hpp.
+    bool   h3_stream_text_encoder      = false;
+    int    h3_text_prefetch_depth      = 2;
     bool   h3_fbcache                  = false;
     double h3_fbcache_threshold        = 0.15;
     int    h3_fbcache_warmup           = 4;

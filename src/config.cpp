@@ -1143,6 +1143,12 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.minimax_h3.text_encoder =
             get_or<std::string>(*s, "text_encoder", c.minimax_h3.text_encoder);
         c.minimax_h3.sage = get_or<bool>(*s, "sage", c.minimax_h3.sage);
+        c.minimax_h3.stream_text_encoder =
+            get_or<bool>(*s, "stream_text_encoder", c.minimax_h3.stream_text_encoder);
+        c.minimax_h3.text_prefetch_depth =
+            get_or<int>(*s, "text_prefetch_depth", c.minimax_h3.text_prefetch_depth);
+        if (c.minimax_h3.text_prefetch_depth < 1)
+            throw std::runtime_error("minimax_h3.text_prefetch_depth must be >= 1");
         c.minimax_h3.fbcache = get_or<bool>(*s, "fbcache", c.minimax_h3.fbcache);
         c.minimax_h3.fbcache_threshold =
             get_or<double>(*s, "fbcache_threshold", c.minimax_h3.fbcache_threshold);

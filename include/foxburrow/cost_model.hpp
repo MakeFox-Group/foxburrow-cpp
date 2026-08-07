@@ -232,6 +232,14 @@ inline constexpr std::size_t kLtxTaeBytes         = 1440ull * 1024 * 1024;   // 
 // A component's declared cost is what the ledger evicts against; it is not
 // documentation.
 inline constexpr std::size_t kH3TextResidentBytes = 16000ull * 1024 * 1024;
+// The same encoder loaded STREAMING. The 50 decoder layers (~14 GiB packed) are
+// no longer resident; what remains is the int8 embedding table and its scales,
+// the vision tower, and the BlockPrefetcher's window of a few layers. Sized
+// generously against the ~1.7 GiB of non-layer weights plus a 3-deep window at
+// ~285 MiB per layer, because the failure mode of UNDER-declaring here is the
+// one documented above: the ledger declines to evict, and the DiT lands on a
+// card that has no room for it.
+inline constexpr std::size_t kH3TextStreamedResidentBytes = 4000ull * 1024 * 1024;
 // Sampler activations at the reference 1344x768x124 shape. The pack is one
 // sequence of ~text + 2*audio_t + video_tokens rows at 5376 wide, and attention
 // over it is what dominates — not the weights.

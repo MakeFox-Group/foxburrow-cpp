@@ -159,8 +159,45 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         // path bakes LoRAs into `weight` and leaves this empty).
         if (!loras.empty()) {
             for (const auto& l : loras) {
+                // FUSED PATH: accumulate straight into `out` with one GEMM.
+                //
+                // The general path below builds a full [tokens, out_features]
+                // delta, scales it, then adds it -- three passes over a tensor
+                // the size of the layer's whole output. On H3's mlp.fc1 at a
+                // packed 22600-token sequence that is a 1.3 GiB temporary read
+                // and written three times, per module, per block, per step.
+                //
+                // addmm_ computes out = 1*out + scale*(xA @ B^T) inside cuBLAS,
+                // so the delta never exists: no allocation, no extra traffic,
+                // and the scale rides the GEMM's alpha instead of a separate
+                // elementwise pass.
+                //
+                // Conditions are exactly what makes the rewrite safe: full-width
+                // (a sliced destination is strided, and addmm_ wants its output
+                // contiguous), 2-D-viewable, and dtypes already matching.
+                const int64_t nout = out.size(-1);
+                bool fused = false;
+                if (l.row_size == 0 && l.A.defined() && l.B.defined()
+                    && !l.D.defined()
+                    && out.is_contiguous() && input.is_contiguous()
+                    && l.A.scalar_type() == input.scalar_type()
+                    && l.B.scalar_type() == out.scalar_type()) {
+                    auto out2 = out.view({-1, nout});
+                    auto in2  = input.reshape({-1, input.size(-1)});
+                    auto xa   = at::mm(in2, l.A.transpose(0, 1));        // [M, r]
+                    out2.addmm_(xa, l.B.transpose(0, 1), /*beta=*/1.0,
+                                /*alpha=*/static_cast<double>(l.scale));
+                    fused = true;
+                }
+
+                // `fused` and not `continue`: a record may carry BOTH a low-rank
+                // pair and a bias_delta, and the bias still has to be applied
+                // below. Skipping the whole iteration would drop it; falling
+                // through without this flag would add the low-rank delta twice.
                 torch::Tensor delta;
-                if (l.A.defined() && l.B.defined()) {
+                if (fused) {
+                    // already accumulated into `out`
+                } else if (l.A.defined() && l.B.defined()) {
                     // Low-rank: delta = (x @ A.T) @ B.T ⇒ (..., row_size)
                     delta = at::matmul(at::matmul(input, l.A.transpose(0, 1)),
                                        l.B.transpose(0, 1));
@@ -169,13 +206,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     delta = at::matmul(input, l.D.transpose(0, 1));
                 }
                 if (delta.defined()) {
-                    if (l.scale != 1.0f) delta.mul_(l.scale);
                     if (delta.scalar_type() != out.scalar_type())
                         delta = delta.to(out.scalar_type());
+                    // Scale rides add_'s alpha rather than a separate mul_ pass:
+                    // one fewer full read+write of a layer-sized tensor.
                     if (l.row_size > 0)
-                        out.slice(-1, l.row_offset, l.row_offset + l.row_size).add_(delta);
+                        out.slice(-1, l.row_offset, l.row_offset + l.row_size)
+                           .add_(delta, l.scale);
                     else
-                        out.add_(delta);
+                        out.add_(delta, l.scale);
                 }
                 // Additive bias delta (broadcast over the leading dims).
                 if (l.bias_delta.defined()) {

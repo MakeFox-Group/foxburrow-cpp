@@ -136,6 +136,33 @@ void h3_ensure_vram(torch::Device dev, std::size_t need,
             + std::to_string(card.available_bytes() >> 20) + " MiB available");
 }
 
+
+// One-line tensor fingerprint. Enough to localise a corruption to a stage and a
+// step without another round trip: rms says whether magnitudes drifted, absmax
+// says whether something blew up, and non-finite catches a NaN the moment it
+// appears rather than after the VAE has smeared it across every frame.
+//
+// ALWAYS ON. This costs four reductions on tensors the GPU has already produced
+// -- immeasurable against a 50-block forward -- and the failure it exists to
+// catch is silent, intermittent, and expensive to reproduce.
+void h3_probe(const char* what, const torch::Tensor& t, int step = -1) {
+    if (!t.defined() || t.numel() == 0) {
+        spdlog::info("[h3-probe] {}{}: UNDEFINED/EMPTY", what,
+                     step >= 0 ? " step " + std::to_string(step) : "");
+        return;
+    }
+    auto f = t.detach().to(torch::kFloat32);
+    const double rms  = f.pow(2).mean().item<double>();
+    const double amax = f.abs().max().item<double>();
+    const int64_t bad = (~torch::isfinite(f)).sum().item<int64_t>();
+    std::string shape;
+    for (auto d : t.sizes()) { if (!shape.empty()) shape += ","; shape += std::to_string(d); }
+    spdlog::info("[h3-probe] {}{}: shape=[{}] rms={:.5f} absmax={:.4f} mean={:+.5f}{}",
+                 what, step >= 0 ? " step " + std::to_string(step) : "",
+                 shape, std::sqrt(rms), amax, f.mean().item<double>(),
+                 bad ? ("  ** " + std::to_string(bad) + " NON-FINITE **") : std::string());
+}
+
 // The reference's ModelSamplingDiscreteFlow ladder: t descends linearly from 1
 // to 0 and each sigma is that t under the video shift. sigma_0 is exactly 1 (the
 // shift cancels there), which is what makes pure noise the correct initial state.
@@ -742,9 +769,18 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     // over the video/audio pair as a single nested tensor.
     torch::Tensor old_den_v, old_den_a;
     double old_sigma_down = 0.0;
+    h3_probe("sampler.text_states", text);
+    h3_probe("sampler.cond_rows", cond_rows);
+    h3_probe("sampler.x_video.init", x_v);
+    h3_probe("sampler.x_audio.init", x_a);
     for (std::size_t i = 0; i + 1 < sig.size(); ++i) {
         auto [v_v, v_a] = dit->forward(x_v, x_a, cond_rows, text, pack, rope,
                                        sig[i], shift_v, shift_a);
+        // Per step: the velocity the net returned, and the state it produced.
+        // A LoRA that is mis-scaled shows here as a velocity rms that climbs
+        // step over step while the base run's stays flat.
+        h3_probe("v_video", v_v, static_cast<int>(i));
+        h3_probe("v_audio", v_a, static_cast<int>(i));
         const double s_i  = sig[i];
         const double s_dn = sig[i + 1];          // eta = 0 => sigma_down == sigma_next
         // The sampler works in DENOISED space; for CONST flow-matching the model
@@ -783,6 +819,8 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
         old_den_v = den_v;
         old_den_a = den_a;
         old_sigma_down = s_dn;
+        h3_probe("x_video", x_v, static_cast<int>(i));
+        h3_probe("x_audio", x_a, static_cast<int>(i));
         report_step(static_cast<int>(i) + 1, static_cast<int>(sig.size()) - 1);
     }
 
@@ -803,6 +841,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
 torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
                                                   const Geometry& geo,
                                                   const torch::Tensor& latent) {
+    h3_probe("vae_decode.latent_in", latent);
     torch::NoGradGuard ng;
     set_stage_model(h3_video_vae_path().filename().string());
     const std::size_t act = static_cast<std::size_t>(geo.width) *
@@ -824,6 +863,7 @@ torch::Tensor MinimaxH3Pipeline::stage_vae_decode(const GenerateParams&,
 torch::Tensor MinimaxH3Pipeline::stage_audio_decode(const GenerateParams&,
                                                     const Geometry&,
                                                     const torch::Tensor& latent) {
+    h3_probe("audio_decode.latent_in", latent);
     torch::NoGradGuard ng;
     set_stage_model(h3_audio_vae_path().filename().string());
     auto& vae = load_avae();

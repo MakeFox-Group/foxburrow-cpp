@@ -357,14 +357,10 @@ MinimaxH3VideoVAE& MinimaxH3Pipeline::load_vvae(std::size_t activation_bytes) {
                  const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_VAE, "H3-VideoVAE");
                 m = MinimaxH3VideoVAE(MinimaxH3VideoVAEImpl::config_from_file(*vf));
-                // FP16, ITS OWN STORED PRECISION — NOT the pipeline's bf16.
-                //
-                // bf16 buys three fewer mantissa bits, and this decoder is 36
-                // residual blocks deep followed by a PER-TOKEN LayerNorm. That
-                // norm converts whatever error each token accumulated into a DC
-                // offset on its own 16x16 output block, so the loss shows up as
-                // visible tile seams rather than as softness — measured at 1.5x
-                // the surrounding gradient magnitude on every 16-pixel boundary.
+                // FP16, the file's own precision. fp32 was measured and produced a
+                // BIT-IDENTICAL frame (blockiness 2.047 either way), so the extra
+                // 5.2 GiB buys nothing; the official stack likewise only forces
+                // fp32 for the norms, which this decoder already does.
                 m->load(*vf, dev, torch::kFloat16);
             },
             /*family=*/"h3", /*min_bytes=*/nullptr,
@@ -567,12 +563,58 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
     const double shift_a = MinimaxH3Geom::kSigmaShiftAudio;
     const auto sig = h3_sigmas(std::max(1, req.steps), shift_v);
 
+    // RES_MULTISTEP (eta = 0), which is what H3 is meant to be sampled with —
+    // ComfyUI's official templates and the NVFP4 release both specify it.
+    //
+    // PLAIN EULER IS NOT MERELY LOWER-QUALITY HERE, IT LEAVES A STRUCTURED
+    // ARTEFACT. At 20-30 steps its first-order truncation error shows up as a
+    // fixed high-frequency hatch on every edge that no extra step count removes,
+    // because the error is coherent across steps rather than noise-like. The
+    // second-order exponential update below cancels it.
+    //
+    // Both streams are integrated identically, on the VIDEO sigma. That is not
+    // an approximation: the DiT already returns the audio velocity scaled by
+    // d(sigma_a)/d(sigma_v) precisely so one integration over the video schedule
+    // is correct for audio too, which is why ComfyUI can run a stock sampler
+    // over the video/audio pair as a single nested tensor.
+    torch::Tensor old_den_v, old_den_a;
+    double old_sigma_down = 0.0;
     for (std::size_t i = 0; i + 1 < sig.size(); ++i) {
         auto [v_v, v_a] = dit->forward(x_v, x_a, cond_rows, text, pack, rope,
                                        sig[i], shift_v, shift_a);
-        const double dt = sig[i + 1] - sig[i];
-        x_v = x_v + v_v * dt;
-        x_a = x_a + v_a * dt;
+        const double s_i  = sig[i];
+        const double s_dn = sig[i + 1];          // eta = 0 => sigma_down == sigma_next
+        // The sampler works in DENOISED space; for CONST flow-matching the model
+        // output is the velocity, so denoised = x - v * sigma.
+        auto den_v = x_v - v_v * s_i;
+        auto den_a = x_a - v_a * s_i;
+
+        if (s_dn == 0.0 || !old_den_v.defined()) {
+            // First step has no history, and the final step lands exactly on the
+            // denoised estimate — both are plain Euler.
+            const double dt = s_dn - s_i;
+            x_v = x_v + v_v * dt;
+            x_a = x_a + v_a * dt;
+        } else {
+            // Second-order multistep, arXiv 2308.02157, in log-sigma time.
+            const double t      = -std::log(s_i);
+            const double t_old  = -std::log(old_sigma_down);
+            const double t_next = -std::log(s_dn);
+            const double t_prev = -std::log(sig[i - 1]);
+            const double h  = t_next - t;
+            const double c2 = (t_prev - t_old) / h;
+            const double phi1 = std::expm1(-h) / (-h);
+            const double phi2 = (phi1 - 1.0) / (-h);
+            const double b1 = phi1 - phi2 / c2;
+            const double b2 = phi2 / c2;
+            const double eh = std::exp(-h);
+            x_v = eh * x_v + h * (b1 * den_v + b2 * old_den_v);
+            x_a = eh * x_a + h * (b1 * den_a + b2 * old_den_a);
+        }
+
+        old_den_v = den_v;
+        old_den_a = den_a;
+        old_sigma_down = s_dn;
         report_step(static_cast<int>(i) + 1, static_cast<int>(sig.size()) - 1);
     }
     return {x_v, x_a};

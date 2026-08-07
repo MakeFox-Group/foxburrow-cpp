@@ -457,7 +457,7 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode(const torch::Tensor& z_in) {
 
     torch::Tensor dec;
     if (z.size(2) == 1) {
-        dec = decode_chunk(z).narrow(2, -1, 1);
+        dec = decode_tiles(z).narrow(2, -1, 1);
     } else {
         dec = decode_temporal(z);
     }
@@ -525,6 +525,88 @@ int64_t MinimaxH3VideoVAEImpl::temporal_frame_plan(int64_t z_len, int64_t num_ch
     return total + final_overlap - temporal_pad_frames(z_len, pad_tokens);
 }
 
+static torch::Tensor h3_blend(const torch::Tensor&, const torch::Tensor&, int64_t, int64_t);
+
+MinimaxH3VideoVAEImpl::TileSplit
+MinimaxH3VideoVAEImpl::split_tiles(int64_t input_len) const {
+    TileSplit s;
+    const int64_t ts = cfg_.tile_size;
+    if (ts >= input_len) {
+        s.start = {0};
+        s.len   = {input_len};
+        return s;                       // single tile, no overlaps
+    }
+    int64_t N = (input_len + ts - 1) / ts;
+    std::vector<int64_t> ov;
+    for (;;) {
+        ov.assign(static_cast<std::size_t>(N - 1), cfg_.tile_overlap_min);
+        int64_t sum = 0;
+        for (int64_t o : ov) sum += o;
+        const int64_t remaining = ts * N - sum - input_len;
+        if (remaining < 0) { ++N; continue; }
+        // Spread the slack over the seams in whole latent cells, so every tile
+        // boundary still lands on a cell edge.
+        const int64_t units = remaining / cfg_.vae_ratio;
+        for (int64_t i = 0; i < units; ++i)
+            ov[static_cast<std::size_t>(i % (N - 1))] += cfg_.vae_ratio;
+        break;
+    }
+    s.start.push_back(0);
+    for (int64_t i = 0; i < N - 1; ++i)
+        s.start.push_back(s.start.back() + ts - ov[static_cast<std::size_t>(i)]);
+    s.len.assign(static_cast<std::size_t>(N), ts);
+    s.overlap = std::move(ov);
+    return s;
+}
+
+torch::Tensor MinimaxH3VideoVAEImpl::decode_tiles(const torch::Tensor& z) {
+    torch::NoGradGuard ng;
+    const int64_t R = cfg_.vae_ratio;
+    const int64_t height = z.size(3) * R, width = z.size(4) * R;
+    const auto ys = split_tiles(height);
+    const auto xs = split_tiles(width);
+    if (ys.start.size() == 1 && xs.start.size() == 1) return decode_chunk(z);
+
+    torch::Tensor canvas;
+    std::vector<torch::Tensor> row_tails, new_tails;
+    int64_t out_y = 0;
+    for (std::size_t i = 0; i < ys.start.size(); ++i) {
+        const int64_t zi = ys.start[i] / R, zl = ys.len[i] / R;
+        new_tails.clear();
+        torch::Tensor left_tail;
+        int64_t out_x = 0;
+        torch::Tensor tile;
+        for (std::size_t j = 0; j < xs.start.size(); ++j) {
+            const int64_t zj = xs.start[j] / R, zw = xs.len[j] / R;
+            tile = decode_chunk(z.narrow(3, zi, zl).narrow(4, zj, zw));
+            // Stash the tails BEFORE blending trims them — they are what the
+            // next row/column blends against.
+            if (i + 1 < ys.start.size())
+                new_tails.push_back(tile.narrow(3, tile.size(3) - ys.overlap[i],
+                                                ys.overlap[i]).clone());
+            torch::Tensor next_left;
+            if (j + 1 < xs.start.size())
+                next_left = tile.narrow(4, tile.size(4) - xs.overlap[j], xs.overlap[j]).clone();
+            if (i > 0) tile = h3_blend(row_tails[j], tile, ys.overlap[i - 1], 3);
+            if (j > 0) tile = h3_blend(left_tail, tile, xs.overlap[j - 1], 4);
+            left_tail = next_left;
+            if (i + 1 < ys.start.size()) tile = tile.narrow(3, 0, tile.size(3) - ys.overlap[i]);
+            if (j + 1 < xs.start.size()) tile = tile.narrow(4, 0, tile.size(4) - xs.overlap[j]);
+            if (!canvas.defined()) {
+                auto shape = tile.sizes().vec();
+                shape[3] = height;
+                shape[4] = width;
+                canvas = torch::empty(shape, tile.options());
+            }
+            canvas.narrow(3, out_y, tile.size(3)).narrow(4, out_x, tile.size(4)).copy_(tile);
+            out_x += tile.size(4);
+        }
+        row_tails = new_tails;
+        out_y += tile.size(3);
+    }
+    return canvas;
+}
+
 torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in) {
     torch::NoGradGuard ng;
     const int64_t chunk     = cfg_.tokens_chunk();
@@ -570,7 +652,7 @@ torch::Tensor MinimaxH3VideoVAEImpl::decode_temporal(const torch::Tensor& z_in) 
     for (int64_t i = 0; i < num_chunks; ++i) {
         const int64_t t0 = std::min(i * chunk, z.size(2));
         const int64_t t1 = std::min(t0 + chunk + ov, z.size(2));
-        auto clip_dec = decode_chunk(z.narrow(2, t0, t1 - t0));
+        auto clip_dec = decode_tiles(z.narrow(2, t0, t1 - t0));
         for (int64_t j = 0; j < splits; ++j) {
             const int64_t f0 = j * chunk_dec;
             const int64_t f1 = std::min(f0 + chunk_dec, clip_dec.size(2));

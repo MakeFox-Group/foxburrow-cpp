@@ -76,6 +76,21 @@ struct MinimaxH3VaeConfig {
     int64_t clip_length = 17;
     int64_t token_drop  = 3;
     int64_t vae_ratio_t = 4;
+    // SPATIAL TILING. NOT a memory optimisation — it is part of the decode.
+    //
+    // The ViT's positions are LENGTH-NORMALISED: create_token_ids spans [-1, 1]
+    // across whatever grid it is handed. Tiled, the decoder always sees a
+    // 256px / 16-cell tile across that range, which is the density it was
+    // trained at. Decoding a 768px frame in one piece spans the same [-1, 1]
+    // across 48 cells — 3x finer — and rope can no longer separate neighbouring
+    // cells, which shows up as a fine hatch at the latent-cell pitch on an
+    // otherwise correct image.
+    //
+    // So "untiled is more accurate" is exactly backwards here, and the config
+    // ships tiling ON (vae_decoder_tiling 1) for that reason.
+    int64_t vae_ratio        = 16;   // spatial compression
+    int64_t tile_size        = 256;  // PIXEL units
+    int64_t tile_overlap_min = 64;   // PIXEL units
 
     int64_t tokens_chunk() const { return (clip_length + vae_ratio_t - 1) / vae_ratio_t; }
     int64_t token_overlap() const {
@@ -211,8 +226,20 @@ public:
     // space) -> pixels [B, 3, T, H, W] in [-1, 1].
     torch::Tensor decode(const torch::Tensor& z);
 
-    // One ViT pass over a latent chunk -> [B, 3, T*4, H*16, W*16].
+    // One ViT pass over a latent chunk -> [B, 3, T*4, H*16, W*16]. UNTILED —
+    // callers want decode_tiles(), which is what the reference actually runs.
     torch::Tensor decode_chunk(const torch::Tensor& z);
+
+    // Spatially tiled decode: 256px tiles with blended overlaps, matching the
+    // reference's split_tiles/tiled_decode. See tile_size in the config for why
+    // this is correctness rather than a memory trick.
+    torch::Tensor decode_tiles(const torch::Tensor& z);
+
+    // Tile starts / lengths / overlaps along one PIXEL axis.
+    struct TileSplit {
+        std::vector<int64_t> start, len, overlap;
+    };
+    TileSplit split_tiles(int64_t input_len) const;
 
     // Overlapping-window decode for multi-frame latents. The window bookkeeping
     // is the reference's exactly, because it is not a smoothing heuristic: the

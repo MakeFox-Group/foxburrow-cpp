@@ -289,11 +289,24 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                         delta = delta.to(out.scalar_type());
                     // Scale rides add_'s alpha rather than a separate mul_ pass:
                     // one fewer full read+write of a layer-sized tensor.
-                    if (l.row_size > 0)
+                    if (l.row_size > 0) {
                         out.slice(-1, l.row_offset, l.row_offset + l.row_size)
                            .add_(delta, l.scale);
-                    else
-                        out.add_(delta, l.scale);
+                    } else {
+                        // OUT-OF-PLACE. Every LoRA path here has mutated `out`
+                        // in place -- addmm_ in the fused form, add_ in this one
+                        // -- and both corrupt identically on an NVFP4 base while
+                        // the same code serves LTX correctly. What they share is
+                        // the mutation, not the arithmetic.
+                        //
+                        // nvfp4_linear's result is not ours to write into: the
+                        // native fp4 GEMM goes through _scaled_mm_v2 and its
+                        // output may alias or be backed by a reused workspace,
+                        // which nothing in the signature promises otherwise. A
+                        // fresh tensor costs one allocation per module and is
+                        // the only form that cannot corrupt its input.
+                        out = at::add(out, delta, l.scale);
+                    }
                 }
                 if (lora_probe) {
                     auto f = out.detach().to(torch::kFloat32);

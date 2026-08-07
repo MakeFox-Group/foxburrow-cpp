@@ -173,12 +173,11 @@ public:
 
     static MinimaxH3TextConfig config_from_file(SafetensorsFile& f);
 
-    // `stream` routes the 50 decoder layers through the BlockPrefetcher: the
-    // packed NVFP4 weights stay in host RAM and only a couple of dequantised
-    // bf16 layers are resident. Without it a 25B-parameter encoder wants ~50 GiB
-    // dequantised, which no card in the fleet has.
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype,
-              bool stream, int prefetch_depth);
+    // The 50 decoder layers load resident and PACKED — ~14 GiB, not the ~50 GiB
+    // they would want dequantised. There is deliberately no streaming switch:
+    // see the definition for why the BlockPrefetcher path was removed rather
+    // than kept behind a flag.
+    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
     struct Encoded {
         torch::Tensor states;   // [1, L, 5120] unnormalized layer-50 output

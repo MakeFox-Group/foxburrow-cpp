@@ -317,15 +317,14 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
     if (!text_) {
         unload_dit(); unload_vvae();
         h3_ensure_vram(device_, h3_text_resident_bytes(device_), {}, "text_encode");
-        const int depth = 2;
         auto loaded = h3_text_cache().get(
             payload, device_, dtype_, "h3_text", "H3-Qwen3VL",
             /*evict_priority=*/0.4, tf,
-            [tf, depth](MinimaxH3TextEncoder& m, torch::Device dev, c10::ScalarType dt,
-                        const std::shared_ptr<const Weights>&) {
+            [tf](MinimaxH3TextEncoder& m, torch::Device dev, c10::ScalarType dt,
+                 const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_TEXT_ENCODER, "H3-Qwen3VL");
                 m = MinimaxH3TextEncoder(MinimaxH3TextEncoderImpl::config_from_file(*tf));
-                m->load(*tf, dev, dt, /*stream=*/true, depth);
+                m->load(*tf, dev, dt);
             },
             /*family=*/"h3", /*min_bytes=*/nullptr);
         text_ = loaded.model;

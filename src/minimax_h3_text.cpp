@@ -467,8 +467,7 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(SafetensorsFile& f,
 }
 
 void MinimaxH3TextEncoderImpl::load(SafetensorsFile& f, torch::Device device,
-                                    c10::ScalarType dtype, bool stream,
-                                    int prefetch_depth) {
+                                    c10::ScalarType dtype) {
     torch::NoGradGuard ng;
     device_ = device;
     dtype_  = dtype;
@@ -495,8 +494,10 @@ void MinimaxH3TextEncoderImpl::load(SafetensorsFile& f, torch::Device device,
     // available, because a once-per-job encoder is entirely weight-bandwidth
     // bound and this moves ~4.5 bits per parameter against dequant-then-cuBLAS's
     // ~36.
-    (void)stream;
-    (void)prefetch_depth;
+    // The streaming parameters are GONE rather than ignored: a flag that silently
+    // does nothing is worse than no flag. Reinstating streaming — which a 12 GiB
+    // card would require, since 14 GiB does not fit — means restoring the
+    // BlockPrefetcher path, not flipping a switch.
     load_llm_resident(f, device, dtype);
     spdlog::info("[h3-text] ready on {} — {} layers, hidden {}, vision {}x{}",
                  device.str(), cfg_.num_layers, cfg_.hidden, cfg_.vis_depth,

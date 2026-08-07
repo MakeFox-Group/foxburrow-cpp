@@ -193,6 +193,26 @@ public:
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
 
+    // Attach a LoRA AT OUTPUT and return how many modules it hit.
+    //
+    // At-output rather than baked, and that is forced rather than preferred:
+    // these weights are quantised (NVFP4 packed, or int8 ConvRot), so the bf16
+    // `weight` Parameter the baking path writes to is EMPTY and never read.
+    // Adding scale * (x @ A^T) @ B^T to the GEMM's output is the same arithmetic
+    // and is the only form that survives quantisation. It also means a LoRA can
+    // be attached and detached without touching the shared weights, so the
+    // cached module stays reusable across jobs.
+    //
+    // The turbo LoRAs target exactly qkv_proj / out_proj / fc1 / fc2 on both the
+    // 50 DiT blocks and the 2 token-refiner blocks; anything else in the file is
+    // counted as unmatched and reported.
+    int apply_lora(SafetensorsFile& f, float scale, torch::Device device,
+                   c10::ScalarType dtype);
+
+    // Drop every attached LoRA. Cheap, and REQUIRED before reusing a cached DiT
+    // for a job with a different LoRA stack -- otherwise the deltas accumulate.
+    void clear_loras();
+
     const MinimaxH3Config& config() const { return cfg_; }
 
     // One denoise step over the packed sequence.

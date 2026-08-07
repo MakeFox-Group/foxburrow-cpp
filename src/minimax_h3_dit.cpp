@@ -9,10 +9,12 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <map>
 #include <optional>
-#include <array>
 #include <set>
+#include <unordered_map>
 
 namespace foxburrow {
 
@@ -792,6 +794,141 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
     const double slope_a = time_shift_slope(sigma_v, shift_v, shift_a);
     return { -video_o.to(video_latent.scalar_type()),
              (-slope_a) * audio_o.to(audio_latent.scalar_type()) };
+}
+
+// ---------------------------------------------------------------------------
+// LoRA
+// ---------------------------------------------------------------------------
+namespace {
+
+// Collapse a module path to letters and digits so the naming conventions in the
+// wild compare equal. The turbo LoRAs ship PEFT-style
+// "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight", which already matches
+// our module tree one-for-one, but kohya underscore form has to reduce to the
+// same string. Splitting on '_' cannot work: "qkv_proj" and "out_proj" use the
+// same separator as the path.
+std::string h3_canon(std::string s) {
+    for (const char* p : {"model.diffusion_model.", "diffusion_model.", "lora_unet_"}) {
+        const std::string pre(p);
+        if (s.rfind(pre, 0) == 0) { s = s.substr(pre.size()); break; }
+    }
+    std::string o;
+    o.reserve(s.size());
+    for (char c : s)
+        if (std::isalnum(static_cast<unsigned char>(c))) o += static_cast<char>(std::tolower(c));
+    return o;
+}
+
+std::string h3_lora_base(const std::string& k) {
+    for (const char* suf : {".lora_A.weight", ".lora_down.weight", ".lora_A.default.weight"}) {
+        const std::size_t n = std::strlen(suf);
+        if (k.size() > n && k.compare(k.size() - n, n, suf) == 0)
+            return k.substr(0, k.size() - n);
+    }
+    return {};
+}
+
+std::optional<std::string> h3_find_up(SafetensorsFile& f, const std::string& base) {
+    for (const char* suf : {".lora_B.weight", ".lora_up.weight", ".lora_B.default.weight"})
+        if (f.get(base + suf)) return base + suf;
+    return std::nullopt;
+}
+
+}  // namespace
+
+void MinimaxH3DiTImpl::clear_loras() {
+    for (auto& b : blocks_) {
+        b->attn->qkv_proj->loras.clear();
+        b->attn->out_proj->loras.clear();
+        b->mlp->fc1->loras.clear();
+        b->mlp->fc2->loras.clear();
+    }
+    for (auto& b : refiner_) {
+        b->attn->qkv_proj->loras.clear();
+        b->attn->out_proj->loras.clear();
+        b->mlp->fc1->loras.clear();
+        b->mlp->fc2->loras.clear();
+    }
+}
+
+int MinimaxH3DiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device,
+                                 c10::ScalarType dtype) {
+    torch::NoGradGuard ng;
+
+    std::unordered_map<std::string, nn::Linear*> map;
+    auto add = [&](const std::string& name, nn::Linear& l) { map[h3_canon(name)] = &l; };
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        const std::string b = "blocks." + std::to_string(i) + ".";
+        auto& blk = blocks_[static_cast<std::size_t>(i)];
+        add(b + "attn.qkv_proj", blk->attn->qkv_proj);
+        add(b + "attn.out_proj", blk->attn->out_proj);
+        add(b + "mlp.fc1",       blk->mlp->fc1);
+        add(b + "mlp.fc2",       blk->mlp->fc2);
+    }
+    for (int i = 0; i < cfg_.refiner_layers; ++i) {
+        const std::string b = "token_refiner.blocks." + std::to_string(i) + ".";
+        auto& blk = refiner_[static_cast<std::size_t>(i)];
+        add(b + "attn.qkv_proj", blk->attn->qkv_proj);
+        add(b + "attn.out_proj", blk->attn->out_proj);
+        add(b + "mlp.fc1",       blk->mlp->fc1);
+        add(b + "mlp.fc2",       blk->mlp->fc2);
+    }
+
+    int applied = 0, unmatched = 0, skipped = 0;
+    for (const auto& key : f.keys()) {
+        const std::string base = h3_lora_base(key);
+        if (base.empty()) continue;
+        auto up = h3_find_up(f, base);
+        if (!up) continue;
+
+        auto it = map.find(h3_canon(base));
+        if (it == map.end()) { ++unmatched; continue; }
+
+        auto A = f.materialize(key).to(device).to(dtype);      // [r, in]
+        auto B = f.materialize(*up).to(device).to(dtype);      // [out, r]
+        if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)) {
+            spdlog::warn("[minimax-h3] lora {}: rank mismatch (A {}x{}, B {}x{}); skipped",
+                         base, A.size(0), A.dim() > 1 ? A.size(1) : 0,
+                         B.size(0), B.dim() > 1 ? B.size(1) : 0);
+            ++skipped;
+            continue;
+        }
+
+        nn::Linear& lin = *it->second;
+        // Shape gate. At-output LoRA adds into the GEMM's result, so a B whose
+        // rows do not match the layer's output width would either throw deep in
+        // the forward or, worse, broadcast. Checking here names the offending
+        // tensor instead.
+        const int64_t out_w = lin->out_features_;
+        if (B.size(0) != out_w) {
+            spdlog::warn("[minimax-h3] lora {}: B has {} rows but the layer emits {}; skipped",
+                         base, B.size(0), out_w);
+            ++skipped;
+            continue;
+        }
+
+        // alpha/rank is the conventional extra factor. These turbo files declare
+        // "W_eff = W + lora_B @ lora_A" in their metadata and ship no alpha, so
+        // the scale is the caller's weight unmodified.
+        float s = scale;
+        if (f.get(base + ".alpha")) {
+            const float alpha = f.materialize(base + ".alpha").to(torch::kFloat32).item<float>();
+            s *= alpha / static_cast<float>(A.size(0));
+        }
+
+        nn::LinearImpl::LoraRec rec;
+        rec.A = A;
+        rec.B = B;
+        rec.scale = s;
+        lin->loras.push_back(std::move(rec));
+        ++applied;
+    }
+
+    spdlog::info("[minimax-h3] LoRA: {} modules attached, {} unmatched, {} skipped (scale {:.3f})",
+                 applied, unmatched, skipped, scale);
+    if (applied == 0)
+        spdlog::warn("[minimax-h3] LoRA matched NOTHING — check the key convention");
+    return applied;
 }
 
 }  // namespace foxburrow

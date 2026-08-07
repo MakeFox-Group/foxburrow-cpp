@@ -149,7 +149,11 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        kept its pre-LTX kind (Unknown) forever: the daemon advertised no ltx_checkpoints, the bot
 //        found none, PickWanModel() fell back to a Wan DiT, and every /video silently ran WAN. The
 //        LTX pipeline was never reached at all.
-static constexpr const char* kClassifierVersion = "5";
+//   "6"  MiniMax-H3 DiT LoRA detection. The turbo LoRAs are PEFT-spelled
+//        (diffusion_model.blocks.N.attn.qkv_proj.lora_A.weight), which sets
+//        neither has_lora_keys nor has_unet_keys, so any that had already been
+//        scanned were stamped Unknown and never advertised.
+static constexpr const char* kClassifierVersion = "6";
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
 // extract any per-kind markers. Forge's classification heuristics:
@@ -183,6 +187,13 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     // dispatcher's arch gate — every LTX LoRA job failed at prepare time, even
     // though LtxDiTImpl::apply_lora supports both key conventions in full.
     bool ltx_lora_keys     = false;     // lora_unet_transformer_blocks_… / transformer.transformer_blocks.…
+    // MiniMax-H3 DiT LoRA (the turbo distills). PEFT spelling only in the wild:
+    //   diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight
+    //   diffusion_model.token_refiner.blocks.0.mlp.fc1.lora_B.weight
+    // Distinct from the Anima PEFT branch, which shares the
+    // diffusion_model.blocks. prefix but gates on Cosmos module names
+    // (adaln_modulation / self_attn / cross_attn) that H3 never uses.
+    bool h3_lora_keys      = false;
 
     // Flux2 (klein 9b/4b) signatures.
     bool flux2_dit_doubleblocks = false;   // double_blocks.0.img_attn.qkv.weight
@@ -427,6 +438,25 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
             anima_peft_lora = true;
         }
 
+        // ---- MiniMax-H3 DiT LoRA ----
+        // Matched on the H3 module names, which no other family in the tree uses
+        // in this combination: qkv_proj/out_proj under `.attn.` (not self_attn or
+        // cross_attn), and fc1/fc2 under `.mlp.`. token_refiner is H3-only and is
+        // accepted on its own.
+        if ((k.rfind("diffusion_model.blocks.", 0) == 0 ||
+             k.rfind("diffusion_model.token_refiner.blocks.", 0) == 0) &&
+            (k.find(".lora_A.weight")    != std::string::npos ||
+             k.find(".lora_B.weight")    != std::string::npos ||
+             k.find(".lora_down.weight") != std::string::npos ||
+             k.find(".lora_up.weight")   != std::string::npos) &&
+            (k.find(".attn.qkv_proj") != std::string::npos ||
+             k.find(".attn.out_proj") != std::string::npos ||
+             k.find(".mlp.fc1")       != std::string::npos ||
+             k.find(".mlp.fc2")       != std::string::npos))
+        {
+            h3_lora_keys = true;
+        }
+
         // ---- LTX-2.3 DiT LoRA ----
         // Two spellings in the wild, both of which LtxDiTImpl::apply_lora's
         // canon() already strips:
@@ -593,6 +623,16 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
     if (ltx_lora_keys && !has_unet_keys) {
         out.kind = ModelKind::LoRA;
         out.lora_arch = "ltx";
+        return;
+    }
+
+    // ---- MiniMax-H3 DiT LoRA ----
+    // Same reasoning as the two branches above: PEFT spelling sets neither
+    // has_lora_keys nor has_unet_keys, so without this it lands on Unknown and
+    // never reaches the bot at all.
+    if (h3_lora_keys && !has_unet_keys) {
+        out.kind = ModelKind::LoRA;
+        out.lora_arch = "h3";
         return;
     }
 

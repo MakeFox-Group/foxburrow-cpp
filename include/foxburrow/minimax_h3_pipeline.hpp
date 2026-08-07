@@ -147,7 +147,11 @@ public:
 
     // Component load/unload, each independently evictable.
     MinimaxH3TextEncoder& load_text();   void unload_text();
-    MinimaxH3DiT&         load_dit();    void unload_dit();
+    // `req` only for its LoRA stack: the DiT is shared and cached, so a job whose
+    // stack differs from the resident copy's must get a rebuilt module rather
+    // than one carrying someone else's deltas.
+    MinimaxH3DiT&         load_dit(const GenerateParams& req);
+    void unload_dit();
     MinimaxH3VideoVAE&    load_vvae(std::size_t activation_bytes = 0);
     void unload_vvae();
     MinimaxH3AudioVAE&    load_avae();   void unload_avae();
@@ -184,6 +188,10 @@ private:
     // next stage always needs the space.
     ComponentPayloadHash text_payload_{};
     ComponentPayloadHash dit_payload_{};
+    // The LoRA stack baked into the currently-held DiT, as name@scale pairs. A
+    // mismatch forces a reload: LoRAs are attached during the build, so they
+    // cannot be swapped on a module that is already resident and possibly shared.
+    std::string dit_lora_key_;
     ComponentPayloadHash vvae_payload_{};
     ComponentPayloadHash avae_payload_{};
     ledger::Token text_token_ = ledger::kInvalidToken;

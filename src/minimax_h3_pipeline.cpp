@@ -374,9 +374,23 @@ void MinimaxH3Pipeline::unload_text() {
     }
 }
 
-MinimaxH3DiT& MinimaxH3Pipeline::load_dit() {
+MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     auto df = bundle_.primary ? bundle_.primary : SafetensorsFile::open(h3_dit_path());
-    const auto payload = payload_hash_of(content_tag(df->path()) + ":h3_dit");
+
+    // THE LORA STACK IS PART OF THE MODULE'S IDENTITY. LoRAs attach at output
+    // during the build, so a resident DiT carries whichever stack it was built
+    // with; handing it to a job that wants a different one silently applies the
+    // wrong deltas. Folding the stack into the payload hash makes the store treat
+    // them as different entries, which is what keeps a plain job and a turbo job
+    // from stealing each other's module.
+    std::string lkey;
+    for (const auto& lr : req.loras) lkey += "#" + lr.name + "@" + std::to_string(lr.scale);
+    const auto payload = payload_hash_of(content_tag(df->path()) + ":h3_dit" + lkey);
+
+    // Held copy built with a different stack: drop it before anything else looks
+    // at dit_, or the warm-path branch below would adopt it.
+    if (dit_ && lkey != dit_lora_key_) unload_dit();
+
     if (const auto warm = h3_dit_cache().resident_copy(payload, device_, dtype_, lane_slot());
         dit_ && warm.valid()) {
         dit_token_ = warm.token();
@@ -399,15 +413,26 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit() {
             payload, device_, dtype_, "h3_dit", "H3-DiT",
             // Highest retention: 11.9 GiB that runs every step of every job.
             /*evict_priority=*/0.9, df,
-            [df](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
-                 const std::shared_ptr<const Weights>&) {
+            [df, loras = req.resolved_loras](MinimaxH3DiT& m, torch::Device dev,
+                                             c10::ScalarType dt,
+                                             const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_DIT, "H3-DiT");
                 m = MinimaxH3DiT(MinimaxH3DiTImpl::config_from_file(*df));
                 m->load(*df, dev, dt);
+                // AT-OUTPUT, not baked: these weights are NVFP4-packed (or int8),
+                // so the bf16 `weight` the baking path writes into is empty and
+                // never read. One APPLY_LORA row per file so the queue log shows
+                // which LoRA cost what.
+                for (const auto& [file, scale] : loras) {
+                    ComponentLoadScope _lr(StageKind::APPLY_LORA,
+                                           file->path().filename().string());
+                    m->apply_lora(*file, scale, dev, dt);
+                }
             },
             /*family=*/"h3", /*min_bytes=*/nullptr);
         dit_ = loaded.model;
         dit_payload_ = payload;
+        dit_lora_key_ = lkey;
         dit_mu_ = loaded.mu;
         publish_writer_fence(dit_mu_, device_);
         dit_token_ = loaded.token;
@@ -420,6 +445,7 @@ void MinimaxH3Pipeline::unload_dit() {
     // evicted while the driver still holds every byte.
     dit_token_ = ledger::kInvalidToken;
     dit_ = MinimaxH3DiT{nullptr};
+    dit_lora_key_.clear();
     if (dit_payload_ != ComponentPayloadHash{})
         h3_dit_cache().drop(dit_payload_, device_, dtype_);
 }
@@ -629,7 +655,7 @@ MinimaxH3Pipeline::stage_dit_sample(const GenerateParams& req, const Geometry& g
                                     const torch::Tensor& cond_rows) {
     torch::NoGradGuard ng;
     set_stage_model(h3_dit_path().filename().string());
-    auto& dit = load_dit();
+    auto& dit = load_dit(req);
     const auto _pin = Gpus::instance().card(device_.index()).pin_hold(
         h3_active({dit_token_}));
 

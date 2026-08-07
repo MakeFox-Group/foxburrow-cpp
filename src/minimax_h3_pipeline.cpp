@@ -414,14 +414,11 @@ void MinimaxH3Pipeline::unload_text() {
 MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
     auto df = bundle_.primary ? bundle_.primary : SafetensorsFile::open(h3_dit_path());
 
-    // THE LORA STACK IS PART OF THE MODULE'S IDENTITY. LoRAs attach at output
-    // during the build, so a resident DiT carries whichever stack it was built
-    // with; handing it to a job that wants a different one silently applies the
-    // wrong deltas. Folding the stack into the payload hash makes the store treat
-    // them as different entries, which is what keeps a plain job and a turbo job
-    // from stealing each other's module.
+    // Identity of the LoRA stack this job wants, used only to decide whether the
+    // loaded module's stack has to be re-applied.
     std::string lkey;
     for (const auto& lr : req.loras) lkey += "#" + lr.name + "@" + std::to_string(lr.scale);
+
     // PAYLOAD IS THE WEIGHTS, NOT THE LORA STACK.
     //
     // Folding the stack in meant a LoRA'd job resolved to a DIFFERENT store
@@ -463,10 +460,10 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 ComponentLoadScope _ls(StageKind::LOAD_DIT, "H3-DiT");
                 m = MinimaxH3DiT(MinimaxH3DiTImpl::config_from_file(*df));
                 m->load(*df, dev, dt);
-                // AT-OUTPUT, not baked: these weights are NVFP4-packed (or int8),
-                // so the bf16 `weight` the baking path writes into is empty and
-                // never read. One APPLY_LORA row per file so the queue log shows
-                // which LoRA cost what.
+                // NO LORA HERE, deliberately. The build must produce the plain
+                // weights and nothing else, so this entry is valid for every job
+                // regardless of stack; the stack is applied to the loaded module
+                // by the caller.
             },
             /*family=*/"h3", /*min_bytes=*/nullptr);
         dit_ = loaded.model;

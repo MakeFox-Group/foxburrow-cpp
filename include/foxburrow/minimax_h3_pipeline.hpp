@@ -65,6 +65,7 @@ namespace foxburrow {
 void set_h3_dir(const std::filesystem::path& p);
 std::filesystem::path h3_dir();
 std::filesystem::path h3_dit_path();
+std::filesystem::path h3_adaln_curve_grid_path();
 std::filesystem::path h3_text_path();
 std::filesystem::path h3_video_vae_path();
 std::filesystem::path h3_audio_vae_path();

@@ -208,11 +208,25 @@ void H3AdalnProjImpl::reset() {
         nn::Linear(t_dim_, expand_ * hidden_ * modalities_, true));
 }
 
-std::vector<torch::Tensor> H3AdalnProjImpl::forward(const torch::Tensor& t_emb) {
+std::vector<torch::Tensor> H3AdalnProjImpl::forward(const torch::Tensor& t_emb,
+                                                    const torch::Tensor& silu_temb) {
     // NOTE: no SiLU. The curve-form checkpoint bakes the activation into the
     // table (apply_silu=False when adaln_curve_grid is set), so applying it here
     // would double-activate and flatten every modulation.
     auto x = linear->forward(t_emb);
+
+    // CURVE-MODE adaLN LoRA, added to the RAW projection output before the
+    // view/chunk — the reference does exactly this, and the ordering matters:
+    // after the view the rows are interleaved by modality and the [M, out]
+    // delta no longer lines up.
+    if (lora_a.defined() && lora_b.defined() && silu_temb.defined()) {
+        auto a = lora_a.to(x.device(), x.scalar_type());
+        auto b = lora_b.to(x.device(), x.scalar_type());
+        auto s = silu_temb.to(x.device(), x.scalar_type());
+        auto d = at::matmul(b, at::matmul(a, s.transpose(0, 1))).transpose(0, 1);
+        x = x + (lora_scale == 1.0f ? d : d * lora_scale);
+    }
+
     const int64_t m = t_emb.size(0);
     x = x.view({m * modalities_, expand_ * hidden_});
     return x.chunk(expand_, -1);
@@ -253,8 +267,9 @@ void H3DiTBlockImpl::reset() {
 
 torch::Tensor H3DiTBlockImpl::forward(const torch::Tensor& x_in, const torch::Tensor& t_emb,
                                       const std::vector<std::array<int64_t, 3>>& segs,
-                                      const std::vector<torch::Tensor>& rope) {
-    auto m = adaln_proj->forward(t_emb);   // 6 x [M*3, hidden], fp32
+                                      const std::vector<torch::Tensor>& rope,
+                                      const torch::Tensor& silu_temb) {
+    auto m = adaln_proj->forward(t_emb, silu_temb);   // 6 x [M*3, hidden], fp32
     const auto dt = x_in.scalar_type();
 
     // Cast only the ROWS this pack actually uses — 3 or 4 of them, [hidden]
@@ -744,6 +759,27 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                                 torch::TensorOptions().dtype(torch::kFloat32)).to(device);
     auto t_emb = t_embed(t_vals);                       // [M, t_dim]
 
+    // CURVE-MODE adaLN LoRA input: silu(t_emb) in the ORIGINAL 2688-dim space,
+    // one row per timestep row, linearly interpolated out of the shipped grid.
+    // Only built when an adaLN LoRA is actually attached — it is pure overhead
+    // otherwise, and the grid is not loaded at all in that case.
+    torch::Tensor silu_temb;
+    if (adaln_curve_grid_.defined() && adaln_curve_grid_.numel() > 0) {
+        const int64_t n = adaln_curve_grid_.size(0);
+        std::vector<torch::Tensor> rows;
+        rows.reserve(unique_t.size());
+        for (double t : unique_t) {
+            const double pos = std::min(std::max(t, 0.0), 1.0) * static_cast<double>(n - 1);
+            int64_t i0 = static_cast<int64_t>(std::floor(pos));
+            if (i0 > n - 2) i0 = n - 2;
+            const double frac = pos - static_cast<double>(i0);
+            auto lo = adaln_curve_grid_[i0].to(torch::kFloat32);
+            auto hi = adaln_curve_grid_[i0 + 1].to(torch::kFloat32);
+            rows.push_back(lo + (hi - lo) * frac);
+        }
+        silu_temb = torch::stack(rows).to(device);      // [M, 2688]
+    }
+
     // Per-SEGMENT modulation row. The adaLN output is laid out
     // [timestep_row * modalities + modality], and every row of a segment shares
     // both — so one index per run, resolved on the host, replaces a per-token
@@ -777,11 +813,11 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
 
     // ---- blocks ----------------------------------------------------------
     for (auto& b : blocks_)
-        h = b->forward(h, t_emb, segs, rope);
+        h = b->forward(h, t_emb, segs, rope, silu_temb);
 
     // ---- final layer -----------------------------------------------------
     // modalities = 1 here, so the row index is the timestep row alone.
-    auto m = final_adaln->forward(t_emb);
+    auto m = final_adaln->forward(t_emb, silu_temb);
     auto shift = m[0], scale = m[1];
     const int64_t vrow = row_of[MinimaxH3Pack::kTVideo];
     const int64_t arow = row_of[MinimaxH3Pack::kTAudio];
@@ -855,7 +891,12 @@ std::optional<std::string> h3_find_up(SafetensorsFile& f, const std::string& bas
 }  // namespace
 
 void MinimaxH3DiTImpl::clear_loras() {
+    adaln_curve_grid_ = torch::Tensor{};
+    final_adaln->lora_a = torch::Tensor{};
+    final_adaln->lora_b = torch::Tensor{};
     for (auto& b : blocks_) {
+        b->adaln_proj->lora_a = torch::Tensor{};
+        b->adaln_proj->lora_b = torch::Tensor{};
         b->attn->qkv_proj->loras.clear();
         b->attn->out_proj->loras.clear();
         b->mlp->fc1->loras.clear();
@@ -870,8 +911,22 @@ void MinimaxH3DiTImpl::clear_loras() {
 }
 
 int MinimaxH3DiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device device,
-                                 c10::ScalarType dtype) {
+                                 c10::ScalarType dtype,
+                                 const torch::Tensor& adaln_curve_grid) {
     torch::NoGradGuard ng;
+
+    // adaLN targets are kept SEPARATE from the at-output map below. They are not
+    // an at-output LoRA on a Linear: the pruned checkpoint's adaln_proj.linear
+    // takes 8 inputs while the adapter's A is [r, 2688], so there is nothing to
+    // add it to. It is evaluated against the original-space curve and added to
+    // the projection's output instead -- see H3AdalnProjImpl.
+    std::unordered_map<std::string, H3AdalnProj*> adaln_map;
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        adaln_map[h3_canon("blocks." + std::to_string(i) + ".adaln_proj.linear")] =
+            &blocks_[static_cast<std::size_t>(i)]->adaln_proj;
+    }
+    adaln_map[h3_canon("final_layer.adaln_proj.linear")] = &final_adaln;
+    int adaln_hits = 0;
 
     std::unordered_map<std::string, nn::Linear*> map;
     auto add = [&](const std::string& name, nn::Linear& l) { map[h3_canon(name)] = &l; };
@@ -898,6 +953,36 @@ int MinimaxH3DiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device 
         if (base.empty()) continue;
         auto up = h3_find_up(f, base);
         if (!up) continue;
+
+        // adaLN first: its keys would never match the at-output map anyway, but
+        // routing them explicitly keeps `unmatched` meaningful.
+        if (auto ait = adaln_map.find(h3_canon(base)); ait != adaln_map.end()) {
+            if (!adaln_curve_grid.defined() || adaln_curve_grid.numel() == 0) {
+                spdlog::warn("[minimax-h3] lora {}: adaLN adapter present but no "
+                             "silu(t_emb) curve grid is loaded; SKIPPED. The pruned "
+                             "checkpoint cannot evaluate it without one.", base);
+                ++skipped;
+                continue;
+            }
+            auto A = f.materialize(key).to(device).to(dtype);      // [r, 2688]
+            auto B = f.materialize(*up).to(device).to(dtype);      // [out, r]
+            if (A.dim() != 2 || B.dim() != 2 || A.size(0) != B.size(1)
+                || A.size(1) != adaln_curve_grid.size(1)) {
+                spdlog::warn("[minimax-h3] lora {}: adaLN shape mismatch "
+                             "(A {}x{}, B {}x{}, grid width {}); skipped", base,
+                             A.size(0), A.size(1), B.size(0), B.size(1),
+                             adaln_curve_grid.size(1));
+                ++skipped;
+                continue;
+            }
+            auto& proj = *ait->second;
+            proj->lora_a = A;
+            proj->lora_b = B;
+            proj->lora_scale = scale;
+            ++adaln_hits;
+            ++applied;
+            continue;
+        }
 
         auto it = map.find(h3_canon(base));
         if (it == map.end()) { ++unmatched; continue; }
@@ -942,8 +1027,14 @@ int MinimaxH3DiTImpl::apply_lora(SafetensorsFile& f, float scale, torch::Device 
         ++applied;
     }
 
-    spdlog::info("[minimax-h3] LoRA: {} modules attached, {} unmatched, {} skipped (scale {:.3f})",
-                 applied, unmatched, skipped, scale);
+    if (adaln_hits > 0) adaln_curve_grid_ = adaln_curve_grid;
+    spdlog::info("[minimax-h3] LoRA: {} modules attached ({} adaLN curve-mode), "
+                 "{} unmatched, {} skipped (scale {:.3f})",
+                 applied, adaln_hits, unmatched, skipped, scale);
+    if (adaln_hits == 0)
+        spdlog::warn("[minimax-h3] LoRA carries NO adaLN adapters. A step-distilled "
+                     "LoRA co-adapts its backbone and modulation; applying only the "
+                     "backbone leaves a structured artefact on every generated frame.");
     if (applied == 0)
         spdlog::warn("[minimax-h3] LoRA matched NOTHING — check the key convention");
     return applied;

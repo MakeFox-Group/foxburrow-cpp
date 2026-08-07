@@ -141,9 +141,31 @@ struct H3AdalnProjImpl : torch::nn::Cloneable<H3AdalnProjImpl> {
     H3AdalnProjImpl(int64_t t_dim, int64_t hidden, int expand, int modalities);
     void reset() override;
     // t_emb: [M, t_dim] -> vector of `expand` tensors, each [M, modalities, hidden]
-    std::vector<torch::Tensor> forward(const torch::Tensor& t_emb);
+    //
+    // `silu_temb` is the CURVE-MODE adaLN LoRA's input: [M, 2688] rows of
+    // silu(t_emb) in the ORIGINAL (unpruned) time-embedding space, one per
+    // timestep row. Undefined when no adaLN LoRA is attached.
+    std::vector<torch::Tensor> forward(const torch::Tensor& t_emb,
+                                       const torch::Tensor& silu_temb = {});
 
     nn::Linear linear{nullptr};
+
+    // CURVE-MODE adaLN LoRA. NOT a weight patch, and it cannot be one: the
+    // pruned checkpoint replaced the 2688-dim time embedder with an 8-dim curve
+    // table, so `linear` takes 8 inputs while the LoRA's A is [r, 2688]. There is
+    // no matrix to add it to.
+    //
+    // Instead the delta is evaluated in the ORIGINAL space and added to the
+    // projection's OUTPUT, which lives in the same hidden space either way:
+    //
+    //     x += (B @ (A @ silu_temb^T))^T
+    //
+    // Held as plain tensors rather than registered parameters so they never
+    // enter the module tree -- the same reason the reference keeps them captured
+    // rather than as submodules.
+    torch::Tensor lora_a, lora_b;   // [r, 2688], [expand*hidden*modalities, r]
+    float lora_scale = 1.0f;
+
     int64_t t_dim_, hidden_;
     int     expand_, modalities_;
 };
@@ -171,7 +193,8 @@ struct H3DiTBlockImpl : torch::nn::Cloneable<H3DiTBlockImpl> {
     // MinimaxH3Pack::segments for why that distinction is worth the loop.
     torch::Tensor forward(const torch::Tensor& x, const torch::Tensor& t_emb,
                           const std::vector<std::array<int64_t, 3>>& segs,
-                          const std::vector<torch::Tensor>& rope);
+                          const std::vector<torch::Tensor>& rope,
+                          const torch::Tensor& silu_temb = {});
 
     H3Attention   attn{nullptr};
     H3MLP         mlp{nullptr};
@@ -206,8 +229,13 @@ public:
     // The turbo LoRAs target exactly qkv_proj / out_proj / fc1 / fc2 on both the
     // 50 DiT blocks and the 2 token-refiner blocks; anything else in the file is
     // counted as unmatched and reported.
+    // `adaln_curve_grid` is [G, 2688] silu(t_emb) in the ORIGINAL space, needed
+    // ONLY to evaluate a LoRA's adaLN adapters against this pruned checkpoint.
+    // Pass an undefined tensor when the file has none; adaLN adapters are then
+    // skipped loudly rather than silently dropped.
     int apply_lora(SafetensorsFile& f, float scale, torch::Device device,
-                   c10::ScalarType dtype);
+                   c10::ScalarType dtype,
+                   const torch::Tensor& adaln_curve_grid = {});
 
     // Drop every attached LoRA. Cheap, and REQUIRED before reusing a cached DiT
     // for a job with a different LoRA stack -- otherwise the deltas accumulate.
@@ -245,6 +273,13 @@ public:
     // carried-variable form now used in forward(), but ill-conditioned at low
     // step counts. Reintroducing it would silently undo that fix.
     static double time_shift_sigma(double sigma, double from_shift, double to_shift);
+
+    // silu(t_emb) grid in the ORIGINAL 2688-dim time-embedding space, [G, 2688].
+    // Only loaded when a LoRA carrying adaLN adapters is attached: the pruned
+    // checkpoint has no 2688-dim embedder of its own, so this table is the only
+    // way to evaluate those adapters. Empty otherwise, and the whole curve-mode
+    // path is skipped.
+    torch::Tensor adaln_curve_grid_;
 
     nn::Linear video_patch_proj{nullptr}, audio_patch_proj{nullptr}, condition_proj{nullptr};
     torch::Tensor adaln_t_table;     // [grid, t_dim] fp32

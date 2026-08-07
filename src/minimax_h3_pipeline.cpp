@@ -188,6 +188,16 @@ std::filesystem::path h3_video_vae_path() {
 std::filesystem::path h3_audio_vae_path() {
     return g_h3_dir / "vae" / "minimax_h3_audio_vae_fp32.safetensors";
 }
+// silu(t_emb) in the ORIGINAL 2688-dim time-embedding space, [G, 2688].
+//
+// It cannot be derived from the pruned checkpoint -- that is the whole point of
+// the pruning: the 2688-dim time embedder is gone, replaced by an 8-dim curve.
+// A LoRA's adaLN adapters still live in the original space, so this table is the
+// only way to evaluate them here. Optional: absent means adaLN adapters are
+// skipped (loudly), and a LoRA without them works exactly as before.
+std::filesystem::path h3_adaln_curve_grid_path() {
+    return g_h3_dir / "h3_silu_temb_grid.safetensors";
+}
 std::filesystem::path h3_tokenizer_path() {
     return g_h3_dir / "tokenizer" / "tokenizer.json";
 }
@@ -423,10 +433,26 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
                 // so the bf16 `weight` the baking path writes into is empty and
                 // never read. One APPLY_LORA row per file so the queue log shows
                 // which LoRA cost what.
+                // Loaded ONCE for the whole stack and only if a LoRA actually
+                // needs it: 5.5 MiB, but pointless work for a LoRA with no adaLN
+                // adapters, which is the common case.
+                torch::Tensor curve_grid;
+                if (!loras.empty() && std::filesystem::exists(h3_adaln_curve_grid_path())) {
+                    try {
+                        auto gf = SafetensorsFile::open(h3_adaln_curve_grid_path());
+                        for (const auto& k : gf->keys()) {
+                            curve_grid = gf->materialize(k).to(dev).to(torch::kFloat32);
+                            break;
+                        }
+                    } catch (const std::exception& e) {
+                        spdlog::warn("[minimax-h3] adaLN curve grid unreadable ({}); "
+                                     "adaLN adapters will be skipped", e.what());
+                    }
+                }
                 for (const auto& [file, scale] : loras) {
                     ComponentLoadScope _lr(StageKind::APPLY_LORA,
                                            file->path().filename().string());
-                    m->apply_lora(*file, scale, dev, dt);
+                    m->apply_lora(*file, scale, dev, dt, curve_grid);
                 }
             },
             /*family=*/"h3", /*min_bytes=*/nullptr);

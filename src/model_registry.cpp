@@ -149,11 +149,15 @@ int shape_at(const nlohmann::json& entry, std::size_t idx) {
 //        kept its pre-LTX kind (Unknown) forever: the daemon advertised no ltx_checkpoints, the bot
 //        found none, PickWanModel() fell back to a Wan DiT, and every /video silently ran WAN. The
 //        LTX pipeline was never reached at all.
+//   "7"  MiniMax-H3 LoRA: accept the un-prefixed spelling (larryvrh's originals
+//        carry bare `blocks.N....` keys, not `diffusion_model.blocks.N....`) and
+//        the adaln_proj module, so the FULL turbo LoRA -- the one that still has
+//        its adaLN adapters -- classifies instead of landing on Unknown.
 //   "6"  MiniMax-H3 DiT LoRA detection. The turbo LoRAs are PEFT-spelled
 //        (diffusion_model.blocks.N.attn.qkv_proj.lora_A.weight), which sets
 //        neither has_lora_keys nor has_unet_keys, so any that had already been
 //        scanned were stamped Unknown and never advertised.
-static constexpr const char* kClassifierVersion = "6";
+static constexpr const char* kClassifierVersion = "7";
 
 // Classify a safetensors header (already loaded as JSON) into a ModelKind +
 // extract any per-kind markers. Forge's classification heuristics:
@@ -443,8 +447,14 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
         // in this combination: qkv_proj/out_proj under `.attn.` (not self_attn or
         // cross_attn), and fc1/fc2 under `.mlp.`. token_refiner is H3-only and is
         // accepted on its own.
+        // Both spellings are in the wild: the CivitAI repacks carry a
+        // `diffusion_model.` prefix, larryvrh's originals do not. h3_canon()
+        // strips the prefix when present, so both reach the same modules.
         if ((k.rfind("diffusion_model.blocks.", 0) == 0 ||
-             k.rfind("diffusion_model.token_refiner.blocks.", 0) == 0) &&
+             k.rfind("diffusion_model.token_refiner.blocks.", 0) == 0 ||
+             k.rfind("blocks.", 0) == 0 ||
+             k.rfind("token_refiner.blocks.", 0) == 0 ||
+             k.rfind("final_layer.adaln_proj.", 0) == 0) &&
             (k.find(".lora_A.weight")    != std::string::npos ||
              k.find(".lora_B.weight")    != std::string::npos ||
              k.find(".lora_down.weight") != std::string::npos ||
@@ -452,7 +462,8 @@ void classify(const nlohmann::json& header, ModelEntry& out) {
             (k.find(".attn.qkv_proj") != std::string::npos ||
              k.find(".attn.out_proj") != std::string::npos ||
              k.find(".mlp.fc1")       != std::string::npos ||
-             k.find(".mlp.fc2")       != std::string::npos))
+             k.find(".mlp.fc2")       != std::string::npos ||
+             k.find(".adaln_proj.")   != std::string::npos))
         {
             h3_lora_keys = true;
         }

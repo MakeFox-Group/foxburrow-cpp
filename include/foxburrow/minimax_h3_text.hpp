@@ -173,11 +173,20 @@ public:
 
     static MinimaxH3TextConfig config_from_file(SafetensorsFile& f);
 
-    // The 50 decoder layers load resident and PACKED — ~14 GiB, not the ~50 GiB
-    // they would want dequantised. There is deliberately no streaming switch:
-    // see the definition for why the BlockPrefetcher path was removed rather
-    // than kept behind a flag.
-    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+    // The 50 decoder layers hold ~14 GiB PACKED (not the ~50 GiB they would want
+    // dequantised, which is why nothing here ever dequantises them).
+    //
+    // `stream` decides whether that 14 GiB has to fit at once. Resident is the
+    // right call on a card with room — the weights land once and every later job
+    // reuses them. Streaming pulls each layer in on a copy stream while the
+    // previous layer computes, so the resident cost falls to a few layers'
+    // worth; it is what lets a card smaller than the encoder run it at all.
+    //
+    // Either way the weights stay PACKED and go through the W4A16 kernel:
+    // streaming does not mean dequantising. `f` must outlive a streamed encoder,
+    // which reads from it on every forward.
+    void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype,
+              bool stream = false, int prefetch_depth = 0);
 
     struct Encoded {
         torch::Tensor states;   // [1, L, 5120] unnormalized layer-50 output
@@ -200,10 +209,14 @@ public:
 
 private:
     torch::Tensor embed_ids(const torch::Tensor& ids) const;
-    // Loads the 50 decoder layers RESIDENT with packed NVFP4 weights. See the
-    // definition for why these no longer stream.
+    // Loads the 50 decoder layers RESIDENT with packed NVFP4 weights.
     void load_llm_resident(SafetensorsFile& f, torch::Device device,
                            c10::ScalarType dtype);
+    // Arms per-forward streaming of the 50 decoder layers instead. Leaves the
+    // layer parameters CPU-empty and hands Qwen3Model a streaming source; the
+    // BlockPrefetcher in encode_embeds_mrope does the rest.
+    void load_llm_streaming(SafetensorsFile& f, torch::Device device,
+                            c10::ScalarType dtype, int prefetch_depth);
 
     MinimaxH3TextConfig cfg_;
     torch::Device  device_{torch::kCPU};

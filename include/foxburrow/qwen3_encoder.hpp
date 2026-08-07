@@ -97,6 +97,17 @@ struct Qwen3StreamingSource {
     // forward was still reading it (see ComponentModel::LoadFn).
     std::shared_ptr<const Weights> host;
     bool is_fp8_mixed = false;        // true for ComfyUI's fp8_mixed Qwen3
+    // NVFP4 WEIGHT-ONLY (W4A16) streaming. Set for checkpoints whose linears
+    // carry full_precision_matrix_mult -- MiniMax-H3's Qwen3-VL-32B is the
+    // case. The packed 4-bit weights are streamed AS PACKED and installed via
+    // LinearImpl::use_nvfp4_weight_only; they are never dequantised to bf16.
+    //
+    // That is not a preference. Dequantising costs ~4x the bytes over PCIe per
+    // layer (16 bits/param vs ~4.5), which on a Gen3 link is the entire budget,
+    // and it is also numerically wrong for these layers: full_precision_matrix_mult
+    // means the model was not calibrated for 4-bit activations, so the fp4
+    // tensor-core path is off the table and weight-only is the only correct GEMM.
+    bool nvfp4_weight_only = false;
     torch::Device device{torch::kCPU};
     c10::ScalarType dtype = c10::kBFloat16;
     // BlockPrefetcher lookahead depth (0 = auto-tune from VRAM headroom).

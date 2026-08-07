@@ -466,8 +466,50 @@ void MinimaxH3TextEncoderImpl::load_llm_resident(SafetensorsFile& f,
                                  " LLM tensors missing from the checkpoint");
 }
 
+// Arms per-forward streaming of the 50 decoder layers. Nothing is copied here:
+// the layer parameters are re-seated CPU-empty so they hold no VRAM, and
+// Qwen3Model is handed a source describing where the bytes are. The real work
+// happens in encode_embeds_mrope, which prefetches layer i+D on a dedicated copy
+// stream while the compute stream forwards layer i.
+//
+// nvfp4_weight_only is the load-bearing flag: without it the shared Qwen3 loader
+// would take its dequant-to-bf16 branch, which is both ~4x the PCIe bytes and
+// wrong for a full_precision_matrix_mult checkpoint.
+void MinimaxH3TextEncoderImpl::load_llm_streaming(SafetensorsFile& f,
+                                                  torch::Device device,
+                                                  c10::ScalarType dtype,
+                                                  int prefetch_depth) {
+    torch::NoGradGuard ng;
+    for (auto& kv : llm->named_parameters(/*recurse=*/true)) {
+        auto& t = kv.value();
+        if (!t.defined() || t.numel() == 0) continue;
+        if (kv.key().rfind("layers.", 0) != 0) continue;   // only the streamed span
+        t.set_data(at::empty(t.sizes(),
+                             at::TensorOptions().device(torch::kCPU)
+                                                .dtype(t.scalar_type())));
+    }
+
+    Qwen3StreamingSource src;
+    src.file              = &f;
+    // NO HOST MASTER, structurally: `layers.*` are CPU-empty here and refilled
+    // per forward, so a capture would snapshot whichever layer happened to be
+    // seated. The mmap has to stay open for the encoder's lifetime regardless.
+    src.device            = device;
+    src.dtype             = dtype;
+    src.prefetch_depth    = prefetch_depth;
+    src.nvfp4_weight_only = true;
+    llm->set_streaming_source(std::move(src));
+
+    spdlog::info("[h3-text] LLM streaming armed on {} — {} layers, packed NVFP4 "
+                 "weight-only, prefetch_depth={}",
+                 device.str(), cfg_.num_layers,
+                 prefetch_depth > 0 ? std::to_string(prefetch_depth)
+                                    : std::string("auto"));
+}
+
 void MinimaxH3TextEncoderImpl::load(SafetensorsFile& f, torch::Device device,
-                                    c10::ScalarType dtype) {
+                                    c10::ScalarType dtype, bool stream,
+                                    int prefetch_depth) {
     torch::NoGradGuard ng;
     device_ = device;
     dtype_  = dtype;
@@ -478,27 +520,28 @@ void MinimaxH3TextEncoderImpl::load(SafetensorsFile& f, torch::Device device,
 
     visual->load(f, device, dtype);
 
-    // THE 50 DECODER LAYERS STAY RESIDENT AND PACKED.
+    // THE 50 DECODER LAYERS ARE ALWAYS PACKED. Only their RESIDENCY varies.
     //
-    // They used to stream, because dequantised to bf16 they are ~50 GiB and fit
-    // nothing. PACKED they are ~14 GiB and fit a 5090 with room to spare once
-    // the DiT is evicted — which the stage DAG already does between
-    // h3_text_encode and h3_dit_sample. So the streaming existed only to work
-    // around a dequantisation this path no longer performs.
+    // Dequantised to bf16 they are ~50 GiB and fit nothing; packed they are
+    // ~14 GiB, which a 5090 holds comfortably once the DiT is evicted (the stage
+    // DAG already does that between h3_text_encode and h3_dit_sample). Resident
+    // is therefore the default and the right call on a big card: the weights
+    // land once and every later job reuses them.
     //
-    // The GEMM is weight-only (W4A16): activations stay bf16 and the 4-bit
-    // weights are unpacked in-register. That is REQUIRED here rather than
-    // preferred — every one of these layers carries
-    // full_precision_matrix_mult, so the fp4 tensor-core path use_nvfp4 would
-    // take is off the table — and it happens to also be the fastest thing
-    // available, because a once-per-job encoder is entirely weight-bandwidth
-    // bound and this moves ~4.5 bits per parameter against dequant-then-cuBLAS's
-    // ~36.
-    // The streaming parameters are GONE rather than ignored: a flag that silently
-    // does nothing is worse than no flag. Reinstating streaming — which a 12 GiB
-    // card would require, since 14 GiB does not fit — means restoring the
-    // BlockPrefetcher path, not flipping a switch.
-    load_llm_resident(f, device, dtype);
+    // Streaming exists for cards that cannot hold 14 GiB at all. It pulls each
+    // layer in on a copy stream while the previous layer computes. It is NOT a
+    // return to the old streaming path, which dequantised to bf16 — that moved
+    // ~4x the bytes over PCIe and was wrong besides.
+    //
+    // The GEMM is weight-only (W4A16) on both paths: activations stay bf16 and
+    // the 4-bit weights are unpacked in-register. That is REQUIRED rather than
+    // preferred — every one of these layers carries full_precision_matrix_mult,
+    // so the fp4 tensor-core path use_nvfp4 would take is off the table — and it
+    // is also the fastest thing available, because a once-per-job encoder is
+    // entirely weight-bandwidth bound and this moves ~4.5 bits per parameter
+    // against dequant-then-cuBLAS's ~36.
+    if (stream) load_llm_streaming(f, device, dtype, prefetch_depth);
+    else        load_llm_resident(f, device, dtype);
     spdlog::info("[h3-text] ready on {} — {} layers, hidden {}, vision {}x{}",
                  device.str(), cfg_.num_layers, cfg_.hidden, cfg_.vis_depth,
                  cfg_.vis_hidden);

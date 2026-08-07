@@ -174,6 +174,60 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
         lin->pre_quant_scale = cpu.to(src.dtype).to(src.device, /*non_blocking=*/true);
     }
 
+    // ---- NVFP4 WEIGHT-ONLY (W4A16), BEFORE the parameter walk and driven off
+    // the module map rather than it.
+    //
+    // use_nvfp4_weight_only parks an EMPTY tensor in the `weight` Parameter (the
+    // real weights live in the weight_fp4 buffer), so after the first layer load
+    // the parameter walk below skips these with numel()==0 and would never load
+    // them again. Streaming re-loads every layer every forward, so driving this
+    // from the walk would work exactly once.
+    //
+    // Everything here is issued on the caller's stream — inside the prefetcher
+    // that is the copy stream — and nothing synchronises, so a layer's H→D and
+    // its unswizzle overlap the previous layer's compute.
+    if (src.nvfp4_weight_only) {
+        for (auto& [lin_name, lin] : linears) {
+            const std::string base = prefix + lin_name;
+            const auto we  = src_fetch(src, base + ".weight");
+            const auto se  = src_fetch(src, base + ".weight_scale");
+            const auto se2 = src_fetch(src, base + ".weight_scale_2");
+            if (!we || !se || !se2 || we.dtype != "U8" || we.shape.size() != 2) continue;
+
+            const int64_t N = we.shape[0];
+            const int64_t K = we.shape[1] * 2;   // two 4-bit values per byte
+
+            auto stage = [&](const SrcTensor& s, const std::string& key,
+                             c10::ScalarType dt) {
+                auto g = at::empty(c10::IntArrayRef(s.shape),
+                                   at::TensorOptions().device(src.device).dtype(dt));
+                if (raw_stream) {
+                    async_h2d_pinned(g.data_ptr(), s.data, s.bytes, raw_stream, dev_idx);
+                } else {
+                    g.copy_(src_cpu(src, key), /*non_blocking=*/true);
+                }
+                return g;
+            };
+
+            auto wq = stage(we, base + ".weight", torch::kUInt8);
+            auto sc_raw = stage(se, base + ".weight_scale", c10::kFloat8_e4m3fn);
+            // UNSWIZZLE ONCE, on this stream. Stored in ComfyUI's cuBLAS tile
+            // layout; the W4A16 kernel indexes [N, K/16] per element.
+            auto sc = foxburrow::nvfp4_unswizzle_scale(sc_raw, N, K / 16).contiguous();
+
+            // weight_scale_2 stays on the HOST. LinearImpl::forward reads it with
+            // .item<float>(), which on a CUDA tensor is a full sync of the compute
+            // stream — 7 linears x 50 layers = 350 stalls per encode, each one
+            // blocking the host thread that is supposed to be queuing the next
+            // layer's prefetch. As a 4-byte CPU tensor the read is free and the
+            // overlap survives. record_module_stream skips non-CUDA buffers, so
+            // this is safe to leave registered.
+            auto g2 = src_cpu(src, base + ".weight_scale_2").to(torch::kFloat32).contiguous();
+
+            lin->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2));
+        }
+    }
+
     for (auto& kv : layer.named_parameters(/*recurse=*/true)) {
         auto& dst = kv.value();
         if (!dst.defined() || dst.numel() == 0) continue;
@@ -422,6 +476,24 @@ void stream_unload_qwen_layer(torch::nn::Module& layer) {
             lin->weight_fp8         = torch::Tensor{};
             lin->weight_scale       = torch::Tensor{};
             lin->pre_quant_scale    = torch::Tensor{};
+            // NVFP4 weight-only storage is REGISTERED BUFFERS, so neither the
+            // parameter walk above nor the three assignments here reach it —
+            // without this the packed weights of every streamed layer stay
+            // resident and streaming saves nothing at all.
+            //
+            // Re-seat rather than clear, and re-seat to a zero-element tensor of
+            // the SAME device and dtype: use_nvfp4_weight_only's adopt() only
+            // takes its set_data path when both match, and that path is what
+            // keeps the module's buffer map pointing at live storage. Clearing
+            // to an undefined tensor would send the next load down `dst = src`,
+            // leaving the registered buffer stale.
+            auto drop_buffer = [](torch::Tensor& t) {
+                if (!t.defined() || !t.is_cuda()) return;   // scale_2 lives on the host
+                record_compute_stream_(t);
+                t.set_data(at::empty({0}, t.options()));
+            };
+            drop_buffer(lin->weight_fp4);
+            drop_buffer(lin->weight_scale_plain);
             lin->loras.clear();
         }
     }

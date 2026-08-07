@@ -1,4 +1,6 @@
 #include "foxburrow/wan_pipeline.hpp"
+
+#include "foxburrow/progress.hpp"   // report_step: per-step progress + cancel poll
 #include "foxburrow/noise_blend.hpp"   // build_init_noise_for (variation seed)
 
 #include "foxburrow/component_id.hpp"            // payload_hash_of / content_tag
@@ -937,6 +939,8 @@ torch::Tensor WanPipeline::stage_dit_sample(const GenerateParams& req,
     }
 
     for (int i = 0; i < steps; ++i) {
+        // Per-step progress AND the cancellation poll — see progress.cpp.
+        report_step(i, steps);
         const double s_cur = sigmas[static_cast<std::size_t>(i)];
         const double s_nxt = sigmas[static_cast<std::size_t>(i) + 1];
         // Re-impose the clean conditioning frame BEFORE the model call. It is

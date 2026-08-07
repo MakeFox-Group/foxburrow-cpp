@@ -1,6 +1,7 @@
 #include "foxburrow/minimax_h3_dit.hpp"
 
 #include "foxburrow/nvfp4.hpp"
+#include "foxburrow/progress.hpp"   // throw_if_cancelled: per-block cancel poll
 #include "foxburrow/nvfp4_native.hpp"
 
 #include "foxburrow/block_prefetcher.hpp"
@@ -925,8 +926,10 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
 
     // ---- blocks ----------------------------------------------------------
     if (!streaming()) {
-        for (auto& b : blocks_)
+        for (auto& b : blocks_) {
+            foxburrow::throw_if_cancelled();   // ~95 ms granularity — see below
             h = b->forward(h, t_emb, segs, rope, silu_temb);
+        }
     } else {
         // Block streaming. Each block's four linears land on a dedicated copy
         // stream while the compute stream runs the previous block, so the PCIe
@@ -943,6 +946,12 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
             prefetch_->prefetch_via_loader([this, j] { load_block(j); });
 
         for (int i = 0; i < N; ++i) {
+            // PER-BLOCK cancel poll, not per-step. A step at 1024x1024 is ~14.6 s
+            // but a block is ~95 ms, so this is the difference between a cancel
+            // landing in a blink and one the user watches for a quarter minute.
+            // `h` is the running hidden state and is consistent between blocks,
+            // and the whole tensor is discarded on unwind anyway.
+            foxburrow::throw_if_cancelled();
             prefetch_->wait_for_next();
             h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, silu_temb);
             if (i + D < N) {

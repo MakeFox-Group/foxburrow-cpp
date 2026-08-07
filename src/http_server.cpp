@@ -3311,6 +3311,18 @@ static void ws_dispatch_frame(WSSession* session, Dispatcher& dispatcher,
         } else {
             reason = "no such job";
         }
+        // LOG THE RECEIPT. This handler used to ack silently, so a cancel that
+        // arrived and a cancel that never did looked identical in the log --
+        // which cost real time chasing a job that kept running after the bot
+        // reported it cancelled. The ACTUAL stop is logged separately by the
+        // GpuRunner when the running stage unwinds.
+        if (ok) {
+            spdlog::info("[cancel] received for job {} — marked Cancelled, "
+                         "stages will unwind at their next step boundary", jid);
+        } else {
+            spdlog::warn("[cancel] received for job '{}' — NOT cancelled: {}",
+                         jid, reason);
+        }
         nlohmann::json a;
         a["type"]   = "ack";
         a["of"]     = "cancel";

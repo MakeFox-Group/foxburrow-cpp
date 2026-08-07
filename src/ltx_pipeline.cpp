@@ -1,4 +1,6 @@
 #include "foxburrow/ltx_pipeline.hpp"
+
+#include "foxburrow/progress.hpp"   // report_step: per-step progress + cancel poll
 #include "foxburrow/noise_blend.hpp"   // build_init_noise_for (variation seed)
 
 #include "foxburrow/oom_recovery.hpp"   // is_cuda_oom (tiled-VAE shrink-on-OOM)
@@ -1746,6 +1748,10 @@ torch::Tensor LtxPipeline::stage_dit_sample(const GenerateParams& req, const Geo
                                     0.95, 2.05, true, 0.1,
                                     /*manual_8step_ladder=*/!use_ltxv);
         for (int i = 0; i < req.steps; ++i) {
+            // Per-step progress AND the cancellation poll (report_step does both
+            // -- see progress.cpp). Without this a cancelled LTX job kept its GPU
+            // lane until every step finished.
+            report_step(i, req.steps);
             const double s_i = sig[static_cast<std::size_t>(i)], s_n = sig[static_cast<std::size_t>(i) + 1];
             // Guide blends into the model INPUT and back onto the denoised
             // OUTPUT; the running x stays unmasked (KSamplerX0Inpaint).

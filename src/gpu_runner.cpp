@@ -1,5 +1,7 @@
 #include "foxburrow/gpu_runner.hpp"
 
+#include "foxburrow/progress.hpp"   // ThreadStageHooks: per-stage progress + cancel
+
 #include "foxburrow/runtime_tuning.hpp"   // INI test_fault_inject (was FOXBURROW_TEST_INJECT)
 #include "foxburrow/numa.hpp"
 #include "foxburrow/oom_recovery.hpp"   // detail::drop_all_pipelines (terminal OOM backstop)
@@ -354,7 +356,53 @@ void GpuRunner::loop() {
                                  lane_.index(), stage.op_tag(), stage.job_id(), others_before);
                 }
 
-                stage.run(lane_, bus_);
+                // INSTALL THE PER-STAGE THREAD HOOKS for the duration of run().
+                //
+                // These were declared in progress.hpp from the start but NEVER
+                // installed anywhere, so report_step() forwarded to a null hook
+                // on every engine -- which is why per-step progress never moved --
+                // and nothing existed for a running stage to poll for cancel.
+                //
+                // The cancel hook reads the stage's own state, which is what
+                // WorkQueue::cancel() sets, so `Stage::set_state(Cancelled)`
+                // becomes a real stop rather than bookkeeping.
+                foxburrow::ThreadStageHooks _hooks(
+                    [&stage](int step, int total) {
+                        if (total > 0)
+                            stage.set_progress(100.0 * static_cast<double>(step)
+                                                     / static_cast<double>(total));
+                    },
+                    [](c10::Device, foxburrow::PipelineStage) { },
+                    [&stage] { return stage.state() == StageState::Cancelled; });
+
+                // Refuse to start work already cancelled between claim and here.
+                foxburrow::throw_if_cancelled();
+                try {
+                    stage.run(lane_, bus_);
+                } catch (const foxburrow::CancelledSignal&) {
+                    // RELEASE THE WORKSPACE, KEEP THE MODELS.
+                    //
+                    // clear_input_cache() drops the retry cache, which
+                    // DELIBERATELY retains this stage's input tensors so an OOM
+                    // can re-run in place. On a cancel there is no retry coming,
+                    // so holding them just pins latents and activations that
+                    // nothing will read -- the same call the success path makes
+                    // below, for the same reason.
+                    //
+                    // Everything else unwinds on its own and SHOULD: the VRAM
+                    // reservation is RAII, and the intermediate tensors are
+                    // locals whose blocks return to the caching pool where the
+                    // next job reuses them.
+                    //
+                    // Deliberately NOT touching the component stores. The loaded
+                    // DiT/VAE/text encoder are content-addressed and shared; the
+                    // next job almost certainly wants the very same weights, and
+                    // evicting them here would turn a cancel into a multi-second
+                    // reload penalty for an unrelated job. Cancelling frees the
+                    // WORK, not the MODEL.
+                    stage.clear_input_cache();
+                    throw;
+                }
                 // This stage's own reservation is released by the time run()
                 // returns, so what remains is other holders.
                 // Sampled AFTER run() returns, at which point this stage's own
@@ -437,6 +485,16 @@ void GpuRunner::loop() {
 
         try {
             run_and_finish();
+        } catch (const foxburrow::CancelledSignal&) {
+            // ORDERLY STOP, not a failure. A running stage polled
+            // throw_if_cancelled() and bailed at a clean boundary. Its state is
+            // already Cancelled (WorkQueue::cancel set it, which is what the poll
+            // observed), so there is nothing to terminalise -- the point is that
+            // we unwind NOW and release the lane instead of finishing 20 steps of
+            // work nobody wants.
+            spdlog::info("[gpu-{}] stage CANCELLED mid-run — unwinding, lane released",
+                         lane_.index());
+            throw;   // the outer frame does the lane/bookkeeping teardown
         } catch (const std::exception& e) {
             // NEVER-OOM BACKSTOP. The ledger admitted this work but the card
             // couldn't physically hold it — caching-pool churn across many

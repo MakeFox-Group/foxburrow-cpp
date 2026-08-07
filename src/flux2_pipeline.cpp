@@ -8,6 +8,7 @@
 #include "foxburrow/flux2_pipeline.hpp"
 
 #include "foxburrow/flux2_dit.hpp"
+#include "foxburrow/progress.hpp"               // report_step: progress + cancel poll
 #include "foxburrow/component_id.hpp"            // content_tag / payload_hash_of
 #include "foxburrow/component_model.hpp"         // content-addressed shared component masters
 #include "foxburrow/stage_bus.hpp"   // ComponentLoadScope / stage_model_or (load timing)
@@ -806,6 +807,8 @@ torch::Tensor Flux2Pipeline::stage_dit_sample(const GenerateParams& req,
     // the denoise loop (byte-identical to the inline per-step computation).
     auto pre = impl_->dit_precompute_streamed(img_ids, text_ctx, txt_ids);
     for (int step = 0; step < steps; ++step) {
+        // Per-step progress AND the cancellation poll — see progress.cpp.
+        report_step(step, steps);
         const double t_curr = schedule[step];
         const double t_prev = schedule[step + 1];
         // Build the timestep in fp32 (see stage note above): the ×1000 FLUX

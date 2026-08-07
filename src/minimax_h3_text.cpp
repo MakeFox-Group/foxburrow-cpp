@@ -401,13 +401,24 @@ int64_t int8_convrot_group_of(SafetensorsFile& f, const std::string& base) {
 }  // namespace
 
 torch::Tensor MinimaxH3TextEncoderImpl::embed_ids(const torch::Tensor& ids) const {
-    // The embedding table is quantised in some checkpoints and not others: the
-    // NVFP4 release stores int8 rows with a per-row scale, the int8_convrot
-    // release stores the table at bf16 with no scale at all. Branch on the scale
-    // rather than the file, so a table that needs no dequant is not handed a
-    // meaningless one.
+    // The embedding table is quantised differently across checkpoints, so branch
+    // on the SCALE'S SHAPE rather than on the file. Three forms exist in the
+    // wild, and all three are self-consistent:
+    //
+    //   none                -- int8_convrot stores the table at bf16
+    //   [vocab, 1] per-row  -- Comfy-Org's NVFP4 build
+    //   [] tensor-wide      -- e.g. the Heretic NVFP4 build
     if (!embed_scale.defined() || embed_scale.numel() == 0)
         return embed_weight_i8.index_select(0, ids).to(dtype_);
+
+    // TENSOR-WIDE: one number for the whole table, so there is nothing to look
+    // up. index_select on a 0-dim scale is what threw
+    //   "index_select(): Index to scalar can have only 1 value, got 11"
+    // and it fails on the FIRST prompt, so it can never reach the model.
+    if (embed_scale.numel() == 1) {
+        auto rows = embed_weight_i8.index_select(0, ids).to(torch::kFloat32);
+        return (rows * embed_scale.to(torch::kFloat32).item<double>()).to(dtype_);
+    }
 
     // Per-ROW int8 scale: the dequantisation depends on which token was looked
     // up, so it cannot be folded into a single tensor-wide factor.

@@ -1138,6 +1138,12 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.wan.fp8 = get_or<std::string>(*s, "fp8", c.wan.fp8);
     }
 
+    // [minimax_h3] — MiniMax-H3 family tunables.
+    if (auto* s = find_section(ini, "minimax_h3")) {
+        c.minimax_h3.text_encoder =
+            get_or<std::string>(*s, "text_encoder", c.minimax_h3.text_encoder);
+    }
+
     // [ltx] — LTX-2.3 (video) family tunables.
     if (auto* s = find_section(ini, "ltx")) {
         c.ltx.cuda_graph = get_or<bool>(*s, "cuda_graph", c.ltx.cuda_graph);

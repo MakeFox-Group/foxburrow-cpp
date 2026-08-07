@@ -290,7 +290,9 @@ std::filesystem::path h3_dit_path() {
     return g_h3_dir / "minimax_h3_fl2va_pruned_nvfp4.safetensors";
 }
 std::filesystem::path h3_text_path() {
-    return g_h3_dir / "text_encoders" / "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+    // [minimax_h3] text_encoder, defaulting to the Comfy-Org build. Was hardcoded,
+    // so swapping encoders meant renaming a file and losing which one was running.
+    return g_h3_dir / "text_encoders" / runtime_tuning().h3_text_encoder;
 }
 std::filesystem::path h3_video_vae_path() {
     return g_h3_dir / "vae" / "minimax_h3_video_vae_fp16.safetensors";

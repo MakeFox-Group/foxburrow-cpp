@@ -50,6 +50,8 @@ struct RuntimeTuning {
     // transfer is shorter than its compute the prefetcher hides it entirely, so
     // it removes the upfront weight load AND drops resident VRAM to a couple of
     // blocks, which can stop two components evicting each other every job.
+    // [minimax_h3] text_encoder — filename inside <models>/minimax_h3/text_encoders/.
+    std::string h3_text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
     std::set<std::string> always_stream;
     bool stream_always(const std::string& label) const {
         return always_stream.count(label) != 0;

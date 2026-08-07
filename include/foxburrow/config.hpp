@@ -446,6 +446,19 @@ struct WanConfig {
     std::string fp8 = "auto";
 };
 
+struct MinimaxH3Config_ {
+    // [minimax_h3] text_encoder — FILENAME (not a path) inside <models>/minimax_h3/
+    // text_encoders/. The encoder was hardcoded, so swapping it meant renaming a
+    // file and losing which build was actually running.
+    //
+    // Any Qwen3-VL-32B H3 conditioning encoder the loader can read works: it
+    // reports what it found ("N NVFP4 weight-only, N plain, N AWQ pre-scales"),
+    // and a build with no AWQ pre-scales simply reports 0 for them rather than
+    // mis-scaling. A TAIL-ONLY file (layers 50-63) is NOT a valid encoder here --
+    // it has no tokenizer, embedding or vision tower.
+    std::string text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+};
+
 // [ltx] — LTX-2.3 (video) family tunables.
 struct LtxConfig {
     // Capture the resident DiT step into a CUDA graph and replay it each sampler
@@ -708,6 +721,7 @@ struct Config {
     AnimaConfig      anima;                 // [anima] section — Cosmos DiT family tunables
     WanConfig        wan;                   // [wan] section — Wan 2.2 video family tunables
     LtxConfig        ltx;                    // [ltx] section — LTX-2.3 video family tunables
+    MinimaxH3Config_ minimax_h3;            // [minimax_h3] section — H3 family tunables
     std::vector<GpuConfig> gpus;            // one per [GPU-...] section
 };
 

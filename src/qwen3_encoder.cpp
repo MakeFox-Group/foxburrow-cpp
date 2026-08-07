@@ -243,7 +243,24 @@ void stream_load_qwen_layer(torch::nn::Module& layer, int layer_idx,
             // GPU dequant. dequant_nvfp4_to_bf16 is device-agnostic; with GPU
             // inputs every op (bitwise_*, index_select, stack, mul) runs on
             // the current stream (= copy stream inside prefetcher).
-            auto bf16_gpu = dequant_nvfp4_to_bf16(u8_gpu, scale_gpu, gscale, dst_sizes[1]);
+            //
+            // BLOCKED SCALE. This call OMITTED the flag and so took the default,
+            // false — the only NVFP4 call site in the tree that did; ltx_dit
+            // (x2), gemma3_encoder and both nvfp4_native paths all pass true.
+            // Every checkpoint ComfyUI's quantiser writes is blocked, and
+            // reading a blocked scale as a plain one applies each scale to the
+            // wrong 16 weights: the result is not an error, it is a model that
+            // loads, runs, and emits confident nonsense.
+            //
+            // It went unnoticed because Z-Image and Flux2 — the only users of
+            // this loader until now — ship fp8_mixed Qwen3, which takes the
+            // F8_E4M3 branch below and never reaches here. MiniMax-H3's
+            // Qwen3-VL-32B is the first NVFP4 file through this path, and the
+            // symptom was exactly what the header warns about: the text encoder
+            // produced plausible, prompt-varying, meaningless states, so video
+            // generated cleanly and ignored the prompt entirely.
+            auto bf16_gpu = dequant_nvfp4_to_bf16(u8_gpu, scale_gpu, gscale, dst_sizes[1],
+                                                  /*blocked_scale=*/true);
             if (bf16_gpu.sizes() != dst_sizes) {
                 std::string ds, bs;
                 for (auto d : dst_sizes)        { ds += std::to_string(d) + "x"; }

@@ -417,10 +417,25 @@ MinimaxH3Config MinimaxH3DiTImpl::config_from_file(SafetensorsFile& f) {
     // produces a model that loads and generates noise.
     c.hidden   = dim("condition_proj.weight", 0);
     c.text_dim = dim("condition_proj.weight", 1);
-    // qkv/mlp weights are NVFP4-PACKED: the stored in-dim is half the real one.
+    // OUT-dims are stored plainly in every format, so this needs no correction.
     c.inner_from_qkv = dim("blocks.0.attn.qkv_proj.weight", 0) / 3;
     c.num_heads      = static_cast<int>(c.inner_from_qkv / c.head_dim);
-    c.ffn            = dim("blocks.0.mlp.fc2.weight", 1) * 2;
+
+    // IN-dims are NOT format-independent. NVFP4 packs two 4-bit values per byte
+    // and stores [out, in/2], so the in-dim reads HALF the real width and has to
+    // be doubled. INT8 (and bf16) store [out, in] unpacked, where that same
+    // doubling silently yields twice the true ffn -- which is not a load error:
+    // the model builds, and H3MLPImpl::forward then narrows fc1's output at
+    // 2*ffn into a tensor only 2*ffn wide and dies with
+    // "start (28672) + length (28672) exceeds dimension size (28672)".
+    //
+    // Key off the STORED DTYPE rather than the filename or a config flag: the
+    // dtype is the thing that actually determines the layout.
+    const auto fc2 = f.get("blocks.0.mlp.fc2.weight");
+    if (!fc2) throw std::runtime_error("minimax-h3: checkpoint missing "
+                                       "'blocks.0.mlp.fc2.weight'");
+    const bool packed_in = (fc2->dtype == "U8");
+    c.ffn            = dim("blocks.0.mlp.fc2.weight", 1) * (packed_in ? 2 : 1);
     c.time_embed_dim = dim("adaln_t_table", 1);
     c.adaln_grid     = dim("adaln_t_table", 0);
     c.rope_inv_len   = dim("rope.inv_freq", 0);

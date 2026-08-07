@@ -53,6 +53,13 @@ const Qwen3Tokenizer& h3_tokenizer() {
     return tok;
 }
 
+// Is this request a large enough slice of the card that the allocator's held
+// pool is worth returning to the driver before doing anything else?
+bool budget_fraction_is_large(Gpu& card, std::size_t need) {
+    const std::size_t budget = card.budget_bytes();
+    return budget == 0 || need * 4 >= budget;   // >= 25% of the card
+}
+
 std::unordered_set<ledger::Token> h3_active(std::initializer_list<ledger::Token> ts) {
     std::unordered_set<ledger::Token> s;
     for (auto t : ts) if (t != ledger::kInvalidToken) s.insert(t);
@@ -70,9 +77,30 @@ void h3_ensure_vram(torch::Device dev, std::size_t need,
     if (need == 0) return;
     Gpu& card = Gpus::instance().card(dev.index());
     if (!card.has_ledger()) return;
-    const std::size_t avail0 = card.available_bytes();
+
+    // RECLAIM THE ALLOCATOR POOL FIRST, BEFORE ASKING THE LEDGER TO EVICT.
+    //
+    // Eviction can only free what the ledger has REGISTERED. A component that
+    // has been dropped but whose segments the caching allocator is still
+    // holding is invisible to it — the registry correctly reports "nothing to
+    // free" while the card has nothing available either.
+    //
+    // Measured, a 768x768 job following a completed one: reserved 31310 MiB,
+    // LIVE 64 MiB. Every byte was in the allocator's free pool. h3_ensure_vram
+    // reclaimed only AFTER the eviction attempt, so the 16 GiB text-encoder load
+    // hit four allocator OOMs and failed the job; the reclaim that eventually
+    // ran returned 31246 MiB in one call.
+    //
+    // Ordering it first costs nothing when the pool is already tight-fitting and
+    // is the difference between a working card and a dead one when it is not.
     const std::size_t budget = card.budget_bytes();
-    const bool tight = budget > 0 && need * 10 >= budget * 6;
+    if (budget_fraction_is_large(card, need)) card.reclaim_pool_if_tight(need);
+
+    const std::size_t avail0 = card.available_bytes();
+    // A load this large relative to the card must clear it rather than shave the
+    // shortfall: at >40% of budget the "evict only the deficit" path leaves the
+    // card fragmented enough that the next big allocation fails anyway.
+    const bool tight = budget > 0 && need * 10 >= budget * 4;
     std::size_t freed = 0;
     if (tight)                 freed = card.evict_for(need, active, soft_active);
     else if (need > avail0)    freed = card.evict_for(need - avail0, active, soft_active);
@@ -258,6 +286,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
     if (const auto warm = h3_text_cache().resident_copy(payload, device_, dtype_, lane_slot());
         text_ && warm.valid()) {
         text_token_ = warm.token();
+        text_payload_ = payload;
         text_mu_    = warm.mutation_mu_ptr();
     } else if (text_) {
         unload_text();
@@ -281,6 +310,7 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
                 m = MinimaxH3TextEncoder(cfg);
             });
         text_ = loaded.model;
+        text_payload_ = payload;
         text_mu_ = loaded.mu;
         publish_writer_fence(text_mu_, device_);
         text_token_ = loaded.token;
@@ -290,7 +320,24 @@ MinimaxH3TextEncoder& MinimaxH3Pipeline::load_text() {
     return text_;
 }
 void MinimaxH3Pipeline::unload_text() {
-    text_token_ = ledger::kInvalidToken; text_ = MinimaxH3TextEncoder{nullptr};
+    // RELEASE IT FOR REAL, not just this pipeline's handle.
+    //
+    // Every other component here can afford to stay warm in the store after the
+    // handle goes; the text encoder cannot. It is ~16 GiB on a 31 GiB card, so a
+    // copy the store keeps "for reuse" is a copy the DiT's 11.9 GiB cannot fit
+    // beside — and the ledger reports it as available because the ENTRY was
+    // evicted even though the module is still alive.
+    //
+    // Measured: the second job on a warm card reached text_encode with the
+    // registry declaring 30.5 GiB available and the driver holding 226 MiB free.
+    // Eviction had dropped the entries; nothing had dropped the modules.
+    //
+    // Handle first, then the store — drop() rechecks the refcount under the
+    // registry lock and DECLINES while any holder remains.
+    text_token_ = ledger::kInvalidToken;
+    text_ = MinimaxH3TextEncoder{nullptr};
+    if (text_payload_ != ComponentPayloadHash{})
+        h3_text_cache().drop(text_payload_, device_, dtype_);
 }
 
 MinimaxH3DiT& MinimaxH3Pipeline::load_dit() {
@@ -304,8 +351,10 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit() {
         unload_dit();
     }
     if (!dit_) {
-        // The text encoder must be gone: 4 GiB resident + 11.9 packed + the
-        // sampler's activations do not co-fit with room to spare.
+        // The text encoder must be GONE, not merely un-handled: ~16 GiB resident
+        // + the DiT's 11.9 packed + the sampler's activations exceed the card.
+        // Dropping the handle only releases a refcount — the ledger evicts it,
+        // which is why kH3TextResidentBytes has to be honest.
         unload_text();
         const auto warm_tok = h3_dit_cache()
             .resident_copy(payload, device_, dtype_, lane_slot()).token();

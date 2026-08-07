@@ -46,6 +46,7 @@
 #include "foxburrow/minimax_h3_text.hpp"
 #include "foxburrow/minimax_h3_vae.hpp"
 #include "foxburrow/model_family.hpp"
+#include "foxburrow/component_id.hpp"
 #include "foxburrow/pipeline.hpp"
 #include "foxburrow/shared_module_guard.hpp"
 #include "foxburrow/vram_ledger.hpp"
@@ -175,6 +176,9 @@ private:
     // ordered. See shared_module_guard.hpp.
     std::shared_ptr<std::shared_mutex> text_mu_, dit_mu_, vvae_mu_, avae_mu_;
 
+    // Payload of the resident text encoder, so unload_text() can drop the STORE
+    // entry and not merely this pipeline's handle. See unload_text().
+    ComponentPayloadHash text_payload_{};
     ledger::Token text_token_ = ledger::kInvalidToken;
     ledger::Token dit_token_  = ledger::kInvalidToken;
     ledger::Token vvae_token_ = ledger::kInvalidToken;

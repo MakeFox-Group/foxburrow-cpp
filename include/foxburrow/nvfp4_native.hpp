@@ -34,6 +34,28 @@ bool has_nvfp4_tensorcores(torch::Device device);
 // the software dequant; nvfp4_linear then uses the dequant path.
 bool native_gemm_trusted();
 
+// WEIGHT-ONLY NVFP4 GEMM (W4A16): y = x @ dequant(W)^T + bias, activations kept
+// at bf16 and the 4-bit weights unpacked IN-REGISTER.
+//
+// This is the path for a checkpoint tagged full_precision_matrix_mult — the
+// quantiser saying it was not calibrated for 4-bit activations, so the fp4
+// tensor cores are off the table. The alternative that honours that,
+// dequantise-then-cuBLAS, moves ~36 bits of memory traffic per parameter
+// (read 4.5 packed + write 16 bf16 + read 16 back) where this moves ~4.5, and a
+// once-per-job encoder is entirely weight-bandwidth-bound.
+//
+// `w_scale_plain` must be the UNSWIZZLED [N, K/16] e4m3 scale — see
+// nvfp4_unswizzle_scale(), which callers do once at load rather than making the
+// kernel walk a cuBLAS tile layout on every element.
+//
+// Intended for SKINNY M (tokens << N,K). Above a few hundred rows the
+// arithmetic starts to dominate and dequant + cuBLAS is faster.
+at::Tensor nvfp4_w4a16_linear(const at::Tensor& x_bf16,
+                              const at::Tensor& w_fp4,
+                              const at::Tensor& w_scale_plain,
+                              float global_scale,
+                              const at::Tensor& bias);
+
 // y = x @ W^T + bias, with W held as packed NVFP4.
 //
 //   x                  [..., K]  bf16

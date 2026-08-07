@@ -220,13 +220,18 @@ inline constexpr std::size_t kLtxDitResidentBytes = 10240ull * 1024 * 1024;
 inline constexpr std::size_t kLtxTaeBytes         = 1440ull * 1024 * 1024;   // registry-measured 1395.4 MiB
 
 // ---- MiniMax-H3 -----------------------------------------------------------
-// The text encoder is 15.7 GiB packed on disk and would be ~50 GiB dequantised,
-// but its 50 decoder layers STREAM: what stays resident is the int8 embedding
-// table (~0.8 GiB), the 27-block vision tower (~0.9 GiB) and the two-layer
-// prefetch window (~2 GiB of dequantised bf16). Declaring the file size here
-// would make every H3 DAG cold_infeasible on the very cards that can run it;
-// declaring the dequantised size would refuse every card in the fleet.
-inline constexpr std::size_t kH3TextResidentBytes = 4200ull * 1024 * 1024;
+// The text encoder is RESIDENT AND PACKED: ~14 GiB of NVFP4 weights, the int8
+// embedding table (~0.8 GiB) and the 27-block vision tower (~0.9 GiB).
+//
+// It used to stream, and this constant used to say 4200 MiB — the prefetch
+// window. When the layers became resident and this did not follow, the ledger
+// believed the encoder cost a quarter of what it does, declined to evict it
+// before the DiT's 11.9 GiB landed, and the card went to ~510 MiB free with
+// allocator OOM-retries in the middle of h3_dit_sample.
+//
+// A component's declared cost is what the ledger evicts against; it is not
+// documentation.
+inline constexpr std::size_t kH3TextResidentBytes = 16000ull * 1024 * 1024;
 // Sampler activations at the reference 1344x768x124 shape. The pack is one
 // sequence of ~text + 2*audio_t + video_tokens rows at 5376 wide, and attention
 // over it is what dominates — not the weights.

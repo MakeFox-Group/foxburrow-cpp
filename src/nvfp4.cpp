@@ -44,6 +44,11 @@ static torch::Tensor from_blocked_scale(const torch::Tensor& stored,
     return t.narrow(0, 0, rows).narrow(1, 0, cols).contiguous();
 }
 
+torch::Tensor nvfp4_unswizzle_scale(const torch::Tensor& stored_scale,
+                                    int64_t rows, int64_t cols) {
+    return from_blocked_scale(stored_scale, rows, cols);
+}
+
 torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
                                     const torch::Tensor& weight_scale_fp8_in,
                                     float global_scale,

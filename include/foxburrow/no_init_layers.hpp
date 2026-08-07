@@ -117,7 +117,14 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
             ? input_raw * pre_quant_scale.to(input_raw.scalar_type())
             : input_raw;
         torch::Tensor out;
-        if (nvfp4_gemm_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
+        if (nvfp4_w4a16_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
+            // Weight-only: 4-bit weights stay packed and resident, activations
+            // stay bf16. See use_nvfp4_weight_only for why this and not the
+            // tensor-core path.
+            out = foxburrow::nvfp4::nvfp4_w4a16_linear(
+                input, weight_fp4, weight_scale_plain,
+                weight_scale_2.to(torch::kFloat32).item<float>(), bias);
+        } else if (nvfp4_gemm_ && weight_fp4.defined() && weight_fp4.numel() > 0) {
             // Native NVFP4 GEMM. Weights stay PACKED at 4 bits, so a 12B encoder
             // is ~6 GiB resident rather than the ~24 GiB it would be dequantised
             // to bf16 -- dequantising fp4 makes a model bigger than its fp8 copy,
@@ -378,7 +385,49 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
         nvfp4_gemm_ = true;
     }
 
-    bool is_nvfp4() const { return nvfp4_gemm_; }
+    // WEIGHT-ONLY NVFP4 (W4A16). Same packed weights as use_nvfp4, but the GEMM
+    // keeps activations at bf16 and unpacks the 4-bit weights in-register.
+    //
+    // For a checkpoint tagged {"format":"nvfp4","full_precision_matrix_mult":
+    // true} this is the ONLY correct resident path: that flag is the quantiser
+    // stating the model was not calibrated for 4-bit ACTIVATIONS, which is what
+    // use_nvfp4's tensor-core path would impose. The alternative that respects
+    // it — dequantise the whole layer to bf16 — costs 4x the VRAM and turns a
+    // 14 GiB encoder into a 50 GiB one that fits nothing.
+    //
+    // Takes the UNSWIZZLED [N, K/16] scale (nvfp4_unswizzle_scale), because the
+    // kernel indexes it per element.
+    void use_nvfp4_weight_only(torch::Tensor packed, torch::Tensor plain_scale,
+                               torch::Tensor global_scale) {
+        auto adopt = [](torch::Tensor& dst, const torch::Tensor& src) {
+            if (dst.defined() && src.defined()
+                && dst.scalar_type() == src.scalar_type()
+                && dst.device() == src.device()) {
+                dst.set_data(src);
+            } else {
+                dst = src;
+            }
+        };
+        // Registered for the same reason use_nvfp4 registers its three: these
+        // ARE the weights, and record_module_stream must be able to see them.
+        if (!nvfp4_w4a16_registered_) {
+            weight_fp4         = register_buffer("weight_fp4",         packed);
+            weight_scale_plain = register_buffer("weight_scale_plain", plain_scale);
+            weight_scale_2     = register_buffer("weight_scale_2",     global_scale);
+            nvfp4_w4a16_registered_ = true;
+        } else {
+            adopt(weight_fp4,         packed);
+            adopt(weight_scale_plain, plain_scale);
+            adopt(weight_scale_2,     global_scale);
+        }
+        nvfp4_w4a16_ = true;
+    }
+
+    bool is_nvfp4() const { return nvfp4_gemm_ || nvfp4_w4a16_; }
+
+    torch::Tensor weight_scale_plain;      // [N, K/16] e4m3, unswizzled
+    bool nvfp4_w4a16_registered_ = false;
+    bool nvfp4_w4a16_ = false;             // weight-only path (use_nvfp4_weight_only)
 
     bool  nvfp4_registered_ = false;  // buffers registered once; reloads set_data
     bool  fp8_registered_   = false;  // same, for the fp8 path

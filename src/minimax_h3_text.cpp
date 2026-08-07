@@ -1,5 +1,8 @@
 #include "foxburrow/minimax_h3_text.hpp"
 
+#include "foxburrow/nvfp4.hpp"
+#include "foxburrow/nvfp4_native.hpp"
+
 #include <ATen/ATen.h>
 #include <spdlog/spdlog.h>
 
@@ -387,6 +390,82 @@ torch::Tensor MinimaxH3TextEncoderImpl::embed_ids(const torch::Tensor& ids) cons
     return (rows * sc).to(dtype_);
 }
 
+// Load the 50 decoder layers RESIDENT: NVFP4 weights stay packed, the block
+// scale is unswizzled once here so the kernel can index it per element, and the
+// AWQ pre_quant_scale rides along on the layers that carry one.
+void MinimaxH3TextEncoderImpl::load_llm_resident(SafetensorsFile& f,
+                                                 torch::Device device,
+                                                 c10::ScalarType dtype) {
+    torch::NoGradGuard ng;
+    int packed = 0, plain = 0, awq = 0, missing = 0;
+
+    auto put = [&](torch::Tensor dst, const std::string& key, c10::ScalarType dt) {
+        auto e = f.get(key);
+        if (!e) { ++missing; spdlog::warn("[h3-text] missing {}", key); return; }
+        dst.set_data(f.materialize(key).to(dt).to(device));
+    };
+
+    auto put_lin = [&](nn::Linear& l, const std::string& base) {
+        auto we  = f.get(base + ".weight");
+        auto se  = f.get(base + ".weight_scale");
+        auto se2 = f.get(base + ".weight_scale_2");
+        if (we && se && se2 && we->dtype == "U8") {
+            const int64_t N = static_cast<int64_t>(we->shape[0]);
+            const int64_t K = static_cast<int64_t>(we->shape[1]) * 2;
+            auto wq = f.materialize(base + ".weight").to(device);
+            // UNSWIZZLE ONCE. The stored scale is in ComfyUI's cuBLAS tile
+            // layout; the kernel wants [N, K/16] so it can index per element.
+            auto sc = foxburrow::nvfp4_unswizzle_scale(
+                          f.materialize(base + ".weight_scale").to(device), N, K / 16)
+                          .contiguous();
+            auto g2 = f.materialize(base + ".weight_scale_2")
+                          .to(torch::kFloat32).to(device);
+            l->use_nvfp4_weight_only(std::move(wq), std::move(sc), std::move(g2));
+            l->weight.set_data(at::empty({0},
+                at::TensorOptions().device(device).dtype(dtype)));
+            ++packed;
+        } else if (we) {
+            put(l->weight, base + ".weight", dtype);
+            ++plain;
+        } else {
+            ++missing;
+        }
+        // AWQ moves per-input-channel scale out of the weight and into the
+        // activation; the layers that carry one are meaningless without it.
+        if (f.get(base + ".pre_quant_scale")) {
+            l->pre_quant_scale =
+                f.materialize(base + ".pre_quant_scale").to(dtype).to(device);
+            ++awq;
+        }
+        if (l->bias.defined() && f.get(base + ".bias"))
+            put(l->bias, base + ".bias", dtype);
+    };
+
+    for (int i = 0; i < cfg_.num_layers; ++i) {
+        const std::string p = "model.layers." + std::to_string(i) + ".";
+        auto* layer = llm->layers[static_cast<std::size_t>(i)]->as<Qwen3DecoderLayerImpl>();
+        put_lin(layer->self_attn->q_proj, p + "self_attn.q_proj");
+        put_lin(layer->self_attn->k_proj, p + "self_attn.k_proj");
+        put_lin(layer->self_attn->v_proj, p + "self_attn.v_proj");
+        put_lin(layer->self_attn->o_proj, p + "self_attn.o_proj");
+        put_lin(layer->mlp->gate_proj,    p + "mlp.gate_proj");
+        put_lin(layer->mlp->up_proj,      p + "mlp.up_proj");
+        put_lin(layer->mlp->down_proj,    p + "mlp.down_proj");
+        put(layer->self_attn->q_norm->weight, p + "self_attn.q_norm.weight", dtype);
+        put(layer->self_attn->k_norm->weight, p + "self_attn.k_norm.weight", dtype);
+        put(layer->input_layernorm->weight,   p + "input_layernorm.weight", dtype);
+        put(layer->post_attention_layernorm->weight,
+            p + "post_attention_layernorm.weight", dtype);
+    }
+
+    spdlog::info("[h3-text] LLM resident: {} NVFP4 weight-only, {} plain, "
+                 "{} AWQ pre-scales, {} missing",
+                 packed, plain, awq, missing);
+    if (missing > 0)
+        throw std::runtime_error("minimax-h3 text: " + std::to_string(missing) +
+                                 " LLM tensors missing from the checkpoint");
+}
+
 void MinimaxH3TextEncoderImpl::load(SafetensorsFile& f, torch::Device device,
                                     c10::ScalarType dtype, bool stream,
                                     int prefetch_depth) {
@@ -400,19 +479,25 @@ void MinimaxH3TextEncoderImpl::load(SafetensorsFile& f, torch::Device device,
 
     visual->load(f, device, dtype);
 
-    // THE 50 DECODER LAYERS STREAM. Dequantised to bf16 they are ~50 GiB; the
-    // BlockPrefetcher keeps the packed NVFP4 in host RAM and materialises two
-    // layers at a time, which is what lets this run on one card at all.
-    Qwen3StreamingSource src;
-    src.file   = &f;
-    src.device = device;
-    src.dtype  = dtype;
-    src.prefetch_depth = prefetch_depth;
-    if (!stream) {
-        spdlog::warn("[h3-text] streaming disabled — the dequantised encoder needs "
-                     "~50 GiB and will not fit any card in the fleet");
-    }
-    llm->set_streaming_source(src);
+    // THE 50 DECODER LAYERS STAY RESIDENT AND PACKED.
+    //
+    // They used to stream, because dequantised to bf16 they are ~50 GiB and fit
+    // nothing. PACKED they are ~14 GiB and fit a 5090 with room to spare once
+    // the DiT is evicted — which the stage DAG already does between
+    // h3_text_encode and h3_dit_sample. So the streaming existed only to work
+    // around a dequantisation this path no longer performs.
+    //
+    // The GEMM is weight-only (W4A16): activations stay bf16 and the 4-bit
+    // weights are unpacked in-register. That is REQUIRED here rather than
+    // preferred — every one of these layers carries
+    // full_precision_matrix_mult, so the fp4 tensor-core path use_nvfp4 would
+    // take is off the table — and it happens to also be the fastest thing
+    // available, because a once-per-job encoder is entirely weight-bandwidth
+    // bound and this moves ~4.5 bits per parameter against dequant-then-cuBLAS's
+    // ~36.
+    (void)stream;
+    (void)prefetch_depth;
+    load_llm_resident(f, device, dtype);
     spdlog::info("[h3-text] ready on {} — {} layers, hidden {}, vision {}x{}",
                  device.str(), cfg_.num_layers, cfg_.hidden, cfg_.vis_depth,
                  cfg_.vis_hidden);

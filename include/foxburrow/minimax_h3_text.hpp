@@ -201,6 +201,10 @@ public:
 
 private:
     torch::Tensor embed_ids(const torch::Tensor& ids) const;
+    // Loads the 50 decoder layers RESIDENT with packed NVFP4 weights. See the
+    // definition for why these no longer stream.
+    void load_llm_resident(SafetensorsFile& f, torch::Device device,
+                           c10::ScalarType dtype);
 
     MinimaxH3TextConfig cfg_;
     torch::Device  device_{torch::kCPU};

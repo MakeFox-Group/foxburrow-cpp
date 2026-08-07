@@ -38,4 +38,15 @@ torch::Tensor dequant_nvfp4_to_bf16(const torch::Tensor& weight_u8,
                                     int64_t expected_in_dim,
                                     bool blocked_scale = false);
 
+// Undo ComfyUI's cuBLAS tile swizzle: stored blocked scale -> plain [rows, cols]
+// e4m3, padding removed.
+//
+// Exposed for the WEIGHT-ONLY GEMM (nvfp4_w4a16_linear), which keeps the packed
+// weights resident and needs to index the scale per element. Walking the tile
+// layout inside the kernel would cost an address computation on every one of
+// them; the scale is 1/32 the size of the weights, so unswizzling it ONCE at
+// load is free by comparison.
+torch::Tensor nvfp4_unswizzle_scale(const torch::Tensor& stored_scale,
+                                    int64_t rows, int64_t cols);
+
 }  // namespace foxburrow

@@ -293,6 +293,7 @@ add_library(foxburrow_core STATIC
     src/ltx_dit.cpp
     src/minimax_h3_dit.cpp
     src/minimax_h3_vae.cpp
+    src/nvfp4_w4a16.cu
     src/minimax_h3_audio_vae.cpp
     src/minimax_h3_text.cpp
     src/minimax_h3_pipeline.cpp

@@ -458,7 +458,27 @@ MinimaxH3DiT& MinimaxH3Pipeline::load_dit(const GenerateParams& req) {
             [df](MinimaxH3DiT& m, torch::Device dev, c10::ScalarType dt,
                  const std::shared_ptr<const Weights>&) {
                 ComponentLoadScope _ls(StageKind::LOAD_DIT, "H3-DiT");
-                m = MinimaxH3DiT(MinimaxH3DiTImpl::config_from_file(*df));
+                auto dcfg = MinimaxH3DiTImpl::config_from_file(*df);
+                // STREAM WHEN THE CHECKPOINT WILL NOT SIT RESIDENT.
+                //
+                // Decided from the file's real size against this card's budget,
+                // not from a name or a flag: the same code has to serve a 12.5
+                // GiB NVFP4 checkpoint that fits comfortably and a 21 GiB
+                // int8_convrot one that does not. Three quarters of budget is the
+                // line -- past it the DiT plus its activations plus any LoRA
+                // leaves too little for the packed sequence, which is exactly how
+                // int8 wedged the card in an OOM retry loop.
+                const std::size_t file_b = df->sum_bytes_with_prefix("");
+                const std::size_t budget = dev.is_cuda()
+                    ? Gpus::instance().card(dev.index()).budget_bytes() : 0;
+                dcfg.stream_blocks =
+                    budget > 0 && (file_b + vram_coeff::kH3DitActBytes) * 4 > budget * 3;
+                if (dcfg.stream_blocks) {
+                    spdlog::info("[minimax-h3] streaming DiT blocks: checkpoint {} MiB "
+                                 "+ activations does not fit {} MiB budget",
+                                 file_b >> 20, budget >> 20);
+                }
+                m = MinimaxH3DiT(dcfg);
                 m->load(*df, dev, dt);
                 // NO LORA HERE, deliberately. The build must produce the plain
                 // weights and nothing else, so this entry is valid for every job

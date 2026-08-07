@@ -3,7 +3,11 @@
 #include "foxburrow/nvfp4.hpp"
 #include "foxburrow/nvfp4_native.hpp"
 
+#include "foxburrow/block_prefetcher.hpp"
+
 #include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include <spdlog/spdlog.h>
@@ -464,6 +468,13 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
     torch::NoGradGuard ng;
     int loaded = 0, missing = 0, quantised = 0;
 
+    // Remembered so load_block() can place a streamed block exactly where the
+    // resident ones went. The streaming source is the caller's file, which it
+    // pins for this module's lifetime.
+    device_ = device;
+    dtype_  = dtype;
+    if (cfg_.stream_blocks) stream_src_ = &f;
+
     // LOAD AT THE STORED PRECISION unless a caller insists otherwise.
     //
     // This checkpoint is deliberately MIXED and the mix is load-bearing: the
@@ -562,12 +573,18 @@ void MinimaxH3DiTImpl::load(SafetensorsFile& f, torch::Device device, c10::Scala
     for (int i = 0; i < cfg_.num_layers; ++i) {
         const std::string p = "blocks." + std::to_string(i) + ".";
         auto& b = blocks_[static_cast<std::size_t>(i)];
-        put_lin(b->attn->qkv_proj, p + "attn.qkv_proj");
-        put_lin(b->attn->out_proj, p + "attn.out_proj");
+        // The four quantised linears ARE the checkpoint's bulk (12.5 GiB packed
+        // NVFP4, 21 GiB int8). When streaming they are left uninstalled here and
+        // pulled in per block by the forward; the rest of the block is small and
+        // stays resident.
+        if (!cfg_.stream_blocks) {
+            put_lin(b->attn->qkv_proj, p + "attn.qkv_proj");
+            put_lin(b->attn->out_proj, p + "attn.out_proj");
+            put_lin(b->mlp->fc1, p + "mlp.fc1");
+            put_lin(b->mlp->fc2, p + "mlp.fc2");
+        }
         put(b->attn->q_norm_w, p + "attn.q_norm.weight", dtype);
         put(b->attn->k_norm_w, p + "attn.k_norm.weight", dtype);
-        put_lin(b->mlp->fc1, p + "mlp.fc1");
-        put_lin(b->mlp->fc2, p + "mlp.fc2");
         put(b->norm1_w, p + "norm1.weight", dtype);
         put(b->norm2_w, p + "norm2.weight", dtype);
         // adaLN stays at its stored precision (F16 here) — it is tiny and its
@@ -842,8 +859,38 @@ MinimaxH3DiTImpl::forward(const torch::Tensor& video_latent,
                  video_embed.narrow(0, pack.cond_rows, pack.video_rows));
 
     // ---- blocks ----------------------------------------------------------
-    for (auto& b : blocks_)
-        h = b->forward(h, t_emb, segs, rope, silu_temb);
+    if (!streaming()) {
+        for (auto& b : blocks_)
+            h = b->forward(h, t_emb, segs, rope, silu_temb);
+    } else {
+        // Block streaming. Each block's four linears land on a dedicated copy
+        // stream while the compute stream runs the previous block, so the PCIe
+        // transfer hides behind arithmetic instead of serialising with it.
+        const int N = cfg_.num_layers;
+        if (!prefetch_) {
+            prefetch_ = std::make_shared<BlockPrefetcher>(device_, dtype_);
+            prefetch_->configure(stream_src_, /*mapper=*/{});
+            prefetch_->configure_lookahead(*blocks_[0], cfg_.prefetch_depth);
+        }
+        prefetch_->reset();
+        const int D = std::min(prefetch_->lookahead(), N);
+        for (int j = 0; j < D; ++j)
+            prefetch_->prefetch_via_loader([this, j] { load_block(j); });
+
+        for (int i = 0; i < N; ++i) {
+            prefetch_->wait_for_next();
+            h = blocks_[static_cast<std::size_t>(i)]->forward(h, t_emb, segs, rope, silu_temb);
+            if (i + D < N) {
+                const int nx = i + D;
+                prefetch_->prefetch_via_loader([this, nx] { load_block(nx); });
+            }
+            // Safe despite the forward still running asynchronously: free_block
+            // records the compute stream on each storage first, so the allocator
+            // defers reuse until those reads retire.
+            free_block(i);
+        }
+        prefetch_->synchronize();
+    }
 
     // ---- final layer -----------------------------------------------------
     // modalities = 1 here, so the row index is the timestep row alone.
@@ -919,6 +966,72 @@ std::optional<std::string> h3_find_up(SafetensorsFile& f, const std::string& bas
 }
 
 }  // namespace
+
+MinimaxH3DiTImpl::~MinimaxH3DiTImpl() = default;
+
+// Install one block's four quantised linears. Dispatches on the STORED DTYPE,
+// exactly as the bulk loader does, so a streamed block is byte-identical to a
+// resident one in either format.
+void MinimaxH3DiTImpl::load_block(int i) {
+    if (!stream_src_) return;
+    torch::NoGradGuard ng;
+    auto& f = *stream_src_;
+    const std::string p = "blocks." + std::to_string(i) + ".";
+    auto& b = blocks_[static_cast<std::size_t>(i)];
+
+    auto put_one = [&](nn::Linear& l, const std::string& base) {
+        auto we  = f.get(base + ".weight");
+        auto se  = f.get(base + ".weight_scale");
+        auto se2 = f.get(base + ".weight_scale_2");
+        if (we && se && se2 && we->dtype == "U8"
+            && foxburrow::nvfp4::has_nvfp4_tensorcores(device_)) {
+            l->use_nvfp4(f.materialize(base + ".weight").to(device_),
+                         f.materialize(base + ".weight_scale").to(device_),
+                         f.materialize(base + ".weight_scale_2")
+                             .to(torch::kFloat32).to(device_));
+        } else if (we && se && we->dtype == "I8"
+                   && foxburrow::int8cr::has_int8_tensorcores(device_)) {
+            l->use_int8_convrot(f.materialize(base + ".weight").to(device_),
+                                f.materialize(base + ".weight_scale")
+                                    .to(torch::kFloat32).to(device_),
+                                convrot_group_of(f, base));
+        } else if (we) {
+            l->weight.set_data(f.materialize(base + ".weight").to(dtype_).to(device_));
+        }
+    };
+    put_one(b->attn->qkv_proj, p + "attn.qkv_proj");
+    put_one(b->attn->out_proj, p + "attn.out_proj");
+    put_one(b->mlp->fc1,       p + "mlp.fc1");
+    put_one(b->mlp->fc2,       p + "mlp.fc2");
+}
+
+// Drop a block's streamed weights. Re-seats to ZERO-ELEMENT tensors of the same
+// device and dtype rather than clearing: use_nvfp4 / use_int8_convrot adopt via
+// set_data only when both match, and that is what keeps the module's registered
+// buffer map pointing at live storage across reloads.
+//
+// record_stream FIRST. These were filled on the copy stream and are read on the
+// compute stream, which may still be mid-forward when the host drops them;
+// without it the allocator can hand the same block to the next prefetch and
+// overwrite weights still being read.
+void MinimaxH3DiTImpl::free_block(int i) {
+    torch::NoGradGuard ng;
+    auto& b = blocks_[static_cast<std::size_t>(i)];
+    auto drop = [](torch::Tensor& t) {
+        if (!t.defined() || !t.is_cuda()) return;
+        auto cs = at::cuda::getCurrentCUDAStream(t.device().index());
+        c10::cuda::CUDACachingAllocator::recordStream(t.storage().data_ptr(), cs);
+        t.set_data(at::empty({0}, t.options()));
+    };
+    for (auto* l : {&b->attn->qkv_proj, &b->attn->out_proj, &b->mlp->fc1, &b->mlp->fc2}) {
+        drop((*l)->weight_fp4);
+        drop((*l)->weight_scale_blocked);
+        drop((*l)->weight_scale_plain);
+        drop((*l)->weight_int8);
+        drop((*l)->weight_int8_scale);
+        drop((*l)->weight);
+    }
+}
 
 void MinimaxH3DiTImpl::clear_loras() {
     adaln_curve_grid_ = torch::Tensor{};

@@ -51,6 +51,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -99,7 +100,22 @@ struct MinimaxH3Config {
     // is ~11.9 GiB packed, which fits a 5090 alongside the VAEs, so this
     // defaults OFF — unlike LTX, whose fp8 checkpoint did not fit.
     bool    stream_blocks   = false;
-    int     prefetch_depth  = 2;
+    // DEEP by design. A block's four quantised linears are ~250 MiB packed
+    // NVFP4 and ~430 MiB int8, so on a 32 GiB card with the resident remainder
+    // and activations accounted for there is room for well over a dozen in
+    // flight -- nothing like the 1-2 that suits a model whose blocks are GiBs.
+    //
+    // This is an UPPER BOUND, not a demand: BlockPrefetcher::configure_lookahead
+    // runs a net-benefit scan bounded by measured free VRAM, so asking for more
+    // than fits simply yields what fits. Asking for too LITTLE is the harmful
+    // direction -- a shallow queue leaves the copy stream idle between blocks
+    // and the PCIe transfer stops hiding behind compute, which on a Gen3 link is
+    // the whole cost of streaming.
+    //
+    // Note the prefetcher's own formula caps its scan at 6; going deeper than
+    // that needs [defaults] prefetch_depth_override, which bypasses the VRAM
+    // bound and so is an operator decision, not a default.
+    int     prefetch_depth  = 16;
 
     // Set by config_from_file from the qkv width; head_dim is fixed at 128 so
     // num_heads follows from it rather than being assumed.
@@ -207,6 +223,9 @@ TORCH_MODULE(H3DiTBlock);
 class MinimaxH3DiTImpl : public torch::nn::Cloneable<MinimaxH3DiTImpl> {
 public:
     explicit MinimaxH3DiTImpl(const MinimaxH3Config& cfg = {});
+    // Out-of-line so unique_ptr<BlockPrefetcher> does not need the complete type
+    // in every consumer TU — same reason S3DiTImpl and Qwen3ModelImpl do it.
+    ~MinimaxH3DiTImpl();
     void reset() override;
 
     // Read the config back off a checkpoint rather than trusting defaults: the
@@ -215,6 +234,25 @@ public:
     static MinimaxH3Config config_from_file(SafetensorsFile& f);
 
     void load(SafetensorsFile& f, torch::Device device, c10::ScalarType dtype);
+
+    // ── block streaming ────────────────────────────────────────────────────
+    //
+    // The 200 quantised linears (4 per block x 50) ARE the checkpoint: 12.5 GiB
+    // packed as NVFP4, 21 GiB as int8_convrot. Everything else -- norms, adaLN,
+    // embedders, the refiner, the fp32 heads -- is a rounding error beside them
+    // and stays resident.
+    //
+    // With streaming on, load() installs only that resident remainder and the
+    // forward pulls each block's four linears in on a copy stream while the
+    // previous block computes, then drops them. Peak residency becomes
+    // (lookahead + 1) blocks instead of 50, which is what lets a 21 GiB
+    // checkpoint plus a 744 MiB LoRA run on a 32 GiB card at all.
+    //
+    // Same machinery Qwen3's encoder uses (BlockPrefetcher + the pinned staging
+    // ring), for the same reason and with the same ordering rules.
+    void load_block(int i);
+    void free_block(int i);
+    bool streaming() const { return cfg_.stream_blocks && stream_src_ != nullptr; }
 
     // Attach a LoRA AT OUTPUT and return how many modules it hit.
     //
@@ -280,6 +318,19 @@ public:
     // way to evaluate those adapters. Empty otherwise, and the whole curve-mode
     // path is skipped.
     torch::Tensor adaln_curve_grid_;
+
+    // Streaming source. A RAW pointer deliberately: the pipeline pins the
+    // SafetensorsFile shared_ptr for the module's whole lifetime (the same
+    // contract Qwen3StreamingSource has), and a streamed DiT reads from it on
+    // every forward, so it must outlive this module.
+    SafetensorsFile* stream_src_ = nullptr;
+    // shared_ptr, not unique_ptr: Cloneable requires the impl to be
+    // copy-assignable and a unique_ptr member deletes that outright.
+    std::shared_ptr<class BlockPrefetcher> prefetch_;
+    // Where load() put this module, so a streamed block lands in the same place
+    // and dtype as a resident one.
+    torch::Device   device_{torch::kCPU};
+    c10::ScalarType dtype_ = torch::kBFloat16;
 
     nn::Linear video_patch_proj{nullptr}, audio_patch_proj{nullptr}, condition_proj{nullptr};
     torch::Tensor adaln_t_table;     // [grid, t_dim] fp32

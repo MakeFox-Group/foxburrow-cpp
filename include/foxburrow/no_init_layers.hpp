@@ -184,10 +184,15 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                     lora_probe = true;
                 }
             }
-            double probe_base_rms = 0.0;
+            // ABSMAX, not rms. A LoRA that wrecks a handful of channels moves
+            // the rms by nothing -- measured ratio 1.0000 while the picture was
+            // visibly destroyed -- because the mean is dominated by the
+            // thousands of channels it left alone. The outlier is the artifact.
+            double probe_base_rms = 0.0, probe_base_max = 0.0;
             if (lora_probe) {
-                probe_base_rms = std::sqrt(
-                    out.detach().to(torch::kFloat32).pow(2).mean().item<double>());
+                auto f = out.detach().to(torch::kFloat32);
+                probe_base_rms = std::sqrt(f.pow(2).mean().item<double>());
+                probe_base_max = f.abs().max().item<double>();
             }
 
             for (const auto& l : loras) {
@@ -274,12 +279,19 @@ struct LinearImpl : torch::nn::Cloneable<LinearImpl> {
                         out.add_(delta, l.scale);
                 }
                 if (lora_probe) {
-                    const double after = std::sqrt(
-                        out.detach().to(torch::kFloat32).pow(2).mean().item<double>());
-                    spdlog::info("[lora-probe] out_rms {:.5f} -> {:.5f}  (ratio {:.4f}, "
-                                 "n_records={}, scale={:.3f}, rank={}, fused={})",
-                                 probe_base_rms, after,
-                                 probe_base_rms > 0 ? after / probe_base_rms : 0.0,
+                    auto f = out.detach().to(torch::kFloat32);
+                    const double a_rms = std::sqrt(f.pow(2).mean().item<double>());
+                    const double a_max = f.abs().max().item<double>();
+                    const int64_t bad  = (~torch::isfinite(f)).sum().item<int64_t>();
+                    spdlog::info("[lora-probe] out[{}x{}] rms {:.4f}->{:.4f} (x{:.4f})  "
+                                 "ABSMAX {:.4f}->{:.4f} (x{:.4f}){}  n={} scale={:.3f} "
+                                 "rank={} fused={}",
+                                 in_features_, out_features_,
+                                 probe_base_rms, a_rms,
+                                 probe_base_rms > 0 ? a_rms / probe_base_rms : 0.0,
+                                 probe_base_max, a_max,
+                                 probe_base_max > 0 ? a_max / probe_base_max : 0.0,
+                                 bad ? "  ** NON-FINITE **" : "",
                                  loras.size(), l.scale,
                                  l.A.defined() ? l.A.size(0) : 0, fused);
                 }

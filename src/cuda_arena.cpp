@@ -1275,6 +1275,12 @@ std::string Arena::occupancy() const {
     }
     os << " slots=" << slots_.size() << " (" << (slot_bytes >> 20) << "MiB, "
        << (slot_pinned >> 20) << "MiB pinned)";
+    // Deferred frees are free in INTENT and not yet reusable. Omitted, they read
+    // as a leak: the bands report the bytes live, nothing owns them, and the
+    // only explanation visible is that we lost track of them.
+    if (pending_bytes_ > 0 || !pending_.empty())
+        os << " pending-free=" << (pending_bytes_ >> 20) << "MiB in "
+           << pending_.size() << " block(s)";
     // NAME the pinned occupants. "6,460 MiB pinned" says a reclaim found nothing
     // to take; only the names say whether that was correct.
     for (const auto& sl : slots_)

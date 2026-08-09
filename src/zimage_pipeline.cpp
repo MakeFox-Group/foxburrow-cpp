@@ -876,6 +876,15 @@ GeneratedImage ZImagePipeline::generate(const GenerateParams& req) {
     // in sequence. The Stage scheduler can call the per-phase
     // slices below to spread the same work across multiple GPUs.
     auto text_hidden = stage_text_encode(req);
+    // Where does the NaN enter? Probing between the stages rather than only at
+    // the decode: an all-NaN latent says the sampler is bad, it does not say
+    // whether the conditioning that fed it already was.
+    {
+        auto t = text_hidden.flatten().to(torch::kFloat32);
+        spdlog::info("zimage text_hidden: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                     t.mean().item<double>(), t.std().item<double>(),
+                     t.min().item<double>(), t.max().item<double>());
+    }
     auto x_init      = stage_init_latent(req);
     auto x_final     = stage_dit_sample(req, text_hidden, x_init);
     auto img         = stage_vae_decode(req, x_final);
@@ -999,6 +1008,20 @@ torch::Tensor ZImagePipeline::stage_dit_sample(const GenerateParams& req,
 
     const auto device = impl_->device;
     const auto dtype  = impl_->inference_dtype;
+    // Where does the NaN enter? An all-NaN latent says the sampler is bad; it
+    // does not say whether the conditioning that fed it already was. Probing
+    // the INPUTS here is what separates "text encode produced garbage" from
+    // "the DiT destroyed good conditioning".
+    {
+        auto t = text_hidden.flatten().to(torch::kFloat32);
+        auto x = x_init.flatten().to(torch::kFloat32);
+        spdlog::info("zimage in.text_hidden: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                     t.mean().item<double>(), t.std().item<double>(),
+                     t.min().item<double>(), t.max().item<double>());
+        spdlog::info("zimage in.x_init: mean={:.4f} std={:.4f} min={:.4f} max={:.4f}",
+                     x.mean().item<double>(), x.std().item<double>(),
+                     x.min().item<double>(), x.max().item<double>());
+    }
     const int64_t H_lat = req.height / 8;
     const int64_t W_lat = req.width  / 8;
 

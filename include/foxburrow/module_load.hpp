@@ -68,16 +68,39 @@ inline void allocate_storage_on(torch::nn::Module& m,
         ~FillScope() { if (a != nullptr) a->end_fill(); }
     } _fb_fill;
 
-    // A RING FILL OWNS THE WALK. When the caller has opened a ring entry for a
-    // streamed block, the storage below must come from that entry -- claiming a
-    // slot as well would give the block a second home and defeat the point of
-    // the ring, which is that block k always lands on the same bytes.
-    const bool ring_active =
-        dev.is_cuda()
-        && fb::FbCudaAllocator::instance().arena(dev.index()) != nullptr
-        && fb::FbCudaAllocator::instance().arena(dev.index())->ring_filling();
+    // A STREAMED BLOCK NEVER CLAIMS A SLOT. Not when the ring bracket is open,
+    // and -- this is the part that was wrong -- not when it FAILED to open
+    // either.
+    //
+    // A slot is keyed by LAYOUT, and every block of a given shape hashes to the
+    // same layout. So a per-block slot claim gives block 0, block 1 and block 2
+    // the SAME slot: each refill overwrites the previous block's bytes while the
+    // module's tensors still point into them. Deterministic corruption, which is
+    // why it survives an md5 check.
+    //
+    // MEASURED: Z-Image bf16, 1024x1024. `step=0 v mean=0.0888 std=1.4250` --
+    // healthy. `step=1 v mean=nan std=nan`, and every step after it. The decode
+    // then returned a FULLY BLACK image at HTTP 200.
+    //
+    // This path used to be protected by ACCIDENT: the block loaders opened no
+    // WeightTenantScope, plan_fill refuses an unnamed tenant, and the refusal
+    // dropped the block into ordinary band allocations, which is correct
+    // behaviour arrived at for the wrong reason. Naming those allocations --
+    // which is right, and which section 0.1 requires -- removed the accident and
+    // exposed the real defect underneath.
+    //
+    // The condition is the LIFETIME, not the bracket. Lifetime::Ring is set by
+    // the streaming loader around the whole block walk and is true whether or
+    // not the ring lookup succeeded, so it states the invariant the ring bracket
+    // was only standing in for: these bytes are a rotating window, and a fixed
+    // per-layout home is exactly what they must not have.
+    const bool streaming_block =
+        fb::LifetimeScope::current() == fb::Lifetime::Ring
+        || (dev.is_cuda()
+            && fb::FbCudaAllocator::instance().arena(dev.index()) != nullptr
+            && fb::FbCudaAllocator::instance().arena(dev.index())->ring_filling());
 
-    if (dev.is_cuda() && !ring_active && fb::FbCudaAllocator::use_slots()) {
+    if (dev.is_cuda() && !streaming_block && fb::FbCudaAllocator::use_slots()) {
         if (auto* arena = fb::FbCudaAllocator::instance().arena(dev.index())) {
             const auto lay = module_layout(m, float_dtype);
             const auto& tenant = fb::WeightTenantScope::current();

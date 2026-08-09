@@ -752,18 +752,42 @@ bool Arena::ensure_ring(LayoutKey key, std::uint32_t depth, std::size_t entry_by
     return true;
 }
 
+// WHICH RING THIS THREAD IS FILLING IS PER-THREAD STATE, exactly like the
+// lifetime and the tenant above -- and for the same reason. It was a shared
+// member on the Arena, and with more than one lane loading on a card the two
+// interleave into each other:
+//
+//   thread A  begin_ring_block(K_a)          ring_filling_ = K_a
+//   thread B  begin_ring_block(K_b)          ring_filling_ = K_b
+//   thread A  allocate -> ring_filling() true, but the key is K_B, so A's
+//             weights are written into B's RING ENTRY
+//   thread A  end_ring_block()               ends B's ring, ring_filling_ = 0
+//   thread B  allocate -> ring_filling() FALSE, so B falls through to a slot
+//             claim with no tenant, is refused, and lands in the bands
+//
+// Both halves were in the log of the run that found this, in order: four
+// "refused a slot for an UNNAMED tenant" warnings against a Z-Image ring key,
+// and a Z-Image job that returned a FULLY BLACK 1024x1024 image at HTTP 200.
+// The first half is the visible one and is harmless by itself -- the refusal is
+// the safe direction. The first half is A corrupting B's weights, and that is
+// what turns into NaN and a black frame.
+//
+// This did not reproduce at one lane per card, which is the only configuration
+// the streaming path had ever run in.
+thread_local LayoutKey t_ring_filling = 0;
+
 void Arena::begin_ring_block(LayoutKey key, std::uint64_t block_index) noexcept {
     if (!carved()) return;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& r : rings_)
-        if (r.key() == key) { r.begin_block(block_index); ring_filling_ = key; return; }
+        if (r.key() == key) { r.begin_block(block_index); t_ring_filling = key; return; }
 }
 
 void Arena::end_ring_block() noexcept {
     if (!carved()) return;
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto& r : rings_) if (r.key() == ring_filling_) r.end_block();
-    ring_filling_ = 0;
+    for (auto& r : rings_) if (r.key() == t_ring_filling) r.end_block();
+    t_ring_filling = 0;
 }
 
 std::size_t Arena::release_unused_rings() noexcept {
@@ -772,7 +796,11 @@ std::size_t Arena::release_unused_rings() noexcept {
     std::size_t freed = 0, w = 0;
     for (std::size_t i = 0; i < rings_.size(); ++i) {
         auto& r = rings_[i];
-        if (r.filling() || r.key() == ring_filling_) {
+        // r.filling() ONLY. "Is some thread inside this ring's bracket" is
+        // per-RING state and lives on the ring; the current key is per-THREAD
+        // and would answer for the wrong thread here -- this runs from whoever
+        // needs room, which is rarely the thread that is streaming.
+        if (r.filling()) {
             if (w != i) rings_[w] = std::move(rings_[i]);
             ++w;
             continue;
@@ -795,9 +823,9 @@ std::size_t Arena::release_unused_rings() noexcept {
 }
 
 bool Arena::ring_filling() const noexcept {
-    if (!carved()) return false;
-    std::lock_guard<std::mutex> lk(mu_);
-    return ring_filling_ != 0;
+    // No lock: this is THIS thread's own bracket state. Taking mu_ here would
+    // also deadlock the allocate path, which asks while already holding it.
+    return carved() && t_ring_filling != 0;
 }
 
 std::size_t Arena::ring_bytes_for(LayoutKey key) const noexcept {
@@ -1210,9 +1238,9 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             // Inside a streamed block, weights come from THE RING ENTRY for that
             // block index. Same index, same bytes, every cycle -- which is what
             // turns a streamed forward's ~283,000 alloc/free pairs into zero.
-            if (ring_filling_ != 0) {
+            if (t_ring_filling != 0) {
                 for (auto& r : rings_) {
-                    if (r.key() != ring_filling_ || !r.filling()) continue;
+                    if (r.key() != t_ring_filling || !r.filling()) continue;
                     if (auto s = r.bump(bytes)) return s;
                     break;   // entry undersized: fall through to the bands
                 }
@@ -1305,7 +1333,9 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         std::size_t freed = 0, w = 0;
         for (std::size_t i = 0; i < rings_.size(); ++i) {
             auto& r = rings_[i];
-            if (r.filling() || r.key() == ring_filling_) {
+            // r.filling() only -- see release_unused_rings for why the
+            // per-thread key must not be consulted from a reclaiming thread.
+            if (r.filling()) {
                 if (w != i) rings_[w] = std::move(rings_[i]);
                 ++w;
                 continue;

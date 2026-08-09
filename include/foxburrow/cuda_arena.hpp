@@ -753,7 +753,11 @@ private:
     // Streaming windows, one per streamed layout. Same left-edge reasoning as
     // slots: long-lived, so they must not sit between two transient regions.
     std::vector<RingSlot>   rings_;
-    LayoutKey               ring_filling_ = 0;
+    // ring_filling_ is GONE -- it is a THREAD-LOCAL in cuda_arena.cpp now, for
+    // the same reason the lifetime and the tenant are. As a shared member, two
+    // lanes streaming on one card wrote into each other's ring entries; see the
+    // note at begin_ring_block. Whether ANY thread is inside a given ring is
+    // still per-ring state and still lives on RingSlot::filling().
     // The layout being filled, by KEY rather than by index. Reaping empty slots
     // erases vector elements and shifts every index after them, so an index here
     // would silently start pointing at a different slot -- the same class of bug

@@ -789,6 +789,40 @@ void SchedulerDriver::run_stage_pool_tick(WorkQueue& wq) {
     for (auto st : {JobState::Done, JobState::Failed, JobState::Cancelled}) {
         for (auto& pj : wq.list_jobs(st)) {
             if (!pj) continue;
+            // CO-RESIDENCY COMMIT: RELEASE ON EVERY CARD, UNCONDITIONALLY.
+            //
+            // The commit is taken per CARD at admission (co_resident_admit),
+            // but the two release sites below reach only ONE card each -- the
+            // job's home lane, and the lane whose active_job_ slot holds it.
+            // Neither is guaranteed to be the card the commit was taken on:
+            // take_card() moves a mobile stage and releases the PREVIOUS card's
+            // active-job hold, so a job admitted on cuda:1, moved, and finished
+            // elsewhere goes terminal with cuda:1's commit still in the map.
+            //
+            // At one lane per card that was invisible, because a job stayed
+            // where it was admitted. MEASURED the first time SDXL ran 4-wide on
+            // a card that also served another card's family: four leaked
+            // commits, then "sdxl at its per-type limit (4 running,
+            // max_parallel 4)" every 5 s for five minutes on a card running
+            // NOTHING, until the stall watchdog force-failed the job. The cap
+            // is operator policy, so a leak in its counter does not degrade
+            // gracefully -- it closes the card permanently.
+            //
+            // release_job is an erase-by-id under the card's own mutex, so
+            // calling it on every card is idempotent and costs a hash lookup
+            // per card per terminal job. That is the right shape for a
+            // commitment whose owner cannot be reconstructed after the fact.
+            //
+            // Iterated over LANES, not card_count(): Gpus::card() is keyed by
+            // CUDA INDEX, not by an ordinal, so `for c in 0..card_count()` is
+            // only correct while the visible devices happen to be numbered from
+            // zero. Several lanes resolving to the same card is harmless here --
+            // release is an idempotent erase.
+            if (foxburrow::Gpus::initialised()) {
+                auto& gpus = foxburrow::Gpus::instance();
+                for (std::size_t l = 0; l < gpus.lane_count(); ++l)
+                    gpus.lane(static_cast<int>(l)).card().release_job(pj->id());
+            }
             const int h = pj->home_gpu();
             if (h < 0) continue;   // already released (pooled sweep, or a prior tick of this sweep)
             if (!pj->pin_firmed() && h < static_cast<int>(accept_pins_.size()))

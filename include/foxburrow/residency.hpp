@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "foxburrow/component_id.hpp"   // ComponentPayloadHash: content residency
 #include "foxburrow/cuda_arena.hpp"
 
 #include <cstddef>
@@ -38,6 +39,13 @@ struct ComponentTenancy {
     std::string           label;       // "<checkpoint>.<component>"
     std::string           family;
     std::string           subkind;
+    // CONTENT identity, not a name. This is what lets a slot answer "the next
+    // checkpoint's CLIP-L is byte-identical to the one already here, so do not
+    // re-transfer it" -- turning a swap between two merges that share a text
+    // encoder into a memcpy of only the parts that actually differ. A label
+    // cannot answer that: two checkpoints have different names and identical
+    // component bytes all the time.
+    ComponentPayloadHash  payload{};
     std::size_t           bytes = 0;
     double                evict_priority = 1.0;
     // Called when this tenancy is displaced, so the owner drops its module and
@@ -48,14 +56,15 @@ struct ComponentTenancy {
 
 // A read-only view of one resident tenant.
 struct ResidentComponent {
-    TenantId       token = kNoTenant;
-    std::string family;
-    std::string subkind;
-    std::string label;
-    std::size_t bytes  = 0;
-    double      age_s  = 0.0;
-    double      idle_s = 0.0;
-    bool        pinned = false;
+    TenantId             token = kNoTenant;
+    std::string          family;
+    std::string          subkind;
+    std::string          label;
+    ComponentPayloadHash payload{};
+    std::size_t          bytes  = 0;
+    double               age_s  = 0.0;
+    double               idle_s = 0.0;
+    bool                 pinned = false;
 };
 
 // What displacing a tenant would cost. There is no search behind this any
@@ -82,6 +91,11 @@ public:
     // primitive: with fixed slots there is nothing to choose between.
     bool  forget(TenantId t);
     bool  forget_label(const std::string& label);
+
+    // Correct a tenancy's size after the fact. Loaders declare an expected
+    // figure before the walk and know the true one after it, and the two differ
+    // whenever a file's dtypes are mixed.
+    bool set_bytes(TenantId t, std::size_t bytes);
 
     [[nodiscard]] bool        is_resident(TenantId t) const;
     [[nodiscard]] bool        is_resident_label(const std::string& label) const;

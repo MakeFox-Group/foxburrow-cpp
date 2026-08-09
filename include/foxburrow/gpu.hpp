@@ -319,17 +319,19 @@ public:
         ForeignScope(const ForeignScope&) = delete;
         ForeignScope& operator=(const ForeignScope&) = delete;
     private:
-        // Type-ERASED, deliberately. The concrete scope is a type nested inside
-        // the ledger implementation, and a nested type cannot be
-        // forward-declared -- naming it here is what forced this public header
-        // to include the whole residency implementation. shared_ptr<void>
-        // captures the deleter where the type IS complete (gpu.cpp), so the
-        // header needs nothing but `class GpuLedger;`.
-        std::shared_ptr<void> inner_;
+        // A plain back-pointer now. The type erasure existed because the real
+        // scope was nested inside the ledger implementation and a nested type
+        // cannot be forward-declared, which is what forced this public header to
+        // drag in the whole residency implementation. With the ledger gone the
+        // counter is a member of Gpu itself and there is nothing to erase.
+        Gpu* card_ = nullptr;
     };
 
-    // What eviction COULD free, without doing it. Used by feasibility probes.
-
+    // What eviction COULD free, without doing it. With fixed slots the victim
+    // can only be the occupant of the slot being claimed, so the keep-sets the
+    // old signature took had nothing left to influence: there is no subset to
+    // search and no soft/hard distinction to weigh.
+    EvictionCost estimate_eviction(std::size_t bytes_needed) const;
 
     TenantId register_model(ComponentTenancy e);
     void        forget_model(TenantId t);
@@ -555,9 +557,21 @@ private:
     // Created on first use rather than in the constructor: Gpus::init() runs
     // before any CUDA context work that the registry's own ctor would trigger,
     // and a card the daemon never touches should not pay for a ledger.
-    GpuLedger* ledger() const;
-    mutable std::once_flag                  ledger_once_;
-    mutable std::shared_ptr<GpuLedger>   ledger_;
+    // The per-card ledger object is gone. Residency lives in the arena, which
+    // is per-device and created at carve, so there is no second object to
+    // lazily construct and no once_flag to guard it.
+    //
+    // These counters were fields of that object. They are card state, not
+    // allocator state -- how many stages are mid-flight, how long they spent
+    // contending, whether a foreign forward (tagger, http_server) is running --
+    // so they move onto the card itself rather than following the ledger out.
+    std::atomic<int>          inflight_stages_{0};
+    std::atomic<std::int64_t> contended_ms_{0};
+    std::atomic<int>          foreign_aux_{0};
+    // Held EXCLUSIVELY when something must observe the card at rest. Nothing
+    // tears the card down any more, but a slot refill still wants to know no
+    // foreign forward is mid-flight.
+    std::shared_mutex         quiesce_mu_;
 
     static GpuArch arch_from_cc(int major, int minor);
     static int     read_numa_node(int cuda_index);

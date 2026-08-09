@@ -116,6 +116,15 @@ bool CardResidency::forget_label(const std::string& label) {
     return t != kInvalidTenantId && forget(t);
 }
 
+bool CardResidency::set_bytes(TenantId t, std::size_t bytes) {
+    DeviceState& s = state(device_);
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.rows.find(t);
+    if (it == s.rows.end() || !it->second.live) return false;
+    it->second.e.bytes = bytes;
+    return true;
+}
+
 bool CardResidency::is_resident(TenantId t) const {
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);
@@ -178,8 +187,9 @@ std::vector<ResidentComponent> CardResidency::snapshot() const {
     for (const auto& [t, r] : s.rows) {
         if (!r.live) continue;
         out.push_back(ResidentComponent{t, r.e.family, r.e.subkind, r.e.label,
-                                    r.e.bytes, secs(r.born, now), secs(r.used, now),
-                                    r.pins > 0});
+                                        r.e.payload, r.e.bytes,
+                                        secs(r.born, now), secs(r.used, now),
+                                        r.pins > 0});
     }
     std::sort(out.begin(), out.end(),
               [](const ResidentComponent& a, const ResidentComponent& b) {

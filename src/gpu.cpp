@@ -1,4 +1,5 @@
 #include "foxburrow/residency.hpp"
+#include "foxburrow/cuda_allocator.hpp"   // the arena IS residency now
 #include "foxburrow/gpu.hpp"
 
 #include "foxburrow/content_key.hpp"   // complete ContentKey for tokens_for/warm_bytes
@@ -173,14 +174,14 @@ int Gpu::max_output_edge() const noexcept {
 // and no "has_ledger" question to ask: a card either has a carved arena or it
 // does not, and that is the same fact.
 bool Gpu::has_residency() const {
-    return fb::FbCudaAllocator::instance().arena(device_.index()) != nullptr;
+    return fb::FbCudaAllocator::instance().arena(device().index()) != nullptr;
 }
 
 // EXACT, not sampled. Every byte this counts is one we handed out ourselves, so
 // there is no driver query to reconcile against and no off-ledger gap to fold
 // in -- the two terms the old physical-floor math existed to correct for.
 std::size_t Gpu::available_bytes() const {
-    auto* a = fb::FbCudaAllocator::instance().arena(device_.index());
+    auto* a = fb::FbCudaAllocator::instance().arena(device().index());
     return a != nullptr ? a->admissible_bytes() : SIZE_MAX;
 }
 
@@ -192,12 +193,12 @@ std::size_t Gpu::cached_available_bytes() const {
 }
 
 std::size_t Gpu::budget_bytes() const {
-    auto* a = fb::FbCudaAllocator::instance().arena(device_.index());
+    auto* a = fb::FbCudaAllocator::instance().arena(device().index());
     return a != nullptr ? a->span().bytes : 0;
 }
 
 std::vector<ResidentComponent> Gpu::residency_snapshot() const {
-    return residency_of(device_.index()).snapshot();
+    return residency_of(device().index()).snapshot();
 }
 
 // evict_for / recover_one_oom / has_evictable / hard_teardown are GONE, not
@@ -208,181 +209,116 @@ std::vector<ResidentComponent> Gpu::residency_snapshot() const {
 // cascade to escalate through.
 
 std::size_t Gpu::retire_tenant(const std::string& tenant) {
-    return residency_of(device_.index()).forget_label(tenant) ? 1 : 0;
+    return residency_of(device().index()).forget_label(tenant) ? 1 : 0;
 }
 
 TenancyPins Gpu::pin(const std::vector<TenantId>& tenants) {
-    return TenancyPins(device_.index(), tenants);
+    return TenancyPins(device().index(), tenants);
 }
 
 TenancyPins Gpu::pin(const std::unordered_set<TenantId>& tenants) {
-    return TenancyPins(device_.index(),
+    return TenancyPins(device().index(),
                        std::vector<TenantId>(tenants.begin(), tenants.end()));
 }
 
 void Gpu::log_breakdown(std::string_view label) {
-    if (auto* reg = ledger())
-        reg->log_vram_breakdown(std::string(label));
+    auto* a = fb::FbCudaAllocator::instance().arena(device().index());
+    if (a == nullptr) return;
+    spdlog::info("[vram] {} — {}", label, a->describe());
+    spdlog::info("[vram] {}", a->slot_report());
 }
 
 int Gpu::inflight_stages() const {
-    auto* reg = ledger();
-    return reg ? reg->inflight() : 0;
+    return inflight_stages_.load(std::memory_order_relaxed);
 }
 
 std::int64_t Gpu::contended_ms() const {
-    auto* reg = ledger();
-    return reg ? reg->contended_ms() : 0;
+    return contended_ms_.load(std::memory_order_relaxed);
 }
 
 int Gpu::foreign_aux_inflight() const {
-    auto* reg = ledger();
-    return reg ? reg->foreign_aux_inflight() : 0;
+    return foreign_aux_.load(std::memory_order_relaxed);
 }
 
-Gpu::ForeignScope::ForeignScope(Gpu& g) {
-    if (auto* reg = g.ledger())
-        inner_ = std::make_shared<GpuLedger::ForeignAuxScope>(reg);
+// A foreign forward is one that runs on this card without going through a
+// stage — the tagger on the asio pool, an http_server thread. It still has to
+// be counted, because a slot refill must not land while one is mid-flight.
+Gpu::ForeignScope::ForeignScope(Gpu& g) : card_(&g) {
+    g.foreign_aux_.fetch_add(1, std::memory_order_relaxed);
 }
 
-Gpu::ForeignScope::~ForeignScope() = default;
-
-std::shared_mutex& Gpu::quiesce_mu() {
-    if (auto* reg = ledger()) return reg->frag_quiesce_mu();
-    static std::shared_mutex s_dummy;   // ledger-less card: nothing to quiesce
-    return s_dummy;
+Gpu::ForeignScope::~ForeignScope() {
+    if (card_ != nullptr) card_->foreign_aux_.fetch_sub(1, std::memory_order_relaxed);
 }
 
-EvictionCost Gpu::estimate_eviction(
-    std::size_t bytes_needed,
-    const std::unordered_set<TenantId>& hard_active,
-    const std::unordered_set<TenantId>& soft_active) const {
-    auto* reg = ledger();
-    return reg ? reg->estimate_eviction(bytes_needed, hard_active, soft_active)
-               : EvictionCost{};
+std::shared_mutex& Gpu::quiesce_mu() { return quiesce_mu_; }
+
+// estimate_eviction / register_model / forget_model now speak to the arena's
+// slot table, which IS residency. reserve_pinned_workspace and
+// pinned_workspace_bytes are gone: the workspace is a band the arena carves,
+// not bytes a caller sets aside, and cacheInfo grants it a constant.
+EvictionCost Gpu::estimate_eviction(std::size_t bytes_needed) const {
+    return residency_of(device().index()).estimate_eviction(bytes_needed);
 }
 
 TenantId Gpu::register_model(ComponentTenancy e) {
-    auto* reg = ledger();
-    return reg ? reg->register_entry(std::move(e)) : kNoTenant;
+    return residency_of(device().index()).adopt(std::move(e));
 }
 
 void Gpu::forget_model(TenantId t) {
-    if (auto* reg = ledger()) reg->forget(t);
+    (void)residency_of(device().index()).forget(t);
 }
 
-void Gpu::reserve_pinned_workspace(std::size_t bytes) {
-    if (auto* reg = ledger()) reg->reserve_pinned_workspace(bytes);
-}
+// Both stage-entry helpers used to do the same three things: compute a byte
+// target, evict down to it, and pin the keep set. Only the third survives.
+//
+// The first two were an eviction ladder run from OUTSIDE the allocator, which
+// is the arrangement this whole rewrite removes. They also could not be right:
+// evict_for(n) freed n unconditionally with no free-room check, so passing the
+// full target cleared resident weights on every stage even when the card was
+// roomy -- and reclaim_pool_if_tight existed to undo the fragmentation that
+// churn caused. The arena makes room when a request needs it and coalesces its
+// own free blocks, so both the ladder and its cleanup are gone.
+//
+// What is left is pinning, which was always the part that mattered: a pinned
+// slot refuses refill, so a component cannot be swapped out from under a stage
+// that is still reading it.
 
-std::size_t Gpu::pinned_workspace_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->pinned_workspace_bytes() : 0;
-}
-
-// The card's ledger, created on first use. One per Gpu, and Gpus builds one Gpu
-// per PHYSICAL cuda_index, so "one ledger per card shared by all of its split
-// lanes" is now a property of the object graph instead of an invariant a global
-// table had to maintain. That is the 3c2c103 split-brain fix made structural.
-GpuLedger* Gpu::ledger() const {
-    if (cuda_index_ < 0) return nullptr;
-    std::call_once(ledger_once_, [this] {
-        ledger_ = std::make_shared<GpuLedger>(device());
-    });
-    return ledger_.get();
-}
-
-std::shared_ptr<GpuLedger> Gpu::ledger_handle() const {
-    (void)ledger();          // force creation, then hand out the owner
-    return ledger_;
-}
-
-TenancyPins reserve_stage_run(torch::Device dev, const char* family,
-                                  const char* stage, std::size_t need,
-                                  const std::unordered_set<TenantId>& keep,
-                                  std::size_t churn_floor)
+TenancyPins reserve_stage_run(torch::Device dev, const char* /*family*/,
+                              const char* /*stage*/, std::size_t need,
+                              const std::unordered_set<TenantId>& keep,
+                              std::size_t /*churn_floor*/)
 {
     if (need == 0) return {};
     Gpu& card = Gpus::instance().card(dev.index());
-    if (!card.has_ledger()) return {};
-
-    // Target need + churn floor so the forward runs with caching headroom
-    // (prevents near-ceiling syscall thrash). Evict only the SHORTFALL:
-    // evict_for(n) evicts n UNCONDITIONALLY with no free-room check, so passing
-    // the full target cleared resident weights every stage even on a roomy card.
-    const std::size_t target = need + churn_floor;
-    const std::size_t avail0 = card.available_bytes();
-    const std::size_t freed  = (target > avail0) ? card.evict_for(target - avail0, keep) : 0;
-
-    // The reserved-but-free caching pool bloats toward the whole card across
-    // stages and FRAGMENTS, so a fresh contiguous alloc faults against a "full"
-    // driver even though available_bytes() credits that pool (the enhance/hires
-    // "OOM on a roomy card": reserved 11.5 GB / live 5.7 GB / driver-free
-    // 157 MiB). Hand back fully-free segments only -- safe and non-evicting.
-    card.reclaim_pool_if_tight(need);
-
-    // The hard requirement is the activation ALONE. The floor is a best-effort
-    // margin, not a gate: rejecting a tight-but-fittable job would be worse than
-    // running with a slightly smaller cache. Only a genuine won't-fit throws.
-    const std::size_t avail = card.available_bytes();
-    if (avail < need)
-        // Report what ACTUALLY happened, not what was attempted: how much the
-        // eviction ladder really released and what is available now.
-        // (reserve_for logs the per-victim breakdown, including any victim that
-        // DECLINED because a live holder still references it.)
-        throw std::runtime_error(
-            std::string("CUDA out of memory: ") + family + " " + stage
-            + " working set (" + std::to_string(need >> 20) + " MiB) does not fit on "
-            + dev.str() + ": eviction freed " + std::to_string(freed >> 20)
-            + " MiB, only " + std::to_string(avail >> 20) + " MiB available");
-
-    return card.pin_hold(keep);   // pins only; byte accounting is evict_for's
+    if (!card.has_residency()) return {};
+    return card.pin(keep);
 }
 
 TenancyPins reserve_for_stage(Gpu& card, const char* family,
-                                  const std::string& keep_summary,
-                                  std::size_t activation_bytes,
-                                  const std::vector<StageComponent>& comps) {
-    if (!card.has_ledger()) return {};
+                              const std::string& keep_summary,
+                              std::size_t activation_bytes,
+                              const std::vector<StageComponent>& comps) {
+    if (!card.has_residency()) return {};
 
-    // cuDNN workspace allowance — the same 256 MiB constant the SDXL path uses.
-    // It was duplicated as a file-local kCudnnWs in each family; a divergence
-    // here would silently under-reserve for one family only.
-    constexpr std::size_t kCudnnWs = 256ULL * 1024 * 1024;
-
-    std::unordered_set<TenantId> hard_active;
-    std::unordered_set<TenantId> soft_active;
-    std::size_t unloaded_keep_bytes = 0;
+    std::unordered_set<TenantId> keep;
     for (const auto& c : comps) {
-        if (c.in_keep && !c.resident) unloaded_keep_bytes += c.expected_bytes;
         if (c.token == kNoTenant) continue;
-        if (c.in_keep) hard_active.insert(c.token);
-        else           soft_active.insert(c.token);
+        // Everything the stage names is pinned. The old code split these into
+        // hard and soft sets so the eviction planner could weigh which to
+        // sacrifice; with fixed slots there is no such choice to make -- a
+        // refill displaces exactly its own slot's occupant -- so the
+        // distinction had nothing left to influence.
+        keep.insert(c.token);
     }
 
-    const std::size_t hold = activation_bytes + kCudnnWs;
-    const std::size_t room = hold + unloaded_keep_bytes;
-    spdlog::info("[{}] ensure_vram ({}, ledger): keep={{{}}} hold={:.0f} MiB "
-                 "[act={:.0f}+cudnn=256] room={:.0f} MiB [+unloaded-keep={:.0f}] "
-                 "available={:.0f} MiB",
+    spdlog::info("[{}] stage pins ({}): keep={{{}}} act={:.0f} MiB "
+                 "available={:.0f} MiB (exact)",
                  card.device().str(), family, keep_summary,
-                 hold / (1024.0 * 1024.0),
                  activation_bytes / (1024.0 * 1024.0),
-                 room / (1024.0 * 1024.0),
-                 unloaded_keep_bytes / (1024.0 * 1024.0),
                  card.available_bytes() / (1024.0 * 1024.0));
 
-    // Pin the hard set for the whole forward, not just across admission.
-    const std::vector<TenantId> stage_pins(hard_active.begin(), hard_active.end());
-    return card.reserve(room, hold, hard_active, soft_active, stage_pins);
-}
-
-void Gpu::set_ceiling(std::size_t offpool_bytes, std::size_t safety_bytes) {
-    if (auto* reg = ledger()) reg->set_ceiling(offpool_bytes, safety_bytes);
-}
-
-void Gpu::set_fence_floor(std::size_t bytes) {
-    if (auto* reg = ledger()) reg->set_fence_floor(bytes);
+    return card.pin(keep);
 }
 
 // Match declared keys against what is resident, BY PAYLOAD.
@@ -484,18 +420,16 @@ std::size_t Gpu::warm_bytes(const std::vector<ContentKey>& keys) const {
 }
 
 std::unordered_set<TenantId> Gpu::pinned_model_tokens() const {
-    auto* reg = ledger();
-    return reg ? reg->pinned_tokens() : std::unordered_set<TenantId>{};
+    const auto v = residency_of(device().index()).pinned_tokens();
+    return std::unordered_set<TenantId>(v.begin(), v.end());
 }
 
 bool Gpu::model_resident(TenantId t) const {
-    auto* reg = ledger();
-    return reg && reg->is_resident(t);
+    return residency_of(device().index()).is_resident(t);
 }
 
 bool Gpu::model_pinned(TenantId t) const {
-    auto* reg = ledger();
-    return reg && reg->is_pinned(t);
+    return residency_of(device().index()).is_pinned(t);
 }
 
 bool Gpu::commit_job(const std::string& job, std::size_t bytes,
@@ -570,48 +504,49 @@ std::size_t Gpu::committed_bytes(std::string_view except_job) const {
 }
 
 bool Gpu::set_model_bytes(TenantId t, std::size_t bytes) {
-    auto* reg = ledger();
-    return reg && reg->set_bytes(t, bytes);
+    return residency_of(device().index()).set_bytes(t, bytes);
 }
 
 std::uint64_t Gpu::residency_store_id() const {
-    auto* reg = ledger();
-    return reg ? reg->store_id() : 0;
+    // Identifies THIS card's residency generation, so a stale token minted
+    // against a previous arena cannot be mistaken for a live one. The arena's
+    // base address is that identity: it changes exactly when the card is
+    // re-carved, which is exactly when every prior tenancy became meaningless.
+    auto* a = fb::FbCudaAllocator::instance().arena(device().index());
+    return a != nullptr ? static_cast<std::uint64_t>(a->span().base) : 0;
 }
 
+// reclaimable / reserved / offpool were three different guesses at "memory that
+// is spoken for but not live", each derived by subtracting driver figures from
+// allocator figures. We own the arena, so there is one exact answer and the
+// subtraction is between two numbers we wrote ourselves.
 std::size_t Gpu::reclaimable_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->reclaimable_bytes() : 0;
+    auto* a = fb::FbCudaAllocator::instance().arena(device().index());
+    return a != nullptr ? a->headroom_bytes() : 0;
 }
 
 std::size_t Gpu::reserved_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->reserved_bytes() : 0;
+    auto* a = fb::FbCudaAllocator::instance().arena(device().index());
+    return a != nullptr ? a->span().bytes - a->headroom_bytes() : 0;
 }
 
-std::size_t Gpu::offpool_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->offpool_bytes() : 0;
-}
+// Nothing lives off-pool any more: the arena is the pool, and the CUDA context
+// plus handle scratch sit outside the carve by construction rather than being
+// discovered after the fact.
+std::size_t Gpu::offpool_bytes() const { return 0; }
 
 std::size_t Gpu::card_total_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->card_total_bytes() : 0;
+    return total_vram_bytes();
 }
 
-double Gpu::fence_fraction() const {
-    auto* reg = ledger();
-    return reg ? reg->fence_fraction() : 0.0;
-}
-
-std::int64_t Gpu::fence_set_unix_s() const {
-    auto* reg = ledger();
-    return reg ? reg->fence_set_unix_s() : 0;
-}
+// The fence was a fraction of the card the ledger refused to cross because it
+// could not see past its own accounting. There is nothing to be uncertain
+// about now, so there is no fence.
+double       Gpu::fence_fraction() const { return 0.0; }
+std::int64_t Gpu::fence_set_unix_s() const { return 0; }
 
 std::size_t Gpu::resident_bytes() const {
-    auto* reg = ledger();
-    return reg ? reg->bytes_resident() : 0;
+    return residency_of(device().index()).bytes_resident();
 }
 
 std::size_t Gpu::resident_bytes_for(const std::string& family,

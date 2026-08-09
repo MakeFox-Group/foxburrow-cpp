@@ -1730,8 +1730,10 @@ torch::Tensor AnimaPipeline::encode_image_to_latent(const torch::Tensor& img_pm1
     // shrinks the tile instead. The DiT stays resident for the following dit_sample.
     int tile = kMaxEncodeTileLatent, enc_tile_batch = 1;
     if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_residency()) {
-        card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
-                                         // free_vram() reflects what a fresh alloc can actually get
+        // No pool reclaim needed before reading free space. That call existed
+        // because the reserved-but-free caching pool bloated, so the poll had
+        // to be preceded by handing segments back or it over-credited. The
+        // arena's figure needs no such preparation to be true.
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
         // requester and keep_set() resolves EMPTY for every later one.
@@ -1781,8 +1783,10 @@ torch::Tensor AnimaPipeline::stage_vae_decode(const GenerateParams& req,
     // it shrinks the tile under pressure. 0 ⇒ whole-frame.
     int tile = 0, dec_tile_batch = 1;
     if (Gpu& card = Gpus::instance().card(impl_->device.index()); card.has_residency()) {
-        card.reclaim_pool_if_tight(0);   // return bloated reserved-but-free to the driver first so
-                                         // free_vram() reflects what a fresh alloc can actually get
+        // No pool reclaim needed before reading free space. That call existed
+        // because the reserved-but-free caching pool bloated, so the poll had
+        // to be preceded by handing segments back or it over-credited. The
+        // arena's figure needs no such preparation to be true.
         // UNION with the pipeline's own token -- Anima shares one Qwen3/VAE
         // master across checkpoints, so its ledger label is frozen at the FIRST
         // requester and keep_set() resolves EMPTY for every later one.

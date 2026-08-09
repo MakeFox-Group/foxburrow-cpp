@@ -48,6 +48,12 @@ struct ComponentTenancy {
     ComponentPayloadHash  payload{};
     std::size_t           bytes = 0;
     double                evict_priority = 1.0;
+    // Adopt already pinned, for components pinned by POLICY rather than by a
+    // running stage -- the tagger, whose retained MemPool must survive between
+    // tags. Distinct from a stage pin: nothing releases this one, so it holds
+    // until the tenancy is forgotten. The other timestamps and counters are the
+    // residency's own and are NOT caller-supplied.
+    bool                  pinned_by_policy = false;
     // Called when this tenancy is displaced, so the owner drops its module and
     // releases the tensors. MUST run BEFORE the slot's bytes are reused --
     // overwriting first and unloading after is the use-after-free above.

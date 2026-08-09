@@ -636,27 +636,19 @@ std::optional<torch::Device> Dispatcher::find_placement_for(
     if (winner.eviction_needed > 0) {
         for (std::size_t i = 0; i < workers_.size(); ++i) {
             if (workers_[i]->device != winner.device) continue;
-            if (Gpu& wcard = card_for_device(workers_[i]->device); wcard.has_residency()) {
-                // CRITICAL (audit HIGH): pass a REAL active keep-set, never an
-                // empty one. This runs on a FOREIGN thread (the cross-GPU
-                // placement caller), concurrent with the winner's own runner.
-                // An empty active set lets reserve_for evict every NON-pinned
-                // resident entry — including a component a runner just claimed
-                // and is about to forward on — a TOCTOU eviction-vs-inflight
-                // UAF. pinned_tokens() is the genuinely in-use / just-claimed
-                // set: the legitimate admission path pins its keep-set (+ at-
-                // output LoRA) BEFORE reserving and the TenancyPins RAII
-                // unpins at stage end, so any tensor a live stage holds is
-                // pinned here and stays non-evictable. reserve_for additionally
-                // skips pinned entries, so this is belt-and-suspenders; the
-                // explicit hard_active also keeps soft-active same-model
-                // components (the target being placed) from being yanked.
-                std::size_t freed = wcard.evict_for(
-                    winner.eviction_needed,
-                    /*hard_active=*/wcard.pinned_model_tokens(), /*soft_active=*/{});
-                spdlog::info("placement: evicted {:.0f} MiB on {} to make room",
-                             freed / (1024.0 * 1024.0), winner.device.str());
-            }
+            // NOTHING TO DO. This used to pre-evict on the winning card from a
+            // FOREIGN thread -- the cross-GPU placement caller, running
+            // concurrently with the winner's own runner -- and the comment here
+            // recorded exactly how sharp that was: an empty keep-set would let
+            // it evict a component the runner had just claimed and was about to
+            // forward on, a TOCTOU eviction-vs-in-flight UAF. It defended
+            // itself by passing pinned_model_tokens() as hard_active.
+            //
+            // The defence is now structural rather than argumentative. A pinned
+            // slot refuses displacement outright, so a foreign thread cannot
+            // take one however it asks -- and it does not need to ask at all,
+            // because the winner's own load will displace exactly the slot it
+            // claims, on its own thread, when it gets there.
             break;
         }
     }
@@ -1320,7 +1312,6 @@ protected:
             re.subkind = subkind;
             re.label   = name_;
             re.bytes   = total_bytes;
-            re.pinned  = false;
             re.payload = key().hash;
             // HONEST unload, and it must actually RELEASE. The old hook erased
             // the cache entry and returned true unconditionally, so the ledger

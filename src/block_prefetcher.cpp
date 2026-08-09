@@ -169,11 +169,11 @@ void BlockPrefetcher::configure_lookahead(std::size_t block_bytes, int requested
                 // knowing what's actually evictable.
                 eviction_ms = (deficit / (1024.0 * 1024.0));
             } else {
-                auto est = card.estimate_eviction(deficit, {}, {});
-                if (!est.sufficient) {
+                auto est = card.estimate_eviction(deficit);
+                if (!est.feasible) {
                     feasible = false;
                 } else {
-                    eviction_ms = est.reload_cost_ms;
+                    eviction_ms = static_cast<double>(est.reload_bytes >> 20);
                 }
             }
         }

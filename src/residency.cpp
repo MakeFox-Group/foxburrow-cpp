@@ -80,7 +80,8 @@ TenantId CardResidency::adopt(ComponentTenancy e) {
         }
     }
     const TenantId t = s.next++;
-    s.rows.emplace(t, Record{std::move(e), Clock::now(), Clock::now(), 0, true});
+    const std::uint32_t pins0 = e.pinned_by_policy ? 1u : 0u;
+    s.rows.emplace(t, Record{std::move(e), Clock::now(), Clock::now(), pins0, true});
     return t;
 }
 

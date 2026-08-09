@@ -108,7 +108,7 @@ protected:
             re.family  = "bgremover";
             re.subkind = "birefnet";
             re.label   = label_;
-            re.pinned  = pinned_ && pinned_(g.cuda_index());   // asked per card, at materialise
+            re.pinned_by_policy = pinned_ && pinned_(g.cuda_index());
             re.bytes   = footprint;
             re.payload = key().hash;
             // Must RELEASE, not merely report. The registry drops its Entry

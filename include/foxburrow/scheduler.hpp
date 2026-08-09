@@ -92,9 +92,13 @@ struct Schedulable {
 };
 
 struct Placement {
-    int                     gpu_index = -1;
-    foxburrow::eviction::PlanResult eviction_plan;
-    double                  score = 0.0;
+    // gpu_index is the whole answer. eviction_plan and score were both
+    // WRITE-ONLY: every consumer reads gpu_index and nothing else, so the
+    // ~120-line victim-subset build that filled eviction_plan ran on every
+    // production placement and was discarded. With fixed per-layout slots
+    // there is no subset to carry anyway -- the victim is whichever tenant
+    // occupies the slot the load claims, decided at load time.
+    int gpu_index = -1;
 };
 
 struct RejectReason {

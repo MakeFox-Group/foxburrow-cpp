@@ -852,7 +852,7 @@ torch::Tensor Flux2Pipeline::stage_vae_decode(const GenerateParams& req,
         c10::cuda::CUDAGuard sg(device);
         torch::cuda::synchronize(device.index());
     }
-    if (probe) probe->sample();
+
     // Let go of this pipeline's handle so the component becomes EVICTABLE
     // (use_count -> 1 in the content-addressed cache). Same fix as
     // SdxlComponentOwner::release_clip_handles (c91222d) and Anima (ab63bf3),

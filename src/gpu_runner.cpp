@@ -668,7 +668,17 @@ void GpuRunner::loop() {
                     // to "could not free anything", never to killing the daemon.
                     try {
                         lane_.card().log_breakdown("OOM-pre-teardown");
-                        freed = lane_.card().hard_teardown(keep);   // evict all-but-current + emptyCache
+                        // Retire every unpinned tenant. This is what
+                        // hard_teardown did, minus the part that made it
+                        // dangerous: it no longer has to decide what to protect,
+                        // because a pinned slot refuses displacement on its own.
+                        // The keep set the caller built by union-ing labels and
+                        // content keys was compensating for the fact that the
+                        // teardown could otherwise free a component mid-forward.
+                        for (const auto& s : lane_.card().residency_snapshot()) {
+                            if (s.pinned || keep.count(s.token) != 0) continue;
+                            freed += lane_.card().unload_model(s.token);
+                        }
                         lane_.card().log_breakdown("OOM-post-teardown");
                     } catch (const std::exception& te) {
                         spdlog::error("[gpu-{}] OOM teardown itself failed (device may be "
@@ -782,20 +792,20 @@ void GpuRunner::loop() {
                     }
                 }
                 lane_.card().record_error();
-                // OOM that couldn't be recovered in place: the failing work's model is still resident
-                // (the backstop's `keep` protects it) and may BE the footprint — so the next job would
-                // OOM the same way and the card could wedge. Drop ALL pipelines on this card now so it's
-                // actually free for the re-queued fresh run. No-op if with_oom_recovery's phase-4 already
-                // dropped them. Runs on this runner thread → safe to touch the worker's pipelines.
+                // The drop-all-pipelines backstop is gone. It existed because
+                // the failing work's own model stayed resident -- the recovery
+                // keep-set protected it -- and might BE the footprint, so the
+                // re-queued job would OOM identically and the card could wedge.
+                //
+                // That was a consequence of protection being a POLICY the
+                // teardown had to be argued out of. It is a fact now: the model
+                // is pinned while its stage runs and unpinned the moment the
+                // stage ends, so by the time this handler is reached nothing is
+                // protecting it any more and the ordinary path can displace it.
                 if (is_oom(e)) {
-                    // Pass the LOGICAL lane so the hook drops OUR pipelines inline (we are
-                    // on this lane's thread) and only defers peer lanes on a split card.
-                    const std::size_t dropped =
-                        foxburrow::detail::drop_all_pipelines(lane_.card().device(), lane_.index());
-                    if (dropped > 0)
-                        spdlog::warn("[gpu-{}] OOM backstop: dropped all pipelines, freed {:.0f} MiB — "
-                                     "card cleared for the re-queued run",
-                                     lane_.index(), dropped / (1024.0 * 1024.0));
+                    spdlog::warn("[gpu-{}] OOM after the arena reported room — this is an "
+                                 "ALLOCATOR failure, not a capacity one; the re-queued run "
+                                 "will displace whatever is left unpinned", lane_.index());
                 }
                 // #66 + B3: take THIS card offline when the fault means the card itself is bad. Two cases:
                 //   • a genuine HARDWARE fault (device-lost / ECC / Xid / driver / PCIe → classify_error

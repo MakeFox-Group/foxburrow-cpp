@@ -795,6 +795,14 @@ void Arena::unpin_tenant(const std::string& tenant, bool policy) noexcept {
                  "a pin taken under this name cannot be released", device_, tenant);
 }
 
+bool Arena::rename_tenant(const std::string& from, const std::string& to) noexcept {
+    if (!carved() || from.empty() || to.empty() || from == to) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& sl : slots_)
+        if (sl.occupied() && sl.tenant() == from) { sl.rename(to); return true; }
+    return false;
+}
+
 bool Arena::evict_tenant(const std::string& tenant) noexcept {
     if (!carved()) return false;
     std::lock_guard<std::mutex> lk(mu_);

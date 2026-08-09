@@ -319,6 +319,9 @@ public:
         if (policy && policy_pins_ > 0) --policy_pins_;
     }
     [[nodiscard]] std::uint32_t policy_pins() const noexcept { return policy_pins_; }
+    // Re-label the occupant WITHOUT touching the bytes or the cursor. Used when
+    // a fill is mutated in place into something else -- see Arena::rename_tenant.
+    void  rename(std::string tenant) noexcept { tenant_ = std::move(tenant); }
     bool  release() noexcept;          // drop the tenant; refuses while pinned
     [[nodiscard]] bool owns(std::uintptr_t p) const noexcept { return span_.contains(p); }
 
@@ -516,6 +519,23 @@ public:
     // a running denoise. It rendered black.
     void pin_tenant(const std::string& tenant, bool policy = false) noexcept;
     void unpin_tenant(const std::string& tenant, bool policy = false) noexcept;
+
+    // The slot's occupant is now something else, in place. Same bytes, same
+    // slot, new identity.
+    //
+    // The resident LoRA bake needs exactly this: the UNet slot is filled under
+    // the CLEAN checkpoint name, then W += delta is merged straight into those
+    // bytes, and from that moment the occupant is a baked variant. Without a
+    // rename the slot answers to the clean name while residency answers to
+    // "<model>#bake=<sig>", and the two disagreeing has consequences that are
+    // not cosmetic: pin_tenant finds no slot, so the UNet a LoRA job is
+    // denoising through is NOT pinned and reclaim may take it mid-forward.
+    //
+    // It also keeps variants distinguishable. Leaving every bake under the
+    // clean name would make plan_fill report the next, DIFFERENT bake already
+    // resident and skip the refill, running one LoRA stack's weights for
+    // another's request.
+    bool rename_tenant(const std::string& from, const std::string& to) noexcept;
 
     [[nodiscard]] bool        evict_tenant(const std::string& tenant) noexcept;
     [[nodiscard]] bool        is_resident(const std::string& tenant) const noexcept;

@@ -2,6 +2,7 @@
 #include "foxburrow/thread_guard.hpp"
 #include "foxburrow/lora_bake.hpp"
 
+#include "foxburrow/gpus.hpp"        // arena-true available_bytes for the bake budget
 #include "foxburrow/no_init_layers.hpp"
 #include "foxburrow/clip_g.hpp"
 #include "foxburrow/stage_bus.hpp"   // lora_read_gate_active / add_lora_read_us (bake read timing)
@@ -1167,8 +1168,16 @@ int bake_module_inplace(
     std::size_t budget = staging_budget;
     if (budget == 0 && device.is_cuda()) {
         c10::cuda::CUDAGuard guard(device);
-        std::size_t free_b = 0, total_b = 0;
-        (void)cudaMemGetInfo(&free_b, &total_b);
+        // Arena truth first, for the same reason as bake_component below: once
+        // we own the card the driver's "free" is the slice we did not carve.
+        std::size_t free_b = 0;
+        if (::foxburrow::Gpu& card = ::foxburrow::Gpus::instance().card(device.index());
+            card.has_residency() && card.available_bytes() != SIZE_MAX) {
+            free_b = card.available_bytes();
+        } else {
+            std::size_t total_b = 0;
+            (void)cudaMemGetInfo(&free_b, &total_b);
+        }
         budget = std::clamp<std::size_t>(free_b / 2,
                      1024ull * 1024 * 1024, 4096ull * 1024 * 1024);
     }
@@ -1329,8 +1338,21 @@ static Weights bake_component_gpu(
     // staged since the last release exceed a budget, capping the bake's extra footprint at ~budget + one
     // module. Budget = half the currently-free VRAM (clamped 1..4 GiB) so big cards release rarely (fast)
     // and tight cards release often (safe). This is the "bake a chunk, evict, continue" idea per-module.
-    std::size_t free_b = 0, total_b = 0;
-    (void)cudaMemGetInfo(&free_b, &total_b);
+    //
+    // ARENA TRUTH, not a driver poll. Once we own the card the driver counts the
+    // WHOLE arena as used, so cudaMemGetInfo reports roughly the slice we did
+    // not take -- on a 12 GiB card that is ~1 GiB, the budget collapses to its
+    // 1 GiB floor, and a broad stack flushes several times as often as it needs
+    // to. The poll is kept only for a card we are not the allocator for, where
+    // it still means what it says.
+    std::size_t free_b = 0;
+    if (::foxburrow::Gpu& card = ::foxburrow::Gpus::instance().card(device.index());
+        card.has_residency() && card.available_bytes() != SIZE_MAX) {
+        free_b = card.available_bytes();
+    } else {
+        std::size_t total_b = 0;
+        (void)cudaMemGetInfo(&free_b, &total_b);
+    }
     const std::size_t budget = std::clamp<std::size_t>(free_b / 2,
                                    1024ull * 1024 * 1024, 4096ull * 1024 * 1024);
     std::size_t staged_since_release = 0;

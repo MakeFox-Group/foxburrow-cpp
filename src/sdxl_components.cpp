@@ -240,6 +240,31 @@ DeviceCopy UnetModel::materialise(Gpu& g)
                      "(staging budget {:.0f} MiB, sig={})",
                      dev.str(), n, bake_stack_.size(), bms,
                      budget / (1024.0 * 1024.0), bake_sig_);
+
+        // THE SLOT'S OCCUPANT IS NOW THE BAKED VARIANT. Say so.
+        //
+        // load_module_from_weights filled the slot under the CLEAN checkpoint
+        // name -- that is what master()->label() is -- and the merge above just
+        // rewrote those bytes in place. Residency registers this copy under
+        // label_, which carries "#bake=<sig>", so without this the slot answers
+        // to one name and the row to another.
+        //
+        // That disagreement is not cosmetic. pin_tenant looks the slot up BY
+        // NAME, so it found nothing and the UNet a LoRA job denoises through was
+        // never pinned -- reclaim was free to take it mid-forward. It also kept
+        // variants indistinguishable: the next, different bake would have been
+        // reported already resident and skipped its refill, running one stack's
+        // weights for another stack's request.
+        if (dev.is_cuda() && !bake_sig_.empty() && this->master() != nullptr) {
+            if (auto* arena = fb::FbCudaAllocator::instance().arena(dev.index())) {
+                const std::string from = this->master()->label();
+                const std::string to   = component_tenant(label_, "unet");
+                if (arena->rename_tenant(from, to)) {
+                    spdlog::debug("[fb-slot] dev={} slot occupant {} -> {} "
+                                  "(baked in place)", dev.index(), from, to);
+                }
+            }
+        }
     }
 
     const auto after = allocated_bytes_on(dev);

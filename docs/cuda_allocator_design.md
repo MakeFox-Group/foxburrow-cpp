@@ -119,6 +119,27 @@ driving a real queue, or a harness that speaks the `claim` protocol. This is a
 harness gap, not an allocator gap — but it means no claim about those three
 engines under the arena can be made from anything run so far.
 
+### §0.5.2 Multi-lane result (Glucose, 2026-08-09)
+
+Card 1 run the way production runs: parallel_stages = 4, max_parallel =
+sdxl:4, anima:2, ltx:1, h3:1, deny list narrowed so the 5090 carries SDXL and
+Anima beside the video engines. Four workers register on cuda:1.
+
+- 6 concurrent SDXL jobs across the four lanes — all six rendered.
+- 4 concurrent MIXED jobs — SDXL 1024 (5.0 s), Anima 1024 (15.8 s), LTX video
+  (159.6 s, 121 frames), SDXL 1536 (6.1 s) — all four produced real output.
+- Zero arena misses, zero allocator OOM throws, no card taken offline.
+
+Note the config is in foxburrow.ini, which is gitignored: this section is the
+only record that the shape was ever exercised.
+
+**A near-miss worth keeping.** The first attempt chained several background
+subshells after one `cd`, and `&&` binds only to the first — so three of the
+four jobs never ran, wsgen.py was not found in the other cwd. The check grepped
+for an "error" key, found no file at all, and reported OK. *Absence of an error
+is not evidence of a result.* Assert on something the work must have produced —
+a wall time, an output file — not on the failure string being missing.
+
 ### §0.6 A diagnostic that syncs is not a diagnostic
 
 Probes that read tensor values call `.item()`, which synchronises — and a

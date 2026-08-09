@@ -2533,47 +2533,27 @@ std::size_t Dispatcher::worker_pixel_ceiling_locked(const Worker& w,
     // a generate is allowed to CAUSE eviction, so the budget assumes maximal
     // eviction — everything gone except the FIXED reserved overhead (cuDNN ws
     // + CUDA ctx) and ONE resident SDXL UNet (kept during denoise).
-    const std::size_t total = card_for_device(w.device).arena_total_vram();
-    std::size_t overhead = 0;
-    if (w.device.is_cuda() && foxburrow::Gpus::initialised()) {
-        try {
-            overhead = foxburrow::Gpus::instance().lane(w.index)
-                .card().reserved_vram_bytes();
-        } catch (...) { /* singleton race during shutdown */ }
-    }
-    // Reserve one resident SDXL UNet out of the budget. Use the REAL largest
-    // resident SDXL UNet bytes when present; else the header-fallback constant.
+    // ONE implementation, on the card — Gpu::host_pixels. This function used to
+    // carry its own copy of the arithmetic the scheduler's gpu_pixel_capacity
+    // also carried: same inputs, same formula, two places to change. They
+    // drifted, and the drift was not cosmetic — this one counted stage pins in
+    // a ceiling it calls STATIC, so the advertised maximum resolution fell while
+    // a card was busy and rose when it went idle, and the bot routed against a
+    // figure that was only ever true between two jobs.
+    //
+    // The keep-reserve is the one input that is about the MODEL rather than the
+    // card, so it is still resolved here: the largest resident SDXL UNet when
+    // there is one, else the header constant.
+    auto& card = card_for_device(w.device);
     std::size_t unet_reserve = 0;
-    // The pinned-workspace term is 0 now: cuBLAS/cuDNN scratch lives in a band
-    // the arena carves, so it is already outside arena_total_vram rather than
-    // something to subtract from it. Keeping the variable makes the arithmetic
-    // below read unchanged.
-    std::size_t pinned_reserve = 0;
-    for (const auto& e : card_for_device(w.device).residency_snapshot()) {
+    for (const auto& e : card.residency_snapshot())
         if (e.family == "sdxl" && e.subkind == "unet")
             unet_reserve = std::max(unet_reserve, e.bytes);
-        // POLICY-pinned models (e.g. the JTP-3 tagger) are never evictable, so
-        // their resident weights are permanently unavailable to a generate.
-        //
-        // Not e.pinned: that is true of anything a running stage is holding, and
-        // this is a STATIC capability ceiling. Counting stage pins made the
-        // advertised maximum resolution drop while the card was busy and rise
-        // when it went idle -- so the bot routed against a figure that was only
-        // ever true between two jobs, and the wont_fit gate this is supposed to
-        // agree with disagreed with it whenever anything was running.
-        if (e.policy_pinned) pinned_reserve += e.bytes;
-    }
-    if (unet_reserve == 0) unet_reserve = ComponentSizes::unet_bytes;
-    // Subtract the pinned reservation too so this advertised limit AGREES with
-    // the wont_fit admission gate — otherwise the bot routes a job here that
-    // the gate then rejects, and it ping-pongs between burrows.
-    const std::size_t fixed = overhead + unet_reserve + pinned_reserve;
-    if (total <= fixed) return 0;   // card too small to host SDXL at all
-    const std::size_t activation_budget = total - fixed;
-    return std::min<std::size_t>(
-        static_cast<std::size_t>(
-            static_cast<double>(activation_budget) / bytes_per_pixel),
-        kSdxlPixelCeiling);
+
+    const std::size_t px = card.host_pixels(bytes_per_pixel, unet_reserve,
+                                            ComponentSizes::unet_bytes);
+    if (px == SIZE_MAX) return 0;   // no arena → advertise nothing rather than everything
+    return std::min<std::size_t>(px, kSdxlPixelCeiling);
 }
 
 Dispatcher::PixelLimits Dispatcher::pixel_limits() const

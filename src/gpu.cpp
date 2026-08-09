@@ -587,6 +587,28 @@ std::size_t Gpu::resident_bytes_for(const std::string& family,
 std::size_t Gpu::arena_free_vram() const  { return available_bytes(); }
 std::size_t Gpu::arena_total_vram() const { return budget_bytes(); }
 
+std::size_t Gpu::host_pixels(double bpp, std::size_t keep_reserve,
+                             std::size_t fallback, bool assume_idle) const {
+    if (bpp <= 0.0) return SIZE_MAX;
+    const std::size_t total = arena_total_vram();
+    if (total == 0) return SIZE_MAX;          // no arena → unknown, do not gate
+
+    // POLICY pins only, and only when we are not answering the idle form.
+    // Counting stage pins here is what made the advertised ceiling move with
+    // load: a config-pinned tagger is permanently unavailable, but a stage pin
+    // is released the moment that forward ends and says nothing about what the
+    // card can host.
+    std::size_t pinned = 0;
+    if (!assume_idle) {
+        for (const auto& e : residency_snapshot())
+            if (e.policy_pinned) pinned += e.bytes;
+    }
+    if (keep_reserve == 0) keep_reserve = fallback;
+    const std::size_t fixed = reserved_vram_bytes() + keep_reserve + pinned;
+    if (total <= fixed) return 0;
+    return static_cast<std::size_t>(static_cast<double>(total - fixed) / bpp);
+}
+
 bool Gpu::can_ever_fit(std::size_t bytes) const {
     return residency_of(device().index()).can_ever_fit(bytes);
 }

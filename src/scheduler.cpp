@@ -557,28 +557,26 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // case this used to guard against -- cudaMemGetInfo returning nothing,
         // observed on WSL2 -- cannot arise: we no longer ask the driver, we
         // report our own carve.
-        const std::size_t total = gg.arena_total_vram();
-        if (total == 0) return SIZE_MAX;
+        // ONE implementation, on the card. This lambda used to carry its own
+        // copy of the arithmetic that Dispatcher::worker_generate_pixels also
+        // carries -- same inputs, same formula, free to drift, and they did:
+        // the dispatcher counted stage pins in a ceiling it calls STATIC, so
+        // the advertised maximum resolution fell while a card was busy while
+        // placement used a different number. Both now call Gpu::host_pixels.
+        //
+        // The only per-family input left here is the keep-reserve, which is a
+        // question about the MODEL rather than about the card: for Flux2 the
+        // DiT is block-streamed (resident bytes << file), so the streamed-peak
+        // constant is right and must not be ratcheted up from the small
+        // resident window; for SDXL and Z-Image the UNet/DiT is fully resident,
+        // so the measured resident bytes are the truth when present.
         std::size_t keep_reserve = 0;
-        // The pinned-workspace carve-out is gone: cuBLAS/cuDNN scratch lives in
-        // a band the arena carves, so it is already outside the figure above
-        // rather than something to subtract from it.
-        std::size_t pinned = 0;
-        for (const auto& e : gpu_snapshot(static_cast<std::size_t>(idx))) {
-            // For Flux2 the DiT is block-streamed (resident bytes << file), so the
-            // streamed-peak constant is the right keep-reserve — don't ratchet it
-            // up from the (small) resident window. For SDXL/Z-Image the DiT/UNet is
-            // fully resident, so the real resident bytes are the truth when present.
-            if (gate_fam != GateFam::Flux2
-                && e.family == keep_family && e.subkind == keep_subkind)
-                keep_reserve = std::max(keep_reserve, e.bytes);
-            if (e.pinned && !assume_idle) pinned += e.bytes;
+        if (gate_fam != GateFam::Flux2) {
+            for (const auto& e : gpu_snapshot(static_cast<std::size_t>(idx)))
+                if (e.family == keep_family && e.subkind == keep_subkind)
+                    keep_reserve = std::max(keep_reserve, e.bytes);
         }
-        if (keep_reserve == 0) keep_reserve = keep_fallback;
-        const std::size_t fixed = gg.reserved_vram_bytes() + keep_reserve + pinned;
-        if (total <= fixed) return 0;
-        return static_cast<std::size_t>(
-            static_cast<double>(total - fixed) / gate_bpp);
+        return gg.host_pixels(gate_bpp, keep_reserve, keep_fallback, assume_idle);
     };
     // A pixel-bounded job is placed ONLY on a GPU big enough to host it; a
     // too-small GPU is hard-skipped (never OOM'd). output_pixels==0 (text

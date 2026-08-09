@@ -427,6 +427,29 @@ public:
     // partly done and no reroute left to take.
     [[nodiscard]] bool        can_ever_fit(std::size_t bytes) const;
     [[nodiscard]] std::size_t max_available_bytes() const;
+
+    // CAN THIS CARD HOST A JOB OF N PIXELS? The one implementation.
+    //
+    // This arithmetic existed twice -- Dispatcher::worker_generate_pixels for
+    // the advertised ceiling, and the scheduler's gpu_pixel_capacity for
+    // placement -- computing the same thing from the same inputs and free to
+    // drift. They did drift: the dispatcher counted stage pins in a figure it
+    // calls STATIC, so the advertised maximum resolution fell while a card was
+    // busy and rose when it went idle, and placement disagreed with the number
+    // the bot had been given.
+    //
+    //   keep_reserve : the one component held resident across the stage (an
+    //                  SDXL UNet, a streamed DiT's window). 0 = use `fallback`.
+    //   bpp          : the family's gate coefficient, bytes per output pixel.
+    //   assume_idle  : ignore what is pinned RIGHT NOW and answer for an idle
+    //                  card -- the "could it ever" form.
+    //
+    // Returns SIZE_MAX when the card has no carved arena, meaning "unknown, do
+    // not gate", and 0 when the fixed costs already exceed the arena.
+    [[nodiscard]] std::size_t host_pixels(double bpp,
+                                          std::size_t keep_reserve,
+                                          std::size_t fallback,
+                                          bool assume_idle = false) const;
     void        touch_model(TenantId t);
     void        pin_model(TenantId t, bool pinned);
     std::size_t unload_model(TenantId t);

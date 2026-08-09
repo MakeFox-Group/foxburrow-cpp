@@ -102,6 +102,11 @@ struct ResidentComponent {
     std::string          subkind;
     std::string          label;
     ComponentPayloadHash payload{};
+    // The MATCHING key -- what forget_label and the arena's slot table are
+    // keyed by. `label` is the display name and is NOT unique: an SDXL
+    // checkpoint's three components all carry the same one. Handing a label to
+    // anything that wants a tenant matches nothing, silently.
+    std::string          tenant;
     std::size_t          bytes  = 0;
     double               age_s  = 0.0;
     double               idle_s = 0.0;

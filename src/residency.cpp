@@ -269,7 +269,7 @@ std::vector<ResidentComponent> CardResidency::snapshot() const {
     for (const auto& [t, r] : s.rows) {
         if (!r.live) continue;
         out.push_back(ResidentComponent{t, r.e.family, r.e.subkind, r.e.label,
-                                        r.e.payload, r.e.bytes,
+                                        r.e.payload, r.e.tenant, r.e.bytes,
                                         secs(r.born, now), secs(r.used, now),
                                         r.pins > 0, r.e.pinned_by_policy});
     }

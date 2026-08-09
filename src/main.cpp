@@ -1535,7 +1535,14 @@ int main(int argc, char** argv) {
                 if (card.cuda_index() != device) continue;
                 for (const auto& e : card.residency_snapshot()) {
                     if (e.pinned || e.policy_pinned) continue;
-                    out.emplace_back(e.label, e.bytes);
+                    // TENANT, not label. retire_tenant matches on the tenant,
+                    // and a label is not unique -- an SDXL checkpoint's three
+                    // components share one. Passing the label matched nothing
+                    // and every band-backed component stayed resident: reclaim
+                    // only ever freed SDXL's slots, which is precisely the
+                    // blindness this hook exists to remove.
+                    if (e.tenant.empty()) continue;
+                    out.emplace_back(e.tenant, e.bytes);
                 }
                 return;
             }

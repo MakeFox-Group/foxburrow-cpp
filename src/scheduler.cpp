@@ -344,13 +344,13 @@ PlacementDecision Scheduler::place(const Stage& stage,
     // stages: WanEncodeVideoStage declares an empty keep_set and is TailDrain,
     // so warmth gives it nothing and locality was giving it nothing either,
     // while its input is a 327 MiB uint8 clip at 1280x704x121.
+    // The stage's OWN family, not a prefix guess. Same reasoning as the gate
+    // table below: the decomposer already decided this, and a renamed op_tag
+    // silently changes the answer rather than failing to build.
+    const ModelFamily fam = s.model_ref.family;
     const bool is_video =
-        s.op_tag.rfind("wan_", 0) == 0 || s.op_tag.rfind("ltx_", 0) == 0;
-    const bool real_bus_payload =
-        is_video ||
-        s.op_tag.rfind("zimage_", 0) == 0 || s.op_tag.rfind("flux2_", 0) == 0 ||
-        s.op_tag.rfind("anima_", 0) == 0  || s.op_tag.rfind("sdxl_", 0) == 0 ||
-        s.op_tag.rfind("sd15_", 0) == 0;
+        fam == ModelFamily::LTX || fam == ModelFamily::MinimaxH3;
+    const bool real_bus_payload = is_video || fam != ModelFamily::Unknown;
     // A video clip is not an image. output_pixels for these stages is already
     // width*height*frames (Geometry::effective_pixels / tokens*1024), so the
     // per-image latent formula under-counts it badly — the clip that actually
@@ -508,7 +508,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // actually fit. A missing row now costs the SDXL default too -- but there is
     // one row to add rather than five, and the columns cannot disagree.
     struct GateProfile {
-        const char* prefix;     // op_tag prefix; nullptr = the default row
+        ModelFamily fam;        // matched against the stage's OWN ModelRef
         const char* family;     // residency family
         const char* subkind;    // residency subkind holding the keep-reserve
         std::size_t fallback;   // keep-reserve when nothing is resident yet
@@ -526,17 +526,28 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         bool        constant_reserve;
     };
     static constexpr GateProfile kGateProfiles[] = {
-        {"zimage_", "zimage", "s3_dit",    vram_coeff::kZImageDitReserveBytes, vram_coeff::kZImageDitGateBpp, false},
-        {"flux2_",  "flux2",  "flux2_dit", vram_coeff::kFlux2DitReserveBytes,  vram_coeff::kFlux2DitGateBpp,  true },
-        {"anima_",  "anima",  "anima_dit", vram_coeff::kAnimaStackReserveBytes,vram_coeff::kAnimaDitGateBpp,  false},
-        {"wan_",    "wan",    "wan_dit",   vram_coeff::kWanDitReserveBytes,    vram_coeff::kWanDitGateBpp,    false},
-        {"ltx_",    "ltx",    "ltx_dit",   vram_coeff::kLtxDitReserveBytes,    vram_coeff::kLtxDitGateBpp,    false},
-        {"h3_",     "h3",     "h3_dit",    vram_coeff::kH3DitBytesNvfp4,       vram_coeff::kH3DitGateBpp,     false},
-        {nullptr,   "sdxl",   "unet",      vram_coeff::kSdxlUnetReserveBytes,  vram_coeff::kSdxlUnetGateBpp,  false},
+        {ModelFamily::ZImage,    "zimage", "s3_dit",    vram_coeff::kZImageDitReserveBytes, vram_coeff::kZImageDitGateBpp, false},
+        {ModelFamily::Flux2,     "flux2",  "flux2_dit", vram_coeff::kFlux2DitReserveBytes,  vram_coeff::kFlux2DitGateBpp,  true },
+        {ModelFamily::Anima,     "anima",  "anima_dit", vram_coeff::kAnimaStackReserveBytes,vram_coeff::kAnimaDitGateBpp,  false},
+        {ModelFamily::LTX,       "ltx",    "ltx_dit",   vram_coeff::kLtxDitReserveBytes,    vram_coeff::kLtxDitGateBpp,    false},
+        {ModelFamily::MinimaxH3, "h3",     "h3_dit",    vram_coeff::kH3DitBytesNvfp4,       vram_coeff::kH3DitGateBpp,     false},
+        {ModelFamily::Unknown,   "sdxl",   "unet",      vram_coeff::kSdxlUnetReserveBytes,  vram_coeff::kSdxlUnetGateBpp,  false},
     };
+    // MATCH ON THE STAGE'S OWN ModelRef, not on an op_tag prefix.
+    //
+    // The family is already decided -- the decomposer stamped it when it built
+    // the stage -- so re-deriving it from a string here is a second, weaker
+    // answer to a question already answered. The plan calls this out because the
+    // failure mode is silent and severe: a mis-typed or renamed prefix does not
+    // fail to compile, it picks the WRONG ROW, and the wrong row is a different
+    // keep-reserve and a different coefficient. That is exactly how anima_* came
+    // to take SDXL's 5 GiB phantom-UNet reserve.
+    //
+    // The last row is the default and matches nothing by family (Unknown), which
+    // keeps SDXL's behaviour for anything unclassified.
     const GateProfile* prof = &kGateProfiles[std::size(kGateProfiles) - 1];
     for (const auto& p : kGateProfiles) {
-        if (p.prefix != nullptr && sch.op_tag.rfind(p.prefix, 0) == 0) { prof = &p; break; }
+        if (p.fam != ModelFamily::Unknown && p.fam == sch.model_ref.family) { prof = &p; break; }
     }
     const char*       keep_family   = prof->family;
     const char*       keep_subkind  = prof->subkind;
@@ -708,13 +719,16 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // measurement — the honest long-term fix is to score from observed
     // per-family throughput, which queue_stages already records.
     constexpr double kNoFp8AnimaScale = 0.65;   // loses sage AND the fp8 GEMM
-    constexpr double kNoFp8WanScale   = 0.75;   // loses sage only
-    auto capability_tput_scale = [](const Gpu& gpu, std::string_view op_tag) -> double {
+    // kNoFp8WanScale (0.75, "loses sage only") went with the Wan family.
+    auto capability_tput_scale = [](const Gpu& gpu, ModelFamily fam) -> double {
         // FP8 E4M3 tensor cores: sm_89 (Ada) and newer. Mirrors the runtime gates
         // in fp8::has_fp8_tensorcores() and sage_fp8_supported().
+        //
+        // Keyed on the stage's family rather than an op_tag prefix, for the same
+        // reason as the gate table: the family is already known and a string
+        // match is a second answer that can silently disagree.
         if (gpu.compute_capability() >= 89) return 1.0;
-        if (op_tag.rfind("anima_", 0) == 0) return kNoFp8AnimaScale;
-        if (op_tag.rfind("wan_",   0) == 0) return kNoFp8WanScale;
+        if (fam == ModelFamily::Anima) return kNoFp8AnimaScale;
         return 1.0;
     };
     bool deferred_busy = false;              // one-task-per-GPU occupancy: a busy-skip => transient defer
@@ -1067,7 +1081,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // this card (see capability_tput_scale): a card missing the family's
             // fast path must not out-bid one that has it on raw SM count alone.
             const double tput = static_cast<double>(g.properties().multiProcessorCount)
-                              * capability_tput_scale(g, sch.op_tag);
+                              * capability_tput_scale(g, sch.model_ref.family);
             vi.speed_ms = kSpeedRefMs * (tput / fleet_max_tput);   // §7.2.1 C·speed time-dilation proxy
         }
         // §7.13.2 protect (P_last/keeper_floor): a keeper-protected (top-N hot, last-warm)

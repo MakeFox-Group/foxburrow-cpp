@@ -110,12 +110,25 @@ void h3_ensure_vram(torch::Device dev, std::size_t need,
     //   4. Reclaim AGAIN afterwards, to catch what the sync released.
     //
     // What remains is a feasibility check. It cannot be answered wrongly now:
-    // available_bytes() counts bytes we handed out ourselves.
-    if (card.available_bytes() < need)
+    // THE CEILING, not what is free this instant.
+    //
+    // available_bytes() is "free right now", and asking it here re-created the
+    // conflation this design exists to remove: H3's 16,000 MiB text encoder was
+    // refused on a card with a 30,208 MiB arena because LTX's components from
+    // the previous job were still resident, and the message then blamed the
+    // allocator for not making room -- while this check ran BEFORE the
+    // allocator was ever given the chance. Nothing had asked for the bytes yet,
+    // so nothing had been evicted yet.
+    //
+    // can_ever_fit is the honest question: could this card run the stage after
+    // giving up everything no live stage has pinned. If it can, admit and let
+    // the arena evict on demand; if it cannot, the throw below is a real
+    // capacity statement rather than a race with the reclaim ladder.
+    if (!card.can_ever_fit(need))
         throw std::runtime_error(
             std::string("ALLOCATOR FAILED — h3 ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
-            + ": only " + std::to_string(card.available_bytes() >> 20)
+            + ": ceiling is " + std::to_string(card.max_available_bytes() >> 20)
             + " MiB available. This message is an INDICTMENT of the allocator, "
               "not a resource report: the arena's entire job is to make room "
               "when a request needs it, so reaching here means it did not.");

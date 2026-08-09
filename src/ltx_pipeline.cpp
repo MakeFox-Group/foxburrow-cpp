@@ -446,11 +446,17 @@ void ltx_ensure_vram(torch::Device dev, std::size_t need,
     //
     // None of it is needed. The arena's figures ARE the memory, so nothing can
     // under-count, and the deficit-sized eviction it performs is always enough.
-    if (card.available_bytes() < need)
+    // THE CEILING, not what is free this instant. Same correction as H3's
+    // h3_ensure_vram: available_bytes() is "free right now", and testing it
+    // here refuses a stage before the allocator has been asked for a single
+    // byte -- so nothing has been evicted yet and the verdict is a race with
+    // the reclaim ladder rather than a statement about capacity. LTX only
+    // escaped this because it happened to run first on an empty card.
+    if (!card.can_ever_fit(need))
         throw std::runtime_error(
             std::string("ALLOCATOR FAILED — ltx ") + stage + " working set ("
             + std::to_string(need >> 20) + " MiB) does not fit on " + dev.str()
-            + ": only " + std::to_string(card.available_bytes() >> 20)
+            + ": ceiling is " + std::to_string(card.max_available_bytes() >> 20)
             + " MiB available. Making room is the arena's entire job, so reaching "
               "here means it did not do it.");
 }

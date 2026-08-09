@@ -517,13 +517,23 @@ struct DefaultsConfig {
     // arena = free-at-carve - reserve. An amount, not a fraction, because the
     // thing being reserved for does not scale with the card.
     //
-    // Measured on Glucose with the daemon up and idle: 786 MiB held outside the
-    // arena on a card that had carved but run nothing (CUDA context + warmed
-    // cuBLAS/cuDNN handles). 1024 leaves headroom over that without stranding
-    // memory the arena could be placing weights in -- and every byte stranded
-    // here is a byte off the honest pixel ceiling, so it rejects work the card
-    // could have run.
-    int fb_arena_reserve_mib = 1024;
+    // 256, because that is what the fleet has always run: it is
+    // vram_safety_margin_mib, the margin the ledger held back from free_post,
+    // and prod serves 2048x2048 on 12 GiB cards with it.
+    //
+    // This was 1024 for one session, chosen from an idle-card measurement (786
+    // MiB held outside the arena after carving) without checking what the
+    // number replaced. It cost 768 MiB, and because worker_generate_pixels
+    // divides arena_total_vram() by the gate coefficient, those 768 MiB came
+    // straight off the advertised pixel ceiling: 3.83 Mpx instead of 4.46, and
+    // 2048x2048 -- 4.19 Mpx, a common and easy request -- started coming back
+    // wont_fit on a card that had been serving it.
+    //
+    // The lesson is not about the value. A reserve is a number the rest of the
+    // system divides, so raising it "for safety" silently withdraws capability
+    // somewhere else; it is only safe to raise one alongside the ceiling it
+    // feeds.
+    int fb_arena_reserve_mib = 256;
 
     // [defaults] fb_arena_weights — let the arena serve WEIGHTS, not just
     // scratch. OFF by default, and the measurement is why.

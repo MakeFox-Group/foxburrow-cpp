@@ -140,6 +140,30 @@ for an "error" key, found no file at all, and reported OK. *Absence of an error
 is not evidence of a result.* Assert on something the work must have produced —
 a wall time, an output file — not on the failure string being missing.
 
+### §0.7 Wan is to be removed entirely
+
+Decided 2026-08-09: Wan does not work, is not needed, and should go rather than
+be carried through the abstraction work. It is already denied on both cards, so
+it is dead weight rather than a hazard, and nothing below is urgent.
+
+Scope, measured rather than estimated:
+
+- **Delete:** `src/wan_dit.cpp`, `src/wan_pipeline.cpp`, `src/wan_vae.cpp`,
+  `include/foxburrow/wan_dit.hpp`, `include/foxburrow/wan_pipeline.hpp`,
+  `include/foxburrow/wan_vae.hpp`.
+- **Edit (217 references):** `src/stage_decomposers.cpp` (104 — the Wan stage
+  classes and their decomposer), `src/http_server.cpp` (48),
+  `src/dispatcher.cpp` (43), `src/ltx_pipeline.cpp` (8),
+  `include/foxburrow/runtime_tuning.hpp` (8 — `WanTuning`, `WanFp8Mode`),
+  `include/foxburrow/pipeline.hpp` (6).
+- Also: the `wan` row in the scheduler's gate table, `kWanDitGateBpp` /
+  `kWanDitReserveBytes` in `cost_model.hpp`, the `[dirs] wan` and `[tokenizers]
+  umt5` INI keys, and `assets/umt5_tokenizer`.
+
+Do it as ONE commit that builds, not incrementally: a partial removal leaves
+stage decomposers referencing deleted headers, and the tree does not compile in
+between.
+
 ### §0.6 A diagnostic that syncs is not a diagnostic
 
 Probes that read tensor values call `.item()`, which synchronises — and a

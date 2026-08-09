@@ -1,7 +1,7 @@
 #!/bin/bash
 # stress_allocator.sh — adversarial load for the foxburrow CUDA allocator.
 #
-# Four phases, each targeting a way the arena could fail that a smoke test
+# Six phases, each targeting a way the arena could fail that a smoke test
 # cannot reach:
 #
 #   1 PRESSURE     escalating resolution until the card is genuinely short.
@@ -17,6 +17,11 @@
 #   4 CHURN        sustained mixed-size traffic. Fragmentation shows up as
 #                  degradation over time, so the pass criterion is that late
 #                  jobs are no slower and no less successful than early ones.
+#   5 FRAGMENT     pathological size spread -- 16 geometries, none a multiple
+#                  of the last, so almost every allocation must split and
+#                  merge. This is the shape that exposed the missing coalesce.
+#   6 DETERMINISM  identical seed and prompt must render byte-identically
+#                  after all of the above has churned the arena.
 #
 # Read-only with respect to config: it drives the REST API and reads the log.
 set -u
@@ -130,6 +135,40 @@ note "avg wall: first 8 = ${ea}ms, last 8 = ${la}ms" ""
 # Degradation over a fixed workload is the fragmentation signature.
 if [ "$la" -le $(( ea * 130 / 100 )) ]; then pass=$((pass+1)); note "no slowdown over sustained churn" "PASS"
 else fail=$((fail+1)); note "no slowdown over sustained churn" "FAIL (${ea}ms -> ${la}ms)"; fi
+
+# ---------------------------------------------------------------- phase 5
+echo
+echo "-- phase 5: EXTREME fragmentation (pathological size spread) --"
+MARK P5
+# Deliberately adversarial: every job a different geometry, none a multiple of
+# the last, so the free list can never satisfy a request from an exact-size
+# hole and must split and merge on nearly every allocation. This is the shape
+# that exposed the missing coalesce -- a band that only ever splits fills with
+# rubble and starts refusing medium requests part-way through a run.
+frag_fail=0; frag_first=0; frag_last=0; fn=0
+for dims in 512x512 1088x704 768x1216 960x960 1152x832 704x1088 1280x704 832x1152 \
+            576x1344 1216x768 640x1280 1344x576 896x1024 1024x896 1408x512 512x1408; do
+    w=${dims%x*}; h=${dims#*x}
+    m=${MODELS[$(( fn % 3 ))]}
+    read -r code ms < <(gen "p5_$dims" "$m" "$w" "$h" 5 $((500+fn)))
+    [ "$code" = "200" ] || { frag_fail=$((frag_fail+1)); note "$dims" "HTTP $code"; }
+    fn=$((fn+1))
+    [ $fn -le 4 ] && frag_first=$((frag_first+ms))
+    [ $fn -gt 12 ] && frag_last=$((frag_last+ms))
+done
+check "no failures under pathological size spread" "$frag_fail" "0"
+ff=$((frag_first/4)); fl=$((frag_last/4))
+note "avg wall: first 4 = ${ff}ms, last 4 = ${fl}ms" ""
+if [ "$fl" -le $(( ff * 150 / 100 )) ]; then pass=$((pass+1)); note "no fragmentation degradation" "PASS"
+else fail=$((fail+1)); note "no fragmentation degradation" "FAIL (${ff}ms -> ${fl}ms)"; fi
+
+# ---------------------------------------------------------------- phase 6
+echo
+echo "-- phase 6: determinism under load --"
+MARK P6
+for i in 1 2 3; do gen "p6_$i" "${MODELS[0]}" 1024 1024 12 31337 > /dev/null; done
+uniq_n=$(md5sum "$OUT"/p6_*.png | awk '{print $1}' | sort -u | wc -l)
+check "identical seed+prompt renders byte-identically" "$uniq_n" "1"
 
 # ---------------------------------------------------------------- allocator health
 echo

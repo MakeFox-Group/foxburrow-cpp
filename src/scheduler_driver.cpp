@@ -52,23 +52,29 @@ struct DriverFeasibilityPredicate : foxburrow::FeasibilityPredicate {
         auto& g = foxburrow::Gpus::instance().lane(gpu_index).card();
         if (g.power_status() != foxburrow::Gpu::Power::Online) return false;
         if (g.defragging()) return false;
-        if (g.has_ledger()) {
+        if (g.has_residency()) {
             const std::size_t cost = s.expected_vram_cost(g);
             // STRUCTURAL feasibility ONLY: reject cold_infeasible when the stage
-            // cannot fit an EMPTY card — its cost exceeds the usable VRAM budget.
-            // "Fits but not right NOW" is a transient wait, NOT infeasibility:
-            // place() below gates stage execution on real available_bytes() and
-            // leaves a stage that doesn't fit yet POOLED, retrying the instant a
-            // card frees. reclaimable_bytes() (available + NON-pinned resident)
-            // was the wrong denominator here — it counted a RUNNING job's pinned
-            // resident weights as unavailable, so the next identical job read as
-            // cold_infeasible for the whole duration of the first (which the
-            // large resident LTX DiT made routine). budget_bytes() answers the
-            // right question: could this card EVER run it once idle? Everything
-            // else — including another job's currently-pinned weights, which free
-            // when it finishes — is reclaimable later, so it only defers.
-            const std::size_t cap = g.budget_bytes();
-            if (cap > 0 && cost > 0 && cost > cap) return false;
+            // cannot fit even after this card gives up everything it may.
+            // "Fits but not right NOW" is a transient wait, NOT infeasibility —
+            // a stage that does not fit yet stays pooled and retries the instant
+            // a card frees.
+            //
+            // can_ever_fit is the exact denominator this check always wanted.
+            // The old code reached for budget_bytes() precisely because the
+            // alternatives were wrong: reclaimable_bytes() counted a RUNNING
+            // job's pinned weights as unavailable, so the next identical job
+            // read as cold_infeasible for the whole duration of the first --
+            // routine with a large resident LTX DiT. budget_bytes() dodged that
+            // by ignoring occupancy entirely, which over-admits in the other
+            // direction: it says yes to a card whose arena is smaller than the
+            // job, because it measures the card rather than the arena.
+            //
+            // can_ever_fit subtracts only what is PINNED by a live stage, which
+            // is the one thing that genuinely cannot be given up. Everything
+            // else -- unpinned tenants, lane bands, the reclaimable workspace --
+            // counts toward the ceiling, because all of it can be had by asking.
+            if (cost > 0 && !g.can_ever_fit(cost)) return false;
         }
         return true;
     }

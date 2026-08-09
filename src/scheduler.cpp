@@ -588,8 +588,34 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         const int cap = gpus.lane(idx).card().max_output_edge();
         return cap <= 0 || sch.output_edge <= static_cast<std::size_t>(cap);
     };
+    // THE STRUCTURAL VRAM GATE. Never accept a job onto a card that cannot run
+    // it even after evicting everything evictable.
+    //
+    // can_ever_fit asks the arena for its CEILING -- every byte it could hand
+    // out with all unpinned tenants displaced, all lane bands drained and the
+    // workspace reclaimed -- not for what happens to be free this instant. The
+    // two answers differ in exactly the case that matters: a card that is
+    // merely BUSY must accept the job and evict, while a card that is too
+    // SMALL must reject it so the job reroutes to one that is not.
+    //
+    // Deciding this on free-right-now instead conflates them, and the failure
+    // mode is expensive: the job is placed, runs partway, and OOMs with work
+    // already done, the user already charged, and no reroute left to take.
+    // Rejecting here costs a placement retry and nothing else.
+    auto card_vram_feasible = [&](int idx) -> bool {
+        const Gpu& card = gpus.lane(idx).card();
+        // Device-dependent: LTX's Gemma is 8.87 GiB packed on Blackwell and
+        // ~24 GiB dequantised on Ada, so ask per candidate rather than charging
+        // one card's figure to every card.
+        const std::size_t need =
+            sch.vram_cost_for ? sch.vram_cost_for(card) : sch.expected_vram_cost;
+        if (need == 0) return true;
+        return card.can_ever_fit(need);
+    };
+
     auto card_fits = [&](int idx) -> bool {
         return card_allows_edge(idx)
+            && card_vram_feasible(idx)
             && (sch.output_pixels == 0
                 || sch.output_pixels <= gpu_pixel_capacity(idx));
     };
@@ -599,8 +625,11 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     auto card_fits_when_idle = [&](int idx) -> bool {
         // The edge ceiling is policy, not pressure — an idle card does not gain
         // permission, so "can never do this" is the correct verdict for it and
-        // the caller must fail rather than queue.
+        // the caller must fail rather than queue. The VRAM ceiling behaves the
+        // same way: it already assumes everything evictable is gone, so going
+        // idle cannot improve it.
         return card_allows_edge(idx)
+            && card_vram_feasible(idx)
             && (sch.output_pixels == 0
                 || sch.output_pixels <= gpu_pixel_capacity(idx, /*assume_idle=*/true));
     };

@@ -561,6 +561,14 @@ std::size_t Gpu::resident_bytes_for(const std::string& family,
 std::size_t Gpu::arena_free_vram() const  { return available_bytes(); }
 std::size_t Gpu::arena_total_vram() const { return budget_bytes(); }
 
+bool Gpu::can_ever_fit(std::size_t bytes) const {
+    return residency_of(device().index()).can_ever_fit(bytes);
+}
+
+std::size_t Gpu::max_available_bytes() const {
+    return residency_of(device().index()).max_available_bytes();
+}
+
 // reclaim_pool_if_tight is GONE. It existed to hand fully-free caching-pool
 // segments back to the driver because the pool bloated and fragmented across
 // stages -- the "OOM on a roomy card" with 11.5 GB reserved against 5.7 GB

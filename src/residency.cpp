@@ -264,6 +264,22 @@ std::size_t CardResidency::available_bytes() const {
     return 0;
 }
 
+std::size_t CardResidency::max_available_bytes() const {
+    if (auto* a = fb::FbCudaAllocator::instance().arena(device_))
+        return a->max_admissible_bytes();
+    return 0;
+}
+
+bool CardResidency::can_ever_fit(std::size_t bytes) const {
+    auto* a = fb::FbCudaAllocator::instance().arena(device_);
+    // No arena means we are not the allocator on this card and cannot make the
+    // promise either way. Answering "yes" would let a job onto a card nothing
+    // is managing; answering "no" would strand cards during migration. Report
+    // feasible and let the allocation path fail honestly if it must.
+    if (a == nullptr) return true;
+    return a->can_fit(bytes).fits_ever;
+}
+
 TenancyPins::TenancyPins(int device, const std::vector<TenantId>& tenants)
     : device_(device) {
     auto& r = residency_of(device);

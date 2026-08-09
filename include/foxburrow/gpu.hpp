@@ -415,6 +415,18 @@ public:
     // card, so its accounting IS the answer, and it is exact rather than polled.
     std::size_t arena_free_vram() const;
     std::size_t arena_total_vram() const;
+
+    // STRUCTURAL feasibility: could this card run a job needing `bytes` after
+    // evicting everything it is allowed to evict?
+    //
+    // The scheduler must consult this BEFORE accepting a job, not the
+    // free-right-now figure. A card that fails here can never run the work and
+    // has to reject so the job reroutes; a card that is merely full accepts and
+    // evicts. Placing on the strength of "busy vs full" is how a job lands
+    // somewhere it cannot finish and OOMs mid-flight, with the work already
+    // partly done and no reroute left to take.
+    [[nodiscard]] bool        can_ever_fit(std::size_t bytes) const;
+    [[nodiscard]] std::size_t max_available_bytes() const;
     void        touch_model(TenantId t);
     void        pin_model(TenantId t, bool pinned);
     std::size_t unload_model(TenantId t);

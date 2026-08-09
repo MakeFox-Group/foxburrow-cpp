@@ -124,6 +124,21 @@ public:
     // Physical truth, exact rather than sampled: we handed out every byte.
     [[nodiscard]] std::size_t available_bytes() const;
 
+    // The ADMISSION question, and it is not the same as available_bytes().
+    //
+    // available_bytes() says what is free right now. This says what could be
+    // free after giving up everything not pinned by a running stage. A card
+    // that fails the second test can NEVER run the job and must reject it
+    // structurally so the scheduler reroutes; a card that fails only the first
+    // is merely busy and should accept it and evict.
+    //
+    // Conflating them is how a job gets placed on a card it cannot run on: the
+    // scheduler sees "busy", queues it anyway, and the failure lands halfway
+    // through as an OOM -- work already done, user already charged, and the
+    // reroute that should have happened at placement now impossible.
+    [[nodiscard]] std::size_t max_available_bytes() const;
+    [[nodiscard]] bool        can_ever_fit(std::size_t bytes) const;
+
 private:
     int device_ = -1;
 };

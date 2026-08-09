@@ -816,6 +816,45 @@ std::size_t Arena::admissible_bytes() const noexcept {
     return mid + wts;
 }
 
+std::size_t Arena::max_admissible_bytes() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    // Start from the whole arena and subtract only what genuinely cannot move.
+    //
+    // A PINNED slot is memory a running stage is reading right now; giving it
+    // up is a use-after-free, not an eviction. Everything else is negotiable:
+    // an unpinned tenant can be displaced, a lane band drains at the stage
+    // boundary, the workspace band is reclaimable via
+    // clearCublasWorkspacesForStream, and the middle is free by definition.
+    //
+    // Pool regions are NOT subtracted even though they are refcounted: a graph
+    // pool belongs to a capture that has to be torn down before the card can be
+    // re-laid-out anyway, so counting it as immovable would under-report the
+    // ceiling and reject jobs that would in fact fit.
+    std::size_t immovable = 0;
+    for (const auto& sl : slots_)
+        if (sl.pins() > 0) immovable += sl.capacity();
+
+    return span_.bytes > immovable ? span_.bytes - immovable : 0;
+}
+
+Arena::Feasibility Arena::can_fit(std::size_t bytes) const {
+    Feasibility f;
+    if (!carved()) return f;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        f.capacity = span_.bytes;
+        for (const auto& sl : slots_)
+            if (sl.pins() > 0) f.immovable_bytes += sl.capacity();
+    }
+    f.available_now = admissible_bytes();
+    f.ceiling       = max_admissible_bytes();
+    f.fits_now      = bytes <= f.available_now;
+    f.fits_ever     = bytes <= f.ceiling;
+    return f;
+}
+
 std::size_t Arena::headroom_bytes() const noexcept {
     if (!carved()) return 0;
     std::lock_guard<std::mutex> lk(mu_);

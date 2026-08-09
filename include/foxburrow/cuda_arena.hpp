@@ -337,6 +337,33 @@ public:
     // admission gate over-admits by exactly those bands and puts the OOM back.
     [[nodiscard]] std::size_t admissible_bytes() const noexcept;
 
+    // ---- feasibility -----------------------------------------------------
+    //
+    // "Could this EVER fit here, after giving up everything giveable?"
+    //
+    // This is a different question from admissible_bytes(), and confusing the
+    // two is how a job gets accepted onto a card it can never run on: the
+    // scheduler sees a card that is merely BUSY, places the job, and the
+    // failure surfaces halfway through as an OOM with the work already half
+    // done and the user already charged.
+    //
+    // A card that cannot host a job even with the card emptied must reject it
+    // STRUCTURALLY, at placement, so it reroutes to one that can. A card that
+    // is simply full right now must accept it and evict.
+    struct Feasibility {
+        bool        fits_now         = false;  // without giving anything up
+        bool        fits_ever        = false;  // after evicting all we may
+        std::size_t available_now    = 0;
+        std::size_t ceiling          = 0;      // free + everything reclaimable
+        std::size_t immovable_bytes  = 0;      // pinned: in use by a live stage
+        std::size_t capacity         = 0;
+    };
+    [[nodiscard]] Feasibility can_fit(std::size_t bytes) const;
+
+    // The ceiling on its own: every byte we could hand out if we gave up
+    // everything not currently pinned by a running stage.
+    [[nodiscard]] std::size_t max_admissible_bytes() const noexcept;
+
     // --- weight slots -----------------------------------------------------
     //
     // begin_fill picks (or carves) the slot for `key`, evicting the previous

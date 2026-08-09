@@ -454,6 +454,23 @@ struct DefaultsConfig {
     // So the cap stays default-ON and a burrow that actually runs H3 turns it
     // off in its own INI. Do not "fix" this by flipping the default.
     std::string cuda_alloc_conf = "max_split_size_mb:512,expandable_segments:False";
+
+    // [defaults] fb_allocator — whether foxburrow installs its own
+    // c10::cuda::CUDAAllocator ahead of the stock caching allocator.
+    //
+    //   off     stock torch owns every byte. The pre-rewrite behaviour.
+    //   shadow  installed, but EVERY vtable slot forwards to stock, so
+    //           allocation behaviour is byte-for-byte unchanged. What it adds
+    //           is visibility: per-lane allocation/free ordering, interior-vs-
+    //           edge frees, what is still live at a stage boundary, and the
+    //           cuDNN/cuBLAS workspace census. Those four measurements are what
+    //           later steps size their bands from, and they cannot be taken
+    //           from outside the allocator.
+    //
+    // The swap happens at process start, before the first device allocation --
+    // a mid-run swap would strand allocations stock still believes it owns, so
+    // reverting is a restart with this set to off rather than a live toggle.
+    std::string fb_allocator = "off";
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

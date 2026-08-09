@@ -14,6 +14,7 @@
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 
+#include "foxburrow/cuda_arena.hpp"
 #include "foxburrow/weights.hpp"
 
 namespace foxburrow {
@@ -26,6 +27,16 @@ inline void allocate_storage_on(torch::nn::Module& m,
                                 c10::ScalarType float_dtype)
 {
     torch::NoGradGuard no_grad;
+
+    // THE weight-allocation site. Components load lazily, inside whatever stage
+    // first needs them, so without this every model's weights inherit the
+    // stage's Transient lifetime and would be reset out from under it at the
+    // next stage boundary. Lifetime is a property of the ALLOCATION, not of the
+    // scope that happens to enclose it -- this is that rule's first and largest
+    // instance, and the shadow trace showed it immediately: 6.4 GiB of SDXL
+    // weights reported as `transient` residual at the stage boundary.
+    fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
+
     for (auto& kv : m.named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
         if (!t.defined() || t.numel() == 0) continue;

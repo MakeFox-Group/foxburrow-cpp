@@ -1,0 +1,171 @@
+// cuda_allocator.hpp — the libtorch binding.
+//
+// A SHIM. All policy lives in cuda_arena.hpp; everything here either translates
+// a torch call into an Arena call or answers a question torch asks about memory
+// it does not own.
+//
+// Three verified facts about torch drive the shape of this file:
+//
+//  1. There is exactly ONE allocator object for the process. `allocate()` takes
+//     no device argument, so it must resolve the device itself. This class
+//     dispatches to a per-device Arena; it is NOT one-allocator-per-device.
+//
+//  2. SetAllocator does not take ownership and requires static lifetime
+//     (c10/core/Allocator.h:277-279), and the deleter frozen into every DataPtr
+//     is a bare void(*)(void*) (c10/util/UniqueVoidPtr.h:12) that is never
+//     re-resolved. Pointers we mint keep calling our free function forever,
+//     including from static destructors after main() returns -- so this object
+//     must never be destroyed.
+//
+//  3. The free path cannot consult the current device: a DataPtr minted on
+//     device 1 is routinely freed while device 0 is current. Ownership is
+//     resolved by ADDRESS, through the frozen ArenaTable.
+
+#pragma once
+
+#include <c10/cuda/CUDACachingAllocator.h>
+
+#include <array>
+#include <string>
+
+#include "foxburrow/cuda_arena.hpp"
+
+namespace fb {
+
+namespace tc = c10::cuda::CUDACachingAllocator;
+
+enum class AllocatorMode {
+    Off,     // never installed; stock torch owns everything
+    Shadow,  // installed, every slot forwards to stock, traffic is traced
+};
+
+class FbCudaAllocator final : public tc::CUDAAllocator {
+public:
+    static FbCudaAllocator& instance();
+
+    // Install as the process allocator. Must run before the first device
+    // allocation of any kind -- a mid-run swap strands allocations the stock
+    // allocator still believes it owns. Idempotent.
+    static void install(AllocatorMode mode);
+    [[nodiscard]] static AllocatorMode mode() noexcept;
+
+    [[nodiscard]] Arena* arena(int device) noexcept;
+
+    // --- c10::Allocator ---------------------------------------------------
+    c10::DataPtr      allocate(size_t n) override;
+    c10::DeleterFnPtr raw_deleter() const override;
+    void copy_data(void* dest, const void* src, std::size_t count) const override;
+
+    // --- c10::DeviceAllocator ---------------------------------------------
+    bool initialized() override;
+    void emptyCache(c10::MempoolId_t mempool_id = {0, 0}) override;
+    void recordStream(const c10::DataPtr& ptr, c10::Stream stream) override;
+    c10::CachingDeviceAllocator::DeviceStats getDeviceStats(
+        c10::DeviceIndex device) override;
+    void resetAccumulatedStats(c10::DeviceIndex device) override;
+    void resetPeakStats(c10::DeviceIndex device) override;
+
+    // --- raw --------------------------------------------------------------
+    void* raw_alloc(size_t nbytes) override;
+    void* raw_alloc_with_stream(size_t nbytes, cudaStream_t stream) override;
+    void  raw_delete(void* ptr) override;
+    void  init(int device_count) override;
+
+    // --- capacity ---------------------------------------------------------
+    double getMemoryFraction(c10::DeviceIndex device) override;
+    void   setMemoryFraction(double fraction, c10::DeviceIndex device) override;
+    std::vector<tc::StreamSegmentSize> getExpandableSegmentSizes(
+        c10::DeviceIndex device) override;
+    void enable(bool value) override;
+    bool isEnabled() const override;
+
+    // cuDNN treats this as a BUDGET GRANT: generate_and_filter_plans keeps the
+    // largest plan whose workspace fits the answer and caches the choice for the
+    // process lifetime. Answering "whatever is free" makes the selected
+    // algorithm a function of unrelated activity on the card -- that is how a
+    // 2048 decode came to commit 13,163 MiB against a 1,795 MiB live set.
+    void cacheInfo(c10::DeviceIndex device, size_t* largestBlock) override;
+
+    void* getBaseAllocation(void* ptr, size_t* size) override;
+    void  recordStream(const c10::DataPtr& ptr, c10::cuda::CUDAStream stream) override;
+    std::pair<size_t, size_t> getMemoryInfo(c10::DeviceIndex device) override;
+
+    tc::SnapshotInfo snapshot(c10::MempoolId_t mempool_id = {0, 0},
+                              bool include_traces = true) override;
+
+    // --- graph-capture pools ----------------------------------------------
+    // NOT optional: at::cuda::MemPool constructs unconditionally and the tagger
+    // builds one per tagger-capable device, so a "not supported" throw here is a
+    // first-tag hard failure on every card -- one a quiet smoke test walks past.
+    void beginAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t mempool_id,
+                             std::function<bool(cudaStream_t)> filter) override;
+    void endAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t mempool_id) override;
+    void markCaptureBegin(c10::DeviceIndex device) override;
+    void markCaptureEnd(c10::DeviceIndex device) override;
+    void releasePool(c10::DeviceIndex device, c10::MempoolId_t mempool_id) override;
+    int  getPoolUseCount(c10::DeviceIndex device, c10::MempoolId_t mempool_id) override;
+    void createOrIncrefPool(c10::DeviceIndex device, c10::MempoolId_t mempool_id,
+                            std::shared_ptr<tc::CUDAAllocator> allocator) override;
+    void setUseOnOOM(c10::DeviceIndex device, c10::MempoolId_t mempool_id,
+                     bool use_on_oom) override;
+    void setNoSplit(c10::DeviceIndex device, c10::MempoolId_t mempool_id) override;
+    bool checkPoolLiveAllocations(
+        c10::DeviceIndex device, c10::MempoolId_t mempool_id,
+        const std::unordered_set<void*>& expected_live_allocations) override;
+
+    // --- IPC ---------------------------------------------------------------
+    tc::ShareableHandle   shareIpcHandle(void* ptr) override;
+    std::shared_ptr<void> getIpcDevPtr(std::string handle) override;
+
+    // --- history / observers ------------------------------------------------
+    bool isHistoryEnabled() override;
+    std::shared_ptr<c10::GatheredContext> getContextForPointer(const void* ptr) override;
+    void recordHistory(bool enabled, tc::CreateContextFn context_recorder,
+                       size_t alloc_trace_max_entries, tc::RecordContext when,
+                       bool clearHistory,
+                       const std::vector<std::string>& skip_actions) override;
+    void recordAnnotation(
+        const std::vector<std::pair<std::string, std::string>>& md) override;
+    void pushCompileContext(std::string& md) override;
+    void popCompileContext() override;
+    void setUserMetadata(const std::string& metadata) override;
+    std::string getUserMetadata() override;
+    void attachOutOfMemoryObserver(tc::OutOfMemoryObserver observer) override;
+    void attachOomRejectionObserver(tc::OomRejectionObserver observer) override;
+    void attachAllocatorTraceTracker(tc::AllocatorTraceTracker tracker) override;
+
+    // --- copies / peer ------------------------------------------------------
+    void enablePeerAccess(c10::DeviceIndex dev, c10::DeviceIndex dev_to_access) override;
+    cudaError_t memcpyAsync(void* dst, int dstDevice, const void* src, int srcDevice,
+                            size_t count, cudaStream_t stream, bool p2p_enabled) override;
+
+    // --- checkpointing -------------------------------------------------------
+    std::shared_ptr<tc::AllocatorState> getCheckpointState(
+        c10::DeviceIndex device, c10::MempoolId_t id) override;
+    tc::CheckpointDelta setCheckpointPoolState(
+        c10::DeviceIndex device, std::shared_ptr<tc::AllocatorState> pps) override;
+
+    c10::DataPtr allocateWithAddress(size_t size, void* addr) override;
+    std::string  name() override;
+
+    // --- ours ----------------------------------------------------------------
+    void set_workspace_grant(int device, std::size_t bytes) noexcept;
+    [[nodiscard]] std::size_t workspace_grant(int device) const noexcept;
+
+private:
+    FbCudaAllocator() = default;
+
+    // Free path. Static so its address is stable for the process lifetime and
+    // safe to freeze into a DataPtr that outlives main().
+    static void release(void* ctx);
+
+    [[nodiscard]] tc::CUDAAllocator* stock() const noexcept { return fallback_; }
+
+    std::array<Arena, kMaxDevices>       arenas_{};
+    ArenaTable                           table_;
+    tc::CUDAAllocator*                   fallback_ = nullptr;
+    std::array<std::size_t, kMaxDevices> workspace_grant_{};
+    bool                                 enabled_  = true;
+};
+
+}  // namespace fb

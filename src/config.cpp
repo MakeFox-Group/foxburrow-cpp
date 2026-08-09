@@ -1114,6 +1114,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.nvenc_max_sessions    = get_or<int>(*s, "nvenc_max_sessions",    c.defaults.nvenc_max_sessions);
         c.defaults.thermal_trace         = get_or<std::string>(*s, "thermal_trace", c.defaults.thermal_trace);
         c.defaults.cuda_alloc_conf       = get_or<std::string>(*s, "cuda_alloc_conf", c.defaults.cuda_alloc_conf);
+        c.defaults.fb_allocator          = get_or<std::string>(*s, "fb_allocator", c.defaults.fb_allocator);
         for (const auto& m : split_csv(get_or<std::string>(*s, "always_stream", "")))
             c.defaults.always_stream.insert(m);
     }

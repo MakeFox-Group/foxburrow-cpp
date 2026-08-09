@@ -249,6 +249,8 @@ add_library(foxburrow_core STATIC
     src/upscale_op.cpp
     src/sdxl_components.cpp
     src/vae_cache.cpp
+    src/cuda_arena.cpp
+    src/cuda_allocator.cpp
     src/size_class.cpp
     src/gpu_ledger.cpp
     src/config.cpp

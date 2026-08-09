@@ -27,6 +27,7 @@
 #include "foxburrow/minimax_h3_pipeline.hpp"
 #include "foxburrow/broker.hpp"
 #include "foxburrow/config.hpp"
+#include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/dispatcher.hpp"
 #include "foxburrow/lora_bake.hpp"
 #include "foxburrow/model_loader_gate.hpp"
@@ -447,6 +448,28 @@ int main(int argc, char** argv) {
             spdlog::info("[alloc] CUDA caching allocator (from INI): {}",
                          ini.defaults.cuda_alloc_conf);
         }
+        // Install foxburrow's own CUDAAllocator, if enabled. This MUST happen
+        // before the first device allocation of any kind -- the prewarm below
+        // is the first, so this is the last safe moment. A mid-run swap would
+        // strand every allocation stock already handed out: torch freezes the
+        // deleter into each DataPtr as a bare function pointer and never
+        // re-resolves it, so a pointer minted by stock must keep being freed by
+        // stock. Installing here means the fallback we capture is stock itself,
+        // and both paths stay coherent for the whole process lifetime.
+        {
+            const std::string& m = ini.defaults.fb_allocator;
+            if (m == "off") {
+                fb::FbCudaAllocator::install(fb::AllocatorMode::Off);
+            } else if (m == "shadow") {
+                fb::FbCudaAllocator::install(fb::AllocatorMode::Shadow);
+            } else {
+                spdlog::error("[defaults] fb_allocator = '{}' is not a known mode "
+                              "(off | shadow) — refusing to start rather than "
+                              "silently running a different allocator than asked", m);
+                return 2;
+            }
+        }
+
         if (!ini.server.enabled) {
             spdlog::error("{}: [server] enabled=false — refusing to start. Set "
                           "`enabled = true` once you've reviewed the file.", config_path);

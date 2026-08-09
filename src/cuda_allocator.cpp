@@ -1,0 +1,366 @@
+// cuda_allocator.cpp — the libtorch binding. Policy lives in cuda_arena.cpp.
+
+#include "foxburrow/cuda_allocator.hpp"
+
+#include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <spdlog/spdlog.h>
+
+namespace fb {
+
+namespace {
+
+AllocatorMode g_mode = AllocatorMode::Off;
+
+int current_device() noexcept {
+    c10::DeviceIndex d = 0;
+    if (c10::cuda::GetDevice(&d) != cudaSuccess) return 0;
+    return static_cast<int>(d);
+}
+
+// Shadow-mode interposition. Stock allocated the memory and owns the real
+// deleter; we wrap so a free is visible to the tracer WITHOUT changing who
+// actually frees or when. One heap node per allocation -- host-side only, and
+// only while shadow mode is on.
+struct Wrap {
+    void*             ptr          = nullptr;
+    void*             orig_ctx     = nullptr;
+    c10::DeleterFnPtr orig_deleter = nullptr;
+    int               device       = 0;
+};
+
+}  // namespace
+
+FbCudaAllocator& FbCudaAllocator::instance() {
+    // Deliberately leaked. torch freezes raw_deleter() into every DataPtr as a
+    // bare function pointer that is never re-resolved, and DataPtrs are
+    // destroyed from static destructors after main() returns. A destroyed
+    // allocator would make those frees run against a dead `this`.
+    static FbCudaAllocator* p = new FbCudaAllocator();
+    return *p;
+}
+
+AllocatorMode FbCudaAllocator::mode() noexcept { return g_mode; }
+
+void FbCudaAllocator::install(AllocatorMode mode) {
+    if (mode == AllocatorMode::Off) {
+        spdlog::info("[fb-alloc] disabled ([defaults] fb_allocator = off)");
+        return;
+    }
+    FbCudaAllocator& self = instance();
+    if (self.fallback_ != nullptr) return;   // idempotent
+
+    self.fallback_ = tc::allocator.load(std::memory_order_acquire);
+    if (self.fallback_ == nullptr) {
+        spdlog::error("[fb-alloc] no stock allocator to forward to; NOT installing");
+        return;
+    }
+    for (int d = 0; d < kMaxDevices; ++d) self.arenas_[d].bind_device(d);
+
+    // The two-store swap. c10::cuda::CUDACachingAllocator::allocator is a
+    // public std::atomic<CUDAAllocator*> reloaded at ~1170 inline call sites and
+    // cached nowhere, so a single release store is sufficient and is picked up
+    // by every subsequent call.
+    tc::allocator.store(&self, std::memory_order_release);
+    c10::SetAllocator(c10::DeviceType::CUDA, &self);
+
+    g_mode = mode;
+    Tracer::instance().set_enabled(mode == AllocatorMode::Shadow);
+    spdlog::info("[fb-alloc] installed in {} mode, forwarding to '{}'",
+                 mode == AllocatorMode::Shadow ? "shadow" : "?",
+                 self.fallback_->name());
+}
+
+Arena* FbCudaAllocator::arena(int device) noexcept {
+    if (device < 0 || device >= kMaxDevices) return nullptr;
+    Arena& a = arenas_[device];
+    return a.carved() ? &a : nullptr;
+}
+
+void FbCudaAllocator::set_workspace_grant(int device, std::size_t bytes) noexcept {
+    if (device >= 0 && device < kMaxDevices) workspace_grant_[device] = bytes;
+}
+std::size_t FbCudaAllocator::workspace_grant(int device) const noexcept {
+    return (device >= 0 && device < kMaxDevices) ? workspace_grant_[device] : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Allocation
+// ---------------------------------------------------------------------------
+
+c10::DataPtr FbCudaAllocator::allocate(size_t n) {
+    TORCH_CHECK(fallback_ != nullptr, "fb: allocate() with no fallback allocator");
+    c10::DataPtr d = fallback_->allocate(n);
+
+    if (!Tracer::instance().enabled() || d.get() == nullptr) return d;
+
+    const int dev = current_device();
+    void* p       = d.get();
+    const c10::Device device = d.device();
+
+    auto* w          = new Wrap();
+    w->ptr           = p;
+    w->device        = dev;
+    w->orig_deleter  = d.get_deleter();
+    w->orig_ctx      = d.release_context();
+
+    Tracer::instance().on_alloc(dev, current_lane(), LifetimeScope::current(),
+                                reinterpret_cast<std::uintptr_t>(p), n);
+    return c10::DataPtr(p, w, &FbCudaAllocator::release, device);
+}
+
+void FbCudaAllocator::release(void* ctx) {
+    if (ctx == nullptr) return;
+    auto* w = static_cast<Wrap*>(ctx);
+    Tracer::instance().on_free(w->device, reinterpret_cast<std::uintptr_t>(w->ptr));
+    if (w->orig_deleter != nullptr) w->orig_deleter(w->orig_ctx);
+    delete w;
+}
+
+c10::DeleterFnPtr FbCudaAllocator::raw_deleter() const {
+    // In shadow mode the DataPtrs we mint carry &release with a Wrap ctx. A
+    // caller that asks for the raw deleter and applies it to a raw pointer,
+    // however, is talking about stock's allocation, so hand back stock's.
+    return fallback_ != nullptr ? fallback_->raw_deleter() : nullptr;
+}
+
+void* FbCudaAllocator::raw_alloc(size_t nbytes) {
+    TORCH_CHECK(fallback_ != nullptr, "fb: raw_alloc with no fallback");
+    void* p = fallback_->raw_alloc(nbytes);
+    Tracer::instance().on_alloc(current_device(), current_lane(),
+                                LifetimeScope::current(),
+                                reinterpret_cast<std::uintptr_t>(p), nbytes);
+    return p;
+}
+
+void* FbCudaAllocator::raw_alloc_with_stream(size_t nbytes, cudaStream_t stream) {
+    TORCH_CHECK(fallback_ != nullptr, "fb: raw_alloc_with_stream with no fallback");
+    void* p = fallback_->raw_alloc_with_stream(nbytes, stream);
+    Tracer::instance().on_alloc(current_device(), current_lane(),
+                                LifetimeScope::current(),
+                                reinterpret_cast<std::uintptr_t>(p), nbytes);
+    return p;
+}
+
+void FbCudaAllocator::raw_delete(void* ptr) {
+    Tracer::instance().on_free(current_device(),
+                               reinterpret_cast<std::uintptr_t>(ptr));
+    if (fallback_ != nullptr) fallback_->raw_delete(ptr);
+}
+
+void FbCudaAllocator::copy_data(void* dest, const void* src, std::size_t count) const {
+    if (fallback_ != nullptr) { fallback_->copy_data(dest, src, count); return; }
+    C10_CUDA_CHECK(cudaMemcpy(dest, src, count, cudaMemcpyDeviceToDevice));
+}
+
+// ---------------------------------------------------------------------------
+// Capacity
+// ---------------------------------------------------------------------------
+
+void FbCudaAllocator::cacheInfo(c10::DeviceIndex device, size_t* largestBlock) {
+    const int dev = static_cast<int>(device);
+    if (workspace_grant_[dev] != 0) {
+        if (largestBlock != nullptr) *largestBlock = workspace_grant_[dev];
+        Tracer::instance().note_workspace(dev, workspace_grant_[dev]);
+        return;
+    }
+    if (fallback_ != nullptr) {
+        fallback_->cacheInfo(device, largestBlock);
+        if (largestBlock != nullptr) Tracer::instance().note_workspace(dev, *largestBlock);
+        return;
+    }
+    if (largestBlock != nullptr) *largestBlock = 0;
+}
+
+std::pair<size_t, size_t> FbCudaAllocator::getMemoryInfo(c10::DeviceIndex device) {
+    return tc::CUDAAllocator::getMemoryInfo(device);
+}
+
+double FbCudaAllocator::getMemoryFraction(c10::DeviceIndex device) {
+    return fallback_ != nullptr ? fallback_->getMemoryFraction(device) : 1.0;
+}
+void FbCudaAllocator::setMemoryFraction(double fraction, c10::DeviceIndex device) {
+    if (fallback_ != nullptr) fallback_->setMemoryFraction(fraction, device);
+}
+std::vector<tc::StreamSegmentSize>
+FbCudaAllocator::getExpandableSegmentSizes(c10::DeviceIndex device) {
+    return fallback_ != nullptr ? fallback_->getExpandableSegmentSizes(device)
+                                : std::vector<tc::StreamSegmentSize>{};
+}
+void FbCudaAllocator::enable(bool value) {
+    enabled_ = value;
+    if (fallback_ != nullptr) fallback_->enable(value);
+}
+bool FbCudaAllocator::isEnabled() const {
+    return fallback_ != nullptr ? fallback_->isEnabled() : enabled_;
+}
+void* FbCudaAllocator::getBaseAllocation(void* ptr, size_t* size) {
+    return fallback_ != nullptr ? fallback_->getBaseAllocation(ptr, size) : ptr;
+}
+bool FbCudaAllocator::initialized() {
+    return fallback_ != nullptr ? fallback_->initialized() : false;
+}
+void FbCudaAllocator::init(int device_count) {
+    if (fallback_ != nullptr) fallback_->init(device_count);
+}
+void FbCudaAllocator::emptyCache(c10::MempoolId_t mempool_id) {
+    if (fallback_ != nullptr) fallback_->emptyCache(mempool_id);
+}
+void FbCudaAllocator::recordStream(const c10::DataPtr& ptr, c10::Stream stream) {
+    recordStream(ptr, c10::cuda::CUDAStream(stream));
+}
+void FbCudaAllocator::recordStream(const c10::DataPtr& ptr, c10::cuda::CUDAStream stream) {
+    if (fallback_ != nullptr) fallback_->recordStream(ptr, stream);
+}
+c10::CachingDeviceAllocator::DeviceStats
+FbCudaAllocator::getDeviceStats(c10::DeviceIndex device) {
+    return fallback_ != nullptr ? fallback_->getDeviceStats(device)
+                                : c10::CachingDeviceAllocator::DeviceStats{};
+}
+void FbCudaAllocator::resetAccumulatedStats(c10::DeviceIndex device) {
+    if (fallback_ != nullptr) fallback_->resetAccumulatedStats(device);
+}
+void FbCudaAllocator::resetPeakStats(c10::DeviceIndex device) {
+    if (fallback_ != nullptr) fallback_->resetPeakStats(device);
+}
+tc::SnapshotInfo FbCudaAllocator::snapshot(c10::MempoolId_t mempool_id,
+                                           bool include_traces) {
+    return fallback_ != nullptr ? fallback_->snapshot(mempool_id, include_traces)
+                                : tc::SnapshotInfo{};
+}
+
+// ---------------------------------------------------------------------------
+// Graph-capture pools
+// ---------------------------------------------------------------------------
+
+void FbCudaAllocator::beginAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t id,
+                                          std::function<bool(cudaStream_t)> filter) {
+    if (fallback_ != nullptr) fallback_->beginAllocateToPool(device, id, std::move(filter));
+}
+void FbCudaAllocator::endAllocateToPool(c10::DeviceIndex device, c10::MempoolId_t id) {
+    if (fallback_ != nullptr) fallback_->endAllocateToPool(device, id);
+}
+void FbCudaAllocator::markCaptureBegin(c10::DeviceIndex device) {
+    if (fallback_ != nullptr) fallback_->markCaptureBegin(device);
+}
+void FbCudaAllocator::markCaptureEnd(c10::DeviceIndex device) {
+    if (fallback_ != nullptr) fallback_->markCaptureEnd(device);
+}
+void FbCudaAllocator::releasePool(c10::DeviceIndex device, c10::MempoolId_t id) {
+    if (fallback_ != nullptr) fallback_->releasePool(device, id);
+}
+int FbCudaAllocator::getPoolUseCount(c10::DeviceIndex device, c10::MempoolId_t id) {
+    return fallback_ != nullptr ? fallback_->getPoolUseCount(device, id) : 0;
+}
+void FbCudaAllocator::createOrIncrefPool(c10::DeviceIndex device, c10::MempoolId_t id,
+                                         std::shared_ptr<tc::CUDAAllocator> allocator) {
+    if (fallback_ != nullptr) fallback_->createOrIncrefPool(device, id, std::move(allocator));
+}
+void FbCudaAllocator::setUseOnOOM(c10::DeviceIndex device, c10::MempoolId_t id,
+                                  bool use_on_oom) {
+    if (fallback_ != nullptr) fallback_->setUseOnOOM(device, id, use_on_oom);
+}
+void FbCudaAllocator::setNoSplit(c10::DeviceIndex device, c10::MempoolId_t id) {
+    if (fallback_ != nullptr) fallback_->setNoSplit(device, id);
+}
+bool FbCudaAllocator::checkPoolLiveAllocations(
+    c10::DeviceIndex device, c10::MempoolId_t id,
+    const std::unordered_set<void*>& expected) {
+    return fallback_ != nullptr
+             ? fallback_->checkPoolLiveAllocations(device, id, expected)
+             : true;
+}
+
+// ---------------------------------------------------------------------------
+// IPC — the only slots that legitimately refuse. A burrow owns its cards
+// outright and never shares VRAM across processes.
+// ---------------------------------------------------------------------------
+
+tc::ShareableHandle FbCudaAllocator::shareIpcHandle(void* ptr) {
+    if (fallback_ != nullptr) return fallback_->shareIpcHandle(ptr);
+    TORCH_CHECK(false, "fb: VRAM is not shared across processes");
+}
+std::shared_ptr<void> FbCudaAllocator::getIpcDevPtr(std::string handle) {
+    if (fallback_ != nullptr) return fallback_->getIpcDevPtr(std::move(handle));
+    TORCH_CHECK(false, "fb: VRAM is not shared across processes");
+}
+
+// ---------------------------------------------------------------------------
+// History / observers
+// ---------------------------------------------------------------------------
+
+bool FbCudaAllocator::isHistoryEnabled() {
+    return fallback_ != nullptr ? fallback_->isHistoryEnabled() : false;
+}
+std::shared_ptr<c10::GatheredContext>
+FbCudaAllocator::getContextForPointer(const void* ptr) {
+    return fallback_ != nullptr ? fallback_->getContextForPointer(ptr) : nullptr;
+}
+void FbCudaAllocator::recordHistory(bool enabled, tc::CreateContextFn recorder,
+                                    size_t max_entries, tc::RecordContext when,
+                                    bool clearHistory,
+                                    const std::vector<std::string>& skip_actions) {
+    if (fallback_ != nullptr)
+        fallback_->recordHistory(enabled, recorder, max_entries, when, clearHistory,
+                                 skip_actions);
+}
+void FbCudaAllocator::recordAnnotation(
+    const std::vector<std::pair<std::string, std::string>>& md) {
+    if (fallback_ != nullptr) fallback_->recordAnnotation(md);
+}
+void FbCudaAllocator::pushCompileContext(std::string& md) {
+    if (fallback_ != nullptr) fallback_->pushCompileContext(md);
+}
+void FbCudaAllocator::popCompileContext() {
+    if (fallback_ != nullptr) fallback_->popCompileContext();
+}
+void FbCudaAllocator::setUserMetadata(const std::string& metadata) {
+    if (fallback_ != nullptr) fallback_->setUserMetadata(metadata);
+}
+std::string FbCudaAllocator::getUserMetadata() {
+    return fallback_ != nullptr ? fallback_->getUserMetadata() : std::string{};
+}
+void FbCudaAllocator::attachOutOfMemoryObserver(tc::OutOfMemoryObserver observer) {
+    if (fallback_ != nullptr) fallback_->attachOutOfMemoryObserver(std::move(observer));
+}
+void FbCudaAllocator::attachOomRejectionObserver(tc::OomRejectionObserver observer) {
+    if (fallback_ != nullptr) fallback_->attachOomRejectionObserver(std::move(observer));
+}
+void FbCudaAllocator::attachAllocatorTraceTracker(tc::AllocatorTraceTracker tracker) {
+    if (fallback_ != nullptr) fallback_->attachAllocatorTraceTracker(std::move(tracker));
+}
+
+// ---------------------------------------------------------------------------
+// Copies / peer / checkpoint
+// ---------------------------------------------------------------------------
+
+void FbCudaAllocator::enablePeerAccess(c10::DeviceIndex dev, c10::DeviceIndex to) {
+    if (fallback_ != nullptr) fallback_->enablePeerAccess(dev, to);
+}
+cudaError_t FbCudaAllocator::memcpyAsync(void* dst, int dstDevice, const void* src,
+                                         int srcDevice, size_t count, cudaStream_t stream,
+                                         bool p2p_enabled) {
+    if (fallback_ != nullptr)
+        return fallback_->memcpyAsync(dst, dstDevice, src, srcDevice, count, stream,
+                                      p2p_enabled);
+    return cudaMemcpyAsync(dst, src, count, cudaMemcpyDeviceToDevice, stream);
+}
+std::shared_ptr<tc::AllocatorState>
+FbCudaAllocator::getCheckpointState(c10::DeviceIndex device, c10::MempoolId_t id) {
+    return fallback_ != nullptr ? fallback_->getCheckpointState(device, id) : nullptr;
+}
+tc::CheckpointDelta
+FbCudaAllocator::setCheckpointPoolState(c10::DeviceIndex device,
+                                        std::shared_ptr<tc::AllocatorState> pps) {
+    return fallback_ != nullptr ? fallback_->setCheckpointPoolState(device, std::move(pps))
+                                : tc::CheckpointDelta{};
+}
+
+c10::DataPtr FbCudaAllocator::allocateWithAddress(size_t size, void* addr) {
+    if (fallback_ != nullptr) return fallback_->allocateWithAddress(size, addr);
+    TORCH_CHECK(false, "fb: allocateWithAddress with no fallback");
+}
+
+std::string FbCudaAllocator::name() { return "foxburrow"; }
+
+}  // namespace fb

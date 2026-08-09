@@ -19,6 +19,7 @@
 
 #include <c10/cuda/CUDAGuard.h>
 #include <spdlog/spdlog.h>
+#include "foxburrow/cuda_arena.hpp"
 #include <torch/torch.h>
 
 #ifdef FOX_DEBUG
@@ -387,6 +388,32 @@ void GpuRunner::loop() {
 
                 // Refuse to start work already cancelled between claim and here.
                 foxburrow::throw_if_cancelled();
+
+                // Allocator trace bracket. `split_slot` -- not `index` -- is the
+                // band identity: index is the logical lane across the fleet,
+                // while a transient band is per concurrent-stage-slot ON THIS
+                // CARD. RAII so a throwing stage (OOM, cancel) still closes the
+                // bracket and still reports what it left live.
+                struct TraceBracket {
+                    int dev;
+                    std::uint32_t lane;
+                    TraceBracket(int d, std::uint32_t l, const std::string& tag)
+                        : dev(d), lane(l) {
+                        fb::set_lane(l);
+                        fb::LifetimeScope::current();   // no-op; documents the default
+                        fb::Tracer::instance().stage_begin(d, l, tag);
+                    }
+                    ~TraceBracket() { fb::Tracer::instance().stage_end(dev, lane); }
+                } _fb_trace(lane_.card().device().index(),
+                            static_cast<std::uint32_t>(lane_.split_slot()),
+                            stage.op_tag());
+
+                // Transient is the default for everything a stage allocates.
+                // Sites that outlive the stage (StageBus publishes, graph static
+                // I/O, LoRA A/B factors) override per allocation, never by
+                // nesting a scope -- see cuda_arena.hpp.
+                fb::LifetimeScope _fb_lt(fb::Lifetime::Transient);
+
                 try {
                     stage.run(lane_, bus_);
                 } catch (const foxburrow::CancelledSignal&) {

@@ -14,7 +14,9 @@
 #include <spdlog/spdlog.h>
 #include <torch/torch.h>
 
+#include "foxburrow/cuda_allocator.hpp"
 #include "foxburrow/cuda_arena.hpp"
+#include "foxburrow/size_class.hpp"
 #include "foxburrow/weights.hpp"
 
 namespace foxburrow {
@@ -36,6 +38,41 @@ inline void allocate_storage_on(torch::nn::Module& m,
     // instance, and the shadow trace showed it immediately: 6.4 GiB of SDXL
     // weights reported as `transient` residual at the stage boundary.
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
+
+    // Claim this module's SLOT before allocating anything into it.
+    //
+    // The layout hash is computed from the very module we are about to fill, so
+    // two checkpoints of the same component hash identically and land in the
+    // same slot. begin_fill resets that slot's cursor, so the walk below hands
+    // every tensor back the address it had last time: a swap becomes a memcpy
+    // over live bytes with no cudaMalloc, no cudaFree, and no second copy
+    // resident while the first is still referenced.
+    struct FillScope {
+        fb::Arena* a = nullptr;
+        ~FillScope() { if (a != nullptr) a->end_fill(); }
+    } _fb_fill;
+
+    if (dev.is_cuda() && fb::FbCudaAllocator::use_slots()) {
+        if (auto* arena = fb::FbCudaAllocator::instance().arena(dev.index())) {
+            const auto lay = module_layout(m, float_dtype);
+            const auto& tenant = fb::WeightTenantScope::current();
+            if (auto rep = arena->begin_fill(lay.hash, lay.bytes,
+                                             lay.tensor_count, tenant)) {
+                _fb_fill.a = arena;
+                spdlog::info("[fb-slot] dev={} key=0x{:x} base=+0x{:x} cap={}MiB "
+                             "n={} tenant={}{}",
+                             dev.index(), rep->key, rep->base, rep->slot_bytes >> 20,
+                             lay.tensor_count, tenant,
+                             rep->same_tenant ? " (already resident)" : "");
+                if (rep->refill) {
+                    spdlog::info("[fb-slot] dev={} key=0x{:x} REFILL {} -> {} "
+                                  "({} MiB, no allocation)",
+                                  dev.index(), rep->key, rep->evicted, tenant,
+                                  rep->slot_bytes >> 20);
+                }
+            }
+        }
+    }
 
     for (auto& kv : m.named_parameters(/*recurse=*/true)) {
         auto& t = kv.value();
@@ -61,6 +98,14 @@ void load_module_from_weights(Module& m,
                               const char* name)
 {
     auto t0 = std::chrono::steady_clock::now();
+    // The tenant must identify the CHECKPOINT, not the component. `name` is the
+    // component label ("UNet"), so every SDXL checkpoint would look like the
+    // same tenant and a swap would be reported as already-resident.
+    // Weights::label() is "<checkpoint>.<component>", which is exactly the
+    // identity a slot's occupancy is about.
+    fb::WeightTenantScope _fb_tenant(
+        !weights.label().empty() ? weights.label()
+                                 : std::string(name != nullptr ? name : ""));
     allocate_storage_on(*m, device, dtype);
     if (device.is_cuda()) {
         c10::cuda::CUDAGuard g(device);

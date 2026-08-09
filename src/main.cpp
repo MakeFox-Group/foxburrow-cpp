@@ -1511,6 +1511,7 @@ int main(int argc, char** argv) {
         }
 
         fb::FbCudaAllocator::set_serve_weights(ini.defaults.fb_arena_weights);
+        fb::FbCudaAllocator::set_use_slots(ini.defaults.fb_arena_slots);
         const auto outcomes = fb::FbCudaAllocator::carve_all(req, devs);
         for (const auto& oc : outcomes) {
             if (!oc.ok) {

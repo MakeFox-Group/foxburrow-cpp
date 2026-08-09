@@ -54,6 +54,8 @@ public:
     // allocator still believes it owns. Idempotent.
     static void install(AllocatorMode mode);
     static void set_serve_weights(bool on) noexcept;
+    static void set_use_slots(bool on) noexcept;
+    [[nodiscard]] static bool use_slots() noexcept;
     [[nodiscard]] static AllocatorMode mode() noexcept;
 
     [[nodiscard]] Arena* arena(int device) noexcept;

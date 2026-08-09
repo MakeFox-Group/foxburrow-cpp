@@ -94,6 +94,20 @@ auto alloc_as(Lifetime lt, Fn&& fn) -> decltype(fn()) {
 
 inline constexpr std::uint32_t kMaxLanes = 8;
 
+// Names the model whose weights the calling thread is loading, so the arena
+// can record which tenant occupies a slot. RAII and restoring, like
+// LifetimeScope: a leaked value would mislabel every later load on the thread.
+class WeightTenantScope {
+public:
+    explicit WeightTenantScope(std::string tenant) noexcept;
+    ~WeightTenantScope();
+    WeightTenantScope(const WeightTenantScope&)            = delete;
+    WeightTenantScope& operator=(const WeightTenantScope&) = delete;
+    [[nodiscard]] static const std::string& current() noexcept;
+private:
+    std::string prev_;
+};
+
 void          set_lane(std::uint32_t lane) noexcept;
 std::uint32_t current_lane() noexcept;
 
@@ -106,6 +120,10 @@ std::uint32_t current_lane() noexcept;
 // TORCH_CHECKs outright and SageAttention's cp.async.cg.shared.global faults.
 // Measured cost: 0.0009% on a 2,516-tensor checkpoint.
 inline constexpr std::size_t kAlign = 512;
+
+// Slot bases align harder than allocations so a slot's internal layout is
+// reproducible regardless of what was carved before it.
+inline constexpr std::size_t kSlotAlign = 2u << 20;   // 2 MiB
 
 constexpr std::size_t align_up(std::size_t n, std::size_t a = kAlign) noexcept {
     return (n + a - 1) & ~(a - 1);
@@ -194,6 +212,73 @@ private:
     int                free_head_[kBuckets]{-1, -1, -1, -1, -1, -1, -1, -1};
 };
 
+// ---------------------------------------------------------------------------
+// WeightSlot — a fixed home for one model component
+// ---------------------------------------------------------------------------
+//
+// THE mechanism the whole design rests on. A slot is a fixed span keyed by the
+// LAYOUT HASH of the module that lives in it. Loading walks
+// named_parameters() then named_buffers() and bump-allocates each tensor, so
+// two checkpoints with the same layout hash land at BYTE-IDENTICAL offsets.
+//
+// That makes a model swap a memcpy: reset the bump cursor, walk the same module
+// in the same order, and every tensor gets back the address it had last time.
+// No cudaMalloc, no cudaFree, no second copy resident while the first is still
+// referenced -- so peak occupancy during a swap equals steady-state occupancy,
+// where the caching allocator needs 2x. It is also why a captured CUDA graph
+// survives eviction: graphs bake pointer arguments at capture, and a reloaded
+// component comes back at the same pointers.
+//
+// Keyed by layout hash alone, deliberately. Family and subkind are labels;
+// the hash IS the structural identity, and it is computed from the module the
+// loader is about to fill, so nothing has to be plumbed down to reach it.
+using LayoutKey = std::uint64_t;
+
+class WeightSlot {
+public:
+    WeightSlot() = default;
+    WeightSlot(LayoutKey key, Span span) noexcept : key_(key), span_(span) {}
+
+    [[nodiscard]] LayoutKey   key() const noexcept { return key_; }
+    [[nodiscard]] Span        span() const noexcept { return span_; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return span_.bytes; }
+    [[nodiscard]] std::size_t used() const noexcept { return bump_; }
+    [[nodiscard]] bool        occupied() const noexcept { return !tenant_.empty(); }
+    [[nodiscard]] const std::string& tenant() const noexcept { return tenant_; }
+    [[nodiscard]] std::uint32_t pins() const noexcept { return pins_; }
+
+    // Hand out the next region. Same call order => same offsets, every time.
+    [[nodiscard]] std::optional<Span> bump(std::size_t bytes) noexcept;
+
+    // Begin filling with `tenant`. Resets the cursor so the walk reproduces the
+    // previous layout exactly. Returns true if this is a REFILL (the slot
+    // already held a different tenant of the same layout), which is the case
+    // that costs no allocation at all.
+    bool begin_fill(std::string tenant) noexcept;
+
+    void  pin() noexcept { ++pins_; }
+    void  unpin() noexcept { if (pins_ > 0) --pins_; }
+    bool  release() noexcept;          // drop the tenant; refuses while pinned
+    [[nodiscard]] bool owns(std::uintptr_t p) const noexcept { return span_.contains(p); }
+
+private:
+    LayoutKey     key_  = 0;
+    Span          span_{};
+    std::size_t   bump_ = 0;
+    std::string   tenant_;
+    std::uint32_t pins_ = 0;
+};
+
+// What a weight load reports back, for the acceptance criteria in §6.
+struct FillReport {
+    bool          refill        = false;  // same layout, different tenant
+    bool          same_tenant   = false;  // literally already resident
+    LayoutKey     key           = 0;
+    std::size_t   slot_bytes    = 0;
+    std::uintptr_t base         = 0;
+    std::string   evicted;                // tenant displaced, if any
+};
+
 class Arena {
 public:
     Arena() = default;
@@ -245,6 +330,23 @@ public:
     // never touches a lane/job/pool band. Reporting total headroom to the
     // admission gate over-admits by exactly those bands and puts the OOM back.
     [[nodiscard]] std::size_t admissible_bytes() const noexcept;
+
+    // --- weight slots -----------------------------------------------------
+    //
+    // begin_fill picks (or carves) the slot for `key`, evicting the previous
+    // tenant of that same slot if there is one -- which is the ONLY eviction
+    // decision fixed slots leave to make. There is no search and no scoring:
+    // the victim is the occupant.
+    [[nodiscard]] std::optional<FillReport> begin_fill(LayoutKey key,
+                                                       std::size_t bytes,
+                                                       std::size_t tensor_count,
+                                                       const std::string& tenant);
+    void end_fill() noexcept;
+
+    [[nodiscard]] bool        evict_tenant(const std::string& tenant) noexcept;
+    [[nodiscard]] bool        is_resident(const std::string& tenant) const noexcept;
+    [[nodiscard]] std::size_t slot_bytes_for(LayoutKey key) const noexcept;
+    [[nodiscard]] std::string slot_report() const;
     [[nodiscard]] std::size_t headroom_bytes() const noexcept;
     [[nodiscard]] std::string describe() const;
 
@@ -252,8 +354,10 @@ private:
     std::atomic<bool>  carved_{false};
     int                device_ = -1;
     Span               span_{};
-    std::vector<Band>  lanes_;
-    Band               weights_;   // LEFT edge, ascending. Long-lived.
+    std::vector<Band>      lanes_;
+    std::vector<WeightSlot> slots_;    // LEFT edge, fixed, one per layout
+    int                    filling_ = -1;   // slot index currently being filled
+    Band               weights_;   // LEFT edge fallback for unslotted weights.
     Band               job_;
     Band               pool_;
     Band               workspace_;

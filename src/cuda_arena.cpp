@@ -43,6 +43,15 @@ LifetimeScope::LifetimeScope(Lifetime lt) noexcept : prev_(t_lifetime) {
 LifetimeScope::~LifetimeScope() { t_lifetime = prev_; }
 Lifetime LifetimeScope::current() noexcept { return t_lifetime; }
 
+namespace {
+thread_local std::string t_tenant;
+}  // namespace
+
+WeightTenantScope::WeightTenantScope(std::string tenant) noexcept
+    : prev_(t_tenant) { t_tenant = std::move(tenant); }
+WeightTenantScope::~WeightTenantScope() { t_tenant = std::move(prev_); }
+const std::string& WeightTenantScope::current() noexcept { return t_tenant; }
+
 void          set_lane(std::uint32_t lane) noexcept { t_lane = lane; }
 std::uint32_t current_lane() noexcept { return t_lane; }
 
@@ -501,6 +510,138 @@ Band::DrainReport Band::drain() noexcept {
     return r;
 }
 
+
+// ---------------------------------------------------------------------------
+// WeightSlot
+// ---------------------------------------------------------------------------
+
+std::optional<Span> WeightSlot::bump(std::size_t bytes) noexcept {
+    const std::size_t need = align_up(bytes);
+    if (need > span_.bytes - bump_) return std::nullopt;
+    Span out{span_.base + bump_, need};
+    bump_ += need;
+    return out;
+}
+
+bool WeightSlot::begin_fill(std::string tenant) noexcept {
+    const bool refill = occupied() && tenant_ != tenant;
+    // Reset the cursor. This is what makes the walk reproduce the previous
+    // layout byte for byte: the loader calls bump() in the same order for the
+    // same module, so every tensor lands on the address it had last time.
+    bump_  = 0;
+    tenant_ = std::move(tenant);
+    return refill;
+}
+
+bool WeightSlot::release() noexcept {
+    if (pins_ > 0) return false;
+    tenant_.clear();
+    bump_ = 0;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Arena — weight slots
+// ---------------------------------------------------------------------------
+
+std::optional<FillReport> Arena::begin_fill(LayoutKey key, std::size_t bytes,
+                                            std::size_t tensor_count,
+                                            const std::string& tenant) {
+    (void)tensor_count;
+    if (!carved()) return std::nullopt;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    FillReport rep;
+    rep.key = key;
+
+    // An existing slot for this layout is THE slot. There is no search across
+    // unlike candidates and no scoring, because the victim can only ever be
+    // this slot's own occupant -- which is the entire simplification fixed
+    // slots buy over a general eviction planner.
+    int idx = -1;
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].key() == key) { idx = static_cast<int>(i); break; }
+    }
+
+    if (idx < 0) {
+        // First time we have seen this layout: carve a slot for it. Slot bases
+        // are aligned harder than allocations so a slot's internal layout is
+        // reproducible regardless of what preceded it.
+        const std::size_t want = align_up(bytes, kSlotAlign);
+        auto span = weights_.alloc(want);
+        if (!span) span = middle_.alloc(want);   // bias, not fence
+        if (!span) return std::nullopt;
+        slots_.emplace_back(key, *span);
+        idx = static_cast<int>(slots_.size()) - 1;
+    }
+
+    WeightSlot& sl = slots_[static_cast<std::size_t>(idx)];
+    if (sl.occupied() && sl.tenant() == tenant) {
+        rep.same_tenant = true;
+        rep.slot_bytes  = sl.capacity();
+        rep.base        = sl.span().base;
+        filling_        = idx;
+        (void)sl.begin_fill(tenant);
+        return rep;
+    }
+    // A pinned slot is in use by a live stage. Refusing here is not caution,
+    // it is the difference between a swap and a use-after-free: handing the
+    // same addresses to a new tenant while the old tensors still reference
+    // them corrupts them silently and reproducibly.
+    if (sl.pins() > 0) return std::nullopt;
+
+    rep.evicted    = sl.tenant();
+    rep.refill     = sl.begin_fill(tenant);
+    rep.slot_bytes = sl.capacity();
+    rep.base       = sl.span().base;
+    filling_       = idx;
+    return rep;
+}
+
+void Arena::end_fill() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    filling_ = -1;
+}
+
+bool Arena::evict_tenant(const std::string& tenant) noexcept {
+    if (!carved()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& sl : slots_)
+        if (sl.tenant() == tenant) return sl.release();
+    return false;
+}
+
+bool Arena::is_resident(const std::string& tenant) const noexcept {
+    if (!carved()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& sl : slots_)
+        if (sl.occupied() && sl.tenant() == tenant) return true;
+    return false;
+}
+
+std::size_t Arena::slot_bytes_for(LayoutKey key) const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& sl : slots_)
+        if (sl.key() == key) return sl.capacity();
+    return 0;
+}
+
+std::string Arena::slot_report() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::ostringstream os;
+    os << "dev=" << device_ << " slots=" << slots_.size();
+    for (const auto& sl : slots_) {
+        os << "\n    key=0x" << std::hex << sl.key() << std::dec
+           << " base=+0x" << std::hex << (sl.span().base - span_.base) << std::dec
+           << " cap=" << (sl.capacity() >> 20) << "MiB"
+           << " used=" << (sl.used() >> 20) << "MiB"
+           << " pins=" << sl.pins()
+           << " tenant=" << (sl.occupied() ? sl.tenant() : "<free>");
+    }
+    return os.str();
+}
+
 // ---------------------------------------------------------------------------
 // Arena
 // ---------------------------------------------------------------------------
@@ -590,6 +731,15 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
             break;
         case Lifetime::Weights:
         case Lifetime::Ring:
+            // Inside a fill, weights come from THE SLOT, so the walk reproduces
+            // the previous layout exactly and a swap costs no allocation.
+            if (filling_ >= 0
+                && filling_ < static_cast<int>(slots_.size())) {
+                if (auto s = slots_[static_cast<std::size_t>(filling_)].bump(bytes))
+                    return s;
+                // Slot too small for this member of its own class: fall through
+                // rather than fail, and let the report say the layout grew.
+            }
             first = &weights_;
             break;
         case Lifetime::Bootstrap:

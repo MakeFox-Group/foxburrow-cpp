@@ -14,6 +14,7 @@ namespace {
 
 AllocatorMode g_mode = AllocatorMode::Off;
 bool          g_serve_weights = false;
+bool          g_use_slots     = false;
 
 int current_device() noexcept {
     c10::DeviceIndex d = 0;
@@ -45,6 +46,8 @@ FbCudaAllocator& FbCudaAllocator::instance() {
 
 AllocatorMode FbCudaAllocator::mode() noexcept { return g_mode; }
 void FbCudaAllocator::set_serve_weights(bool on) noexcept { g_serve_weights = on; }
+void FbCudaAllocator::set_use_slots(bool on) noexcept { g_use_slots = on; }
+bool FbCudaAllocator::use_slots() noexcept { return g_use_slots; }
 
 void FbCudaAllocator::install(AllocatorMode mode) {
     if (mode == AllocatorMode::Off) {

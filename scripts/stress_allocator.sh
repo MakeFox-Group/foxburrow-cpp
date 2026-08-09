@@ -23,6 +23,10 @@
 #   6 DETERMINISM  identical seed and prompt must render byte-identically
 #                  after all of the above has churned the arena.
 #
+# NOTE on phase 6: byte-identity is NECESSARY, not SUFFICIENT. A weight-slot
+# bug once produced a fully BLACK render that was byte-identical across runs --
+# deterministically wrong, and an md5 comparison passed it. Look at the output.
+#
 # Read-only with respect to config: it drives the REST API and reads the log.
 set -u
 
@@ -38,8 +42,16 @@ d=json.load(sys.stdin)
 print('\n'.join(c['name'] for c in d['checkpoints'] if c.get('kind')=='sdxl'))")
 [ ${#MODELS[@]} -ge 4 ] || { echo "need >=4 sdxl checkpoints, found ${#MODELS[@]}"; exit 1; }
 
-MARK() { echo "===FBSTRESS $1 $(date +%s%N)===" >> "$LOG"; }
-since_mark() { awk -v m="===FBSTRESS $1 " '$0 ~ m {found=NR} END{print found+0}' "$LOG"; }
+# Phase boundaries are recorded as the daemon log's LINE COUNT at that moment,
+# not as a marker written into the log. Writing a marker looked simpler and did
+# not work: the daemon holds the file open and appending from another process
+# does not survive, so every since_mark() returned 0 and the counters below
+# silently measured the WHOLE log instead of one phase. That made pass A look
+# like 41 loads instead of 6 -- a broken measurement quietly producing
+# plausible numbers, which is worse than one that errors.
+declare -A MARKS
+MARK() { MARKS[$1]=$(wc -l < "$LOG"); }
+since_mark() { echo "$(( ${MARKS[$1]:-0} + 1 ))"; }
 
 # gen <tag> <model> <w> <h> <steps> <seed> -> prints "code ms"
 gen() {
@@ -106,10 +118,23 @@ for k in $(seq 0 $((N-1))); do
 done
 b_line=$(since_mark P3B)
 loads_b=$(tail -n +$b_line "$LOG" | grep -c "loaded UNet")
-note "UNet cold loads: pass A=$loads_a pass B=$loads_b" ""
-# Re-running an identical cycle must not cost MORE H2D than the first pass.
-if [ "$loads_b" -le "$loads_a" ]; then pass=$((pass+1)); note "H2D does not grow on repeat cycle" "PASS"
-else fail=$((fail+1)); note "H2D does not grow on repeat cycle" "FAIL (A=$loads_a B=$loads_b)"; fi
+note "UNet cold loads: pass A=$loads_a pass B=$loads_b (N=$N models)" ""
+# The right bar is the THEORETICAL MINIMUM, not "no worse than pass A".
+#
+# One SDXL checkpoint is ~6.6 GiB and the card is 11.6 GiB, so a 6-model cycle
+# has a working set roughly 4x the card: every model MUST be re-fetched once per
+# pass no matter how clever eviction is. One load per model IS optimal, and
+# pass A can legitimately come in under it when a model is already resident from
+# an earlier phase -- which is why comparing B against A flagged optimal
+# behaviour as a regression.
+#
+# What would be a real defect is MORE than one load per model in a pass: that
+# means a component was evicted and re-fetched inside a single cycle, i.e.
+# eviction threw out something it was about to need.
+if [ "$loads_b" -le "$N" ]; then pass=$((pass+1))
+    note "H2D at theoretical minimum (<= 1 load/model)" "PASS ($loads_b <= $N)"
+else fail=$((fail+1))
+    note "H2D at theoretical minimum (<= 1 load/model)" "FAIL ($loads_b > $N)"; fi
 
 # ---------------------------------------------------------------- phase 4
 echo

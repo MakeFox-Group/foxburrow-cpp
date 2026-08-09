@@ -1118,6 +1118,7 @@ Config load_config_from_ini(const std::filesystem::path& path) {
         c.defaults.fb_arena_mib          = get_or<int>(*s, "fb_arena_mib", c.defaults.fb_arena_mib);
         c.defaults.fb_arena_pct          = get_or<int>(*s, "fb_arena_pct", c.defaults.fb_arena_pct);
         c.defaults.fb_arena_weights      = get_or<bool>(*s, "fb_arena_weights", c.defaults.fb_arena_weights);
+        c.defaults.fb_arena_slots        = get_or<bool>(*s, "fb_arena_slots", c.defaults.fb_arena_slots);
         for (const auto& m : split_csv(get_or<std::string>(*s, "always_stream", "")))
             c.defaults.always_stream.insert(m);
     }

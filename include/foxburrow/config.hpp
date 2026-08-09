@@ -521,6 +521,23 @@ struct DefaultsConfig {
     // So the honest default is scratch-only until the ledger is replaced. Turn
     // this on with step 6.
     bool fb_arena_weights = false;
+
+    // [defaults] fb_arena_slots — fixed per-layout weight SLOTS with byte-
+    // identical refill. OFF: it produces CORRUPT OUTPUT.
+    //
+    // The mechanism itself works -- a 4,898 MiB UNet swap is logged as
+    // "REFILL <a>.unet -> <b>.unet (no allocation)" at a byte-identical base,
+    // which is exactly what the design promises. What is NOT yet true is that
+    // everything else agrees the swap happened: GpuLedger still owns residency
+    // and never saw an eviction, so it can believe checkpoint A is resident
+    // while A's slot now holds B's bytes. The next A job then skips the load
+    // and runs against the wrong weights.
+    //
+    // Symptom: a fully black 1024x1024 render. Note it was byte-identical
+    // across runs -- deterministically wrong -- so an MD5 comparison PASSED it.
+    // Slot tenancy and ledger residency have to be one fact before this can be
+    // turned on, which is what the ledger removal is for.
+    bool fb_arena_slots = false;
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

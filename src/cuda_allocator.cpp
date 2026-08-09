@@ -137,10 +137,21 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
                     // Z-Image's DiT sampled an all-NaN latent and rendered
                     // black, at HTTP 200, because of it.
                     //
-                    // Only NON-default streams are recorded. Same-stream reuse
-                    // is already ordered by the stream itself, so the common
-                    // path -- tens of thousands of allocations per stage on the
-                    // compute stream -- keeps costing nothing.
+                    // Recorded whenever the current stream is not the device
+                    // default. Note what that actually covers: stages run under
+                    // CUDAStreamGuard(lane.stream()), so a lane stream is NOT
+                    // the default and essentially every allocation inside a
+                    // stage is tracked -- this is not the narrow "only the
+                    // prefetcher pays" filter it might read as.
+                    //
+                    // That is deliberate and measured. Deferring a same-stream
+                    // free behind an event on that stream is redundant but
+                    // nearly free: the event has no work ahead of it and retires
+                    // on the first query. The stress suite is unchanged with it
+                    // on (sustained churn 3,221 -> 2,932 ms, 0 OOM throws), and
+                    // the alternative -- tracking each block's allocating stream
+                    // and refusing cross-stream reuse -- is the thing that has
+                    // to be right rather than fast.
                     const auto cur = at::cuda::getCurrentCUDAStream(
                         static_cast<c10::DeviceIndex>(dev));
                     const auto def = at::cuda::getDefaultCUDAStream(

@@ -610,6 +610,31 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             continue;
         }
 
+        // PER-CARD SIZING. capacity == 0 means "as much of THIS card as the
+        // reserve allows", and the reserve travels in pool_reserve.
+        //
+        // The caller used to compute one figure from the SMALLEST free across
+        // the fleet and hand it to every device, which is only correct on a
+        // uniform box. On this one -- a 12 GiB 4070S beside a 32 GiB 5090 --
+        // it gave the 5090 a 10,496 MiB arena and stranded 21 GiB, and LTX was
+        // rejected cold_infeasible on a card that can hold it several times
+        // over. A fleet minimum is a property of the fleet; an arena is a
+        // property of a card.
+        Arena::CarveRequest req = per_device;
+        if (req.capacity == 0) {
+            std::size_t fr = 0, tot = 0;
+            {
+                c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
+                if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { fr = 0; cudaGetLastError(); }
+            }
+            const std::size_t reserve = per_device.auto_reserve;
+            req.capacity = (fr > reserve) ? (fr - reserve) : 0;
+            req.capacity &= ~((std::size_t(256) << 20) - 1);
+            if (req.capacity < (std::size_t(512) << 20)) req.capacity = std::size_t(512) << 20;
+            spdlog::info("[fb-carve] dev={} auto-size: free {} MiB - {} MiB reserve "
+                         "=> {} MiB", dev, fr >> 20, reserve >> 20, req.capacity >> 20);
+        }
+
         void* base = nullptr;
         cudaError_t err = cudaSuccess;
         // Bounded retry. A carve that fails because a previous process still
@@ -618,7 +643,7 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
         // surfacing a bare "cudaMalloc: out of memory".
         for (int attempt = 0; attempt < 3; ++attempt) {
             c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
-            err = cudaMalloc(&base, per_device.capacity);
+            err = cudaMalloc(&base, req.capacity);
             if (err == cudaSuccess) break;
             cudaGetLastError();
             if (attempt < 2) std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -627,7 +652,7 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
             std::size_t fr = 0, tot = 0;
             { c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
               cudaMemGetInfo(&fr, &tot); cudaGetLastError(); }
-            oc.detail = "cudaMalloc(" + std::to_string(per_device.capacity >> 20) +
+            oc.detail = "cudaMalloc(" + std::to_string(req.capacity >> 20) +
                         " MiB) failed: " + cudaGetErrorString(err) +
                         "; driver free " + std::to_string(fr >> 20) + " of " +
                         std::to_string(tot >> 20) + " MiB";
@@ -638,7 +663,7 @@ std::vector<CarveOutcome> FbCudaAllocator::carve_all(
 
         auto rep = self.arenas_[dev].carve(
             per_device, Span{reinterpret_cast<std::uintptr_t>(base),
-                             per_device.capacity});
+                             req.capacity});
         if (!rep.ok) {
             c10::cuda::CUDAGuard g(static_cast<c10::DeviceIndex>(dev));
             cudaFree(base);

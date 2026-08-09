@@ -1398,6 +1398,7 @@ int main(int argc, char** argv) {
         // the arena must leave room for them: it is a fraction of what is free
         // NOW, not a fraction of the card. An explicit fb_arena_mib overrides.
         std::size_t arena_bytes = 0;
+        std::size_t auto_reserve_bytes = 0;   // 0 = explicit capacity, no auto-size
         if (ini.defaults.fb_arena_mib > 0) {
             arena_bytes = static_cast<std::size_t>(ini.defaults.fb_arena_mib) << 20;
         } else {
@@ -1426,13 +1427,24 @@ int main(int argc, char** argv) {
             // either -- they come straight off the honest pixel ceiling, so the
             // burrow rejects work the card could have run.
             if (ini.defaults.fb_arena_weights) {
+                // 0 = PER CARD, sized inside carve_all from that card's own
+                // free. The fleet minimum computed above is deliberately not
+                // used: it is only correct on a uniform box, and on this one --
+                // a 12 GiB 4070S beside a 32 GiB 5090 -- it gave the 5090 a
+                // 10,496 MiB arena and stranded 21 GiB, which is why LTX came
+                // back cold_infeasible on a card that can hold it several times
+                // over. An arena is a property of a card, not of the fleet.
                 const std::size_t reserve =
                     static_cast<std::size_t>(std::max(0, ini.defaults.fb_arena_reserve_mib)) << 20;
+                // Kept ONLY to size the bands, which are fleet-wide by nature
+                // (a band is sized for a typical stage). The arena itself is
+                // carved per card inside carve_all -- see auto_reserve.
                 arena_bytes = smallest_free > reserve ? smallest_free - reserve : 0;
                 arena_bytes &= ~((std::size_t(256) << 20) - 1);
-                spdlog::info("[fb-carve] auto-size: smallest free {} MiB - {} MiB "
-                             "reserve => {} MiB/card",
-                             smallest_free >> 20, reserve >> 20, arena_bytes >> 20);
+                auto_reserve_bytes = reserve;
+                spdlog::info("[fb-carve] auto-size: PER CARD (own free - {} MiB "
+                             "reserve); bands sized from the fleet minimum {} MiB",
+                             reserve >> 20, smallest_free >> 20);
             } else {
                 const int pct = 30;
                 arena_bytes = (smallest_free / 100) * static_cast<std::size_t>(pct);
@@ -1445,7 +1457,10 @@ int main(int argc, char** argv) {
         if (arena_bytes < (std::size_t(512) << 20)) arena_bytes = std::size_t(512) << 20;
 
         fb::Arena::CarveRequest req;
-        req.capacity = arena_bytes;
+        // 0 hands the sizing to carve_all, which asks each card for its own
+        // free. Bands below still use arena_bytes, which is the fleet figure.
+        req.capacity     = (auto_reserve_bytes > 0) ? 0 : arena_bytes;
+        req.auto_reserve = auto_reserve_bytes;
         // Bands are LOCALITY HINTS, not budgets. The middle carries the bulk.
         //
         // This follows directly from placement being a bias rather than a

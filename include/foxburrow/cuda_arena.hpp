@@ -458,6 +458,12 @@ public:
         std::size_t   job_band     = 0;
         std::size_t   pool_reserve = 0;
         std::size_t   workspace    = 0;
+        // capacity == 0 means "size this card from its OWN free memory, less
+        // auto_reserve". The band sizes above stay fleet-wide -- they are sized
+        // for a typical stage, which is not a per-card notion -- but the arena
+        // itself must not be, or a 32 GiB card in a box with a 12 GiB one gets
+        // a 12 GiB arena and strands the rest.
+        std::size_t   auto_reserve = 0;
     };
     struct CarveReport {
         bool        ok = false;

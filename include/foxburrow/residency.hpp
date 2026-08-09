@@ -34,11 +34,38 @@ namespace foxburrow {
 using TenantId = std::uint64_t;
 inline constexpr TenantId kNoTenant = 0;
 
+// The identity a weight SLOT is occupied by, and the identity a residency row
+// is matched by. ONE function builds it so the two cannot drift.
+//
+// They did drift, and it corrupted renders. A slot's occupant was named
+// "<checkpoint>.<component>" (the loader's Weights::label), while the residency
+// row carried the bare checkpoint in `label` with the component in `subkind`.
+// Refilling the UNet slot then asked residency to forget
+// "3wolfmondai.unet", which prefix-matched the FIRST row whose label was
+// "3wolfmondai" -- and with unordered_map iteration that was as likely to be
+// CLIP-G. So the wrong component's unload hook ran, the UNet's row survived
+// still claiming residency, and the next job skipped the reload and sampled on
+// another checkpoint's weights. It rendered as a washed-out frame with the
+// prompt's colours gone, and it returned HTTP 200.
+[[nodiscard]] inline std::string component_tenant(const std::string& model,
+                                                  const std::string& component) {
+    if (model.empty()) return component;
+    if (component.empty()) return model;
+    return model + "." + component;
+}
+
 // What a caller declares when it puts something on the card.
 struct ComponentTenancy {
-    std::string           label;       // "<checkpoint>.<component>"
+    // Display/model name ("<checkpoint>"), which is what /vram and the
+    // scheduler report. NOT the matching key -- see `tenant`.
+    std::string           label;
     std::string           family;
     std::string           subkind;
+    // THE MATCHING KEY, and the same string the arena slot holds. Leave it
+    // empty and adopt() derives component_tenant(label, subkind), which is
+    // right for every component whose loader names its Weights the same way.
+    // Set it explicitly when the loader's label is not that composition.
+    std::string           tenant;
     // CONTENT identity, not a name. This is what lets a slot answer "the next
     // checkpoint's CLIP-L is byte-identical to the one already here, so do not
     // re-transfer it" -- turning a swap between two merges that share a text

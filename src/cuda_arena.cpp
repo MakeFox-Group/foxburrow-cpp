@@ -577,6 +577,13 @@ std::optional<Arena::FillPlan> Arena::plan_fill(LayoutKey key, std::size_t bytes
         if (!span) return std::nullopt;
         slots_.emplace_back(key, *span);
         idx = static_cast<int>(slots_.size()) - 1;
+        // Widen the bound the free path tests against. A slot's bytes belong to
+        // the SLOT from here on, never to the band they were carved from.
+        if (slot_hi_ == 0) { slot_lo_ = span->base; slot_hi_ = span->base + span->bytes; }
+        else {
+            slot_lo_ = std::min(slot_lo_, span->base);
+            slot_hi_ = std::max(slot_hi_, span->base + span->bytes);
+        }
     }
 
     const WeightSlot& sl = slots_[static_cast<std::size_t>(idx)];
@@ -775,6 +782,28 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
 bool Arena::deallocate(std::uintptr_t base) noexcept {
     if (!carved()) return false;
     std::lock_guard<std::mutex> lk(mu_);
+
+    // SLOT BYTES ARE NEVER RETURNED TO A BAND. This check must come first, and
+    // getting it wrong is not a leak -- it is silent memory corruption.
+    //
+    // A slot's span is carved out of weights_ (or the middle) as ONE band block,
+    // so the band owns that address range and the block's base is the slot's
+    // base. The slot then bump-allocates tensors inside it, and the FIRST tensor
+    // gets exactly that base. Route its free to the band and the band marks the
+    // whole slot free -- 4,898 MiB of live UNet handed back to the free list --
+    // after which scratch is allocated straight over resident weights. It showed
+    // up as `live_peak=16817MiB` on a 9,728 MiB arena and a VAE decoding to NaN,
+    // and the render was a flat grey or black frame that still returned HTTP 200.
+    //
+    // A slot is reclaimed wholesale by begin_fill (cursor reset) or release, so
+    // an interior free has nothing to do: report it handled and drop it.
+    if (in_slot_region_(base)) {
+        for (const auto& sl : slots_) {
+            const auto lo = sl.span().base;
+            if (base >= lo && base < lo + sl.span().bytes) return true;
+        }
+    }
+
     if (weights_.owns(base)) return weights_.free(base);
     for (auto& l : lanes_) if (l.owns(base)) return l.free(base);
     if (workspace_.owns(base)) return workspace_.free(base);

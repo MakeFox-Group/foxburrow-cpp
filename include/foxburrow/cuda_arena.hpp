@@ -410,6 +410,16 @@ private:
     std::vector<Band>      lanes_;
     std::vector<WeightSlot> slots_;    // LEFT edge, fixed, one per layout
     int                    filling_ = -1;   // slot index currently being filled
+
+    // Bounding interval over every slot span, so the free path can skip the
+    // slot scan with two comparisons. Frees are the hot path -- a stage does
+    // ~58k of them -- and all but a handful are scratch addresses nowhere near
+    // the slot region.
+    std::uintptr_t slot_lo_ = 0;
+    std::uintptr_t slot_hi_ = 0;
+    [[nodiscard]] bool in_slot_region_(std::uintptr_t p) const noexcept {
+        return p >= slot_lo_ && p < slot_hi_;
+    }
     Band               weights_;   // LEFT edge fallback for unslotted weights.
     Band               job_;
     Band               pool_;

@@ -1,6 +1,7 @@
 #include "foxburrow/sdxl_checkpoint_loader.hpp"
 
 #include "foxburrow/numa.hpp"
+#include "foxburrow/residency.hpp"   // component_tenant — the ONE composer
 #include "foxburrow/safetensors.hpp"
 #include "foxburrow/stage_bus.hpp"
 
@@ -123,16 +124,20 @@ SDXLCheckpoint load_sdxl_checkpoint(
     // materialised when the dispatcher hasn't already chosen a standalone
     // override.
     const auto t_bags_begin = clk::now();
+    // component_tenant(), not string concatenation. The Weights label IS the
+    // arena slot's occupant name and the residency row's matching key, and the
+    // two drifting apart is what let a refill evict the wrong component.
     SDXLCheckpoint out(
-        Weights(stem + ".unet",   kPrefixUnet,  target_dtype, home),
-        Weights(stem + ".clip_l", kPrefixClipL, target_dtype, home),
-        Weights(stem + ".clip_g", kPrefixClipG, target_dtype, home));
+        Weights(component_tenant(stem, "unet"),   kPrefixUnet,  target_dtype, home),
+        Weights(component_tenant(stem, "clip_l"), kPrefixClipL, target_dtype, home),
+        Weights(component_tenant(stem, "clip_g"), kPrefixClipG, target_dtype, home));
     // vae stays nullopt (populated below); payloads set in stage 5; v_pred/ztsnr/metadata
     // set in stage 3; the rest default. Only home_node + source_path need setting now.
     out.home_node   = home;
     out.source_path = path;
     if (want_embedded_vae) {
-        out.vae = std::make_shared<Weights>(stem + ".vae", kPrefixVae, target_dtype, home);
+        out.vae = std::make_shared<Weights>(component_tenant(stem, "vae"),
+                                            kPrefixVae, target_dtype, home);
     }
 
     // STAGE 3 — markers + metadata (top-level, no component prefix).

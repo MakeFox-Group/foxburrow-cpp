@@ -66,14 +66,19 @@ CardResidency& residency_of(int device) {
 
 TenantId CardResidency::adopt(ComponentTenancy e) {
     if (e.label.empty()) return kNoTenant;
+    // Derive the matching key once, here, so no caller can compose it
+    // differently from the loader that named the slot.
+    if (e.tenant.empty()) e.tenant = component_tenant(e.label, e.subkind);
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);
 
-    // Re-registering the same label replaces the row rather than adding a
+    // Re-registering the same TENANT replaces the row rather than adding a
     // second one: two rows for one set of bytes is exactly the duplicate
-    // bookkeeping this file exists to remove.
+    // bookkeeping this file exists to remove. Keyed on tenant, not label --
+    // an SDXL checkpoint has three components sharing one label, and matching
+    // on the label collapsed them into a single row.
     for (auto& [t, r] : s.rows) {
-        if (r.live && r.e.label == e.label) {
+        if (r.live && r.e.tenant == e.tenant) {
             r.e   = std::move(e);
             r.used = Clock::now();
             return t;
@@ -115,13 +120,17 @@ bool CardResidency::forget_label(const std::string& label) {
     {
         DeviceState& s = state(device_);
         std::lock_guard<std::mutex> lk(s.mu);
+        // EXACT match on the tenant, and nothing else.
+        //
+        // This used to accept a prefix relationship in either direction so that
+        // a caller naming the bare checkpoint could reach a component row. That
+        // made it ambiguous exactly where it had to be precise: three SDXL
+        // components share one label, so forgetting "<ckpt>.unet" matched
+        // whichever of the three the hash table happened to yield first, ran
+        // that component's unload hook, and left the UNet's row standing.
         for (const auto& [tok, r] : s.rows) {
-            if (!r.live || r.e.label.empty()) continue;
-            // A slot tenant is "<checkpoint>.<component>"; callers may name
-            // either that or the bare checkpoint.
-            if (r.e.label == label
-                || label.rfind(r.e.label + ".", 0) == 0
-                || r.e.label.rfind(label + ".", 0) == 0) { t = tok; break; }
+            if (!r.live) continue;
+            if (r.e.tenant == label) { t = tok; break; }
         }
     }
     return t != kNoTenant && forget(t);
@@ -149,26 +158,32 @@ bool CardResidency::is_resident(TenantId t) const {
     auto it = s.rows.find(t);
     if (it == s.rows.end() || !it->second.live) return false;
 
-    // THE fix for the black render. A row is only residency evidence if the
-    // arena still has these bytes: a slot refill displaces a tenant physically,
-    // and answering from the row alone is how a job came to run on another
-    // model's weights. Reporting false when unsure is always safe -- it costs a
-    // reload. Reporting true when wrong corrupts.
-    if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
-        if (fb::FbCudaAllocator::use_slots()) return a->is_resident(it->second.e.label);
-    }
+    // The row IS the evidence, and it is authoritative because it is retired at
+    // the instant the bytes are taken: a refill calls forget_label BEFORE it
+    // overwrites, which erases this row and runs its unload hook.
+    //
+    // This used to cross-check the arena's slot table, on the theory that a row
+    // could outlive its bytes. It could -- but only because forget_label matched
+    // by prefix and retired the wrong component's row. With the match exact
+    // there is no such window, and the cross-check is worse than redundant: it
+    // answers for SLOT-backed tenants only, so every band-backed component (the
+    // VAE among them, which loads through load_into and never claims a slot)
+    // reported evicted on every query and reloaded on every single job.
     return true;
 }
 
-bool CardResidency::is_resident_label(const std::string& label) const {
+bool CardResidency::is_resident_label(const std::string& tenant) const {
+    // Takes a TENANT, which is what the arena's slot table is keyed by. Passing
+    // a bare model name here answers false for every multi-component family:
+    // no slot is ever occupied by "3wolfmondai", only by "3wolfmondai.unet".
     if (auto* a = fb::FbCudaAllocator::instance().arena(device_)) {
-        if (fb::FbCudaAllocator::use_slots()) return a->is_resident(label);
+        if (fb::FbCudaAllocator::use_slots()) return a->is_resident(tenant);
     }
     DeviceState& s = state(device_);
     std::lock_guard<std::mutex> lk(s.mu);
     for (const auto& [t, r] : s.rows) {
         (void)t;
-        if (r.live && r.e.label == label) return true;
+        if (r.live && r.e.tenant == tenant) return true;
     }
     return false;
 }

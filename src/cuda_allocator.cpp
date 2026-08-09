@@ -13,6 +13,7 @@ namespace fb {
 namespace {
 
 AllocatorMode g_mode = AllocatorMode::Off;
+bool          g_serve_weights = false;
 
 int current_device() noexcept {
     c10::DeviceIndex d = 0;
@@ -43,6 +44,7 @@ FbCudaAllocator& FbCudaAllocator::instance() {
 }
 
 AllocatorMode FbCudaAllocator::mode() noexcept { return g_mode; }
+void FbCudaAllocator::set_serve_weights(bool on) noexcept { g_serve_weights = on; }
 
 void FbCudaAllocator::install(AllocatorMode mode) {
     if (mode == AllocatorMode::Off) {
@@ -99,9 +101,19 @@ c10::DataPtr FbCudaAllocator::allocate(size_t n) {
     if (g_mode == AllocatorMode::Own && n > 0) {
         const int dev = current_device();
         if (Arena* a = arena(dev)) {
+            // Which lifetimes we serve. Scratch always; weights only when
+            // fb_arena_weights is on, because until the arena is also the
+            // residency authority (steps 6-7) GpuLedger evicts using stock's
+            // accounting and goes blind the moment weights stop coming from
+            // stock. See config.hpp for the measurements.
             const Lifetime lt = LifetimeScope::current();
-            if (lt == Lifetime::Transient || lt == Lifetime::Job ||
-                lt == Lifetime::Workspace || lt == Lifetime::Pool) {
+            const bool ours =
+                (lt == Lifetime::Transient || lt == Lifetime::Job ||
+                 lt == Lifetime::Workspace || lt == Lifetime::Pool) ||
+                (g_serve_weights && (lt == Lifetime::Weights ||
+                                     lt == Lifetime::Ring ||
+                                     lt == Lifetime::Bootstrap));
+            if (ours) {
                 if (auto sp = a->allocate(n, lt, current_lane())) {
                     Tracer::instance().on_alloc(dev, current_lane(), lt,
                                                 sp->base, n);

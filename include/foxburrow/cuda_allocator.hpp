@@ -53,6 +53,7 @@ public:
     // allocation of any kind -- a mid-run swap strands allocations the stock
     // allocator still believes it owns. Idempotent.
     static void install(AllocatorMode mode);
+    static void set_serve_weights(bool on) noexcept;
     [[nodiscard]] static AllocatorMode mode() noexcept;
 
     [[nodiscard]] Arena* arena(int device) noexcept;

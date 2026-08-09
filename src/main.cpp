@@ -1434,7 +1434,14 @@ int main(int argc, char** argv) {
                 cudaGetLastError();
             }
             if (smallest_free == SIZE_MAX) smallest_free = std::size_t(4) << 30;
-            const int pct = std::clamp(ini.defaults.fb_arena_pct, 5, 80);
+            // The right fraction depends on WHAT we serve. Holding weights
+            // too, the arena should take most of the card. Serving scratch
+            // only, stock still needs room for every checkpoint -- and taking
+            // 85% there starves it exactly as a fixed 8 GiB carve did, which
+            // is what turned a 24-job churn into 24 failures.
+            const int pct = ini.defaults.fb_arena_weights
+                                ? std::clamp(ini.defaults.fb_arena_pct, 5, 90)
+                                : 30;
             arena_bytes = (smallest_free / 100) * static_cast<std::size_t>(pct);
             arena_bytes &= ~((std::size_t(256) << 20) - 1);   // round down to 256 MiB
             spdlog::info("[fb-carve] auto-size: smallest free {} MiB x {}% => {} MiB/card",
@@ -1444,15 +1451,24 @@ int main(int argc, char** argv) {
 
         fb::Arena::CarveRequest req;
         req.capacity = arena_bytes;
-        // Lanes get the bulk: the transient band is what a running stage draws
-        // from. The remainder is MIDDLE -- free space either side can grow into,
-        // which is what makes an under-sized band cost contiguity rather than a
-        // failed job.
+        // Bands are LOCALITY HINTS, not budgets. The middle carries the bulk.
+        //
+        // This follows directly from placement being a bias rather than a
+        // fence: anything that overflows its band takes from the middle, so a
+        // large middle makes the arena behave as ONE shared pool -- which is
+        // what stock does, and what a card with 6.6 GiB of weights and ~3 GiB
+        // of scratch on 11.6 GiB physically requires. Sizing the bands
+        // generously instead partitions the card and reproduces the failure it
+        // was meant to avoid: an early attempt gave weights 2,967 MiB, which an
+        // SDXL checkpoint overflows immediately.
+        //
+        // Each band is sized to the COMMON case so the hot path usually hits it
+        // and stays contiguous; the tail spills to the middle and still lands.
         req.lanes        = 2;
-        req.lane_band    = (arena_bytes * 30) / 100 / req.lanes;
-        req.job_band     = (arena_bytes * 12) / 100;
-        req.pool_reserve = (arena_bytes *  6) / 100;
-        req.workspace    = (arena_bytes *  6) / 100;
+        req.lane_band    = std::min<std::size_t>(arena_bytes / 12, 768ull << 20);
+        req.job_band     = std::min<std::size_t>(arena_bytes / 16, 512ull << 20);
+        req.pool_reserve = std::min<std::size_t>(arena_bytes / 32, 256ull << 20);
+        req.workspace    = std::min<std::size_t>(arena_bytes / 32, 256ull << 20);
 
         // Pin cacheInfo to a CONSTANT before the first conv runs.
         //
@@ -1486,6 +1502,7 @@ int main(int argc, char** argv) {
                          "= {} MiB each (constant, not live occupancy)", ws >> 20);
         }
 
+        fb::FbCudaAllocator::set_serve_weights(ini.defaults.fb_arena_weights);
         const auto outcomes = fb::FbCudaAllocator::carve_all(req, devs);
         for (const auto& oc : outcomes) {
             if (!oc.ok) {

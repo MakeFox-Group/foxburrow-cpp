@@ -505,9 +505,20 @@ Arena::CarveReport Arena::carve(const CarveRequest& req, Span driver_span) {
     if (!rep.error.empty()) return rep;
     pool_ = Band(pb, "pool");
 
-    // Everything between the (currently empty) weight side and the scratch side
-    // is the middle: free, owned by nobody, and available to ANY bounded-
-    // lifetime request that overflows its preferred band.
+    // LEFT edge: the weight side. Long-lived, ascending from base, so weights
+    // never sit between two transient regions and cannot wedge them apart.
+    // Sized as a share of what is left after the scratch side is carved; the
+    // remainder is MIDDLE, which either side grows into.
+    // Same reasoning as the bands above: a hint, not a budget. Weights that
+    // exceed it spill into the middle, which is the shared pool.
+    const std::size_t between   = hi - lo;
+    const std::size_t w_bytes   = align_up(between / 4);
+    weights_ = Band(Span{lo, w_bytes}, "weights");
+    lo += w_bytes;
+
+    // The middle: free, owned by nobody, available to ANY bounded-lifetime
+    // request that overflows its preferred band -- and to weights, which is why
+    // an under-sized weight side costs contiguity rather than a failed load.
     middle_ = Band(Span{lo, hi - lo}, "middle");
 
     rep.workspace_bytes = ws.bytes;
@@ -534,7 +545,18 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
         case Lifetime::Transient:
             if (lane < lanes_.size()) first = &lanes_[lane];
             break;
-        default: break;   // Weights/Ring/Bootstrap are not ours in this step
+        case Lifetime::Weights:
+        case Lifetime::Ring:
+            first = &weights_;
+            break;
+        case Lifetime::Bootstrap:
+            // Post-carve, Bootstrap means "nothing claimed a lifetime", not
+            // "pre-carve". Serving it from the middle keeps ownership unified:
+            // once we have carved, memory going to stock instead is memory the
+            // card has but we cannot see.
+            first = &middle_;
+            break;
+        default: break;
     }
     if (first == nullptr) return std::nullopt;
     if (auto s = first->alloc(bytes)) return s;
@@ -545,6 +567,12 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
     //    mid-arena is the wedge that pins both frontiers apart.
     if (lt != Lifetime::Pool) {
         if (auto s = middle_.alloc(bytes)) return s;
+        // Last resort for scratch: the weight side. Bias, not fence -- a hole
+        // on the weight side is real memory and refusing to use it is the
+        // behaviour this design exists to delete.
+        if (lt != Lifetime::Weights && lt != Lifetime::Ring) {
+            if (auto s = weights_.alloc(bytes)) return s;
+        }
     }
     return std::nullopt;
 }
@@ -552,6 +580,7 @@ std::optional<Span> Arena::allocate(std::size_t bytes, Lifetime lt,
 bool Arena::deallocate(std::uintptr_t base) noexcept {
     if (!carved()) return false;
     std::lock_guard<std::mutex> lk(mu_);
+    if (weights_.owns(base)) return weights_.free(base);
     for (auto& l : lanes_) if (l.owns(base)) return l.free(base);
     if (workspace_.owns(base)) return workspace_.free(base);
     if (job_.owns(base))       return job_.free(base);
@@ -565,6 +594,12 @@ Band::DrainReport Arena::drain_lane(std::uint32_t lane) noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     if (lane >= lanes_.size()) return {};
     return lanes_[lane].drain();
+}
+
+std::size_t Arena::weights_live() const noexcept {
+    if (!carved()) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    return weights_.live();
 }
 
 std::size_t Arena::free_middle() const noexcept {
@@ -589,6 +624,7 @@ std::string Arena::describe() const {
     std::ostringstream os;
     os << "dev=" << device_ << " base=0x" << std::hex << span_.base << std::dec
        << " capacity=" << (span_.bytes >> 20) << "MiB"
+       << " weights=" << (weights_.capacity() >> 20) << "MiB"
        << " middle=" << (middle_.capacity() >> 20) << "MiB"
        << " ws=" << (workspace_.capacity() >> 20) << "MiB"
        << " job=" << (job_.capacity() >> 20) << "MiB"

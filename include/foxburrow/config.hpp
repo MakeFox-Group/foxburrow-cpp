@@ -490,11 +490,37 @@ struct DefaultsConfig {
     int fb_arena_mib = 0;
 
     // [defaults] fb_arena_pct — auto-size fraction of free-at-carve, percent.
-    // 30% leaves roughly two thirds for stock to hold weights in. Measured
-    // scratch demand for SDXL 1024^2 is a 333 MiB denoise peak and a 2,916 MiB
-    // VAE-decode peak, so 30% of a 12 GiB card (~3.4 GiB) covers it with the
-    // middle absorbing spikes.
-    int fb_arena_pct = 30;
+    //
+    // The arena now holds WEIGHTS as well as scratch, so it should take most of
+    // the card: bytes left to stock are bytes we cannot place. At 30% (the
+    // scratch-only figure) the arena stranded 3.3 GiB away from weights and
+    // measurably doubled cold loads -- 12 UNet loads per 6-checkpoint cycle
+    // against stock's 6 -- while adding 100 OOM throws stock did not have.
+    //
+    // Not 100%: the CUDA context, cuBLAS/cuDNN handle scratch and NVENC live
+    // outside any torch allocator, and the prewarm has already created the
+    // handle scratch by the time we measure. 85% leaves that headroom.
+    int fb_arena_pct = 85;
+
+    // [defaults] fb_arena_weights — let the arena serve WEIGHTS, not just
+    // scratch. OFF by default, and the measurement is why.
+    //
+    // Serving weights from the arena is step 5, but it only pays off together
+    // with steps 6-7, where the arena BECOMES the residency authority. On its
+    // own it is strictly worse than either end state, because GpuLedger still
+    // decides what to evict using stock's accounting -- and once weights come
+    // from us, stock's numbers no longer describe the card. Eviction goes
+    // blind and thrashes.
+    //
+    // Measured on the stress suite, 6-checkpoint cycle, cold UNet loads and
+    // allocator OOM throws:
+    //     stock only ................. 6 loads,   0 OOM
+    //     arena scratch-only (step 4) . 12 loads, 100 OOM
+    //     arena + weights (step 5) .... 16 loads, 165 OOM
+    //
+    // So the honest default is scratch-only until the ledger is replaced. Turn
+    // this on with step 6.
+    bool fb_arena_weights = false;
 };
 
 // Anima (Cosmos DiT) family tunables — INI [anima] section. Mirrors AnimaTuning in

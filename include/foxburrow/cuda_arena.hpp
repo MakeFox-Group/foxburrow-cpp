@@ -230,6 +230,7 @@ public:
     Band::DrainReport drain_lane(std::uint32_t lane) noexcept;
 
     [[nodiscard]] std::size_t free_middle() const noexcept;
+    [[nodiscard]] std::size_t weights_live() const noexcept;
     [[nodiscard]] std::size_t headroom_bytes() const noexcept;
     [[nodiscard]] std::string describe() const;
 
@@ -238,6 +239,7 @@ private:
     int                device_ = -1;
     Span               span_{};
     std::vector<Band>  lanes_;
+    Band               weights_;   // LEFT edge, ascending. Long-lived.
     Band               job_;
     Band               pool_;
     Band               workspace_;

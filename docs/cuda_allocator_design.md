@@ -34,7 +34,10 @@ the ones most likely to be implemented from stale memory:
 | `scalar_type_size` is dead, delete at step 0 | 4 live callers in `cost_model.cpp`, inside four `cost_formulas::*` functions that have **9 live call sites** across `pipeline.cpp`, `sdxl_helpers.cpp`, `ltx_pipeline.cpp`. Deleting it breaks the build at step 0 in three TUs | §4.A |
 | `setAllocatorSettings` "configures nothing", remove at step 4 | it calls `parseArgs` → stores `max_split_size_` (`AllocatorConfig.h:342`, read at `:180-181`) plus a device hook. It tunes stock's block splitting — and step 4's own text says **weights still come from stock**. Moves to step 5 | §4.B2 |
 | fragmentation subsystem removed at step 5 | G10 arms at the **carve** (step 4), not the weight swap: one partially-allocated arena segment inverts `PoolTruth` (`gpu_ledger.cpp:955-961`) regardless of weights. Moves *earlier*, to step 4 | §5 G10, §4.C |
-| Q1 measured on Glucose with `parallel_stages = 2` | unrunnable as configured: the 4070S is 12,282 MiB (< the 13,163 MiB under investigation) and denies `anima`; the 5090 denies `sdxl` **and** `anima` and runs `parallel_stages = 1`. A single-lane run answers the question anyway | §8 Q1 |
+| Q1 blocks steps 2/5/6 pending a `StagePeakMeter` measurement | **withdrawn entirely.** It asked whether a measurement this design no longer takes was lane-contaminated. There is no transient-reserve table, no forecast, and no `StagePeakMeter`; the pathology it chased is closed structurally by `cacheInfo` never returning the free pool. Nothing blocks steps 5 or 6, and step 2 is deleted | §1.15, §8 Q1 |
+| the allocator predicts demand (reserve tables, peak measurement, `max(measured, formula)` ratchet) | **deleted in full.** We own the allocator: a request arrives, we make room, we serve it. Prediction is what an allocator does when it cannot evict on demand | §1.15 |
+| left/right placement is a hard partition | it is a **bias**. Any request that fits any hole gets it, including a workspace in a weight-side hole. The only hard rule is that nothing *unbounded-lifetime* may sit in the middle | §1.6 |
+| `SlotGroup{rotating}` is needed for LTX/H3 to carve | **removed.** It was a workaround for rigid pre-carve; flexible placement plus demand-driven eviction produce the same behaviour without a construct that can drift out of sync. Its one real datum — which components never co-reside — is derived from the stage DAG as `family_working_set(F)` | §1.7 |
 | audit suite unaffected | five tests `require_grep` symbols this plan deletes. They fail *silently* — after the build is green | §4.H2 |
 
 ---
@@ -108,9 +111,11 @@ in this design changes that. See §7.6.
   the defrag escalation, `hard_teardown`
 - `physically_clearable` / the `PRESSING ON` gamble
 - every compiled demand constant, and the per-job STREAM/RESIDENT fit tests
-- `StagePeakMeter` **only after** it has produced the transient-reserve table it
-  is the sole source of (§8, Q1) — the first draft's ordering deleted the
-  measurement before its replacement existed
+- `StagePeakMeter`, unconditionally and with no ordering constraint. Two earlier
+  drafts held it back — first as "the sole source of the transient-reserve
+  table", then gated on §8 Q1. There is no such table and no such forecast
+  (§1.15): the allocator services requests instead of predicting them, so the
+  meter has no successor to wait for.
 
 **Why we can be smaller than PyTorch:** it is general because it must be —
 arbitrary graphs, unknown shapes, unknown streams, no idea what a tensor *is*. We
@@ -319,7 +324,7 @@ struct SizeClass {
     std::size_t  slot_bytes;         // max over installed inventory for this key
     std::size_t  tensor_count;       // reserve the region vector to this
     int          count;              // how many such slots this card holds
-    bool         rotating;           // slot is shared with the other members of its SlotGroup
+    // (no `rotating` flag — SlotGroup is removed, see §1.7 item 3)
     RingSpec     ring;               // non-null if this class streams blocks
 };
 
@@ -604,10 +609,42 @@ in the **middle**. Both are defects, and the second is the serious one:
   (`clearCublasWorkspacesForStream`, §1.3) it is also the first thing to give
   back when the middle runs thin.
 
-**The invariant, stated once:** `weight_high <= scratch_low` at all times. Every
-allocation either raises `weight_high` or lowers `scratch_low`; the middle is the
-only slack and both sides consume it. There is no third region and nothing is
-ever placed in the middle, because anything in the middle is a wedge.
+**Left and right are a BIAS, not a fence.** This is the rule, and it is
+deliberately weaker than an earlier draft's:
+
+> Placement *prefers* a side based on lifetime. It is never *restricted* to one.
+> If a hole exists anywhere in the arena and the request fits it, the request
+> gets it. Refusing a request that fits somewhere is not discipline, it is a
+> bug — it is exactly the "free memory the allocator would not hand out"
+> behaviour this project exists to delete.
+
+So the allocation order for any request is:
+
+1. Try the preferred side for its lifetime (weights left, scratch right).
+2. Failing that, try any hole large enough, anywhere — including a weight-side
+   hole for a workspace, or the middle for anything.
+3. Only then is the request short, and only then does anything get evicted.
+
+**The one thing the bias actually buys** is not a guarantee, it is a tendency:
+long-lived things cluster low, short-lived things cluster high, so the *typical*
+free region is one contiguous middle rather than N scattered gaps. That is worth
+having. It is not worth enforcing at the cost of failing an allocation.
+
+**The one real constraint** — and the reason the earlier draft's pool placement
+was wrong — is about *what* you leave in the middle, not *whether* you use it:
+
+> Anything placed in the middle must have a bounded lifetime. A transient, a
+> workspace, a lane band: all fine, they are gone by the next stage boundary.
+> A graph pool or a refcounted MemPool is **not** fine, because its lifetime is
+> unbounded and it becomes a wedge that pins both frontiers apart while the card
+> as a whole has room.
+
+So: use the middle freely for anything that dies on a schedule. Never park
+something there that outlives a stage.
+
+`weight_high` and `scratch_low` remain the two frontiers and `free_middle()`
+remains exact, but they now describe where allocations *tend* to be, not where
+they are *allowed* to be.
 
 The carve equation. **This is missing from the first draft and three of its four
 subtractive terms are load-bearing.**
@@ -687,7 +724,7 @@ is known at carve time.
 |---|---|---|---|
 | 1 | **Driver/segment fragmentation** | eliminated | One `cudaMalloc` for the life of the process. There are no segments to strand, nothing is ever returned to the driver, so `cudaMalloc` can never fail after the carve. The production symptom — *1.9 GiB free to the allocator, 0 returned, every hole behind a live block* — has no analogue here because there is no second allocator between us and the driver. |
 | 2 | **Weights interleaved with transients** | eliminated | The single largest cause today. Nothing short-lived is ever placed left of `scratch_low`, and nothing long-lived right of `weight_high`. A transient physically cannot land between two weight tensors. |
-| 3 | **Immovable objects mid-arena** | eliminated by rule | Graph pools, tagger MemPools and Job regions have lifetimes that outlive a stage, so they go on the **right**, never the middle. The middle is free space owned by nobody. Placing anything there re-creates the wedge (§1.6). |
+| 3 | **Immovable objects mid-arena** | eliminated by rule | The rule is about *lifetime*, not *location*: anything unbounded (graph pools, refcounted MemPools) is barred from the middle, because it wedges the two frontiers apart while the card has room. Bounded-lifetime things — transients, workspaces, lane bands — may use the middle freely and are encouraged to (§1.6). |
 | 4 | **Intra-band, across stages** | eliminated | Every lane band is `reset_to_empty()` at the stage boundary: `bump = 0`, free list cleared. Fragmentation cannot accumulate past a stage because the band ceases to exist and is re-created. |
 | 5 | **Intra-band, within a stage** | bounded, measured | Interior frees are the norm (`h = f(h)` — 1,790 allocations, 760 MiB live against a 62.32 GiB LIFO extent, zero edge retreats), so the free list is doing real work. But the band is a fixed capacity sized from measurement, and the failure mode is a clean "band full" at a known point, not a slow degradation. |
 | 6 | **Weight-side holes** | **REMAINS** | The only one. Detailed below. |
@@ -726,12 +763,44 @@ transient bands at the high end cannot reach.
    non-empty, no live pool, no live Job region), is logged with the before/after
    table, and invalidates all warmth on the card. Between layouts nothing is warm
    anyway, so nothing is lost.
-3. **`SlotGroup { rotating: true }`** covers families whose components are used
-   strictly in sequence and cannot co-reside. One slot sized at
-   `max(member slot_bytes)`; members take turns. `slot_tenant` returns the
-   current member's `ContentKey`. This is what makes LTX and H3 carve at all
-   (§7.4, §7.5) — and the design must be honest that a rotating slot is a bump
-   pointer with a name, not a layout win.
+3. **`SlotGroup` is removed.** An earlier draft introduced
+   `SlotGroup { rotating: true }` — one slot sized at `max(member slot_bytes)`,
+   members taking turns — for families whose components run strictly in sequence
+   and cannot co-reside. That draft already conceded it was "a bump pointer with
+   a name, not a layout win," and it does not survive contact with the two rules
+   above it:
+
+   - Placement is a bias, not a fence, so a component no longer needs a
+     pre-reserved home to be loadable. Any hole that fits will take it.
+   - Eviction is demand-driven (§1.10): loading LTX's DiT after its text encoder
+     evicts the text encoder because the DiT asked for room, not because a
+     rotation policy said it was that component's turn.
+
+   Rotation was a workaround for rigid pre-carve. With flexible placement it
+   describes something that happens anyway, and a construct that only restates
+   the default is a construct that will drift out of sync with it.
+
+   **What was genuinely encoded in it, and where that goes.** One real fact
+   lives inside `rotating: true`: *these components are never live at the same
+   time.* The allocator cannot derive that from the allocation stream — it looks
+   identical to "these happen to not overlap right now." But the **stage DAG
+   already knows it**, because it is exactly what the DAG's edges say. So it
+   becomes a derived quantity, not a declaration:
+
+   ```
+   family_working_set(F) = max over concurrent-stage-sets S of
+                             sum(component bytes live in S)
+   ```
+
+   For a strictly sequential family that is `max(component)`; for one that holds
+   its text encoder across the denoise it is a sum. It is computed from the DAG,
+   not asserted in a config, so it cannot be wrong in the direction that matters
+   (declaring components non-co-resident when they overlap, which under the old
+   scheme silently undersized the slot and failed at load).
+
+   This is the number the scheduler asks "can this card run LTX at all?" — see
+   §1.11. It is a *scheduling* input. The allocator itself needs no concept of a
+   group.
 
 **Is a hole actually fragmentation?** Mostly no, and the distinction matters.
 A hole is a region reserved for one `ClassKey`, sitting empty. When the next
@@ -931,11 +1000,37 @@ per block).
 
 ### 1.10 Who evicts, and when
 
-**Not from inside `allocate()`.** Not because it cannot be made to work, but
-because it is unnecessary: the scheduler already knows what it is about to
-dispatch, and slot sizes are fixed per `ClassKey`. It makes room *before* the job
-starts, and the reset executes **on the runner thread, between stages** — never
-on the SchedulerDriver thread, which has no gate at all.
+**There are two eviction paths and conflating them is a design error.** The
+distinction is not where the code sits, it is **what restoring the victim costs**:
+
+| | **weight tenancy** | **scratch** |
+|---|---|---|
+| victim | a loaded model in a slot | cuBLAS/cuDNN workspace, an idle lane's band, a released slot |
+| cost to restore | seconds of H2D over PCIe | nothing — it is regenerated on next use |
+| who decides | the **scheduler**, ahead of dispatch | **`allocate()` itself**, synchronously |
+| why | reloading is a scheduling decision with a measurable cost; making it inside a kernel launch is how you get a 3-second stall attributed to a `conv2d` | there is nothing to decide — dropping a workspace is free and instantaneous |
+
+**Path A — weight slots: ahead of dispatch, never from inside `allocate()`.**
+Not because it cannot be made to work, but because it is unnecessary: the
+scheduler already knows what it is about to dispatch, and slot sizes are fixed
+per `ClassKey`. It makes room *before* the job starts, and the reset executes
+**on the runner thread, between stages** — never on the SchedulerDriver thread,
+which has no gate at all.
+
+**Path B — scratch: inside `allocate()`, on demand.** This is the path §1.15
+describes and it is required, not optional. When libtorch asks for a workspace we
+do not consult a forecast and we do not fail: we take the room. In order —
+1. any free region anywhere (§1.6 — the bias is not a fence);
+2. `clearCublasWorkspacesForStream()` on lanes that are not running (§1.3 — this
+   is why the workspace band being reclaimable matters);
+3. drained bands of idle lanes;
+4. free (untenanted) weight slots, which cost nothing to give up.
+
+Only if all four are exhausted is the request genuinely unservable, and that is a
+hard error naming the exact shortfall — not a retry ladder, not a gamble. Path B
+never evicts a *loaded* tenant, because that would silently convert an allocation
+into a multi-second reload; if the arena is that tight, the scheduler placed the
+job on the wrong card and the fix belongs in Path A.
 
 ```
 scheduler (driver thread, read-only):
@@ -951,7 +1046,8 @@ runner (owns the lane):
         C.arena.reset(S)                                   // bump=0, memset
     convert lease -> pins
     dispatch stage
-torch: allocate(...)   ← the space already exists; this cannot fail
+torch: allocate(weights)   ← the slot already exists; this cannot fail
+torch: allocate(scratch)   ← Path B: served, or room taken, then served
 ```
 
 **The lease is required.** `GpuLedger::admit_activation_pinned`
@@ -1013,8 +1109,8 @@ struct Demand {
     std::span<const ContentKey>  keep;        // Stage::keep_set(g) — exists today
     Geometry                     geom;        // Stage::footprint_pixels/edge — exist today
     bool                         exclusive_transient;
-    // weight_bytes and transient_reserve are NOT supplied by the caller:
-    // both come from the SizeClass table, keyed by ClassKey + StageClass + geom.
+    // weight_bytes is NOT supplied by the caller: it comes from the SizeClass
+    // table, keyed by ClassKey. There is NO transient_reserve field — see below.
 };
 
 struct SwitchCost {
@@ -1040,8 +1136,17 @@ all lock-cheap, all answerable for a card that is **not** the current CUDA devic
 
 `can_host` is **structural and occupancy-independent**: does this card's layout
 contain the `ClassKey`, and is `capacity − Σ(slot_bytes that must stay) −
-transient_reserve ≥ 0`. That is what collapses today's `card_fits` /
+family_working_set(F) ≥ 0`. That is what collapses today's `card_fits` /
 `card_fits_when_idle` pair into one answer.
+
+> **There is no `transient_reserve`, and no measured transient peak anywhere in
+> this design.** An earlier draft carried a per-`(ClassKey, StageClass, Geometry)`
+> reserve table, seeded by `StagePeakMeter`, and made step 6 wait on it. That
+> whole apparatus is deleted — see §1.15. We are the allocator; we do not
+> predict our own future requests, we service them. The scheduling number above
+> is `family_working_set(F)` from §1.7, derived from the stage DAG, and it is a
+> *coarse admission gate*, not a forecast: it answers "could this card ever run
+> this family", not "how many bytes will step 17 want".
 
 **`SwitchCost::estimate` must be per-`(family, subkind)` and must NOT use the
 link rate.** Measured effective host-cache→device rates on Sucrose in one traced
@@ -1180,6 +1285,65 @@ differ only in quantisation coverage.
 Exclude zero-size from the step-1 shadow comparison, or they read as divergence.
 
 ---
+### 1.15 Demand-driven servicing — why there is no prediction anywhere
+
+An earlier draft was built around forecasting: measure every stage's transient
+peak, build a per-`(ClassKey, StageClass, Geometry)` reserve table, pin
+`cacheInfo` to that constant, and make admission a comparison against the
+forecast. That is deleted in full. It was solving a problem that only exists for
+an allocator that does not own its memory.
+
+**The model, in one line:** a request arrives, we make room, we serve it.
+
+```
+allocate(n, lifetime):
+    1. try the preferred region for `lifetime`            (bias, §1.6)
+    2. try any free region large enough, anywhere         (holes are fair game)
+    3. evict until step 2 succeeds                        (§1.10)
+    4. serve
+```
+
+There is no step where we consult a table of what we thought this call would ask
+for. **We are the allocator.** The size is in our hand at the moment we need it;
+predicting it is strictly worse than reading it.
+
+**Workspaces work exactly the same way.** When cuBLAS or cuDNN wants scratch, it
+asks. We evict until we can satisfy the ask, and we hand it over. The only
+subtlety is that `cacheInfo` is a *question*, not a request — cuDNN asks how much
+is available and then picks an algorithm to fit the answer (§2). So we answer it
+with a policy number: **what we are willing to make available**, which includes
+what we would evict to get there. Not "what happens to be free right now", which
+is what makes the chosen algorithm a function of unrelated activity on the card;
+and not a pre-measured constant, which is what the forecasting draft did. A
+number we choose, that we can always honour, because we control eviction.
+
+**What this deletes, concretely:**
+
+- `StagePeakMeter` in its entirety, and its 10 `Probe` / 11 `predicted_max`
+  sites. Not "after it seeds a table" — there is no table.
+- `SizeClass::transient_reserve` (§1.11).
+- Step 2 of §3, whose only purpose was to produce that table.
+- §8 Q1 — *"is `StagePeakMeter` lane-isolated, and where does 13,163 MiB come
+  from?"* The question is moot. It asked whether a measurement we no longer take
+  is contaminated. Note the *underlying* fact it was chasing stays interesting
+  and is now answered structurally rather than by measurement: the 13,163 MiB
+  figure came from cuDNN being handed the free pool by `cacheInfo` and keeping a
+  multi-GiB plan. Under this design `cacheInfo` never returns the free pool, so
+  the pathology cannot recur — which is why nobody needs to measure it.
+- The `max(measured, formula)` ratchet in `vram_cost::resolve`, which could
+  never be walked back down once a bad measurement landed.
+
+**What it does not delete.** Two numbers survive because the *scheduler* needs
+them, and both are structural rather than forecast:
+
+| number | source | used for |
+|---|---|---|
+| `family_working_set(F)` | the stage DAG (§1.7) | "can this card ever run this family" |
+| `SwitchCost::estimate` | measured per-`(family, subkind)` H2D rates | ranking placements |
+
+Neither is on the allocation path. If either is wrong, a job goes to a
+suboptimal card; nothing OOMs, because admission at the arena is exact.
+
 ## 2. Exact torch interface — the contract
 
 `class FbCudaAllocator final : public c10::cuda::CUDAAllocator`.
@@ -1371,7 +1535,13 @@ present in `libtorch_cuda.so`.
   as a workspace violation and the convolution **throws** (`no engine config
   found`); it does not fall back to a smaller plan. With the OOM ladder deleted
   there is nothing behind it.
-- Must be a **per-`(family, StageClass)` CONSTANT**, from the SizeClass table.
+- Must be a **stable number we choose**, not live occupancy — and not a measured
+  peak either. This is the one slot where torch asks a *question* rather than
+  making a *request* (§1.15), so we answer with policy: **the workspace budget we
+  are willing to honour for this family/stage**, which we can always honour
+  because we control eviction. `cudnn_workspace_mib` (default 256) is that
+  number today and stays that number; it does not come from a `StagePeakMeter`
+  table, because there isn't one.
   cuDNN takes the **largest** plan that fits under the answer, and (crucially)
   `at::globalContext().setBenchmarkCuDNN(false)` (`src/main.cpp:308-317`) means
   the v8 heuristic path runs **once per unique conv shape** and the chosen plan
@@ -1379,12 +1549,17 @@ present in `libtorch_cuda.so`.
   first 1024² VAE decode that happens while a sibling lane holds 8 GiB locks in a
   low-workspace tactic **forever** — a permanent conv regression on that card,
   no error, no log line, no correlation to anything.
-- The granted bytes must be **physically reserved** in the lane's band, so the
-  grant is a promise the very next `allocate()` from the same stage can honour.
-  `cudnn_workspace_mib` (default 256, `config.hpp:275`, per-card overridable) is
-  already the right number; it moves home from a reservation addend
-  (`src/gpu.cpp:361 kCudnnWs`, `include/foxburrow/sdxl_pipeline.hpp:414`) to
-  being what `cacheInfo` returns.
+- The granted bytes must be **honourable on demand**, so the grant is a promise
+  the very next `allocate()` from the same stage can collect. Two ways to keep
+  that promise and both are legitimate: physically reserve it in the band up
+  front, or leave it unreserved and evict to cover it when the request arrives
+  (§1.15). Reserving is simpler and is the default; evicting-to-cover is what
+  makes a large grant safe on a tight card. What is **not** allowed is answering
+  with a number we have no plan to honour, because cuDNN treats a short
+  allocation as a workspace violation and throws.
+  `cudnn_workspace_mib` (default 256, `config.hpp:275`, per-card overridable)
+  moves home from a reservation addend (`src/gpu.cpp:361 kCudnnWs`,
+  `include/foxburrow/sdxl_pipeline.hpp:414`) to being what `cacheInfo` returns.
 - "We run transformers, not convs" is **not** an escape: `_cslt_compress` is on
   the same path, and the LTX/H3/Wan/Anima video VAEs are conv3d stacks.
 
@@ -1404,9 +1579,12 @@ Two candidate causes, both of which matter: `get_available_workspace` returned t
 free pool and cuDNN kept a multi-GiB plan; **or** `StagePeakMeter::Probe`
 (`src/stage_peak_meter.cpp:104-127`) subtracts a baseline from a **device-wide**
 `allocated_bytes[0].peak` with no lane isolation, so a peer lane's allocation is
-attributed to the VAE decode. This was not disambiguated read-only and it is
-**Q1** in §8 — it must be, because the second cause contaminates the very
-measurement that is supposed to seed `transient_reserve`.
+attributed to the VAE decode. An earlier draft raised this as blocking open
+question **Q1**; it is now **withdrawn** (§8). Neither cause needs
+disambiguating, because neither survives: `cacheInfo` no longer returns the free
+pool (so cuDNN cannot select a multi-GiB plan by accident), and there is no
+`transient_reserve` for a contaminated measurement to seed (§1.15). The figure is
+retained here only as the worked example of what `cacheInfo` must never do.
 
 ### 2.3 `recordStream` (slot 24) — the data-corruption slot
 
@@ -1646,9 +1824,10 @@ specifically so a concurrent allocation cannot slip between them.
 
 Implementation: three relaxed atomics per device, updated on the alloc/free
 path, published from one seq-cst snapshot. **Peak is `max()`'d on push, never
-derived at read time** — a peak computed at read time reports a flat line and
-`StagePeakMeter` silently stops measuring at exactly the moment it becomes the
-input for `SizeClass::transient_reserve`. Zero everything else, but set
+derived at read time** — a peak computed at read time reports a flat line, and
+anything reading `allocated_bytes[0].peak` (torch's own printers, external
+profilers, our own logging) silently gets a lie. This is telemetry only; nothing
+in this design consumes it as an input. Zero everything else, but set
 `max_split_size` to 0 and leave `reserved_bytes_by_private_pools` empty rather
 than garbage; torch's own printers read them.
 
@@ -1704,8 +1883,10 @@ be validated on its own.
 **Add:**
 
 - `include/foxburrow/size_class.hpp`, `src/size_class.cpp`:
-  `ClassKey{family, subkind, layout_hash, gpu_class}`, `SizeClass`, `SlotGroup`,
-  and `LayoutPlan` (the per-card slot list).
+  `ClassKey{family, subkind, layout_hash, gpu_class}`, `SizeClass`, and
+  `LayoutPlan` (the per-card slot list). **No `SlotGroup`** — §1.7 item 3. The
+  co-residency information it carried is derived from the stage DAG as
+  `family_working_set(F)` and belongs to the scheduler, not the allocator.
 - `LayoutHash fb::layout_hash(torch::nn::Module&, c10::ScalarType)` — hashes the
   ordered sequence of `(name, device_dtype, sizes)` from
   `named_parameters(recurse)` then `named_buffers(recurse)`. **This is the
@@ -1736,46 +1917,45 @@ but differ in which extra components ride along.
 
 ---
 
-### Step 2 — transient-reserve measurement (blocks step 6)
+### Step 2 — DELETED
 
-`SizeClass` needs a `transient_reserve` per `(ClassKey, StageClass, Geometry)`
-and **nothing in the tree measures it today.** Every `ensure_vram` reservation on
-Maltose cuda:6 is exactly `kSdxlUnetGateBpp(1280 B/px) × pixels` — `act=1280`
-×14,578 (1024²), `600` ×7,599 (640×768), `960` ×3,612, `1000` ×1,713, `720`
-×1,294, `710` ×804. **Not one non-formula value appears**, which means
-`vram_cost::resolve`'s measured branch has never exceeded the seed and has
-therefore never recorded anything usable. And `src/stage_decomposers.cpp:325-331`
-states outright that 1280 B/px is a **gate**, not a peak: *"The transient
-activation peak above this is absorbed by the caching allocator + the
-OOM-recovery escalation, NOT by inflating the gate."* This plan deletes both.
+This step used to be *"transient-reserve measurement (blocks step 6)"*: build a
+`transient_reserve` per `(ClassKey, StageClass, Geometry)`, fix `StagePeakMeter`'s
+lane isolation, run a release with the measurement live, and hold step 6 until
+the table existed.
 
-**Add:**
+**It is gone, along with the entire forecasting model it fed (§1.15).** We own
+the allocator; we do not predict our own requests, we service them. Nothing
+blocks step 6.
 
-- Lane isolation in `StagePeakMeter` — see §8 Q1. Either give the meter a
-  per-lane baseline, or (better) defer the measurement to step 4, where the arena
-  itself reports a per-lane band high-water that is correct by construction.
-- Where a **checkpoint-derived** formula already exists, promote it instead of
-  measuring: `MinimaxH3Config::activation_bytes`
-  (`src/minimax_h3_dit.cpp:506-562`) is derived term-by-term from this
-  checkpoint's own widths at this job's token count and its own comment records
-  that it replaced **both** the per-token calibration **and** the StagePeakMeter
-  EWMA after both failed at 41,472 tokens. It is the single best model of
-  transient demand in the tree. Retain it; make it the template.
-- An exact, closed-form term for FBCache: `8 · L · D · elem` where
-  `L = (W/16)(H/16)` and `D = model_channels`, i.e. **exactly 128 B/px** for
-  Anima at `D=2048, elem=2` — verified at 60.00 MiB (640×768), 128.00 (1024²),
-  288.00 (1536²), 450.00 (1920²). Against the measured 264–348 B/px in
-  `src/anima_pipeline.cpp:1352`, the retained cache is **37–48% of Anima's entire
-  DiT activation budget**. H3 already budgets for it explicitly as
-  `fbcache_hist = 4·S·H·E` (`src/minimax_h3_dit.cpp:555-561`).
+The evidence gathered for this step stays useful as *justification*, so it is
+recorded here rather than lost:
 
-**Test:** one release with the measurement live. Log
-`stage-transient family=<f> stage=<s> geom=<WxH> measured=<MiB> gate_formula=<MiB> ratio=<x>`
-per stage. Expect the gate to be 5–10× conservative for SDXL denoise (trace says
-760 MiB live vs 7,680 reserved for hires) and roughly correct for H3 (the
-`activation_bytes` formula says 4,969 MiB for the modal job).
+- Nothing in the tree ever measured a transient peak. Every `ensure_vram`
+  reservation on Maltose cuda:6 is exactly `kSdxlUnetGateBpp(1280 B/px) × pixels`
+  — `act=1280` ×14,578 (1024²), `600` ×7,599 (640×768), `960` ×3,612, `1000`
+  ×1,713, `720` ×1,294, `710` ×804. **Not one non-formula value appears**, so
+  `vram_cost::resolve`'s measured branch never once exceeded its seed.
+- `src/stage_decomposers.cpp:325-331` says outright that 1280 B/px is a **gate**,
+  not a peak: *"The transient activation peak above this is absorbed by the
+  caching allocator + the OOM-recovery escalation, NOT by inflating the gate."*
+  Both the gate and the escalation it leans on are deleted by this plan.
+- The gate is 5–10× conservative where it was checkable (SDXL hires: 760 MiB live
+  against 7,680 reserved) — i.e. the old system was paying for a forecast that
+  was both unmeasured and wrong.
 
-**Revert:** log-only; nothing consumes it yet.
+**Two formulas are worth keeping, but as engine code, not as an allocator input.**
+Neither gates anything; both are just accurate self-descriptions that an engine
+uses to size its own buffers:
+
+- `MinimaxH3Config::activation_bytes` (`src/minimax_h3_dit.cpp:506-562`) — derived
+  term-by-term from the checkpoint's own widths at the job's token count. Its
+  comment records that it replaced *both* the per-token calibration *and* the
+  StagePeakMeter EWMA after both failed at 41,472 tokens.
+- FBCache's closed form `8·L·D·elem`, `L = (W/16)(H/16)` — exactly 128 B/px for
+  Anima at `D=2048, elem=2`, verified at 60.00 MiB (640×768), 128.00 (1024²),
+  288.00 (1536²), 450.00 (1920²). H3 already carries the equivalent as
+  `fbcache_hist = 4·S·H·E` (`:555-561`).
 
 ---
 
@@ -2068,10 +2248,16 @@ pipeline-local wrong answer produces a wrong **tile count** — degraded output,
 not a placement log line. See §5.3.
 
 **7g — the measurement half:** `StagePeakMeter` and its 10 `Probe` sites and 11
-`predicted_max` sites, `Gpu::peaks()`/`GpuLedger::peaks_`, `hash_shape`,
-`vram_cost::resolve`, `cost_formulas::*`. **Only after step 2 has produced the
-`transient_reserve` table**, or the plan deletes the measurement before its
-replacement exists.
+`predicted_max` sites, `Gpu::peaks()`/`GpuLedger::peaks_`, `hash_shape`, and
+`vram_cost::resolve` (including its `max(measured, formula)` ratchet). **No
+ordering constraint** — the two earlier drafts gated this on step 2 producing a
+`transient_reserve` table; step 2 and the table are both deleted (§1.15), so
+there is nothing to wait for.
+
+**`cost_formulas::*` is NOT in this list** — it survives the plan intact, along
+with its leaf helper `scalar_type_size` (4 internal callers, 9 external call
+sites across `pipeline.cpp`, `sdxl_helpers.cpp`, `ltx_pipeline.cpp`; see §4.A).
+It computes seed estimates for the *scheduler*, which is upstream of allocation.
 
 **Test / acceptance:** §6, step 7.
 **Revert:** each sub-step is a commit; they are strictly ordered so reverting in
@@ -2956,17 +3142,9 @@ looks like.
 - **Fail:** more than one `layout_hash` for `sdxl/unet` across the 53 checkpoints
   ⇒ the walk is not deterministic; do not proceed to step 5.
 
-### Step 2 — transient reserve
-- **Pass:** one release of `stage-transient` rows covering every family × every
-  common geometry. For SDXL 1024²: `measured≈190 MiB gate_formula=1280 MiB` (the
-  gate is a gate, as `src/stage_decomposers.cpp:325-331` says). For H3 768²×121f:
-  `measured ≈ activation_bytes = 4969 MiB` within 15%.
-- **Pass:** the meter's per-lane isolation is demonstrated — on a
-  `parallel_stages ≥ 2` card, two concurrent stages report peaks that sum to less
-  than the device peak, not each equal to it.
-- **Fail:** the H3 `activation_bytes` figure (4,969 MiB) and the reserved figure
-  (15,548 / 16,917 / 18,050 MiB, three disagreeing numbers) cannot be reconciled
-  ⇒ **Q1**, stop.
+### Step 2 — DELETED
+No acceptance criteria: the step does not exist (§1.15). Nothing is measured,
+nothing is tabulated, and nothing downstream waits on it.
 
 ### Step 3 — shadow mode
 - **Pass:** at every stage boundary, on every device, for every pool id:
@@ -3215,17 +3393,21 @@ eviction this plan deletes.
 
 Resolved in §1.10 as `Demand::exclusive_transient`: the scheduler grants the whole
 middle plus resets non-pinned slots, atomically, at placement. With S1+S2+S3
-reset the band is 4,525 + 1,722 = 6,247 MiB — and the **true measured peak is
-760 MiB**, so once Q1 replaces the 1280 B/px gate with a measurement, the
-exclusive grant is not even needed for this stage. **That is the single largest
-capacity win in the plan and it is gated entirely on Q1.**
+reset the band is 4,525 + 1,722 = 6,247 MiB — and the **true live set is
+760 MiB**. The 7,680 MiB was never a peak; it was `1280 B/px × pixels`, a gate
+nothing ever measured against (§3, step 2). Under demand-driven servicing there
+is no gate at all: the stage asks for what it actually needs, allocation by
+allocation, and 760 MiB fits the band with room to spare without any exclusive
+grant. **This is the single largest capacity win in the plan, and it is gated on
+nothing** — an earlier draft made it contingent on Q1 producing a measurement,
+which is exactly the dependency §1.15 removes.
 
 Tiling is the fallback and it must be **chosen at placement**: a LIFO band would
 force T=64/tb=1 (3.36 GiB extent / 450 MiB live) over the selector's T=96/tb=2,
 costing 2,192 ms vs 1,838 by the selector's own model.
 
 **Findings folded in:** §1.5 (the whole section), §1.10 (exclusive grants), §5.3
-(both blind tile selectors), §8 Q1, Q2.
+(both blind tile selectors), §1.15 (why the 7,680 MiB gate has no successor), Q2.
 
 ---
 
@@ -3371,11 +3553,13 @@ remove outright.
 anima-laid-out card **mid-job** and sizes its tile budget as
 `(available_bytes + evictable) × 0.90` behind `reserve_aux`. So one job needs
 anima DiT + anima VAE + anima Qwen3 **and** an ESRGAN slot simultaneously.
-Folded into §4 group E: **AUX gets a permanent `SizeClass`.** And the job runs
+Folded into §4 group E: **AUX gets a permanent `SizeClass`.** The job runs
 `dit_sample` at 1536² (ring 288, LIFO 322–520) and `dit_sample_hires` at 1920²
-(ring 450, LIFO 503–812) — so `transient_reserve` is per-`(ClassKey, StageClass,
-Geometry)`, which is exactly what the existing `StagePeakMeter` key
-`{"anima:dit_sample", hash_shape({act_w, act_h})}` already is.
+(ring 450, LIFO 503–812). An earlier draft used exactly this spread to argue that
+`transient_reserve` had to be keyed per-`(ClassKey, StageClass, Geometry)`. It
+does not need keying at all: the two stages simply ask for different amounts when
+they run, and the band serves whichever is asking (§1.15). The geometry spread is
+an argument *against* a reserve table, not for a finer-grained one.
 
 **Also:** Anima captures **no** CUDA graphs, so slots 26–30 and the graph-pool
 question do not arise here. It does have a hard host sync per forward
@@ -3483,9 +3667,13 @@ slot tenancy removes entirely.
 4. **Three live demand numbers for one stage, spanning 2,502 MiB (16%):** 15,548
    (pipeline reservation), 18,050 (`H3DitSampleStage::expected_vram_cost`), 16,917
    (the BuildFn fit test). `MinimaxH3Config::activation_bytes` says 4,969.
-   **Promote `activation_bytes`; delete the other two.** Folded into §3 step 2.
-   Its comment records that it replaced *both* the per-token calibration *and* the
-   StagePeakMeter EWMA after both failed at 41,472 tokens.
+   **Delete all three gates.** An earlier draft promoted `activation_bytes` into
+   a step-2 reserve table; step 2 is deleted (§1.15) and no gate replaces them —
+   the stage asks for what it needs and the band serves it. `activation_bytes`
+   survives as *engine* code, where H3 uses it to size its own buffers, and its
+   comment records that it replaced *both* the per-token calibration *and* the
+   StagePeakMeter EWMA after both failed at 41,472 tokens. That history is why it
+   stays: it is an accurate self-description, not a forecast anyone gates on.
 5. **`cacheInfo` is easy here and that is worth stating** — the tile size is a
    fixed config value, not a function of free VRAM, so the per-call conv3d working
    set is a constant and the grant is trivially honourable. `cudnn_workspace_mib =
@@ -3770,72 +3958,39 @@ measurement, the blocking step, and what the answer changes.
 
 ---
 
-### Q1 — Is `StagePeakMeter` lane-isolated, and where does the 13,163 MiB figure come from?
+### Q1 — WITHDRAWN
 
-**Blocks:** step 2 (transient reserve), therefore step 5 (slot sizing) and step 6
-(`can_host`).
+This asked whether `StagePeakMeter` was lane-isolated and where its 13,163 MiB
+figure for `('sdxl:vae_decode', {96,2})` came from, and it **blocked step 2,
+therefore step 5 and step 6**.
 
-**The problem.** `SizeClass::transient_reserve` must come from a measurement, and
-the only meter in the tree may be measuring the wrong thing.
-`StagePeakMeter::Probe` (`src/stage_peak_meter.cpp:104-127`) subtracts a baseline
-from a **device-wide** `allocated_bytes[0].peak`, with no lane isolation. On a
-card with `parallel_stages > 1` a peer lane's allocation is attributed to whatever
-stage happens to be probing. And the meter has committed **13,163 MiB** for
-`('sdxl:vae_decode', hash_shape({96,2}))` — `hold=13419 MiB [act=13163+cudnn=256]`
-for a 2048² decode — against a tile selector predicting 1,286 MiB and an
-allocation trace measuring **1,795 MiB live**.
+It is withdrawn, not answered. It asked whether a measurement this design no
+longer takes was contaminated by a peer lane. There is no transient-reserve
+table, no `StagePeakMeter`, and no forecast anywhere (§1.15), so the question has
+no consumer.
 
-**Two candidate causes and both matter:**
-(a) `at::native::get_available_workspace` returned the free pool, cuDNN's
-`generate_and_filter_plans` kept the largest plan that fit, and the workspace is
-genuinely multi-GiB — which would mean the transient peak is **not** a constant
-and §2.2's discipline is unachievable as stated;
-(b) peer-lane contamination — which would mean the measurement that seeds
-`transient_reserve` is contaminated on every split card.
+The underlying pathology it was chasing is real and is now closed structurally
+instead of by measurement: 13,163 MiB was committed against a tile selector
+predicting 1,286 MiB and a trace measuring 1,795 MiB live, because
+`at::native::get_available_workspace` handed cuDNN the free pool and
+`generate_and_filter_plans` kept the largest plan that fit. Under this design
+`cacheInfo` never returns the free pool — it returns a number we choose and can
+always honour (§1.15, §2) — so a multi-GiB plan cannot be selected by accident in
+the first place. Nothing needs measuring to make that true.
 
-**Measurement — the originally-specified one does not run on this box.** An
-earlier draft said *"On Glucose, `parallel_stages = 2`, run one SDXL 2048² decode
-alone and one concurrent with an Anima denoise on the peer lane."* Checked
-against `foxburrow.ini` as configured, that is blocked three separate ways:
+The `max(measured, formula)` ratchet in `vram_cost::resolve` that made the bad
+figure unwalkable-back is deleted with the rest of the cost model (§4).
 
-| blocker | evidence |
-|---|---|
-| the 4070S cannot **hold** the allocation under investigation | 12,282 MiB total < the 13,163 MiB figure |
-| the 4070S denies `anima`, so the peer half of the pair cannot run there | `[GPU-521d36e6…]` `deny_capabilities` |
-| the 5090 denies `sdxl` **and** `anima`, and runs `parallel_stages = 1` | `[GPU-c741bb0b…]` `deny_capabilities`, `parallel_stages = 1` |
-
-No card on this box currently admits both families, and the one card large enough
-to host the decode admits neither.
-
-**Run this instead — and note the concurrency was never needed to discriminate
-(a) from (b):**
-
-1. **Single-lane, no peer, no config change.** `parallel_stages = 1` is already
-   set. Run the 2048² decode alone and read the committed peak. With no peer lane
-   in existence, contamination is impossible by construction: a peak of ~13,163
-   MiB proves **(a)** outright, and a peak near the 1,795 MiB measured-live figure
-   proves **(b)**. One run, one bit, no rebuild. Do this first; it is likely to
-   end the question.
-2. Only if step 1 is ambiguous, make the pair runnable: on the 5090 (32,607 MiB
-   — ample for a 13 GiB decode beside an Anima denoise) drop `sdxl` and `anima`
-   from `deny_capabilities` and set `parallel_stages = 2`. This is a dev box;
-   the edit is safe and revertible. Do **not** attempt it on the 4070S.
-3. If (a): instrument `at::native::get_available_workspace`'s return value
-   directly.
-
-Cross-check the ratio either way: **7.5× over-declaration** cannot be pulled back
-down, because `vram_cost::resolve` is `max(measured, formula)` and it ratchets.
-
-**What the answer changes.** If (b), fix the meter (or delete it and take the
-per-band high-water from step 4's arena, which is correct by construction — the
-preferable outcome). If (a), `cacheInfo` must be pinned to a constant **before**
-step 4, and the SDXL hires/decode overflow (§7.2) is worse than modelled.
-
----
+**Nothing blocks step 2 (deleted), step 5, or step 6 any more.**
 
 ### Q2 — What is the retained-dead bound of the free-list band, per family?
 
-**Blocks:** step 4 (band sizing).
+**Blocks: nothing. Downgraded to a tuning question.** It blocked step 4 in an
+earlier draft, when a band that filled up was a hard failure. Under §1.6 the
+band's capacity is a *starting* allocation, not a fence: a lane that outgrows it
+takes from the middle like anything else. So an under-sized band costs a slightly
+less contiguous arena, not a failed job, and the answer can be gathered from
+running traffic instead of blocking the step.
 
 `§1.5` chose a free list over a stack on the strength of a hand-replayed tape
 (1,790 allocations, 760 MiB live, 62.32 GiB LIFO extent). What is **not**
@@ -3953,9 +4108,14 @@ rewritten first.
 
 ---
 
-### Q8 — Does the SDXL denoise's true transient peak survive an 8-LoRA job?
+### Q8 — Does the SDXL denoise survive an 8-LoRA job at ~10,000 allocations/forward?
 
-**Blocks:** step 5 (band sizing under the worst real load).
+**Blocks: nothing for sizing; still gates the per-allocation cost budget.** The
+*peak* half of this question is moot — bands are not a fence (§1.6) and nothing
+forecasts a peak (§1.15), so an 8-LoRA job that wants more simply gets more. What
+survives is the **throughput** half: ~10,000–14,000 allocations per forward
+against 1,790 is a 6–8× increase in calls through `allocate()`, and §1.12's
+per-allocation cost budget was set against the 1,790 figure.
 
 §5.7 G50: the SDXL UNet has 743 2-D weights, and at-output LoRA adds 1 (fused) or
 2 (unfused) allocations per Linear per active LoRA
@@ -3968,8 +4128,10 @@ repro is `#28974898`). Record allocation count, live peak and retained-dead for
 one forward.
 
 **What the answer changes.** The per-allocation cost budget (§1.12) must be
-validated against this, not against a bare checkpoint; and the at-output LoRA
-factors' `Job` lifetime (§1.8) must be sized from it.
+validated against this, not against a bare checkpoint — if `allocate()` costs
+more than a few hundred nanoseconds, 14,000 calls per forward × 30 steps is
+measurable wall-clock. The at-output LoRA factors' `Job` lifetime (§1.8) is
+sized from the same trace.
 
 ---
 

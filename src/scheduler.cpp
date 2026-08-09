@@ -466,7 +466,12 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // eviction plan to execute on whichever card wins.
     std::vector<foxburrow::ValueCandidate> vcands;
     std::vector<foxburrow::ForceCandidate> fcands;
-    std::vector<foxburrow::eviction::PlanResult> fplans;
+    // The parallel eviction-plan array is GONE. It carried a per-card victim
+    // subset computed during scoring and handed to whichever card won -- and
+    // nothing ever read it, because Placement::eviction_plan was write-only.
+    // With fixed per-layout slots there is nothing for it to carry anyway: the
+    // victim is the occupant of the slot being claimed, so it is decided at the
+    // moment of the load rather than pre-planned at placement.
 
     // Per-card pixel ceiling — SAME basis as the submit-time wont_fit gate
     // (Dispatcher::pixel_limits): output pixels a GPU can host after full
@@ -547,16 +552,18 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
     // WORKSPACE) are counted in both modes.
     auto gpu_pixel_capacity = [&](int idx, bool assume_idle = false) -> std::size_t {
         auto& gg = gpus.lane(idx).card();
-        // Two ways this gate cannot be evaluated -- the card has no ledger, and
-        // cudaMemGetInfo returned nothing (documented as observed on WSL2). Both
-        // already returned SIZE_MAX ("unknown → do not gate"), so collapsing
-        // them into ledger_total_vram()'s single 0 sentinel loses no distinction
-        // the caller ever acted on, and takes the last non-tagger
-        // vram_registry_for() out of the scheduler.
-        const std::size_t total = gg.ledger_total_vram();
+        // One way this gate cannot be evaluated now: the card has no carved
+        // arena, reported as 0 and meaning "unknown → do not gate". The second
+        // case this used to guard against -- cudaMemGetInfo returning nothing,
+        // observed on WSL2 -- cannot arise: we no longer ask the driver, we
+        // report our own carve.
+        const std::size_t total = gg.arena_total_vram();
         if (total == 0) return SIZE_MAX;
         std::size_t keep_reserve = 0;
-        std::size_t pinned = gg.pinned_workspace_bytes();
+        // The pinned-workspace carve-out is gone: cuBLAS/cuDNN scratch lives in
+        // a band the arena carves, so it is already outside the figure above
+        // rather than something to subtract from it.
+        std::size_t pinned = 0;
         for (const auto& e : gpu_snapshot(static_cast<std::size_t>(idx))) {
             // For Flux2 the DiT is block-streamed (resident bytes << file), so the
             // streamed-peak constant is the right keep-reserve — don't ratchet it
@@ -817,7 +824,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // scorer hardcoded evict=0 and would happily route to a
         // 1300-MiB-free card when a 6-GiB-free card was right next
         // to it, then OOM mid-stage.
-        foxburrow::eviction::PlanResult plan;
         double evict_ms = 0.0;
         // Deterministic free-for-new-work from the registry ledger
         // (budget − resident − reserved), NOT a cudaMemGetInfo poll. The poll
@@ -830,7 +836,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // disagree and thrash-evict each other. Caching-pool reclaim no longer
         // needs special handling: the ledger never counted the pool as
         // committed, so those bytes are already inside available_bytes().
-        const bool        has_ledger = g.has_ledger();
+        const bool        has_residency = g.has_residency();
         const std::size_t free_b     = g.available_bytes();
         // Already-resident bytes of the REQUESTED model on this GPU.
         // `expected_vram_cost` is the total job footprint (weights +
@@ -841,7 +847,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // job to a card without the model — the opposite of UNet+LoRA
         // co-location (EXPECTATIONS §5).
         std::size_t resident_request_bytes = 0;
-        if (!sch.model_ref.label.empty() && has_ledger) {
+        if (!sch.model_ref.label.empty() && has_residency) {
             const auto& snap = gpu_snapshot(i);
             std::unordered_set<std::string> credited;   // payload hexes credited (dedup)
             // (1) M's OWN components resident here, by label (works even with no
@@ -895,117 +901,39 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // no eviction / already hold the model). NOT a reject: the capacity
         // check above already proved the card can host it; the runtime frees
         // room on demand via reserve_for + emptyCache.
-        if (effective_cost > free_b) {
+        // WHAT PLACING HERE WOULD COST IN EVICTION, for the scorer to weigh.
+        //
+        // This used to build a full victim SUBSET: candidates with shared-payload
+        // grouping, keeper protection, a four-level tier ladder, and a byte-optimal
+        // min-subset solver escalated tier by tier -- ~110 lines whose output was
+        // then thrown away, because Placement::eviction_plan was never read.
+        //
+        // Fixed per-layout slots make the subset unanswerable AND unnecessary.
+        // Unanswerable because the victim is not chosen at placement: it is
+        // whichever tenant occupies the slot the load ends up claiming, decided
+        // at load time. Unnecessary because there is no subset to optimise --
+        // one slot, one occupant.
+        //
+        // The scorer only ever needed a COST, so that a "tight free, big
+        // evictable" card competes fairly with a "roomy free, no eviction" card
+        // rather than the scorer hardcoding zero and routing to a 1.3 GiB-free
+        // card next to a 6 GiB-free one. Reload time is proportional to bytes
+        // over the link, so estimate it from the deficit directly.
+        if (effective_cost > free_b && has_residency) {
             const std::size_t deficit = effective_cost - free_b;
-            if (has_ledger) {
-                std::vector<foxburrow::eviction::Candidate> cands;
-                const auto& snap = gpu_snapshot(i);
-                cands.reserve(snap.size());
-                const double now_ms = static_cast<double>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch()).count());
-                // SHARED-PAYLOAD GROUPS. Two residents backed by one payload free
-                // nothing until the LAST of them goes, so the planner has to know
-                // which entries share before it optimises summed bytes -- otherwise
-                // a plan that "covers" the deficit can yield zero and the stage
-                // defers with no way to tell why.
-                std::unordered_map<std::uint64_t, int> payload_holders;
-                for (const auto& e : snap)
-                    if (e.payload.valid())
-                        ++payload_holders[e.payload.digest.hi ^ e.payload.digest.lo];
-                for (const auto& e : snap) {
-                    foxburrow::eviction::Candidate c;
-                    c.id          = e.token;
-                    c.bytes       = e.bytes;
-                    c.score       = e.score;
-                    c.pinned      = e.pinned;
-                    c.label       = e.label;
-                    // 0 = ungrouped (payload not computed), which the planner
-                    // treats as unique -- the correct fallback, since an unknown
-                    // payload must not be assumed shared with anything.
-                    c.group_id    = e.payload.valid()
-                                  ? (e.payload.digest.hi ^ e.payload.digest.lo) : 0;
-                    c.holders     = c.group_id ? payload_holders[c.group_id] : 1;
-                    // §7.8.2: a keeper-protected hot model (the sole / top-N warm
-                    // copy) is evict-LAST — excluded from the evictable set so a
-                    // large model's admission cannot cannibalize the last warm copy
-                    // of a different hot model.
-                    const bool same_label = (!sch.model_ref.label.empty()
-                                          && e.label == sch.model_ref.label);
-                    const bool keeper = foxburrow::broker_instance().keeper_protected(
-                                            e.label, static_cast<int>(i));
-                    ++n_seen;
-                    if (same_label) ++n_same_label;
-                    if (keeper)     ++n_keeper;
-                    if (e.pinned)   ++n_pinned;
-                    // Keeper protection is a PREFERENCE, not an exclusion.
-                    //
-                    // It used to set hard_active, which removes an entry from the
-                    // evictable set entirely. On a small fleet that is fatal:
-                    // KeeperLease elects a custodian per warm model, and with two
-                    // cards every resident IS the sole warm copy, so the evictable
-                    // set is empty by construction. Measured on Glucose: repeated
-                    // "planner found 0 MiB freeable from N resident (excluded:
-                    // 0 same-label, N keeper-protected)" on a card with GiB of
-                    // STALE entries, and any stage needing more than free space
-                    // never places -- 16 jobs completed against 49 such defers.
-                    //
-                    // The tier system ALREADY expresses "evict these last"
-                    // (ti.pinned_or_keeper feeds classify_evict_tier). Setting
-                    // hard_active on top of it promoted evict-last into
-                    // evict-never, which is a different policy than §7.8.2 asks
-                    // for: it wants a large admission not to cannibalise the last
-                    // warm copy of a hot model, not for a card to wedge rather
-                    // than yield one.
-                    //
-                    // Only the caller's OWN model stays hard-excluded -- evicting
-                    // the checkpoint you are about to denoise with is never right.
-                    c.hard_active = same_label;
-                    // §S.1.13 eviction tier: spec residents evict first, then cold,
-                    // warm, hot. Drives the tiered loop below. Keeper still lands
-                    // in the last tier here, so it is reached only when nothing
-                    // cheaper can satisfy the deficit.
-                    foxburrow::EvictTierInputs ti;
-                    ti.pinned_or_keeper = c.hard_active || keeper || e.pinned;
-                    // Speculation pre-warm was removed — nothing is ever speculative now,
-                    // so this tier is simply never populated (no spec residents to evict
-                    // first). The tier enum itself stays as general eviction infrastructure.
-                    ti.speculative = false;
-                    ti.heat_bias_ms =
-                        foxburrow::broker_instance().heat_bias_ms(e.label, now_ms, false);
-                    c.tier = foxburrow::evict_order(
-                        foxburrow::classify_evict_tier(ti));
-                    c.reload_cost_ms =
-                        foxburrow::eviction::estimate_reload_ms(e.bytes);
-                    if (c.hard_active || c.pinned) unevictable_b += c.bytes;
-                    cands.push_back(std::move(c));
-                }
-                // §S.1.13 TIERED eviction: satisfy the deficit from the LOWEST tier
-                // first (spec residents → cold → warm → hot), escalating only when a
-                // tier is insufficient. Within each allowed set the planner stays
-                // byte-optimal. A model is never evicted to make room while a
-                // strictly-colder candidate could have freed the space.
-                // Bound is EvictLast, not ActiveJob. Keeper/pinned residents
-                // classify as EvictLast, so an ActiveJob bound never admitted
-                // them to `allowed` at any escalation step — which made the
-                // "keeper is a PREFERENCE, not an exclusion" fix directly above
-                // inert: the tier system was supposed to reach keepers as a last
-                // resort and could not. Harmless today only because keeper
-                // election needs on_model_use, which the WS path does not call;
-                // the moment anyone wires that up, this silently becomes the
-                // empty-evictable-set stall the earlier fix was written to cure.
-                for (int max_tier = 0;
-                     max_tier <= foxburrow::evict_order(foxburrow::EvictTier::EvictLast);
-                     ++max_tier) {
-                    std::vector<foxburrow::eviction::Candidate> allowed;
-                    allowed.reserve(cands.size());
-                    for (const auto& c : cands)
-                        if (!c.hard_active && c.tier <= max_tier) allowed.push_back(c);
-                    plan = foxburrow::eviction::plan(deficit, allowed);
-                    if (plan.sufficient(deficit)) break;
-                }
-                evict_ms = plan.total_reload_ms();
+            const auto& snap = gpu_snapshot(i);
+            for (const auto& e : snap) {
+                ++n_seen;
+                if (!sch.model_ref.label.empty() && e.label == sch.model_ref.label)
+                    ++n_same_label;
+                if (e.pinned) { ++n_pinned; unevictable_b += e.bytes; }
             }
+            // Bytes must come back over PCIe after being displaced, so the
+            // deficit IS the reload. weight_load_ms already prices bytes against
+            // this specific card's measured link -- reusing it keeps the evict
+            // cost and the switch cost on one basis, where two separate
+            // estimates would drift and make the scorer compare unlike numbers.
+            evict_ms = weight_load_ms(g, sch.model_ref, deficit);
         }
 
         // §A precise capacity gate (invariant A): card_fits above is only a
@@ -1039,78 +967,42 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         // bytes eviction genuinely cannot reach. If yes, place — reserve_for +
         // emptyCache do the clearing at load time, and OOM recovery is the
         // backstop, exactly as the no-hard-reject directive above intends.
-        bool physically_clearable = false;
-        if (has_ledger) {
-            const std::size_t cap = g.budget_bytes();
-            physically_clearable = cap > 0 && cap >= unevictable_b
-                                && (cap - unevictable_b) >= effective_cost;
-        }
-        if (effective_cost > free_b
-            && (!has_ledger || !plan.sufficient(effective_cost - free_b))
-            && physically_clearable) {
-            static std::mutex s_cmu;
+        // FITS-EVER, asked exactly rather than inferred.
+        //
+        // This was a two-branch ladder: if the eviction planner could not cover
+        // the deficit, a second "physically clearable" heuristic decided whether
+        // to PRESS ON anyway or DEFER. Both branches existed because neither
+        // number could be trusted -- the planner under-reported because
+        // entry.bytes under-counted real footprints, so a clearable card looked
+        // unclearable and a stage re-deferred every tick forever on a card that
+        // was idle, online and unpinned.
+        //
+        // can_ever_fit answers it outright: the arena's ceiling with every
+        // unpinned tenant displaced, computed from bytes we handed out. There is
+        // nothing left to second-guess, so the press-on branch has no reason to
+        // exist and the defer branch cannot fire spuriously.
+        if (effective_cost > free_b && has_residency && !g.can_ever_fit(effective_cost)) {
+            last_reason = lane_tag(gpus, static_cast<int>(i)) + " can't fit "
+                        + std::to_string(effective_cost / (1024 * 1024)) + " MiB"
+                        + " (ceiling " + std::to_string(g.max_available_bytes() / (1024 * 1024))
+                        + " MiB with everything evictable gone) — deferring";
+            static std::mutex s_mu;
             static std::map<std::pair<int, std::string>,
-                            std::chrono::steady_clock::time_point> s_clast;
+                            std::chrono::steady_clock::time_point> s_last;
             const auto tnow = std::chrono::steady_clock::now();
-            std::lock_guard<std::mutex> lk(s_cmu);
-            auto& stamp = s_clast[{static_cast<int>(i), sch.op_tag}];
+            std::lock_guard<std::mutex> lk(s_mu);
+            auto& stamp = s_last[{static_cast<int>(i), sch.op_tag}];
             if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
                 stamp = tnow;
-                spdlog::info("[{}] placement PRESSING ON {}: needs {:.0f} MiB, free {:.0f} MiB, "
-                             "eviction plan short by {:.0f} MiB — but only {:.0f} MiB is un-evictable "
-                             "against a {:.0f} MiB budget, so the card IS clearable. Placing; "
-                             "reserve_for + emptyCache will make the room.",
+                spdlog::warn("[{}] placement DEFER {}: needs {:.0f} MiB, free {:.0f} MiB, "
+                             "ceiling {:.0f} MiB even with every unpinned tenant displaced "
+                             "({} resident, {} pinned holding {:.0f} MiB). This is a REAL "
+                             "shortfall, not a planner artefact -- the ceiling is exact.",
                              lane_tag(gpus, static_cast<int>(i)),
                              sch.op_tag, effective_cost / (1024.0 * 1024.0),
                              free_b / (1024.0 * 1024.0),
-                             (effective_cost - free_b - plan.total_freeable_bytes()) / (1024.0 * 1024.0),
-                             unevictable_b / (1024.0 * 1024.0),
-                             g.budget_bytes() / (1024.0 * 1024.0));
-            }
-        }
-        if (effective_cost > free_b
-            && (!has_ledger || !plan.sufficient(effective_cost - free_b))
-            && !physically_clearable) {
-            last_reason = lane_tag(gpus, static_cast<int>(i)) + " can't fit "
-                        + std::to_string(effective_cost / (1024 * 1024)) + " MiB"
-                        + " (free " + std::to_string(free_b / (1024 * 1024))
-                        + " MiB + evictable insufficient) — deferring";
-            // This defer was SILENT, and it is the one that wedges a card: if the
-            // eviction planner can never reach effective_cost (entry.bytes under-counts
-            // real footprints, so a physically-clearable card looks unclearable), the
-            // stage re-defers every tick forever on a card that is idle, online and
-            // unpinned — with nothing in the log to say why. Warn, rate-limited per
-            // (gpu, op), so this failure mode is never invisible again.
-            {
-                static std::mutex s_mu;
-                static std::map<std::pair<int, std::string>,
-                                std::chrono::steady_clock::time_point> s_last;
-                const auto tnow = std::chrono::steady_clock::now();
-                std::lock_guard<std::mutex> lk(s_mu);
-                auto& stamp = s_last[{static_cast<int>(i), sch.op_tag}];
-                if (stamp.time_since_epoch().count() == 0 || tnow - stamp >= std::chrono::seconds(30)) {
-                    stamp = tnow;
-                    // Report what the PLANNER SAW, not just the shortfall. Without
-                    // this the message is unactionable: "cannot cover" reads the
-                    // same whether the planner found no candidates at all (a
-                    // snapshot/plumbing fault) or found plenty and they summed
-                    // short (genuine pressure). Those need opposite fixes, and
-                    // telling them apart from the outside required correlating
-                    // this line against a residency dump emitted seconds later
-                    // by an unrelated eviction -- which does not reliably answer
-                    // it, because the two are not the same instant.
-                    spdlog::warn("[{}] placement DEFER {}: needs {:.0f} MiB, free {:.0f} MiB, "
-                                 "eviction plan cannot cover the {:.0f} MiB deficit — stage waits. "
-                                 "planner found {:.0f} MiB freeable from {} resident "
-                                 "(excluded: {} same-label, {} keeper-protected, {} pinned). "
-                                 "If this repeats the card is wedged (ledger under-counts residency).",
-                                 lane_tag(gpus, static_cast<int>(i)),
-                                 sch.op_tag, effective_cost / (1024.0 * 1024.0),
-                                 free_b / (1024.0 * 1024.0),
-                                 (effective_cost - free_b) / (1024.0 * 1024.0),
-                                 plan.total_freeable_bytes() / (1024.0 * 1024.0),
-                                 n_seen, n_same_label, n_keeper, n_pinned);
-                }
+                             g.max_available_bytes() / (1024.0 * 1024.0),
+                             n_seen, n_pinned, unevictable_b / (1024.0 * 1024.0));
             }
             deferred_busy = true;
             continue;
@@ -1214,7 +1106,6 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             fc.externality      = evict;
             fc.horizon_feasible = true;   // reached scoring ⇒ passed the feasibility gates
             fcands.push_back(fc);
-            fplans.push_back(plan);
         }
     }
 
@@ -1236,16 +1127,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
         free_vcands.empty() ? vcands : free_vcands;
     const foxburrow::ValuePick vpick = foxburrow::argmax_value(
         rank_cands, /*forced=*/urg.phase == foxburrow::UrgencyPhase::Forcing);
-    if (vpick.found) {
-        for (std::size_t k = 0; k < fcands.size(); ++k) {
-            if (fcands[k].gpu_id == vpick.gpu_id) {
-                best.gpu_index     = vpick.gpu_id;
-                best.score         = -vpick.value_ms;
-                best.eviction_plan = fplans[k];
-                break;
-            }
-        }
-    }
+    if (vpick.found) best.gpu_index = vpick.gpu_id;
 
     // § FORCING CONSTRAINT: a job that has waited into the forcing phase MUST run
     // — re-select the argmin-EXTERNALITY feasible GPU (friendliest victim set) via
@@ -1280,9 +1162,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
                                  sch.op_tag, sch.wait_ms,
                                  lane_tag(gpus, fdec.target.gpu_id),
                                  lane_tag(gpus, best.gpu_index));
-                best.gpu_index     = fdec.target.gpu_id;
-                best.score         = fcands[k].externality;
-                best.eviction_plan = fplans[k];
+                best.gpu_index = fdec.target.gpu_id;
                 break;
             }
         }
@@ -1355,7 +1235,7 @@ PlacementDecision Scheduler::score_and_pick(const Schedulable& sch) const {
             // and the MiB beside it describe what actually drove the pick. It is
             // coarser than a keep-set (label-scoped, not component-scoped) and is
             // labelled as such in the line below.
-            if (sch.model_ref.label.empty() || !card.has_ledger()) return 0;
+            if (sch.model_ref.label.empty() || !card.has_residency()) return 0;
             std::size_t sum = 0;
             std::unordered_set<std::string> credited;
             for (const auto& e : card.residency_snapshot()) {
